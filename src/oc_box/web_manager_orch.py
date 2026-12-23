@@ -1,1 +1,174 @@
-"""Studio's Factory orchestrator view. Not built yet: it serves nothing."""
+"""Studio's Factory orchestrator view: the host side.
+
+The browser's signed requests reach this workspace's coordinator only through the
+validated client. Nothing is retried. A write whose reply was lost is reported as
+unconfirmed, and one that was never sent as refused.
+
+Every string in a reply that came from the coordinator is untrusted plain text.
+"""
+
+import json
+
+if __package__:
+    from . import factory_orch_protocol as protocol
+else:
+    import factory_orch_protocol as protocol
+
+
+_PAGES = ("orch_models", "orch_diff", "orch_output", "orch_transcript")
+# Studio never shuts the coordinator down.
+_WRITES = tuple(a for a in protocol.WRITE_ACTIONS if a != "orch_shutdown")
+_TYPED = ("goal", "message", "text")
+
+
+def _request(text, workspace_id):
+    """The browser's envelope. Only a first ``view`` may not name the workspace."""
+    try:
+        request = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if (
+        type(request) is not dict
+        or request.keys() != {"workspace_id", "action", "generation", "payload"}
+        or type(request["action"]) is not str
+        or request["workspace_id"]
+        not in ((workspace_id, "") if request["action"] == "view" else (workspace_id,))
+        or type(generation := request["generation"]) is not str
+        or (generation and not protocol.GENERATION.fullmatch(generation))
+        or type(request["payload"]) is not dict
+    ):
+        return None
+    return request["action"], generation or None, request["payload"]
+
+
+def _refusal(error):
+    return {"status": "refused", "code": error.code, "message": str(error)}
+
+
+def _words(run):
+    """The shared fixed wording for one run, so the browser holds no copy of it."""
+    result = run["result"] or {}
+    apply = result.get("apply", {})
+    return {
+        "reason": protocol.REASON_TEXT.get(run["reason"], ""),
+        "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]],
+        "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
+        "network": protocol.NETWORK_WARNING,
+    }
+
+
+def _sandbox_text(code):
+    if __package__:
+        from .factory_sandbox import REASONS
+    else:
+        from factory_sandbox import REASONS
+    return REASONS[code]
+
+
+def _view(client, state_root, workspace_id, generation, payload):
+    """The run list, and the selected run unless the browser already has it."""
+    run_id, revision = payload.get("run_id"), payload.get("revision")
+    try:
+        snapshot = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
+    except client.FactoryError as error:
+        if error.code == "unavailable":  # no coordinator is listening
+            return {"status": "stopped"}
+        return {**_refusal(error), "status": error.code}
+    view = {
+        "status": "ready",
+        "snapshot": snapshot,
+        "sandbox": (
+            _sandbox_text(snapshot["unavailable"]) if snapshot["unavailable"] else ""
+        ),
+        "run": None,
+        "unchanged": False,
+        "words": None,
+    }
+    row = next((row for row in snapshot["runs"] if row["id"] == run_id), None)
+    if row is None:
+        return view
+    if generation == snapshot["generation"] and revision == row["revision"]:
+        return {**view, "unchanged": True}
+    try:
+        run = client.orch(
+            workspace_id,
+            "orch_run",
+            {"run_id": run_id},
+            state_root=state_root,
+            generation=snapshot["generation"],
+        )["run"]
+    except client.FactoryError as error:
+        return {**view, "error": str(error)}  # the list stands; the detail is missing
+    return {**view, "run": run, "words": _words(run)}
+
+
+def read(client, state_root, workspace_id, text):
+    """Answer one read from the orchestrator view."""
+    request = _request(text, workspace_id)
+    if request is None:
+        return {"status": "refused"}
+    action, generation, payload = request
+    if not callable(getattr(client, "orch", None)):
+        return {"status": "orch-unsupported", "workspace_id": workspace_id}
+    if action == "view":
+        view = _view(client, state_root, workspace_id, generation, payload)
+        return {**view, "workspace_id": workspace_id}
+    if action not in _PAGES or generation is None:
+        return {"status": "refused"}
+    try:
+        data = client.orch(
+            workspace_id,
+            action,
+            payload,
+            state_root=state_root,
+            generation=generation,
+        )
+    except client.FactoryError as error:
+        return _refusal(error)
+    return {"status": "ok", "data": data}
+
+
+def write(client, box, path, data, workspace_id, text):
+    """Carry out one explicit user action, at most once."""
+    request = _request(text, workspace_id)
+    if request is None or not callable(getattr(client, "orch", None)):
+        return {"status": "refused"}
+    action, generation, payload = request
+    if action != "connect" and (action not in _WRITES or generation is None):
+        return {"status": "refused"}
+    payload = {
+        key: protocol.normalize(value)
+        if key in _TYPED and isinstance(value, str)
+        else value
+        for key, value in payload.items()
+    }
+    if __package__:
+        from . import factory_orch_daemon
+    else:
+        import factory_orch_daemon
+    state_root = box.state_root()
+    try:
+        # Every write is an explicit user action, so it may start the coordinator.
+        factory_orch_daemon.ensure(box, path, data)
+        if action == "connect":
+            return {"status": "ok"}
+        snapshot = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
+        if snapshot["generation"] != generation:
+            return {"status": "changed"}
+    except client.FactoryError as error:
+        return _refusal(error)  # nothing was asked to change a run
+    if action == "orch_start":
+        payload["source"] = "studio"
+    try:
+        reply = client.orch(
+            workspace_id,
+            action,
+            payload,
+            state_root=state_root,
+            generation=generation,
+        )
+    except client.FactoryError as error:
+        if error.code == "unverified":
+            return {"status": "unconfirmed", "message": str(error)}
+        return _refusal(error)
+    return {"status": "ok", "data": reply}

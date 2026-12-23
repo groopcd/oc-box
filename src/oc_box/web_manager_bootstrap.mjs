@@ -1,3 +1,4 @@
+import { mountOrchestrator } from "./web_manager_orch_panels.mjs";
 import { mountFactoryModelCatalog, prepareManagerWorkspaceApproval, readManagerEnrollmentSlot } from "./web_manager_read_panels.mjs";
 
 const launch = document.getElementById("studio-launch");
@@ -180,7 +181,7 @@ const turnNotices = Object.freeze({
 
 // Full Studio reads are independently admitted by the same signed endpoint.
 // Restricted views and operations that change state keep the ordered slot.
-const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19, 20, 22, 23]);
+const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19, 20, 22, 23, 24]);
 const sessionReadKinds = new Set([1, 10, 12, 17, 19]);
 const changesSelection = kind => kind === 4 || kind === 13 || kind === 14;
 
@@ -193,6 +194,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   const [chatTab, factoryTab] = nav.querySelectorAll("button");
   const queue = panel.querySelector("[data-factory-queue]");
   const pause = panel.querySelector("[data-factory-pause]");
+  const classic = panel.querySelector("[data-factory-classic]");
   const workflows = panel.querySelector("[data-factory-workflows]");
   const configure = panel.querySelector("[data-factory-configure]");
   const start = panel.querySelector("[data-factory-start]");
@@ -224,6 +226,9 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   let formsWorkspace = null;
   let outcome = null;
   const catalog = mountFactoryModelCatalog(panel, runLive, updateControls, listenerOptions);
+  const orchestrator = mountOrchestrator({
+    document, panel, tab: factoryTab, runLive, alive, listenerOptions,
+  });
 
   const online = () => alive() && !document.hidden && win.navigator.onLine !== false;
   const watching = () => online() && !panel.hidden;
@@ -521,11 +526,12 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     factoryTab.setAttribute("aria-pressed", "false");
     chatTab.setAttribute("aria-pressed", "true");
     showChat(true);
+    orchestrator.hide();
     suspend();
   }
 
   function clearSnapshot() {
-    const restoreFocus = alive() && !document.hidden && !panel.hidden && panel.contains(document.activeElement);
+    const restoreFocus = alive() && !document.hidden && !panel.hidden && classic.contains(document.activeElement);
     snapshot = null;
     clearFindings();
     needsRefresh = true;
@@ -732,6 +738,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     factoryTab.setAttribute("aria-pressed", "true");
     updateControls();
     schedule(0);
+    orchestrator.show();
   }, listenerOptions);
   pause.addEventListener("click", event => {
     if (event.isTrusted) void mutate(queueAction(), {});
@@ -800,7 +807,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   listenerOptions.signal.addEventListener("abort", () => { suspend(); resetForms(); }, { once: true });
   clearSnapshot();
   nav.hidden = false;
-  return { showSessions, visible, syncTab };
+  return { showSessions, visible, syncTab, orchestrator };
 }
 
 function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null, slashMod = null) {
@@ -860,6 +867,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (sessionReadKinds.has(kind) && (switching || opening || changesSelection(pending?.kind))) return false;
     if (kind === 1) return active();
     if (kind === 22 || kind === 23) return factory?.visible() === true;
+    if (kind === 24) return factory?.orchestrator.mayRead() === true;
     if (kind === 19) return liveRail && active() && !mount.inert && root.sessionID !== NEW_DRAFT_ID &&
       boundSession === root.sessionID;
     return true;
@@ -1055,12 +1063,13 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     try {
       const value = encoder.encode(text);
       const allowLarge = kind === 11 || kind === 13 || kind === 14;
-      if (value.length > (allowLarge ? 36 * 1024 * 1024 : 4096)) throw new TypeError();
+      if (value.length > (allowLarge ? 36 * 1024 * 1024 : kind === 25 ? 16384 : 4096)) throw new TypeError();
       const prefix = new Uint8Array(5);
       new DataView(prefix.buffer).setUint32(0, ++ordinal);
       prefix[4] = kind;
       const tag = await sign(key, "oc-box/studio-manager/chat-action/v1\0", prefix, value);
-      if (!current() || (kind === 21 && !factory?.visible())) throw new TypeError();
+      if (!current() || (kind === 21 && !factory?.visible()) ||
+          (kind === 25 && !factory?.orchestrator.mayWrite())) throw new TypeError();
       const body = concatBytes(prefix, tag, value);
       let buffer;
       if (allowLarge && onProgress && livePanelsMod?.postBinaryWithProgress) {

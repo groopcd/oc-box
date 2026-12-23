@@ -1,2 +1,1188 @@
-// Studio's Factory orchestrator panels. Not built yet: nothing is shown.
-export {};
+// Studio's Factory orchestrator view. Every string from the coordinator comes from
+// models, agents and project files: it only ever becomes text.
+
+const encoder = new TextEncoder();
+const RUN = /^F-[0-9a-f]{16}$/u;
+const GOAL_BYTES = 4000, MESSAGE_BYTES = 2000, ANSWER_BYTES = 1000;
+const POLL_MS = 1000, BADGE_MS = 10000, CATALOG_RETRY_MS = 15000;
+const ENTRIES_SHOWN = 500;
+
+const GROUPS = [["needs_you", "Needs you"], ["working", "Working"], ["done", "Done"], ["failed", "Failed"]];
+const RUN_STATES = {
+  planning: "Planning", awaiting_plan: "Waiting for your approval", preparing: "Preparing",
+  building: "Building", combining: "Combining", verifying: "Verifying", ready: "Ready to apply",
+  applying: "Applying", applied: "Applied", discarded: "Discarded", failed: "Failed",
+  stopped: "Stopped", uncertain: "Unconfirmed",
+};
+const FINISHED = ["applied", "discarded", "failed", "stopped", "uncertain"];
+const AGENT_STATES = {
+  queued: "Queued", preparing: "Preparing", working: "Working", asking: "Needs you",
+  finishing: "Finishing", done: "Done", failed: "Failed", stopped: "Stopped",
+};
+const AGENT_ENDED = ["done", "failed", "stopped"];
+const ROLES = { planner: "Planner", builder: "Builder", reviewer: "Reviewer" };
+const NAMES = { planner: "Planner", resolver: "Resolver", r1: "Reviewer 1", r2: "Reviewer 2" };
+const STAGES = { plan: "Plan", build: "Build in parallel", combine: "Combine", verify: "Verify", apply: "Apply" };
+const STAGE_STATES = { waiting: "Waiting", active: "In progress", done: "✓ Done", failed: "Failed" };
+const FLAGS = {
+  symlink: "Symbolic link", submodule: "Submodule", opencode: "OpenCode configuration",
+  "git-hook": "Git hook", ci: "CI configuration", tooling: "Developer tooling",
+  build: "Build file", script: "Script", executable: "Executable file",
+  "ignore-rules": "Changes ignore rules", "not-shown": "Content not shown in the diff",
+  ignored: "Git ignores it: git status will not show it",
+};
+const CHECK_STATES = { waiting: "Waiting", running: "Running", passed: "Passed", failed: "Failed", timeout: "Timed out" };
+const BASELINES = { passed: "Passes without these changes.", failed: "Also fails without these changes." };
+const DECISIONS = {
+  pending: "Pending", approve: "Approves", "changes-requested": "Requests changes", invalid: "Unreadable reply",
+};
+const NOTE_KINDS = { finding: "Finding", interface: "Interface", blocker: "Blocker", question: "Question", message: "Message" };
+const DELIVERIES = { queued: "Queued", undelivered: "Not delivered", unverified: "Delivery unconfirmed" };
+const ENTRY_KINDS = { prompt: "Prompt", reply: "Reply", tool: "Tool", note: "Note", status: "Status" };
+
+const label = (table, key) => Object.hasOwn(table, key) ? table[key] : key;
+const bytes = value => encoder.encode(value).byteLength;
+const tidy = value => value.replace(/\r\n?/gu, "\n").replace(/\t/gu, "    ");
+const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+export function mountOrchestrator({ document, panel, tab, runLive, alive, listenerOptions }) {
+  const win = document.defaultView;
+  const find = name => panel.querySelector(`[data-orch-${name}]`);
+  const ui = Object.fromEntries([
+    "connection", "slots", "run-list", "goal", "goal-status", "ack", "notice", "notice-text", "connect",
+    "feedback", "run", "eyebrow", "run-title", "run-summary", "run-confirm", "warnings", "stages",
+    "plan", "plan-details", "plan-title", "plan-summary", "plan-tasks", "plan-checks", "plan-prepare",
+    "approve", "agents", "agent-rows", "notes", "note-list", "viewer", "viewer-title", "viewer-status",
+    "viewer-body", "viewer-more", "viewer-close", "requests", "attention", "attention-title",
+    "attention-text", "attention-open", "others", "agent", "agent-name", "agent-meta", "agent-task",
+    "agent-changes-count", "agent-changes", "agent-transcript", "agent-message", "agent-stop",
+    "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
+    "conflicts-box", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
+    "reviews-box", "reviews", "apply", "ack-flags", "ack-findings", "blockers", "diff", "apply-button",
+    "apply-detail",
+  ].map(name => [name, find(name)]));
+  const actions = Object.fromEntries(["pause", "resume", "stop", "recover", "discard"].map(
+    name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
+  const goal = ui.goal.elements;
+  const roleSelects = [goal.planner_model, goal.builder_model, goal.reviewer_model];
+  const badge = tab.appendChild(element("span"));
+  badge.className = "studio-orch-badge";
+  badge.hidden = true;
+
+  let opened = false;  // Factory was shown at least once
+  let shown = false;
+  let status = "loading", statusText = "";
+  let view = null;  // the last read: snapshot, run, words, sandbox
+  let workspace = "", coordinator = "";
+  let selectedRun = "", selectedAgent = "";
+  let epoch = 0, timer = null, reading = false, writing = false;
+  let stale = true;  // no writes until a read made after the last write
+  let lane = Promise.resolve();
+  let catalog = null, catalogKey = "", catalogAt = 0;
+  let viewer = null;
+  let confirm = null;
+  let unconfirmedStart = false, keepFeedback = false;
+  let refocus = null, refocusRequest = false;
+  let planShown = "", ackKey = "", messageKey = "";
+  // Typed messages and replies, kept while their run cannot be shown.
+  const drafts = new Map(), replies = new Map();
+
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+
+  function button(text, className) {
+    const node = element("button", text, className);
+    node.type = "button";
+    return node;
+  }
+
+  function setText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  // An unconfirmed outcome stays on screen when the rest of the data goes.
+  function say(text, keep = false) {
+    keepFeedback = keep;
+    setText(ui.feedback, text);
+  }
+
+  function pill(node, text, tone) {
+    setText(node, text);
+    node.className = `studio-orch-pill studio-orch-${tone}`;
+  }
+
+  // Keeps each item's node, so focus and typed text survive a redraw.
+  function reconcile(box, items, key, create, update) {
+    const known = new Map(Array.from(box.children, node => [node.dataset.key, node]));
+    const focused = box.contains(document.activeElement) ? document.activeElement : null;
+    let cursor = box.firstElementChild;
+    for (const item of items) {
+      const id = String(key(item));
+      let node = known.get(id);
+      if (node) known.delete(id);
+      else (node = create(item)).dataset.key = id;
+      update(node, item);
+      if (node === cursor) cursor = cursor.nextElementSibling;
+      else box.insertBefore(node, cursor);
+    }
+    for (const node of known.values()) node.remove();
+    if (focused && document.activeElement !== focused && focused.isConnected) {
+      focused.focus({ preventScroll: true });
+    }
+  }
+
+  const list = (box, values, create = value => element("li", value)) =>
+    reconcile(box, values.map((value, index) => [index, value]), ([index, value]) => `${index}:${JSON.stringify(value)}`,
+      ([, value]) => create(value), () => {});
+
+  const online = () => alive() && !document.hidden && win.navigator.onLine !== false;
+  const watching = () => online() && shown;
+  const ready = () => status === "ready" && view !== null;
+  const mayWrite = () => watching() && ready() && !writing && !stale;
+  const snapshot = () => view?.snapshot;
+  const run = () => view?.run && view.run.id === selectedRun ? view.run : null;
+  const agentName = id => id === "you" ? "You" : id === "coordinator" ? "Coordinator" :
+    id === "all" ? "All agents" : run()?.agents.find(agent => agent.id === id)?.name ?? label(NAMES, id);
+  const modelName = model => catalog?.models.find(item => item.model === model)?.label || model;
+
+  // ---- transport ---------------------------------------------------------------
+
+  // Studio admits one read of a kind at a time, so reads queue here.
+  function ask(action, payload) {
+    const text = JSON.stringify({
+      workspace_id: workspace, action, generation: snapshot()?.generation ?? "", payload,
+    });
+    const next = lane.then(() => runLive(24, text, { wait: true }));
+    lane = next.catch(() => {});
+    return next;
+  }
+
+  function schedule(delay) {
+    win.clearTimeout(timer);
+    if (online() && opened && !reading && !writing) timer = win.setTimeout(poll, delay ?? (shown ? POLL_MS : BADGE_MS));
+  }
+
+  async function poll() {
+    if (!online() || !opened || reading || writing) return;
+    const ticket = epoch;
+    let again = false;
+    reading = true;
+    try {
+      const current = shown ? run() : null;
+      const asked = shown ? selectedRun : "";
+      const value = await ask("view", { run_id: asked, revision: current?.revision ?? -1 });
+      if (ticket !== epoch || !online()) return;
+      if (value !== null) {
+        accept(value.orch);
+        again = shown && ready() && selectedRun !== asked && selectedRun !== "";
+      }
+      if (shown && ready()) {
+        await followCatalog(ticket);
+        await followViewer(ticket);
+      }
+    } catch {
+      if (ticket === epoch) lose("offline");
+    } finally {
+      reading = false;
+      schedule(ticket !== epoch || again ? 0 : undefined);
+    }
+  }
+
+  async function send(action, payload) {
+    if (writing) return { status: "busy" };
+    const generation = snapshot()?.generation ?? "";
+    refocus = panel.contains(document.activeElement) ? document.activeElement : null;
+    refocusRequest = ui.requests.contains(refocus);
+    writing = stale = true;
+    epoch += 1;
+    win.clearTimeout(timer);
+    say("Sending…");
+    render();
+    try {
+      const value = await runLive(25, JSON.stringify({ workspace_id: workspace, action, generation, payload }), { wait: true });
+      if (value === null) return { status: "busy" };
+      return value?.orch ?? { status: "unconfirmed" };
+    } catch {
+      return { status: "unconfirmed" };
+    } finally {
+      writing = false;
+      schedule(0);
+    }
+  }
+
+  const outcomes = {
+    busy: "Studio is busy. Nothing was sent.",
+    refused: "Factory refused that. Nothing changed.",
+    unconfirmed: "Factory could not confirm that. It was not sent again. Check the run before trying again.",
+    changed: "Factory restarted since this was shown. Nothing was sent.",
+  };
+
+  async function act(action, payload, done = "") {
+    if (!mayWrite()) return false;
+    confirm = null;
+    const result = await send(action, payload);
+    say(result.status === "ok" ? done : result.message || label(outcomes, result.status),
+      result.status === "unconfirmed");
+    render();
+    return result.status === "ok";
+  }
+
+  // ---- state -------------------------------------------------------------------
+
+  function closeViewer(restore = false) {
+    const opener = viewer?.opener;
+    viewer = null;
+    ui["viewer-body"].replaceChildren();
+    ui.viewer.hidden = true;
+    if (restore && opener?.isConnected) opener.focus();
+  }
+
+  function forget() {
+    closeViewer();
+    confirm = null;
+    catalog = null;
+    ui.message.reset();
+    ui.message.hidden = true;
+    ui.apply.reset();
+    messageKey = ackKey = planShown = "";
+    for (const box of [ui.requests, ui["agent-rows"], ui["note-list"]]) box.replaceChildren();
+  }
+
+  // Stale data goes; typed goals and choices stay. Reads repeat while there is
+  // none, so messages and focus change only when something shown is taken away.
+  function lose(next, text = "") {
+    const shownData = view !== null;
+    const held = shownData && ["run-list", "run", "plan", "agents", "notes", "viewer", "requests",
+      "attention", "others", "agent", "results"].some(name => ui[name].contains(document.activeElement));
+    status = next;
+    statusText = text;
+    view = null;
+    stale = true;
+    if (shownData && !keepFeedback) say("");
+    forget();
+    render();
+    if (held && watching()) tab.focus({ preventScroll: true });
+  }
+
+  function accept(data) {
+    if (typeof data?.status !== "string") return lose("error", "Factory's answer could not be read.");
+    workspace = typeof data.workspace_id === "string" ? data.workspace_id : workspace;
+    if (data.status !== "ready") return lose(data.status, data.message);
+    const replaced = coordinator !== "" && coordinator !== data.snapshot.generation;
+    if (replaced) {
+      forget();
+      replies.clear();  // a new coordinator numbers its questions again
+      if (!keepFeedback) say("");
+    }
+    coordinator = data.snapshot.generation;
+    const rows = data.snapshot.runs;
+    if (!rows.some(row => row.id === selectedRun)) {
+      const next = shown ? GROUPS.flatMap(([group]) => rows.filter(row => row.group === group))[0]?.id ?? "" : "";
+      if (next !== selectedRun) select(next);
+    }
+    const kept = !replaced && view?.run?.id === selectedRun;
+    const fresh = data.run?.id === selectedRun ? data.run : null;
+    view = {
+      snapshot: data.snapshot,
+      sandbox: data.sandbox,
+      error: data.error ?? "",
+      run: fresh ?? (kept && data.unchanged ? view.run : null),
+      words: fresh ? data.words : kept ? view.words : null,
+    };
+    status = "ready";
+    stale = false;
+    render();
+    restoreFocus();
+  }
+
+  // A write disables its button, or removes the card it was in.
+  function restoreFocus() {
+    if (!refocus || document.activeElement !== document.body) {
+      refocus = null;
+      return;
+    }
+    let target = refocus.isConnected && !refocus.disabled && !refocus.closest("[hidden]") ? refocus : null;
+    if (!target && run()) {
+      target = (refocusRequest && ui.requests.querySelector("button:not(:disabled)")) || ui["run-title"];
+    }
+    target?.focus({ preventScroll: true });
+    if (target) refocus = null;
+  }
+
+  function select(id) {
+    selectedRun = RUN.test(id) ? id : "";
+    selectedAgent = "";
+    closeViewer();
+    confirm = null;
+    ui.message.hidden = true;
+    ui.message.reset();
+    messageKey = "";
+    ui.requests.replaceChildren();
+    ui["agent-rows"].replaceChildren();
+    ui["note-list"].replaceChildren();
+  }
+
+  function choose(id) {
+    if (id === selectedRun) return;
+    select(id);
+    say("");
+    render();
+    schedule(0);
+  }
+
+  async function followCatalog(ticket) {
+    const generation = snapshot().generation;
+    const now = win.performance.now();
+    if (catalog?.generation === generation && (catalog.state === "ready" ||
+        (catalog.state === "failed" && now - catalogAt < CATALOG_RETRY_MS))) return;
+    const value = await ask("orch_models", {});
+    if (ticket !== epoch || !watching() || !ready() || value === null) return;
+    catalogAt = now;
+    catalog = value.orch?.status === "ok" ? { ...value.orch.data, generation } :
+      { state: "failed", models: [], generation };
+    render();
+  }
+
+  function mayStart() {
+    return mayWrite() && !unconfirmedStart && snapshot().owner && !view.sandbox &&
+      catalog?.state === "ready" && chosenModels() !== null;
+  }
+
+  function chosenModels() {
+    const usable = new Set((catalog?.models ?? []).filter(item => item.supported).map(item => item.model));
+    const [planner_model, builder_model, reviewer_model] = roleSelects.map(select => select.value || goal.model.value);
+    const models = { planner_model, builder_model, reviewer_model };
+    return Object.values(models).every(model => usable.has(model)) ? models : null;
+  }
+
+  async function start() {
+    if (!mayStart()) return;
+    const text = tidy(goal.goal.value);
+    if (!text.trim() || bytes(text) > GOAL_BYTES) {
+      say(text.trim() ? "Shorten the goal to 4,000 bytes or less." : "Describe what you want done.");
+      goal.goal.focus();
+      return;
+    }
+    const nonce = Array.from(win.crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, "0")).join("");
+    const submitted = goal.goal.value;
+    const result = await send("orch_start", {
+      request_key: `${snapshot().generation}.${nonce}`, base: "HEAD", goal: text,
+      approval: goal.approval.value, permissions: goal.permissions.value,
+      max_agents: Number(goal.max_agents.value), ...chosenModels(),
+    });
+    if (result.status === "ok") {
+      if (goal.goal.value === submitted) goal.goal.value = "";
+      select(result.data.run_id);
+      say(`Started run ${result.data.run_id}.`);
+    } else {
+      unconfirmedStart = result.status === "unconfirmed";
+      say(unconfirmedStart ?
+        "The start could not be confirmed. It was not sent again. Check the run list before starting another run." :
+        result.message || label(outcomes, result.status), unconfirmedStart);
+    }
+    render();
+  }
+
+  // ---- viewer: diff, check output and transcript -------------------------------
+
+  function openViewer(kind, opener, detail) {
+    const current = run();
+    if (!current || !ready()) return;
+    const titles = {
+      orch_diff: "Combined diff", orch_output: `Output of ${detail.check}`,
+      orch_transcript: `Transcript · ${agentName(detail.agent_id)}`,
+    };
+    viewer = { kind, opener, detail, run_id: current.id, head: current.result?.head ?? "",
+      offset: kind === "orch_transcript" ? 1 : 0, loaded: false, busy: false };
+    ui["viewer-body"].replaceChildren(kind === "orch_transcript" ? element("ol") : element("pre"));
+    setText(ui["viewer-title"], titles[kind]);
+    setText(ui["viewer-status"], "Loading…");
+    ui["viewer-more"].hidden = true;
+    ui.viewer.hidden = false;
+    ui["viewer-title"].focus();
+    void loadViewer(viewer).catch(() => { if (ready()) lose("offline"); });
+  }
+
+  async function loadViewer(target) {
+    if (target.busy) return;
+    target.busy = true;
+    try {
+      const value = await ask(target.kind, { run_id: target.run_id, ...target.detail, offset: target.offset });
+      if (viewer !== target || !ready() || value === null) return;
+      const result = value.orch;
+      if (result?.status !== "ok") {
+        setText(ui["viewer-status"], result?.message || "This could not be read.");
+        return;
+      }
+      const { data } = result;
+      if (target.kind !== "orch_transcript") appendText(target, data);
+      else appendEntries(target, data);
+      target.loaded = true;
+    } finally {
+      target.busy = false;
+    }
+  }
+
+  function appendText(target, data) {
+    if (target.kind === "orch_diff" && data.head !== target.head) {
+      setText(ui["viewer-status"], "The changes were replaced. Open the diff again.");
+      ui["viewer-body"].replaceChildren();
+      ui["viewer-more"].hidden = true;
+      return;
+    }
+    const box = ui["viewer-body"].firstElementChild;
+    if (target.kind === "orch_diff") {
+      // A page may end mid-line; the next one carries on in the same span.
+      let open = box.lastElementChild?.dataset.open ? box.lastElementChild : null;
+      const lines = data.text.split("\n");
+      lines.forEach((line, index) => {
+        const last = index === lines.length - 1;
+        if (last && !line) return;
+        const span = open ?? element("span");
+        span.textContent += last ? line : `${line}\n`;
+        const text = span.textContent;
+        span.className = /^@@/u.test(text) ? "studio-orch-hunk" : /^\+(?!\+\+ )/u.test(text) ? "studio-orch-add" :
+          /^-(?!-- )/u.test(text) ? "studio-orch-del" : "";
+        if (last) span.dataset.open = "true";
+        else delete span.dataset.open;
+        if (!open) box.append(span);
+        open = null;
+      });
+    } else {
+      box.append(data.text);
+    }
+    target.offset = data.next ?? target.offset;
+    ui["viewer-more"].hidden = data.next === null;
+    setText(ui["viewer-status"], box.textContent ? "" : "Nothing to show.");
+  }
+
+  function appendEntries(target, data) {
+    const box = ui["viewer-body"].firstElementChild;
+    const follow = ui["viewer-body"].scrollHeight - ui["viewer-body"].scrollTop - ui["viewer-body"].clientHeight < 40;
+    for (const entry of data.entries) {
+      if (entry.seq < target.offset) continue;
+      const item = element("li");
+      item.append(element("span", label(ENTRY_KINDS, entry.kind), "studio-orch-pill"), element("p", entry.text));
+      box.append(item);
+      target.offset = entry.seq + 1;
+    }
+    while (box.childElementCount > ENTRIES_SHOWN) box.firstElementChild.remove();
+    setText(ui["viewer-status"], box.childElementCount ? "" : "No transcript yet. It is kept only while Factory runs.");
+    if (follow && target.loaded) ui["viewer-body"].scrollTop = ui["viewer-body"].scrollHeight;
+  }
+
+  async function followViewer(ticket) {
+    // A transcript grows without the run changing, so it is tailed on each read.
+    if (ticket === epoch && viewer?.kind === "orch_transcript") await loadViewer(viewer);
+  }
+
+  // ---- drawing -----------------------------------------------------------------
+
+  function renderHeader() {
+    const names = { loading: "Connecting…", ready: "● Connected", stopped: "Not running", offline: "Offline" };
+    pill(ui.connection, names[status] ?? "Unavailable", status === "ready" ? "ok" : "quiet");
+    ui.slots.hidden = !ready();
+    if (ready()) pill(ui.slots, `${snapshot().slots.used} of ${snapshot().slots.total} agent slots in use`, "info");
+    const count = ready() ? snapshot().attention : 0;
+    badge.hidden = count === 0;
+    setText(badge, count ? String(count) : "");
+    badge.title = count ? `${plural(count, "run")} need${count === 1 ? "s" : ""} you` : "";
+  }
+
+  function renderRuns() {
+    const rows = ready() ? snapshot().runs : [];
+    const groups = GROUPS.map(([id, name]) => ({ id, name, rows: rows.filter(row => row.group === id) }))
+      .filter(group => group.rows.length);
+    if (!groups.length) groups.push({ id: "none", rows: [], name: ready() ? "No runs yet" : "Nothing to show" });
+    reconcile(ui["run-list"], groups, group => group.id, () => {
+      const node = element("section");
+      node.append(element("h4"), element("ul"));
+      return node;
+    }, (node, group) => {
+      setText(node.firstElementChild, group.rows.length ? `${group.name} · ${group.rows.length}` : group.name);
+      reconcile(node.lastElementChild, group.rows, row => row.id, row => {
+        const item = element("li");
+        const open = button("");
+        open.append(element("strong"), element("span"));
+        open.addEventListener("click", event => { if (event.isTrusted) choose(row.id); }, listenerOptions);
+        item.append(open);
+        return item;
+      }, (item, row) => {
+        const open = item.firstElementChild;
+        setText(open.firstElementChild, row.title || row.id);
+        setText(open.lastElementChild, row.summary || label(RUN_STATES, row.state));
+        if (row.id === selectedRun) open.setAttribute("aria-current", "true");
+        else open.removeAttribute("aria-current");
+      });
+    });
+  }
+
+  function renderGoal() {
+    const models = catalog?.state === "ready" ? catalog.models : [];
+    const key = JSON.stringify(models);
+    if (catalog?.state === "ready" && key !== catalogKey) {
+      catalogKey = key;
+      for (const select of [goal.model, ...roleSelects]) {
+        const chosen = select.value;
+        select.replaceChildren(new win.Option(select === goal.model ? "Choose a model" : "Same as Model", ""),
+          ...models.map(item => {
+            const option = new win.Option(`${item.label || item.model}${item.supported ? "" : " (not usable)"}`, item.model);
+            option.disabled = !item.supported;
+            return option;
+          }));
+        select.value = models.some(item => item.model === chosen && item.supported) ? chosen : "";
+      }
+    }
+    ui.ack.hidden = !unconfirmedStart;
+    ui.goal.querySelector("button[type=submit]").disabled = !mayStart();
+    let hint = "";
+    if (unconfirmedStart) hint = "A start was not confirmed. Check the run list first.";
+    else if (status === "stopped") hint = "Start Factory to choose a model. Your goal is kept.";
+    else if (!ready()) hint = "";
+    else if (!snapshot().owner) hint = "Open the workspace with oc-box start before starting a run.";
+    else if (catalog === null || catalog.state === "loading") hint = "Loading models…";
+    else if (catalog.state === "failed") hint = "Factory could not list the workspace's models.";
+    else if (!models.some(item => item.supported)) hint = "No enabled model can be used by Factory.";
+    else if (!chosenModels()) hint = "Choose a model to start.";
+    else if (goal.approval.value === "ask") hint = "You approve the plan before agents start.";
+    else hint = "Agents start as soon as the plan is made.";
+    setText(ui["goal-status"], hint);
+  }
+
+  function renderNotice() {
+    let text = "";
+    if (status === "stopped") text = "Factory is not running for this workspace.";
+    else if (status === "offline") text = "Studio cannot reach Factory. Runs are hidden until it can.";
+    else if (status === "orch-unsupported") {
+      text = statusText || "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.";
+    } else if (status !== "ready" && status !== "loading") text = statusText || "Factory could not be read.";
+    else if (ready()) text = view.sandbox || view.error;
+    ui.notice.hidden = !text;
+    setText(ui["notice-text"], text);
+    ui.connect.hidden = status !== "stopped";
+    ui.connect.disabled = writing || !watching();
+  }
+
+  function renderConfirm(box, target) {
+    const wanted = confirm?.box === target ? confirm : null;
+    box.hidden = !wanted;
+    if (!wanted) {
+      box.replaceChildren();
+      return;
+    }
+    reconcile(box, [wanted], item => `${item.action}:${item.payload.agent_id ?? ""}`, item => {
+      const row = element("div");
+      const yes = button(item.yes, item.action === "orch_recover" ? "studio-orch-primary" : "studio-orch-danger");
+      const no = button(item.no);
+      yes.addEventListener("click", event => {
+        if (event.isTrusted) void act(item.action, item.payload, item.done);
+      }, listenerOptions);
+      no.addEventListener("click", event => {
+        if (!event.isTrusted) return;
+        confirm = null;
+        render();
+        item.opener.focus();
+      }, listenerOptions);
+      row.append(element("p", item.text), yes, no);
+      return row;
+    }, row => {
+      for (const node of row.querySelectorAll("button")) node.disabled = !mayWrite();
+    });
+  }
+
+  function askConfirm(value) {
+    confirm = value;
+    render();
+    (value.box === "run" ? ui["run-confirm"] : ui["agent-confirm"]).querySelector("button:last-child")?.focus();
+  }
+
+  function renderRun() {
+    const current = run();
+    ui.run.hidden = !current;
+    if (!current) return;
+    const words = view.words;
+    const eyebrow = ["Run", label(RUN_STATES, current.state), current.paused ? "Paused" : "",
+      current.permissions === "auto" ? "Auto permissions" : "Asks each time"];
+    setText(ui.eyebrow, eyebrow.filter(Boolean).join(" · "));
+    setText(ui["run-title"], current.title || current.id);
+    let summary = current.plan?.summary ?? "";
+    if (current.state === "awaiting_plan") summary += " Read the plan, then approve it.";
+    if (current.state === "applied") summary = "Applied to your checkout as uncommitted changes.";
+    else if (["failed", "stopped", "uncertain"].includes(current.state)) summary = words.reason || current.summary;
+    else if (current.state !== "discarded") summary += " Your checkout is unchanged until you apply.";
+    setText(ui["run-summary"], summary.trim());
+    const finished = FINISHED.includes(current.state);
+    // A write into the checkout cannot be paused or stopped.
+    const active = !finished && !["ready", "applying"].includes(current.state);
+    actions.pause.hidden = !active || current.paused;
+    actions.resume.hidden = !active || !current.paused;
+    actions.stop.hidden = !active;
+    actions.recover.hidden = current.recoverable !== true;
+    actions.discard.hidden = !(current.state === "ready" || (finished && current.result &&
+      !["applied", "discarded"].includes(current.state)));
+    for (const node of Object.values(actions)) node.disabled = !mayWrite();
+    if (confirm?.box === "run" && confirm.opener.hidden) confirm = null;
+    renderConfirm(ui["run-confirm"], "run");
+    list(ui.warnings, [...words.warnings,
+      ...(current.truncated ? ["Some older detail was left out to keep this view small."] : [])]);
+    reconcile(ui.stages, current.stages, stage => stage.id, () => {
+      const item = element("li");
+      item.append(element("strong"), element("span"));
+      return item;
+    }, (item, stage) => {
+      item.dataset.state = stage.state;
+      if (stage.state === "active") item.setAttribute("aria-current", "step");
+      else item.removeAttribute("aria-current");
+      setText(item.firstElementChild, label(STAGES, stage.id));
+      const state = label(STAGE_STATES, stage.state);
+      setText(item.lastElementChild, stage.state === "done" || stage.state === "failed" ?
+        [state, stage.detail].filter(Boolean).join(" · ") : stage.detail || state);
+    });
+  }
+
+  function renderPlan() {
+    const current = run(), plan = current?.plan;
+    ui.plan.hidden = !plan;
+    if (!plan) return;
+    const waiting = current.state === "awaiting_plan";
+    const key = `${current.id}/${plan.revision}/${waiting}`;
+    if (key !== planShown) {
+      planShown = key;
+      ui["plan-details"].open = waiting;
+    }
+    setText(ui["plan-title"], `Plan · ${plural(plan.tasks.length, "task")} · ${plural(plan.checks.length, "check")}`);
+    setText(ui["plan-summary"], plan.summary);
+    list(ui["plan-tasks"], plan.tasks, task => {
+      const item = element("li");
+      item.append(element("strong", task.name), element("p", task.goal));
+      if (task.paths.length) item.append(element("code", task.paths.join("  ")));
+      return item;
+    });
+    list(ui["plan-checks"], plan.checks.length ? plan.checks : [null], check => {
+      const item = element("li");
+      if (!check) item.textContent = "No checks: the result will not be tested.";
+      else item.append(element("strong", check.name), element("code", check.argv.join(" ")));
+      return item;
+    });
+    list(ui["plan-prepare"], plan.prepare.map(argv => argv.join(" ")), command => {
+      const item = element("li");
+      item.append("Installs dependencies first, from package registries only: ", element("code", command));
+      return item;
+    });
+    ui.approve.hidden = !waiting;
+    ui.approve.disabled = !mayWrite();
+  }
+
+  function renderAgents() {
+    const current = run(), agents = current?.agents ?? [];
+    ui.agents.hidden = !agents.length;
+    if (!agents.some(agent => agent.id === selectedAgent)) {
+      selectedAgent = (agents.find(agent => agent.group === "needs_you") ??
+        agents.find(agent => agent.role === "builder" && !AGENT_ENDED.includes(agent.state) && agent.state !== "queued") ??
+        agents.find(agent => !AGENT_ENDED.includes(agent.state)) ?? agents[0])?.id ?? "";
+    }
+    reconcile(ui["agent-rows"], agents, agent => agent.id, agent => {
+      const row = element("tr");
+      const name = element("th");
+      name.scope = "row";
+      const open = button("");
+      open.append(element("strong"), element("small"));
+      name.append(open);
+      row.append(name, element("td"), element("td"), element("td"));
+      row.cells[2].append(element("span"));
+      row.addEventListener("click", event => {
+        if (!event.isTrusted || selectedAgent === agent.id) return;
+        selectedAgent = agent.id;
+        confirm = null;
+        render();
+      }, listenerOptions);
+      return row;
+    }, (row, agent) => {
+      const open = row.cells[0].firstElementChild;
+      setText(open.firstElementChild, agent.name);
+      setText(open.lastElementChild, agent.name === label(ROLES, agent.role) ? "" : label(ROLES, agent.role));
+      open.setAttribute("aria-pressed", String(agent.id === selectedAgent));
+      setText(row.cells[1], modelName(agent.model));
+      const tones = { needs_you: "warn", working: agent.state === "queued" ? "quiet" : "info", done: "ok", failed: "bad" };
+      pill(row.cells[2].firstElementChild, agent.group === "needs_you" ? "Needs you" : label(AGENT_STATES, agent.state),
+        tones[agent.group]);
+      setText(row.cells[3], agent.latest);
+      row.classList.toggle("studio-orch-selected", agent.id === selectedAgent);
+    });
+  }
+
+  function renderAgent() {
+    const current = run();
+    const agent = current?.agents.find(item => item.id === selectedAgent);
+    ui.agent.hidden = !agent;
+    if (!agent) return;
+    setText(ui["agent-name"], agent.name);
+    setText(ui["agent-meta"], `${label(ROLES, agent.role)} · ${modelName(agent.model)}`);
+    setText(ui["agent-task"], agent.task);
+    ui["agent-changes"].parentElement.hidden = agent.role !== "builder";
+    setText(ui["agent-changes-count"], plural(agent.changes_total, "file"));
+    const more = agent.changes_total - agent.changes.length;
+    list(ui["agent-changes"], [...agent.changes, ...(more > 0 ? [{ more }] : [])], fileItem);
+    const builder = agent.role === "builder";
+    const live = builder && !AGENT_ENDED.includes(agent.state) && !FINISHED.includes(current.state) &&
+      current.state !== "ready";
+    ui["agent-message"].hidden = !builder;
+    ui["agent-stop"].hidden = !builder;
+    ui["agent-message"].disabled = !live;
+    ui["agent-stop"].disabled = !live || !mayWrite();
+    if (confirm?.box === "agent" && (!live || confirm.payload.agent_id !== agent.id)) confirm = null;
+    const key = `${current.id}/${agent.id}`;
+    if (key !== messageKey) {
+      messageKey = key;
+      ui.message.elements.text.value = drafts.get(key) ?? "";
+      ui.message.hidden = !drafts.get(key);
+    }
+    if (!live) ui.message.hidden = true;
+    ui["agent-message"].setAttribute("aria-expanded", String(!ui.message.hidden));
+    ui.message.querySelector("button").disabled = !mayWrite();
+    renderConfirm(ui["agent-confirm"], "agent");
+  }
+
+  function fileItem(file) {
+    const item = element("li");
+    if (file.more) {
+      item.textContent = `and ${plural(file.more, "more file")}`;
+      return item;
+    }
+    const counts = element("span", "", "studio-orch-counts");
+    if (file.added === null) counts.textContent = "binary";
+    else {
+      counts.append(element("span", `+${file.added}`, "studio-orch-add"));
+      if (file.removed) counts.append(" ", element("span", `−${file.removed}`, "studio-orch-del"));
+    }
+    item.append(element("code", file.status ? `${file.status}  ${file.path}` : file.path), counts);
+    return item;
+  }
+
+  function requestCard(current, request) {
+    const draft = `${current.id}/${request.id}`;
+    const card = element("section", undefined, "studio-orch-card studio-orch-request");
+    const id = `studio-orch-request-${request.id}`;
+    card.setAttribute("aria-labelledby", id);
+    const title = element("h3");
+    title.id = id;
+    const network = request.kind === "network";
+    const once = button(network ? "Allow for this agent" : "Allow once", "studio-orch-primary");
+    const all = button("Allow for this run");
+    const deny = button("Deny", "studio-orch-danger");
+    const reply = button("Reply…");
+    const row = element("div", undefined, "studio-orch-buttons");
+    row.append(once, all, deny, reply);
+    const form = element("form");
+    const text = element("textarea");
+    text.rows = 2;
+    text.maxLength = ANSWER_BYTES;
+    text.setAttribute("aria-label", "Reply to the agent");
+    text.value = replies.get(draft) ?? "";
+    text.addEventListener("input", () => replies.set(draft, text.value), listenerOptions);
+    form.hidden = !text.value;
+    reply.setAttribute("aria-expanded", String(!form.hidden));
+    const sendReply = element("button", "Send reply and deny");
+    sendReply.type = "submit";
+    form.append(text, sendReply);
+    card.append(element("p", "Needs you", "studio-orch-eyebrow"), title, element("pre"),
+      element("p", "", "studio-orch-asked"), element("div", undefined, "studio-orch-patterns"),
+      element("p", "", "studio-orch-warning"), element("p", "", "studio-orch-muted"), row, form);
+    const answer = (choice, message = "") => {
+      void act("orch_answer", { run_id: current.id, request_id: request.id, answer: choice, message });
+    };
+    for (const [node, choice] of [[once, "once"], [all, "run"], [deny, "deny"]]) {
+      node.addEventListener("click", event => { if (event.isTrusted) answer(choice); }, listenerOptions);
+    }
+    const toggle = open => {
+      form.hidden = !open;
+      reply.setAttribute("aria-expanded", String(open));
+      (open ? text : reply).focus();
+    };
+    reply.addEventListener("click", event => { if (event.isTrusted) toggle(form.hidden); }, listenerOptions);
+    form.addEventListener("keydown", event => { if (event.key === "Escape") toggle(false); }, listenerOptions);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (!event.isTrusted) return;
+      const message = tidy(text.value);
+      if (bytes(message) > ANSWER_BYTES) say("Shorten the reply to 1,000 bytes or less.");
+      else answer("deny", message);
+    }, listenerOptions);
+    return card;
+  }
+
+  function renderRequests() {
+    const current = run();
+    const items = current?.requests ?? [];
+    const focused = ui.requests.contains(document.activeElement);
+    reconcile(ui.requests, items, request => `${current.id}/${request.id}`,
+      request => requestCard(current, request), (card, request) => {
+        const [, title, code, asked, patterns, warning, hold, buttons] = card.children;
+        const network = request.kind === "network";
+        const who = `${agentName(request.agent_id)} agent`;
+        setText(title, network ? `${who} wants to reach a website` :
+          ["bash", "shell"].includes(request.action) ? `${who} asks to run` : `${who} asks: ${request.action}`);
+        const subject = network ? request.host : request.resources.join("\n");
+        setText(code, subject);
+        code.hidden = !subject;
+        setText(asked, request.message);
+        asked.hidden = !request.message;
+        const shownPatterns = network ? [] : request.patterns;
+        list(patterns, [network ? "“For this run” lets every builder in this run reach this site." :
+          shownPatterns.length ? "“Allow for this run” covers every agent in this run, for:" :
+            "“Allow for this run” covers the same request from every agent in this run.",
+          ...shownPatterns.map(value => ({ value }))], value => typeof value === "string" ?
+          element("p", value) : element("code", value.value));
+        setText(warning, network ? view.words.network : "");
+        warning.hidden = !network;
+        setText(hold, request.held ? "The agent waits until you answer." :
+          "The connection was already refused. If you allow it, the agent is told to retry.");
+        for (const node of [...buttons.children, card.lastElementChild.lastElementChild]) {
+          node.disabled = !mayWrite();
+        }
+        buttons.lastElementChild.disabled = false;
+      });
+    if (focused && !ui.requests.contains(document.activeElement) && !writing) {
+      (ui.requests.querySelector("button") ?? ui["run-title"]).focus({ preventScroll: true });
+    }
+  }
+
+  function renderAttention() {
+    const current = run();
+    const waiting = current && !current.requests.length &&
+      (["awaiting_plan", "ready"].includes(current.state) || current.recoverable === true);
+    ui.attention.hidden = !waiting;
+    if (waiting) {
+      const [title, text, open] = current.recoverable === true ?
+        ["Recover the unfinished apply", "An earlier apply did not finish in your checkout.", "Go to recovery"] :
+        current.state === "awaiting_plan" ? ["Approve the plan", "No agent builds until you approve.", "Go to plan"] :
+          ["Review the changes", "Apply them to your checkout, or discard them.", "Go to results"];
+      setText(ui["attention-title"], title);
+      setText(ui["attention-text"], text);
+      setText(ui["attention-open"], open);
+    }
+    const others = ready() ? snapshot().runs.filter(row => row.group === "needs_you" && row.id !== selectedRun) : [];
+    ui.others.hidden = !others.length;
+    reconcile(ui.others.lastElementChild, others, row => row.id, row => {
+      const item = element("li");
+      const open = button("");
+      open.addEventListener("click", event => {
+        if (!event.isTrusted) return;
+        choose(row.id);
+        ui["run-list"].querySelector("[aria-current]")?.focus();
+      }, listenerOptions);
+      item.append(open);
+      return item;
+    }, (item, row) => setText(item.firstElementChild, row.title || row.id));
+  }
+
+  function renderNotes() {
+    const current = run(), notes = current?.notes ?? [];
+    ui.notes.hidden = !current;
+    reconcile(ui["note-list"], notes.length ? notes : [null], note => note ? note.seq : "none", note => {
+      const item = element("li");
+      if (!note) item.textContent = "No notes in this run.";
+      else {
+        const time = element("time", new Date(note.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+        time.dateTime = new Date(note.time * 1000).toISOString();
+        item.append(time, element("strong"), element("span"), element("p"), element("small"));
+      }
+      return item;
+    }, (item, note) => {
+      if (!note) return;
+      const [, route, kind, text, delivery] = item.children;
+      setText(text, note.text);
+      setText(route, `${agentName(note.from)} → ${note.to === "coordinator" ? "coordinator" : agentName(note.to)}`);
+      pill(kind, label(NOTE_KINDS, note.kind),
+        { interface: "warn", blocker: "bad", question: "warn", message: "info" }[note.kind] ?? "quiet");
+      setText(delivery, DELIVERIES[note.delivery] ?? "");
+    });
+  }
+
+  function renderResults() {
+    const current = run(), result = current?.result;
+    ui.results.hidden = !current;
+    if (!current) return;
+    const absent = [FINISHED.includes(current.state) ? "None" : "Waiting", "quiet"];
+    const report = !result ? absent :
+      result.checks.some(check => ["failed", "timeout"].includes(check.state)) ? ["Failed", "bad"] :
+      current.state === "verifying" || result.reviews.some(review => review.decision === "pending") ?
+        ["Waiting", "quiet"] : ["Ready", "ok"];
+    list(ui["results-rows"], [
+      ["Plan", !current.plan ? absent : current.state === "awaiting_plan" ? ["Needs you", "warn"] : ["Approved", "ok"]],
+      ["Combined diff", result ? ["Ready", "ok"] : absent],
+      ["Test and review report", report],
+    ], ([name, [state, tone]]) => {
+      const item = element("li");
+      const value = element("span");
+      pill(value, state, tone);
+      item.append(element("span", name), value);
+      return item;
+    });
+    // What the last apply or recovery did.
+    const outcome = current.stages.find(stage => stage.id === "apply")?.detail ?? "";
+    setText(ui["apply-detail"], outcome ? `Apply: ${outcome}` : "");
+    for (const name of ["files-box", "conflicts-box", "flags-box", "checks-box", "reviews-box"]) ui[name].hidden = true;
+    ui.apply.hidden = !result;
+    if (!result) {
+      ackKey = "";
+      return;
+    }
+    ui["files-box"].hidden = false;
+    setText(ui["files-count"], plural(result.files_total, "file"));
+    const more = result.files_total - result.files.length;
+    list(ui.files, [...result.files, ...(more > 0 ? [{ more }] : [])], fileItem);
+    ui["conflicts-box"].hidden = !result.conflicts.length;
+    list(ui.conflicts, result.conflicts);
+    ui["flags-box"].hidden = !result.flags_total;
+    setText(ui["flags-count"], plural(result.flags_total, "file"));
+    const hidden = result.flags_total - result.flags.length;
+    list(ui.flags, [...result.flags, ...(hidden > 0 ? [{ more: hidden }] : [])], flag => {
+      const item = element("li");
+      if (flag.more) item.textContent = `and ${plural(flag.more, "more file")}`;
+      else item.append(element("code", flag.path), element("span", label(FLAGS, flag.category), "studio-orch-pill studio-orch-warn"));
+      return item;
+    });
+    ui["checks-box"].hidden = false;
+    reconcile(ui.checks, result.checks.length ? result.checks : [null], check => check ? check.name : "none", check => {
+      const item = element("li");
+      if (!check) {
+        item.textContent = "Not tested: the plan had no checks.";
+        return item;
+      }
+      const output = button("Show output");
+      output.addEventListener("click", event => {
+        if (event.isTrusted) openViewer("orch_output", output, { check: check.name });
+      }, listenerOptions);
+      item.append(element("strong", check.name), element("span"), element("code"), element("p"), output);
+      return item;
+    }, (item, check) => {
+      if (!check) return;
+      const [, state, argv, baseline, output] = item.children;
+      pill(state, label(CHECK_STATES, check.state),
+        { passed: "ok", failed: "bad", timeout: "bad", running: "info" }[check.state] ?? "quiet");
+      // A large view drops these; the plan holds the same commands.
+      const command = check.argv.length ? check.argv :
+        current.plan?.checks.find(planned => planned.name === check.name)?.argv ?? [];
+      setText(argv, command.join(" "));
+      setText(baseline, BASELINES[check.baseline] ?? "");
+      output.disabled = !ready() || ["waiting", "running"].includes(check.state);
+    });
+    ui["reviews-box"].hidden = !result.reviews.length;
+    list(ui.reviews, result.reviews, review => {
+      const item = element("li");
+      const state = element("span");
+      pill(state, label(DECISIONS, review.decision),
+        { approve: "ok", "changes-requested": "warn", invalid: "bad" }[review.decision] ?? "quiet");
+      item.append(element("strong", agentName(review.agent_id)), state);
+      const findings = element("ul");
+      for (const finding of review.findings) {
+        const entry = element("li");
+        const place = finding.path ? `${finding.path}${finding.line ? `:${finding.line}` : ""}` : "";
+        if (place) entry.append(element("code", place));
+        entry.append(element("p", finding.text));
+        findings.append(entry);
+      }
+      if (review.findings.length) item.append(findings);
+      if (review.notes) item.append(element("p", review.notes));
+      return item;
+    });
+    const applicable = current.state === "ready";
+    const key = `${current.id}/${result.head}/${result.apply.needs}`;
+    if (key !== ackKey) {
+      ackKey = key;
+      ui.apply.reset();
+    }
+    ui["ack-flags"].hidden = !applicable || !result.apply.needs.includes("flags");
+    ui["ack-findings"].hidden = !applicable || !result.apply.needs.includes("findings");
+    list(ui.blockers, applicable || current.state === "failed" ? view.words.blockers : []);
+    ui.diff.disabled = !ready();
+    ui["apply-button"].hidden = !applicable;
+    ui["apply-button"].disabled = !mayApply();
+  }
+
+  function mayApply() {
+    const current = run(), apply = current?.result?.apply;
+    // A "checkout" blocker leaves apply allowed, so that it can be tried again.
+    return mayWrite() && current?.state === "ready" && apply?.allowed === true &&
+      (!apply.needs.includes("flags") || ui.apply.elements.ack_flags.checked) &&
+      (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked);
+  }
+
+  function render() {
+    renderHeader();
+    renderRuns();
+    renderGoal();
+    renderNotice();
+    renderRun();
+    renderPlan();
+    renderAgents();
+    renderAgent();
+    renderRequests();
+    renderAttention();
+    renderNotes();
+    renderResults();
+    if (!run()) closeViewer();
+  }
+
+  // ---- events ------------------------------------------------------------------
+
+  const on = (node, type, handler) => node.addEventListener(type, event => {
+    if (event.isTrusted && alive()) handler(event);
+  }, listenerOptions);
+
+  ui.goal.addEventListener("submit", event => {
+    event.preventDefault();
+    if (event.isTrusted && alive()) void start();
+  }, listenerOptions);
+  on(goal.goal, "keydown", event => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+      event.preventDefault();
+      void start();
+    }
+  });
+  on(ui.goal, "change", renderGoal);
+  on(ui.ack, "click", () => {
+    unconfirmedStart = false;
+    say("");
+    renderGoal();
+    goal.goal.focus();
+  });
+  on(ui.connect, "click", async () => {
+    if (status !== "stopped" || writing) return;
+    const result = await send("connect", {});
+    say(result.status === "ok" ? "Factory started." : result.message || label(outcomes, result.status),
+      result.status === "unconfirmed");
+    render();
+  });
+  on(actions.pause, "click", () => act("orch_pause", { run_id: selectedRun }, "Paused. Running turns finish."));
+  on(actions.resume, "click", () => act("orch_resume", { run_id: selectedRun }, "Resumed."));
+  on(actions.stop, "click", () => askConfirm({
+    box: "run", action: "orch_stop", payload: { run_id: selectedRun }, opener: actions.stop,
+    text: "Stop this run? Every agent ends and its results are removed.", yes: "Stop run", no: "Keep running",
+    done: "Stopped.",
+  }));
+  on(actions.discard, "click", () => askConfirm({
+    box: "run", action: "orch_discard", payload: { run_id: selectedRun }, opener: actions.discard,
+    text: run()?.recoverable === true ?
+      "Discard this run's results? Its unfinished apply can then no longer be recovered from here." :
+      "Discard this run's results? They cannot be brought back.",
+    yes: "Discard", no: "Keep them", done: "Discarded.",
+  }));
+  on(actions.recover, "click", () => askConfirm({
+    box: "run", action: "orch_recover", payload: { run_id: selectedRun }, opener: actions.recover,
+    text: "Recover the unfinished apply? Factory puts back the files it had replaced, or tidies up if it had " +
+      "finished. Files you changed since are kept.",
+    yes: "Recover", no: "Not now", done: "Recovering. The result appears under Apply.",
+  }));
+  on(ui["agent-stop"], "click", () => askConfirm({
+    box: "agent", action: "orch_stop_agent", payload: { run_id: selectedRun, agent_id: selectedAgent },
+    opener: ui["agent-stop"], text: `Stop the ${agentName(selectedAgent)} agent? Its task is skipped.`,
+    yes: "Stop agent", no: "Keep it", done: "Agent stopped.",
+  }));
+  on(ui.approve, "click", () => {
+    const current = run();
+    if (current?.plan) void act("orch_approve", { run_id: current.id, plan_revision: current.plan.revision }, "Plan approved.");
+  });
+  on(ui["agent-transcript"], "click", () => openViewer("orch_transcript", ui["agent-transcript"], { agent_id: selectedAgent }));
+  on(ui["agent-message"], "click", () => {
+    ui.message.hidden = !ui.message.hidden;
+    ui["agent-message"].setAttribute("aria-expanded", String(!ui.message.hidden));
+    if (!ui.message.hidden) ui.message.elements.text.focus();
+  });
+  on(ui.message, "input", () => drafts.set(messageKey, ui.message.elements.text.value));
+  on(ui.message, "keydown", event => {
+    if (event.key !== "Escape") return;
+    ui.message.hidden = true;
+    ui["agent-message"].setAttribute("aria-expanded", "false");
+    ui["agent-message"].focus();
+  });
+  ui.message.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!event.isTrusted || !mayWrite()) return;
+    const key = messageKey, typed = ui.message.elements.text.value, text = tidy(typed);
+    if (!text.trim() || bytes(text) > MESSAGE_BYTES) {
+      say(text.trim() ? "Shorten the message to 2,000 bytes or less." : "Write a message first.");
+      return;
+    }
+    if (await act("orch_message", { run_id: selectedRun, agent_id: selectedAgent, text }, "Message sent.")) {
+      if (drafts.get(key) === typed) drafts.delete(key);
+      if (messageKey === key && ui.message.elements.text.value === typed) ui.message.reset();
+    }
+  }, listenerOptions);
+  on(ui["attention-open"], "click", () => {
+    const current = run();
+    const plan = current?.state === "awaiting_plan";
+    if (plan) ui["plan-details"].open = true;
+    const target = current?.recoverable === true ? actions.recover : plan ? ui.approve : ui.diff;
+    target.scrollIntoView({ block: "nearest" });
+    target.focus({ preventScroll: true });
+  });
+  on(ui.apply, "change", () => { ui["apply-button"].disabled = !mayApply(); });
+  ui.apply.addEventListener("submit", event => {
+    event.preventDefault();
+    const current = run();
+    if (!event.isTrusted || !mayApply()) return;
+    const { needs } = current.result.apply;
+    void act("orch_apply", {
+      run_id: current.id, head: current.result.head,
+      ack_flags: needs.includes("flags"), ack_findings: needs.includes("findings"),
+    }, "Applying to your checkout.");
+  }, listenerOptions);
+  on(ui.diff, "click", () => openViewer("orch_diff", ui.diff, {}));
+  on(ui["viewer-more"], "click", () => { if (viewer) void loadViewer(viewer).catch(() => lose("offline")); });
+  on(ui["viewer-close"], "click", () => closeViewer(true));
+  on(ui.viewer, "keydown", event => { if (event.key === "Escape") closeViewer(true); });
+
+  function suspend(next) {
+    epoch += 1;
+    win.clearTimeout(timer);
+    refocus = null;
+    lose(next);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) suspend("loading");
+    else schedule(0);
+  }, listenerOptions);
+  win.addEventListener("offline", () => suspend("offline"), listenerOptions);
+  win.addEventListener("online", () => { status = "loading"; render(); schedule(0); }, listenerOptions);
+  for (const event of ["popstate", "hashchange"]) {
+    win.addEventListener(event, () => { suspend("loading"); schedule(0); }, listenerOptions);
+  }
+  listenerOptions.signal.addEventListener("abort", () => {
+    opened = shown = false;
+    suspend("loading");
+    ui.goal.reset();
+    badge.remove();
+  }, { once: true });
+  render();
+
+  return {
+    show() {
+      if (shown) return;
+      opened = shown = true;
+      status = view ? status : "loading";
+      render();
+      schedule(0);
+    },
+    hide() {
+      if (!shown) return;
+      shown = false;
+      // Keep only what the tab badge needs; the next visit reads the rest afresh.
+      epoch += 1;
+      stale = true;
+      if (view) view = { ...view, run: null, words: null };
+      forget();
+      render();
+      schedule(BADGE_MS);
+    },
+    mayRead: () => online() && opened,
+    mayWrite: watching,
+  };
+}

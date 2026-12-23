@@ -2249,7 +2249,7 @@ class OriginalPairTransport:
                         deadline=deadline, check=checked
                     )
                 elif (
-                    action_kind in (20, 21, 22, 23)
+                    action_kind in (20, 21, 22, 23, 24, 25)
                     and live_panels_allowed
                     and getattr(state, "_factory_enabled", False)
                 ):
@@ -2263,10 +2263,15 @@ class OriginalPairTransport:
                         result = self._owner.live_factory_findings(
                             action_text, deadline=deadline, check=checked
                         )
-                    else:
+                    elif action_kind == 23:
                         result = self._owner.live_factory_models(
                             action_text, check=checked
                         )
+                    elif action_kind == 24:
+                        result = self._owner.live_orch_read(action_text, check=checked)
+                    else:
+                        send_dispatched = True
+                        result = self._owner.live_orch_write(action_text, check=checked)
                 elif action_kind == 7 and live_settings_allowed:
                     import json as _json
 
@@ -2372,6 +2377,14 @@ class OriginalPairTransport:
                 result = (
                     {"status": "unconfirmed" if send_dispatched else "refused"}
                     if action_kind == 11
+                    else {
+                        "orch": {
+                            "status": "unconfirmed" if send_dispatched else "refused"
+                        }
+                    }
+                    if action_kind == 25
+                    else {"orch": None}  # the view drops what it shows
+                    if action_kind == 24
                     else {
                         "ok": False,
                         "status": "unconfirmed" if send_dispatched else "refused",
