@@ -101,6 +101,30 @@ class RouteTests(unittest.TestCase):
     def test_the_key_is_not_part_of_the_route_representation(self):
         self.assertNotIn(KEY, repr(route()))
 
+    def test_variants_of_a_key_model_may_only_select_options(self):
+        allowed = (
+            {
+                "id": "high",
+                "settings": {"reasoningEffort": "high"},
+                "body": {"reasoning_effort": "high"},
+            },
+            {"id": "none"},
+        )
+        self.assertEqual(route(variants=allowed).variants, allowed)
+        for variant, code in (
+            ({"id": "x", "headers": {"Authorization": "y"}}, "model"),
+            ({"id": "x", "settings": {"apiKey": "another"}}, "model"),
+            ({"id": "x", "settings": {"baseURL": "http://x"}}, "model"),
+            ({"id": "x", "body": []}, "model"),
+            ({"settings": {}}, "model"),
+            ("high", "model"),
+            ({"id": "x", "body": {"reasoning": {"note": KEY}}}, "credential"),
+        ):
+            with self.subTest(variant=variant):
+                with self.assertRaises(relay.RouteError) as raised:
+                    route(variants=(variant,))
+                self.assertEqual(raised.exception.code, code)
+
 
 def copilot(api="openai-responses", model="gpt-5.4", **changes):
     values = {"provider": "github-copilot", "base_url": COPILOT_HOST, "key": SIGNIN}

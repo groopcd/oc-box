@@ -44,7 +44,7 @@ _COPILOT_HOSTS = frozenset(
     f"api.{plan}githubcopilot.com"
     for plan in ("", "individual.", "business.", "enterprise.")
 )
-_COPILOT_APIS = {
+COPILOT_APIS = {
     "@opencode/ai/providers/anthropic": ("anthropic", "/v1/messages"),
     "@opencode/ai/providers/openai-compatible-responses": (
         "openai-responses",
@@ -52,6 +52,7 @@ _COPILOT_APIS = {
     ),
     "@opencode/ai/providers/openai-compatible": ("openai-chat", "/chat/completions"),
 }
+_COPILOT_APIS = COPILOT_APIS  # until the engine uses the public name
 _COPILOT_BETAS = frozenset({"interleaved-thinking-2025-05-14"})
 _COPILOT_VERSION = "2026-08-01"  # X-GitHub-Api-Version sent by OpenCode 2.6.x
 _INTERACTIONS = frozenset(
@@ -153,6 +154,16 @@ APIS = {
 }
 
 
+# What a key-based model's variant may set. Anything else, headers included,
+# could carry a credential into the sandbox.
+_VARIANT_OPTIONS = {
+    "settings": _words(
+        "reasoningEffort reasoningSummary include textVerbosity thinking effort"
+    ),
+    "body": _words("reasoning_effort reasoning thinking output_config verbosity"),
+}
+
+
 @dataclass(frozen=True)
 class ModelRoute:
     """One model and the key that pays for it. The key never enters a sandbox."""
@@ -164,6 +175,7 @@ class ModelRoute:
     key: str = field(repr=False)
     context: int = 128000
     output: int = 32000
+    variants: tuple = ()
 
     def __post_init__(self):
         self._check_provider()
@@ -177,6 +189,7 @@ class ModelRoute:
             raise RouteError("model")
         if not isinstance(self.key, str) or not _KEY.fullmatch(self.key):
             raise RouteError("credential")
+        self._check_variants()
         try:
             url = urlsplit(self.base_url)
             url.port
@@ -198,6 +211,23 @@ class ModelRoute:
     def _check_provider(self):
         if self.provider in OAUTH_PROVIDERS:
             raise RouteError("oauth")
+
+    def _check_variants(self):
+        """These are copied into the agent's configuration, inside the sandbox."""
+        for variant in self.variants:
+            if not (
+                isinstance(variant, dict)
+                and isinstance(variant.get("id"), str)
+                and variant.keys() <= {"id", *_VARIANT_OPTIONS}
+                and all(
+                    isinstance(variant.get(part, {}), dict)
+                    and variant.get(part, {}).keys() <= allowed
+                    for part, allowed in _VARIANT_OPTIONS.items()
+                )
+            ):
+                raise RouteError("model")
+        if self.variants and self.key in json.dumps(self.variants, default=str):
+            raise RouteError("credential")
 
     @property
     def ident(self):
@@ -312,7 +342,6 @@ class CopilotRoute(ModelRoute):
     enterprise: str = ""
     input: int = 0
     capabilities: dict = field(default_factory=dict)
-    variants: tuple = ()
 
     def __post_init__(self):
         super().__post_init__()
@@ -337,13 +366,16 @@ class CopilotRoute(ModelRoute):
         if self.ident == "auto":
             raise RouteError("auto")
 
+    def _check_variants(self):
+        pass  # OpenCode's own for Copilot; checked with the rest in __post_init__
+
     @property
     def ident(self):
         return self.name or self.model
 
     @property
     def package(self):
-        return next(name for name, (api, _) in _COPILOT_APIS.items() if api == self.api)
+        return next(name for name, (api, _) in COPILOT_APIS.items() if api == self.api)
 
     @classmethod
     def from_native(cls, ident, models, credentials):
@@ -358,7 +390,7 @@ class CopilotRoute(ModelRoute):
                 ),
                 None,
             )
-            if entry is None or entry.get("package") not in _COPILOT_APIS:
+            if entry is None or entry.get("package") not in COPILOT_APIS:
                 raise RouteError("model")
             enterprise = _enterprise(metadata)
             # The catalog's URL follows the account's plan and ends in /v1 for Messages.
@@ -367,7 +399,7 @@ class CopilotRoute(ModelRoute):
             return cls(
                 COPILOT,
                 entry.get("modelID") or ident,
-                _COPILOT_APIS[entry["package"]][0],
+                COPILOT_APIS[entry["package"]][0],
                 copilot_origin(url, enterprise),
                 token,
                 context=limit.get("context", 128000),
@@ -382,7 +414,7 @@ class CopilotRoute(ModelRoute):
             raise RouteError("model") from None
 
     def target(self, suffix, query):
-        path = next(path for api, path in _COPILOT_APIS.values() if api == self.api)
+        path = next(path for api, path in COPILOT_APIS.values() if api == self.api)
         return path if suffix == path and not query else None
 
     def check(self, body):

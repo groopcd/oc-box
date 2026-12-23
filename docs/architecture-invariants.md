@@ -356,6 +356,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     Confirm that no thread is left before collecting or removing its folder, and
     keep the folder if that cannot be confirmed. `/proc` keeps outer process IDs
     (a new one cannot be mounted), so `ps`, `pkill` and `psutil` fail inside.
+  - `stop` may come from another thread: every launch takes the same lock, and a
+    command it kills makes its operation raise instead of returning a result.
+  - `project_config=False` is for reviewers. OpenCode still adds a nested
+    `AGENTS.md` near files it reads, so their checkout must stay at the base.
+  - A variant of a key-based model may only select options; never copy its
+    headers or connection settings into the sandbox.
   - Change permissions in agent folders only through descriptors that pin a
     real directory. Never close a pipe another thread reads, and cut the relay
     before stopping an agent.
