@@ -2406,7 +2406,8 @@ lists and ordinary extended attributes, and apply refuses rather than
 lose access rules.  It gets the system's default security label: a
 custom SELinux label, or an IMA or EVM signature, on it is not kept.
 Apply refuses a file with any other ‘security.’ attribute, such as Samba
-or Smack access rules or file capabilities.
+or Smack access rules or file capabilities, and also a file whose
+SELinux label does not let the workspace replace it.
 
 If an apply was interrupted, ‘show’ offers ‘recover RUN_ID’.  It puts
 your original files back, or confirms that the apply had finished.
@@ -7532,20 +7533,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options237945
-Node: Lifecycle and persistence337372
-Node: Distribution images339791
-Node: Sessions and recovery345447
-Node: Devices and host permissions352133
-Node: Resource reports354490
-Node: Configuration and environment356830
-Node: Files369105
-Node: Exit status380015
-Node: Examples381423
-Node: Troubleshooting383591
-Node: Installation and manuals396258
-Node: Authors and license406842
-Node: See also407449
+Node: Options238020
+Node: Lifecycle and persistence337447
+Node: Distribution images339866
+Node: Sessions and recovery345522
+Node: Devices and host permissions352208
+Node: Resource reports354565
+Node: Configuration and environment356905
+Node: Files369180
+Node: Exit status380090
+Node: Examples381498
+Node: Troubleshooting383666
+Node: Installation and manuals396333
+Node: Authors and license406917
+Node: See also407524
 
 End Tag Table
 
