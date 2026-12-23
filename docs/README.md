@@ -44,7 +44,7 @@ reference stay with the relevant commands.
 | Configure the vault or limit credentials per project | [Credentials](guides/credentials.md) |
 | Create, inspect or restore encrypted workspace archives | [Backup and restore](guides/backups.md) |
 | Use the dashboard, browser and persistent session shell | [Interfaces and concurrent clients](guides/clients.md) |
-| Run several sandboxed agents toward a goal (development source, unreleased) | [Factory](cli.md#factory) |
+| Run several sandboxed agents toward a goal (development `2.1` pre-releases only) | [Factory](cli.md#factory) |
 | Choose between host drops, clipboard imports, snapshots and live file tools | [Host files and attachments](guides/host-files.md) |
 | Port optional plain-host plugins to V2 | [Host plugin migration](host-plugins.md) |
 | Enable Bash completion or locate installed manuals | [Installation](installation.md) |
@@ -99,7 +99,7 @@ the compatibility guide retains migration/downgrade comparisons.
 | Developer setup, checks, packaging and contribution workflow | [Contributing](../CONTRIBUTING.md) |
 | Current test strategy and historical source-scoped evidence | [Testing](testing.md) |
 | Understand what is and is not accepted | [Project status](project-status.md) |
-| Current features, changes, and acceptance scope | [Stable 1.8 and development 1.9](releases/1.8-1.9.md) |
+| Current features, changes, and acceptance scope | [Stable 2.0 and development 2.1](releases/2.0-2.1.md) · [Earlier 1.8/1.9](releases/1.8-1.9.md) |
 | Initial release plan and earlier development evidence | [1.8/1.9 release plan](plans/stable-1.8-devel-1.9.md) · [Historical 1.7 notes](releases/1.7.md) |
 | Dashboard-specific limitations and outstanding validation | [Manager release notes](releases/tui-v1.md) |
 | Distribution channel publication policy | [Channel guide](update-channels.md#publication-policy) |

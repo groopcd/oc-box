@@ -21,7 +21,8 @@ optional feature.
 
 - Linux, Python 3.10+ and rootless Podman with pasta networking.
 - Delegated CPU, memory and process cgroup controllers.
-- A host OpenCode **2.x** installation for these guides. V2 support requires
+- A host OpenCode **2.x** installation for these guides (not needed for
+  [standalone](cli.md#--standalone) workspaces). V2 support requires
   oc-box 1.5+; [the compatibility guide](opencode-2.md) records tested versions
   and feature-specific limits. Existing 1.x installations use the
   [legacy documentation](legacy/README.md).
@@ -137,8 +138,8 @@ pre-channel launchers have a separate
 
 **Installation method and release channel are separate choices.** New installs
 default to stable; development is an explicit opt-in to a published release,
-not moving branch HEAD. The recommended command above explicitly selects stable.
-Bootstrap without a selector retains an existing saved channel.
+not moving branch HEAD. The recommended command above selects stable on a first
+install. Bootstrap without a selector retains an existing saved channel.
 Read [update channels](update-channels.md) for selections, nonmutating previews
 and older-launcher bootstrap.
 The oc-box release number/channel is also separate from the host OpenCode major
@@ -232,7 +233,9 @@ default and can be omitted or removed with `--no-*` / `oc-box upgrade --without-
 
 A complete versioned copy is staged under `~/.local/share/oc-box/releases/`,
 then the launcher is switched atomically. Active sessions keep their original
-code until exit; earlier copies are retained, not removed while in use. For the
+code until exit. Each install then removes older copies, keeping the previous
+one for `oc-box upgrade --rollback` and any still in use;
+`oc-box upgrade --prune` also removes the unused previous copy. For the
 first migration from an old flat installation, exit active oc-box launchers
 before reinstalling. The pinned-release guarantee applies afterward.
 

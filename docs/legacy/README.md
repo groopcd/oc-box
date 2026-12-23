@@ -44,8 +44,8 @@ backups; a container does not prevent project deletion.
 
 ## Credentials
 
-OpenCode 1.x defaults to **legacy `env` forwarding**, not automatic delivery of
-all global vault entries. For a normal launch, exported host variables ending
+Host-linked OpenCode 1.x workspaces default to **legacy `env` forwarding**, not
+automatic delivery of all global vault entries. For a normal launch, exported host variables ending
 in `_API_KEY` or `_TOKEN`, plus `GH_TOKEN` and `GITHUB_TOKEN`, are forwarded when
 set. A trusted host env file can supply these variables; oc-box does not turn
 arbitrary unexported shell variables into container credentials.
@@ -57,7 +57,8 @@ values**, and preserve unrelated keys. See the
 
 | Saved workspace policy | Behavior with OpenCode 1.x |
 | --- | --- |
-| No explicit policy | Legacy `env` forwarding |
+| No explicit policy | Legacy `env` forwarding; `none` for standalone workspaces |
+| `none` | No ambient token/API-key or `pass_env` variables and no vault entries |
 | `env` | Legacy forwarding, optionally supplemented by explicitly selected vault names |
 | `selected` | Only explicitly selected env/vault credential names, plus fixed runtime preferences |
 | `vault` | Legacy env forwarding; does **not** unlock/deliver all global entries |
@@ -191,8 +192,9 @@ Keep user configuration/plugin APIs V1-compatible for downgrade; use the
 documented launcher/reset workflow, not manual DB renames or row edits.
 
 Full/portable backups include both private databases and the archived major;
-normal launch afterward matches the current host release. They exclude the
-global host vault and outside env files, which need separate protection.
+normal launch afterward matches the current host release. Ordinary ones exclude
+the global host vault and outside env files, which need separate protection
+(`backup --host` adds the encrypted vault).
 See [history and downgrade strategy](../opencode-2.md#history-and-downgrade-strategy).
 
 ## Features that require OpenCode 2.x
@@ -202,6 +204,7 @@ Do not apply these V2 workflows to a running 1.x workspace:
 - The private managed service, concurrent full-TUI/web clients, native browser
   relay, and persistent **session** shell with `Ctrl-]` detach.
 - Experimental `share` live host-file tools and `attach` host-image disclosure.
+- [Factory](../cli.md#factory) agents and reviews.
 - Native TUI host-drop imports: explicit `--host-drop` refuses 1.x; automatic
   mode skips unsupported clients rather than preventing ordinary legacy startup.
 - Dashboard live native session connection/actions, embedded session PTYs,

@@ -11,8 +11,8 @@ container and session-history mirrors.
 
 **Prerequisites:** an [installation](../installation.md), the optional host
 `age` package (provides `age` and `age-keygen`), and a compatible CPU architecture
-for restore. These CLI workflows are available in stable 1.6.94. The optional
-development dashboard has [separate incomplete UI validation](clients.md#know-the-dashboard-validation-limitations).
+for restore. These CLI workflows are available in stable 1.6.94. The dashboard
+has [separate incomplete UI validation](clients.md#know-the-dashboard-validation-limitations).
 
 **Contents:** [create and inspect](#create-inspect-and-restore-an-archive),
 [included data](#understand-what-is-included), and
@@ -69,8 +69,8 @@ Deleting a backup does not revoke those credentials.**
 
 ## Move a workspace and its host settings
 
-In stable `1.8` or development `1.9`, add `--host` to explicitly include
-host settings in a workspace backup. If you rely on saved
+In stable `1.8`, development `1.9` and later releases, add `--host` to
+explicitly include host settings in a workspace backup. If you rely on saved
 OpenCode V2 provider or MCP logins, pipe in the native credential export:
 
 ```sh

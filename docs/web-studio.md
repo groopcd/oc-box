@@ -1,6 +1,6 @@
 # Live 3-Pane Web Studio (`oc-box web`)
 
-[Documentation hub](README.md) · [CLI reference](cli.md#web--browser-interface) ·
+[Documentation hub](README.md) · [CLI reference](cli.md#web--studio-browser-interface) ·
 [Browser shell contract](web-shell.md) · [Textual TUI guide](tui.md)
 
 `oc-box web` opens the live 3-pane browser Studio directly against your private
@@ -19,7 +19,7 @@ Studio interface running against unmodified OpenCode 2.5.1 with 100% synthetic
 # Local live 3-pane Studio (auto-opens browser on 127.0.0.1):
 oc-box web --project ~/devel/demo
 
-# Local zero-warning HTTPS (burn-after-signing ephemeral .localhost CA):
+# Local HTTPS (ephemeral .localhost CA; browser warnings if certutil/NSS is missing):
 oc-box web --project ~/devel/demo --ssl
 
 # Remote host Studio locally over SSH in one command (no local Podman/OpenCode needed):
@@ -109,8 +109,9 @@ and **Measure usage** actions (never slowing down ordinary browsing).
 ## 5. Terminals tab
 
 Attach directly to the workspace's persistent session shell inside a dynamic,
-zero-scroll resizable terminal viewport (with host-terminal approval, detach,
-and optional pop-out window support).
+zero-scroll resizable terminal viewport (with detach and optional pop-out window
+support). Default full Studio does not ask for a separate host-terminal
+confirmation before the paired browser page controls that shell.
 
 ![Live oc-box web Studio Terminals tab showing an attached zero-scroll persistent session shell running inside synthetic orbit-web](assets/web/terminals.png)
 
@@ -143,7 +144,8 @@ click away.
 
 ## 8. Factory view
 
-> Development source only; the orchestrator is not yet in a published release.
+> Development preview: the orchestrator is in the `2.1.338.dev0` prerelease and
+> later, not in stable `2.0`. It needs Linux 7.1 or later on x86_64.
 
 In full local Studio with a session open, **Factory** sits next to **Chat**. It
 lists orchestrator runs, starts one from a goal, shows the plan, agents, open

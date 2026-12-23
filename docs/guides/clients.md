@@ -18,7 +18,7 @@ dashboard. Earlier `1.8`/`1.9` releases required opting into `tui`, and older
 
 **Contents:** [shared native clients](#open-a-shared-web-or-session-shell-client),
 [web tabs and attachments](#choose-a-web-session-and-add-browser-files),
-[Studio layout](#try-the-studio-layout),
+[Studio layout](#open-studio),
 [dashboard setup](#enable-the-experimental-dashboard),
 [dashboard tasks](#browse-and-act-in-the-dashboard), and
 [validation limits](#know-the-dashboard-validation-limitations).
@@ -33,7 +33,7 @@ oc-box terminal --project ~/devel/demo
 ```
 
 The web UI and session shell terminal reuse the existing service/credentials
-without ending the TUI session. Web access is host-loopback-only with a native
+without ending the TUI session. Web access is host-loopback-only with a
 one-use pairing link; keep its foreground command open. The owner waits for
 attached clients before final sync/stop. `Ctrl-]` detaches from the session shell,
 preserving it for reattachment; `exit` closes that shell. `terminal --maintenance`
@@ -44,41 +44,35 @@ Studio tab), the [Textual TUI dashboard guide](../tui.md), and the
 
 ![Unmodified OpenCode 2.5.1 TUI inside oc-box showing all 7 oc-box features Active, live History sync 13/13 (100%), and inline timestamps with synthetic orbit-web data](../assets/readme-opencode-tui.png)
 
-Plain host `opencode --standalone` is not an oc-box flag: it uses normal host
-environment/auth and does not access the oc-box vault. oc-box continues to own a
-private foreground V2 service per active workspace. Original V1 host plugins are
-not automatically adapted; see the opt-in [host plugin migration tools](../host-plugins.md)
+Plain host `opencode --standalone` is unrelated to `oc-box create --standalone`:
+it uses normal host environment/auth and does not access the oc-box vault. oc-box
+continues to own a private foreground V2 service per active workspace. Original
+V1 host plugins are not automatically adapted; see the opt-in [host plugin migration tools](../host-plugins.md)
 and [core concepts](../concepts.md). Those source-checkout tools are not installed
 oc-box commands; their optional compatibility profile and actual host sandbox
 enforcement have separate documented acceptance checks.
 
 ## Choose a web session and add browser files
 
-On supporting stable or development releases, the web shell shows verified open TUI tabs,
-including idle conversations, around one unmodified native web view. Any canonical stable
-native `2.x.y` release, including `2.3.2`, is eligible. oc-box checks the native
-responses or saved state rather than treating the version number as proof of
-compatibility. A fresh verified TUI report opens the current conversation and
-highlights its root tab; a child conversation keeps its exact route. Explicit
-selection wins:
+In full Studio (the default), the **Sessions** rail pins verified open TUI tabs
+above a collapsible **Recent history**. Any canonical stable native `2.x.y`
+release, including `2.3.2`, is eligible for tab mirroring. oc-box checks the
+native responses or saved state rather than treating the version number as proof
+of compatibility. Without `--session`, Studio picks a verified open tab, a
+remembered or saved one, or a recent root session. Explicit selection wins and
+must name an active root session:
 
 ```sh
 oc-box web --project ~/devel/demo --session ses_example
 ```
 
-Attach never installs the reporting helper. If there is no usable fresh report,
-compatible saved TUI tabs can still appear immediately without a restart; the
-shell never infers focus from saved order or activity. Choose a displayed tab,
-use `--session`, or follow **Open native OpenCode Home** if membership cannot be
-verified. Native browser tabs remain separate from mirrored TUI membership.
-
-On native releases with a verified browser composer, `--attachments` adds
-browser-selected PNG/JPEG/GIF/WebP/PDF drops and a file chooser to that same
-view. If the launcher reports an unverified release, omit the flag or use the
-native TUI's host import on a supported terminal. Verify native thumbnails/cards
-before pressing native Send; the adapter never submits a prompt automatically.
-Browser/native history and provider retention still apply.
-See the [web reference](../cli.md#web--browser-interface) for limits and privacy.
+The full Studio chat composer accepts images, PDFs and text files through
+**Attach**, drag-and-drop or paste: up to four files per message, 20 MiB each and
+25 MiB in total. No flag is needed (`--attachments` has been removed), and files
+are sent only when you send the message. `--read-only` and `--send-only` have no
+browser attachments. Browser/native history and provider retention still apply.
+See the [web reference](../cli.md#web--studio-browser-interface) for access modes
+and privacy.
 
 ## Open Studio
 
@@ -88,41 +82,25 @@ From a host terminal:
 oc-box web --project ~/devel/demo
 ```
 
-In the wide Studio layout, the left pane shows verified open TUI tabs or
-explicitly requested workspace history. The middle pane is one unmodified
-native OpenCode conversation. The right pane shows workspace-only session
-metadata, not host health, resources or privileged controls. The layout does
-not alter native one-use pairing or add browser attachments by itself.
-On a narrow screen or in **Chat focus**, open **Sessions** or **Inspector**
-without replacing the conversation. Escape closes the open pane and returns
-focus to its button.
-On the initial 1.8/1.9 releases, use `--workspace-layout` to select Studio.
-See the [web workspace reference](../web-shell.md) for the other layouts
-and data boundaries.
-
-### Switch to Dashboard
-
-Choose **Dashboard** in the browser workspace toolbar. It moves the workspace
-status cards above the session list and native conversation, without replacing
-or reloading the conversation. The status cards describe the private
-workspace's open TUI membership, not host health or resource usage.
-See the [Firefox screenshot and capture details](../assets/readme-web-interface.md).
-
-### Use the browser Workspace manager
-
-With the workspace layout enabled, choose **Workspace manager → Sessions** to
-browse verified open native TUI tabs, or explicitly request **Workspace
-history**. Choosing a session returns to the previous chat layout and opens
-that native conversation. The section bar matches the terminal dashboard's
-navigation, but it does not embed Textual or expose host-wide operations.
-**Status** and **Sessions** are available; the other sections report that they
-are unavailable in the browser manager.
+The wide **Studio** layout has the **Sessions** rail on the left, the **Chat**
+view for the selected session in the middle, and the **Workspace inspector** on
+the right: Status, Sessions, Logs, Storage, Terminals, Settings and
+Backup/Restore. **Chat focus** gives the conversation the full width, and
+**Workspace manager** shows the inspector sections at full width.
+**Original OpenCode** opens the native web view for the same session, with its
+own draft. The **Sessions**, **Sidebar** and **Inspector** buttons show or hide
+those panes. Development `2.1` also offers a [Factory](../cli.md#factory) view
+beside Chat in local Studio with a session open. `--read-only` and `--send-only`
+offer only the **Chat** and **Original OpenCode** views. See the
+[Studio tour](../web-studio.md) for screenshots.
 
 ## Enable the experimental dashboard
 
-Stable is the default channel. Both stable `1.8` and development `1.9` include
-the optional manager; older stable `1.6` does not. On a launcher supporting
-upgrade extras, add the dashboard dependencies on your saved channel:
+Stable is the default channel. Stable `2.0` and development `2.1` install the
+dashboard dependencies by default. `1.8`/`1.9` releases include the manager as an
+opt-in, and older stable `1.6` does not have it. If you opted out (`--no-tui` or
+`--without-tui`) or use an earlier supporting release, add the dependencies on
+your saved channel:
 
 ```sh
 oc-box upgrade --tui
@@ -143,7 +121,7 @@ For a first installation, follow the [installation guide](../installation.md).
 An older channel-aware launcher must first upgrade normally to a supporting
 published release; genuinely pre-channel builds retain their exceptional
 [bootstrap route](../update-channels.md#bootstrap-and-older-installations).
-Channel selection alone does not request a new extra. An explicit `--tui` request
+Channel selection alone does not clear a saved opt-out. An explicit `--tui` request
 against an older unsupported target refuses; an inherited preference survives
 a switch back to a supporting release.
 See [extras and missing-dependency guidance](../update-channels.md#enable-the-dashboard-after-a-github-channel-switch).
@@ -172,8 +150,9 @@ Keep trusted-path validation enabled; see the
 
 ## Browse and act in the dashboard
 
-The seven sections are **Status, Settings, Sessions, Terminals, Logs, Storage,
-and Backup/restore**, with shortcuts `1`–`7`. Navy resource cards, a workspace
+The sections are **Status, Settings, Sessions, Terminals, Logs, Storage, and
+Backup/restore**, with shortcuts `1`–`7`; development `2.1` adds
+[**Factory**](../cli.md#factory) on `8`. Navy resource cards, a workspace
 table and contextual inspector use a compact section picker instead of the
 navigation rail on narrow terminals. The workspace picker stays in the header.
 
@@ -228,9 +207,10 @@ the dashboard controls.
 
 ## Know the dashboard validation limitations
 
-See the [1.8/1.9 release evidence](../releases/1.8-1.9.md#validation-scope) for
-the current scoped host and operator results. They are separate from native
-conversation-TUI, scripted lifecycle, and demo results.
+See the [2.0/2.1 validation scope](../releases/2.0-2.1.md#validation-scope) and
+the [1.8/1.9 scoped host and operator results](../releases/1.8-1.9.md#validation-scope).
+The latter are separate from native conversation-TUI, scripted lifecycle, and
+demo results.
 
 The [historical manager record](../releases/tui-v1.md#retained-observations-and-known-limitations)
 preserves the earlier `manifest` verifier refusal and uncompleted UI checks
@@ -241,4 +221,4 @@ availability as all-entry restore integrity or lease-cleanup proof.
 
 - [CLI client reference](../cli.md) · [V2 compatibility](../opencode-2.md)
 - [Host files and image/PDF importing](host-files.md) · [Backups](backups.md)
-- [Current release scope](../releases/1.8-1.9.md) · [Security](../../SECURITY.md)
+- [Current release scope](../releases/2.0-2.1.md) · [Security](../../SECURITY.md)

@@ -28,9 +28,9 @@ selected workspace.
 This is the opposite transfer direction from the host imports below.
 
 **Choose the consent boundary first.** Live sharing needs an initial typed
-`share` disclosure consent. On supported TUI clients, host importing is enabled
-by default: a qualifying pathname paste anywhere authorizes copying with no
-per-file prompt. The broker instead requires independent typed `attach` approval
+`share` disclosure consent (or `--acknowledge-risk`). On supported TUI clients,
+host importing is enabled by default: a qualifying pathname paste anywhere
+authorizes copying with no per-file prompt. The broker instead requires independent typed `attach` approval
 for every image. None of these modes recalls data already disclosed to history,
 copies or a model provider.
 
@@ -38,20 +38,20 @@ copies or a model provider.
 | --- | --- | --- | --- |
 | Native TUI host imports | A qualifying host pathname paste; no per-file prompt | Images/PDF, up to 8 MiB/file | A native paste; no added Enter |
 | TUI `--host-clipboard` | Saved workspace opt-in and host Ctrl+Y; no per-file prompt | PNG pixels or copied image/PDF files, up to 8 MiB/file | Native paste; you send manually |
-| Browser `web --attachments` | Explicit addon and actual browser Files | Images/PDF, up to 20 MiB/file | Native composer; you press Send |
+| Studio chat attachments (`web`) | Files you pick, drop or paste in the browser | Images/PDF/text, up to 20 MiB/file | Studio composer; you press Send |
 | Direct `attach PATH` | Typed `attach`, or explicit risk acknowledgment | One image up to 8 MiB | Queues a native message; **not a draft** |
 | `attach --broker` | Independent host approval for every image | One captured image up to 8 MiB | Expiring, session-bound, one-use tool retrieval |
-| `share PATH` | Typed disclosure consent for the path | Live file/folder reads | Read-only tools, not a container mount or per-session attachment grant |
+| `share PATH` | Typed `share`, or explicit risk acknowledgment | Live file/folder reads | Read-only tools, not a container mount or per-session attachment grant |
 
 These are different adapters, not interchangeable routes to arbitrary host
-files. Browser attachments require verified native draft behavior. Native host
-drops and clipboard accept valid **2.x** releases subject to their private-client,
-terminal and transfer contracts. The image broker verifies ClientMCP on the
+files. Studio attachments need full Studio, not `--read-only` or `--send-only`.
+Native host drops and clipboard accept valid **2.x** releases subject to their
+private-client, terminal and transfer contracts. The image broker verifies ClientMCP on the
 running owner; direct `attach PATH` requires verified native queue behavior.
-Browser batches allow eight files / 40 MiB; native TUI imports allow four paths /
-16 MiB per batch, with their own per-client limits. See the
-[browser reference](../cli.md#web--browser-interface) and the workflow sections
-below before choosing one.
+A Studio message takes up to four files / 25 MiB; native TUI imports allow four
+paths / 16 MiB per batch, with their own per-client limits. See the
+[browser workflow](clients.md#choose-a-web-session-and-add-browser-files) and the
+workflow sections below before choosing one.
 
 ## Share a file or folder for live reads
 
@@ -72,7 +72,7 @@ experimental client-MCP API. It does not expose a path to shell commands.
 Read-only and later disconnect do not undo disclosure. Hidden files and future
 additions to a shared folder are included; prefer a single file when possible.
 See [share](../cli.md#share) for confirmation, protected-path refusals, size
-limits and lifecycle details. See [current source-qualified sharing evidence](../releases/1.8-1.9.md#validation-scope)
+limits and lifecycle details. See [1.8/1.9 source-qualified sharing evidence](../releases/1.8-1.9.md#validation-scope)
 and the [earlier `5573965` record](../releases/1.7.md#reviewed-earlier-source-evidence).
 Neither automatically certifies other sources, native versions or terminals.
 
@@ -228,7 +228,10 @@ PATH, `--text`, `--send` and `--acknowledge-risk`.
 ### Conditions shared by broker and direct attachment
 
 Both require an existing ready workspace, `--session`, an exact native
-project-directory match and supported OpenCode V2 2.2.6/2.2.7/2.3.0. Observed
+project-directory match and a stable OpenCode V2 release. The broker verifies
+ClientMCP on the running owner. Direct `attach PATH` requires verified queue
+behavior: 2.2.6, 2.2.7, 2.3.0, 2.3.2, 2.4.0 and 2.4.1 are recorded as verified;
+another release must pass an isolated behavior probe or is refused. Observed
 archived or staged-revert targets refuse. Only single PNG/JPEG/GIF/WebP snapshots
 up to 8 MiB pass the sharing path/content guards. No starts, credential refresh
 or vault unlock occur; no native code or plugin relocation is required.
