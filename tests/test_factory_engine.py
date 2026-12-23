@@ -30,6 +30,9 @@ SECRETS = {
     "unrelated-env": "SYNTH-UNRELATED-ENV",
     "openai": "SYNTH-OPENAI-OAUTH",
     "copilot": "gho_SYNTHCOPILOTTOKEN",
+    "copilot-env": "gho_SYNTHCOPILOTFROMENV",
+    "gh-token": "gho_SYNTHGHCLITOKEN",
+    "github-token": "ghp_SYNTHACTIONSTOKEN",
     "zeta": "SYNTH-ZETA-STORED",
     "url": "SYNTH-URL-PASSWORD",
 }
@@ -111,6 +114,9 @@ def connection(method="key", kind="credential", name=""):
     return {"type": kind, "id": "cred_x", "label": "x", "method": method, "name": name}
 
 
+# Only COPILOT_GITHUB_TOKEN is Copilot's; the others are listed to show they
+# would still not be read.
+COPILOT_VARIABLES = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 INTEGRATIONS = [
     {"id": "alpha", "connections": [connection()]},
     {
@@ -118,7 +124,13 @@ INTEGRATIONS = [
         "connections": [connection("", "env", "ANTHROPIC_API_KEY")],
     },
     {"id": "openai", "connections": [connection("oauth")]},
-    {"id": "github-copilot", "connections": [connection("device")]},
+    {
+        "id": "github-copilot",
+        "connections": [
+            connection("device"),
+            *(connection("", "env", name) for name in COPILOT_VARIABLES),
+        ],
+    },
     {"id": "delta", "connections": [connection()]},
 ]
 
@@ -168,8 +180,8 @@ class WorkspaceServer(BaseHTTPRequestHandler):
         data = {
             "/api/model": MODELS,
             "/api/provider": PROVIDERS,
-            "/api/integration": INTEGRATIONS,
-            "/api/credential": CREDENTIALS,
+            "/api/integration": self.server.integrations,
+            "/api/credential": self.server.credentials,
         }.get(path)
         value = (
             {"version": "2.6.7", "pid": self.server.variables_pid}
@@ -193,22 +205,51 @@ def holds(value, secrets):
 class CredentialTests(unittest.TestCase):
     def setUp(self):
         # A process standing in for the workspace server's environment.
-        self.holder = subprocess.Popen(
-            ["sleep", "60"],
-            env={
-                "ANTHROPIC_API_KEY": SECRETS["anthropic"],
-                "MISTRAL_API_KEY": SECRETS["unrelated-env"],
-            },
-        )
-        self.addCleanup(self.holder.wait)
-        self.addCleanup(self.holder.kill)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), WorkspaceServer)
-        self.server.variables_pid = self.holder.pid
+        self.server.integrations = INTEGRATIONS
+        self.server.credentials = CREDENTIALS
+        self.environment(
+            ANTHROPIC_API_KEY=SECRETS["anthropic"],
+            MISTRAL_API_KEY=SECRETS["unrelated-env"],
+            COPILOT_GITHUB_TOKEN=SECRETS["copilot-env"],
+            GH_TOKEN=SECRETS["gh-token"],
+            GITHUB_TOKEN=SECRETS["github-token"],
+        )
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.port = self.server.server_address[1]
         self.workspace = factory_engine.Workspace(self.port, PASSWORD, "/project")
+
+    def environment(self, **variables):
+        """Make the server report a process with exactly these variables."""
+        holder = subprocess.Popen(["sleep", "60"], env=variables)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.server.variables_pid = holder.pid
+
+    def without_stored_copilot(self, *, inactive=False):
+        kept = [c for c in CREDENTIALS if c["integrationID"] != "github-copilot"]
+        if inactive:
+            kept += [
+                {**c, "active": False}
+                for c in CREDENTIALS
+                if c["integrationID"] == "github-copilot"
+            ]
+            self.server.integrations = INTEGRATIONS
+        else:  # stock OpenCode lists no credential connection either
+            self.server.integrations = [
+                {
+                    **item,
+                    "connections": [
+                        c for c in item["connections"] if c["type"] == "env"
+                    ],
+                }
+                if item["id"] == "github-copilot"
+                else item
+                for item in INTEGRATIONS
+            ]
+        self.server.credentials = kept
 
     def catalog(self):
         return factory_engine.Catalog(self.workspace)
@@ -253,6 +294,54 @@ class CredentialTests(unittest.TestCase):
             catalog.route("beta/m#high")[1],
             {"id": "high", "settings": {"reasoningEffort": "high"}, "body": {}},
         )
+
+    def test_a_stored_copilot_sign_in_wins_over_the_environment(self):
+        route, _ = self.catalog().route("github-copilot/sonnet")
+        self.assertEqual(route.key, SECRETS["copilot"])
+
+    def test_copilot_signs_in_from_its_own_variable(self):
+        for inactive in (False, True):
+            with self.subTest(inactive=inactive):
+                self.without_stored_copilot(inactive=inactive)
+                catalog = self.catalog()
+                listed = {i["model"]: i["supported"] for i in catalog.listing()}
+                self.assertTrue(listed["github-copilot/sonnet"])
+                route, _ = catalog.route("github-copilot/sonnet")
+                self.assertIsInstance(route, factory_relay.CopilotRoute)
+                self.assertEqual(route.key, SECRETS["copilot-env"])
+                others = {n: s for n, s in SECRETS.items() if n != "copilot-env"}
+                self.assertEqual(holds(dataclasses.asdict(route), others), [])
+                self.assertEqual(holds(self.state(catalog), SECRETS), [])
+        self.assertEqual(
+            factory_engine.read_provider_secret(
+                self.workspace,
+                "github-copilot",
+                "sonnet",
+                "github-copilot",
+                [name.encode() for name in reversed(COPILOT_VARIABLES)],
+            ),
+            ([], SECRETS["copilot-env"]),
+        )
+
+    def test_other_github_tokens_never_sign_copilot_in(self):
+        self.without_stored_copilot()
+        self.environment(
+            GH_TOKEN=SECRETS["gh-token"], GITHUB_TOKEN=SECRETS["github-token"]
+        )
+        # Listed but unset: no route. Not listed at all: not even offered.
+        for listed in (True, False):
+            if not listed:
+                self.server.integrations = [
+                    {"id": "github-copilot", "connections": []}
+                ]
+            catalog = self.catalog()
+            with self.subTest(listed=listed):
+                supported = {i["model"]: i["supported"] for i in catalog.listing()}
+                self.assertEqual(supported["github-copilot/sonnet"], listed)
+                with self.assertRaises(factory_relay.RouteError) as refused:
+                    catalog.route("github-copilot/sonnet")
+                self.assertEqual(refused.exception.code, "signin")
+                self.assertEqual(holds(str(refused.exception), SECRETS), [])
 
     def test_only_the_chosen_integration_is_returned(self):
         entries, key = factory_engine.read_provider_secret(
@@ -348,6 +437,11 @@ class CredentialTests(unittest.TestCase):
                 },
             ),
             {},
+        )
+        # The environment sign-in, through the same real engine.
+        self.without_stored_copilot()
+        self.assertEqual(
+            link.call("resolve", {"models": ["github-copilot/sonnet"]}), {}
         )
         with self.assertRaises(protocol.EngineError) as refused:
             link.call("resolve", {"models": ["openai/o"]})

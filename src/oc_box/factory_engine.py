@@ -56,6 +56,9 @@ _ROOT = ".local/state/oc-box-factory/runs"
 _PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
 _WRITERS = ("stage-apply", "stage-recover")  # they change the user's checkout
 _CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
+# The only environment variable that may sign Copilot in. GITHUB_TOKEN and
+# GH_TOKEN serve other purposes and are never read for it.
+_COPILOT_VARIABLE = "COPILOT_GITHUB_TOKEN"
 # Variant fields that select reasoning behaviour; nothing else is copied.
 _VARIANT_SETTINGS = (
     "reasoningEffort",
@@ -230,8 +233,10 @@ def read_provider_secret(workspace, provider, ident, integration, variables):
 
     It follows OpenCode's order: the active stored sign-in of ``integration``,
     else the model's configured key, else one of ``variables`` in the workspace
-    server's environment. Every other secret is dropped before it returns, and
-    nothing is logged or raised. Returns ``(stored entries, key or None)``.
+    server's environment. For GitHub Copilot a configured key is no sign-in and
+    the only variable is ``COPILOT_GITHUB_TOKEN``. Every other secret is dropped
+    before it returns, and nothing is logged or raised. Returns ``(stored
+    entries, key or None)``.
     """
     entries = [
         item
@@ -240,11 +245,17 @@ def read_provider_secret(workspace, provider, ident, integration, variables):
     ]
     if entries:
         return entries, None
-    for item in _items(workspace.get("/api/model", location=True).get("data")):
-        if item.get("providerID") == provider and item.get("id") == ident:
-            settings = item.get("settings")
-            if isinstance(settings, dict) and isinstance(settings.get("apiKey"), str):
-                return [], settings["apiKey"]
+    if provider == factory_relay.COPILOT:
+        wanted = _COPILOT_VARIABLE.encode()
+        variables = [name for name in variables if name == wanted]
+    else:
+        for item in _items(workspace.get("/api/model", location=True).get("data")):
+            if item.get("providerID") == provider and item.get("id") == ident:
+                settings = item.get("settings")
+                if isinstance(settings, dict) and isinstance(
+                    settings.get("apiKey"), str
+                ):
+                    return [], settings["apiKey"]
     if variables:
         # Environment keys are in no reply: read the named one from the server.
         found = {}
@@ -315,8 +326,12 @@ class Catalog:
         _, connections = self._connections(provider)
         stored = [c for c in connections if c["type"] == "credential"]
         if provider == factory_relay.COPILOT:
+            signed_in = bool(stored) or any(
+                c["type"] == "env" and c["name"] == _COPILOT_VARIABLE
+                for c in connections
+            )
             return (
-                bool(stored)
+                signed_in
                 and entry.get("package") in factory_relay._COPILOT_APIS
                 and entry["id"] != "auto"
             )
@@ -329,6 +344,20 @@ class Catalog:
         if stored:
             return any(c["method"] == "key" for c in stored)
         return entry["configured"] or any(c["type"] == "env" for c in connections)
+
+    def _refusal(self, entry):
+        """Why ``supported`` says no, as a route error code."""
+        provider, package = entry["providerID"], entry.get("package")
+        if provider == factory_relay.COPILOT:
+            if entry["id"] == "auto":
+                return "auto"
+            return "signin" if package in factory_relay._COPILOT_APIS else "model"
+        _, connections = self._connections(provider)
+        if provider in factory_relay.OAUTH_PROVIDERS or any(
+            c["type"] == "credential" and c["method"] != "key" for c in connections
+        ):
+            return "oauth"
+        return "credential" if package in _PACKAGES else "route"
 
     def route(self, ref):
         """``(route, variant entry or None)`` for ``provider/model[#variant]``."""
@@ -347,14 +376,7 @@ class Catalog:
             if chosen is None:
                 raise factory_relay.RouteError("model")
         if not self.supported(entry):
-            _, connections = self._connections(provider)
-            if provider in factory_relay.OAUTH_PROVIDERS or any(
-                c["type"] == "credential" and c["method"] != "key" for c in connections
-            ):
-                raise factory_relay.RouteError("oauth")
-            raise factory_relay.RouteError(
-                "route" if entry.get("package") not in _PACKAGES else "credential"
-            )
+            raise factory_relay.RouteError(self._refusal(entry))
         integration, connections = self._connections(provider)
         entries, key = read_provider_secret(
             self._workspace,
@@ -365,6 +387,14 @@ class Catalog:
         )
         try:
             if provider == factory_relay.COPILOT:
+                if key:  # from the environment, as the credential the route takes
+                    entries = [
+                        {
+                            "integrationID": factory_relay.COPILOT,
+                            "active": True,
+                            "value": {"type": "key", "key": key},
+                        }
+                    ]
                 route = factory_relay.CopilotRoute.from_native(ident, [entry], entries)
             else:
                 if entries:

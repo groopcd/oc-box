@@ -386,9 +386,10 @@ def start_workspace_server(work, project, model_port):
 
 def connect_keys(config, project):
     query = urlencode({"location[directory]": str(project)})
-    for _ in range(60):
+    for _ in range(120):  # until the configured providers are loaded
         _, listing = api(config, "GET", f"/api/model?{query}")
-        if listing and listing["data"]:
+        loaded = {m["providerID"] for m in (listing or {}).get("data") or []}
+        if {"fake", "openai", "groq"} <= loaded:
             break
         time.sleep(0.5)
     for integration, key in (("fake", CHOSEN), ("openai", OTHERS[0])):
