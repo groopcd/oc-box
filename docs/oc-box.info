@@ -2404,7 +2404,9 @@ open.  Apply refuses and leaves your files unchanged when:
 Edits to other files are fine.  A replaced file keeps its access control
 lists and ordinary extended attributes, and apply refuses rather than
 lose access rules.  It gets the system's default security label: a
-custom SELinux label on it is not kept.
+custom SELinux label, or an IMA or EVM signature, on it is not kept.
+Apply refuses a file with any other ‘security.’ attribute, such as Samba
+or Smack access rules or file capabilities.
 
 If an apply was interrupted, ‘show’ offers ‘recover RUN_ID’.  It puts
 your original files back, or confirms that the apply had finished.
@@ -7530,20 +7532,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options237795
-Node: Lifecycle and persistence337222
-Node: Distribution images339641
-Node: Sessions and recovery345297
-Node: Devices and host permissions351983
-Node: Resource reports354340
-Node: Configuration and environment356680
-Node: Files368955
-Node: Exit status379865
-Node: Examples381273
-Node: Troubleshooting383441
-Node: Installation and manuals396108
-Node: Authors and license406692
-Node: See also407299
+Node: Options237945
+Node: Lifecycle and persistence337372
+Node: Distribution images339791
+Node: Sessions and recovery345447
+Node: Devices and host permissions352133
+Node: Resource reports354490
+Node: Configuration and environment356830
+Node: Files369105
+Node: Exit status380015
+Node: Examples381423
+Node: Troubleshooting383591
+Node: Installation and manuals396258
+Node: Authors and license406842
+Node: See also407449
 
 End Tag Table
 

@@ -472,9 +472,10 @@ class ApplyTests(CheckoutFixture):
 
 
 @contextlib.contextmanager
-def enforcing(*written_on_host):
+def enforcing(*written_on_host, also=()):
     """As on an SELinux host: a file written there carries a label that the
-    container may read but not set. Yields the refused attempts."""
+    container may read but not set, and the ``also`` attributes. Yields the
+    refused attempts."""
     real = {
         name: getattr(os, name)
         for name in ("listxattr", "getxattr", "setxattr", "removexattr")
@@ -483,9 +484,12 @@ def enforcing(*written_on_host):
     refused = []
 
     def listxattr(target, *args):
-        return sorted({*real["listxattr"](target, *args), "security.selinux"})
+        extra = also if os.stat(target).st_ino in hosts else ()
+        return sorted({*real["listxattr"](target, *args), "security.selinux", *extra})
 
     def getxattr(target, name, *args):
+        if name in also:
+            return b"rules"
         if name != "security.selinux":
             return real["getxattr"](target, name, *args)
         user = b"unconfined_u" if os.stat(target).st_ino in hosts else b"system_u"
@@ -530,6 +534,18 @@ class SecurityLabelTests(CheckoutFixture):
         self.assertEqual(refused, [])
         self.assertEqual(path.read_bytes(), b"value = 2\n")
         self.assertEqual(os.getxattr(path, "user.note"), b"keep")
+
+    def test_only_labels_the_kernel_remakes_may_be_lost(self):
+        path = self.rewrite_as_an_editor_does("app.py")
+        payload = self.payload(("app.py", b"value = 2\n"))
+        for name in ("security.NTACL", "security.SMACK64", "security.capability"):
+            with self.subTest(name=name), enforcing(path, also=[name]) as refused:
+                self.assert_refused("attributes", payload, ["app.py"])
+                self.assertEqual(refused, [])
+                self.assert_no_leftovers()
+        with enforcing(path, also=["security.ima", "security.evm"]) as refused:
+            self.assertEqual(self.apply(payload)["state"], "applied")
+        self.assertEqual(refused, [])
 
     def test_every_other_attribute_is_still_kept_or_nothing_is_written(self):
         path = self.rewrite_as_an_editor_does("app.py")
