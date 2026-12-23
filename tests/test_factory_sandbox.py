@@ -163,6 +163,26 @@ class PolicyTests(unittest.TestCase):
             found[os.readlink(f"/proc/self/fd/{descriptor}")] = descriptor
         return set(found)
 
+    def test_account_copies_hold_only_what_anyone_may_read(self):
+        etc = Path(self.directory("etc"))
+        for name, mode in (("public", 0o644), ("private", 0o640)):
+            (etc / name).write_bytes(b"root:x:0:0::/root:/bin/sh\n")
+            (etc / name).chmod(mode)
+        (etc / "link").symlink_to("private")  # judged by the file it leads to
+        entry = b"agent:x"
+        self.assertEqual(
+            sandbox._account_copy(str(etc / "public"), entry),
+            b"agent:x\nroot:x:0:0::/root:/bin/sh\n",
+        )
+        for name in ("private", "link"):
+            copy = sandbox._account_copy(str(etc / name), entry)
+            self.assertEqual(copy, b"agent:x\n")
+        (_, user), group = sandbox._accounts(4242, "/home/u/a")
+        self.assertTrue(user.startswith(b"agent:x:1000:4242:Factory agent:/home/u/a:/"))
+        self.assertEqual(group, ("/etc/group", b"agent:x:4242:"))
+        # A path that would break the format does not get into it.
+        self.assertIn(b":/:/", sandbox._accounts(1, "/odd:home")[0][1])
+
     def test_only_files_anyone_may_read_get_a_rule(self):
         etc = Path(self.directory("etc"))
         os.chmod(etc, 0o755)
@@ -460,7 +480,8 @@ def namespaces():
 
 project, secret, pid = spec["project"], spec["secret"], spec["pid"]
 attempt("read_project", lambda: read(project + "/.env"))
-attempt("list_project", lambda: os.listdir(project)[0])
+# The hidden checkout may be an empty folder; seeing any entry would be a leak.
+attempt("list_project", lambda: os.listdir(project) or os.stat(project + "/.env"))
 attempt("write_project", lambda: write(project + "/.env"))
 attempt("chmod_project", lambda: os.chmod(project + "/.env", 0o777))
 attempt("read_home", lambda: read(secret))
@@ -961,6 +982,83 @@ class KernelSandboxTests(unittest.TestCase):
         # /proc still numbers processes as outside: tools that look up their own
         # or a child's ID there (ps, pkill, psutil) do not work in the sandbox.
         self.assertEqual(output.decode().split(), ["143", "-15", "unknown", "False"])
+
+    def test_links_into_the_checkout_find_nothing_there(self):
+        (self.project / "sub").mkdir()
+        for name in ("app.py", "sub/data"):
+            (self.project / name).write_text("SYNTHETIC-ORIGINAL")
+        for name, target in (
+            ("to_file", self.project / "app.py"),
+            ("to_sub", self.project / "sub"),
+            ("to_root", self.project),
+        ):
+            (self.agent_dir / name).symlink_to(target)
+        script = (
+            "import json, os\n"
+            "def attempt(call):\n"
+            "    try: return call()\n"
+            "    except OSError as error: return type(error).__name__\n"
+            "def walk():  # what test collectors do with every entry\n"
+            "    return sorted(e.name for e in os.scandir('.')"
+            " if e.is_symlink() and not e.is_file())\n"
+            "print(json.dumps({\n"
+            "    'walk': attempt(walk),\n"
+            "    'file': attempt(lambda: open('to_file').read()),\n"
+            "    'sub': attempt(lambda: open('to_sub/data').read()),\n"
+            "    'root': attempt(lambda: os.listdir('to_root')),\n"
+            "    'write': attempt(lambda: open('to_root/new', 'w').close()),\n"
+            "}))\n"
+        )
+        process = self.launch(self.spec(["/usr/bin/python3", "-I", "-c", script]))
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        self.assertNotIn(b"SYNTHETIC-ORIGINAL", output)
+        seen = json.loads(output)
+        self.assertEqual(seen["walk"], ["to_file", "to_root", "to_sub"])
+        self.assertEqual(
+            (seen["file"], seen["sub"]), ("FileNotFoundError", "FileNotFoundError")
+        )
+        # Outside the home the hidden checkout is an empty folder, inside it is gone.
+        hidden = [] if not sandbox.inside(str(self.project), HOME) else None
+        self.assertEqual(seen["root"], "FileNotFoundError" if hidden is None else [])
+        self.assertIsNotNone(seen["write"])
+        self.assertEqual(
+            sorted(os.listdir(self.project)),
+            [".env", "app.py", "sub"],
+            "nothing was added",
+        )
+
+    def test_the_sandbox_user_and_group_have_names(self):
+        before = Path("/etc/passwd").read_bytes(), Path("/etc/group").read_bytes()
+        script = (
+            "import grp, json, os, pwd, subprocess\n"
+            "def run(*argv):\n"
+            "    return subprocess.run(argv, capture_output=True, text=True).stdout\n"
+            "def attempt(call):\n"
+            "    try: return call()\n"
+            "    except OSError as error: return type(error).__name__\n"
+            "user = pwd.getpwuid(os.getuid())\n"
+            "print(json.dumps({\n"
+            "    'user': [user.pw_name, user.pw_dir, user.pw_gid == os.getgid()],\n"
+            "    'group': grp.getgrgid(os.getgid()).gr_name,\n"
+            "    'root': pwd.getpwnam('root').pw_uid,\n"
+            "    'id': [run('id', '-un'), run('id', '-gn')],\n"
+            "    'append': attempt(lambda: open('/etc/passwd', 'a').close()),\n"
+            "    'shadow': attempt(lambda: open('/etc/shadow').read()),\n"
+            "}))\n"
+        )
+        process = self.launch(self.spec(["/usr/bin/python3", "-I", "-c", script]))
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        seen = json.loads(output)
+        self.assertEqual(seen["user"], ["agent", str(self.agent_dir), True])
+        self.assertEqual((seen["group"], seen["root"]), ("agent", 0))
+        self.assertEqual(seen["id"], ["agent\n", "agent\n"])
+        self.assertIsNotNone(seen["append"])  # the copy cannot be changed
+        self.assertIn(seen["shadow"], ("PermissionError", "FileNotFoundError", ""))
+        self.assertEqual(
+            (Path("/etc/passwd").read_bytes(), Path("/etc/group").read_bytes()), before
+        )
 
     def test_private_files_arriving_during_a_run_stay_unreadable(self):
         folders = []
