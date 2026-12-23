@@ -2367,8 +2367,14 @@ command.
 The run list and a run's screen keep themselves current: about every two
 seconds, while nothing is typed, they are read again and drawn anew if
 something changed.  A screen that asks for a code, a ‘yes’ or an answer
-is never redrawn.  The menu closes ten minutes after it opens, and these
-screens say when.
+is never redrawn.
+
+The menu closes after ten minutes without input; its own redraws are not
+input.  When it ends that way, or because the workspace or OpenCode is
+stopping, it cannot read what you typed or it fails, it says why and
+stays: what you type is discarded, and an Enter on an empty line after a
+short pause returns you to OpenCode.  While the workspace is stopping it
+waits at most 15 seconds.
 
 A new goal asks for a model in two steps: the model, listed once, and
 then its variant if it has any, where Enter takes the model's default.
@@ -2793,11 +2799,11 @@ orchestrator runs; choose the review and implementation workflows from
 there to list, inspect or cancel their runs, pause or resume the queue,
 and start a review or a Python implementation after you confirm its
 inputs.  Choose a run by its list number or ID. The menu closes after
-ten minutes.  If the menu had to start a coordinator, its window asks it
-to exit when OpenCode exits: unfinished reviews and implementations are
-then interrupted and unapproved patches are discarded.  See ‘factory —
-closing, quitting and stopping’ for a coordinator that stays for
-orchestrator runs.
+ten minutes without input.  If the menu had to start a coordinator, its
+window asks it to exit when OpenCode exits: unfinished reviews and
+implementations are then interrupted and unapproved patches are
+discarded.  See ‘factory — closing, quitting and stopping’ for a
+coordinator that stays for orchestrator runs.
 
 For model-assisted requests from an ordinary OpenCode session, authorize
 a temporary Client MCP bridge from the host.  A bridge without commits
@@ -7591,20 +7597,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6916
 Node: Commands12896
-Node: Options239716
-Node: Lifecycle and persistence340450
-Node: Distribution images342869
-Node: Sessions and recovery348525
-Node: Devices and host permissions355211
-Node: Resource reports357568
-Node: Configuration and environment359908
-Node: Files372183
-Node: Exit status383093
-Node: Examples384501
-Node: Troubleshooting386669
-Node: Installation and manuals399336
-Node: Authors and license409920
-Node: See also410527
+Node: Options240043
+Node: Lifecycle and persistence340777
+Node: Distribution images343196
+Node: Sessions and recovery348852
+Node: Devices and host permissions355538
+Node: Resource reports357895
+Node: Configuration and environment360235
+Node: Files372510
+Node: Exit status383420
+Node: Examples384828
+Node: Troubleshooting386996
+Node: Installation and manuals399663
+Node: Authors and license410247
+Node: See also410854
 
 End Tag Table
 
