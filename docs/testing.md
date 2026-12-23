@@ -813,8 +813,11 @@ browser smoke uses a fake coordinator; the second uses the real one with the sam
 stand-ins. Repeat both with `--browser firefox`. None of them is rootless-Podman
 acceptance.
 
-Recorded results, each for the source named. `c9d658d` is the last source
-change; later commits on top of it change documentation only.
+Recorded results, each for the source named. After `c9d658d` the only source
+change holds back Studio's older-workflows section until the orchestrator view is
+drawn, so that a press is not lost to a moving layout. It was checked with the
+Studio browser smokes in Firefox and Chromium and the web module tests
+(`2bf42c6`).
 
 - **Full suite, `c9d658d`:** 7,562 tests. The only 13 failures are environment
   failures that the published source also has (child processes cannot run the
