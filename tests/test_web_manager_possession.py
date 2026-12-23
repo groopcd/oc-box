@@ -20,7 +20,7 @@ from oc_box import workspace_control, workspace_service as service
 from oc_box.web_guest_worker_drain import DrainReview
 from oc_box.web_manager_stock_session import selected_session
 from test_web_manager_ingress import wire
-from test_web_studio_guest_owner import GuestOwnerFixture
+from guest_owner_fixture import GuestOwnerFixture
 
 
 _CODE = "Z" * 22

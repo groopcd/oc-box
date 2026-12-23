@@ -39,7 +39,7 @@ from oc_box.web_guest_worker_drain import DrainReview
 from oc_box.web_studio_guest_prepared_profile import NativeSendReview
 from test_web_manager_ingress import wire
 from test_web_manager_possession import form
-from test_web_studio_guest_owner import GuestOwnerFixture, _PID
+from guest_owner_fixture import GuestOwnerFixture, _PID
 
 
 _CODE = "Z" * 22

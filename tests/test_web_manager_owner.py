@@ -21,7 +21,7 @@ from oc_box import web_manager_reservations as ports
 from oc_box import web_studio_guest_owner as guest
 from oc_box import workspace_control, workspace_service as service
 from oc_box.web_guest_worker_drain import DrainReview
-from test_web_studio_guest_owner import GuestOwnerFixture
+from guest_owner_fixture import GuestOwnerFixture
 
 
 class OwnerObserverTests(GuestOwnerFixture, unittest.TestCase):

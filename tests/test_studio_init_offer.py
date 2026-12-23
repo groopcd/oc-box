@@ -1,6 +1,7 @@
 """Check the ordinary-start Web Studio offer without opening user state."""
 
 from contextlib import ExitStack, nullcontext
+import os
 from pathlib import Path
 import termios
 from tempfile import TemporaryDirectory
@@ -12,6 +13,7 @@ from unittest.mock import patch
 from oc_box import oc_box as box
 from oc_box import studio_init_offer as offer
 from oc_box import web_manager_foreground, workspace_control
+from oc_box import web_studio_guest_resident_producer as producer
 
 
 class _Terminal:
@@ -28,6 +30,50 @@ class _Terminal:
 
     def line(self, *, deadline, cancelled):
         return None if cancelled() else next(self.answers)
+
+
+class PinnedEngineTests(unittest.TestCase):
+    """The offer runs Podman only through the executable it opened and checked."""
+
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix="oc-box-engine-")
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name).resolve()
+        self.podman = self.directory / "podman"
+        self.environment = {"PATH": str(self.directory)}
+        self.install(b"\x7fELF synthetic engine")
+
+    def install(self, content, mode=0o755):
+        self.podman.write_bytes(content)
+        self.podman.chmod(mode)
+
+    def test_prefix_names_the_pinned_file_only_while_it_is_held(self):
+        with producer._pin_engine(self.environment) as engine:
+            executable, remote = engine()
+            self.assertEqual(remote, "--remote=false")
+            self.assertRegex(executable, rf"^/proc/{os.getpid()}/fd/[0-9]+$")
+            self.assertEqual(Path(executable).read_bytes(), self.podman.read_bytes())
+            self.assertEqual(engine.environment, tuple(self.environment.items()))
+        with self.assertRaises(ValueError):
+            engine()
+
+    def test_rewritten_engine_is_refused(self):
+        with producer._pin_engine(self.environment) as engine:
+            self.install(b"\x7fELF another engine")
+            with self.assertRaises(ValueError):
+                engine()
+
+    def test_scripts_and_unsafe_modes_are_refused(self):
+        for content, mode in (
+            (b"#!/bin/sh\n", 0o755),
+            (b"\x7fELF", 0o775),
+            (b"\x7fELF", 0o644),
+        ):
+            with self.subTest(content=content, mode=oct(mode)):
+                self.install(content, mode)
+                with self.assertRaises(ValueError):
+                    with producer._pin_engine(self.environment):
+                        self.fail("an unsafe engine was pinned")
 
 
 class StudioInitOfferTests(unittest.TestCase):

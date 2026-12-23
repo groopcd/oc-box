@@ -6,13 +6,11 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import select
 import shutil
 import socket
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -31,11 +29,15 @@ from oc_box import web_studio_guest_resident_carrier as resident_carrier
 from oc_box import web_studio_guest_resident_producer as resident
 from oc_box import workspace_control, workspace_service as service
 
-from smoke_web_named_native import _CONTAINER, fixture_inspect
+from guest_owner_fixture import (
+    _ENDPOINT,
+    _PID,
+    GuestOwnerFixture,
+    frame,
+    wire,
+)
+from smoke_web_named_native import _CONTAINER
 
-
-_ENDPOINT = "http://127.0.0.1:22001"
-_PID = 341
 
 # Change only local fixture inputs and the native HTTP oracle. The loader
 # still calls the same supervisor and executes the sealed ELF itself.
@@ -112,18 +114,6 @@ for name, path in {
 os.write(1, b'{"url":"http://127.0.0.1:22001"}\\n')
 raise SystemExit(0 if not os.read(0, 1) else 9)
 """
-
-
-def frame():
-    return {
-        "protocol": worker.GUEST_OWNER_PROTOCOL,
-        "endpoint": {"url": _ENDPOINT, "password": "a" * 42 + "A"},
-        "native": {"version": "2.4.1", "pid": _PID, "urls": [_ENDPOINT]},
-    }
-
-
-def wire(row=None):
-    return json.dumps(frame() if row is None else row).encode("ascii") + b"\n"
 
 
 class GuestWorkerTests(unittest.TestCase):
@@ -220,55 +210,6 @@ class GuestWorkerTests(unittest.TestCase):
         ):
             with self.subTest(length=len(bad)), self.assertRaises(ValueError):
                 guest._ready_frame(bad)
-
-
-def set_up_guest_owner(test, stack):
-    root = Path(stack.enter_context(TemporaryDirectory(prefix="ocb-guest-owner-")))
-    project = root / "project"
-    project.mkdir(mode=0o700)
-    stack.enter_context(
-        patch.dict(
-            os.environ,
-            {
-                "OC_BOX_STATE_HOME": str(root / "state"),
-                "XDG_RUNTIME_DIR": str(root),
-                "OC_BOX_CONTAINER": "0",
-            },
-        )
-    )
-    stack.enter_context(patch.object(guest, "_regular_host", return_value=True))
-    test.path, test.data = box.create_workspace(project, "tumbleweed")
-    test.data.update(ready=True, opencode_version="2.4.1")
-    box.atomic_json(test.path, test.data)
-    test.podman = stack.enter_context(
-        patch.object(box, "podman", side_effect=fixture_inspect(test.data))
-    )
-    test.token = workspace_control.capture(test.path)
-    test.owner = service.Owner(box, test.path, test.data, guest_stop_token=test.token)
-
-
-class GuestOwnerFixture:
-    def setUp(self):
-        stack = contextlib.ExitStack()
-        self.addCleanup(stack.close)
-        set_up_guest_owner(self, stack)
-
-    def seal(self, stack, *, endpoint=_ENDPOINT, child=None):
-        stack.enter_context(box.workspace_lock(self.path))
-        proof = self.owner._guest_proof = guest.GuestOwnerProof(self.owner, self.token)
-        self.assertEqual(proof.pinned_data()["container"], _CONTAINER)
-        with workspace_control.admission(self.path):
-            proof.before_spawn()
-        if child is None:
-            child = Mock()
-            child.poll.return_value = None
-        self.owner.child = child
-        ready = frame()
-        ready["endpoint"]["url"] = endpoint
-        ready["native"]["urls"] = [endpoint]
-        self.owner.connection = proof.seal(wire(ready))
-        self.owner.publish(None)
-        return proof
 
 
 class ResidentOwnerProducerTests(GuestOwnerFixture, unittest.TestCase):

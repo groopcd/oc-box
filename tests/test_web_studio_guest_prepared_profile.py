@@ -57,7 +57,7 @@ from oc_box import web_studio_guest_resident_producer as producer
 from smoke_web_named_native import _CONTAINER, fixture_inspect
 from test_web_manager_ingress import wire as browser_wire
 from test_web_manager_possession import form
-from test_web_studio_guest_owner import frame, set_up_guest_owner
+from guest_owner_fixture import frame, set_up_guest_owner
 
 
 _PAIR_CODE = "Z" * 22

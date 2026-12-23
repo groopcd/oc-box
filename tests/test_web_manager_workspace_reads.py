@@ -30,7 +30,7 @@ from oc_box import workspace_control
 from oc_box import workspace_preferences as preferences
 from test_web_manager_ingress import wire
 from test_web_manager_possession import form
-from test_web_studio_guest_owner import GuestOwnerFixture
+from guest_owner_fixture import GuestOwnerFixture
 
 
 class WorkspaceReadTests(GuestOwnerFixture, unittest.TestCase):

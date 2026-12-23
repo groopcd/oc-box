@@ -17,7 +17,7 @@ from oc_box import web_studio_guest as guest
 from oc_box import web_studio_guest_binding as binding
 from oc_box import web_studio_guest_ingress as ingress
 from oc_box import workspace_control, workspace_service as service
-from test_web_studio_guest_owner import GuestOwnerFixture
+from guest_owner_fixture import GuestOwnerFixture
 
 
 class ManagerOwnerAdmissionTests(GuestOwnerFixture, unittest.TestCase):

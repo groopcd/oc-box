@@ -15,7 +15,7 @@ from oc_box import web_manager_stock_session as stock_session
 from oc_box import web_native_pair as native
 from oc_box import workspace_control
 from oc_box.web_guest_worker_drain import DrainReview
-from test_web_studio_guest_owner import GuestOwnerFixture
+from guest_owner_fixture import GuestOwnerFixture
 
 
 _VALUE = bytes(range(32))
