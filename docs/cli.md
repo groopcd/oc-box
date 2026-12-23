@@ -2106,9 +2106,12 @@ starts nothing new while running turns finish, and `resume-run` continues.
 
 A builder that fails, reaches a limit, or reports a blocker without changing
 anything fails the whole run. A plan or review that cannot be read is asked for
-once more, saying what was wrong, within the same limits. A reviewer whose reply
-still cannot be read, or that fails or reaches a limit, counts as a missing
-review, which blocks apply; a review is not repeated otherwise. Time limits count
+once more, saying what was wrong, within the same limits. Asking again never takes
+an objection back: if the first reply asked for changes or listed findings, the
+review requests changes, and a second reply can approve only if the first one
+already plainly did. A reviewer whose reply still cannot be read, or that fails or
+reaches a limit, counts as a missing review, which blocks apply; a review is not
+repeated otherwise. Time limits count
 while an agent works, not while it waits for your answer: 15 minutes for the
 planner and each reviewer, 45 for a builder or the resolver, and 15 for each
 installation or check command.
@@ -2955,7 +2958,9 @@ history. It does not read Podman output or native OpenCode logfiles.
 When a Factory sandbox or agent server fails, the journal gets a `factory.failed`
 line that names only the step and an errno, signal or fixed word, such as
 `step=server-start cause=SIGABRT`. Include these lines when you report a problem.
-They are kept beside the activity files and are not sent to journald.
+They are kept beside the activity files and are not sent to journald. A failure
+that keeps repeating is written only a few times an hour, and these lines take at
+most a quarter of what `oc-box logs` shows while there is other activity.
 
 Use `oc-box logs --tail` for the preparation view: container creation and
 image pulls, baseline packages, runtime tools, the matching OpenCode CLI, and

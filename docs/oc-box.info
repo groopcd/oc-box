@@ -2348,12 +2348,15 @@ results.
 A builder that fails, reaches a limit, or reports a blocker without
 changing anything fails the whole run.  A plan or review that cannot be
 read is asked for once more, saying what was wrong, within the same
-limits.  A reviewer whose reply still cannot be read, or that fails or
-reaches a limit, counts as a missing review, which blocks apply; a
-review is not repeated otherwise.  Time limits count while an agent
-works, not while it waits for your answer: 15 minutes for the planner
-and each reviewer, 45 for a builder or the resolver, and 15 for each
-installation or check command.
+limits.  Asking again never takes an objection back: if the first reply
+asked for changes or listed findings, the review requests changes, and a
+second reply can approve only if the first one already plainly did.  A
+reviewer whose reply still cannot be read, or that fails or reaches a
+limit, counts as a missing review, which blocks apply; a review is not
+repeated otherwise.  Time limits count while an agent works, not while
+it waits for your answer: 15 minutes for the planner and each reviewer,
+45 for a builder or the resolver, and 15 for each installation or check
+command.
 
 4.21 factory — checks, reviews and apply
 ========================================
@@ -3272,7 +3275,9 @@ When a Factory sandbox or agent server fails, the journal gets a
 ‘factory.failed’ line that names only the step and an errno, signal or
 fixed word, such as ‘step=server-start cause=SIGABRT’.  Include these
 lines when you report a problem.  They are kept beside the activity
-files and are not sent to journald.
+files and are not sent to journald.  A failure that keeps repeating is
+written only a few times an hour, and these lines take at most a quarter
+of what ‘oc-box logs’ shows while there is other activity.
 
 Use ‘oc-box logs --tail’ for the preparation view: container creation
 and image pulls, baseline packages, runtime tools, the matching OpenCode
@@ -7522,20 +7527,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options237192
-Node: Lifecycle and persistence336619
-Node: Distribution images339038
-Node: Sessions and recovery344694
-Node: Devices and host permissions351380
-Node: Resource reports353737
-Node: Configuration and environment356077
-Node: Files368352
-Node: Exit status379262
-Node: Examples380670
-Node: Troubleshooting382838
-Node: Installation and manuals395505
-Node: Authors and license406089
-Node: See also406696
+Node: Options237568
+Node: Lifecycle and persistence336995
+Node: Distribution images339414
+Node: Sessions and recovery345070
+Node: Devices and host permissions351756
+Node: Resource reports354113
+Node: Configuration and environment356453
+Node: Files368728
+Node: Exit status379638
+Node: Examples381046
+Node: Troubleshooting383214
+Node: Installation and manuals395881
+Node: Authors and license406465
+Node: See also407072
 
 End Tag Table
 

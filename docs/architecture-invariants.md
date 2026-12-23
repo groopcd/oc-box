@@ -216,6 +216,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   codes and metric names use closed sets; metric values are bounded integers.
   `factory.failed` rows carry only a closed-set step and cause, live in their own
   ring so that older launchers never meet them, and are read with the activity.
+  They must not crowd it out: the coordinator writes only so many an hour, and a
+  read gives them at most a quarter while there is other activity (`newest`). A
+  follower reads `sliding` windows, which drop only their oldest rows.
   Never journal raw argv, errors, env, stdout/stderr, prompts, transcripts,
   pairing links, authentication, clipboard data, or other free-form text.
 - `logs --tail` reads an independent private preparation ring beneath the
@@ -447,6 +450,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A review names what it judged by `_change_set(head)`, which does not look
     like a commit. A plan or review that cannot be read is asked for once more in
     the same session; parsing stays strict, and unreadable never means approval.
+    The retry never takes an objection back: after an unreadable first reply an
+    approval counts only if that reply plainly approved and held no objection or
+    findings (`_settle_review`).
   - Never resend after an unconfirmed prompt, reply or apply; only the user's
     answer to that question repeats a reply. A turn is over only when every sent
     prompt was seen, no input waits and nothing is pending.
@@ -500,7 +506,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
   - A reload fails a `ready` run, which lets its results be removed, only on
-    `artifact` or another head. Any other error is retried.
+    `artifact` or another head. Any other error is retried, each time later, up
+    to an hour apart; a waiting screen brings the next try forward a little.
 - **Factory screens approve only what was shown (`tui_orch.py`,
   `factory_terminal_orch.py`, `web_manager_orch_panels.mjs`):** Untrusted text
   is drawn as text, never markup or control sequences, and cannot start a menu

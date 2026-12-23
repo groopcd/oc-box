@@ -111,6 +111,30 @@ class ActivityLogTests(ActivityJournalFixture):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(path.stat().st_nlink, 1)
 
+    def test_factory_failures_leave_room_for_other_activity(self):
+        def events(**options):
+            found = journal.read_events(self.root, **options)
+            return [record["event"].partition(".")[0] for record in found]
+
+        for _ in range(6):
+            self.seed()
+        for _ in range(40):
+            self.assertTrue(
+                journal.record_event(
+                    "factory.failed", root=self.root, step="exec", cause="ENOENT"
+                )
+            )
+        self.assertEqual(events(limit=8), ["command"] * 6 + ["factory"] * 2)
+        # With little else to show they fill the rest, and one is always room.
+        self.assertEqual(events(limit=40), ["command"] * 6 + ["factory"] * 34)
+        self.assertEqual(events(limit=1), ["factory"])
+        # A follower's window only slides; what it first shows is trimmed.
+        self.assertEqual(events(limit=8, sliding=True), ["factory"] * 8)
+        window = journal.read_events(self.root, sliding=True)
+        self.assertEqual(
+            journal.newest(window, 8), journal.read_events(self.root, limit=8)
+        )
+
     def test_factory_failures_have_their_own_ring_and_show_with_activity(self):
         self.seed()
         fields = {"workspace": "a" * 32, "step": "walk", "cause": "ENOENT"}
