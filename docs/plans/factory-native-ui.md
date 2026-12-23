@@ -2,9 +2,10 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 23 December 2026: phase 1 (design and prototype) and phase 2 (host
-channel) are done, on `v2.1.338.dev0` with `fix/factory-first-run` (`83616c3`)
-merged. Nothing here is released. The channel is off by default, and the
+Status, 23 December 2026: phase 1 (design and prototype) is done. Phase 2 (host
+channel) is built but **has not passed on a real host**, and phase 3 does not
+start until it has. Both are on `v2.1.338.dev0` with `fix/factory-first-run`
+(`83616c3`) merged. Nothing here is released. The channel is off by default, and the
 prototype screens still use fake data.
 
 ## Decided
@@ -12,9 +13,10 @@ prototype screens still use fake data.
 1. A host-drawn confirmation for **apply only**. Plan approvals and permission
    answers given inside OpenCode **can be forged by programs in the container**,
    and that is accepted.
-2. Before apply the user must have seen the result summary, the flagged files
-   and the reviewers' objections; not the whole diff. "Flagged files" is read
-   here as their diffs, the stricter meaning; the line menu shows their list.
+2. Before apply the user must have seen the result summary, **the changes to
+   the flagged files (their diffs)** and the reviewers' objections; not the whole
+   diff. Confirmed: a list of the flagged files, which is what the line menu
+   shows, is not enough.
 3. Once the native screen works, the old line menu is **removed**, not kept as a
    fallback. See [Removing the line menu](#removing-the-line-menu).
 4. The layout of the prototype captures is accepted as a first version.
@@ -227,7 +229,7 @@ Effort is size of new code.
 
 | Phase | Milestone | Files | Effort | Done when |
 | --- | --- | --- | --- | --- |
-| 2 Channel (**done**) | A request reaches the coordinator and returns | `factory_ui_gateway.py`, `factory_ui_channel.py`, `factory_ui_relay.py`; hooks in `workspace_service.py`, `oc_box.py` | M | Hostile-input tests; live round trip. **Not met:** the same from a host through real `podman exec` failed once, cause unknown |
+| 2 Channel (**built, host run pending**) | A request reaches the coordinator and returns | `factory_ui_gateway.py`, `factory_ui_channel.py`, `factory_ui_relay.py`; hooks in `workspace_service.py`, `oc_box.py` | M | Hostile-input tests; live round trip. **Not met:** the same from a host through real `podman exec` failed once, cause unknown |
 | 3 Read screens | Run list, run, transcript, plan, diff, models on real data | new `factory_tui.tsx`, `factory_tui_rules.mjs`; `ui_state.py` packaging, `ui_state_tui.js` | M, ~700 | Node tests; captures on 2.6.6 and 2.6.7 |
 | 4 Actions | New goal with a model **per role**, agent count, plan-first or start at once; approve, answer, message, stop, pause, discard | as above | M, ~450 | Every screen rule has a test; a full run driven from the TUI with fake models |
 | 5 Apply | Host confirmation (decision 2) | new host module from the line menu's paging and apply code; hook in `terminal_ui.py` | S–M, ~250 | PTY tests: typed-ahead, pasted, forged and repeated requests apply nothing |
@@ -292,6 +294,26 @@ leave it off.
 
 Also not run: a workspace with devices, and the launch hook against a real
 oc-box workspace. The captures of the screens show fake data.
+
+## The next host run
+
+It needs a disposable VM and is asked for before booting one. It runs the real
+launch hook against a container through `podman exec -i`, with the real `Owner`,
+and records:
+
+- **The relay's own stderr.** The channel discards it, so the test script (not
+  the product) sends it to a file. The relay also exits silently on `OSError`,
+  so the script sends a copy without that handler, which lets the traceback
+  through.
+- **The exit status** of `podman exec`, which also separates an `OSError` (1), a
+  refused name or folder (2) and a failure of Podman itself (125 and above).
+- **Container state** before the channel opens, at a failure and afterwards:
+  `podman inspect` (status, exit code, out-of-memory, start and finish times) and
+  `podman events` for the container.
+- **Lingering:** whether the container still runs once the SSH session that set
+  it up has ended (the unconfirmed guess above), recorded before lingering is
+  enabled with `loginctl` for the rest of the run.
+- **SELinux denials** (`ausearch -m avc`) and the labels of `/run` and the socket.
 
 ## Reproducing
 
