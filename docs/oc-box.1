@@ -757,7 +757,7 @@ An untracked or ignored file is in the way.
 .IP "\(bu" 2
 A file cannot be replaced safely, for example because of its filesystem or access rules.
 .PP
-Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label on it is not kept.
+Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label, or an IMA or EVM signature, on it is not kept. Apply refuses a file with any other \fBsecurity.\fR attribute, such as Samba or Smack access rules or file capabilities.
 .PP
 If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied.
 .SS factory — closing, quitting and stopping

@@ -58,6 +58,9 @@ _DEPTH_LIMIT = 64  # folders in one path
 _PATH_BYTES = 2048
 _NAME_BYTES = 255
 _OBJECT = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
+# Labels and signatures the kernel makes itself: right to lose with new content.
+# Any other ``security.*`` attribute may be an access rule.
+_KERNEL_LABELS = ("security.selinux", "security.ima", "security.evm")
 _STAGE = "oc-box-apply"  # these three are inside the Git folder
 _LOCK = "oc-box-apply.lock"
 _SAVED = "oc-box-saved"
@@ -464,9 +467,8 @@ def _attribute_names(descriptor):
 
 
 def _attributes(descriptor):
-    """The attributes apply carries over. Not ``security.*``: the kernel assigns
-    those labels, and a container may not set the one SELinux gave a file written
-    on the host.
+    """The attributes apply carries over. Not ``security.*``: a container may not
+    set them, not even the label SELinux gave a file written on the host.
     """
     return {
         name: os.getxattr(descriptor, name)
@@ -501,8 +503,11 @@ def _keep_attributes(source, target):
     try:
         before = os.fstat(source)
         mode = stat.S_IMODE(before.st_mode)
-        if "security.capability" in _attribute_names(source):
-            raise ApplyError("attributes")  # not to be granted to new content
+        if any(  # Samba or Smack rules, or capabilities: neither lost nor granted
+            name.startswith("security.") and name not in _KERNEL_LABELS
+            for name in _attribute_names(source)
+        ):
+            raise ApplyError("attributes")
         wanted, present = _attributes(source), _attributes(target)
         # Shared groups often cannot be named here. Losing one changes nobody's
         # access only if the group had exactly what everyone else has.
