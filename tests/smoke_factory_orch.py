@@ -944,6 +944,12 @@ def drive_reopen(box, config, project):
         bool(run["plan"]) and run["result"]["details_lost"] is False,
         run["result"],
     )
+    status, output = cli(box, "status")
+    check(
+        "and status says what it holds and how to finish",
+        status == 0 and run_id in output and "discard" in output,
+        (status, output),
+    )
     closed.unlink()
     status, output = cli(box, "shutdown")
     check(

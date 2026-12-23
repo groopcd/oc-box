@@ -2351,9 +2351,10 @@ workspace closes; a normal exit of the workspace waits while runs are
 working, and ‘oc-box stop’ interrupts them.  The coordinator also stays
 for runs whose changes wait for you, with their plans, findings and
 check output, without holding up a quit or start.  It ends when you have
-applied or discarded them, or with the workspace container.  While it
-runs for an earlier window, ‘factory status’ and the review and
-implementation workflows are unavailable in a new one.
+applied or discarded them, or with the workspace container.  Once its
+window is closed, ‘factory status’ says what it holds and how to finish;
+the review and implementation workflows and ‘factory serve’ are
+unavailable until it ends.
 
      printf '%s\n' 'Add a summary command with tests' |
        oc-box factory goal --model provider-a/coding-model
@@ -7164,20 +7165,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options219934
-Node: Lifecycle and persistence319056
-Node: Distribution images321475
-Node: Sessions and recovery327131
-Node: Devices and host permissions333817
-Node: Resource reports336174
-Node: Configuration and environment338514
-Node: Files350789
-Node: Exit status361699
-Node: Examples363107
-Node: Troubleshooting365275
-Node: Installation and manuals377942
-Node: Authors and license388526
-Node: See also389133
+Node: Options219983
+Node: Lifecycle and persistence319105
+Node: Distribution images321524
+Node: Sessions and recovery327180
+Node: Devices and host permissions333866
+Node: Resource reports336223
+Node: Configuration and environment338563
+Node: Files350838
+Node: Exit status361748
+Node: Examples363156
+Node: Troubleshooting365324
+Node: Installation and manuals377991
+Node: Authors and license388575
+Node: See also389182
 
 End Tag Table
 

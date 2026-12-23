@@ -20,6 +20,8 @@ from oc_box import backups, backup_crypto as crypto, oc_box as box, vault
 from oc_box import workspace_preferences as preferences
 from oc_box import tui_operations
 
+import factory_held
+
 
 @unittest.skipUnless(
     shutil.which("age") and shutil.which("age-keygen"),
@@ -310,6 +312,21 @@ class WorkspaceBackupTests(unittest.TestCase):
         path, data = box.find_workspace(destination)
         assert path is not None and data is not None
         return path, data
+
+    def test_a_factory_coordinator_left_serving_does_not_disturb_a_backup(self):
+        with factory_held.holding(box, self.path, self.data) as held:
+            before = factory_held.files(self.path)
+            self.backup()
+            # Its own files are in the archived folder; it wrote none of them.
+            self.assertEqual(factory_held.files(self.path), before)
+            self.assertIn("factory/orch-v1.json", before)
+            self.assertTrue(held.serving.is_alive())
+            self.assertEqual(
+                [row["id"] for row in held.view()["runs"]], [factory_held.RUN]
+            )
+            destination = self.root / "with-factory"
+            path, _ = self.restore(destination)
+            self.assertNotEqual(path, self.path)
 
     def test_combined_full_backup_restores_host_settings_and_stopped_workspace(self):
         config = self.root / "config/oc-box/config.json"

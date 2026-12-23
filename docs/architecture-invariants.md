@@ -445,7 +445,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Without its window, a detached coordinator serves while any run is
     unfinished, a ready one only while its container is watched (saved and
     recovered ones included), then `GRACE_SECONDS` more for clients to read the
-    outcome.
+    outcome. What it refuses meanwhile names why (`owner-gone`,
+    `already-serving`), and `status` reports what it holds, only reading.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
   and literal path, skipping the working tree and index. Verify the commit,
