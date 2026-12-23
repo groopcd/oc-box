@@ -270,9 +270,16 @@ class JournalOracleTests(LocalCase):
                 self.reject(directory)
 
     def test_oracle_allowlists_track_the_production_journal_contract(self):
+        # Factory failures have their own ring. Sharing never runs Factory, so
+        # the oracle keeps refusing that event and its directory.
+        self.assertEqual(
+            activity_log._event_ring(activity_log.FACTORY_EVENT), "factory"
+        )
         self.assertEqual(
             runner.JOURNAL_EVENTS,
-            activity_log.EVENTS - activity_log.PREPARATION_EVENTS,
+            activity_log.EVENTS
+            - activity_log.PREPARATION_EVENTS
+            - {activity_log.FACTORY_EVENT},
         )
         for oracle, production in (
             (runner.JOURNAL_PREPARATION_EVENTS, activity_log.PREPARATION_EVENTS),
