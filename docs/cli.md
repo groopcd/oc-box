@@ -2152,7 +2152,10 @@ unprivileged user namespaces, and the project must be a Git repository. Agents
 see committed files only; `show` warns when the checkout has uncommitted
 changes. A model needs an API key, stored in the workspace, configured, or in the
 workspace server's environment, or a GitHub Copilot sign-in; other OAuth
-sign-ins cannot be used. `factory agent-models` lists the usable models. The
+sign-ins cannot be used. Copilot may be signed in inside OpenCode or through
+`COPILOT_GITHUB_TOKEN` in the workspace server's environment; `GH_TOKEN` and
+`GITHUB_TOKEN` are not used for it. `factory agent-models` lists the usable
+models. The
 keys stay in the workspace container, outside every agent sandbox. Each agent
 may make at most 100 model requests or use about 3 million tokens, and each run
 300 requests or 8 million tokens.
@@ -2164,8 +2167,12 @@ Options of `goal`:
 * `--approval ask` (default) waits for `approve-plan`; `start` proceeds.
 * `--permissions ask` (default) asks before shell commands and other tools that
   do more than read and edit the agent's own copy; `auto` does not. Answering
-  `run` allows the same pattern for the rest of the run. These prompts are not a
-  security boundary; the sandbox is.
+  `run` allows the same pattern for the rest of the run. Nothing is allowed
+  that cannot be shown in full: a request with more than 8 commands, or a
+  command or pattern over 1000 bytes or with control characters, says so and
+  offers only `deny` (or `once` and `deny` when just the `run` patterns do not
+  fit). Four questions are shown at once. These prompts are not a security
+  boundary; the sandbox is.
 * `--agents 1` to `4` sets how many agents work at once (default 3). At most four
   agents run in one workspace.
 * `--base` takes `HEAD` (default) or a full commit ID.

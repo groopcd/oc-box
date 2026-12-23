@@ -368,12 +368,25 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Model keys never reach the host. `factory_engine.read_provider_secret` is the
     only code that reads a secret, and only the chosen provider's. Catalog
     entries lose configured keys, headers and request bodies on arrival, and
-    listing decides support without reading any secret.
+    listing decides support without reading any secret. Without a stored active
+    sign-in, Copilot takes `COPILOT_GITHUB_TOKEN` only, never `GH_TOKEN` or
+    `GITHUB_TOKEN`.
+  - Allow nothing the user could not read in full: `once` and `run` need the
+    action and every resource displayed unclipped, `run` also every pattern,
+    and the question must be among those shown. Quote each line of an agent's
+    note so it cannot pose as another message.
+  - Match grant wildcards without backtracking.
+  - Find the detached coordinator with `orch_snapshot`; the legacy `snapshot`
+    fails once the launching window is gone.
   - Persist only run facts (`factory/orch-v1.json`): never goals, titles, plans,
     notes, commands, grants, output or keys, there or in logs. Nothing resumes
     after a restart, and `ready` results are derived from disk again.
-  - Never resend after an unconfirmed prompt, reply or apply. A turn is over
-    only when every sent prompt was seen, no input waits and nothing is pending.
+  - Never resend after an unconfirmed prompt, reply or apply; only the user's
+    answer to that question repeats a reply. A turn is over only when every sent
+    prompt was seen, no input waits and nothing is pending.
+  - A run's time counts while its turn goes on and no question holds it.
+  - `removed` records that the engine confirmed a finished run's folder is gone;
+    otherwise a later coordinator tries again.
   - Session rules deny each Code Mode tool family by name: those tools run even
     with `execute` denied. Reviewers run with project configuration disabled.
   - A note's sender is the socket it arrived on. Only builders get a network

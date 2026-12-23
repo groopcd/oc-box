@@ -750,7 +750,7 @@ oc\-box factory apply RUN_ID \-\-head HEAD_COMMIT
 .fam T
 .fi
 .PP
-The sandbox needs Linux 7.1 or later on x86_64 with Landlock ABI 9 and unprivileged user namespaces, and the project must be a Git repository. Agents see committed files only; \fBshow\fR warns when the checkout has uncommitted changes. A model needs an API key, stored in the workspace, configured, or in the workspace server's environment, or a GitHub Copilot sign\-in; other OAuth sign\-ins cannot be used. \fBfactory agent\-models\fR lists the usable models. The keys stay in the workspace container, outside every agent sandbox. Each agent may make at most 100 model requests or use about 3 million tokens, and each run 300 requests or 8 million tokens.
+The sandbox needs Linux 7.1 or later on x86_64 with Landlock ABI 9 and unprivileged user namespaces, and the project must be a Git repository. Agents see committed files only; \fBshow\fR warns when the checkout has uncommitted changes. A model needs an API key, stored in the workspace, configured, or in the workspace server's environment, or a GitHub Copilot sign\-in; other OAuth sign\-ins cannot be used. Copilot may be signed in inside OpenCode or through \fBCOPILOT_GITHUB_TOKEN\fR in the workspace server's environment; \fBGH_TOKEN\fR and \fBGITHUB_TOKEN\fR are not used for it. \fBfactory agent\-models\fR lists the usable models. The keys stay in the workspace container, outside every agent sandbox. Each agent may make at most 100 model requests or use about 3 million tokens, and each run 300 requests or 8 million tokens.
 .PP
 Options of \fBgoal\fR:
 .IP "\(bu" 2
@@ -758,7 +758,7 @@ Options of \fBgoal\fR:
 .IP "\(bu" 2
 \fB\-\-approval ask\fR (default) waits for \fBapprove\-plan\fR; \fBstart\fR proceeds.
 .IP "\(bu" 2
-\fB\-\-permissions ask\fR (default) asks before shell commands and other tools that do more than read and edit the agent's own copy; \fBauto\fR does not. Answering \fBrun\fR allows the same pattern for the rest of the run. These prompts are not a security boundary; the sandbox is.
+\fB\-\-permissions ask\fR (default) asks before shell commands and other tools that do more than read and edit the agent's own copy; \fBauto\fR does not. Answering \fBrun\fR allows the same pattern for the rest of the run. Nothing is allowed that cannot be shown in full: a request with more than 8 commands, or a command or pattern over 1000 bytes or with control characters, says so and offers only \fBdeny\fR (or \fBonce\fR and \fBdeny\fR when just the \fBrun\fR patterns do not fit). Four questions are shown at once. These prompts are not a security boundary; the sandbox is.
 .IP "\(bu" 2
 \fB\-\-agents 1\fR to \fB4\fR sets how many agents work at once (default 3). At most four agents run in one workspace.
 .IP "\(bu" 2
