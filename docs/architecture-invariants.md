@@ -141,6 +141,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   reuse the CLI fixed-limit transaction, including exact readback and pending
   intent. Never start, stop, or recreate the workspace for this action. Demo and
   read-only mode cannot save.
+- **Workspace preferences and add-ons (`workspace_preferences.PREFERENCES`)**:
+  The single list of `oc-box preferences` and `oc-box addon` entries. The CLI,
+  Web Studio Settings and TUI Settings build their controls from it; do not add
+  per-entry interface code. A new entry still needs its launch behaviour, its
+  `docs/cli.md` line and its shell completion. Screens save only changed values
+  through `save_controls`, so an older view cannot undo another writer, and
+  `None` returns an inheriting choice to its policy. TUI demo never reads the
+  preference file; demo and read-only never write it. `BOOLEAN_FIELDS` (the
+  reviewed, positionally encoded web-manager save) and the Studio dashboard
+  `web` values are separate and are not extended by the list.
 - **`tui_sessions.py`**: Paginated metadata-only catalogs and private UI
   favorites. Preserve source/store identity, verified controller-archive
   provenance, native child cascades, and process-local activity limits.
@@ -957,7 +967,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   shell, `/btw`, and session-title payloads cross private stdin
   (`api_post_stdin`), never argv; mutating command/draft sends obey and latch
   the fail-closed `_chat_send_blocked` uncertainty fence; responses stay bounded
-  under `_CHAT_REPLY_MAX` (512 KiB). Persisted Web Studio dashboard preferences
+  under `_CHAT_REPLY_MAX` (512 KiB). Studio "open on host" follows the saved
+  `host_file_open` choice, else the terminal's inherited policy
+  (`effective_host_file_open`), fixed when Studio starts; a later "off" applies
+  at once. A terminal client's launch flags do not apply to Studio. It stages a
+  file only after the same project/home mount verification and all-container
+  mount inventory as the terminal opener; refuse when either is unverified.
+  Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.
 - **Live Studio Questions**: Project only native question forms in the selected

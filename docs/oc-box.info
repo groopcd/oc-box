@@ -770,6 +770,18 @@ refreshing native configuration or unlocking credentials:
      oc-box preferences --project ~/devel/demo --json
      oc-box preferences --project ~/devel/demo --table
 
+Web Studio Settings and the TUI Settings tab show every setting listed
+here, together with the [‘addon’](#addon) switches.  They read the list
+when they start, load the saved values when Settings is opened, and save
+only the values you changed.  Choosing **Inherit** for host file opening
+there removes the saved choice.
+
+Web Studio file previews offer **Open on host** when this setting, or
+the inherited installation policy, allows it as ‘oc-box web’ starts.
+Turning it off applies at once; turning it on applies the next time
+‘oc-box web’ starts.  A terminal client's ‘--no-host-file-open’ does not
+apply to Studio.
+
 ‘--project’ and ‘--workspace’ are mutually exclusive.  With no change
 option this is read-only.  The independent settings accept ‘on’/‘off’
 except ‘--startup-logo’:
@@ -1954,10 +1966,10 @@ refreshes.  Use Connect / refresh (or ‘r’ on an already-connected
 Sessions tab) to fetch a new snapshot.  Explicit filters/project
 selection and session actions can update the displayed rows.
 
-All preferences appear directly in the Settings tab, without an extra
-window or duplicate monitoring controls.  The categorized inline form
-covers Monitoring (auto-refresh/interval), Display (built-in Textual
-theme/details), Sessions (scope/text filter only, no automatic
+All dashboard settings appear directly in the Settings tab, without an
+extra window or duplicate monitoring controls.  The categorized inline
+form covers Monitoring (auto-refresh/interval), Display (built-in
+Textual theme/details), Sessions (scope/text filter only, no automatic
 connection), Logs (follow/source/severity/search), and read-only
 Safety/terminals (CLI-selected mode).  **Reset to defaults** fills the
 form with factory dashboard preferences; click Apply to activate them,
@@ -1970,6 +1982,13 @@ changes only allowlisted dashboard preferences **for this session**,
 with no persistence or logging.  Search text is never persisted.  These
 preferences cannot weaken ‘--read-only’, modify OpenCode ‘cli.json’ or
 host settings, or change workspace resources or credentials.
+
+Settings → **Workspace preferences** shows every
+[‘preferences’](#preferences) setting and [‘addon’](#addon) switch for
+the workspace selected in the header.  **Save preferences** writes only
+the values you changed; they apply to future client launches.  Unsaved
+edits stay when you leave and reopen Settings, and are discarded when
+you select another workspace.  Demo and read-only views cannot save.
 
 In Settings → **Workspace limits**, select a stopped workspace in the
 header, enter any fixed CPU (cores), RAM, task count, or swap-only
@@ -7637,20 +7656,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6916
 Node: Commands12896
-Node: Options241967
-Node: Lifecycle and persistence342708
-Node: Distribution images345127
-Node: Sessions and recovery350783
-Node: Devices and host permissions357469
-Node: Resource reports359826
-Node: Configuration and environment362166
-Node: Files374952
-Node: Exit status385862
-Node: Examples387270
-Node: Troubleshooting389438
-Node: Installation and manuals402105
-Node: Authors and license412689
-Node: See also413296
+Node: Options243023
+Node: Lifecycle and persistence343764
+Node: Distribution images346183
+Node: Sessions and recovery351839
+Node: Devices and host permissions358525
+Node: Resource reports360882
+Node: Configuration and environment363222
+Node: Files376008
+Node: Exit status386918
+Node: Examples388326
+Node: Troubleshooting390494
+Node: Installation and manuals403161
+Node: Authors and license413745
+Node: See also414352
 
 End Tag Table
 
