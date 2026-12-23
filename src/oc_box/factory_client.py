@@ -65,7 +65,7 @@ ERRORS = {
     "storage": "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
     "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
     "orch-limit": "Factory has as many unfinished runs as it allows. Finish, stop or discard one first.",
-    "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key.",
+    "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
     "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
     "request-gone": "That question no longer waits for an answer.",
     "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",

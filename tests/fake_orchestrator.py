@@ -179,6 +179,7 @@ def _result(*, files=FILES, flags=(), check="passed", findings=(), conflicts=())
                 "notes": "",
             },
         ],
+        "details_lost": False,
         "apply": {"allowed": not blockers, "needs": needs, "blockers": blockers},
     }
 

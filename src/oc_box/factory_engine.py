@@ -53,12 +53,19 @@ _REPLY_LIMIT = 200 * 1024  # an agent's final reply, within one protocol line
 _API_LIMIT = 16 * 1024 * 1024
 _MODELS = 3000
 _ROOT = ".local/state/oc-box-factory/runs"
+# An empty folder of ours: OpenCode's catalog there has no project config.
+_NEUTRAL = ".local/state/oc-box-factory/neutral"
+_SETTLE_SECONDS, _SETTLE_POLL = 10, 0.3
 _PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
 _WRITERS = ("stage-apply", "stage-recover")  # they change the user's checkout
 _CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
 # The only environment variable that may sign Copilot in. GITHUB_TOKEN and
 # GH_TOKEN serve other purposes and are never read for it.
 _COPILOT_VARIABLE = "COPILOT_GITHUB_TOKEN"
+# GitHub's tokens: none of them signs any other provider in.
+_GITHUB_VARIABLES = (_COPILOT_VARIABLE, "GITHUB_TOKEN", "GH_TOKEN")
+# A model the project's config defines, redirects or gives another key.
+_PROJECT_MODEL = "project-model"
 # Variant fields that select reasoning behaviour; nothing else is copied.
 _VARIANT_SETTINGS = (
     "reasoningEffort",
@@ -144,8 +151,9 @@ class Workspace:
         ).decode("ascii")
 
     def get(self, path, *, location=False):
-        if location:
-            path += "?" + urlencode({"location[directory]": self.project})
+        if location:  # True: the project; else that directory
+            directory = self.project if location is True else location
+            path += "?" + urlencode({"location[directory]": directory})
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         try:
             connection.request(
@@ -228,16 +236,30 @@ def _public_entry(entry):
     return public
 
 
-def read_provider_secret(workspace, provider, ident, integration, variables):
+def read_provider_secret(workspace, entry, integration, variables, neutral):
     """The only code that reads a secret, and only for the chosen provider.
 
-    It follows OpenCode's order: the active stored sign-in of ``integration``,
-    else the model's configured key, else one of ``variables`` in the workspace
-    server's environment. For GitHub Copilot a configured key is no sign-in and
-    the only variable is ``COPILOT_GITHUB_TOKEN``. Every other secret is dropped
-    before it returns, and nothing is logged or raised. Returns ``(stored
-    entries, key or None)``.
+    The caller has checked that ``entry`` goes where the user's own setup sends
+    it. It follows OpenCode's order: the active stored sign-in of
+    ``integration``, else the model's configured key, else one of ``variables``
+    in the workspace server's environment. A configured key must be the one
+    without the project's config, as read in the ``neutral`` folder. GitHub's
+    token variables are read for no other provider than GitHub Copilot, and for
+    it only ``COPILOT_GITHUB_TOKEN``, only for a real Copilot host. Every other
+    secret is dropped before it returns, and nothing secret is logged or raised.
+    Returns ``(stored entries, key or None)``.
     """
+    provider, ident = entry["providerID"], entry["id"]
+
+    def configured(location):
+        reply = workspace.get("/api/model", location=location)
+        for item in _items(reply.get("data")):
+            if item.get("providerID") == provider and item.get("id") == ident:
+                settings = item.get("settings")
+                key = settings.get("apiKey") if isinstance(settings, dict) else None
+                return key if isinstance(key, str) else None
+        return None
+
     entries = [
         item
         for item in _items(workspace.get("/api/credential").get("data"))
@@ -246,16 +268,17 @@ def read_provider_secret(workspace, provider, ident, integration, variables):
     if entries:
         return entries, None
     if provider == factory_relay.COPILOT:
-        wanted = _COPILOT_VARIABLE.encode()
-        variables = [name for name in variables if name == wanted]
+        # Refuses any place but a real Copilot host, before the token is read.
+        url = str(entry["settings"].get("baseURL", ""))
+        factory_relay.copilot_origin(url.removesuffix("/v1"))
+        variables = [n for n in variables if n == _COPILOT_VARIABLE.encode()]
     else:
-        for item in _items(workspace.get("/api/model", location=True).get("data")):
-            if item.get("providerID") == provider and item.get("id") == ident:
-                settings = item.get("settings")
-                if isinstance(settings, dict) and isinstance(
-                    settings.get("apiKey"), str
-                ):
-                    return [], settings["apiKey"]
+        key = configured(True)
+        if key != configured(neutral):
+            raise Fault("model", _PROJECT_MODEL)
+        if key is not None:
+            return [], key
+        variables = [n for n in variables if n.decode() not in _GITHUB_VARIABLES]
     if variables:
         # Environment keys are in no reply: read the named one from the server.
         found = {}
@@ -279,30 +302,49 @@ class Catalog:
     would resolve it, through ``read_provider_secret``.
     """
 
-    def __init__(self, workspace):
-        self._workspace = workspace
-        self.models = [
-            _public_entry(entry)
-            for entry in _items(
-                workspace.get("/api/model", location=True).get("data")
-            )
-        ]
-        self.providers = {
+    def __init__(self, workspace, neutral):
+        self._workspace, self._neutral = workspace, neutral
+        self._settle(neutral)
+        self.models, self.providers, self.integrations = self._read(True)
+        # The same without the project's config: where the user's own setup and
+        # OpenCode's catalog send each model, and which variables sign it in.
+        models, self.own_providers, self.own_integrations = self._read(neutral)
+        self.own = {}  # provider: {model ID: entry}
+        for m in models:
+            self.own.setdefault(str(m.get("providerID")), {})[str(m.get("id"))] = m
+
+    def _settle(self, location):
+        """A location loads its catalog in the background when first asked."""
+        previous, deadline = None, time.monotonic() + _SETTLE_SECONDS
+        while time.monotonic() < deadline:
+            reply = self._workspace.get("/api/model", location=location)
+            found = {
+                (str(m.get("providerID")), str(m.get("id")))
+                for m in _items(reply.get("data"))
+            }
+            if found and found == previous:
+                return
+            previous = found
+            time.sleep(_SETTLE_POLL)
+
+    def _read(self, location):
+        def items(path):
+            return _items(self._workspace.get(path, location=location).get("data"))
+
+        models = [_public_entry(entry) for entry in items("/api/model")]
+        providers = {
             item.get("id"): item.get("integrationID") or item.get("id")
-            for item in _items(
-                workspace.get("/api/provider", location=True).get("data")
-            )
+            for item in items("/api/provider")
         }
         # Connection types and names only; this route returns no secret values.
-        self.integrations = {
+        integrations = {
             item.get("id"): [
                 {key: str(c.get(key, "")) for key in ("type", "name", "method")}
                 for c in _items(item.get("connections"))
             ]
-            for item in _items(
-                workspace.get("/api/integration", location=True).get("data")
-            )
+            for item in items("/api/integration")
         }
+        return models, providers, integrations
 
     def chat_models(self):
         for entry in self.models:
@@ -317,13 +359,28 @@ class Catalog:
                 yield entry
 
     def _connections(self, provider):
-        integration = self.providers.get(provider, provider)
-        return integration, self.integrations.get(integration, [])
+        """Copilot's as listed; any other's without the project's config."""
+        providers, integrations = self.own_providers, self.own_integrations
+        if provider == factory_relay.COPILOT:
+            providers, integrations = self.providers, self.integrations
+        integration = providers.get(provider, provider)
+        return integration, integrations.get(integration, [])
+
+    def _mine(self, entry):
+        """The user's own definition of ``entry``; None when the project's config
+        defines it or changes where it goes."""
+        mine = self.own.get(entry["providerID"], {}).get(entry["id"])
+        if mine is None or (mine.get("package"), mine["settings"]) != (
+            entry.get("package"),
+            entry["settings"],
+        ):
+            return None
+        return mine
 
     def supported(self, entry):
         """Whether a route looks possible; no secret is read for this."""
         provider = entry["providerID"]
-        _, connections = self._connections(provider)
+        integration, connections = self._connections(provider)
         stored = [c for c in connections if c["type"] == "credential"]
         if provider == factory_relay.COPILOT:
             signed_in = bool(stored) or any(
@@ -335,15 +392,24 @@ class Catalog:
                 and entry.get("package") in factory_relay._COPILOT_APIS
                 and entry["id"] != "auto"
             )
+        mine = self._mine(entry)
         if (
-            provider in factory_relay.OAUTH_PROVIDERS
+            mine is None
+            or provider in factory_relay.OAUTH_PROVIDERS
+            or integration == factory_relay.COPILOT  # its sign-in goes nowhere else
             or entry.get("package") not in _PACKAGES
             or not entry["settings"].get("baseURL")
         ):
             return False
         if stored:
             return any(c["method"] == "key" for c in stored)
-        return entry["configured"] or any(c["type"] == "env" for c in connections)
+        return mine["configured"] == entry["configured"] and (
+            entry["configured"]
+            or any(
+                c["type"] == "env" and c["name"] not in _GITHUB_VARIABLES
+                for c in connections
+            )
+        )
 
     def _refusal(self, entry):
         """Why ``supported`` says no, as a route error code."""
@@ -352,12 +418,20 @@ class Catalog:
             if entry["id"] == "auto":
                 return "auto"
             return "signin" if package in factory_relay._COPILOT_APIS else "model"
+        mine = self._mine(entry)
+        if mine is None:
+            return _PROJECT_MODEL
         _, connections = self._connections(provider)
         if provider in factory_relay.OAUTH_PROVIDERS or any(
             c["type"] == "credential" and c["method"] != "key" for c in connections
         ):
             return "oauth"
-        return "credential" if package in _PACKAGES else "route"
+        if package not in _PACKAGES:
+            return "route"
+        stored = any(c["type"] == "credential" for c in connections)
+        if not stored and mine["configured"] != entry["configured"]:
+            return _PROJECT_MODEL
+        return "credential"
 
     def route(self, ref):
         """``(route, variant entry or None)`` for ``provider/model[#variant]``."""
@@ -376,14 +450,17 @@ class Catalog:
             if chosen is None:
                 raise factory_relay.RouteError("model")
         if not self.supported(entry):
-            raise factory_relay.RouteError(self._refusal(entry))
+            code = self._refusal(entry)
+            if code == _PROJECT_MODEL:  # the relay has no words for this one
+                raise Fault("model", code)
+            raise factory_relay.RouteError(code)
         integration, connections = self._connections(provider)
         entries, key = read_provider_secret(
             self._workspace,
-            provider,
-            ident,
+            entry,
             integration,
             [c["name"].encode() for c in connections if c["type"] == "env"],
+            self._neutral,
         )
         try:
             if provider == factory_relay.COPILOT:
@@ -673,7 +750,11 @@ class Engine:
     def _catalog(self):
         if self.workspace is None:
             raise Fault("server")
-        return Catalog(self.workspace)
+        neutral = os.path.join(self.home, _NEUTRAL)
+        if factory_sandbox.inside(neutral, self.project):
+            raise Fault("sandbox", "layout")
+        os.makedirs(neutral, 0o700, exist_ok=True)
+        return Catalog(self.workspace, neutral)
 
     def op_models(self, args):
         return {"models": self._catalog().listing()}
@@ -950,8 +1031,7 @@ class Engine:
                             # A cut list is never approved from an earlier grant.
                             "complete": len(item.get("resources") or []) <= 16
                             and all(
-                                len(str(r)) <= 1000
-                                for r in item.get("resources") or []
+                                len(str(r)) <= 1000 for r in item.get("resources") or []
                             ),
                             "save": [str(r)[:1000] for r in item.get("save") or []][
                                 :16

@@ -403,11 +403,21 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     listing decides support without reading any secret. Without a stored active
     sign-in, Copilot takes `COPILOT_GITHUB_TOKEN` only, never `GH_TOKEN` or
     `GITHUB_TOKEN`.
+  - The committed project config chooses no destination and no secret: a model
+    must have the same package and URL, and the same configured key, in the
+    catalog of a folder without project config, which also names its variables.
+    GitHub's three token variables are read for `github-copilot` alone, after
+    its host is checked.
   - Allow nothing the user could not read in full: `once` and `run` need the
     action and every resource displayed unclipped, `run` also every pattern,
     and the question must be among those shown. Quote each line of an agent's
     note so it cannot pose as another message.
   - Match grant wildcards without backtracking.
+  - Show what the user approves or compares (commands, patterns, paths, hosts,
+    diffs, output, model names) through `factory_text.visible`, which writes out
+    invisible, default-ignorable and right-to-left characters; prose keeps
+    right-to-left letters. Escape, never drop, and apply it again in the
+    coordinator to whatever an engine reports.
   - Find the detached coordinator with `orch_snapshot`; the legacy `snapshot`
     fails once the launching window is gone.
   - Saved results not read yet are `results-loading`, never missing. Listing
@@ -432,6 +442,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     admission; persist `applying` first and never exit while either writes.
   - Hold the owner's lease only while a run works or waits. A changed container
     or stop request fails those runs.
+  - Without its window, a detached coordinator serves while any run is
+    unfinished, a ready one only while its container is watched (saved and
+    recovered ones included), then `GRACE_SECONDS` more for clients to read the
+    outcome.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
   and literal path, skipping the working tree and index. Verify the commit,

@@ -2134,7 +2134,12 @@ read-only agents. Nothing reaches your checkout until you apply it. Open the
 workspace with `oc-box start` first. These commands start a background
 coordinator when needed, so `factory serve` is not required. Runs keep going
 after the terminal that opened the workspace closes; a normal exit of the
-workspace waits while runs are working, and `oc-box stop` interrupts them.
+workspace waits while runs are working, and `oc-box stop` interrupts them. The
+coordinator also stays for runs whose changes wait for you, with their plans,
+findings and check output, without holding up a quit or start. It ends when you
+have applied or discarded them, or with the workspace container. While it runs
+for an earlier window, `factory status` and the review and implementation
+workflows are unavailable in a new one.
 
 ```sh
 printf '%s\n' 'Add a summary command with tests' |
@@ -2154,8 +2159,11 @@ changes. A model needs an API key, stored in the workspace, configured, or in th
 workspace server's environment, or a GitHub Copilot sign-in; other OAuth
 sign-ins cannot be used. Copilot may be signed in inside OpenCode or through
 `COPILOT_GITHUB_TOKEN` in the workspace server's environment; `GH_TOKEN` and
-`GITHUB_TOKEN` are not used for it. `factory agent-models` lists the usable
-models. The
+`GITHUB_TOKEN` are not used for it, and none of the three signs any other
+provider in. A model must be reachable the same way without the project's own
+OpenCode config: one that config defines, or for which it changes the URL,
+package or key, cannot be used, so put such providers in your own
+configuration. `factory agent-models` lists the usable models. The
 keys stay in the workspace container, outside every agent sandbox. Each agent
 may make at most 100 model requests or use about 3 million tokens, and each run
 300 requests or 8 million tokens.
@@ -2182,6 +2190,11 @@ arguments. Agents have no network except the model. A request for another HTTPS
 site asks you in either permission mode: `once` lets that agent reach it, `run`
 every builder, and `deny` refuses. An agent can send data to a site you allow.
 
+Commands, patterns, paths, diffs, check output and model names are shown with
+control, invisible and right-to-left characters written out, as in `\u3164`, so
+nothing in them can hide or change its order. Prose, such as goals, notes and
+review text, keeps right-to-left letters.
+
 `show` lists the plan, agents, open questions, notes between agents, changed
 files, files that run or instruct later (such as OpenCode settings, hooks, CI,
 scripts or files your ignore rules hide), checks and reviews. `message`,
@@ -2197,7 +2210,8 @@ keeps it: apply or discard that run first.
 
 The coordinator saves only run facts in `orch-v1.json`. Goals, titles, plans,
 notes and transcripts stay in memory, so after a restart a run is shown by its
-ID, and runs that were working are marked interrupted. With no coordinator
+ID, and runs that were working are marked interrupted. A reopened result keeps
+the verdicts of its checks and reviews, not their output, findings or notes. With no coordinator
 running, `runs` lists the saved runs without starting one. Have the workspace
 open with `oc-box start` and name a run, as in `show RUN_ID`, to start it. The
 first command then waits while the saved results are read.

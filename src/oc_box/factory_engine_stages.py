@@ -42,10 +42,12 @@ from dataclasses import dataclass
 
 if __package__:
     from . import factory_agent, factory_result, factory_sandbox
+    from .factory_text import visible
 else:
     import factory_agent
     import factory_result
     import factory_sandbox
+    from factory_text import visible
 
 
 MAX_ENTRIES = 5000
@@ -1612,14 +1614,6 @@ def _keep(engine, agent, head):
 
 
 # ---- what the user sees ---------------------------------------------------------------
-def _visible(text):
-    """Escape control and direction characters that could disguise content."""
-    return "".join(
-        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
-        for char in text.replace("\t", "    ")
-    )
-
-
 # Most severe first: the order of the listed flags.
 _SEVERITY = (
     "opencode",
@@ -1711,7 +1705,7 @@ def _listed(flags):
 
 def _section(path, old, new, hunks, note=""):
     """``(diff text, lines added, lines removed, content left out)``."""
-    label = _visible(path)
+    label = visible(path)
     header = f"diff --git a/{label} b/{label}\n"
     if old is None:
         header += f"new file mode {new[0]}\n"
@@ -1725,7 +1719,7 @@ def _section(path, old, new, hunks, note=""):
         return header, 0, 0, False
     if hunks is not None:
         with contextlib.suppress(UnicodeError):
-            lines = [_visible(line) for line in hunks.decode("utf-8").split("\n")]
+            lines = [visible(line) for line in hunks.decode("utf-8").split("\n")]
             added = sum(line.startswith("+") for line in lines)
             removed = sum(line.startswith("-") for line in lines)
             first = "/dev/null" if old is None else f"a/{label}"
@@ -1928,7 +1922,7 @@ def _describe(engine, args):
         if size > _DIFF_LIMIT:
             raise StageError("artifact")
         sections.append(section)
-        shown = _visible(path)[:200]
+        shown = visible(path)[:200]
         status = "A" if old is None else "D" if new is None else "M"
         if status == "M" and (old[0] == "120000") != (new[0] == "120000"):
             status = "T"
@@ -2058,7 +2052,7 @@ def _check(engine, args):
     return {
         "state": "timeout" if status is None else "failed" if status else "passed",
         "exit": status,
-        "output": "\n".join(_visible(line) for line in tail.split("\n")),
+        "output": "\n".join(visible(line) for line in tail.split("\n")),
     }
 
 
@@ -2080,7 +2074,7 @@ def _apply_stored(engine, args):
         return {
             "state": "uncertain" if doubtful else "refused",
             "code": error.code,
-            "paths": [_visible(path)[:200] for path in error.paths[:20]],
+            "paths": [visible(path)[:200] for path in error.paths[:20]],
         }
     return {"state": "applied"}
 
@@ -2093,15 +2087,13 @@ def _recover_apply(engine, args):
         return {
             "state": "incomplete",
             "code": error.code,
-            "paths": [_visible(path)[:200] for path in error.paths[:20]],
+            "paths": [visible(path)[:200] for path in error.paths[:20]],
         }
     return {
         "state": result["state"],
         "head": result["head"],
-        "kept": [_visible(path)[:200] for path in result["kept"][:20]],
-        "saved": [
-            [_visible(path)[:200], place] for path, place in result["saved"][:20]
-        ],
+        "kept": [visible(path)[:200] for path in result["kept"][:20]],
+        "saved": [[visible(path)[:200], place] for path, place in result["saved"][:20]],
     }
 
 
