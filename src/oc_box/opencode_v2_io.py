@@ -879,7 +879,7 @@ def seed_database():
         staged.unlink(missing_ok=True)
 
 
-def refresh_credentials(binary, entries):
+def refresh_credentials(binary, entries, *, drop_overrides=False):
     if not isinstance(entries, list):
         raise ValueError("Invalid OpenCode credential export.")
     for entry in entries:
@@ -894,6 +894,18 @@ def refresh_credentials(binary, entries):
         current = {
             entry["id"]: entry for entry in request("GET", "/api/credential")["data"]
         }
+        if drop_overrides:
+            # Remove only what an earlier launch made from the host's
+            # OPENCODE_AUTH_CONTENT; logins made any other way stay.
+            wanted = {entry["id"] for entry in entries}
+            for ident, old in list(current.items()):
+                if (
+                    ident.startswith("cred_ocbox_")
+                    and old.get("label") == "oc-box auth override"
+                    and ident not in wanted
+                ):
+                    request("DELETE", "/api/credential/" + quote(ident, safe=""))
+                    del current[ident]
         for entry in entries:
             old = current.get(entry["id"])
             comparable = ("integrationID", "label", "value")
@@ -2283,8 +2295,10 @@ def main(argv):
         raise ValueError("Invalid private OpenCode arguments.")
     if action == "seed":
         seed_database()
-    elif action == "auth":
-        refresh_credentials(binary, json.load(sys.stdin))
+    elif action in ("auth", "auth-drop-override"):
+        refresh_credentials(
+            binary, json.load(sys.stdin), drop_overrides=action != "auth"
+        )
     elif action == "ready":
         with server(binary):
             pass

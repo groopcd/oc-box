@@ -1,4 +1,4 @@
-"""Reproduce the audited Podman 6.2.0 local configuration layering in memory."""
+"""Reproduce the audited Podman 6.2.0/6.2.1 local configuration layering in memory."""
 
 import json
 import math

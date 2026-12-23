@@ -2395,3 +2395,70 @@ class GuardedDiscardTests(unittest.TestCase):
             expected_slot_name=slot_name,
         )
         self.assertEqual(binding[0], slot_name)
+
+
+class PodmanReleaseFenceTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = object.__new__(discard.Engine)
+        self.engine.environment = {}
+        self.engine.executable = discard.SimpleNamespace(recheck=lambda: None)
+        self.engine._check_preexec = lambda: None
+
+    def verify(self, raw, code=0):
+        with (
+            patch.object(
+                discard.workspace_podman, "_capture_pinned", return_value=(code, raw)
+            ),
+            patch.object(discard, "_sealed_config", return_value=0),
+        ):
+            self.engine._verify_version(None)
+
+    def scope(self, reported):
+        info = {
+            "host": {
+                "serviceIsRemote": False,
+                "security": {"rootless": True},
+                "databaseBackend": "sqlite",
+            },
+            "store": {
+                "graphDriverName": "overlay",
+                "transientStore": False,
+                "graphOptions": {},
+                "graphRoot": "/synthetic/storage",
+                "runRoot": "/synthetic/run",
+                "volumePath": "/synthetic/storage/volumes",
+            },
+            "version": {"Version": reported},
+        }
+        with (
+            patch.object(self.engine, "read", return_value=json.dumps(info)),
+            patch.object(discard, "_identity", return_value=(1, 2, 3)),
+        ):
+            return self.engine.scope()
+
+    def test_each_audited_release_is_admitted(self):
+        for release in ("6.2.0", "6.2.1"):
+            with self.subTest(release=release):
+                self.verify(f"podman version {release}\n".encode("ascii"))
+                self.assertEqual(self.scope(release)[0][0], "/synthetic/storage")
+
+    def test_unaudited_executable_output_refuses(self):
+        for raw, code in (
+            (b"podman version 6.1.4\n", 0),
+            (b"podman version 6.2.2\n", 0),
+            (b"podman version 6.3.0\n", 0),
+            (b"podman version 6.2.1-dev\n", 0),
+            (b"podman version 6.2.1", 0),
+            (b"podman version 6.2.1\nextra\n", 0),
+            (b"podman version 6.2.1\n", 1),
+        ):
+            with self.subTest(raw=raw, code=code):
+                with self.assertRaisesRegex(discard.Refused, "executable"):
+                    self.verify(raw, code)
+
+    def test_store_report_must_match_the_verified_release(self):
+        self.verify(b"podman version 6.2.1\n")
+        for reported in ("6.2.0", "6.2.2", "6.2.1-dev", None):
+            with self.subTest(reported=reported):
+                with self.assertRaisesRegex(discard.Refused, "profile"):
+                    self.scope(reported)

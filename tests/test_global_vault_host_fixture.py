@@ -550,7 +550,7 @@ class GlobalVaultHostFixtureTests(unittest.TestCase):
         info = self.info()
         del info["store"]["configFile"]
         fixture.validate_fixture(self.root)
-        for version in ("6.1.4", "6.2.0"):
+        for version in ("6.1.4", "6.2.0", "6.2.1"):
             with self.subTest(version=version):
                 audited = copy.deepcopy(info)
                 audited["version"] = {"Version": version}
@@ -565,7 +565,7 @@ class GlobalVaultHostFixtureTests(unittest.TestCase):
                         wrong_path["store"][field] = str(self.parent)
                         with self.assertRaises(fixture.FixtureError):
                             fixture.validate_store_info(self.root, wrong_path)
-        for version in (None, "6.1.5", "5.6.2", "6.2.1", "6.2.0-dev", ["6.2.0"]):
+        for version in (None, "6.1.5", "5.6.2", "6.2.2", "6.2.1-dev", ["6.2.0"]):
             with self.subTest(unknown=version):
                 unknown = copy.deepcopy(info)
                 unknown["version"] = {} if version is None else {"Version": version}

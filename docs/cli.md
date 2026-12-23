@@ -489,9 +489,9 @@ An optional, opt-in read-only runtime-slot layout (`digest-slot`, schema 2) is
 available for new OpenCode 2.x workspaces via `oc-box start --runtime-slots`.
 It runs natively on stock rootless Podman and stock `crun` without a custom OCI
 runtime, and never modifies or converts existing schema-1 `npm-global`
-workspaces. Host-side stopped slot staging requires the audited local Podman
-6.2.0 overlay/SQLite store profile (matching `purge --discard-guarded`) and
-fails closed before creating any workspace or Podman resources on unsupported
+workspaces. Host-side stopped slot staging requires an audited local Podman
+6.2.0 or 6.2.1 overlay/SQLite store profile (matching `purge --discard-guarded`)
+and fails closed before creating any workspace or Podman resources on unsupported
 stores. Slot-capable containers run with
 `--security-opt=no-new-privileges`, `--ulimit=core=0:0`, and a dedicated
 private local volume (`oc-box-slots-<id>`) mounted read-only
@@ -1253,8 +1253,26 @@ The retired single-origin `/auth/oc-box-sessions` iframe wrapper and `--studio`,
 Studio UI external acceptance currently covers Brave (`studio-workspace-only-v2-brave`);
 Firefox support remains deferred for a follow-up release.
 
-After the last client exits, V2 final sync waits up to 30 seconds for the same
-private server's foreground sessions and unconsumed background jobs to settle.
+When the OpenCode 2.x UI of `oc-box start`, `reset` or `web` ends while
+conversation turns, background commands or subagents are still running, the
+launcher says what is running and asks whether to wait or stop. Pressing Enter
+waits until that work has finished; typing `s`, at the question or at any later
+point, stops it and syncs history. Work that needs an answer in the closed UI
+cannot finish, so stop it. Nothing is asked when nothing is running, and without
+a terminal to ask on the launcher stops the work. Closing the terminal window
+skips the exit steps, including this question and history synchronization.
+
+`oc-box stop` from another terminal also ends the wait, but it is not the same
+as typing `s`: it stops the container at once, as it does while the UI is open.
+History is then not synced, and `oc-box sync` alone does not settle work that was
+interrupted this way. The conversations stay in the workspace.
+
+Stopping interrupts running turns and cancels background jobs. Their remaining
+output is not produced, and `oc-box` does not resume them at the next start.
+
+After the last client exits and any wait or stop above, V2 final sync waits up
+to 30 seconds for the same private server's foreground sessions and unconsumed
+background jobs to settle.
 An idle persistent shell terminal does not block this wait. Timeout or an invalid
 activity response refuses live history export. Unless the guarded post-stop path
 below completes in full, history remains pending and the command returns nonzero.
@@ -2789,7 +2807,7 @@ contain private conversation content, just like host archives. The explicit
 
 For a runtime-guarded workspace, plain purge is history-preserving only and
 rejects `--all` and `--delete-sessions`. It requires the original stopped
-container and private home on the verified local rootless Podman 6.2.0
+container and private home on a verified local rootless Podman 6.2.0 or 6.2.1
 overlay/SQLite profile. The native runtime must be ready, use the canonical CLI
 layout, and be a canonical stable OpenCode 2.x (`>= 2.4.0`) release that passes
 the audited closed-world SQLite schema, startup-work, wire, and projection
@@ -2874,8 +2892,8 @@ registration moves intact to private `retired/ID/` metadata after verification.
 If neither resource exists in the selected store, the review shows a
 metadata-only retirement; this does not prove absence in another store.
 
-Podman verification uses the local rootless Podman 6.2.0 overlay/SQLite profile
-and host Python 3.11 or later with SQLite support. Standard configuration
+Podman verification uses a local rootless Podman 6.2.0 or 6.2.1 overlay/SQLite
+profile and host Python 3.11 or later with SQLite support. Standard configuration
 layers and drop-ins are supported when the native store and effective options
 can be verified; cleanup does not change those files. The store must already
 be initialized for the current host boot. Cleanup skips workspaces that are
@@ -2907,7 +2925,7 @@ registration and fence stay in place; this command neither resumes the workspace
 nor makes its project eligible for automatic re-creation.
 
 This recovery mode requires host Python 3.11 or later with SQLite support and
-the checked Podman 6.2.0 rootless overlay/SQLite profile. It uses sealed copies of the engine and
+a checked Podman 6.2.0 or 6.2.1 rootless overlay/SQLite profile. It uses sealed copies of the engine and
 storage configuration and verifies the existing database and boot marker
 before opening the store. Standard layered configuration uses the audited
 Podman lookup order and verifies the sealed store and options. Module and
@@ -5133,8 +5151,8 @@ and does not apply to attach-only clients or `reset`.
 
 Owning `start` only. Create or launch a read-only `digest-slot` (schema 2)
 OpenCode 2.x workspace on stock rootless Podman and stock `crun`. Host-side
-stopped slot staging requires the audited local Podman 6.2.0 overlay/SQLite
-store profile (matching `purge --discard-guarded`) and fails closed before
+stopped slot staging requires an audited local Podman 6.2.0 or 6.2.1
+overlay/SQLite store profile (matching `purge --discard-guarded`) and fails closed before
 workspace creation on unsupported stores. Mounts the
 verified host OpenCode binary read-only (`:ro,Z,nocopy,nosuid,nodev`, `EROFS`
 to container root) from a dedicated local volume (`oc-box-slots-<id>`), stages
@@ -6168,8 +6186,14 @@ global vault mode. oc-box never imports or rewrites plaintext OpenCode JSON
 secrets into its vault.
 
 Legacy env forwarding can use `OPENCODE_AUTH_CONTENT` as a provider-auth
-override; configured global vault mode suppresses this ambient override, without
-disabling ordinary native OpenCode saved/OAuth credential refresh and copying.
+override. Only `env` credential mode forwards it: `none`, `selected` and global
+vault modes ignore the host variable, without disabling ordinary native OpenCode
+saved/OAuth credential refresh and copying, so your saved logins are still copied.
+On OpenCode 2.x, a launch in `none` or `selected` mode also removes a credential an
+earlier launch created from the variable, listed as `oc-box auth override` by
+`opencode auth list` inside the container; logins made any other way are kept. In
+vault mode, or for one you no longer want elsewhere, remove it with
+`opencode auth logout`. On 1.x, log out of that provider inside the container.
 The launcher sets `OC_BOX_CONTAINER=1`, `OPENCODE_DISABLE_SANDBOX=1`, and
 `OPENCODE_DISABLE_AUTOUPDATE=1` inside it, plus its private profile/config.
 OpenCode's existing Bubblewrap plugin is disabled only for this launch;
