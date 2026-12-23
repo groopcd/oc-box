@@ -1108,6 +1108,13 @@ def drive_upgrade(box, config, project):
             status == 0 and (project / "old-t2.txt").read_text() == "hello\n",
             (status, output),
         )
+        check("the old folder is still there for a rollback", old.is_dir())
+        status, output = cli(box, "delete-run", run_id, "--confirm")
+        check(
+            "removing the run removes the old folder too",
+            status == 0 and until(lambda: not old.exists()),
+            (status, output),
+        )
     finally:
         shutil.rmtree(old, ignore_errors=True)
         for folder in (old.parent, old.parent.parent):
