@@ -65,6 +65,15 @@ def evaluate(value, context):
 
 
 class ChangelogWorkflowTests(unittest.TestCase):
+    def test_linkedin_only_docs_never_trigger_a_site_deploy(self):
+        pages = (APP / ".github/workflows/docs-pages.yml").read_text()
+        paths = pages.split("    paths:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
+        listed = re.findall(r"^      - '([^']+)'$", paths, re.M)
+        for name in ("docs/release-announcements.md", "docs/linkedin-editorial.md"):
+            with self.subTest(name=name):
+                self.assertTrue((APP / name).is_file())
+                self.assertGreater(listed.index("!" + name), listed.index("docs/**"))
+
     def test_release_routes_share_a_master_dispatch_without_a_release_write_token(self):
         workflows = APP / ".github/workflows"
         refresh = (workflows / "refresh-release-changelog.yml").read_text()

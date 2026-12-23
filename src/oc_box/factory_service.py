@@ -2110,7 +2110,11 @@ def _serving(stop, owner_is_current, orchestrator, detached):
         return False
     if owner_is_current():
         return not orchestrator.idle_expired()
-    return orchestrator.active()  # runs go on; ready ones are reopened later
+    # Unfinished runs keep it, a ready one included: its plan, findings and check
+    # output exist only here.
+    return orchestrator.keeps_serving() or orchestrator.asked_within(
+        orch_protocol.GRACE_SECONDS
+    )
 
 
 def _listen(

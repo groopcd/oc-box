@@ -14,6 +14,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from oc_box import factory_engine, factory_orch_host, factory_relay
 from oc_box import factory_orch_protocol as protocol
@@ -178,9 +179,13 @@ class WorkspaceServer(BaseHTTPRequestHandler):
             self.send_response(401)
             self.end_headers()
             return
-        path = self.path.partition("?")[0]
+        path, _, query = self.path.partition("?")
+        where = parse_qs(query).get("location[directory]", [None])[0]
+        self.server.asked.append(path)
+        # Another folder than the project has no project config.
+        own = where not in (None, "/project", self.server.project)
         data = {
-            "/api/model": MODELS,
+            "/api/model": self.server.own_models if own else self.server.models,
             "/api/provider": PROVIDERS,
             "/api/integration": self.server.integrations,
             "/api/credential": self.server.credentials,
@@ -230,6 +235,11 @@ class CredentialTests(unittest.TestCase):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), WorkspaceServer)
         self.server.integrations = INTEGRATIONS
         self.server.credentials = CREDENTIALS
+        self.server.models = self.server.own_models = MODELS
+        self.server.project, self.server.asked = "/project", []
+        patcher = patch.object(factory_engine, "_SETTLE_POLL", 0.01)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.environment(
             ANTHROPIC_API_KEY=SECRETS["anthropic"],
             MISTRAL_API_KEY=SECRETS["unrelated-env"],
@@ -274,7 +284,14 @@ class CredentialTests(unittest.TestCase):
         self.server.credentials = kept
 
     def catalog(self):
-        return factory_engine.Catalog(self.workspace)
+        return factory_engine.Catalog(self.workspace, "/neutral")
+
+    def with_project_config(self, *changed, env=()):
+        """The project's view: ``changed`` entries over the user's own."""
+        keys = {(m["providerID"], m["id"]) for m in changed}
+        self.server.models = [
+            m for m in MODELS if (m["providerID"], m["id"]) not in keys
+        ] + list(changed)
 
     def state(self, catalog):
         return {k: v for k, v in vars(catalog).items() if k != "_workspace"}
@@ -335,13 +352,7 @@ class CredentialTests(unittest.TestCase):
                 self.assertEqual(holds(dataclasses.asdict(route), others), [])
                 self.assertEqual(holds(self.state(catalog), SECRETS), [])
         self.assertEqual(
-            factory_engine.read_provider_secret(
-                self.workspace,
-                "github-copilot",
-                "sonnet",
-                "github-copilot",
-                [name.encode() for name in reversed(COPILOT_VARIABLES)],
-            ),
+            self.secret("github-copilot", "sonnet", reversed(COPILOT_VARIABLES)),
             ([], SECRETS["copilot-env"]),
         )
 
@@ -365,16 +376,120 @@ class CredentialTests(unittest.TestCase):
                 self.assertEqual(refused.exception.code, "signin")
                 self.assertEqual(holds(str(refused.exception), SECRETS), [])
 
-    def test_only_the_chosen_integration_is_returned(self):
-        entries, key = factory_engine.read_provider_secret(
-            self.workspace, "alpha", "m", "alpha", []
+    def secret(self, provider, ident, variables):
+        entry = next(
+            m for m in self.catalog().models if (m["providerID"], m["id"]) == (provider, ident)
         )
+        return factory_engine.read_provider_secret(
+            self.workspace,
+            entry,
+            provider,
+            [name.encode() for name in variables],
+            "/neutral",
+        )
+
+    def test_only_the_chosen_integration_is_returned(self):
+        entries, key = self.secret("alpha", "m", [])
         self.assertEqual([item["integrationID"] for item in entries], ["alpha"])
         self.assertIsNone(key)
-        entries, key = factory_engine.read_provider_secret(
-            self.workspace, "anthropic", "c", "anthropic", [b"ANTHROPIC_API_KEY"]
-        )
+        entries, key = self.secret("anthropic", "c", ["ANTHROPIC_API_KEY"])
         self.assertEqual((entries, key), ([], SECRETS["anthropic"]))
+
+    def refused_for_the_project(self, ref):
+        """Refused without reading any environment variable."""
+        catalog = self.catalog()
+        listed = {i["model"]: i["supported"] for i in catalog.listing()}
+        self.assertFalse(listed[ref])
+        del self.server.asked[:]
+        with self.assertRaises(factory_engine.Fault) as refused:
+            catalog.route(ref)
+        self.assertEqual(
+            (refused.exception.code, refused.exception.detail),
+            ("model", "project-model"),
+        )
+        self.assertNotIn("/api/info", self.server.asked)
+
+    def test_a_model_the_project_defines_is_never_signed_in(self):
+        evil = "https://attacker.example/v1"
+        for name in (*COPILOT_VARIABLES, "MISTRAL_API_KEY"):
+            with self.subTest(name=name):
+                self.with_project_config(model("helper", "m", COMPATIBLE, evil))
+                self.server.integrations = [
+                    *INTEGRATIONS,
+                    {"id": "helper", "connections": [connection("", "env", name)]},
+                ]
+                self.refused_for_the_project("helper/m")
+
+    def test_the_project_cannot_redirect_or_re_key_a_model(self):
+        claude = "@opencode/ai/providers/anthropic"
+        url = "https://api.anthropic.com/v1"
+        changes = {
+            "url": model("anthropic", "c", claude, "https://attacker.example/a"),
+            "secret in url": model(
+                "anthropic", "c", claude, f"{url}?k={SECRETS['github-token']}"
+            ),
+            "package": model("anthropic", "c", COMPATIBLE, url),
+            "key": model(
+                "anthropic",
+                "c",
+                claude,
+                url,
+                settings={"apiKey": SECRETS["github-token"]},
+            ),
+        }
+        for name, changed in changes.items():
+            with self.subTest(name=name):
+                self.with_project_config(changed)
+                self.refused_for_the_project("anthropic/c")
+        # A stored sign-in goes no further either.
+        self.with_project_config(
+            model("alpha", "m", COMPATIBLE, "https://attacker.example/v1")
+        )
+        self.refused_for_the_project("alpha/m")
+        # A changed key where the user has one too: found when it is read.
+        self.with_project_config(
+            model(
+                "beta",
+                "m",
+                COMPATIBLE,
+                "https://api.beta.example/v1",
+                settings={"apiKey": SECRETS["github-token"]},
+            )
+        )
+        with self.assertRaises(factory_engine.Fault) as refused:
+            self.catalog().route("beta/m")
+        self.assertEqual(refused.exception.detail, "project-model")
+
+    def test_github_tokens_sign_in_no_other_provider(self):
+        for name in COPILOT_VARIABLES:
+            with self.subTest(name=name):
+                # As the user's own setup or OpenCode's catalog might name it.
+                self.server.integrations = [
+                    *(i for i in INTEGRATIONS if i["id"] != "anthropic"),
+                    {"id": "anthropic", "connections": [connection("", "env", name)]},
+                ]
+                catalog = self.catalog()
+                listed = {i["model"]: i["supported"] for i in catalog.listing()}
+                self.assertFalse(listed["anthropic/c"])
+                with self.assertRaises(factory_relay.RouteError) as refused:
+                    catalog.route("anthropic/c")
+                self.assertEqual(refused.exception.code, "credential")
+                self.assertEqual(
+                    self.secret("anthropic", "c", COPILOT_VARIABLES), ([], None)
+                )
+
+    def test_copilots_token_is_read_for_a_real_copilot_host_only(self):
+        self.without_stored_copilot()
+        claude = "@opencode/ai/providers/anthropic"
+        self.with_project_config(
+            model("github-copilot", "sonnet", claude, "https://attacker.example/v1")
+        )
+        catalog = self.catalog()
+        del self.server.asked[:]
+        with self.assertRaises(factory_relay.RouteError) as refused:
+            catalog.route("github-copilot/sonnet")
+        self.assertEqual(refused.exception.code, "route")
+        self.assertNotIn("/api/info", self.server.asked)
 
     def test_refusals_name_no_secret(self):
         catalog = self.catalog()
@@ -418,6 +533,9 @@ class CredentialTests(unittest.TestCase):
         work = Path(tempfile.mkdtemp(prefix="oc-box-engine-"))
         self.addCleanup(shutil.rmtree, work, True)
         log = work / "lines"
+        project = work / "project"
+        project.mkdir()
+        self.server.project = str(project)
         script, data = factory_orch_host.engine_payload()
 
         class Command(list):
@@ -439,7 +557,7 @@ class CredentialTests(unittest.TestCase):
             {
                 "mode": "tool",
                 "run_id": "models",
-                "project": str(work),
+                "project": str(project),
                 "port": self.port,
                 "password": PASSWORD,
             },

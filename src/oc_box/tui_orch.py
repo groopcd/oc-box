@@ -38,8 +38,11 @@ if __package__:
         FLAG_WORDS,
         STAGE_NAMES,
         blocker_notes,
+        error_text,
+        loading,
         stage_detail,
         state_text,
+        visible,
     )
     from .tui_factory import _WrapRow
 else:
@@ -48,8 +51,11 @@ else:
         FLAG_WORDS,
         STAGE_NAMES,
         blocker_notes,
+        error_text,
+        loading,
         stage_detail,
         state_text,
+        visible,
     )
     from tui_factory import _WrapRow
 
@@ -68,11 +74,6 @@ def _daemon():
     else:
         import factory_orch_daemon
     return factory_orch_daemon
-
-
-def _error_text(code):
-    errors = _client().ERRORS
-    return errors.get(code, errors["unverified"])
 
 
 def _sandbox_text(code):
@@ -144,7 +145,7 @@ _LOGGING = (
 
 
 def _line(value):
-    return "".join(char if char.isprintable() else " " for char in str(value))
+    return "".join(char if char.isprintable() else " " for char in visible(value))
 
 
 def _block(value, prefix="  "):
@@ -436,6 +437,39 @@ class _Action(Button):
         return super().post_message(message)
 
 
+class _ReadScroll(VerticalScroll):
+    """Moves at once, without animation, so rows that only flash by do not count."""
+
+    DEFAULT_CSS = "_ReadScroll { scrollbar-gutter: stable; }"
+    BINDINGS = [
+        Binding("up", "move(-1)", show=False),
+        Binding("down", "move(1)", show=False),
+        Binding("pageup", "page(-1)", show=False),
+        Binding("pagedown,space", "page(1)", show=False),
+        Binding("home", "edge(0)", show=False),
+        Binding("end", "edge(1)", show=False),
+    ]
+
+    def _go_to(self, row):
+        row = max(0, min(self.max_scroll_y, row))
+        self.scroll_to(y=row, animate=False, force=True)
+
+    def action_move(self, rows):
+        self._go_to(self.scroll_y + rows)
+
+    def action_page(self, pages):
+        step = max(1, self.scrollable_content_region.height - 1)
+        row = self.scroll_y + pages * step
+        if pages > 0 and self.scroll_y >= self.max_scroll_y:
+            # At the end, go back to whatever a jump left unread.
+            missed = self.screen.first_unread()
+            row = row if missed is None else missed
+        self._go_to(row)
+
+    def action_edge(self, end):
+        self._go_to(self.max_scroll_y if end else 0)
+
+
 class _OrchModal(ModalScreen):
     """A window bound to one workspace, coordinator generation and run."""
 
@@ -454,6 +488,9 @@ class _OrchModal(ModalScreen):
     """
     BINDINGS = [("escape", "close", "Close")]
     submit_id = None
+    armed_at = 0.0
+    read_id = None  # a _ReadScroll whose every row must be shown before submitting
+    read_all = True
 
     def __init__(self, scope, generation, run_id=None):
         super().__init__()
@@ -463,6 +500,7 @@ class _OrchModal(ModalScreen):
         self.outcome = ""  # about the last write or read
         self.problem = ""  # why submitting is disabled now
         self.hint = ""  # what is still to be done before submitting
+        self.read_rows, self.read_size = set(), None
 
     def status(self, text):
         self.outcome = text
@@ -485,7 +523,26 @@ class _OrchModal(ModalScreen):
     def refresh_submit(self):
         if self.submit_id is not None:
             for button in self.query(f"#{self.submit_id}"):
-                button.disabled = bool(self.problem) or self.busy or not self.ready()
+                button.disabled = (
+                    bool(self.problem)
+                    or self.busy
+                    or not self.ready()
+                    or not self.armed()
+                    or not self.read_all
+                )
+
+    def arm(self):
+        """Accept changes only once this has been on screen for a moment.
+
+        A repeated key or a double click must not answer what was not read.
+        """
+        seconds = self.panel.arm_seconds
+        self.armed_at = time.monotonic() + seconds
+        if seconds > 0:
+            self.set_timer(seconds + 0.02, self.refresh_submit)
+
+    def armed(self):
+        return time.monotonic() >= self.armed_at
 
     def sync(self, panel):
         """Re-check this window against the newest state."""
@@ -501,16 +558,71 @@ class _OrchModal(ModalScreen):
     def on_screen_resume(self):
         if self.closed:
             self.dismiss()
+        elif self.read_id is not None and not self.read_all:
+            self.queue_read()
 
     def action_close(self):
         self.close()
 
     def on_mount(self):
+        if self.read_id is not None and self.must_read():
+            self.read_all = False
+            scroll = self.query_one(self.read_id)
+            for name in ("scroll_y", "virtual_size"):
+                self.watch(scroll, name, self.queue_read, init=False)
+            self.queue_read()
+        self.arm()
+        self.refresh_submit()
+
+    def first_unread(self):
+        if self.read_all or self.read_size is None:
+            return None
+        rows = range(self.read_size.height)
+        return next((row for row in rows if row not in self.read_rows), None)
+
+    def must_read(self):
+        """Whether anything here depends on the text having been read."""
+        return bool(self.query(f"#{self.submit_id}"))
+
+    def queue_read(self):
+        # Only what has been painted counts, so look after the next refresh.
+        self.call_after_refresh(self.note_read)
+
+    def note_read(self):
+        if self.closed or not self.is_current or self.read_id is None:
+            return
+        scroll = self.query_one(self.read_id)
+        view, size = scroll.scrollable_content_region.height, scroll.virtual_size
+        if view <= 0 or size.height <= 0:
+            return
+        if size != self.read_size:  # laid out anew: the rows are other rows
+            self.read_size, self.read_rows = size, set()
+        top = int(scroll.scroll_y)
+        self.read_rows.update(range(top, min(size.height, top + view)))
+        unread = [row for row in range(size.height) if row not in self.read_rows]
+        was, self.read_all = self.read_all, not unread
+        hint = ""
+        if unread:
+            last = unread[0]
+            while last + 1 < size.height and last + 1 not in self.read_rows:
+                last += 1
+            more = " and more" if last - unread[0] + 1 < len(unread) else ""
+            hint = (
+                f"Not shown yet: lines {unread[0] + 1}-{last + 1}{more} of "
+                f"{size.height}. PageDown continues."
+            )
+        if self.read_all and not was:
+            self.arm()  # from when the last of it is on screen
+        if hint != self.hint:
+            self.hint = hint
+            self._show_status()
         self.refresh_submit()
 
     def on_resize(self):
         # One-row controls where a short terminal has no room for borders.
         self.set_class(self.app.size.height < 32, "-short")
+        if self.read_id is not None and self.is_mounted:
+            self.queue_read()
 
     def on_button_pressed(self, event):
         event.stop()
@@ -525,7 +637,7 @@ class _OrchModal(ModalScreen):
         if code is None:
             self.close()
         else:
-            self.status(_UNCONFIRMED if code == "unverified" else _error_text(code))
+            self.status(_UNCONFIRMED if code == "unverified" else error_text(code))
             self.refresh_submit()
 
     def write(self, action, payload, success=""):
@@ -590,6 +702,7 @@ class _Confirm(_OrchModal):
 class _PlanReview(_OrchModal):
     AUTO_FOCUS = "#orch-plan-scroll"
     submit_id = "orch-approve"
+    read_id = "#orch-plan-scroll"
 
     def __init__(self, scope, generation, run):
         super().__init__(scope, generation, run["id"])
@@ -599,7 +712,7 @@ class _PlanReview(_OrchModal):
     def compose(self):
         with Vertical():
             yield Static(Content(_line(self.run["title"])), classes="orch-modal-title")
-            with VerticalScroll(classes="orch-modal-body", id="orch-plan-scroll"):
+            with _ReadScroll(classes="orch-modal-body", id="orch-plan-scroll"):
                 yield Static(plan_content(self.run), markup=False)
             yield Static("", classes="orch-modal-status", markup=False)
             with Horizontal(classes="orch-modal-buttons"):
@@ -638,6 +751,7 @@ class _ApplyReview(_OrchModal):
     DEFAULT_CSS = "_ApplyReview Checkbox { height: auto; width: 1fr; }"
     AUTO_FOCUS = "#orch-apply-scroll"
     submit_id = "orch-apply-confirm"
+    read_id = "#orch-apply-scroll"
 
     def __init__(self, scope, generation, run):
         super().__init__(scope, generation, run["id"])
@@ -653,7 +767,7 @@ class _ApplyReview(_OrchModal):
             )
             # The confirmations follow the results, so the flagged files and
             # objections are passed on the way to them.
-            with VerticalScroll(classes="orch-modal-body", id="orch-apply-scroll"):
+            with _ReadScroll(classes="orch-modal-body", id="orch-apply-scroll"):
                 yield Static(result_content(self.run), markup=False)
                 if "flags" in self.needs:
                     yield Checkbox("I checked the flagged files", id="orch-ack-flags")
@@ -676,8 +790,13 @@ class _ApplyReview(_OrchModal):
     def ready(self):
         return all(self._ack(need) for need in self.needs)
 
+    def refresh_submit(self):
+        super().refresh_submit()
+        for box in self.query(Checkbox):
+            # Also keeps Tab from scrolling straight past what they confirm.
+            box.disabled = not self.read_all
+
     def on_checkbox_changed(self):
-        self.status("" if self.ready() else "To apply, scroll to the end and confirm.")
         self.refresh_submit()
 
     def sync(self, panel):
@@ -695,10 +814,8 @@ class _ApplyReview(_OrchModal):
         elif not run["result"]["apply"]["allowed"]:
             blockers = run["result"]["apply"]["blockers"]
             problem = " ".join(protocol.BLOCKER_TEXT[item] for item in blockers)
-            problem = problem or _error_text("not-appliable")
+            problem = problem or error_text("not-appliable")
         self.hold(problem)
-        if not problem and not self.busy and not self.ready():
-            self.status("To apply, scroll to the end and confirm.")
 
     def submit(self):
         self.write(
@@ -717,6 +834,7 @@ class _AnswerReview(_OrchModal):
     """The whole question, when it did not fit on screen."""
 
     AUTO_FOCUS = "#orch-question-scroll"
+    read_id = "#orch-question-scroll"
     BINDINGS = [
         ("escape", "close", "Close"),
         ("y", "answer('once')", "Allow once"),
@@ -733,14 +851,13 @@ class _AnswerReview(_OrchModal):
         super().__init__(scope, generation, run_id)
         self.request_id, self.content = request["id"], content
         self.answers = protocol.request_answers(request)
-        self.read_all = False  # allowing waits until the end has been on screen
 
     def compose(self):
         with Vertical():
             yield Static(
                 "Read it all, then answer", classes="orch-modal-title", markup=False
             )
-            with VerticalScroll(classes="orch-modal-body", id="orch-question-scroll"):
+            with _ReadScroll(classes="orch-modal-body", id="orch-question-scroll"):
                 yield Static(self.content, markup=False)
             yield Static("", classes="orch-modal-status", markup=False)
             with _WrapRow(classes="orch-modal-buttons"):
@@ -749,26 +866,8 @@ class _AnswerReview(_OrchModal):
                         yield Button(label, id=f"orch-answer-{answer}")
                 yield Button("Close", id="orch-cancel")
 
-    def on_mount(self):
-        scroll = self.query_one("#orch-question-scroll")
-        self.watch(scroll, "scroll_y", self._note_end, init=False)
-        self.call_after_refresh(self._note_end)
-        self.refresh_submit()
-
-    def _note_end(self):
-        scroll = self.query_one("#orch-question-scroll", VerticalScroll)
-        laid_out = scroll.size.height > 0 and scroll.virtual_size.height > 0
-        if not self.read_all and laid_out and scroll.scroll_y >= scroll.max_scroll_y:
-            self.read_all = True
-        hint = (
-            ""
-            if self.read_all or self.answers == ("deny",)
-            else "Scroll to the end to allow."
-        )
-        if hint != self.hint:
-            self.hint = hint
-            self._show_status()
-        self.refresh_submit()
+    def must_read(self):
+        return self.answers != ("deny",)
 
     def refresh_submit(self):
         for answer, _ in self.ANSWERS:
@@ -780,6 +879,7 @@ class _AnswerReview(_OrchModal):
             answer in self.answers
             and not self.problem
             and not self.busy
+            and self.armed()
             and (answer == "deny" or self.read_all)
         )
 
@@ -797,7 +897,7 @@ class _AnswerReview(_OrchModal):
         if not panel.writable(self.generation):
             problem = _STATUS_LOST
         elif request is None:
-            problem = _error_text("request-gone")
+            problem = error_text("request-gone")
         elif protocol.request_answers(request) != self.answers:
             problem = "This question changed. Close and read it again."
         self.hold(problem)
@@ -901,6 +1001,7 @@ class _PagedText(_OrchModal):
         self.title_text, self.action_name, self.payload = title, action, payload
         self.follow = follow  # a transcript keeps being read
         self.head = None  # the diff's commit
+        self.partial = ""  # an unfinished line, shown with the next page
         self.position = 0
         self.reading = False
         self.lost = False
@@ -945,8 +1046,12 @@ class _PagedText(_OrchModal):
         if self.closed or self.lost:
             return
         more = self.query_one("#orch-more", Button)
+        if code == "results-loading":  # refused before anything was read
+            self.status(error_text(code))
+            self.set_timer(1, lambda: self.read(force=True))
+            return
         if code is not None:
-            self.status(_error_text(code))
+            self.status(error_text(code))
             more.disabled = False
             return
         pages = self.query_one("#orch-pages", VerticalScroll)
@@ -969,11 +1074,18 @@ class _PagedText(_OrchModal):
                 "Read-only transcript." if self.shown else "Nothing recorded yet."
             )
         else:
-            if data["text"]:
+            # A page can end inside a line, whose rest would then look like a
+            # line of its own: hold it for the next page.
+            text, self.partial = self.partial + data["text"], ""
+            if data["next"] is not None:
+                end = text.rfind("\n") + 1
+                text, self.partial = text[:end], text[end:]
+            if text:
+                text = text.removesuffix("\n")
                 content = (
-                    _diff_content(data["text"])
+                    _diff_content(text)
                     if self.action_name == "orch_diff"
-                    else Content(data["text"])
+                    else Content("\n".join(map(_line, text.split("\n"))))
                 )
                 pages.mount(Static(content, markup=False))
                 self.shown += 1
@@ -1088,6 +1200,7 @@ class _GoalForm(_OrchModal):
     def on_mount(self):
         if self.again:
             self.status(self._unconfirmed())
+        self.arm()
         self.refresh_submit()
         self.panel.read_models(self)
 
@@ -1110,7 +1223,7 @@ class _GoalForm(_OrchModal):
         ]
         if not rows:
             self.status(
-                _error_text(code or "orch-models")
+                error_text(code or "orch-models")
                 if code or data["state"] == "failed"
                 else "No enabled model with an API key was found."
             )
@@ -1178,7 +1291,7 @@ class _GoalForm(_OrchModal):
         elif snapshot["unavailable"] is not None:
             problem = _sandbox_text(snapshot["unavailable"])
         elif not snapshot["owner"]:
-            problem = _error_text("owner-required")
+            problem = error_text("owner-required")
         elif self.again and panel.awaiting_refresh:
             problem = "Reading the run list again…"
         self.hold(problem)
@@ -1206,7 +1319,7 @@ class _GoalForm(_OrchModal):
                 "before starting again."
             )
         else:
-            self.status(_error_text(code))
+            self.status(error_text(code))
         self.refresh_submit()
 
 
@@ -1254,6 +1367,7 @@ class OrchPanel(Vertical, can_focus=True):
     """
     BINDINGS = [
         Binding("n", "new_goal", "New goal", show=False),
+        Binding("g", "start_factory", "Start Factory", show=False),
         Binding("P", "permissions", "Permissions", show=False),
         Binding("space", "pause", "Pause", show=False),
         Binding("X", "stop_run", "Stop run", show=False),
@@ -1278,6 +1392,8 @@ class OrchPanel(Vertical, can_focus=True):
         super().__init__(classes="-idle")
         self._scope = None
         self.snapshot = None  # the last good orch_snapshot; None while offline
+        self._workspace = None  # selected, running or not
+        self._saved = []  # its saved runs while no coordinator serves them
         self._run = None  # the selected run's view
         self._run_error = None  # (run ID, code) when its last read failed
         self._selected = None
@@ -1343,6 +1459,7 @@ class OrchPanel(Vertical, can_focus=True):
             for action, key, label in (
                 ("back", "Esc", "Runs"),
                 ("open", "Enter", "Open run"),
+                ("start_factory", "g", "Start Factory"),
                 ("recover", "R", "Recover apply"),
                 ("apply", "a", "Apply"),
                 ("plan", "p", "Plan"),
@@ -1409,13 +1526,17 @@ class OrchPanel(Vertical, can_focus=True):
                 or not (unreadable or scope == screen.scope)
             ):
                 self._close(screen, _WORKSPACE_CHANGED)
-        if scope == self._scope:
+        workspace = None
+        if self.app.backend.box is not None and not self.app.demo and item:
+            workspace = item["workspace_id"]
+        if scope == self._scope and workspace == self._workspace:
             return
-        self._scope = scope
+        self._scope, self._workspace = scope, workspace
         self._selected = None
         self._labels = {}
         self.awaiting_refresh = False
-        self._go_offline("unavailable")
+        self._go_offline("unavailable", force=True)
+        self._last_read = 0
         self.refresh_snapshot()
 
     def _modals(self):
@@ -1466,7 +1587,8 @@ class OrchPanel(Vertical, can_focus=True):
     def _take_focus(self):
         """Focus the run list, or the panel while there is no list to focus."""
         runs = self.query_one("#orch-runs")
-        listed = self.snapshot and self.snapshot["runs"] and runs.display
+        rows = self.snapshot["runs"] if self.snapshot else self._saved
+        listed = rows and runs.display
         if self._pane_active() and self.app.screen is self.screen:
             # Set at once, so a read that lands next sees where the focus is.
             self.screen.set_focus(runs if listed else self)
@@ -1478,10 +1600,21 @@ class OrchPanel(Vertical, can_focus=True):
     def keep_draft(self, scope, text):
         self._drafts[scope[0]] = text
 
-    def _go_offline(self, code):
+    def _go_offline(self, code, saved=(), *, force=False):
         """Drop everything read earlier, so nothing stale looks current."""
+        saved = list(saved)
+        if (
+            not force
+            and self.snapshot is None
+            and self._run is None
+            and code == self._offline
+            and saved == self._saved
+        ):
+            return  # nothing changed, so keep the user's text selection
         self.snapshot = self._run = self._request = None
-        self._offline = code
+        self._offline, self._saved = code, saved
+        if saved and self._selected not in [row["id"] for row in saved]:
+            self._selected = default_run(saved)
         if not self.is_attached:
             return
         if any(self in widget.ancestors for widget in self.screen.selections):
@@ -1491,7 +1624,7 @@ class OrchPanel(Vertical, can_focus=True):
 
     def refresh_snapshot(self, interval=0):
         if (
-            self._scope is None
+            self._workspace is None
             or self._reading
             or self.mutating
             or time.monotonic() - self._last_read < interval
@@ -1499,7 +1632,13 @@ class OrchPanel(Vertical, can_focus=True):
             return
         self._reading = True
         self._last_read = time.monotonic()
-        held = (self._run["id"], self._run["revision"]) if self._run else None
+        if self._scope is None:
+            self._read_saved(self._workspace, self._read_revision)
+            return
+        held = None
+        if self._run and not loading(self._run):
+            # A run still loading its saved results is read again until it has them.
+            held = (self._run["id"], self._run["revision"])
         self._read(
             self._scope,
             self._read_revision,
@@ -1508,11 +1647,42 @@ class OrchPanel(Vertical, can_focus=True):
             self._pane_active(),
         )
 
+    def _saved_rows(self, workspace):
+        """The saved runs, read from private state; nothing is started. Off-loop."""
+        try:
+            path, _ = self.app.backend.box.find_workspace(workspace_id=workspace)
+            return ([] if path is None else _daemon().saved_runs(path)), None
+        except Exception as error:
+            return [], getattr(error, "code", None)
+
+    @work(thread=True, group="factory-orch", exit_on_error=False)
+    def _read_saved(self, workspace, revision):
+        rows, code = self._saved_rows(workspace)
+        if self.app.is_running:
+            self.app.call_from_thread(
+                self._finish_saved, workspace, revision, rows, code
+            )
+
+    def _finish_saved(self, workspace, revision, rows, code):
+        self._reading = False
+        if not self.is_attached:
+            return
+        if (
+            workspace != self._workspace
+            or self._scope is not None
+            or revision != self._read_revision
+        ):
+            self._last_read = 0
+            self.refresh_snapshot()
+            return
+        self._go_offline(code or "unavailable", rows)
+
     @work(thread=True, group="factory-orch", exit_on_error=False)
     def _read(self, scope, revision, selected, held, wanted):
         app = self.app
         snapshot = run = None
         code = failed = None
+        saved = []
         try:
             client = _client()
             options = {"state_root": app.backend.box.state_root()}
@@ -1537,6 +1707,9 @@ class OrchPanel(Vertical, can_focus=True):
         except Exception as error:
             code = getattr(error, "code", "unavailable")
             snapshot = None
+            if code == "unavailable":  # no coordinator answers
+                saved, failure = self._saved_rows(scope[0])
+                code = failure or code
         if app.is_running:
             app.call_from_thread(
                 self._finish_read,
@@ -1545,9 +1718,10 @@ class OrchPanel(Vertical, can_focus=True):
                 snapshot,
                 run,
                 code or failed,
+                saved,
             )
 
-    def _finish_read(self, scope, revision, snapshot, run, code):
+    def _finish_read(self, scope, revision, snapshot, run, code, saved=()):
         self._reading = False
         if not self.is_attached:
             return
@@ -1557,7 +1731,7 @@ class OrchPanel(Vertical, can_focus=True):
             return
         if snapshot is None:
             self.awaiting_refresh = False
-            self._go_offline(code or "unavailable")
+            self._go_offline(code or "unavailable", saved)
             return
         replaced = (
             self.snapshot is not None
@@ -1580,7 +1754,7 @@ class OrchPanel(Vertical, can_focus=True):
             and error == code
             and not self.awaiting_refresh
         )
-        self.snapshot, self._offline = snapshot, None
+        self.snapshot, self._offline, self._saved = snapshot, None, []
         self.awaiting_refresh = False
         ids = [row["id"] for row in snapshot["runs"]]
         if self._selected not in ids:
@@ -1611,7 +1785,7 @@ class OrchPanel(Vertical, can_focus=True):
     def _render_all(self):
         if not self.is_attached or not self.query("#orch-summary"):
             return
-        self.set_class(self.snapshot is None, "-idle")
+        self.set_class(self.snapshot is None and not self._saved, "-idle")
         self._render_bar()
         self._render_runs()
         self._render_main()
@@ -1624,12 +1798,18 @@ class OrchPanel(Vertical, can_focus=True):
         if snapshot is None:
             if self.app.demo:
                 text = "Factory is not part of the synthetic demo."
+            elif self._saved:
+                text = (
+                    f"Factory is not running · {_count(len(self._saved), 'saved run')}."
+                )
+                if self._offline == "storage":
+                    notice = error_text(self._offline)
             elif self._scope is None:
                 text = "Factory offline: the workspace is not running."
             else:
                 text = "Factory offline."
-                if self._offline == "orch-unsupported":
-                    notice = _error_text(self._offline)
+                if self._offline in ("orch-unsupported", "storage"):
+                    notice = error_text(self._offline)
             summary = Content.assemble(("Goals and agents · ", "bold"), text)
         else:
             working = sum(row["group"] == "working" for row in snapshot["runs"])
@@ -1652,7 +1832,7 @@ class OrchPanel(Vertical, can_focus=True):
 
     def _render_runs(self):
         runs = self.query_one("#orch-runs", OptionList)
-        rows = self.snapshot["runs"] if self.snapshot else []
+        rows = self.snapshot["runs"] if self.snapshot else self._saved
         keys = [
             (
                 row["id"],
@@ -1725,11 +1905,15 @@ class OrchPanel(Vertical, can_focus=True):
             self._request = None
             text = "Loading the run…" if self._selected else "No run selected."
             if self._run_error and self._run_error[0] == self._selected:
-                text = f"This run could not be read. {_error_text(self._run_error[1])}"
-            head.update(Content(text))
+                text = f"This run could not be read. {error_text(self._run_error[1])}"
+            saved = next(
+                (row for row in self._saved if row["id"] == self._selected), None
+            )
+            head.update(Content(text) if saved is None else self._saved_content(saved))
             return
         # Room for the scrollbar, which appears once the run is longer than the pane.
         width = self.query_one("#orch-scroll").content_size.width - 2
+        waiting = loading(run) and not self.snapshot["owner"]
         parts = [
             Content.styled(_line(run["title"] or run["id"]), "bold"),
             stage_line(run["stages"], width if width > 0 else 40),
@@ -1740,7 +1924,9 @@ class OrchPanel(Vertical, can_focus=True):
             ),
         ]
         if detail := stage_detail(run):
-            parts.append(Content.styled(detail, "$warning"))
+            parts.append(Content.styled(_line(detail), "$warning"))
+        if waiting:
+            parts.append(Content.styled(error_text("owner-required"), "$warning"))
         for warning in run["warnings"]:
             parts.append(Content.styled(protocol.WARNING_TEXT[warning], "$warning"))
         if run["truncated"]:
@@ -1759,6 +1945,29 @@ class OrchPanel(Vertical, can_focus=True):
         if result.display:
             result.update(result_content(run))
         self._render_notes()
+
+    def _saved_content(self, row):
+        """All that is known of a run while no coordinator serves it."""
+        parts = [
+            (_line(row["id"]) + "\n", "bold"),
+            f"State: {row['state']} · {_line(row['summary'])}\n",
+            (
+                "Factory is not running, so only these saved facts are shown.\n",
+                "$text-muted",
+            ),
+        ]
+        if row["recoverable"]:
+            parts.append(
+                (
+                    "An apply did not finish cleanly; recover it once it runs.\n",
+                    "$warning",
+                )
+            )
+        if self._scope is None:
+            parts.append(("Open the workspace with 'oc-box start' first.", "$warning"))
+        elif not self.app.read_only:
+            parts.append(("Press g to start Factory and open this run.", "$warning"))
+        return Content.assemble(*parts)
 
     def _agent_rows(self):
         """Agent table rows; two queued reviewers share one, as they start together."""
@@ -1886,7 +2095,7 @@ class OrchPanel(Vertical, can_focus=True):
                     return request
         return requests[0] if requests else None
 
-    def _render_card(self, *, chosen=False):
+    def _render_card(self):
         card = self.query_one("#orch-card")
         request = self._shown_request()
         card.display = request is not None
@@ -1897,9 +2106,9 @@ class OrchPanel(Vertical, can_focus=True):
         shown = (self._run["id"], request["id"])
         if shown != self._request:
             self._request = shown
-            # A deliberate choice can be answered at once; a change that
-            # arrived by itself must be on screen long enough to be read.
-            self._armed_at = 0 if chosen else time.monotonic() + self.arm_seconds
+            # Whatever changed it, even "]", an answer waits until it was shown:
+            # a fast second key would act on text not yet laid out.
+            self._armed_at = time.monotonic() + self.arm_seconds
             self.query_one("#orch-card-scroll", VerticalScroll).scroll_home(
                 animate=False
             )
@@ -2005,6 +2214,8 @@ class OrchPanel(Vertical, can_focus=True):
             return self.has_class("-narrow") and self.has_class("-detail")
         if action == "open":
             return listing and self._selected is not None
+        if action == "start_factory":
+            return writer and bool(self._saved) and self.snapshot is None
         if listing and action in ("message", "stop_agent", "transcript"):
             return False
         run = self._run
@@ -2057,6 +2268,7 @@ class OrchPanel(Vertical, can_focus=True):
     def check_action(self, action, parameters):
         if action in (
             "open",
+            "start_factory",
             "new_goal",
             "permissions",
             "pause",
@@ -2097,9 +2309,13 @@ class OrchPanel(Vertical, can_focus=True):
             if action in ("answer", "reply")
             else ((self._run["id"], self._agent) if self._run else None)
         )
-        if action not in ("new_goal", "permissions", "back", "open") and (
-            target != current
-        ):
+        if action not in (
+            "new_goal",
+            "start_factory",
+            "permissions",
+            "back",
+            "open",
+        ) and (target != current):
             return
         await self.run_action(button.orch_action)
 
@@ -2138,7 +2354,7 @@ class OrchPanel(Vertical, can_focus=True):
             self._agent = key
             self._request_picked = None
             self._render_agent()
-            self._render_card(chosen=True)
+            self._render_card()
             self._render_controls()
 
     def on_data_table_row_selected(self, event):
@@ -2166,7 +2382,7 @@ class OrchPanel(Vertical, can_focus=True):
         shown = self._shown_request()
         index = (requests.index(shown) + 1) % len(requests)
         self._request_picked = requests[index]["id"]
-        self._render_card(chosen=True)
+        self._render_card()
         self._render_controls()
 
     def _seen(self):
@@ -2184,7 +2400,7 @@ class OrchPanel(Vertical, can_focus=True):
         if self._writing() or self._request is None or answer not in self._answers:
             return
         seen = self._seen()
-        if seen and answer != "deny" and time.monotonic() < self._armed_at:
+        if seen and time.monotonic() < self._armed_at:
             self.app._message("The question just changed: read it, then answer.")
             return
         run_id, request_id = self._request
@@ -2258,7 +2474,7 @@ class OrchPanel(Vertical, can_focus=True):
                     run is not None
                     and any(item["id"] == request_id for item in run["requests"])
                 ),
-                gone=_error_text("request-gone"),
+                gone=error_text("request-gone"),
             )
         )
 
@@ -2292,7 +2508,7 @@ class OrchPanel(Vertical, can_focus=True):
                         for agent in run["agents"]
                     )
                 ),
-                gone=_error_text("agent-finished"),
+                gone=error_text("agent-finished"),
             )
         )
 
@@ -2454,11 +2670,16 @@ class OrchPanel(Vertical, can_focus=True):
         if any(isinstance(screen, _GoalForm) for screen in self._modals()):
             return
         self._opening = True
-        self._connect(self._scope)
+        self._connect(self._scope, True)
+
+    def action_start_factory(self):
+        if not self._opening:
+            self._opening = True
+            self._connect(self._scope, False)
 
     @work(thread=True, group="factory-orch-connect", exit_on_error=False)
-    def _connect(self, scope):
-        """Start the coordinator if needed: the user asked for a new goal."""
+    def _connect(self, scope, form):
+        """Start the coordinator if needed: the user asked for it or a new goal."""
         app = self.app
         snapshot, code = None, None
         try:
@@ -2473,16 +2694,21 @@ class OrchPanel(Vertical, can_focus=True):
         except Exception as error:
             code = getattr(error, "code", "unavailable")
         if app.is_running:
-            app.call_from_thread(self._connected, scope, snapshot, code)
+            app.call_from_thread(self._connected, scope, snapshot, code, form)
 
-    def _connected(self, scope, snapshot, code):
+    def _connected(self, scope, snapshot, code, form):
         self._opening = False
         if not self.is_attached or scope != self._scope or not self._current():
             return
         if snapshot is None:
-            message = _error_text(code)
+            message = error_text(code)
             self.app._message(message)
             self.app.notify(message, severity="warning", markup=False)
+            return
+        if not form:
+            self.app._message("Factory started.")
+            self._last_read = 0
+            self.refresh_snapshot()
             return
         if self.app.screen is not self.screen or not self._pane_active():
             return
@@ -2595,7 +2821,7 @@ class OrchPanel(Vertical, can_focus=True):
             self.awaiting_refresh = True
             message = success
             if code is not None:
-                message = _UNCONFIRMED if code == "unverified" else _error_text(code)
+                message = _UNCONFIRMED if code == "unverified" else error_text(code)
                 self.app.notify(message, severity="warning", markup=False)
             self.app._message(message)
             self._render_controls()
@@ -2677,7 +2903,7 @@ class OrchPanel(Vertical, can_focus=True):
             message = (
                 "A Factory start was not confirmed. Check the run list."
                 if code == "unverified"
-                else _error_text(code)
+                else error_text(code)
             )
             self.app._message(message)
             self.app.notify(message, severity="warning", markup=False)

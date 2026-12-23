@@ -7,6 +7,7 @@ cannot pose as a menu line. The wording about a run's state is shared with the
 Textual view.
 """
 
+import re
 import secrets
 import shlex
 import time
@@ -53,6 +54,9 @@ FLAG_WORDS = {
 }
 _MARKS = {"done": " ✓", "active": " ●", "failed": " ✗", "waiting": ""}
 _PERMISSIONS = {"ask": "ask each time", "auto": "auto (network still asks)"}
+# A read refused while saved results load is asked again this often, half a second
+# apart.
+_LOAD_TRIES = 20
 _DECISIONS = {
     "pending": "pending",
     "approve": "approves",
@@ -71,28 +75,47 @@ _ANSWER_KEYS = (
 _UNCONFIRMED = "Not confirmed: check the run before trying again. Nothing was retried."
 
 
+# Printable characters that show as nothing or as a space, so that text could
+# hide something or look like other text.
+_UNSEEN = re.compile(
+    "[\u00a0\u00ad\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f"
+    "\u2000-\u200f\u202a-\u202f\u205f-\u206f\u2800\u3000\u3164\ufe00-\ufe0f\ufeff"
+    "\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d159\U0001d173-\U0001d17a"
+    "\U000e0000-\U000e0fff]"
+)
+
+
+def visible(value):
+    """Show otherwise invisible characters as ``<U+XXXX>``."""
+    return _UNSEEN.sub(lambda match: f"<U+{ord(match[0]):04X}>", str(value))
+
+
 def _quote(value):
     return "\n".join(f"  | {line}" for line in str(value).split("\n"))
 
 
 def _cells(char):
-    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
+    # Ambiguous widths count double: wrapping early is safe, late is not.
+    return 2 if unicodedata.east_asian_width(char) in "WFA" else 1
 
 
-def _rows(text, columns):
+def _rows(text, columns, *, diff=False):
     """``text`` as screen rows, with nothing dropped.
 
-    Long lines continue indented, so wrapped text never starts in the menu's own
-    column.
+    Long lines continue after a mark, so wrapped text never starts a row the way
+    the menu's own lines do. In a diff the mark keeps the line's own sign.
     """
     rows = []
     for line in text.split("\n"):
-        mark = "  \u21b3 " if line.startswith("  | ") else "    "
+        if diff:
+            mark = (line[:1] if line[:1] in ("+", "-") else " ") + "\u21b3 "
+        else:
+            mark = "  \u21b3 "
         row, used = "", 0
         for char in line:
             if used + _cells(char) >= columns:
                 rows.append(row)
-                row, used = mark, len(mark)
+                row, used = mark, len(mark) + 1
             row += char
             used += _cells(char)
         rows.append(row)
@@ -101,6 +124,18 @@ def _rows(text, columns):
 
 def _one(value):
     return str(value).replace("\n", " ")
+
+
+def error_text(code):
+    """The client's wording, except where it names the command line."""
+    if code == "head-mismatch":
+        return "This run's result is not the one you read. Read the results again."
+    return factory_client.ERRORS.get(code, factory_client.ERRORS["unverified"])
+
+
+def loading(run):
+    """A ready run whose saved results are still being read."""
+    return run["state"] == "ready" and run["result"] is None
 
 
 def _active(run):
@@ -116,6 +151,8 @@ def state_text(run, recover):
         )
     elif state == "awaiting_plan":
         text = "Read the plan, then approve it. Agents have not started."
+    elif loading(run):
+        text = "The saved results are still loading."
     elif state == "ready":
         text = "Ready to review. Your checkout is unchanged until you apply."
     elif state == "applied":
@@ -171,14 +208,31 @@ def blocker_notes(run):
 class _Menu:
     def __init__(self, box, path, data, *, show, ask, checked, pick_models, size):
         self.box, self.path, self.data = box, path, data
-        self.show, self.ask, self.checked = show, ask, checked
+        self._show, self._ask, self.checked = show, ask, checked
         self.pick_models, self.size = pick_models, size
         self.goal = ""  # kept for another try within this menu only
 
+    def fitted(self, text):
+        """Escaped and wrapped, so untrusted text cannot pose as a menu row."""
+        return "\n".join(_rows(visible(text), self.size()[0]))
+
+    def show(self, text):
+        return self._show(self.fitted(text))
+
+    def ask(self, prompt):
+        return self._ask(self.fitted(prompt))
+
     def read(self, action, payload=None):
-        return factory_client.orch(
-            self.data["id"], action, payload, state_root=self.box.state_root()
-        )
+        for attempt in range(1, _LOAD_TRIES + 1):
+            try:
+                return factory_client.orch(
+                    self.data["id"], action, payload, state_root=self.box.state_root()
+                )
+            except factory_client.FactoryError as error:
+                # Refused before anything was read: ask again shortly.
+                if error.code != "results-loading" or attempt == _LOAD_TRIES:
+                    raise
+                time.sleep(0.5)
 
     def send(self, action, payload, generation):
         """One change the user just confirmed at the host terminal; never resent."""
@@ -197,7 +251,10 @@ class _Menu:
         try:
             self.send(action, payload, generation)
         except factory_client.FactoryError as error:
-            self.show(f"\n{_UNCONFIRMED if error.code == 'unverified' else error}\n")
+            text = (
+                _UNCONFIRMED if error.code == "unverified" else error_text(error.code)
+            )
+            self.show(f"\n{text}\n")
         else:
             self.show(f"\n{done}\n")
 
@@ -274,7 +331,7 @@ class _Menu:
         """Show one run until the user goes back; False leaves the menu."""
         while True:
             try:
-                reply = self.read("orch_run", {"run_id": run_id})
+                reply = self.loaded(run_id)
             except factory_client.FactoryError as error:
                 if error.code != "not-found":
                     raise
@@ -309,6 +366,18 @@ class _Menu:
                 choices[choice][1](run, generation)
             elif choice != "u":
                 self.show("That is not a menu choice. Nothing was changed.\n")
+
+    def loaded(self, run_id):
+        """The run, given a moment to load its saved results."""
+        reply = self.read("orch_run", {"run_id": run_id})
+        if loading(reply["run"]):
+            self.show("\nLoading the saved results…\n")
+        for _ in range(_LOAD_TRIES):
+            if not loading(reply["run"]):
+                break
+            time.sleep(0.5)
+            reply = self.read("orch_run", {"run_id": run_id})
+        return reply
 
     def plan(self, run, generation=None):
         return self.read_through(_plan_text(run))
@@ -417,33 +486,36 @@ class _Menu:
                 text += data["text"]
                 offset = data["next"]
         except factory_client.FactoryError as error:
-            self.show(f"\n{error}\n")
+            self.show(f"\n{error_text(error.code)}\n")
         return text
 
     def diff(self, run, generation=None):
-        head, offset, lines = run["result"]["head"], 0, [""]
+        head, offset, rows, partial = run["result"]["head"], 0, [], ""
         columns, height = self.size()
         page = max(3, height - 3)
         while True:
-            while offset is not None and len(lines) <= page:
+            while offset is not None and len(rows) <= page:
                 try:
                     data = self.read(
                         "orch_diff", {"run_id": run["id"], "offset": offset}
                     )
                 except factory_client.FactoryError as error:
-                    self.show(f"\n{error}\n")
+                    self.show(f"\n{error_text(error.code)}\n")
                     return
                 if data["head"] != head:
                     self.show("\nThe results changed. Read them again.\n")
                     return
-                first, *rest = data["text"].split("\n")
-                lines[-1] += first
-                lines.extend(rest)
-                offset = data["next"]
-            rows = _rows("\n".join(lines).rstrip("\n"), columns)
-            shown, lines = rows[:page], rows[page:] or [""]
+                text, partial, offset = partial + data["text"], "", data["next"]
+                if offset is not None:  # a page can end inside a line
+                    end = text.rfind("\n") + 1
+                    text, partial = text[:end], text[end:]
+                if text:
+                    # Only the last line's own break goes, never a blank line.
+                    text = visible(text.removesuffix("\n"))
+                    rows.extend(_rows(text, columns, diff=True))
+            shown, rows = rows[:page], rows[page:]
             self.show("\n".join(shown) + "\n")
-            if offset is None and lines == [""]:
+            if offset is None and not rows:
                 return
             if self.ask("[Enter] More of the diff  [q] Stop: ") != "":
                 return
@@ -591,7 +663,7 @@ class _Menu:
                     "Check the run list before starting another.\n"
                 )
             else:
-                self.show(f"\n{error}\n")
+                self.show(f"\n{error_text(error.code)}\n")
             return None
         self.goal = ""
         self.show(f"\nStarted {run_id}.\n")
@@ -625,7 +697,7 @@ def _asks(run, request):
 
 def _status_text(run):
     lines = [
-        f"\n{_one(run['title']) or run['id']} · {run['id']}",
+        f"\nRun: {_one(run['title']) or run['id']} · {run['id']}",
         " · ".join(
             STAGE_NAMES[stage["id"]] + _MARKS[stage["state"]] for stage in run["stages"]
         ),
@@ -746,6 +818,24 @@ def _result_text(run):
     if run["state"] == "ready":
         lines.extend(text for _, text in blocker_notes(run))
     return "\n".join(lines) + "\n"
+
+
+def saved_menu(rows, *, show, ask, columns=80):
+    """List the saved runs while no coordinator runs; True to start Factory.
+
+    Only their saved facts exist, so a run is named by its ID.
+    """
+    show(
+        "\nFactory is not running."
+        + (" Saved runs:\n" if rows else " There are no saved runs.\n")
+    )
+    for row in rows:
+        recover = " · recovery needed" if row["recoverable"] else ""
+        line = f"  {row['id']} · {row['state']} · {_one(row['summary'])}{recover}"
+        show("\n".join(_rows(visible(line), columns)) + "\n")
+    if rows:
+        show("Their details open once Factory runs.\n")
+    return ask("[s] Start Factory  [Enter] Back: ") == "s"
 
 
 def menu(box, path, data, *, show, ask, checked, pick_models, size=lambda: (80, 24)):

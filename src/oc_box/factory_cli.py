@@ -468,6 +468,8 @@ def _print_result(protocol, run, result):
         print(f"  Check {check['name']}: {check['state']}{base}")
     if not result["checks"]:
         print("  Checks: not tested")
+    if result["details_lost"]:
+        print("  " + protocol.DETAILS_LOST_TEXT)
     for review in result["reviews"]:
         print(f"  Review {review['agent_id']}: {review['decision']}")
         for finding in review["findings"]:

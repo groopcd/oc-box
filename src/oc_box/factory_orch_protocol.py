@@ -1,10 +1,12 @@
 """Constants and validators for the Factory orchestrator protocol.
 
-Shared by the coordinator, every client surface and the test fixture. It imports
-no other oc-box module. Sizes are UTF-8 bytes unless a name says otherwise.
+Shared by the coordinator, every client surface and the test fixture. Of oc-box
+it imports only ``factory_text``. Sizes are UTF-8 bytes unless a name says
+otherwise.
 
 Text in a view comes from models, agents and project files: render it as plain
-text and never as markup or terminal control sequences.
+text and never as markup or terminal control sequences. The coordinator already
+passed it through ``visible``; do the same with any other untrusted text.
 """
 
 import copy
@@ -12,6 +14,11 @@ import json
 import re
 import unicodedata
 from typing import NamedTuple
+
+if __package__:
+    from .factory_text import visible
+else:
+    from factory_text import visible
 
 
 # ---- transport ----------------------------------------------------------------
@@ -104,6 +111,7 @@ ROLE_SECONDS = {"planner": 15 * 60, "builder": 45 * 60, "reviewer": 15 * 60}
 STEP_SECONDS = 15 * 60  # each prepare or check command
 HOST_HOLD_SECONDS = 120
 IDLE_SECONDS = 30 * 60
+GRACE_SECONDS = 60  # without its window, after the last run: time to read it
 PING_SECONDS = 60
 ENGINE_LINE_LIMIT = 1024 * 1024
 NOTE_PORT = 47814
@@ -249,10 +257,18 @@ NEEDS_TEXT = {
     "findings": "Confirm the reviewers' objections.",
 }
 NETWORK_WARNING = "The agent can send data to this site."
+# For a result with ``details_lost``, reopened after a restart.
+DETAILS_LOST_TEXT = (
+    "Review and check details were not kept after a restart; read the diff."
+)
 # A request that does not fit a view says so in its message.
 HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
 HIDDEN_PATTERNS_NOTICE = (
     "Not all that 'run' would allow can be shown; answer 'once' or 'deny'."
+)
+# What a model refused for the project's config shows as its stage's detail.
+PROJECT_MODEL_TEXT = (
+    "The project's config defines or changes this model's endpoint or key."
 )
 
 # ---- identifiers --------------------------------------------------------------
@@ -314,13 +330,13 @@ def normalize(value):
     return value if _printable(value) else "".join(filter(_allowed, value))
 
 
-def clip(value, limit, *, lines=False):
-    """Make untrusted text safe for a view; a cut value ends with an ellipsis."""
-    value = str(value)[: limit + 1].replace("\r\n", "\n").replace("\t", "    ")
+def clip(value, limit, *, lines=False, prose=False):
+    """Make untrusted text safe for a view: ``visible``, as ``prose`` or not, and
+    a cut value ends with an ellipsis."""
+    value = str(value)[: limit + 1].replace("\r\n", "\n")
     if not lines:
         value = value.replace("\n", " ")
-    if not _printable(value):
-        value = "".join(char if _allowed(char) else "\ufffd" for char in value)
+    value = visible(value, prose=prose)
     data = value.encode()
     if len(data) <= limit:
         return value
@@ -655,6 +671,8 @@ _RESULT = _object(
             len(REVIEWER_IDS),
             unique=("agent_id",),
         ),
+        # Findings, notes and what the checks ran and printed are only in memory.
+        "details_lost": _bool,
         "apply": _object(
             {
                 "allowed": _bool,
@@ -805,6 +823,34 @@ def _unique_keys(pairs):
     return value
 
 
+def shown_plan(plan):
+    """A plan as its user reads it: paths and commands strictly, words as prose."""
+
+    def words(text):
+        return visible(text, prose=True)
+
+    return {
+        **plan,
+        "summary": words(plan["summary"]),
+        "tasks": [
+            {
+                **task,
+                "name": words(task["name"]),
+                "goal": words(task["goal"]),
+                "paths": [visible(path) for path in task["paths"]],
+            }
+            for task in plan["tasks"]
+        ],
+        "checks": [
+            {
+                "name": visible(check["name"]),
+                "argv": [visible(arg) for arg in check["argv"]],
+            }
+            for check in plan["checks"]
+        ],
+    }
+
+
 def parse_plan(reply):
     """``{title, summary, tasks, checks}`` from the planner's final reply, or None.
 
@@ -819,7 +865,10 @@ def parse_plan(reply):
         )
     except (ValueError, RecursionError):
         return None
-    if not _PLAN_REPLY(value):
+    # The user approves the shown form, so it too must fit: nothing is cut.
+    if not _PLAN_REPLY(value) or not _PLAN_REPLY(
+        {**shown_plan(value), "title": visible(value["title"], prose=True)}
+    ):
         return None
     del value["version"]
     return value

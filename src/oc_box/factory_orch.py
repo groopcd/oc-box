@@ -10,6 +10,7 @@ written to ``factory/orch-v1.json``.
 """
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -217,9 +218,13 @@ def _line(value, limit=protocol.LATEST_BYTES):
 
 
 def _exact(value, limit, *, lines=False):
-    """Whether a view shows all of ``value``; only tabs and CRLF look different."""
+    """Whether a view shows all of ``value`` and it may be allowed: nothing cut,
+    and no control or format character. Other invisible and right-to-left ones
+    show as escapes."""
     plain = value.replace("\r\n", "\n").replace("\t", "    ")
-    return protocol.clip(value, limit, lines=lines) == plain
+    return protocol._printable(plain) and (
+        protocol.clip(value, limit, lines=lines) == protocol.visible(plain)
+    )
 
 
 def _fits(items):
@@ -388,6 +393,7 @@ class Orchestrator:
     # ---- lifecycle --------------------------------------------------------------
     def start(self):
         self.owner = self._host.owner_ready()
+        self._anchor()
         self._ticker = threading.Thread(target=self._tick_loop, daemon=True)
         self._ticker.start()
 
@@ -401,6 +407,20 @@ class Orchestrator:
     def active(self):
         with self.lock:
             return any(run.state in _ACTIVE for run in self.runs.values())
+
+    def keeps_serving(self):
+        """Whether unfinished runs keep a detached coordinator without its window:
+        a ready one only while the container it was seen with is watched."""
+        with self.lock:
+            return any(
+                run.state in _ACTIVE
+                or (run.state == "ready" and run.identity is not None)
+                for run in self.runs.values()
+            )
+
+    def asked_within(self, seconds):
+        with self.lock:
+            return time.monotonic() - self._touched < seconds
 
     def idle_expired(self):
         with self.lock:
@@ -517,7 +537,10 @@ class Orchestrator:
     def _log(self, run, agent, kind, text):
         agent.sequence += 1
         text = protocol.clip(
-            protocol.normalize(str(text)), protocol.ENTRY_BYTES, lines=True
+            str(text),
+            protocol.ENTRY_BYTES,
+            lines=True,
+            prose=kind in ("reply", "prompt", "note"),
         )
         agent.transcript.append({"seq": agent.sequence, "kind": kind, "text": text})
         agent.size += len(text.encode())
@@ -829,6 +852,8 @@ class Orchestrator:
                 return
             if error.code == "model":
                 text = factory_relay.REASONS.get(detail)
+                if detail == "project-model":
+                    text = protocol.PROJECT_MODEL_TEXT
             elif error.code == "sandbox":
                 text = factory_sandbox.REASONS.get(detail)
                 if detail in protocol.UNAVAILABLE:
@@ -1085,7 +1110,7 @@ class Orchestrator:
             if not protocol.valid_result(result):
                 raise ValueError("invalid result")
             run.result = result
-            run.diff = protocol.normalize(diff)
+            run.diff = protocol.visible(diff)
             for review in result["reviews"]:
                 agent = run.agents.get(review["agent_id"])
                 if agent is not None and review["decision"] in _REVIEW_WORDS:
@@ -1093,8 +1118,8 @@ class Orchestrator:
             self._touch(run)
 
     def _output(self, run, name, text):
-        text = protocol.normalize(str(text))
-        data = text.encode()[-protocol.OUTPUT_TAIL :]
+        data = protocol.visible(str(text)).encode()[-protocol.OUTPUT_TAIL :]
+        name = protocol.clip(name, protocol.NAME_BYTES)  # as the view lists it
         run.outputs[name] = data.decode("utf-8", "ignore")
 
     def _progress(self, run, stage, detail):
@@ -1413,6 +1438,7 @@ class Orchestrator:
         text = protocol.normalize(text)
         if not protocol.valid_note(to, kind, text):
             return
+        text = protocol.clip(text, protocol.NOTE_BYTES, lines=True, prose=True)
         total = sum(note["from"] != "you" for note in run.notes)
         if agent.notes >= protocol.NOTES_PER_AGENT or total >= protocol.NOTES_PER_RUN:
             return
@@ -1475,7 +1501,7 @@ class Orchestrator:
             "needs": result["apply"]["needs"],
             "blockers": blockers,
         }
-        return result
+        return _shown_result(result)
 
     def _row(self, run):
         unloaded = "Open the workspace to load the results"
@@ -1496,16 +1522,19 @@ class Orchestrator:
             "warnings": list(run.warnings),
             "truncated": False,
             "stages": self._stages(run),
-            "plan": run.plan,
+            "plan": run.plan and protocol.shown_plan(run.plan),
             "agents": [
                 {
                     "id": agent.id,
                     "role": agent.role,
-                    "name": protocol.clip(agent.name, protocol.NAME_BYTES) or agent.id,
+                    "name": protocol.clip(agent.name, protocol.NAME_BYTES, prose=True)
+                    or agent.id,
                     "model": agent.model,
                     "state": agent.state,
                     "group": protocol.agent_group(agent.state, agent.id in waiting),
-                    "task": protocol.clip(agent.task, protocol.TASK_BYTES, lines=True),
+                    "task": protocol.clip(
+                        agent.task, protocol.TASK_BYTES, lines=True, prose=True
+                    ),
                     "latest": _line(agent.latest),
                     "changes": agent.changes,
                     "changes_total": agent.changes_total,
@@ -1700,10 +1729,15 @@ class Orchestrator:
             run.max_agents = payload["max_agents"]
             run.base = payload["base"]
             run.goal = payload["goal"]
-            run.title = protocol.clip(run.goal.strip(), protocol.TITLE_BYTES)
+            run.title = protocol.clip(
+                run.goal.strip(), protocol.TITLE_BYTES, prose=True
+            )
             self.runs[run.id] = run
             self._keys[key] = (digest, run.id)
             self.lost = False
+            for other in self.runs.values():
+                if other.state == "ready":  # now kept for today's container
+                    other.identity = None
             self._touch(run)
             if self.broken:
                 del self.runs[run.id]
@@ -1756,13 +1790,15 @@ class Orchestrator:
             else:
                 run.requests.remove(request)
                 if answer == "deny":
-                    self._reply(
-                        run,
-                        agent,
-                        request,
-                        "reject",
-                        message or "The user denied this.",
-                    )
+                    default = "The user denied this."
+                    if not request.shown:  # tell the agent what to do instead
+                        default = (
+                            "Denied: too long to show the user in full. Split it "
+                            f"into at most {protocol.REQUEST_ITEMS} commands a "
+                            f"call, each under {protocol.RESOURCE_BYTES} bytes, "
+                            "with no control characters."
+                        )
+                    self._reply(run, agent, request, "reject", message or default)
                 else:
                     if answer == "run":
                         run.grants |= {
@@ -2044,7 +2080,7 @@ class Orchestrator:
             if result is False or not protocol.valid_result(result):
                 self._end(run, "failed", "artifact")
                 return
-            run.result, run.diff = result, protocol.normalize(diff)
+            run.result, run.diff = result, protocol.visible(diff)
             self._touch(run)
 
     # ---- the clock ----------------------------------------------------------------
@@ -2157,28 +2193,52 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 lease[0].__exit__(None, None, None)
 
+    def _anchor(self):
+        """Watch the container for ready runs none was noted for: saved and
+        recovered ones keep a coordinator only while that container stays."""
+        with self.lock:
+            loose = [
+                run
+                for run in self.runs.values()
+                if run.state == "ready" and run.identity is None
+            ]
+        if not loose or self.lost:
+            return
+        try:
+            identity, baseline = self._host.identity(), self._host.stop_baseline()
+        except FactoryError:
+            return
+        with self.lock:
+            for run in loose:
+                run.identity, run.stop_baseline = identity, baseline
+
     def _watch_container(self, elapsed, count):
         """Runs cannot outlive the container or a requested stop."""
+        if count % 5 == 0:
+            self._anchor()
+        every = 5 if self.active() else 30  # ready ones can wait for days
         with self.lock:
             watched = [
-                run
+                (run, run.identity, run.stop_baseline)
                 for run in self.runs.values()
                 if run.state not in protocol.FINISHED_STATES
                 and run.state != "applying"
                 and run.identity is not None
             ]
         identity = unchecked = object()
-        for run in watched:
-            changed = not self._host.stop_unchanged(run.stop_baseline)
-            if not changed and count % 5 == 0:
+        for run, seen, baseline in watched:
+            changed = not self._host.stop_unchanged(baseline)
+            if not changed and count % every == 0:
                 if identity is unchecked:
                     try:
                         identity = self._host.identity()
                     except FactoryError:
                         identity = None
-                changed = identity != run.identity
+                changed = identity != seen
             if changed:
                 with self.lock:
+                    if run.identity != seen:
+                        continue  # a new run moved the coordinator on meanwhile
                     self.lost = True
                     run.identity = None
                     if run.state in _ACTIVE:
@@ -2363,18 +2423,55 @@ def _recoverable(run):
     return run.state == "uncertain" or (run.state == "ready" and run.interrupted)
 
 
+def _shown_result(result):
+    """A result as its reader approves it, whatever the engine reported."""
+    path = functools.partial(protocol.clip, limit=protocol.PATH_BYTES)
+    words = functools.partial(protocol.clip, lines=True, prose=True)
+    name = functools.partial(protocol.clip, limit=protocol.NAME_BYTES)
+    return {
+        **result,
+        "files": [{**item, "path": path(item["path"])} for item in result["files"]],
+        "flags": [{**item, "path": path(item["path"])} for item in result["flags"]],
+        "conflicts": [path(item) for item in result["conflicts"]],
+        "checks": [
+            {
+                **check,
+                "name": name(check["name"]),
+                "argv": [
+                    protocol.clip(arg, protocol.ARG_BYTES) for arg in check["argv"]
+                ],
+            }
+            for check in result["checks"]
+        ],
+        "reviews": [
+            {
+                **review,
+                "findings": [
+                    {
+                        **finding,
+                        "path": path(finding["path"]),
+                        "text": words(finding["text"], protocol.FINDING_BYTES),
+                    }
+                    for finding in review["findings"]
+                ],
+                "notes": words(review["notes"], protocol.REVIEW_NOTES_BYTES),
+            }
+            for review in result["reviews"]
+        ],
+    }
+
+
 def _run_row(run, summary):
     waiting = bool(run.requests)
     return {
         "id": run.id,
-        "title": protocol.clip(run.title, protocol.TITLE_BYTES),
+        "title": protocol.clip(run.title, protocol.TITLE_BYTES, prose=True),
         "group": protocol.run_group(run.state, waiting),
         "state": run.state,
         "reason": run.reason,
         "paused": run.paused,
         "summary": _line(summary, protocol.SUMMARY_BYTES),
-        "attention": len(run.requests)
-        or int(run.state in ("awaiting_plan", "ready")),
+        "attention": len(run.requests) or int(run.state in ("awaiting_plan", "ready")),
         "revision": run.revision,
         "created_at": run.created_at,
         "recoverable": _recoverable(run),
@@ -2435,6 +2532,7 @@ def _stored_result(run, summary):
         "conflicts": [],
         "checks": [],
         "reviews": [],
+        "details_lost": True,  # only the checks' and reviews' verdicts were saved
         "apply": {},
     }
     factory_orch_stages._show(result, summary)

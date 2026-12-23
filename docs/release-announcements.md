@@ -5,11 +5,12 @@ The release publisher can send public release copy and a locally rendered
 integration supports stable final releases and experimental devel `.dev0`
 prereleases, without merging devel product code into stable.
 
-**Devel publication only generates a preview, never a post**, even when posting
-is globally enabled. Publish software first, show the complete preview text and
-card to the release owner, and obtain explicit approval before dispatching a
-devel announcement with the reviewed content hashes. Stable auto-announcements
-retain their existing opt-in behavior.
+**Publishing a release runs no LinkedIn step by default.** It runs only when the
+release owner selects `run_linkedin` for that publication. Stable publication then
+posts, but only if posting is also enabled. **Devel publication only generates a
+preview, never a post**, even then. Publish software first, show the complete
+preview text and card to the release owner, and obtain explicit approval before
+dispatching a devel announcement with the reviewed content hashes.
 
 **Disabled by default.** Storing a key alone does not enable posting. This is
 release-owner automation, not an installed oc-box feature, and needs no provider
@@ -27,8 +28,8 @@ service plans and limits can change.
    Never commit it, put it in a command argument, paste it into an issue/chat or
    include it in a screenshot. There is no need to create a Buffer App Client.
 4. Once this workflow is integrated, open **Actions → LinkedIn release
-   announcement → Run workflow**, select a branch containing this integration,
-   choose **channels**, and leave the release tag/post ID blank.
+   announcement → Run workflow**, select `master`, choose **channels**, and leave
+   the release tag/post ID blank. This action is skipped on other branches.
    This action only queries Buffer. It prints LinkedIn **profile** IDs, public
    names and connection/queue availability; it creates no posts or GitHub assets.
    Repository Actions logs are visible to readers of this public repository.
@@ -37,7 +38,7 @@ service plans and limits can change.
    | Repository variable | Value |
    | --- | --- |
    | `BUFFER_LINKEDIN_CHANNEL_ID` | The exact profile `id` from step 4, not a LinkedIn URL or Buffer organization ID |
-   | `LINKEDIN_ANNOUNCEMENTS` | `true` enables stable automatic posting and approved manual posting; devel publication still only previews |
+   | `LINKEDIN_ANNOUNCEMENTS` | Keep `false`. Set to `true` only while making a requested post, then set it back; devel publication still only previews |
 
    Check the display name and that the profile is connected, unlocked and its
    queue unpaused. A different profile or Page is never selected automatically.
@@ -172,32 +173,44 @@ published PyPI version; it is not acceptance or permission to publish software.
 ## Publication hook and verification
 
 The `linkedin` job runs only after the actual PyPI `publish` job succeeds
-**and** the build's existing `publish_validated` output is true. Both release
-events and manual `publish=true` dispatches pass action **preview** for validated
+**and** the build's existing `publish_validated` output is true, **and** the
+publication was dispatched with `run_linkedin` selected. That input is off by
+default. A `release` event has no inputs, so publishing a release from the GitHub
+website never runs the job. A selected job passes action **preview** for validated
 `.dev0` tags. This needs no Buffer key and works even when the posting enable
-variable is false. Stable releases still pass **announce** only when
+variable is false. Stable releases pass **announce**, and only when
 `LINKEDIN_ANNOUNCEMENTS` is exactly `true`. Build-only dispatches, push/PR checks
 and failed/skipped publication do not post. Both paths use the validated
 immutable release tag, not moving branch HEAD.
 
-To skip the entire LinkedIn job for one release (including its devel preview),
-put the exact standalone line `<!-- linkedin:skip -->` in the release body
+To force the LinkedIn job off for one release (including its devel preview) even
+when `run_linkedin` is selected, put the exact standalone line `<!-- linkedin:skip -->` in the release body
 **before publishing**. The earlier stable marker `<!-- oc-box: skip-linkedin -->`
-is also honored. Both `release` events and manual existing-release `publish=true`
-`workflow_dispatch` runs honor these release-body markers; manual dispatches
-also accept the explicit **skip_linkedin** input (default `false`). Neither
+is also honored. Manual existing-release `publish=true` `workflow_dispatch` runs
+honor these release-body markers and also accept the explicit **skip_linkedin**
+input (default `false`); `release` events never run the job at all. Neither
 opt-out changes PyPI publication or the separate manual announcement approval
 requirements. Do not repeat a PyPI upload to change announcement behavior.
 
-The reusable workflow's `workflow_call` interface accepts `action` (default
-`announce` for older stable callers) and `release_tag`. It does not interpret
-a blank action as permission to announce. For **every devel announce dispatch**,
-the workflow requires both lowercase 64-hex approval digests **before checkout**,
-not merely when the selected tool eventually runs. Stable automatic calls
-without hashes retain their existing behavior.
+The job is also skipped, even with `run_linkedin` selected, when the GitHub
+release was already published before the dispatch, for example when retrying a
+failed PyPI upload: GitHub skips jobs that depend on a skipped `github_release`
+job. Use the manual **preview** and **announce** steps below instead.
 
-Before exposing the Buffer key or executing selected devel release code, an
-isolated inline Python preflight checks the exact tag commit and its
+The reusable workflow's `workflow_call` interface requires `action`, which has no
+default, and `release_tag`. It does not interpret a blank action as permission to
+announce. Stable publication calls do not need hashes.
+
+Announce and reconcile first run a read-only `artwork` job. It checks out the
+release tag and runs that tag's card renderer and rendering tests, with no Buffer
+key and before any approval check. Only then does the `announcement` job, which
+can write to the repository and receives the key, start. For **every devel
+announce dispatch**, that job requires both lowercase 64-hex approval digests
+**before its checkout**, not merely when the selected tool eventually runs.
+
+Before exposing the Buffer key or executing selected devel release code in the
+`announcement` job, an isolated inline Python preflight checks the exact tag
+commit and its
 `tools/announce_release.py` Git blob. The checked-out tool must match that blob
 byte-for-byte and declare the single literal
 `DEVEL_ANNOUNCEMENT_APPROVAL_POLICY = 1`, parsed with AST without importing or
@@ -222,8 +235,9 @@ rewrite those tags or delete their claims to work around that boundary.
    published release tag. Show the **entire text and actual PNG** to the owner.
    Also verify the intended personal profile separately using **channels** and
    the configured `BUFFER_LINKEDIN_CHANNEL_ID`; preview never contacts Buffer.
-3. After explicit approval, dispatch **announce** with the same tag and both
-   digests from the reviewed `linkedin-approval.json`:
+3. After explicit approval, set `LINKEDIN_ANNOUNCEMENTS` to `true`, dispatch
+   **announce** with the same tag and both digests from the reviewed
+   `linkedin-approval.json`, and set the variable back to `false` when done:
 
    ```sh
    gh workflow run linkedin.yml --repo groopcd/oc-box --ref devel \
@@ -306,7 +320,9 @@ If Buffer contains the matching post but the receipt was lost:
 
 1. Inspect Buffer yourself and find its post ID; do not confuse it with the
    LinkedIn URL or release ID.
-2. Dispatch **reconcile** with the same release tag and that Buffer post ID.
+2. Set `LINKEDIN_ANNOUNCEMENTS` to `true`, dispatch **reconcile** with the same
+   release tag and that Buffer post ID, and set the variable back to `false` when
+   the run finishes. While it is `false` the run skips every job without an error.
 3. The bridge only **reads** the existing Buffer post, verifies its ID, profile,
    exact text hash and scheduled/sending/sent status, then writes the missing
    GitHub receipt. It never creates or republishes a Buffer post.

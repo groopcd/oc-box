@@ -39,6 +39,7 @@ MODULES = (
     "factory_sandbox.py",
     "factory_relay.py",
     "factory_result.py",
+    "factory_text.py",
     "private_memory.py",
 )
 _START_SECONDS = 120

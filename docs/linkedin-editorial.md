@@ -25,7 +25,7 @@ In the publishing repository's GitHub Actions settings:
 | Secret `BUFFER_API_KEY` | Buffer key with account read, posts read, and posts write. Reuse an existing repository secret if it has those scopes. Keep it out of `gh` arguments and local files. |
 | Variable `BUFFER_LINKEDIN_CHANNEL_ID` | Exact Buffer ID of the intended, connected personal LinkedIn profile. This can be the same ID as the oc-box release workflow. Confirm the profile in Buffer before approving a preview. |
 | Variable `LINKEDIN_EDITORIAL_HOSTS` | Space-separated, lowercase hostnames allowed for article and media URLs. The installed default is `www.padoka.org`; override it to use another site or to add `raw.githubusercontent.com`. |
-| Variable `LINKEDIN_EDITORIAL_ENABLED` | Leave unset for preview-only setup. Set to `true` when manual publishing should be allowed. It is independent of `LINKEDIN_ANNOUNCEMENTS`. |
+| Variable `LINKEDIN_EDITORIAL_ENABLED` | Leave unset for preview-only setup. Set to `true` only while publishing a requested post, then set it back to `false`. It is independent of `LINKEDIN_ANNOUNCEMENTS`. |
 | Environment `linkedin-editorial` | Configure required reviewers and deployment only from the default branch if available. Only the publish job uses this environment and has `contents: write`. |
 
 GitHub must permit the publish job to create lightweight tags under

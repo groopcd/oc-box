@@ -42,6 +42,7 @@ from oc_box import (  # noqa: E402
     factory_orch,
     factory_orch_daemon,
     factory_orch_host,
+    factory_orch_protocol as protocol,
     factory_service,
 )
 
@@ -305,7 +306,7 @@ def serve(config):
             book,
             None,
             factory_native.NativeError,
-            lambda: True,
+            lambda: not os.path.exists(config.get("window_closed", "")),
             orchestrator=orchestrator,
             detached=True,
         )
@@ -934,6 +935,16 @@ def drive_reopen(box, config, project):
     run = wait_for(box, run_id, settled)
     check("a run is ready to reopen", run["state"] == "ready", run)
     head = (run["result"] or {}).get("head") or "0" * 40
+    closed = Path(config["window_closed"])
+    closed.touch()
+    time.sleep(3)
+    run = show(box, run_id)  # a new coordinator would have to reload it
+    check(
+        "with its window closed, a ready run keeps its plan and reviews",
+        bool(run["plan"]) and run["result"]["details_lost"] is False,
+        run["result"],
+    )
+    closed.unlink()
     status, output = cli(box, "shutdown")
     check(
         "shutdown says to apply or discard it",
@@ -952,6 +963,12 @@ def drive_reopen(box, config, project):
         "the first diff waits for the saved result",
         status == 0 and "+++ b/t1.txt" in output,
         (status, output),
+    )
+    status, output = cli(box, "show", run_id)
+    check(
+        "and says the review details were not kept",
+        protocol.DETAILS_LOST_TEXT in output,
+        output,
     )
     kill_coordinator(config)
     status, output = cli(box, "apply", run_id, "--head", head)
@@ -999,6 +1016,7 @@ def main(argv=None):
         "engine_log": str(work / "engine.log"),
         "serve_log": str(work / "serve.log"),
         "pid_file": str(work / "serve.pid"),
+        "window_closed": str(work / "window-closed"),
         "port": port,
     }
     (work / "config.json").write_text(json.dumps(config))

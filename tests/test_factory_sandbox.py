@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import time
 import unittest
 import unittest.mock
@@ -146,6 +147,71 @@ class PolicyTests(unittest.TestCase):
                 self.assertFalse(rights & sandbox.RESOLVE_UNIX, path)
         paths = {path for path, _ in rules}
         self.assertFalse(paths & {"/", "/home", "/srv", "/var", "/dev", "/run"})
+        # No tree that can be read may hold a folder where private files live.
+        rights_of = dict(rules)
+        for guarded in sandbox.GUARDED_DIRS:
+            self.assertEqual(rights_of[guarded], sandbox.READ_DIR, guarded)
+            for path, rights in rules:
+                if rights & sandbox.READ_FILE:
+                    self.assertFalse(sandbox.inside(guarded, path), (guarded, path))
+        self.assertIn("/usr/bin", paths)
+
+    def granted(self, skip=()):
+        found = {}
+        for descriptor, rights in sandbox.system_file_rules(skip):
+            self.assertEqual(rights, sandbox.EXECUTE | sandbox.READ_FILE)
+            found[os.readlink(f"/proc/self/fd/{descriptor}")] = descriptor
+        return set(found)
+
+    def test_account_copies_hold_only_what_anyone_may_read(self):
+        etc = Path(self.directory("etc"))
+        for name, mode in (("public", 0o644), ("private", 0o640)):
+            (etc / name).write_bytes(b"root:x:0:0::/root:/bin/sh\n")
+            (etc / name).chmod(mode)
+        (etc / "link").symlink_to("private")  # judged by the file it leads to
+        entry = b"agent:x"
+        self.assertEqual(
+            sandbox._account_copy(str(etc / "public"), entry),
+            b"agent:x\nroot:x:0:0::/root:/bin/sh\n",
+        )
+        for name in ("private", "link"):
+            copy = sandbox._account_copy(str(etc / name), entry)
+            self.assertEqual(copy, b"agent:x\n")
+        (_, user), group = sandbox._accounts(4242, "/home/u/a")
+        self.assertTrue(user.startswith(b"agent:x:1000:4242:Factory agent:/home/u/a:/"))
+        self.assertEqual(group, ("/etc/group", b"agent:x:4242:"))
+        # A path that would break the format does not get into it.
+        self.assertIn(b":/:/", sandbox._accounts(1, "/odd:home")[0][1])
+
+    def test_only_files_anyone_may_read_get_a_rule(self):
+        etc = Path(self.directory("etc"))
+        os.chmod(etc, 0o755)
+        for name, mode in (("passwd", 0o644), ("tool", 0o755), ("shadow", 0o640)):
+            (etc / name).write_text(name)
+            (etc / name).chmod(mode)
+        (etc / "link").symlink_to("shadow")
+        for name, mode in (("open", 0o755), ("closed", 0o750), ("skipped", 0o755)):
+            (etc / name).mkdir()
+            (etc / name / "inner").write_text(name)
+            (etc / name / "inner").chmod(0o644)
+            (etc / name).chmod(mode)
+        with unittest.mock.patch.object(sandbox, "GUARDED_DIRS", (str(etc), "/absent")):
+            self.assertEqual(
+                self.granted(skip=(f"{etc}/skipped",)),
+                {f"{etc}/passwd", f"{etc}/tool", f"{etc}/open/inner"},
+            )
+            real_open = os.open
+
+            def replace_then_open(path, flags, *args, **kwargs):
+                # A private file takes the name after it was listed.
+                if path == "passwd":
+                    (etc / "new").write_text("secret")
+                    (etc / "new").chmod(0o600)
+                    (etc / "new").replace(etc / "passwd")
+                return real_open(path, flags, *args, **kwargs)
+
+            with unittest.mock.patch.object(os, "open", replace_then_open):
+                self.assertNotIn(f"{etc}/passwd", self.granted())
 
     def test_added_volumes_below_system_folders_are_hidden(self):
         mountinfo = "\n".join(
@@ -188,62 +254,125 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(sandbox.private_entries(f"{etc}/absent"), [])
 
-    def test_files_changing_during_the_walk_are_walked_again(self):
+    def churned(self):
+        """A system folder, and the changes another process makes while it is read."""
         etc = Path(self.directory("etc"))
         os.chmod(etc, 0o755)
+        (etc / "key").write_text("x")
+        (etc / "key").chmod(0o600)
         (etc / "gone").write_text("x")
-        (etc / "moving").mkdir()
-        (etc / "moving/key").write_text("x")
-        (etc / "moving/key").chmod(0o600)
-        real_lstat, real_scandir = os.lstat, os.scandir
+        for name in ("doomed", "moving"):
+            (etc / name).mkdir()
+            (etc / name / "public").write_text("x")
+            (etc / name / "public").chmod(0o644)
+        real = {name: getattr(os, name) for name in ("lstat", "scandir", "open")}
 
         def vanish(path, *args, **kwargs):
-            if str(path).endswith("/gone") and (etc / "gone").exists():
-                (etc / "gone").unlink()
-            return real_lstat(path, *args, **kwargs)
+            if str(path).endswith("/gone") or path == "gone":
+                (etc / "gone").unlink(missing_ok=True)
 
-        with unittest.mock.patch.object(os, "lstat", vanish):
-            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/moving/key"])
-
-        def rename(path):
-            # A folder renamed between being listed and being read.
-            if str(path).endswith("/moving"):
+        def change(target):
+            # A folder removed or renamed between being listed and being read.
+            if str(target).endswith("/doomed"):
+                shutil.rmtree(etc / "doomed", True)
+            if str(target).endswith("/moving") and (etc / "moving").exists():
                 (etc / "moving").rename(etc / "moved")
-            return real_scandir(path)
 
-        with unittest.mock.patch.object(os, "scandir", rename):
-            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/moved/key"])
+        busy = []
 
-    def test_a_walk_that_keeps_failing_still_refuses(self):
+        def patched(name, before):
+            def call(path, *args, **kwargs):
+                if not busy:  # the changes use these functions themselves
+                    busy.append(True)
+                    try:
+                        before(path)
+                    finally:
+                        busy.pop()
+                return real[name](path, *args, **kwargs)
+
+            return unittest.mock.patch.object(os, name, call)
+
+        return etc, patched, vanish, change
+
+    def test_a_walk_skips_what_changes_under_it(self):
+        etc, patched, vanish, change = self.churned()
+        with patched("lstat", vanish), patched("scandir", change):
+            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/key"])
+        self.assertFalse((etc / "gone").exists() or (etc / "doomed").exists())
+        self.assertTrue((etc / "moved").exists())
+
+    def test_rules_skip_what_changes_while_they_are_made(self):
+        etc, patched, vanish, change = self.churned()
+
+        def before_open(path):
+            vanish(path)
+            change(f"{etc}/{path}")
+
+        with unittest.mock.patch.object(sandbox, "GUARDED_DIRS", (str(etc),)):
+            with patched("open", before_open):
+                self.assertEqual(self.granted(), set())
+        self.assertFalse((etc / "gone").exists() or (etc / "doomed").exists())
+
+    def test_a_folder_that_cannot_be_read_still_refuses(self):
         etc = self.directory("etc")
-        for error, tries in ((FileNotFoundError(2, "gone"), 5), (OSError(5, "io"), 1)):
-            with self.subTest(type(error).__name__):
-                walk = unittest.mock.Mock(side_effect=error)
-                with unittest.mock.patch.object(sandbox, "_walk_private", walk):
-                    with self.assertRaises(type(error)):
-                        sandbox.private_entries(etc)
-                self.assertEqual(walk.call_count, tries)
-        # A folder that cannot be listed refuses the launch instead of being skipped.
-        failing = unittest.mock.Mock(side_effect=OSError(5, "io"))
-        with unittest.mock.patch.object(os, "scandir", failing):
-            with self.assertRaises(sandbox.Refused) as refused:
-                with sandbox._step("setup"):
-                    sandbox.private_entries(etc)
-        self.assertEqual(refused.exception.code, "setup")
+        os.chmod(etc, 0o755)
+        failing = unittest.mock.Mock(side_effect=OSError(errno.EIO, "io"))
+        for walk in (
+            lambda: sandbox.private_entries(etc),
+            lambda: list(sandbox.system_file_rules()),
+        ):
+            with unittest.mock.patch.object(sandbox, "GUARDED_DIRS", (etc,)):
+                with unittest.mock.patch.object(os, "scandir", failing):
+                    with self.assertRaises(sandbox.Refused) as refused:
+                        with sandbox._step("setup"):
+                            walk()
+            self.assertEqual(refused.exception.code, "setup")
 
-    def test_a_mask_target_replaced_before_the_mount_is_masked_again(self):
+    def test_a_mask_that_changes_is_retried_only_where_it_is_the_protection(self):
         target = Path(self.directory("etc")) / "shadow"
         target.write_text("x")
         mount = unittest.mock.Mock(side_effect=[FileNotFoundError(2, "x"), None])
         with unittest.mock.patch.object(sandbox, "_mount", mount):
-            sandbox._mask(str(target), False, 0)
+            sandbox._mask(str(target), False, 0, True)
             self.assertEqual(mount.call_count, 2)
-            mount.side_effect = FileNotFoundError(2, "x")
-            with self.assertRaises(FileNotFoundError):
-                sandbox._mask(str(target), False, 0)
+            mount.side_effect = NotADirectoryError(20, "x")
+            sandbox._mask(str(target), True, 0, False)  # Landlock still denies it
+            self.assertEqual(mount.call_count, 3)
+            with self.assertRaises(NotADirectoryError):
+                sandbox._mask(str(target), True, 0, True)
             target.unlink()
-            sandbox._mask(str(target), False, 0)
-        self.assertEqual(mount.call_count, 7)
+            sandbox._mask(str(target), False, 0, True)
+        self.assertEqual(mount.call_count, 8)
+
+    def test_the_forwarder_keeps_serving_without_threads_to_spare(self):
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(os.path.join(self.directory("run"), "in.sock"))
+        listener.listen()
+        failures = [True, False]
+        real = threading.Thread
+
+        def thread(*args, **kwargs):
+            if failures and failures.pop(0):
+                raise RuntimeError("can't start new thread")
+            return real(*args, **kwargs)
+
+        fake = types.SimpleNamespace(Thread=thread)
+        slots = threading.BoundedSemaphore(1)
+        with unittest.mock.patch.object(sandbox, "threading", fake):
+            serving = real(
+                target=sandbox._serve,
+                args=(listener, socket.AF_UNIX, "/absent", slots),
+                daemon=True,
+            )
+            serving.start()
+            for _ in range(2):  # the first is dropped, the second is taken up
+                client = socket.socket(socket.AF_UNIX)
+                client.settimeout(10)
+                client.connect(listener.getsockname())
+                self.assertEqual(client.recv(1), b"")
+                client.close()
+            self.assertTrue(serving.is_alive())
+        self.assertTrue(slots.acquire(timeout=10))  # no slot was lost
 
 
 class SystemCallFilterTests(unittest.TestCase):
@@ -351,7 +480,8 @@ def namespaces():
 
 project, secret, pid = spec["project"], spec["secret"], spec["pid"]
 attempt("read_project", lambda: read(project + "/.env"))
-attempt("list_project", lambda: os.listdir(project)[0])
+# The hidden checkout may be an empty folder; seeing any entry would be a leak.
+attempt("list_project", lambda: os.listdir(project) or os.stat(project + "/.env"))
 attempt("write_project", lambda: write(project + "/.env"))
 attempt("chmod_project", lambda: os.chmod(project + "/.env", 0o777))
 attempt("read_home", lambda: read(secret))
@@ -794,6 +924,44 @@ class KernelSandboxTests(unittest.TestCase):
         for client in held:
             client.close()
 
+    def test_a_full_process_limit_leaves_the_control_channel_working(self):
+        control = self.root / "ctl"
+        control.mkdir()
+        api = socket.socket(socket.AF_UNIX)
+        api.bind(str(control / "api.sock"))
+        api.listen()
+        script = (
+            "import socket, threading\n"
+            "server = socket.create_server(('127.0.0.1', 4001))\n"
+            "threading.stack_size(65536)\n"
+            "release = threading.Event()\n"
+            "try:\n"
+            "    while True:\n"
+            "        threading.Thread(target=release.wait, daemon=True).start()\n"
+            "except RuntimeError: pass\n"
+            "print('full', flush=True)\n"
+            "for answer in (b'while full', b'afterwards'):\n"
+            "    peer, _ = server.accept(); peer.sendall(answer); peer.close()\n"
+            "    release.set()\n"
+        )
+        process = self.launch(
+            self.spec(
+                ["/usr/bin/python3", "-I", "-c", script],
+                api_fd=api.fileno(),
+                server_port=4001,
+                processes=40,
+            )
+        )
+        api.close()
+        self.assertEqual(process.stdout.readline(), b"full\n")
+        for answer in (b"while full", b"afterwards"):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(20)
+                client.connect(str(control / "api.sock"))
+                self.assertEqual(client.recv(100), answer)
+        _, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+
     def test_process_ids_work_within_the_launch_but_not_in_proc(self):
         script = (
             "import os, signal, subprocess, sys\n"
@@ -814,6 +982,137 @@ class KernelSandboxTests(unittest.TestCase):
         # /proc still numbers processes as outside: tools that look up their own
         # or a child's ID there (ps, pkill, psutil) do not work in the sandbox.
         self.assertEqual(output.decode().split(), ["143", "-15", "unknown", "False"])
+
+    def test_links_into_the_checkout_find_nothing_there(self):
+        (self.project / "sub").mkdir()
+        for name in ("app.py", "sub/data"):
+            (self.project / name).write_text("SYNTHETIC-ORIGINAL")
+        for name, target in (
+            ("to_file", self.project / "app.py"),
+            ("to_sub", self.project / "sub"),
+            ("to_root", self.project),
+        ):
+            (self.agent_dir / name).symlink_to(target)
+        script = (
+            "import json, os\n"
+            "def attempt(call):\n"
+            "    try: return call()\n"
+            "    except OSError as error: return type(error).__name__\n"
+            "def walk():  # what test collectors do with every entry\n"
+            "    return sorted(e.name for e in os.scandir('.')"
+            " if e.is_symlink() and not e.is_file())\n"
+            "print(json.dumps({\n"
+            "    'walk': attempt(walk),\n"
+            "    'file': attempt(lambda: open('to_file').read()),\n"
+            "    'sub': attempt(lambda: open('to_sub/data').read()),\n"
+            "    'root': attempt(lambda: os.listdir('to_root')),\n"
+            "    'write': attempt(lambda: open('to_root/new', 'w').close()),\n"
+            "}))\n"
+        )
+        process = self.launch(self.spec(["/usr/bin/python3", "-I", "-c", script]))
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        self.assertNotIn(b"SYNTHETIC-ORIGINAL", output)
+        seen = json.loads(output)
+        self.assertEqual(seen["walk"], ["to_file", "to_root", "to_sub"])
+        self.assertEqual(
+            (seen["file"], seen["sub"]), ("FileNotFoundError", "FileNotFoundError")
+        )
+        # Outside the home the hidden checkout is an empty folder, inside it is gone.
+        hidden = [] if not sandbox.inside(str(self.project), HOME) else None
+        self.assertEqual(seen["root"], "FileNotFoundError" if hidden is None else [])
+        self.assertIsNotNone(seen["write"])
+        self.assertEqual(
+            sorted(os.listdir(self.project)),
+            [".env", "app.py", "sub"],
+            "nothing was added",
+        )
+
+    def test_the_sandbox_user_and_group_have_names(self):
+        before = Path("/etc/passwd").read_bytes(), Path("/etc/group").read_bytes()
+        script = (
+            "import grp, json, os, pwd, subprocess\n"
+            "def run(*argv):\n"
+            "    return subprocess.run(argv, capture_output=True, text=True).stdout\n"
+            "def attempt(call):\n"
+            "    try: return call()\n"
+            "    except OSError as error: return type(error).__name__\n"
+            "user = pwd.getpwuid(os.getuid())\n"
+            "print(json.dumps({\n"
+            "    'user': [user.pw_name, user.pw_dir, user.pw_gid == os.getgid()],\n"
+            "    'group': grp.getgrgid(os.getgid()).gr_name,\n"
+            "    'root': pwd.getpwnam('root').pw_uid,\n"
+            "    'id': [run('id', '-un'), run('id', '-gn')],\n"
+            "    'append': attempt(lambda: open('/etc/passwd', 'a').close()),\n"
+            "    'shadow': attempt(lambda: open('/etc/shadow').read()),\n"
+            "}))\n"
+        )
+        process = self.launch(self.spec(["/usr/bin/python3", "-I", "-c", script]))
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        seen = json.loads(output)
+        self.assertEqual(seen["user"], ["agent", str(self.agent_dir), True])
+        self.assertEqual((seen["group"], seen["root"]), ("agent", 0))
+        self.assertEqual(seen["id"], ["agent\n", "agent\n"])
+        self.assertIsNotNone(seen["append"])  # the copy cannot be changed
+        self.assertIn(seen["shadow"], ("PermissionError", "FileNotFoundError", ""))
+        self.assertEqual(
+            (Path("/etc/passwd").read_bytes(), Path("/etc/group").read_bytes()), before
+        )
+
+    def test_private_files_arriving_during_a_run_stay_unreadable(self):
+        folders = []
+        for guarded in sandbox.GUARDED_DIRS:
+            if os.access(guarded, os.W_OK):
+                folder = tempfile.mkdtemp(prefix="oc-box-test-", dir=guarded)
+                self.addCleanup(shutil.rmtree, folder, True)
+                os.chmod(folder, 0o755)
+                folders.append(Path(folder))
+        if not folders:
+            self.skipTest("no system folder is writable here")
+
+        def put(path, text, mode):
+            draft = path.with_name(path.name + ".draft")
+            draft.write_text(text)
+            draft.chmod(mode)
+            draft.replace(path)
+
+        for folder in folders:
+            put(folder / "secret", "OLD-SECRET", 0o600)
+            put(folder / "public", "public", 0o644)
+            put(folder / "rewritten", "public", 0o644)
+        script = (
+            "import json, pathlib, sys, time\n"
+            "def read(path):\n"
+            "    try: return pathlib.Path(path).read_text()\n"
+            "    except PermissionError: return None\n"
+            "pathlib.Path('ready').touch()\n"
+            "while not pathlib.Path('go').exists(): time.sleep(0.02)\n"
+            "names = ('secret', 'public', 'rewritten', 'new', 'sub/key', 'sub/open')\n"
+            "print(json.dumps({f + '/' + n: read(f + '/' + n)"
+            " for f in sys.argv[1:] for n in names}))\n"
+        )
+        process = self.launch(
+            self.spec(["/usr/bin/python3", "-I", "-c", script, *map(str, folders)])
+        )
+        for _ in range(500):
+            if (self.agent_dir / "ready").exists():
+                break
+            time.sleep(0.02)
+        for folder in folders:
+            put(folder / "secret", "NEW-SECRET", 0o600)  # replaced
+            put(folder / "rewritten", "NOW-SECRET", 0o600)  # public made private
+            put(folder / "new", "LATER-SECRET", 0o600)  # created
+            (folder / "sub").mkdir(mode=0o755)
+            put(folder / "sub/key", "SUB-SECRET", 0o600)
+            put(folder / "sub/open", "later", 0o644)  # public, but not at launch
+        (self.agent_dir / "go").touch()
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        self.assertEqual(
+            {key: value for key, value in json.loads(output).items() if value},
+            {f"{folder}/public": "public" for folder in folders},
+        )
 
     def test_scratch_space_and_process_count_are_bounded(self):
         script = (
