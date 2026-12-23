@@ -18,6 +18,7 @@ import http.client
 import io
 import json
 import os
+import pwd
 import re
 import select
 import shutil
@@ -106,6 +107,8 @@ def _script(prompt):
         return [_write("README.md", f"A greeting project.\nFrom {task}.\n")]
     if "SCENARIO-REOPEN" in prompt:
         return [_write(f"{task}.txt", "hello\n")]
+    if "SCENARIO-UPGRADE" in prompt:
+        return [_write(f"old-{task}.txt", "hello\n")]
     if "SCENARIO-STOP" in prompt:
         return [_shell("sleep 61")]
     if "SCENARIO-KILL" in prompt:
@@ -1013,6 +1016,67 @@ def drive_reopen(box, config, project):
     check("shutdown stops the idle coordinator", status == 0, (status, output))
 
 
+def drive_upgrade(box, config, project):
+    """A ready run that 2.1.338.dev0 stored below the passwd home still applies.
+
+    That release started the engine without HOME. The run's folder is moved to
+    where it would have put it, and removed from there afterwards.
+    """
+    options = ("--approval", "start", "--permissions", "auto")
+    run_id = start_run(box, "SCENARIO-UPGRADE: add two files.", *options)
+    run = wait_for(box, run_id, settled)
+    check("a run is ready before the upgrade", run["state"] == "ready", run)
+    head = (run["result"] or {}).get("head") or "0" * 40
+    kill_coordinator(config)
+    old = Path(
+        pwd.getpwuid(os.getuid()).pw_dir, ".local/state/oc-box-factory/runs", run_id
+    )
+    old.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(run_folder(config, run_id), old)
+    try:
+        # A link is not followed: for now the bundle cannot be taken.
+        bundle, kept = old / "combined.bundle", old / "kept.bundle"
+        bundle.rename(kept)
+        bundle.symlink_to(kept)
+        engine_log = Path(config["engine_log"])
+        seen = engine_log.stat().st_size
+        cli(box, "show", run_id)  # starts a coordinator, which reads the results
+        refused = until(
+            lambda: b'"error":"engine"' in engine_log.read_bytes()[seen:], 120
+        )
+        run = show(box, run_id)
+        check(
+            "old results that cannot be read now do not fail the run",
+            refused and run["state"] == "ready",
+            (refused, run["state"], run.get("reason")),
+        )
+        bundle.unlink()
+        kept.rename(bundle)
+        status, output = cli(box, "diff", run_id)
+        check(
+            "once they can, they are brought to the workspace home",
+            status == 0 and "+++ b/old-t1.txt" in output,
+            (status, output),
+        )
+        copied = sorted(path.name for path in run_folder(config, run_id).iterdir())
+        check(
+            "and only the files that are needed",
+            copied == ["combined.bundle", "combined.diff", "combined.json"],
+            copied,
+        )
+        status, output = cli(box, "apply", run_id, "--head", head)
+        check(
+            "the run from before the upgrade applies",
+            status == 0 and (project / "old-t2.txt").read_text() == "hello\n",
+            (status, output),
+        )
+    finally:
+        shutil.rmtree(old, ignore_errors=True)
+        for folder in (old.parent, old.parent.parent):
+            with contextlib.suppress(OSError):
+                folder.rmdir()  # only if empty
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--serve", metavar="CONFIG", help=argparse.SUPPRESS)
@@ -1067,6 +1131,7 @@ def main(argv=None):
         drive_conflict(box, config, project, reviewer)
         drive_stop(box, config, project)
         drive_reopen(box, config, project)
+        drive_upgrade(box, config, project)
     finally:
         with contextlib.suppress(Exception):
             cli(box, "shutdown")
