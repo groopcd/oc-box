@@ -499,7 +499,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   When the workspace home has no state for a run, the engine copies the bundle
   and state from there: plain files of its own user, through no link, the state
   last. Only their absence fails the run; anything else keeps it `ready` to be
-  tried again. The old folder is left as it was.
+  tried again. The old folder is kept, for a rollback, until the user removes the
+  run (discard, delete or clear-finished); then it is removed, through no link.
 - **Factory coordinator ownership and lifecycle (`factory_orch_daemon.py`,
   `factory_orch_host.py`, `factory_service.py`):** One coordinator per workspace,
   detached (`factory serve --detached`: own session, no terminal, no secret in

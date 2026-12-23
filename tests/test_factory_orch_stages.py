@@ -1030,6 +1030,30 @@ class OldResultTests(unittest.TestCase):
                 part.unlink()
                 moved.rename(part)
 
+    def test_removing_the_run_takes_the_old_folder_and_follows_no_link(self):
+        outside = self.old_home / "outside"
+        outside.write_text("kept")
+        (self.old / "t1" / "link").symlink_to(outside)
+        self.assertTrue(engine_stages.remove_old(self.engine))
+        self.assertFalse(self.old.exists())
+        self.assertTrue(self.old.parent.is_dir())
+        self.assertEqual(outside.read_text(), "kept")
+        self.assertTrue(engine_stages.remove_old(self.engine))  # nothing is left
+
+    def test_a_linked_or_another_users_folder_is_not_removed(self):
+        before = self.names(self.old)
+        with patch.object(engine_stages.os, "geteuid", lambda: os.getuid() + 1):
+            self.assertFalse(engine_stages.remove_old(self.engine))
+        for part in (self.old, self.old_home / ".local"):
+            with self.subTest(part.name):
+                moved = part.with_name("moved")
+                part.rename(moved)
+                part.symlink_to(moved)
+                self.assertFalse(engine_stages.remove_old(self.engine))
+                part.unlink()
+                moved.rename(part)
+        self.assertEqual(self.names(self.old), before)
+
     def test_a_failure_of_the_moment_is_tried_again(self):
         unreadable = OSError(errno.EIO, "synthetic")
         with patch.object(engine_stages, "_old_file", side_effect=unreadable):

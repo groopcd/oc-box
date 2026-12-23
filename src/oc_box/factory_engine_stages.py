@@ -1623,6 +1623,30 @@ def _old_file(folder, name):
     return data
 
 
+def remove_old(engine):
+    """Remove what 2.1.338.dev0 kept of this run, which the user removed.
+
+    Its folder is reached as for copying and removed following no link. True
+    when nothing of it is left.
+    """
+    if engine.old_home is None:
+        return True
+    try:
+        with _old_folder(engine) as folder:
+            runs = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=folder)
+        try:
+            # Through the descriptor: no part of the path is looked up again.
+            name = os.path.basename(engine.run_dir)
+            factory_agent._remove_tree(f"/proc/self/fd/{runs}/{name}")
+        finally:
+            os.close(runs)
+    except FileNotFoundError:
+        return True
+    except (OSError, factory_agent.AgentError):
+        return False
+    return True
+
+
 def _bring_over(engine):
     """Copy a run's results from where 2.1.338.dev0 stored them.
 
