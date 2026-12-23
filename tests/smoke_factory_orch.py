@@ -274,6 +274,7 @@ class Host:
             "PATH": "/usr/bin:/bin",
             "LANG": "C.UTF-8",
             "HOME": self.config["engine_home"],
+            **self.config.get("engine_env", {}),
         }
         return command
 
@@ -364,6 +365,11 @@ def start_workspace_server(work, project, model_port):
         "GROQ_API_KEY": ENV_KEY,
         "MISTRAL_API_KEY": OTHERS[3],
     }
+    return serve_stock(env, project)
+
+
+def serve_stock(env, project):
+    """A stock server on a free loopback port; returns ``(process, port)``."""
     process = subprocess.Popen(
         [OPENCODE, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"],
         env=env,
@@ -384,22 +390,28 @@ def start_workspace_server(work, project, model_port):
     return process, port
 
 
-def connect_keys(config, project):
+def connect_key(config, project, integration, key, providers=()):
+    """Store a synthetic key once the integration's own provider is loaded."""
     query = urlencode({"location[directory]": str(project)})
-    for _ in range(120):  # until the configured providers are loaded
+    wanted = {integration, *providers}
+    for _ in range(120):
         _, listing = api(config, "GET", f"/api/model?{query}")
-        loaded = {m["providerID"] for m in (listing or {}).get("data") or []}
-        if {"fake", "openai", "groq"} <= loaded:
+        if wanted <= {m["providerID"] for m in (listing or {}).get("data") or []}:
             break
         time.sleep(0.5)
+    status, _ = api(
+        config,
+        "POST",
+        f"/api/integration/{integration}/connect/key?{query}",
+        {"key": key},
+    )
+    check(f"synthetic {integration} key stored", status == 204, status)
+
+
+def connect_keys(config, project):
     for integration, key in (("fake", CHOSEN), ("openai", OTHERS[0])):
-        status, _ = api(
-            config,
-            "POST",
-            f"/api/integration/{integration}/connect/key?{query}",
-            {"key": key},
-        )
-        check(f"synthetic {integration} key stored", status == 204, status)
+        connect_key(config, project, integration, key, ("fake", "openai", "groq"))
+    query = urlencode({"location[directory]": str(project)})
     _, listing = api(config, "GET", f"/api/model?{query}")
     return next(
         f"groq/{m['id']}"
