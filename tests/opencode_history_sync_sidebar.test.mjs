@@ -257,3 +257,8 @@ test("collapsedSummary returns percentage when numeric or label otherwise", () =
   assert.equal(collapsedSummary(null), "")
   assert.equal(collapsedSummary({}), "")
 })
+
+test("collapsedSummary names warnings instead of hiding them behind a percentage", () => {
+  assert.equal(collapsedSummary(formatSidebarStatus({ ...baseSnapshot, state: "deferred", reason: "busy", synced: 11, total: 14, percent: 78 })), "Deferred")
+  assert.equal(collapsedSummary(formatSidebarStatus({ ...baseSnapshot, state: "error", synced: 3, total: 14, percent: 21 })), "Retry pending")
+})
