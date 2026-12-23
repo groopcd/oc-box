@@ -31,12 +31,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Restore earlier compatibility results
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: upstream-history.json
+          key: upstream-history-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: upstream-history-
       - name: Find unchecked exact OpenCode releases and pin both oc-box sources
         id: versions
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED: ${{ inputs.opencode_version }}
-        run: python3 -B tools/check_upstream_opencode.py discover --version="$REQUESTED"
+        run: python3 -B tools/check_upstream_opencode.py discover --version="$REQUESTED" --history upstream-history.json
 
   compatibility:
     needs: discover
@@ -120,7 +126,7 @@ jobs:
   record:
     name: Record scheduled compatibility results
     needs: [discover, compatibility]
-    # Keep issue writes in the scheduled path, including partial matrix results.
+    # Only scheduled runs keep results, including partial matrix results.
     if: >-
       !cancelled() && github.event_name == 'schedule' &&
       needs.discover.outputs.has_versions == 'true'
@@ -128,7 +134,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      issues: write
     outputs:
       verdict: ${{ steps.result.outputs.verdict }}
       details: ${{ steps.result.outputs.details }}
@@ -140,13 +145,23 @@ jobs:
         with:
           path: ${{ runner.temp }}/upstream-results
           pattern: upstream-*
+      - name: Restore earlier compatibility results
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: upstream-history.json
+          key: upstream-history-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: upstream-history-
       - name: Summarize and record confirmed results
         id: result
         env:
           MATRIX: ${{ needs.discover.outputs.matrix }}
           SOURCES: ${{ needs.discover.outputs.sources }}
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -B tools/check_upstream_opencode.py report --record --out "$RUNNER_TEMP/upstream-results"
+        run: python3 -B tools/check_upstream_opencode.py report --history upstream-history.json --out "$RUNNER_TEMP/upstream-results"
+      - name: Keep the results for later runs
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: upstream-history.json
+          key: upstream-history-${{ github.run_id }}-${{ github.run_attempt }}
 
   verdict:
     name: Compatibility verdict

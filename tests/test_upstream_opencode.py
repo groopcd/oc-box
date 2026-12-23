@@ -11,7 +11,7 @@ from tools import check_upstream_opencode as upstream
 
 
 class UpstreamWorkflowTests(unittest.TestCase):
-    def test_only_the_scheduled_reporting_path_can_write_issues(self):
+    def test_no_job_writes_issues_and_only_scheduled_runs_keep_results(self):
         workflow = (
             Path(__file__).resolve().parents[1]
             / ".github/workflows/upstream-opencode.yml"
@@ -36,12 +36,16 @@ class UpstreamWorkflowTests(unittest.TestCase):
         self.assertIn("    permissions:\n      contents: read\n    outputs:\n", report)
         self.assertNotIn("GH_TOKEN:", report)
         self.assertIn("check_upstream_opencode.py report --out", report)
-        self.assertEqual(workflow.count("issues: write"), 1)
-        self.assertIn(
-            "    permissions:\n      contents: read\n      issues: write\n", record
-        )
-        self.assertIn("GH_TOKEN: ${{ github.token }}", record)
-        self.assertIn("check_upstream_opencode.py report --record --out", record)
+        self.assertNotIn("issues: write", workflow)
+        self.assertIn("    permissions:\n      contents: read\n    outputs:\n", record)
+        self.assertNotIn("GH_TOKEN:", record)
+        self.assertIn("report --history upstream-history.json --out", record)
+        self.assertIn("actions/cache/save@", record)
+        self.assertEqual(workflow.count("actions/cache/save@"), 1)
+        for job in (jobs["discover"], record):
+            self.assertIn("actions/cache/restore@", job)
+            self.assertIn("restore-keys: upstream-history-\n", job)
+        self.assertIn("--history upstream-history.json", jobs["discover"])
 
         self.assertIn("    needs: [report, record]\n", verdict)
         self.assertIn(
@@ -130,6 +134,9 @@ class UpstreamReportingTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
+    def recorded(self):
+        return upstream.load_history(self.root / "history.json")
+
     def verdict(self):
         return dict(line.split("=", 1) for line in self.output.read_text().splitlines())
 
@@ -156,39 +163,35 @@ class UpstreamReportingTests(unittest.TestCase):
             )
         )
 
-    def test_manual_run_reports_audit_pending_without_repository_writes(self):
+    def test_manual_run_reports_audit_pending_without_keeping_results(self):
         self.write_results()
         with patch.object(upstream, "Repository") as repository:
-            self.assertEqual(upstream.report(self.root, record=False), 0)
+            self.assertEqual(upstream.report(self.root), 0)
         repository.assert_not_called()
+        self.assertFalse((self.root / "history.json").exists())
         self.assertIn(
             "Automatic tab resume: release audit pending.", self.summary.read_text()
         )
         self.assertEqual(self.verdict(), {"verdict": "passed", "details": ""})
 
-    def test_missing_or_unrecognized_results_do_not_open_regression_issues(self):
+    def test_missing_or_unrecognized_results_are_kept_as_inconclusive(self):
+        history = self.root / "history.json"
         for invalid in (None, "unapproved output", "stale source"):
-            with (
-                self.subTest(invalid=invalid),
-                patch.object(upstream, "Repository") as cls,
-            ):
+            with self.subTest(invalid=invalid):
+                history.unlink(missing_ok=True)
                 if invalid == "stale source":
                     self.write_results(
                         devel=("studio",), sources={**self.sources, "devel": "c" * 40}
                     )
                 elif invalid:
                     self.write_results(devel=(invalid,))
-                repo = cls.return_value
-                repo.issues.return_value = {upstream.TRACKER: 5}
-                repo.history.return_value = {}
-                self.assertEqual(upstream.report(self.root, record=True), 0)
                 self.assertEqual(
-                    [call.args for call in repo.post.call_args_list],
-                    [("issues/5/comments",)],
+                    upstream.report(self.root, history_path=history), 0
                 )
-                note = repo.post.call_args.kwargs["body"]
-                self.assertIn("inconclusive", note)
-                self.assertNotIn("unapproved output", note)
+                self.assertEqual(self.recorded()["2.6.4"][1:], (False, False, "100/1"))
+                self.assertIn("inconclusive", self.summary.read_text())
+                self.assertNotIn("unapproved output", self.summary.read_text())
+                self.assertNotIn("unapproved output", history.read_text())
                 self.assertEqual(self.verdict()["verdict"], "failed")
                 self.assertIn(
                     "OpenCode 2.6.4 on published stable v2.0.94:",
@@ -196,49 +199,61 @@ class UpstreamReportingTests(unittest.TestCase):
                 )
                 self.assertIn("(inconclusive)", self.verdict()["details"])
 
-    def test_confirmed_regression_gets_one_issue_and_a_result_comment(self):
+    def test_confirmed_regression_is_kept_and_explained_in_the_run_summary(self):
         self.write_results(stable=("studio",), devel=("studio",))
-        marker = "<!-- oc-box upstream OpenCode regression: 2.6.4 -->"
-        with patch.object(upstream, "Repository") as cls:
-            repo = cls.return_value
-            repo.issues.return_value = {upstream.TRACKER: 5}
-            repo.history.return_value = {}
-            self.assertEqual(upstream.report(self.root, record=True), 0)
-            self.assertEqual(
-                self.verdict(),
-                {
-                    "verdict": "failed",
-                    "details": "OpenCode 2.6.4 on published stable v2.0.94: studio (regression). "
-                    "OpenCode 2.6.4 on devel: studio (regression).",
-                },
-            )
-            issue, receipt = repo.post.call_args_list
-            self.assertTrue(issue.kwargs["body"].startswith(marker))
-            self.assertIn("targeting `devel`", issue.kwargs["body"])
-            self.assertEqual(receipt.args, ("issues/5/comments",))
+        history = self.root / "history.json"
+        history.write_text(json.dumps({"2.6.3": [1, True, True, "9/1"]}))
+        with patch.object(upstream, "Repository") as repository:
+            self.assertEqual(upstream.report(self.root, history_path=history), 0)
+        repository.assert_not_called()
+        self.assertEqual(
+            self.verdict(),
+            {
+                "verdict": "failed",
+                "details": "OpenCode 2.6.4 on published stable v2.0.94: studio (regression). "
+                "OpenCode 2.6.4 on devel: studio (regression).",
+            },
+        )
+        self.assertIn("Reproduce the pinned failure on `devel`", self.summary.read_text())
+        kept = self.recorded()
+        self.assertEqual(kept["2.6.3"], (1, True, True, "9/1"))
+        self.assertEqual(kept["2.6.4"][1:], (False, True, "100/1"))
 
-            repo.post.reset_mock()
-            repo.issues.return_value[marker] = 6
-            self.assertEqual(upstream.report(self.root, record=True), 0)
-            self.assertEqual(
-                [call.args for call in repo.post.call_args_list],
-                [("issues/5/comments",)],
-            )
+        os.environ["GITHUB_RUN_ID"] = "101"
+        self.assertEqual(upstream.report(self.root, history_path=history), 0)
+        self.assertEqual(self.recorded(), kept)
 
-    def test_api_error_fails_reporting_without_emitting_a_verdict(self):
-        self.write_results()
+    def test_cached_results_override_the_old_tracker_issue(self):
+        history = self.root / "history.json"
+        history.write_text(json.dumps({"2.6.4": [5, True, True, "2/1"]}))
+        timestamps = {"2.6.4": "2026-01-01"}
         with (
             patch.object(upstream, "Repository") as cls,
-            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            patch.object(
+                upstream,
+                "request",
+                return_value={"time": timestamps, "versions": timestamps},
+            ),
         ):
             repo = cls.return_value
-            repo.issues.return_value = {}
-            repo.history.return_value = {}
-            repo.post.side_effect = OSError("private service diagnostic")
+            repo.history.return_value = {"2.6.4": (1, False, False, "1/1")}
+            upstream.discover("", history)
+        self.assertEqual(
+            self.output.read_text().splitlines()[-1], "has_versions=false"
+        )
+
+    def test_invalid_kept_history_fails_without_a_verdict(self):
+        self.write_results()
+        history = self.root / "history.json"
+        history.write_text(json.dumps({"2.6.4": [1, True, True, "not a run"]}))
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
             self.assertEqual(
-                upstream.main(["report", "--record", "--out", str(self.root)]), 1
+                upstream.main(
+                    ["report", "--history", str(history), "--out", str(self.root)]
+                ),
+                1,
             )
-            self.assertEqual(
-                stderr.getvalue(), "OpenCode compatibility report could not complete.\n"
-            )
+        self.assertEqual(
+            stderr.getvalue(), "OpenCode compatibility report could not complete.\n"
+        )
         self.assertFalse(self.output.exists())
