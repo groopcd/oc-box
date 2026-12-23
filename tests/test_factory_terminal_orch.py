@@ -345,6 +345,7 @@ class OrchestratorMenuTests(_MenuCase):
     def test_check_commands_are_quoted_to_be_read(self):
         for argv, shown in (
             (["pytest", "-k", "not slow"], "pytest -k 'not slow'"),
+            (["A=b", "c=d"], "'A=b' c=d"),
             (["sh", "-c", "echo 'a b'"], "sh -c \"echo 'a b'\""),
             (["sh", "-c", "'$x' \"y\""], 'sh -c "\'\\$x\' \\"y\\""'),
             (["py", "-c", "print('\\u3164')"], "py -c \"print('\\u3164')\""),
@@ -359,6 +360,10 @@ class OrchestratorMenuTests(_MenuCase):
                     check=True,
                 ).stdout
                 self.assertEqual(read.decode().split("\0")[:-1], argv)
+        # Run as it is shown, the first word is the command: here, a missing one.
+        shown = factory_terminal_orch.command_text(["A=b"])
+        run = subprocess.run(["sh", "-c", shown], capture_output=True)
+        self.assertEqual(run.returncode, 127)
 
     def test_invisible_characters_are_shown(self):
         raw = "rm\u3164-rf\ufe0f"
