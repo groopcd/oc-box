@@ -68,7 +68,9 @@ class _MenuCase(unittest.TestCase):
 class OrchestratorMenuTests(_MenuCase):
     def test_status_is_grouped_and_browsing_changes_nothing(self):
         with self.fake() as fake:
-            self.assertIsNone(self.menu("1", "u", "", ""))
+            with patch.object(fake, "_orch_models") as catalog:
+                self.assertIsNone(self.menu("1", "u", "", ""))
+            catalog.assert_not_called()
             for expected in (
                 "2 need you",
                 "Needs you\n  1. Add a workspace summary command",
