@@ -1084,6 +1084,7 @@ def controls(saved, *, box=None, data=None):
         field = {
             "key": _control_key(item),
             "label": item.control_label or item.label,
+            "title": item.label,
             "kind": item.kind,
             "value": source.get(item.name, item.default),
         }

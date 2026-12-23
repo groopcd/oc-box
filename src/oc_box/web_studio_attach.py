@@ -1166,24 +1166,7 @@ class AttachedStudioOwner:
         except Exception:
             pass
 
-        features = []
-        try:
-            prefs = workspace_preferences.read(self.owner.path, self.data["id"])
-            addons = (
-                prefs.get("addons") if isinstance(prefs.get("addons"), dict) else {}
-            )
-            for label, enabled in (
-                ("Host drop", bool(prefs.get("host_drop", True))),
-                ("Clipboard", bool(prefs.get("host_clipboard", False))),
-                ("File open", bool(prefs.get("host_file_open", False))),
-                ("Image preview", bool(prefs.get("image_preview", False))),
-                ("Live sync", bool(prefs.get("live_history_sync", True))),
-                ("Activity timeline", bool(addons.get("activity-timeline", False))),
-                ("Inline timestamps", bool(addons.get("inline-timestamps", False))),
-            ):
-                features.append({"label": label, "enabled": enabled})
-        except Exception:
-            pass
+        features = self._preference_features()
 
         tok = detail.get("tokens") if isinstance(detail.get("tokens"), dict) else {}
         cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
@@ -1543,6 +1526,28 @@ class AttachedStudioOwner:
             "limits": limits,
             "status": self.live_status_snapshot(deadline=deadline, check=check),
         }
+
+    def _preference_features(self):
+        """Every on/off preference and add-on, so a new one needs no change here."""
+        try:
+            fields = workspace_preferences.controls(
+                workspace_preferences.read(self.owner.path, self.data["id"]),
+                box=getattr(self.owner, "box", None),
+                data=self.data,
+            )
+        except Exception:
+            return []
+        return [
+            {
+                "label": field["title"],
+                "enabled": (
+                    field["inherited"] if field["value"] is None else field["value"]
+                )
+                is True,
+            }
+            for field in fields
+            if field["kind"] == "switch"
+        ]
 
     def live_settings_read(self):
         """Read all live-safe workspace preferences, host logging, and resource ceilings."""
