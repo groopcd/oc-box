@@ -8,6 +8,7 @@ const POLL_MS = 1000, BADGE_MS = 10000, CATALOG_RETRY_MS = 15000;
 const ENTRIES_SHOWN = 500;
 const ARM_MS = 800;  // as in the Textual view: before a card that changed can be allowed
 const GUARD_MS = 100;
+const CLASSIC_WAIT_MS = 3000;  // a read that hangs must not keep the classic section away
 
 const GROUPS = [["needs_you", "Needs you"], ["working", "Working"], ["done", "Done"], ["failed", "Failed"]];
 const RUN_STATES = {
@@ -113,6 +114,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   const refusals = new Map();  // why an answer was not taken, shown on its question
   const guards = new Map();  // card -> what of it has been on screen, and since when it is still
   let guardTimer = null, guardFrame = 0;
+  // The classic section follows this view and waits until the view is drawn, so
+  // that content loading above it cannot move it from under a press.
+  const classic = panel.querySelector("[data-factory-classic]");
+  let classicTimer = null;
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -220,17 +225,26 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       if (value !== null) {
         accept(value.orch);
         again = shown && ready() && selectedRun !== asked && selectedRun !== "";
+        if (!again) showClassic();  // the list and the selected run are drawn
       }
       if (shown && ready()) {
         await followCatalog(ticket);
         await followViewer(ticket);
       }
     } catch {
-      if (ticket === epoch) lose("offline");
+      if (ticket === epoch) {
+        lose("offline");
+        showClassic();
+      }
     } finally {
       reading = false;
       schedule(ticket !== epoch || again ? 0 : undefined);
     }
+  }
+
+  function showClassic() {
+    win.clearTimeout(classicTimer);
+    classic.hidden = false;
   }
 
   async function send(action, payload) {
@@ -1439,6 +1453,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       if (shown) return;
       opened = shown = true;
       guardTimer = win.setInterval(guard, GUARD_MS);
+      classic.hidden = true;
+      win.clearTimeout(classicTimer);
+      classicTimer = win.setTimeout(showClassic, CLASSIC_WAIT_MS);
       status = view ? status : "loading";
       render();
       schedule(0);

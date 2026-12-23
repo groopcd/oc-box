@@ -32,7 +32,7 @@ from oc_box import factory_orch_protocol as protocol
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _CHILD = r"""
-import contextlib, http.server, json, os, secrets, signal, subprocess, sys, tempfile, threading
+import contextlib, http.server, json, os, secrets, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from urllib.parse import urlsplit
 from unittest.mock import patch
@@ -158,6 +158,7 @@ with tempfile.TemporaryDirectory(
 
             def counted():
                 reads.append(fake.generation)
+                time.sleep(extra.get("slow", 0))  # seconds each read takes
                 return snapshot()
 
             fake._orch_snapshot = counted
@@ -231,6 +232,9 @@ with tempfile.TemporaryDirectory(
                 return {}
             if op == "models":
                 return {"count": len(listed)}
+            if op == "slow":
+                extra["slow"] = body["seconds"]
+                return {}
             if op == "loading":
                 extra["loading"] = body["count"]
                 return {}
@@ -1796,8 +1800,30 @@ class Flow:
 
     def classic(self):
         expect = self.expect
-        self.at("[data-factory-classic] > summary").click()
+        summary = self.at("[data-factory-classic] > summary")
+        chat = self.page.locator("#studio-factory-tabs").get_by_role(
+            "button", name="Chat"
+        )
+        # Reopening draws the run in steps. The section below appears after them,
+        # so a press on it is not lost to content arriving above it.
+        chat.click()
+        self.studio("slow", seconds=1.0)
+        self.tab.click()
+        expect(summary).to_be_hidden()
+        expect(summary).to_be_visible(timeout=10_000)
+        summary.scroll_into_view_if_needed()
+        box = summary.bounding_box()
+        self.page.mouse.move(box["x"] + 40, box["y"] + box["height"] / 2)
+        self.page.mouse.down()
+        self.page.wait_for_timeout(2500)  # outlasts any read still to come
+        self.page.mouse.up()
         expect(self.at("[data-factory-queue]")).to_be_visible()
+        # A read that hangs does not keep the section away.
+        chat.click()
+        self.studio("slow", seconds=8)
+        self.tab.click()
+        expect(summary).to_be_visible(timeout=6_000)
+        self.studio("slow", seconds=0)
         self.checked.append("classic_section")
 
 
