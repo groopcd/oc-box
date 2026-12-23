@@ -6039,13 +6039,14 @@ in every mode, including global vault mode.  oc-box never imports or
 rewrites plaintext OpenCode JSON secrets into its vault.
 
 Legacy env forwarding can use ‘OPENCODE_AUTH_CONTENT’ as a provider-auth
-override; configured global vault mode suppresses this ambient override,
-without disabling ordinary native OpenCode saved/OAuth credential
-refresh and copying.  The launcher sets ‘OC_BOX_CONTAINER=1’,
-‘OPENCODE_DISABLE_SANDBOX=1’, and ‘OPENCODE_DISABLE_AUTOUPDATE=1’ inside
-it, plus its private profile/config.  OpenCode's existing Bubblewrap
-plugin is disabled only for this launch; Podman is the environment
-boundary.  No OpenCode fork is installed.
+override.  Only ‘env’ credential mode forwards it: ‘none’, ‘selected’
+and global vault modes ignore the host variable, without disabling
+ordinary native OpenCode saved/OAuth credential refresh and copying.
+The launcher sets ‘OC_BOX_CONTAINER=1’, ‘OPENCODE_DISABLE_SANDBOX=1’,
+and ‘OPENCODE_DISABLE_AUTOUPDATE=1’ inside it, plus its private
+profile/config.  OpenCode's existing Bubblewrap plugin is disabled only
+for this launch; Podman is the environment boundary.  No OpenCode fork
+is installed.
 
 
 File: oc-box.info,  Node: Files,  Next: Exit status,  Prev: Configuration and environment,  Up: Top
@@ -6848,13 +6849,13 @@ Node: Sessions and recovery309319
 Node: Devices and host permissions316005
 Node: Resource reports318362
 Node: Configuration and environment320702
-Node: Files332083
-Node: Exit status342993
-Node: Examples344401
-Node: Troubleshooting346569
-Node: Installation and manuals359236
-Node: Authors and license369820
-Node: See also370427
+Node: Files332140
+Node: Exit status343050
+Node: Examples344458
+Node: Troubleshooting346626
+Node: Installation and manuals359293
+Node: Authors and license369877
+Node: See also370484
 
 End Tag Table
 

@@ -478,6 +478,60 @@ class GlobalVaultLaunchTests(TestCase):
         unlock.assert_not_called()
         launch.assert_not_called()
 
+    def test_host_auth_variable_is_forwarded_only_in_env_mode(self):
+        path, data = self.existing()
+        saved = json.dumps({"saved": {"type": "api", "key": "synthetic-saved-login"}})
+        blob = json.dumps({"ambient": {"type": "api", "key": "synthetic-ambient-blob"}})
+        auth = self.root / "data/opencode/auth.json"
+        auth.parent.mkdir(parents=True)
+        auth.write_text(saved)
+
+        def execute(command, **kwargs):
+            if "auth" in command and "export" in command:
+                return subprocess.CompletedProcess([], 0, "[]", "")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        for release in ("1.19.5", "2.2.6"):
+            for mode in ("env", "selected", "none", "vault"):
+                if mode == "vault" and release.startswith("1."):
+                    continue  # a saved vault default is env mode on 1.x
+                with self.subTest(release=release, mode=mode):
+                    data["opencode_version"] = release
+                    data["credentials"] = {"mode": mode, "env": [], "vault": []}
+                    box.atomic_json(path, data)
+                    with (
+                        patch.dict(os.environ, {"OPENCODE_AUTH_CONTENT": blob}),
+                        patch.object(
+                            vault,
+                            "select_all",
+                            side_effect=lambda: {"BRAVE_API_KEY": self.value},
+                        ),
+                        patch.object(box, "ensure_opencode_version"),
+                        patch.object(box, "config_archive", return_value=b"fixture"),
+                        patch.object(box, "run", side_effect=execute) as run,
+                        patch.object(
+                            box.subprocess,
+                            "run",
+                            return_value=subprocess.CompletedProcess(
+                                [], 0, b"Reusing container plugin dependencies.\n", b""
+                            ),
+                        ),
+                        patch.object(
+                            box.opencode_compat, "legacy_credentials", return_value=[]
+                        ) as legacy,
+                        credentials.unlocked(data),
+                    ):
+                        box.prepare_runtime(path, data, release)
+                    inputs = [call.kwargs.get("input") for call in run.call_args_list]
+                    if release.startswith("2."):
+                        self.assertEqual(
+                            [call.args for call in legacy.call_args_list],
+                            [(blob,)] if mode == "env" else [],
+                        )
+                    else:
+                        self.assertEqual(blob in inputs, mode == "env")
+                        self.assertEqual(saved in inputs, mode != "env")
+
     def test_global_mode_preserves_native_oauth_without_legacy_env_auth_override(self):
         path, data = self.existing()
         auth = self.root / "data/opencode/auth.json"

@@ -4931,9 +4931,16 @@ def prepare_runtime(
             Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
             / "opencode/auth.json"
         )
+        # A host provider blob is environment forwarding, so only `env` mode may
+        # carry it in. Saved native logins are copied separately in every mode.
+        ambient_auth = (
+            os.environ.get("OPENCODE_AUTH_CONTENT")
+            if credentials.effective_policy(data)["mode"] == "env"
+            else None
+        )
         auth_content = None
         if not v2:
-            auth_content = os.environ.get("OPENCODE_AUTH_CONTENT") or (
+            auth_content = ambient_auth or (
                 auth.read_text() if auth.is_file() else None
             )
         if auth_content:
@@ -4977,13 +4984,8 @@ def prepare_runtime(
             if not isinstance(entries, list):
                 raise BoxError("Invalid OpenCode 2.x credential export.")
             # Native saved/OAuth credentials remain independent of env forwarding.
-            # A vault-first launch must not reintroduce an ambient legacy env blob.
-            if credentials.effective_policy(data)["mode"] != "vault" and os.environ.get(
-                "OPENCODE_AUTH_CONTENT"
-            ):
-                overrides = opencode_compat.legacy_credentials(
-                    os.environ["OPENCODE_AUTH_CONTENT"]
-                )
+            if ambient_auth:
+                overrides = opencode_compat.legacy_credentials(ambient_auth)
                 replaced = {entry["integrationID"] for entry in overrides}
                 entries = [
                     entry

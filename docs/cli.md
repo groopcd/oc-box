@@ -5469,8 +5469,9 @@ global vault mode. oc-box never imports or rewrites plaintext OpenCode JSON
 secrets into its vault.
 
 Legacy env forwarding can use `OPENCODE_AUTH_CONTENT` as a provider-auth
-override; configured global vault mode suppresses this ambient override, without
-disabling ordinary native OpenCode saved/OAuth credential refresh and copying.
+override. Only `env` credential mode forwards it: `none`, `selected` and global
+vault modes ignore the host variable, without disabling ordinary native OpenCode
+saved/OAuth credential refresh and copying.
 The launcher sets `OC_BOX_CONTAINER=1`, `OPENCODE_DISABLE_SANDBOX=1`, and
 `OPENCODE_DISABLE_AUTOUPDATE=1` inside it, plus its private profile/config.
 OpenCode's existing Bubblewrap plugin is disabled only for this launch;
