@@ -2134,7 +2134,12 @@ read-only agents. Nothing reaches your checkout until you apply it. Open the
 workspace with `oc-box start` first. These commands start a background
 coordinator when needed, so `factory serve` is not required. Runs keep going
 after the terminal that opened the workspace closes; a normal exit of the
-workspace waits while runs are working, and `oc-box stop` interrupts them.
+workspace waits while runs are working, and `oc-box stop` interrupts them. The
+coordinator also stays for runs whose changes wait for you, with their plans,
+findings and check output, without holding up a quit or start. It ends when you
+have applied or discarded them, or with the workspace container. While it runs
+for an earlier window, `factory status` and the review and implementation
+workflows are unavailable in a new one.
 
 ```sh
 printf '%s\n' 'Add a summary command with tests' |
@@ -2205,7 +2210,8 @@ keeps it: apply or discard that run first.
 
 The coordinator saves only run facts in `orch-v1.json`. Goals, titles, plans,
 notes and transcripts stay in memory, so after a restart a run is shown by its
-ID, and runs that were working are marked interrupted. With no coordinator
+ID, and runs that were working are marked interrupted. A reopened result keeps
+the verdicts of its checks and reviews, not their output, findings or notes. With no coordinator
 running, `runs` lists the saved runs without starting one. Have the workspace
 open with `oc-box start` and name a run, as in `show RUN_ID`, to start it. The
 first command then waits while the saved results are read.

@@ -439,6 +439,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     admission; persist `applying` first and never exit while either writes.
   - Hold the owner's lease only while a run works or waits. A changed container
     or stop request fails those runs.
+  - Without its window, a detached coordinator serves while any run is
+    unfinished, a ready one only while its container is watched (saved and
+    recovered ones included), then `GRACE_SECONDS` more for clients to read the
+    outcome.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
   and literal path, skipping the working tree and index. Verify the commit,

@@ -2348,7 +2348,12 @@ you apply it.  Open the workspace with ‘oc-box start’ first.  These
 commands start a background coordinator when needed, so ‘factory serve’
 is not required.  Runs keep going after the terminal that opened the
 workspace closes; a normal exit of the workspace waits while runs are
-working, and ‘oc-box stop’ interrupts them.
+working, and ‘oc-box stop’ interrupts them.  The coordinator also stays
+for runs whose changes wait for you, with their plans, findings and
+check output, without holding up a quit or start.  It ends when you have
+applied or discarded them, or with the workspace container.  While it
+runs for an earlier window, ‘factory status’ and the review and
+implementation workflows are unavailable in a new one.
 
      printf '%s\n' 'Add a summary command with tests' |
        oc-box factory goal --model provider-a/coding-model
@@ -2423,11 +2428,12 @@ first.
 
 The coordinator saves only run facts in ‘orch-v1.json’.  Goals, titles,
 plans, notes and transcripts stay in memory, so after a restart a run is
-shown by its ID, and runs that were working are marked interrupted.
-With no coordinator running, ‘runs’ lists the saved runs without
-starting one.  Have the workspace open with ‘oc-box start’ and name a
-run, as in ‘show RUN_ID’, to start it.  The first command then waits
-while the saved results are read.
+shown by its ID, and runs that were working are marked interrupted.  A
+reopened result keeps the verdicts of its checks and reviews, not their
+output, findings or notes.  With no coordinator running, ‘runs’ lists
+the saved runs without starting one.  Have the workspace open with
+‘oc-box start’ and name a run, as in ‘show RUN_ID’, to start it.  The
+first command then waits while the saved results are read.
 
 4.16 terminal
 =============
@@ -7158,20 +7164,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options219469
-Node: Lifecycle and persistence318591
-Node: Distribution images321010
-Node: Sessions and recovery326666
-Node: Devices and host permissions333352
-Node: Resource reports335709
-Node: Configuration and environment338049
-Node: Files350324
-Node: Exit status361234
-Node: Examples362642
-Node: Troubleshooting364810
-Node: Installation and manuals377477
-Node: Authors and license388061
-Node: See also388668
+Node: Options219934
+Node: Lifecycle and persistence319056
+Node: Distribution images321475
+Node: Sessions and recovery327131
+Node: Devices and host permissions333817
+Node: Resource reports336174
+Node: Configuration and environment338514
+Node: Files350789
+Node: Exit status361699
+Node: Examples363107
+Node: Troubleshooting365275
+Node: Installation and manuals377942
+Node: Authors and license388526
+Node: See also389133
 
 End Tag Table
 
