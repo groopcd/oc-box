@@ -2106,9 +2106,12 @@ starts nothing new while running turns finish, and `resume-run` continues.
 
 A builder that fails, reaches a limit, or reports a blocker without changing
 anything fails the whole run. A plan or review that cannot be read is asked for
-once more, saying what was wrong, within the same limits. A reviewer whose reply
-still cannot be read, or that fails or reaches a limit, counts as a missing
-review, which blocks apply; a review is not repeated otherwise. Time limits count
+once more, saying what was wrong, within the same limits. Asking again never takes
+an objection back: if the first reply asked for changes or listed findings, the
+review requests changes, and a second reply can approve only if the first one
+already plainly did. A reviewer whose reply still cannot be read, or that fails or
+reaches a limit, counts as a missing review, which blocks apply; a review is not
+repeated otherwise. Time limits count
 while an agent works, not while it waits for your answer: 15 minutes for the
 planner and each reviewer, 45 for a builder or the resolver, and 15 for each
 installation or check command.

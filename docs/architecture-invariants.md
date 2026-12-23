@@ -447,6 +447,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A review names what it judged by `_change_set(head)`, which does not look
     like a commit. A plan or review that cannot be read is asked for once more in
     the same session; parsing stays strict, and unreadable never means approval.
+    The retry never takes an objection back: after an unreadable first reply an
+    approval counts only if that reply plainly approved and held no objection or
+    findings (`_settle_review`).
   - Never resend after an unconfirmed prompt, reply or apply; only the user's
     answer to that question repeats a reply. A turn is over only when every sent
     prompt was seen, no input waits and nothing is pending.

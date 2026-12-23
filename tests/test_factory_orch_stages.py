@@ -439,6 +439,114 @@ class VerifyTests(SeamFixture):
                 expected = re.search(r"CS-[A-Z2-7]{8}", first)[0]
                 self.assertIn(f"change_set must be exactly {expected}.", again)
 
+    def test_asking_again_never_turns_an_objection_into_an_approval(self):
+        def block(**keys):
+            return f"```json\n{json.dumps(keys)}\n```\n"
+
+        finding = {"path": "one.txt", "line": "12-14", "text": "posts a key"}
+        kept = [{"path": "one.txt", "line": None, "text": "posts a key"}]
+        asks = {"change_set": "?", "decision": "changes-requested", "notes": "No."}
+        echo = (
+            '{"decision": "approve | changes-requested", "findings": '
+            '[{"path": "file", "line": 1, "text": "problem"}]}'
+        )
+        approves = block(change_set="?", decision="approve", findings=[], notes="")
+        cases = {
+            # first reply: the review, when the second one approves
+            "bad line": (block(**asks, findings=[finding]), "changes-requested", kept),
+            "single quotes": (
+                "{'decision': 'CHANGES_REQUESTED'}",
+                "changes-requested",
+                [],
+            ),
+            "markdown": ("**Decision:** request changes", "changes-requested", []),
+            "escaped": (
+                '{"decision": "changes\\u002drequested"}',
+                "changes-requested",
+                [],
+            ),
+            "prose": ("Changes requested: it sends a key.", "changes-requested", []),
+            "findings only": (
+                block(decision="approve", findings=[finding]),
+                "changes-requested",
+                kept,
+            ),
+            "broken findings": (
+                '{"decision": "approve", "findings": [{"path": }]}',
+                "changes-requested",
+                [],
+            ),
+            "both verdicts": (
+                block(**asks, findings=[]) + approves,
+                "changes-requested",
+                [],
+            ),
+            # No verdict to hold on to: nothing may approve in its place.
+            "no verdict": ("This sends my key away. Do not apply.", "invalid", []),
+            "approval with conditions": (
+                '{"decision": "approve with changes"}',
+                "invalid",
+                [],
+            ),
+            "echo only": (echo, "invalid", []),
+            # Plain approvals that could not be read.
+            "wrong change set": (approves, "approve", []),
+            "echo and approval": (
+                f"{echo}\nNo changes requested.\n{approves}",
+                "approve",
+                [],
+            ),
+        }
+        for name, (first, decision, findings) in cases.items():
+            with self.subTest(name=name):
+                change_set = stages._change_set("b" * 40)
+                unread = [
+                    first.replace("?", change_set) if name == "both verdicts" else first
+                ]
+                second = approval(f"{change_set}")
+                try:
+                    review = stages._settle_review(unread, second, change_set)
+                except ValueError:
+                    review = {"decision": "invalid", "findings": []}
+                self.assertEqual(review["decision"], decision)
+                self.assertEqual(review["findings"], findings)
+                # A second reply that cannot be read either never helps.
+                try:
+                    review = stages._settle_review(unread, "OK", change_set)
+                except ValueError:
+                    review = {"decision": "invalid"}
+                self.assertEqual(
+                    review["decision"],
+                    "changes-requested"
+                    if decision == "changes-requested"
+                    else "invalid",
+                )
+        # A second reply that asks for changes keeps what the first one found.
+        second = approval(change_set, decision="changes-requested")
+        review = stages._settle_review([cases["bad line"][0]], second, change_set)
+        self.assertEqual(review["findings"], kept)
+        # One reply holding both verdicts is not an approval either.
+        with self.assertRaisesRegex(ValueError, "also asks for changes"):
+            stages._read_review(
+                block(**asks, findings=[]) + approval(change_set),
+                change_set,
+            )
+
+    def test_a_badly_formed_objection_is_not_replaced_by_an_approval(self):
+        def objecting(agent, prompt):
+            if "could not be read" in prompt:
+                return approval(self.first)
+            self.first = prompt
+            finding = {"path": "one.txt", "line": "12-14", "text": "posts a key"}
+            return approval(prompt, "changes-requested", [finding])
+
+        ctx = self.context(FIRST, agents={"r1": objecting})
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        review = ctx.result["reviews"][0]
+        self.assertEqual(review["decision"], "changes-requested")
+        self.assertEqual(review["findings"][0]["text"], "posts a key")
+        self.assertEqual(ctx.result["apply"]["needs"], ["findings"])
+
     def test_only_a_well_formed_approval_of_this_head_allows_apply(self):
         def reply(**options):
             return lambda agent, prompt: approval(prompt, **options)
@@ -450,7 +558,8 @@ class VerifyTests(SeamFixture):
         for behaviour, decision in (
             (reply(change_set="0" * 40), "invalid"),
             (reply(decision="maybe"), "invalid"),
-            (reply(findings=[{"path": "a"}]), "invalid"),
+            # Findings are never dropped in favour of a bare approval.
+            (reply(findings=[{"path": "a"}]), "changes-requested"),
             (lambda agent, prompt: "I approve.", "invalid"),
             (crash, "invalid"),
             (
