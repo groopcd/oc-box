@@ -2192,11 +2192,15 @@ uncommitted; add `--ack-flags` or `--ack-findings` when `show` asks. It refuses
 when HEAD moved, a merge or rebase is in progress, or you changed the same
 files. If an apply was interrupted, `show` offers `recover RUN_ID`, which puts
 your original files back. `discard` removes a finished or ready run's results,
-and `shutdown` stops an idle coordinator.
+and `shutdown` stops an idle coordinator. A run whose changes still wait for you
+keeps it: apply or discard that run first.
 
 The coordinator saves only run facts in `orch-v1.json`. Goals, titles, plans,
 notes and transcripts stay in memory, so after a restart a run is shown by its
-ID, and runs that were working are marked interrupted.
+ID, and runs that were working are marked interrupted. With no coordinator
+running, `runs` lists the saved runs without starting one. Have the workspace
+open with `oc-box start` and name a run, as in `show RUN_ID`, to start it. The
+first command then waits while the saved results are read.
 
 ### terminal
 

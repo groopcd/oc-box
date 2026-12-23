@@ -71,9 +71,13 @@ ERRORS = {
     "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
     "agent-finished": "That agent has already finished.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
+    "shutdown-active": "A Factory run is still working or waiting for you. Let it finish or stop it first.",
+    "shutdown-ready": "A run's changes still wait for you. Apply or discard it first.",
+    "results-loading": "The run's saved results are still loading. Try again in a moment.",
+    "head-mismatch": "That commit is not this run's result. Use the one 'oc-box factory show' reports.",
     "not-appliable": "These changes cannot be applied now. Read the run's results.",
     "workspace-stopped": "The workspace container is not running.",
-    "owner-required": "Open the workspace with oc-box start before starting a Factory run.",
+    "owner-required": "Open the workspace with 'oc-box start' first.",
     "ack-required": "Confirm the flagged files and review objections before applying.",
 }
 

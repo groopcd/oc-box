@@ -238,7 +238,8 @@ class ProtocolTests(unittest.TestCase):
             "orch-unsupported orch-limit orch-models plan-changed request-gone "
             "agent-finished not-stoppable not-appliable workspace-stopped "
             "owner-required ack-required invalid not-found unavailable unverified "
-            "receipt-expired request-conflict digest-mismatch storage"
+            "receipt-expired request-conflict digest-mismatch storage head-mismatch "
+            "shutdown-active shutdown-ready results-loading"
         ).split():
             self.assertEqual(factory_client.FactoryError(code).code, code)
         for action in protocol.ACTIONS:
@@ -353,7 +354,7 @@ class FakeOrchestratorTests(FakeCase):
             fake.advance()
             self.assertEqual(self.view(run_id)["state"], state)
         self.refused(
-            "digest-mismatch",
+            "head-mismatch",
             "orch_apply",
             **{**self.apply_args(run_id), "head": "c" * 40},
         )
@@ -446,7 +447,7 @@ class FakeOrchestratorTests(FakeCase):
         self.call("orch_resume", run_id=summary)
         self.refused("not-stoppable", "orch_stop", run_id=tidy)
         self.refused("not-stoppable", "orch_discard", run_id=summary)
-        self.refused("not-stoppable", "orch_shutdown")
+        self.refused("shutdown-active", "orch_shutdown")
         self.call("orch_stop", run_id=summary)
         self.assertEqual(self.view(summary)["state"], "stopped")
         self.call("orch_discard", run_id=tidy)

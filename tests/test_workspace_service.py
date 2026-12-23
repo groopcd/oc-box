@@ -20,6 +20,7 @@ from urllib.request import urlopen
 
 from oc_box import (
     activity_log,
+    factory_orch_host,
     lifecycle_output,
     native_tabs,
     oc_box as box,
@@ -2254,6 +2255,57 @@ class WorkspaceServiceTests(unittest.TestCase):
             self.assertTrue(exited.is_set())
         self.assertFalse(owner.address.exists())
         self.assertIsNone(service.live_connection())
+
+    def test_only_factory_holding_asks_nobody_to_close_clients(self):
+        code = (
+            "import json,sys; print(json.dumps("
+            + repr(
+                {"url": self.connection["url"], "password": self.connection["password"]}
+            )
+            + "),flush=True); sys.stdin.read()"
+        )
+
+        def local_exec(_data, _arguments):
+            return box.ContainerCommand(
+                [sys.executable, "-B", "-c", code], dict(os.environ)
+            )
+
+        host = factory_orch_host.WorkspaceHost(box, self.path, self.data)
+        for other_client in (False, True):
+            owner = service.Owner(box, self.path, self.data)
+            with (
+                self.subTest(other_client=other_client),
+                box.workspace_lock(self.path),
+                patch.object(box, "exec_command", side_effect=local_exec),
+                patch.object(box, "inspect_owned", return_value=self.info),
+                patch.object(service, "tab_inventory", return_value=[]),
+                patch.object(service.startup_output, "line") as line,
+                owner,
+            ):
+                owner.publish(None)
+                exited = threading.Event()
+                thread = threading.Thread(
+                    target=lambda: (owner.wait_clients(), exited.set())
+                )
+                other = (
+                    service._attach_control(box, self.path, self.data)
+                    if other_client
+                    else contextlib.nullcontext()
+                )
+                with host.lease():
+                    with other:
+                        self.assertEqual(owner.factory_clients, 1)
+                        self.assertEqual(owner.clients, 1 + other_client)
+                        thread.start()
+                        time.sleep(0.05)
+                    self.assertFalse(exited.wait(0.3))  # Factory's runs still hold
+                thread.join(timeout=5)
+                self.assertTrue(exited.is_set())
+                self.assertEqual((owner.clients, owner.factory_clients), (0, 0))
+                told = [call.args[0] for call in line.call_args_list]
+                self.assertEqual(
+                    any("clients" in message for message in told), other_client, told
+                )
 
     def test_owner_socket_thread_keeps_pinned_engine_for_both_tab_reads(self):
         owner = service.Owner(box, self.path, self.data)

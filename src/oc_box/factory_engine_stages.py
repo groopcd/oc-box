@@ -661,6 +661,27 @@ def _link_stays(root_fd, path, data, entries, gone, forbidden):
 
 
 # ---- staging, journal and rollback ----------------------------------------------
+def _acquire(git_fd):
+    """The held lock. Its holder removes the file, so a lock only counts while
+    the file it is on is still the one at that name."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    for _ in range(16):
+        descriptor = os.open(_LOCK, flags, 0o600, dir_fd=git_fd)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current = _lstat(git_fd, _LOCK)
+            if current is not None and os.path.samestat(current, os.fstat(descriptor)):
+                return descriptor
+        except BlockingIOError:
+            os.close(descriptor)
+            raise ApplyError("busy") from None
+        except BaseException:
+            os.close(descriptor)
+            raise
+        os.close(descriptor)
+    raise ApplyError("busy")
+
+
 @contextlib.contextmanager
 def _locked(project):
     """``(root_fd, git_fd, forbidden)``, with no other apply on the checkout."""
@@ -680,15 +701,12 @@ def _locked(project):
     try:
         with _open(project) as root_fd, _open(git_dir) as git_fd:
             forbidden = {_identity(os.stat(path)) for path in (git_dir, common)}
-            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-            lock = os.open(_LOCK, flags, 0o600, dir_fd=git_fd)
+            lock = _acquire(git_fd)
             try:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    raise ApplyError("busy") from None
                 yield root_fd, git_fd, forbidden
             finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(_LOCK, dir_fd=git_fd)  # while still holding it
                 os.close(lock)
     except OSError:
         raise ApplyError("failed") from None

@@ -1,4 +1,6 @@
 import base64
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -7,10 +9,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
 
+from oc_box import factory_agent
 from oc_box import factory_engine_stages as stages
 
 
@@ -148,7 +153,7 @@ class CheckoutFixture(unittest.TestCase):
         return raised.exception
 
     def assert_no_leftovers(self):
-        self.assertFalse((self.project / ".git/oc-box-apply").exists())
+        self.assertEqual(list((self.project / ".git").glob("oc-box-apply*")), [])
 
 
 class ApplyTests(CheckoutFixture):
@@ -336,6 +341,71 @@ class ApplyTests(CheckoutFixture):
         )
         self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
         self.assertFalse(marker.exists())
+
+    def test_no_lock_file_stays_behind(self):
+        self.apply(self.payload(("app.py", b"value = 2\n")))
+        self.assert_no_leftovers()
+        self.assert_refused("dirty", self.payload(("app.py", b"value = 3\n")))
+        self.assert_no_leftovers()
+        stages.recover(str(self.project))
+        self.assert_no_leftovers()
+
+    def test_a_lock_on_a_file_already_removed_does_not_count(self):
+        lock = self.project / ".git/oc-box-apply.lock"
+        real, raced = fcntl.flock, []
+
+        def removed_first(descriptor, operation):
+            if not raced:  # the previous holder finishes just before we lock
+                raced.append(True)
+                lock.unlink()
+            return real(descriptor, operation)
+
+        payload = self.payload(("app.py", b"value = 2\n"))
+        with unittest.mock.patch.object(fcntl, "flock", removed_first):
+            with stages._locked(str(self.project)):
+                # Held on the file that is there now, so others are kept out.
+                self.assertTrue(lock.exists())
+                self.assert_refused("busy", payload)
+                self.assertTrue(lock.exists())
+        self.assert_no_leftovers()
+
+    def test_only_one_of_many_concurrent_holders_at_a_time(self):
+        project, holders, worst = str(self.project), [], []
+
+        def take():
+            for _ in range(40):
+                with contextlib.suppress(stages.ApplyError):
+                    with stages._locked(project):
+                        holders.append(True)
+                        worst.append(len(holders))
+                        time.sleep(0.001)
+                        holders.pop()
+
+        threads = [threading.Thread(target=take) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(max(worst), 1)
+        self.assert_no_leftovers()
+
+    def test_the_workspace_marker_is_not_uncommitted_work(self):
+        def dirty():
+            return factory_agent._inspect(str(self.project), "HEAD").dirty
+
+        self.write(".oc-box-id", b"0" * 32)
+        self.assertFalse(dirty())
+        for change in ("new.txt", "app.py"):
+            with self.subTest(change=change):
+                self.write(change, b"mine\n")
+                self.assertTrue(dirty())
+                git(self.project, "checkout", "-q", "app.py")
+                (self.project / "new.txt").unlink(missing_ok=True)
+        # A marker someone committed counts like any other tracked file.
+        git(self.project, "add", ".oc-box-id")
+        git(self.project, "commit", "-qm", "marker")
+        self.write(".oc-box-id", b"1" * 32)
+        self.assertTrue(dirty())
 
     def test_a_half_done_git_operation_is_refused(self):
         payload = self.payload(("app.py", b"value = 2\n"))

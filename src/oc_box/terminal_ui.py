@@ -290,6 +290,14 @@ class _FactoryTerminal:
             or not factory_terminal_available(self._input, self._output)
         )
 
+    def size(self):
+        """The host terminal's ``(columns, rows)``, for paging a host menu."""
+        try:
+            columns, rows = os.get_terminal_size(self._output)
+        except OSError:
+            columns = rows = 0
+        return columns or 80, rows or 24
+
     def discard_typeahead(self):
         if self.cancelled():
             raise OSError("Factory host terminal is unavailable.")

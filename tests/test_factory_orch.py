@@ -1,6 +1,8 @@
 """The orchestrator over its real socket, with a scripted stand-in engine."""
 
+import argparse
 import contextlib
+import io
 import itertools
 import json
 import os
@@ -14,8 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oc_box import factory_client, factory_native, factory_orch, factory_orch_daemon
-from oc_box import factory_orch_host
+from oc_box import factory_cli, factory_client, factory_native, factory_orch
+from oc_box import factory_orch_daemon, factory_orch_host
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
 from oc_box import oc_box, workspace_control, workspace_service
@@ -456,7 +458,7 @@ class RunTests(OrchestratorCase):
         )
         self.assertEqual(self.call("orch_diff", run_id=run_id, offset=0)["text"], DIFF)
         self.refused(
-            "digest-mismatch",
+            "head-mismatch",
             "orch_apply",
             run_id=run_id,
             head="c" * 40,
@@ -764,7 +766,7 @@ class RunTests(OrchestratorCase):
         with self.assertRaises(factory_client.FactoryError) as raised:
             self.start()
         self.assertEqual(raised.exception.code, "orch-limit")
-        self.refused("not-stoppable", "orch_shutdown")
+        self.refused("shutdown-active", "orch_shutdown")
         self.host.owner = False
         self.call("orch_stop", run_id=run_id)
         with self.assertRaises(factory_client.FactoryError) as raised:
@@ -1256,6 +1258,187 @@ class SafetyTests(OrchestratorCase):
         self.until(lambda: self.view(run_id)["notes"][-1]["delivery"] == "delivered")
         self.engines.idle("resolver", run=run_id)
         self.in_state(run_id, "ready")
+
+
+class ReopenTests(OrchestratorCase):
+    """After the coordinator stopped: what is saved, read again on request."""
+
+    def setUp(self):
+        super().setUp()
+        self.order = []  # runs whose saved results were read
+        self.gate = threading.Event()
+        self.gate.set()
+
+        def describe(link, args):
+            self.order.append(link.run)
+            self.gate.wait(10)
+            return {
+                "head": HEAD,
+                "files": [{"path": "a", "status": "M", "added": 1, "removed": 0}],
+                "files_total": 1,
+                "flags": [],
+                "flags_total": 0,
+                "blocked": [],
+            }
+
+        self.engines.override["stage-describe"] = describe
+        self.engines.override["stage-diff"] = lambda link, args: {
+            "text": DIFF,
+            "next": None,
+        }
+
+    def ready(self):
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        return run_id
+
+    def apply_args(self, run_id):
+        return {
+            "run_id": run_id,
+            "head": HEAD,
+            "ack_flags": False,
+            "ack_findings": False,
+        }
+
+    def cli(self, action, **options):
+        box = SimpleNamespace(state_root=lambda: self.root / "state")
+        args = argparse.Namespace(action=action, **{"json": False, **options})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._orchestrate(
+                box, factory_client, self.registration, {"id": WORKSPACE}, args
+            )
+        return output.getvalue()
+
+    def test_results_not_read_yet_are_waited_for_not_reported_missing(self):
+        oldest, middle, newest = self.ready(), self.ready(), self.ready()
+        self.shut_down()
+        self.gate.clear()
+        self.start_coordinator()
+        self.until(lambda: self.order)
+        for action, payload in (
+            ("orch_diff", {"run_id": oldest, "offset": 0}),
+            ("orch_output", {"run_id": oldest, "check": "Unit", "offset": 0}),
+            ("orch_apply", self.apply_args(oldest)),
+        ):
+            self.refused("results-loading", action, **payload)
+        view = self.view(oldest)
+        self.assertEqual((view["state"], view["result"]), ("ready", None))
+        self.assertEqual(view["summary"], "Loading saved results")
+        self.gate.set()
+        self.until(lambda: len(self.order) == 3 and self.view(middle)["result"])
+        self.assertEqual(self.order, [newest, oldest, middle])  # asked for first
+        self.assertEqual(
+            self.call("orch_diff", run_id=oldest, offset=0)["text"], DIFF
+        )
+        self.call("orch_apply", **self.apply_args(oldest))
+        self.in_state(oldest, "applied")
+
+    def test_the_command_line_waits_for_saved_results(self):
+        def slowly(action, **options):
+            self.shut_down()
+            self.gate.clear()
+            self.start_coordinator()
+            opening = threading.Timer(0.5, self.gate.set)
+            opening.start()
+            self.addCleanup(opening.join)
+            return self.cli(action, **options)
+
+        run_id = self.ready()
+        self.assertEqual(slowly("diff", run_id=run_id), DIFF)
+        self.assertIn(HEAD, slowly("show", run_id=run_id))
+        applied = slowly(
+            "apply",
+            run_id=run_id,
+            head=HEAD,
+            ack_flags=False,
+            ack_findings=False,
+        )
+        self.assertIn("Applied", applied)
+
+    def test_saved_results_need_the_workspace_to_be_open(self):
+        run_id = self.ready()
+        self.shut_down()
+        self.host.owner = False
+        self.start_coordinator()
+        self.refused("owner-required", "orch_diff", run_id=run_id, offset=0)
+        self.assertEqual(
+            self.view(run_id)["summary"], "Open the workspace to load the results"
+        )
+        self.host.owner = True
+        self.until(lambda: self.view(run_id)["result"])
+
+    def test_saved_runs_are_listed_without_a_coordinator(self):
+        ready = self.ready()
+        busy = self.building()
+        self.shut_down()
+        state = self.registration.parent / "factory" / protocol.STATE_FILE
+        before = state.read_bytes()
+        rows = factory_orch_daemon.saved_runs(self.registration)
+        self.assertEqual(
+            [(row["id"], row["state"], row["reason"]) for row in rows],
+            [(busy, "failed", "interrupted"), (ready, "ready", None)],
+        )
+        self.assertEqual(rows[1]["summary"], "Changes saved; not opened yet")
+        snapshot = {
+            "workspace_id": WORKSPACE,
+            "generation": self.book.generation,
+            "revision": 1,
+            "available": False,
+            "unavailable": None,
+            "owner": False,
+            "slots": {"used": 0, "total": protocol.SLOTS},
+            "attention": 0,
+            "runs": rows,
+        }
+        self.assertTrue(protocol.valid_reply("orch_snapshot", snapshot))
+
+        listed = self.cli("runs")
+        self.assertIn("No Factory coordinator is running", listed)
+        self.assertIn(f"{ready}  ready", listed)
+        self.assertIn("oc-box factory show RUN_ID", listed)
+        reply = json.loads(self.cli("runs", json=True))
+        self.assertEqual((reply["running"], reply["runs"]), (False, rows))
+        state_root = self.root / "state"
+        self.assertFalse(
+            factory_orch_daemon.running(WORKSPACE, state_root=state_root)
+        )
+        self.assertEqual(state.read_bytes(), before)
+
+        state.write_bytes(b"{")
+        with self.assertRaises(factory_client.FactoryError) as raised:
+            factory_orch_daemon.saved_runs(self.registration)
+        self.assertEqual(raised.exception.code, "storage")
+        state.unlink()
+        self.assertEqual(factory_orch_daemon.saved_runs(self.registration), [])
+
+    def test_a_requested_stop_is_the_reason_whatever_broke_first(self):
+        # Without the watcher, the failure it usually races arrives alone.
+        with patch.object(self.orchestrator, "_watch_container", lambda *_: None):
+            for failure in ("agent", "engine"):
+                with self.subTest(failure=failure):
+                    run_id = self.building()
+                    self.host.stop_token = failure
+                    if failure == "agent":
+                        self.engines.emit("gone", "t1", run=run_id)
+                    else:
+                        link = self.engines.agents[run_id, "t1"][0]
+                        link.on_exit(link)
+                    run = self.in_state(run_id, "failed")
+                    self.assertEqual(run["reason"], "container")
+            last = self.building()
+            self.host.stop_token = "closing"
+            self.shut_down()  # the coordinator itself going says the same
+        state = self.registration.parent / "factory" / protocol.STATE_FILE
+        reasons = {r["id"]: r["reason"] for r in json.loads(state.read_text())["runs"]}
+        self.assertEqual(reasons[last], "container")
+
+    def test_shutdown_says_what_keeps_the_coordinator(self):
+        run_id = self.building()
+        self.refused("shutdown-active", "orch_shutdown")
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        self.refused("shutdown-ready", "orch_shutdown")
 
 
 class HostTests(unittest.TestCase):

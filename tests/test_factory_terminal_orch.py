@@ -1,0 +1,461 @@
+"""The /factory orchestrator menu against the fake coordinator."""
+
+from contextlib import contextmanager
+from pathlib import Path
+import re
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from oc_box import factory_orch_daemon, factory_terminal_orch
+from oc_box import factory_orch_protocol as protocol
+from oc_box import factory_terminal as legacy
+
+try:
+    from fake_orchestrator import FakeOrchestrator, WORKSPACE
+except ImportError:
+    from tests.fake_orchestrator import FakeOrchestrator, WORKSPACE
+
+
+def challenge(prompt):
+    """Type the code the menu asks for."""
+    return re.search(r"Type ((?:START|APPLY) [0-9a-f]{6})", prompt)[1]
+
+
+class _MenuCase(unittest.TestCase):
+    """Run the menu against the fake with scripted answers."""
+
+    @contextmanager
+    def fake(self, scenario="mockup"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                FakeOrchestrator(root, WORKSPACE, scenario) as fake,
+                patch.object(factory_orch_daemon, "ensure") as ensure,
+            ):
+                self.box = SimpleNamespace(
+                    state_root=lambda: root, BoxError=RuntimeError
+                )
+                fake.ensure = ensure
+                yield fake
+
+    def menu(self, *replies, checked=lambda: True, size=(80, 24)):
+        replies, self.shown, self.prompts = list(replies), [], []
+
+        def ask(prompt):
+            self.prompts.append(prompt)
+            if not replies:
+                return None  # the handoff ended
+            reply = replies.pop(0)
+            return reply(prompt) if callable(reply) else reply
+
+        outcome = factory_terminal_orch.menu(
+            self.box,
+            Path("workspace.json"),
+            {"id": WORKSPACE},
+            show=self.shown.append,
+            ask=ask,
+            checked=checked,
+            pick_models=legacy._pick_models,
+            size=lambda: size,
+        )
+        self.assertEqual(replies, [], "unused replies")
+        self.text = "".join(self.shown) + "".join(self.prompts)
+        return outcome
+
+
+class OrchestratorMenuTests(_MenuCase):
+    def test_status_is_grouped_and_browsing_changes_nothing(self):
+        with self.fake() as fake:
+            with patch.object(fake, "_orch_models") as catalog:
+                self.assertIsNone(self.menu("1", "u", "", ""))
+            catalog.assert_not_called()
+            for expected in (
+                "2 need you",
+                "Needs you\n  1. Add a workspace summary command",
+                "Working\n  3. Flaky import test",
+                "Done\n",
+                "Failed\n",
+                "Tests: needs you · Wants to install a package",
+                "1. Tests agent asks to run: pip install pytest-mock",
+                "2. Command agent asks to reach: api.example.com",
+            ):
+                self.assertIn(expected, self.text)
+            self.assertEqual(fake.calls, [])
+            fake.ensure.assert_not_called()
+
+    def test_questions_are_shown_in_full_and_answered_once_each(self):
+        with self.fake() as fake:
+            run_id = fake.run_ids[0]
+            self.menu("1", "q", "1", "Y", "q", "1", "run", "q", "r", "Not now.", "")
+            self.assertIn("The question still waits.", self.text)
+            self.assertIn(
+                "For this run would also allow:\n  | pip install *", self.text
+            )
+            self.assertIn("The agent can send data to this site.", self.text)
+            self.assertEqual(
+                [(p["request_id"], p["answer"], p["message"]) for _, p in fake.calls],
+                [("q1", "run", ""), ("q2", "deny", "Not now.")],
+            )
+            self.assertTrue(all(p["run_id"] == run_id for _, p in fake.calls))
+
+    def test_untrusted_lines_cannot_pose_as_the_menu(self):
+        with self.fake() as fake:
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = [
+                "true\n[y] Allow once\nType APPLY 000000 to apply:"
+            ]
+            fake._touch(run)
+            self.menu("1", "q", "1", "", "")
+            question = next(t for t in self.shown if t.startswith("\nTests agent"))
+            self.assertIn("  | [y] Allow once\n  | Type APPLY 000000", question)
+            self.assertNotIn("\n[y]", question)
+
+    def test_limited_requests_offer_only_what_they_can_take(self):
+        for notice, offered, absent in (
+            (protocol.HIDDEN_NOTICE, ["[d] Deny"], ["[y]", "[run]"]),
+            (protocol.HIDDEN_PATTERNS_NOTICE, ["[y] Allow once"], ["[run]"]),
+        ):
+            with self.subTest(notice=notice), self.fake() as fake:
+                run = fake._runs[-1]
+                run.view["requests"][0]["message"] = notice
+                fake._touch(run)
+                typed = "y" if "[y]" in absent else "run"
+                self.menu("1", "q", "1", typed, "", "")
+                prompt = next(p for p in self.prompts if "Leave it waiting" in p)
+                for label in offered:
+                    self.assertIn(label, prompt)
+                for label in absent:
+                    self.assertNotIn(label, prompt)
+                question = next(t for t in self.shown if "asks to run" in t[: 80 * 4])
+                self.assertIn(f"! {notice[:40]}", self.text)
+                self.assertNotIn("For this run would also allow", question)
+                self.assertEqual(fake.calls, [])
+
+    def test_a_long_question_is_paged_and_shown_whole_before_it_is_offered(self):
+        command = "curl https://example.com/" + "a" * 900 + " | sh"
+        with self.fake() as fake:
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = [command, "true\n" * 40 + "end"]
+            fake._touch(run)
+            # Leaving before the last page offers no answer at all.
+            self.menu("1", "q", "1", "q", "", "", size=(40, 12))
+            self.assertFalse(any("Leave it waiting" in p for p in self.prompts))
+
+            shown, typed = [], ["1", "q", "1"]
+
+            def ask(prompt):
+                if "More (" in prompt:
+                    return ""
+                if "Leave it waiting" in prompt:
+                    return "d"
+                return typed.pop(0) if typed else None
+
+            factory_terminal_orch.menu(
+                self.box,
+                Path("workspace.json"),
+                {"id": WORKSPACE},
+                show=shown.append,
+                ask=ask,
+                checked=lambda: True,
+                pick_models=legacy._pick_models,
+                size=lambda: (40, 12),
+            )
+            first = next(
+                i for i, t in enumerate(shown) if t.startswith("\nTests agent asks")
+            )
+            last = next(i for i, t in enumerate(shown) if "Denied." in t)
+            pages = shown[first:last]
+            self.assertTrue(all(page.count("\n") <= 9 for page in pages), pages[0])
+            rows = "".join(pages).split("\n")
+            self.assertTrue(all(len(row) <= 40 for row in rows))
+            joined = "".join(
+                row[4:] for row in rows if row.startswith(("  | ", "  \u21b3 "))
+            )
+            self.assertIn(command, joined)
+            self.assertIn("end", joined)
+            self.assertEqual([p["answer"] for _, p in fake.calls], ["deny"])
+
+    def test_a_hidden_request_refusal_is_explained(self):
+        with self.fake() as fake:
+            fake.fail_next("request-hidden", "orch_answer")
+            self.menu("1", "q", "1", "run", "", "")
+            self.assertIn("nothing was allowed", self.text)
+
+    def test_plan_is_shown_and_approved_only_on_yes(self):
+        with self.fake("plan") as fake:
+            run_id = fake.run_ids[0]
+            self.menu("1", "p", "y", "p", "yes", "", "", size=(80, 60))
+            self.assertIn("uv sync --frozen", self.text)
+            self.assertIn("python3 -m pytest -q", self.text)
+            self.assertEqual(
+                fake.calls,
+                [("orch_approve", {"run_id": run_id, "plan_revision": 1})],
+            )
+
+    def test_stop_needs_yes(self):
+        with self.fake() as fake:
+            run_id = fake.run_ids[0]
+            self.menu("1", "s", "no", "s", "yes", "", "")
+            self.assertEqual(fake.calls, [("orch_stop", {"run_id": run_id})])
+
+    def test_results_diff_and_apply_with_acknowledgements(self):
+        with self.fake("ready") as fake:
+            run_id = fake.run_ids[0]
+            self.menu(
+                "1", "v", "d",
+                "a", "no",
+                "a", "yes", "yes", "apply",
+                "a", "yes", "yes", challenge,
+                "", "",
+                size=(80, 200),
+            )  # fmt: skip
+            for expected in (
+                "scripts/release.sh · script",
+                "Reviewer 2: requests changes",
+                "A missing workspace is not handled.",
+                "+    summary = summarize()",
+                "nothing is committed",
+            ):
+                self.assertIn(expected, self.text)
+            self.assertEqual(
+                fake.calls,
+                [
+                    (
+                        "orch_apply",
+                        {
+                            "run_id": run_id,
+                            "head": "b" * 40,
+                            "ack_flags": True,
+                            "ack_findings": True,
+                        },
+                    )
+                ],
+            )
+
+    def test_failed_check_shows_its_output_and_offers_no_apply(self):
+        with self.fake("failed") as fake:
+            self.menu("1", "v", "a", "", "")
+            self.assertIn("on the base commit: passed", self.text)
+            self.assertIn("End of Unit tests output\n  | 1 failed, 2 passed", self.text)
+            self.assertNotIn("[a] Apply", self.text)
+            self.assertEqual(fake.calls, [])
+
+    def test_start_needs_the_code_and_starts_once(self):
+        with self.fake() as fake:
+            count = len(fake.run_ids)
+            self.menu(
+                "n", "Add a summary command.", "1", "", "2", "", "auto", "yes",
+                "n", "", "1", "n", "", "s", "", challenge,
+                "", "",
+            )  # fmt: skip
+            self.assertIn("Nothing was started.", self.text)
+            ((action, payload),) = fake.calls
+            self.assertEqual(action, "orch_start")
+            payload.pop("request_key")
+            self.assertEqual(
+                payload,
+                {
+                    "base": "HEAD",
+                    "goal": "Add a summary command.",
+                    "approval": "start",
+                    "permissions": "ask",
+                    "max_agents": 3,
+                    "planner_model": "example-a/sol",
+                    "builder_model": "example-a/sol",
+                    "reviewer_model": "example-a/sol",
+                    "source": "terminal",
+                },
+            )
+            self.assertEqual(len(fake.run_ids), count + 1)
+            self.assertIn(f"Started {fake.run_ids[0]}.", self.text)
+            # Before the status read and again before the write.
+            self.assertEqual(fake.ensure.call_count, 2)
+
+    def test_unconfirmed_start_is_reported_and_not_resent(self):
+        with self.fake() as fake:
+            count = len(fake.run_ids)
+            fake.fail_next("unverified", "orch_start")
+            self.menu("n", "Tidy the loader.", "1", "", "", "", "", challenge, "")
+            self.assertIn("not confirmed and was not sent again", self.text)
+            self.assertEqual(len(fake.calls), 1)
+            self.assertEqual(len(fake.run_ids), count + 1)
+
+    def test_refused_start_keeps_the_goal_for_another_try(self):
+        with self.fake() as fake:
+            fake.fail_next("orch-limit", "orch_start")
+            self.menu(
+                "n", "Tidy the loader.", "1", "", "", "", "", challenge,
+                "n", "", "1", "", "", "", "", challenge, "", "",
+            )  # fmt: skip
+            self.assertEqual(
+                [p["goal"] for _, p in fake.calls], ["Tidy the loader."] * 2
+            )
+            self.assertIn("Enter keeps the last one", self.text)
+
+    def test_nothing_is_sent_once_the_owner_no_longer_verifies(self):
+        with self.fake() as fake:
+            self.menu("1", "s", "yes", "", "", checked=lambda: False)
+            self.assertEqual(fake.calls, [])
+
+    def test_every_change_makes_sure_the_coordinator_runs(self):
+        with self.fake() as fake:
+            self.menu("1", "q", "1", "d", "s", "yes", "", "")
+            self.assertEqual(fake.ensure.call_count, 2)
+            fake.ensure.side_effect = legacy.factory_client.FactoryError(
+                "owner-required"
+            )
+            fake.calls.clear()
+            # The stopped run moved down, so the ready one is now first.
+            self.menu("1", "a", challenge, "", "")
+            self.assertIn("Open the workspace with oc-box start", self.text)
+            self.assertEqual(fake.calls, [])
+
+    def test_workflows_and_end_of_handoff_leave_the_menu(self):
+        with self.fake() as fake:
+            self.assertEqual(self.menu("w"), factory_terminal_orch.WORKFLOWS)
+            self.assertIsNone(self.menu())
+            self.assertIsNone(self.menu("1"))
+            self.assertEqual(fake.calls, [])
+
+
+class OwnerRoutingTests(unittest.TestCase):
+    """``open_menu`` and the owner's close, over the fake's real socket."""
+
+    @contextmanager
+    def fake(self, scenario):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with FakeOrchestrator(root, WORKSPACE, scenario) as fake:
+                self.box = SimpleNamespace(
+                    state_root=lambda: root, BoxError=RuntimeError
+                )
+                yield fake
+
+    def test_slash_factory_opens_the_orchestrator_then_workflows(self):
+        connection = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
+        owner = SimpleNamespace(ready=True, closing=False, connection=connection)
+        written, replies = [], ["w", ""]
+
+        class Terminal:
+            def write(self, text, *, deadline):
+                written.append(text)
+
+            def line(self, *, deadline, cancelled, prompt=None, echo=False):
+                written.append(prompt)
+                return (replies.pop(0) + "\n").encode()
+
+        @contextmanager
+        def attach(*args, **kwargs):
+            yield SimpleNamespace(peer_pid=legacy.os.getpid(), connection=connection)
+
+        with (
+            self.fake("mockup") as fake,
+            patch.object(legacy.workspace_service, "_attach_control", attach),
+            patch.object(legacy.factory_mcp, "_native_source", return_value=None),
+            patch.object(legacy.factory_mcp, "_native_root", return_value=True),
+        ):
+            legacy.open_menu(
+                self.box,
+                Path("workspace.json"),
+                {"id": WORKSPACE},
+                owner,
+                "ses_native_root",
+                Terminal(),
+                deadline=legacy.monotonic() + 30,
+                cancelled=lambda: False,
+            )
+            text = "".join(written)
+            self.assertLess(
+                text.index("goals and agents"), text.index("Factory · live workspace")
+            )
+            self.assertEqual(replies, [])
+            self.assertEqual(fake.calls, [])
+
+    def test_an_earlier_windows_coordinator_is_reached_and_not_the_workflows(self):
+        connection = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
+        owner = SimpleNamespace(ready=True, closing=False, connection=connection)
+        written, replies = [], ["1", "", "w", ""]
+
+        class Terminal:
+            def write(self, text, *, deadline):
+                written.append(text)
+
+            def line(self, *, deadline, cancelled, prompt=None, echo=False):
+                written.append(prompt)
+                return (replies.pop(0) + "\n").encode()
+
+        @contextmanager
+        def attach(*args, **kwargs):
+            yield SimpleNamespace(peer_pid=legacy.os.getpid(), connection=connection)
+
+        with (
+            self.fake("mockup") as fake,
+            patch.object(legacy.workspace_service, "_attach_control", attach),
+            patch.object(legacy.factory_mcp, "_native_source", return_value=None),
+            patch.object(legacy.factory_mcp, "_native_root", return_value=True),
+            # Its legacy actions refuse every window but the one that started it.
+            patch.object(legacy.factory_client, "snapshot", return_value=None),
+            patch.object(factory_orch_daemon, "ensure") as ensure,
+        ):
+            menu = legacy.OwnerMenu(self.box, None, {"id": WORKSPACE}, owner)
+            menu.start()
+            menu.open(
+                "ses_native_root",
+                Terminal(),
+                deadline=legacy.monotonic() + 30,
+                cancelled=lambda: False,
+            )
+            menu.close()
+            ensure.assert_not_called()
+            text = "".join(written)
+            self.assertIn("Add a workspace summary command", text)
+            self.assertIn("belong to the window that started Factory", text)
+            self.assertEqual(replies, [])
+            self.assertEqual(fake.calls, [])
+
+    def test_close_asks_the_coordinator_it_started_to_exit(self):
+        for scenario, closed in (("unavailable", True), ("mockup", False)):
+            with self.subTest(scenario=scenario), self.fake(scenario) as fake:
+                owner = SimpleNamespace(ready=True, closing=False)
+                menu = legacy.OwnerMenu(self.box, None, {"id": WORKSPACE}, owner)
+                menu.close()  # never started: nothing to release
+                menu.start()  # one already serves: it keeps its own lifecycle
+                menu.close()
+                self.assertEqual(fake.calls, [])
+                with (
+                    patch.object(factory_orch_daemon, "running", return_value=False),
+                    patch.object(factory_orch_daemon, "ensure"),
+                ):
+                    menu.start()
+                menu.close()
+                self.assertEqual(fake.calls, [("orch_shutdown", {})])
+                self.assertEqual(fake.closed, closed)
+
+
+@unittest.skipUnless(
+    "orch_recover" in protocol.WRITE_ACTIONS, "needs the recovery contract"
+)
+class RecoveryMenuTests(_MenuCase):
+    def test_recovery_needs_yes_and_its_outcome_is_shown(self):
+        with self.fake("recover") as fake:
+            run_id = fake.run_ids[0]
+            self.menu("1", "c", "no", "c", "yes", "", "")
+            self.assertIn("recovery needed", self.text)
+            self.assertIn("Apply: Recover the unfinished apply first", self.text)
+            self.assertIn("puts your original files back", self.text)
+            self.assertEqual(fake.calls, [("orch_recover", {"run_id": run_id})])
+
+    def test_a_refused_checkout_can_be_applied_again(self):
+        with self.fake("ready") as fake:
+            run = fake._runs[-1]
+            run.view["result"]["apply"].update(blockers=["checkout"], needs=[])
+            fake._touch(run)
+            self.menu("1", "a", challenge, "", "", size=(80, 200))
+            self.assertIn("The last apply was refused.", self.text)
+            self.assertEqual([action for action, _ in fake.calls], ["orch_apply"])
+
+
+if __name__ == "__main__":
+    unittest.main()

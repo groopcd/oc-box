@@ -1,9 +1,9 @@
 """Host-owned Factory menu for the private native terminal relay."""
 
+from contextlib import suppress
 import hmac
 import os
 import secrets
-from threading import Event, Thread
 from time import monotonic
 
 if __package__:
@@ -12,6 +12,7 @@ if __package__:
         factory_edit,
         factory_mcp,
         factory_native,
+        factory_orch_daemon,
         factory_service,
         workspace_service,
     )
@@ -20,6 +21,7 @@ else:
     import factory_edit
     import factory_mcp
     import factory_native
+    import factory_orch_daemon
     import factory_service
     import workspace_service
 
@@ -34,46 +36,46 @@ _UNFINISHED = frozenset(("queued", "running", "awaiting_approval"))
 
 
 class OwnerMenu:
-    """Keep the opted-in coordinator scoped to the foreground workspace owner."""
+    """Start the workspace owner's Factory coordinator and let it go with the window.
+
+    The coordinator is a background process, so agent runs outlive this window:
+    on close it is asked to exit, which it refuses while any run is unfinished.
+    """
 
     def __init__(self, box, path, data, owner):
         self.box, self.path, self.data, self.owner = box, path, data, owner
-        self._stop = Event()
-        self._ready = Event()
-        self._exited = Event()
-        self._thread = None
+        self._started = False  # by this window; another one keeps its own lifecycle
 
     def start(self):
         if not self.owner.ready or self.owner.closing:
             raise self.box.BoxError(
                 "Factory requires the ready private workspace owner."
             )
-        if (
-            factory_client.snapshot(self.data["id"], state_root=self.box.state_root())
-            is not None
-        ):
-            # An explicitly started coordinator has its own lifecycle.
-            return
-        self._thread = Thread(target=self._serve, name="oc-box-factory-owner")
-        self._thread.start()
-        if not self._ready.wait(8) or self._exited.is_set():
-            self.close()
-            raise self.box.BoxError("Factory could not start for this workspace owner.")
-
-    def _serve(self):
         try:
-            factory_service.serve(
-                self.box, self.path, self.data, stop=self._stop, ready=self._ready
-            )
-        except Exception:
-            # A startup refusal produces a fixed foreground message. An
-            # unexpected worker exception must not print private diagnostics.
-            pass
-        finally:
-            self._exited.set()
-            self._ready.set()
+            self._ensure()
+        except factory_client.FactoryError as error:
+            # An older coordinator still serves the review workflows.
+            if error.code != "orch-unsupported":
+                raise self.box.BoxError(
+                    "Factory could not start for this workspace owner."
+                ) from None
+
+    def _ensure(self):
+        """Start a coordinator when none answers; this window then releases it.
+
+        Only an orchestrator action can tell: an earlier window's coordinator
+        refuses the legacy ones while its runs keep it serving.
+        """
+        if not factory_orch_daemon.running(
+            self.data["id"], state_root=self.box.state_root()
+        ):
+            factory_orch_daemon.ensure(self.box, self.path, self.data)
+            self._started = True
 
     def open(self, session, terminal, *, deadline, cancelled):
+        # An earlier window's coordinator may have finished its runs and left.
+        with suppress(factory_client.FactoryError):
+            self._ensure()
         open_menu(
             self.box,
             self.path,
@@ -86,23 +88,43 @@ class OwnerMenu:
         )
 
     def close(self):
-        if self._thread is not None:
-            view = factory_client.snapshot(
-                self.data["id"], state_root=self.box.state_root()
+        if not self._started:
+            return
+        self._started = False
+        workspace_id, state_root = self.data["id"], self.box.state_root()
+        view = factory_client.snapshot(workspace_id, state_root=state_root)
+        if view is None:
+            return
+        unfinished = any(
+            isinstance(row, dict) and row.get("state") in _UNFINISHED
+            for row in view["runs"]
+        )
+        try:
+            current = factory_client.orch(
+                workspace_id, "orch_snapshot", state_root=state_root
             )
-            if view is not None and any(
-                isinstance(row, dict) and row.get("state") in _UNFINISHED
-                for row in view["runs"]
-            ):
+            factory_client.orch(
+                workspace_id,
+                "orch_shutdown",
+                state_root=state_root,
+                generation=current["generation"],
+            )
+        except factory_client.FactoryError as error:
+            # Refused on purpose: the coordinator stays for its agent runs.
+            if unfinished and error.code == "not-stoppable":
                 print(
-                    "oc-box: Stopping Factory. Unfinished runs are interrupted and "
-                    "unapproved patches are discarded.",
+                    "oc-box: Factory stays open for its agent runs. Unfinished "
+                    "reviews and implementations end, and unapproved patches are "
+                    "discarded, when it exits.",
                     flush=True,
                 )
-            self._stop.set()
-            if self._thread.ident is not None:
-                self._thread.join()
-            self._thread = None
+            return
+        if unfinished:
+            print(
+                "oc-box: Stopping Factory. Unfinished runs are interrupted and "
+                "unapproved patches are discarded.",
+                flush=True,
+            )
 
 
 def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled):
@@ -172,8 +194,40 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
         ) as attached:
             if not verified(attached):
                 raise factory_client.FactoryError("unavailable")
+            try:
+                orchestrates = factory_orch_daemon.running(
+                    workspace_id, state_root=state_root
+                )
+            except factory_client.FactoryError as error:
+                if error.code != "orch-unsupported":
+                    raise
+                orchestrates = False
+            if orchestrates:
+                if __package__:
+                    from . import factory_terminal_orch
+                else:
+                    import factory_terminal_orch
+                if (
+                    factory_terminal_orch.menu(
+                        box,
+                        path,
+                        data,
+                        show=show,
+                        ask=ask,
+                        checked=lambda: verified(attached),
+                        pick_models=_pick_models,
+                        size=getattr(terminal, "size", lambda: (80, 24)),
+                    )
+                    != factory_terminal_orch.WORKFLOWS
+                ):
+                    return
             view = factory_client.snapshot(workspace_id, state_root=state_root)
             if view is None:
+                if orchestrates:
+                    return leave(
+                        "Review and implementation workflows belong to the window "
+                        "that started Factory. They return once its agent runs finish."
+                    )
                 raise factory_client.FactoryError("unavailable")
             generation = view["generation"]
             paused = view.get("paused") is True
