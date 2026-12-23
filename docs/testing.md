@@ -813,39 +813,45 @@ browser smoke uses a fake coordinator; the second uses the real one with the sam
 stand-ins. Repeat both with `--browser firefox`. None of them is rootless-Podman
 acceptance.
 
-Recorded results, each for the source named; none is a test of a later commit:
+Recorded results, each for the source named. `c9d658d` is the last source
+change; later commits on top of it change documentation only.
 
-- **Full suite, integrated `88dbb64`:** 7,379 tests. Besides 13 environment
-  failures that the released source also has, 36 sandbox tests failed because the
-  runner put `HOME` below `/tmp`; their three modules then passed 86/86 with a
-  normal home.
-- **Disposable virtual machine, `88dbb64`:** openSUSE Tumbleweed, rootless Podman,
-  stock OpenCode 2.6.7 and a fake Copilot with a synthetic environment sign-in.
-  The main flow passed through apply. It found one serious defect (closing a
-  `--factory` window ended the run) and smaller ones; their fixes were merged
-  later, and no repeat of the full flow on the merged source is recorded.
-- **Integrated `68b9381`:** 505 of 506 Factory tests passed; the failure was an
-  outdated expected message. Smokes: orchestrator 73/73, Copilot 70/70,
-  orchestrator on Copilot 20/20, sandbox 35/35.
-- **Screen security reviews, `68b9381` and `7b00171`:** they found ways to allow
-  or apply what had not been read, including by a repeated key. Fixes were merged
-  after each; no re-review after the second set is recorded.
-- **Disposable virtual machine, `0b8a81e`:** openSUSE Tumbleweed, rootless Podman
-  and a fake Copilot. Passed: closing a `--factory` window, results surviving it,
-  stop and restart, the dashboard and `/factory` with sandboxed agents, a project
-  configuration that redirects tokens, and links into the checkout with the
-  sandbox user. Left open: a Copilot model redirected by the project is listed as
-  usable and then fails, one minor defect and some usability points. Studio was
-  not tested there at this commit.
-- **Live GitHub Copilot, sandbox branch `1a9ab1c`:** one sandboxed agent per model
-  completed a small tool task: `claude-haiku-5.5` and `gpt-6-luna` twice,
-  `claude-sonnet-5.6` and `gpt-6.2-sol` once. The token was not found in agent
-  configuration, files or processes, the original checkout was unchanged and no
-  process was left. These were not orchestrator runs: no planner, builders in
-  parallel, checks, reviews or apply used a real model.
+- **Full suite, `c9d658d`:** 7,562 tests. The only 13 failures are environment
+  failures that the published source also has (child processes cannot run the
+  test interpreter). Smokes: orchestrator 79/79, Copilot 70/70, orchestrator on
+  Copilot 28/28, sandbox 37/37, and the Factory MCP and TUI smokes passed.
+- **Hosted preview run, `c9d658d`:** source tests on Python 3.10 and 3.13,
+  distribution package checks, browser and OpenCode compatibility jobs, CodeQL
+  for Python, JavaScript and Actions, and the package build passed; nothing was
+  published. The hosted runners restrict user namespaces, so the kernel sandbox
+  tests are skipped there.
+- **Disposable virtual machine, `c9d658d`:** openSUSE Tumbleweed with SELinux
+  enforcing, rootless Podman, stock OpenCode 2.6.7 and a fake Copilot with a
+  synthetic environment sign-in. Apply after host edits, new and deleted files,
+  recovery of an interrupted apply, the log line for a killed engine and Studio's
+  waiting-request notice at a narrow width passed.
+- **Disposable virtual machine, `9c92f01`:** same kind of guest. Studio in
+  Chromium and Firefox, the dashboard, `/factory` and the CLI each drove runs with
+  sandboxed agents through apply; an upgrade from the published `2.1.172.dev0`
+  kept its workspace and ran the orchestrator. It found that apply was refused
+  after a host edit on SELinux, fixed in `c9d658d`.
+- **Live GitHub Copilot, full runs:** on `9c92f01` four runs and on `a4fa406` two
+  runs went from goal through plan, two parallel builders, checks, two reviews and
+  apply, using `claude-haiku-5.5`, `claude-sonnet-5.6`, `gpt-6-luna` and
+  `gpt-6.2-sol`. The token was not found in agent files or in processes other than
+  the workspace server. These used local stand-ins for Podman and the workspace
+  owner and a small synthetic project. An earlier run on `2c574ca` found that a
+  model could reject its own review reply; that was fixed before these runs.
+- **Independent reviews:** the sandbox and relay, the coordinator and apply, and
+  the screens were each reviewed and re-reviewed, followed by reviews of the later
+  changes. Their findings were fixed. The last change, in `c9d658d`, narrows which
+  attributes apply skips and was covered by tests but not re-reviewed.
+- **Local audit, `c9d658d`:** `pip-audit --gate` reported no advisories, the wheel
+  and source archive passed the package check, and added lines held no private
+  paths or tokens.
 
-No real API-key provider was exercised, no other distribution was tried, and no
-publication security audit is recorded for the orchestrator.
+No real API-key provider was exercised and no other distribution ran the
+sandbox.
 
 ### Reviewed 5573965 candidate evidence
 

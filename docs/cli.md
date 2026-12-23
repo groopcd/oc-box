@@ -2156,7 +2156,12 @@ your files unchanged when:
 * A file cannot be replaced safely, for example because of its filesystem or
   access rules.
 
-Edits to other files are fine.
+Edits to other files are fine. A replaced file keeps its access control lists
+and ordinary extended attributes, and apply refuses rather than lose access
+rules. It gets the system's default security label: a custom SELinux label, or
+an IMA or EVM signature, on it is not kept. Apply refuses a file with any other
+`security.` attribute, such as Samba or Smack access rules or file capabilities,
+and also a file whose SELinux label does not let the workspace replace it.
 
 If an apply was interrupted, `show` offers `recover RUN_ID`. It puts your
 original files back, or confirms that the apply had finished. Files you changed
@@ -2955,7 +2960,7 @@ running workspace is needed. The command does not create, trim or rotate logs,
 start a container, or modify the workspace registry, project files or session
 history. It does not read Podman output or native OpenCode logfiles.
 
-When a Factory sandbox or agent server fails, the journal gets a `factory.failed`
+When a Factory sandbox, engine or agent server fails, the journal gets a `factory.failed`
 line that names only the step and an errno, signal or fixed word, such as
 `step=server-start cause=SIGABRT`. Include these lines when you report a problem.
 They are kept beside the activity files and are not sent to journald. A failure

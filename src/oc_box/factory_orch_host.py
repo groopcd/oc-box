@@ -19,11 +19,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import factory_client, workspace_control, workspace_service
+    from . import factory_client, factory_sandbox, workspace_control, workspace_service
     from .factory_client import FactoryError
     from .factory_orch_protocol import ENGINE_LINE_LIMIT, EngineError
 else:
     import factory_client
+    import factory_sandbox
     import workspace_control
     import workspace_service
     from factory_client import FactoryError
@@ -97,18 +98,21 @@ class EngineLink:
     """One engine process. Calls may come from any thread.
 
     ``on_event``, ``on_exit(link)`` and ``post`` callbacks run on the reader
-    thread, so they must never wait for another engine reply.
+    thread, so they must never wait for another engine reply. ``on_notes`` takes
+    ``factory_sandbox.note`` lines: the engine's own, and one for an engine that
+    dies or stops answering.
     """
 
-    def __init__(self, command, data, *, on_event=None, on_exit=None):
+    def __init__(self, command, data, *, on_event=None, on_exit=None, on_notes=None):
         self._on_event = on_event or (lambda event: None)
         self._on_exit = on_exit or (lambda link: None)
         self._lock = threading.Lock()
         self._pending = {}
         self._sequence = 0
-        self.on_notes = lambda notes: None  # why things failed in the engine
+        self.on_notes = on_notes or (lambda notes: None)  # why things failed
         self._ready = threading.Event()
         self.closed = False
+        self._closing = self._killed = self._late = False
         options = {
             "start_new_session": True,
             **getattr(command, "engine_spawn_options", {}),
@@ -131,7 +135,8 @@ class EngineLink:
         self._outgoing.put(getattr(command, "stdin_prefix", b"") + data + b"\n")
         self._writer = threading.Thread(target=self._write, daemon=True)
         self._writer.start()
-        if not self._ready.wait(_START_SECONDS) or self.closed:
+        self._late = not self._ready.wait(_START_SECONDS)
+        if self._late or self.closed:
             self.close(wait=1)
             raise EngineFailure("engine")
 
@@ -145,8 +150,24 @@ class EngineLink:
         with contextlib.suppress(OSError, ValueError):
             self.process.stdin.close()
 
+    def _ending(self, garbled):
+        """What to journal about an engine whose replies ended, or None."""
+        if self._late:
+            return "timeout"
+        if self._killed:
+            return None  # this side ended it, for taking too long to close
+        try:
+            status = self.process.wait(2)
+        except subprocess.TimeoutExpired:
+            status = None
+        if status:  # for ``podman exec``, 128 + the signal that ended the engine
+            return factory_sandbox.exit_cause(status)
+        if garbled:
+            return "invalid"
+        return None if self._closing else "closed"
+
     def _read(self):
-        stream = self.process.stdout
+        stream, garbled = self.process.stdout, True
         try:
             while line := stream.readline(ENGINE_LINE_LIMIT + 1):
                 if len(line) > ENGINE_LINE_LIMIT:
@@ -166,9 +187,14 @@ class EngineLink:
                     waiter = self._pending.pop(message.get("seq"), None)
                 if waiter is not None:
                     waiter(message)
+            else:
+                garbled = False  # the stream simply ended
         except (OSError, ValueError, RecursionError):
             pass
         finally:
+            with contextlib.suppress(Exception):  # the waiters must still be told
+                if cause := self._ending(garbled):
+                    self.on_notes([f"engine {cause}"])
             with self._lock:
                 self.closed = True
                 pending, self._pending = list(self._pending.values()), {}
@@ -220,6 +246,7 @@ class EngineLink:
 
         self.post(operation, args, done)
         if not answered.wait(timeout):
+            self.on_notes(["engine timeout"])
             raise EngineFailure("engine", True)
         data, error = outcome[0]
         if error is not None:
@@ -228,11 +255,13 @@ class EngineLink:
 
     def close(self, *, wait=60):
         """Ending the stream stops every agent; an apply finishes first."""
+        self._closing = True
         self._outgoing.put(None)
         self._writer.join(10)
         try:
             self.process.wait(wait)
         except subprocess.TimeoutExpired:
+            self._killed = True
             self.process.kill()  # only the client; the engine sees the end too
             self.process.wait()
         if threading.current_thread() is not self._reader:

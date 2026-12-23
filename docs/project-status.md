@@ -56,17 +56,14 @@ The orchestrator and its agent sandbox are in development source after
 checked on which source.
 
 Known limits of the current source: providers and endpoint or key overrides that
-only a project's OpenCode configuration defines do not work in Factory; a Copilot
-model changed that way can still be listed as usable and then fail; and a normal
-exit of the workspace ends the coordinator, with the plans, findings and check
-output it held.
+only a project's OpenCode configuration defines do not work in Factory, and a
+normal exit of the workspace ends the coordinator, with the plans, findings and
+check output it held.
 
-Not established so far: a full run with real models, any real API-key provider,
-GitHub Copilot Enterprise, hosts other than openSUSE Tumbleweed, logout
-survival, Studio in the virtual machine after its latest changes, an independent
-re-review of the last screen fixes, a full-suite or virtual machine run of the
-final source, and the publication security audit. The live Copilot checks were
-small tool tasks inside the sandbox only.
+Not established: any real API-key provider, GitHub Copilot Enterprise, hosts
+other than openSUSE Tumbleweed, logout survival, and large real tasks. Real-model
+runs used a small synthetic project with local stand-ins for Podman and the
+workspace owner; the rootless Podman virtual machine used a fake Copilot.
 
 ## Historical observations retained from the project overview
 
