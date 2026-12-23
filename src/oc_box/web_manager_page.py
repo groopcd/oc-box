@@ -134,7 +134,7 @@ _FACTORY = b"""\
       <p data-orch-feedback role="status"></p>
       <section class="studio-orch-card" data-orch-notice hidden>
         <p data-orch-notice-text></p>
-        <button type="button" data-orch-connect hidden>Start Factory</button>
+        <button type="button" data-orch-connect data-orch-guard aria-disabled="true" hidden>Start Factory</button>
       </section>
       <section class="studio-orch-card" data-orch-run aria-labelledby="studio-orch-run-title" hidden>
         <div class="studio-orch-head">
@@ -161,7 +161,8 @@ _FACTORY = b"""\
           <h4>Checks</h4>
           <ul class="studio-orch-tasks" data-orch-plan-checks></ul>
           <ul class="studio-orch-tasks" data-orch-plan-prepare></ul>
-          <button type="button" class="studio-orch-primary" data-orch-approve>Approve plan</button>
+          <button type="button" class="studio-orch-primary" data-orch-approve data-orch-guard aria-disabled="true">Approve plan</button>
+          <p class="studio-orch-read-hint" data-orch-plan-hint>Scroll through the whole plan to approve it.</p>
         </details>
       </section>
       <section class="studio-orch-card studio-orch-flush" data-orch-agents aria-labelledby="studio-orch-agents-title" hidden>
@@ -218,7 +219,7 @@ _FACTORY = b"""\
         <div class="studio-orch-confirm" data-orch-agent-confirm hidden></div>
       </section>
       <section class="studio-orch-card" data-orch-results aria-labelledby="studio-orch-results-title" hidden>
-        <h3 id="studio-orch-results-title">Results</h3>
+        <h3 id="studio-orch-results-title" tabindex="-1">Results</h3>
         <ul class="studio-orch-rows" data-orch-results-rows></ul>
         <p class="studio-orch-muted" data-orch-apply-detail role="status"></p>
         <div data-orch-files-box hidden>
@@ -243,13 +244,14 @@ _FACTORY = b"""\
           <ul class="studio-orch-report" data-orch-reviews></ul>
         </div>
         <form data-orch-apply method="post" autocomplete="off" hidden>
-          <label data-orch-ack-flags><input type="checkbox" name="ack_flags"> I checked the flagged files</label>
-          <label data-orch-ack-findings><input type="checkbox" name="ack_findings"> Apply despite the reviewers' objections</label>
+          <label data-orch-ack-flags><input type="checkbox" name="ack_flags" data-orch-guard aria-disabled="true"> I checked the flagged files</label>
+          <label data-orch-ack-findings><input type="checkbox" name="ack_findings" data-orch-guard aria-disabled="true"> Apply despite the reviewers' objections</label>
           <ul class="studio-orch-warnings" data-orch-blockers></ul>
           <div class="studio-orch-buttons">
             <button type="button" data-orch-diff>Review diff</button>
-            <button type="submit" class="studio-orch-primary" data-orch-apply-button>Apply to my checkout</button>
+            <button type="submit" class="studio-orch-primary" data-orch-apply-button data-orch-guard aria-disabled="true">Apply to my checkout</button>
           </div>
+          <p class="studio-orch-read-hint" data-orch-apply-hint>Read the flagged files and objections to apply.</p>
         </form>
       </section>
     </div>

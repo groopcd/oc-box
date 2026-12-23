@@ -29,6 +29,7 @@ class StudioOrchestratorTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.state_root = Path(directory.name)
+        self.registration = self.state_root / WORKSPACE / "workspace.json"
         self.box = SimpleNamespace(state_root=lambda: self.state_root)
 
     def fake(self, scenario="mockup"):
@@ -48,7 +49,9 @@ class StudioOrchestratorTests(unittest.TestCase):
         )
 
     def read(self, text, client=factory_client):
-        return web_manager_orch.read(client, self.state_root, WORKSPACE, text)
+        return web_manager_orch.read(
+            client, self.state_root, self.registration, WORKSPACE, text
+        )
 
     def write(self, text):
         return web_manager_orch.write(
@@ -66,6 +69,13 @@ class StudioOrchestratorTests(unittest.TestCase):
         second = self.read(self.text("view", payload, generation=fake.generation))
         self.assertEqual(second["run"]["id"], row["id"])
         self.assertEqual(second["words"]["network"], protocol.NETWORK_WARNING)
+        self.assertEqual(
+            second["words"]["answers"],
+            {
+                request["id"]: protocol.request_answers(request)
+                for request in second["run"]["requests"]
+            },
+        )
         payload["revision"] = second["run"]["revision"]
         third = self.read(self.text("view", payload, generation=fake.generation))
         self.assertTrue(third["unchanged"])
@@ -96,10 +106,24 @@ class StudioOrchestratorTests(unittest.TestCase):
         self.assertEqual(view["snapshot"]["runs"][0]["id"], row["id"])
         self.assertEqual(view["error"], factory_client.ERRORS["unverified"])
 
+    def test_answers_follow_what_the_coordinator_can_show(self):
+        fake = self.fake()
+        row = self.read(self.text("view"))["snapshot"]["runs"][0]
+        permission, network = fake._runs[-1].view["requests"][:2]
+        for notice, answers in (
+            (protocol.HIDDEN_NOTICE, ("deny",)),
+            (protocol.HIDDEN_PATTERNS_NOTICE, ("once", "deny")),
+        ):
+            # Only a permission is limited; an agent cannot limit a website by name.
+            permission["message"] = network["message"] = notice
+            view = self.read(self.text("view", {"run_id": row["id"], "revision": -1}))
+            self.assertEqual(view["words"]["answers"][permission["id"]], answers)
+            self.assertEqual(view["words"]["answers"][network["id"]], protocol.ANSWERS)
+
     def test_view_reports_why_there_is_nothing_to_show(self):
         self.assertEqual(
             self.read(self.text("view")),
-            {"status": "stopped", "workspace_id": WORKSPACE},
+            {"status": "stopped", "saved": [], "workspace_id": WORKSPACE},
         )
         self.assertEqual(
             self.read(self.text("view"), client=SimpleNamespace())["status"],
@@ -107,6 +131,21 @@ class StudioOrchestratorTests(unittest.TestCase):
         )
         self.fake("unavailable")
         self.assertIn("Linux 7.1", self.read(self.text("view"))["sandbox"])
+
+    def test_a_stopped_factory_lists_its_saved_runs_and_starts_nothing(self):
+        rows = [{"id": "F-" + "1" * 16, "title": "F-" + "1" * 16}]
+        with (
+            patch.object(factory_orch_daemon, "saved_runs", return_value=rows) as saved,
+            patch.object(factory_orch_daemon, "ensure") as ensure,
+        ):
+            view = self.read(self.text("view"))
+            saved.side_effect = factory_client.FactoryError("storage")
+            unreadable = self.read(self.text("view"))
+        self.assertEqual((view["status"], view["saved"]), ("stopped", rows))
+        saved.assert_called_with(self.registration)
+        ensure.assert_not_called()
+        self.assertEqual(unreadable["saved"], [])
+        self.assertEqual(unreadable["message"], factory_client.ERRORS["storage"])
 
     def test_the_browser_envelope_is_bound_to_this_workspace(self):
         fake = self.fake()
@@ -194,9 +233,6 @@ class StudioOrchestratorTests(unittest.TestCase):
         self.assertEqual(ensure.call_count, 3)
         self.assertEqual([action for action, _ in fake.calls], ["orch_pause"])
 
-    @unittest.skipUnless(
-        "orch_recover" in protocol.WRITE_ACTIONS, "needs the recovery contract"
-    )
     def test_recovery_is_passed_on_for_the_run_the_user_chose(self):
         fake = self.fake("recover")
         rows = self.read(self.text("view"))["snapshot"]["runs"]
