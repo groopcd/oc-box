@@ -345,7 +345,10 @@ def _orchestrator_commands(command, run_command):
         "recover",
         "Finish an apply that was interrupted: put the original files back.",
     )
-    run_command("discard", "Remove a ready or finished run's results.")
+    run_command(
+        "discard",
+        "Remove a ready or finished run's results. A run with an unfinished apply must be recovered first.",
+    )
     command("shutdown", "Stop the Factory coordinator when no run is unfinished.")
 
 
@@ -451,6 +454,7 @@ def _print_run(protocol, run):
         print(f"Start the agents: oc-box factory approve-plan {run['id']}")
     if run["recoverable"]:
         print(f"Recover the unfinished apply: oc-box factory recover {run['id']}")
+        print("It can be discarded once the apply is recovered.")
 
 
 def _print_result(protocol, run, result):
@@ -659,6 +663,14 @@ def _orchestrate(box, client, path, data, args):
         write("orch_stop_agent", {**run, "agent_id": args.agent_id}, view)
         print("Agent stopped; its task is skipped.")
     elif action in ("stop-run", "pause-run", "resume-run", "discard"):
+        # Also asked here: a coordinator of an older release would discard it.
+        if action == "discard" and any(
+            row["id"] == args.run_id and row["recoverable"] for row in view["runs"]
+        ):
+            raise box.BoxError(
+                client.ERRORS["recover-first"]
+                + f" Run: oc-box factory recover {args.run_id}"
+            )
         name = {
             "stop-run": "orch_stop",
             "pause-run": "orch_pause",
@@ -817,7 +829,13 @@ def _print_held(runs):
         print("It holds no unfinished run and ends shortly.")
         return
     ready = [row for row in runs if row["state"] == "ready"]
-    if ready:
+    blocked = [row for row in ready if row["recoverable"]]
+    if blocked:
+        print(
+            "Recover each unfinished apply first: 'oc-box factory recover RUN_ID'. "
+            "Such a run cannot be discarded until then."
+        )
+    if len(blocked) < len(ready):
         print(
             "Apply or discard each ready run; 'oc-box factory show RUN_ID' gives "
             "the command."

@@ -174,7 +174,8 @@ def state_text(run, recover):
     state = run["state"]
     if run.get("recoverable"):
         text = (
-            f"An apply to your checkout did not finish cleanly. Recover it {recover}."
+            f"An apply to your checkout did not finish cleanly. Recover it {recover}. "
+            "Discarding is offered once the apply is recovered."
         )
     elif state == "awaiting_plan":
         text = "Read the plan, then approve it. Agents have not started."
@@ -460,8 +461,6 @@ class _Menu:
             choices["x"] = ("Discard", self.discard)
         menu = "  ".join(f"[{key}] {label}" for key, (label, _) in choices.items())
         text = _status_text(run)
-        if run.get("recoverable"):
-            text += "Discarding is offered once the apply is recovered.\n"
         return text, f"{menu}\n[Enter] Back to runs: ", (run, generation, choices)
 
     def run(self, run_id):

@@ -1364,7 +1364,7 @@ class Flow:
         expect(self.at("[data-orch-agent-message]")).to_be_hidden()
         for code, words in (
             ("shutdown-active", "still working or waiting for you"),
-            ("shutdown-ready", "Apply or discard it first"),
+            ("shutdown-ready", "Apply, recover or discard it first"),
         ):
             self.studio("fail", code=code)
             self.button("Pause").click()
@@ -1437,7 +1437,7 @@ class Flow:
         expect(goal).to_be_focused()
         self.studio("fail", code="orch-limit")
         start.click()
-        self.text("[data-orch-feedback]", "as many unfinished runs as it allows")
+        self.text("[data-orch-feedback]", "as many unfinished or unrecovered runs")
         expect(goal).to_have_value("Add a status command.\nCover it with tests.")
         expect(start).to_be_enabled(timeout=10_000)
         # A coordinator with room for the run; the choices and the goal remain.
@@ -1626,14 +1626,11 @@ class Flow:
         expect(recover).to_be_hidden(timeout=10_000)
         self.studio("detail", text="Recovered; kept your src/example_cli.py")
         self.text("[data-orch-apply-detail]", "Recovered; kept your src/example_cli.py")
-        # An unconfirmed result can be recovered too, and discarding warns.
+        # An unconfirmed result can be recovered too, and cannot be discarded first.
         self.run_button("Rename the settings module").click()
         expect(recover).to_be_visible(timeout=10_000)
-        before = self.count()
-        self.button("Discard results").click()
-        self.text("[data-orch-run-confirm]", "no longer be recovered")
-        self.button("Keep them").click()
-        self.nothing_sent(before)
+        expect(self.button("Discard results")).to_be_hidden()
+        self.text("[data-orch-attention-text]", "before this run can be discarded")
         recover.click()
         self.allow(self.button("Recover"))
         self.studio.last_call("orch_recover", before)

@@ -513,6 +513,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     rather than show it as complete. Saved results not read yet are
     `results-loading`, never missing. Listing saved runs without a coordinator reads private state
     and starts nothing.
+  - A run that may still need recovery (`uncertain`, or `ready` and blocked by
+    an unfinished apply) is what offers the recovery: never discard, forget or
+    fail it, and never clear the block except by a recovery. It is saved as
+    `uncertain`, so a restart offers it too. Nothing fails an `applying` run.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
   - A reload fails a `ready` run, which lets its results be removed, only on

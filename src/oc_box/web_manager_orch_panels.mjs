@@ -47,7 +47,7 @@ const ENTRY_KINDS = { prompt: "Prompt", reply: "Reply", tool: "Tool", note: "Not
 const REFUSALS = {
   "head-mismatch": "The results changed since they were shown. Check them again before applying.",
   "shutdown-active": "A run is still working or waiting for you. Let it finish or stop it first.",
-  "shutdown-ready": "A run's changes still wait for you. Apply or discard it first.",
+  "shutdown-ready": "A run's changes still wait for you. Apply, recover or discard it first.",
   "results-loading": "The saved results are still loading. Trying again shortly.",
 };
 
@@ -709,8 +709,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     actions.resume.hidden = !active || !current.paused;
     actions.stop.hidden = !active;
     actions.recover.hidden = current.recoverable !== true;
-    actions.discard.hidden = !(current.state === "ready" || (finished && current.result &&
-      !["applied", "discarded"].includes(current.state)));
+    actions.discard.hidden = current.recoverable === true ||
+      !(current.state === "ready" || (finished && current.result && !["applied", "discarded"].includes(current.state)));
     for (const node of Object.values(actions)) node.disabled = !mayWrite();
     actions.recover.disabled ||= !snapshot().owner;  // it writes into the checkout
     if (confirm?.box === "run" && confirm.opener.hidden) confirm = null;
@@ -971,7 +971,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     ui.attention.hidden = !waiting;
     if (waiting) {
       const [title, text, open] = current.recoverable === true ?
-        ["Recover the unfinished apply", "An earlier apply did not finish in your checkout.", "Go to recovery"] :
+        ["Recover the unfinished apply",
+          "An earlier apply did not finish in your checkout. Recover it before this run can be discarded.",
+          "Go to recovery"] :
         current.state === "awaiting_plan" ? ["Approve the plan", "No agent builds until you approve.", "Go to plan"] :
           loading(current) ? ["Loading the saved results", snapshot().owner ? "The changes appear here shortly." :
             "Open the workspace with oc-box start to load them.", ""] :
@@ -1346,9 +1348,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }));
   on(actions.discard, "click", () => askConfirm({
     box: "run", action: "orch_discard", payload: { run_id: selectedRun }, opener: actions.discard,
-    text: run()?.recoverable === true ?
-      "Discard this run's results? Its unfinished apply can then no longer be recovered from here." :
-      "Discard this run's results? They cannot be brought back.",
+    text: "Discard this run's results? They cannot be brought back.",
     yes: "Discard", no: "Keep them", done: "Discarded.",
   }));
   on(actions.recover, "click", () => askConfirm({

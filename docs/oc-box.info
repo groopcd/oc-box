@@ -2236,8 +2236,9 @@ menu asks you to type a one-time code before anything starts.
 
 A workspace keeps at most four unfinished runs, including runs whose
 changes wait to be applied, and at most 12 runs in total; a finished run
-is dropped to make room.  At most four agents work at once across all
-runs.  A run shows the stages plan, build, combine, verify and apply.
+is dropped to make room, but never one that still needs recovery.  At
+most four agents work at once across all runs.  A run shows the stages
+plan, build, combine, verify and apply.
 
 4.18 factory — plan approval and permissions
 ============================================
@@ -2439,7 +2440,13 @@ its place is saved in ‘oc-box-saved’ inside the Git folder.  Do not
 delete the ‘oc-box-apply’ files there by hand.  An apply whose outcome
 could not be confirmed leaves the run ‘uncertain’: check your checkout,
 then recover.  ‘discard’ removes the results of a finished run or of one
-waiting to be applied.
+waiting to be applied; a run that still needs recovery cannot be
+discarded until it is recovered.
+
+‘v2.1.338.dev0’ could discard such a run, which took away its ‘recover’.
+Your original files are still in ‘oc-box-apply’ inside the Git folder:
+take another run as far as ‘apply’, which then reports the unfinished
+apply and offers ‘recover’.
 
 4.23 factory — closing, quitting and stopping
 =============================================
@@ -2495,9 +2502,9 @@ If the window closed without a normal quit, a coordinator that still
 holds runs serves only the orchestrator.  In a new window the review and
 implementation workflows, ‘factory serve’ and ‘factory bridge’ are
 unavailable until it ends.  ‘oc-box factory status’ says so, lists the
-runs it holds and how to finish them, and starts nothing: apply or
-discard each ready run, let the others finish or end one with
-‘stop-run’, or end everything with ‘oc-box stop’.
+runs it holds and how to finish them, and starts nothing: recover any
+unfinished apply, apply or discard each ready run, let the others finish
+or end one with ‘stop-run’, or end everything with ‘oc-box stop’.
 
 Upgrading does not restart a running coordinator, which keeps running
 the old code until it ends.  Before relying on the new version, apply or
@@ -7581,20 +7588,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6916
 Node: Commands12896
-Node: Options239307
-Node: Lifecycle and persistence339805
-Node: Distribution images342224
-Node: Sessions and recovery347880
-Node: Devices and host permissions354566
-Node: Resource reports356923
-Node: Configuration and environment359263
-Node: Files371538
-Node: Exit status382448
-Node: Examples383856
-Node: Troubleshooting386024
-Node: Installation and manuals398691
-Node: Authors and license409275
-Node: See also409882
+Node: Options239716
+Node: Lifecycle and persistence340214
+Node: Distribution images342633
+Node: Sessions and recovery348289
+Node: Devices and host permissions354975
+Node: Resource reports357332
+Node: Configuration and environment359672
+Node: Files371947
+Node: Exit status382857
+Node: Examples384265
+Node: Troubleshooting386433
+Node: Installation and manuals399100
+Node: Authors and license409684
+Node: See also410291
 
 End Tag Table
 
