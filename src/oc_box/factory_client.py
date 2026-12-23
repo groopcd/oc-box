@@ -49,6 +49,8 @@ ERRORS = {
     "receipt-expired": "This Factory start receipt is no longer available. Check the run list before starting another run.",
     "receipt-capacity": "This Factory coordinator has reached its start receipt limit. Check the run list before starting another run.",
     "busy": "The Factory queue is full.",
+    "already-serving": "A Factory coordinator already serves this workspace. See 'oc-box factory status'.",
+    "owner-gone": "A Factory coordinator still serves this workspace, but the window that started it is closed or not answering, so this is unavailable. See 'oc-box factory status'.",
     "not-found": "No matching Factory run was found in this workspace.",
     "models-required": "Choose a provider/model for each Factory role first.",
     "implementation-models-required": "Choose a provider/model for implementation and each review role.",
@@ -65,7 +67,7 @@ ERRORS = {
     "storage": "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
     "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
     "orch-limit": "Factory has as many unfinished runs as it allows. Finish, stop or discard one first.",
-    "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key.",
+    "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
     "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
     "request-gone": "That question no longer waits for an answer.",
     "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
@@ -277,6 +279,15 @@ def snapshot(workspace_id, *, state_root=None):
     ):
         return None
     return view
+
+
+def why_unavailable(workspace_id, *, state_root=None):
+    """The error to report where there is no ``snapshot``. Only reads."""
+    try:
+        call(workspace_id, "snapshot", state_root=state_root)
+    except FactoryError as error:
+        return error
+    return FactoryError("unavailable")
 
 
 def read_models(box, path, data, *, expected_generation):

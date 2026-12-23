@@ -734,6 +734,7 @@ do not participate in this coordination protocol. V1 stop behavior is unchanged.
 
 Stopping the container also fails Factory runs that are working or waiting for
 your approval or answer. Factory changes already waiting to be applied are kept.
+The Factory coordinator ends, and with it the plans, notes and findings it held.
 
 ```sh
 oc-box stop --project ~/devel/demo
@@ -2036,9 +2037,18 @@ requests from any agent of the run that match the patterns shown. `deny` refuses
 and tells the agent. `--reply` adds your own message to an answer.
 
 Nothing is allowed that cannot be shown to you in full. A request with more than
-8 commands, or with a command over 1000 bytes or containing control characters,
-offers only `deny`. When only the patterns for `run` do not fit, it offers `once`
-and `deny`. Four questions are shown at once; others wait their turn.
+8 commands, or with a command over 1000 bytes or containing control or format
+characters, such as zero-width or direction override characters, offers only
+`deny`; denying it tells the agent to split it. When only the patterns for `run`
+do not fit, it offers `once` and `deny`. Four questions are shown at once; others
+wait their turn.
+
+In Studio, the dashboard and the `/factory` menu you allow, approve and apply
+what has been shown to you. Allowing and approving a plan need the whole request
+or plan to have been on screen. Applying needs the flagged files and reviewers'
+objections on screen, and in the dashboard the whole results window. Buttons in
+Studio and the dashboard also stay inactive for 0.8 seconds after they appear or
+change, so a repeated key or a double click cannot act on unread text.
 
 These prompts are not a security boundary: an agent with a shell could change its
 own permission rules. The sandbox is the boundary, and neither `auto` nor
@@ -2083,6 +2093,12 @@ own message. `show` lists notes and whether they were delivered.
 checks and reviews; `runs`, `show` and `agent-models` accept `--json`.
 `transcript RUN_ID AGENT_ID` prints an agent's activity.
 
+Commands, patterns, paths, hosts, names, diffs and check output are shown with
+control, invisible and right-to-left characters written out, for example as
+`\u3164`, so nothing can hide in what you read or change its order. Goals, notes
+and review text keep right-to-left letters. Tabs show as spaces. A diff shown
+this way is for reading; apply writes the real content.
+
 `stop-agent RUN_ID AGENT_ID` stops one builder and skips its task. `pause-run`
 starts nothing new while running turns finish, and `resume-run` continues.
 `stop-run` ends every agent and removes the results.
@@ -2116,7 +2132,10 @@ A missing or unreadable review blocks apply.
 Files that could run or instruct later are flagged: for example OpenCode settings
 and plugins, Git hooks, CI, build files, scripts, executables, symbolic links,
 ignore rules, files your ignore rules hide, and content that is binary or too
-large to show. Read them; applying then needs `--ack-flags`. A submodule change,
+large to show. Read them; applying then needs `--ack-flags`. At most 100 flagged
+entries are listed, most pressing first, with folders of many files summed up.
+You can still apply when there are more, and the diff shows every changed file,
+binary and very large ones by size and hash. A submodule change,
 an unsafe path, a link leaving the project or a diff over 8 MiB fails the run.
 
 `apply RUN_ID --head HEAD_COMMIT`, with the head that `show` prints, writes the
@@ -2154,7 +2173,8 @@ that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them.
 * Quitting OpenCode normally waits while a run is working or waiting for your
   plan approval or answer, and says that Factory is working. Answer from another
   terminal, Studio or the dashboard, or use `oc-box stop`. Runs whose changes
-  wait to be applied do not keep the workspace open.
+  wait to be applied do not keep the workspace open: it quits and stops the
+  container.
 * `oc-box stop`, and anything else that stops or replaces the container, such as
   `reset` or restarting the computer, fails every run that is working or waiting
   for your plan approval or answer. Changes already waiting to be applied are
@@ -2165,24 +2185,47 @@ Logging out of the host may end the coordinator or the container; this depends o
 the system and has not been tested.
 
 The coordinator saves only run facts, such as state, models, commits and check
-and review outcomes, in `orch-v1.json`. Goals, titles, plans, notes, questions,
+and review verdicts, in `orch-v1.json`. Goals, titles, plans, notes, questions,
 transcripts, check output and review findings are held in memory only. Changes
-waiting to be applied are kept in the workspace's private home. The coordinator
-exits:
+waiting to be applied are kept in the workspace's private home.
 
-* On `shutdown`, which is refused while a run is unfinished, including one whose
-  changes wait to be applied.
-* After 30 idle minutes with nothing unfinished.
-* When the workspace container stops or is replaced.
-* Once the window it was started under has closed, as soon as no run is working
-  or waiting for you.
+While the container keeps running, the coordinator stays as long as a run is
+unfinished, including one whose changes wait for you, so that its plan, findings
+and check output are there when you come back. It holds up neither quitting nor
+starting, `reset` or `backup`. It exits:
 
-Read plans and findings you care about before closing the workspace. Afterwards,
-`runs` lists the saved runs, by ID, without starting anything. With the workspace
-open, `show RUN_ID` starts the coordinator again, which first rereads the saved
-changes. You can still read the diff and apply, but the plan, notes, check output
-and review findings are gone. Runs that were working are marked interrupted, and
-nothing resumes by itself.
+* When the workspace container stops or is replaced. A normal exit of the
+  workspace does this, and so do `oc-box stop` and `reset`.
+* On `factory shutdown`, which is refused while a run is unfinished.
+* While its window is open, after 30 idle minutes with nothing unfinished.
+* Once its window is closed, when no run is unfinished any more and no command
+  or screen has asked it anything for a minute.
+
+So read the plan, findings and check output you care about before you quit
+OpenCode. The changes are kept, but those details end with the coordinator.
+
+If the window closed without a normal quit, a coordinator that still holds runs
+serves only the orchestrator. In a new window the review and implementation
+workflows, `factory serve` and `factory bridge` are unavailable until it ends.
+`oc-box factory status` says so, lists the runs it holds and how to finish them,
+and starts nothing: apply or discard each ready run, let the others finish or end
+one with `stop-run`, or end everything with `oc-box stop`.
+
+Upgrading does not restart a running coordinator, which keeps running the old
+code until it ends. Before relying on the new version, apply or discard the
+waiting runs and run `oc-box factory shutdown`, or run `oc-box stop`.
+
+Once the coordinator has ended, `runs` lists the saved runs, by ID, without
+starting anything. With the workspace open, `show RUN_ID` starts a coordinator
+again, which first rereads the saved changes. You can still read the diff and
+apply. The file list, flagged files and the verdicts of checks and reviews are
+kept; the plan, notes, check commands and output and review findings are not, and
+the result says so. Runs that were working are marked interrupted, and nothing
+resumes by itself.
+
+The screens list saved runs while Factory is stopped, and start it only when you
+ask: `g` or a new goal in the dashboard, `s` in the `/factory` menu, or
+**Start Factory** in Studio.
 
 ### factory — models, sign-ins and spending
 
@@ -2198,8 +2241,17 @@ use. Agents can use:
   key.
 * GitHub Copilot, with the sign-in made in OpenCode inside the workspace, or
   `COPILOT_GITHUB_TOKEN` in the environment of the workspace's OpenCode server.
-  A stored sign-in is used first. `GITHUB_TOKEN` and `GH_TOKEN` are never used
-  for Copilot. Choose a specific model, not Auto.
+  A stored sign-in is used first. Choose a specific model, not Auto.
+
+The project's own OpenCode configuration cannot choose where a key goes. A model
+must be reachable the same way without it. So a provider or model that only the
+project defines, such as a gateway or a local model server set up there, and a
+project override of a model's endpoint, package or key, do not work in Factory.
+Define them in your own OpenCode configuration instead.
+
+GitHub's token variables, `COPILOT_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN`,
+sign no other provider in. Copilot uses only the first of them, and only at a
+GitHub Copilot address.
 
 Other OAuth sign-ins cannot be used. Keys stay in the workspace container and are
 never sent to the host coordinator or placed in an agent sandbox. An agent
@@ -2229,10 +2281,9 @@ Inside an agent's sandbox:
 * Only committed files are there. Uncommitted changes and untracked or ignored
   files such as `.env` are not copied, and submodules and Git LFS content are not
   fetched.
-* A symbolic link in the repository that uses an absolute path back into the
-  project may not resolve.
-* The sandbox user may have no `/etc/passwd` entry, so a tool that looks up the
-  current user may fail.
+* A symbolic link that points back into your checkout with an absolute path finds
+  nothing: the checkout is hidden, shown as an empty folder or not at all.
+* Commands run as a user named `agent`, not as you, and cannot become root.
 * CPU, memory and disk are shared with the workspace, not limited per agent.
 
 Not protected:
@@ -2241,12 +2292,8 @@ Not protected:
   model provider and any site you allow.
 * The sandbox relies on the host kernel. It is not a virtual machine.
 * Factory protects your project from its own agents, not from the rest of the
-  workspace: the ordinary OpenCode session runs outside the sandbox, and can
-  read the same keys and change Factory's files.
-* Model endpoints and the names of key variables come from the workspace's
-  OpenCode configuration, which includes the project's. A project configuration
-  you do not trust can send a key to another server, as in an ordinary session.
-  Check it before starting a run in a repository you do not trust.
+  workspace: the ordinary OpenCode session runs outside the sandbox. It can read
+  the same keys, edit your OpenCode configuration and change Factory's files.
 * The planner and builders load the project's OpenCode configuration, including
   plugins and MCP servers, inside their sandbox.
 * Applied changes are ordinary code in your project. Read the diff and the
@@ -2428,9 +2475,9 @@ pause or resume the queue, and start a review or a Python implementation after
 you confirm its inputs. Choose a run by its list number or ID. The menu closes
 after ten minutes. The owning launch starts a coordinator if none answers and
 asks it to exit when OpenCode exits: unfinished reviews and implementations are
-then interrupted and unapproved patches are discarded. A coordinator with working
-orchestrator runs stays until they finish, and these workflows are unavailable to
-a later window meanwhile. This option is scoped to the current launch.
+then interrupted and unapproved patches are discarded. See
+`factory — closing, quitting and stopping` for a coordinator that stays for
+orchestrator runs. This option is scoped to the current launch.
 
 For model-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP
 bridge from the host. A bridge without commits is read-only. Passing both full
@@ -5166,7 +5213,8 @@ Enable the Factory menu for an owning, foreground `oc-box start` launch with
 stock OpenCode V2. Use `/factory` or **Open Factory** in the terminal command
 palette. It works only on the launch that starts the workspace; stop a running
 workspace first. The launch starts a background Factory coordinator if none
-answers. Starting a run requires a host confirmation of the exact inputs: a typed
+answers. Opening the menu starts nothing: with no coordinator running, it lists
+the saved runs and offers to start one with `s`. Starting a run requires a host confirmation of the exact inputs: a typed
 one-time code. The option applies to this launch only. See
 `factory — closing, quitting and stopping` for what happens to runs at exit.
 The menu uses the native TUI command capability. If the installed native client

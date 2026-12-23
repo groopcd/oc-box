@@ -347,6 +347,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Walks of system folders skip what changes under them and never refuse for it:
     builds and tests create and delete files there, and rules decide what can be
     read. Masks over private files are only a second layer.
+  - The hidden checkout is an empty, listable folder, so links into it find
+    nothing. The sandbox user and group are named in copies of `/etc/passwd` and
+    `/etc/group` mounted over them inside the sandbox, from public content only.
   - The forwarder runs under a higher process limit than the command, and
     OpenCode's commands under a lower one than its server, so neither can be
     starved of threads. Losing a thread or a connection must not stop a listener.
@@ -388,6 +391,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     GitHub's MCP server and agent APIs), and headers rebuilt from scratch.
     Without a stored active sign-in it takes `COPILOT_GITHUB_TOKEN` only, never
     `GH_TOKEN` or `GITHUB_TOKEN`.
+  - The committed project config chooses no destination and no secret: a model
+    must have the same package and URL, and the same configured key, in the
+    catalog of a folder without project config, which also names its variables.
+    GitHub's three token variables are read for `github-copilot` alone, after
+    its host is checked.
   - A variant of a key-based model may only select options; never copy its
     headers or connection settings into the sandbox.
   - Every request is charged to the agent's budget and its run's shared budget
@@ -415,6 +423,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     and the question must be among those shown. Quote each line of an agent's
     note so it cannot pose as another message.
   - Match grant wildcards without backtracking.
+  - Show what the user approves or compares (commands, patterns, paths, hosts,
+    diffs, output, model names) through `factory_text.visible`, which writes out
+    invisible, default-ignorable and right-to-left characters; prose keeps
+    right-to-left letters. Escape, never drop, and apply it again in the
+    coordinator to whatever an engine reports. A request with control or format
+    characters can only be denied, and a plan must fit its limits as shown.
   - Never resend after an unconfirmed prompt, reply or apply; only the user's
     answer to that question repeats a reply. A turn is over only when every sent
     prompt was seen, no input waits and nothing is pending.
@@ -449,15 +463,38 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Hold the owner's lease only while a run works or waits for the user, not for
     a `ready` one. Factory labels its holds, so a waiting owner does not ask to
     close them.
-  - Refuse `shutdown` while any run is unfinished, `ready` included. Otherwise
-    exit after 30 idle minutes; after the launching owner is gone, keep serving
-    only while a run works or waits.
+  - Refuse `shutdown` while any run is unfinished, `ready` included. With its
+    launching owner, exit after 30 idle minutes with nothing unfinished.
+  - Without that owner, a detached coordinator serves while any run is
+    unfinished, a ready one only while its container is watched (saved and
+    recovered ones included), then `GRACE_SECONDS` more for clients to read the
+    outcome. What it refuses meanwhile names why (`owner-gone`,
+    `already-serving`), and `status` reports what it holds, only reading. A
+    normal quit stops the container, so it ends the coordinator too.
+  - A coordinator outlives an upgrade and keeps running its release, holding
+    that release's use lock. Views are validated by exact keys: a change of
+    shape must consider a newer client meeting an older coordinator.
   - Nothing resumes after a restart: `applying` becomes `uncertain`, other active
-    runs `failed/interrupted`. Saved results not read yet are `results-loading`,
-    never missing. Listing saved runs without a coordinator reads private state
+    runs `failed/interrupted`. A reopened result is marked `details_lost`; say so
+    rather than show it as complete. Saved results not read yet are
+    `results-loading`, never missing. Listing saved runs without a coordinator reads private state
     and starts nothing.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
+- **Factory screens approve only what was shown (`tui_orch.py`,
+  `factory_terminal_orch.py`, `web_manager_orch_panels.mjs`):** Untrusted text
+  is drawn as text, never markup or control sequences, and cannot start a menu
+  row of its own.
+  - Allowing and approving a plan need the whole text to have been on screen.
+    Applying needs the same of the flagged files and objections (the dashboard
+    requires its whole results window). Skipped rows stay unread.
+  - Buttons that allow, approve or apply stay inert for 0.8 seconds after they
+    appear or change. Studio never focuses one, and ignores key repeat and
+    double clicks on it.
+  - Apply stays confirmable with more than 100 flagged files: they are summed by
+    folder and listed most pressing first, and the diff shows every file.
+  - No screen starts Factory to look: a stopped one is listed from its saved
+    facts, and only `g`, `s`, Start Factory or a new goal starts it.
 - **Factory engine starts:** Browsing never starts the coordinator, a workspace
   or the vault: `runs`, `status`, screen refreshes and tab visits only read.
   Listing models starts an engine, so only a goal form in use or `agent-models`

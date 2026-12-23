@@ -464,7 +464,8 @@ def bridge(box, path, data, session, *, base=None, head=None):
     try:
         view = snapshot()
         if view is None:
-            raise BridgeError(UNAVAILABLE)
+            why = factory_client.why_unavailable(workspace_id, state_root=state_root)
+            raise BridgeError(str(why) if why.code == "owner-gone" else UNAVAILABLE)
         generation = view["generation"]
         if _factory_owned(view, session):
             raise BridgeError(DENIED)

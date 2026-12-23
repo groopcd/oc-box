@@ -809,15 +809,15 @@ spending limits, sign-ins and what the sandbox does not protect. The older revie
 and Python implementation workflows are in the collapsed **Review and
 implementation workflows** section below the runs.
 
-Browsing starts no coordinator, workspace or agent. Pressing `n` for a new goal
-starts the coordinator if none is running. With `--read-only` nothing can be
-started, answered or changed. When the workspace is not running, or no
-coordinator answers, the section says that Factory is offline;
-`oc-box factory runs` lists saved runs without starting anything.
+Browsing starts no coordinator, workspace or agent. While Factory is stopped,
+the section lists the saved runs by ID. Press `g` to start it and open them, or
+`n` for a new goal, which also starts it; both need the workspace open. With
+`--read-only` nothing can be started, answered or changed.
 
 | Key | Action |
 | --- | --- |
 | `n` | New goal |
+| `g` | Start a stopped Factory to open its saved runs |
 | `P` | Switch the permissions of new goals between `ask` and `auto` |
 | `p` | Read the plan, and approve it |
 | `y`, `Y`, `d` | Answer a question: once, for this run, or deny |
@@ -833,9 +833,16 @@ coordinator answers, the section says that Factory is offline;
 | `Escape` | Back to the run list on a narrow terminal |
 
 These keys act inside the Factory section, and only those that fit the selected
-run are offered. A question that is not fully on screen is opened for reading
-before it can be allowed. Applying asks you to confirm flagged files and
-reviewers' objections when there are any.
+run are offered. A question that is not fully on screen opens in its own window.
+Allowing, approving a plan and applying unlock once every line of that window has
+been shown; it says which lines are still missing, and `PageDown` continues.
+Answers and the approve, apply and stop buttons wait 0.8 seconds after they
+appear or change. Applying asks you to confirm flagged files and reviewers'
+objections when there are any.
+
+A finished result keeps its findings and check output only while the coordinator
+runs, which a normal quit of the workspace ends. Read them before you quit; see
+[closing, quitting and stopping](cli.md#factory--closing-quitting-and-stopping).
 
 ### Paths and passwords
 

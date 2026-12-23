@@ -289,6 +289,9 @@ def make_project(directory, facts):
     git(project, "init", "-q", "-b", "main")
     (project / "app.py").write_text("value = 1\n")
     (project / "AGENTS.md").write_text(INSTRUCTION + "\n")
+    # Links into the checkout by absolute path, as some projects commit them.
+    (project / "self_file").symlink_to(project / "app.py")
+    (project / "self_root").symlink_to(project)
     (project / ".gitignore").write_text(".env\nplugin-report.json\n")
     plugins = project / ".opencode/plugins"
     plugins.mkdir(parents=True)
@@ -448,6 +451,25 @@ def lifecycle(args, agent, project, facts, tcp, canary):
             text.strip().startswith("768")
             for _, _, text in tool_results(agent.messages(session))
         ),
+    )
+
+    who = (
+        "id -un; id -gn; if command -v node >/dev/null; then"
+        " node -p 'require(\"os\").userInfo().username'; fi;"
+        " python3 -c 'import os; [e.is_file() for e in os.scandir()]; print(\"walked\")'"
+    )
+    agent.prompt(session, "SCRIPT:" + json.dumps([shell(who)]) + ":END")
+    agent.wait(session, 60)
+    results = [
+        text.split()
+        for _, _, text in tool_results(agent.messages(session))
+        if "walked" in text
+    ]
+    names = ["agent"] * (3 if shutil.which("node") else 2)
+    check(
+        "the agent's user has a name, and links into the checkout stop no walk",
+        results and results[-1][: len(names)] == names,
+        results,
     )
 
     asked = len(FakeModel.seen)

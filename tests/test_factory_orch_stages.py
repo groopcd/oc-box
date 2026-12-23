@@ -450,6 +450,7 @@ class VerifyTests(SeamFixture):
                 ".opencode/plugin/x.js": "x\n",
                 ".gitignore": "hidden\n",
                 "esc.txt": "safe\x1b[2J \u202egnp.exe\n",
+                "id\u3164.js": "const is\u3164Admin = '\u05d0\ufe0f';\n",
             }
         )
         self.assertEqual(self.run_stages(ctx).state, "ready")
@@ -464,8 +465,11 @@ class VerifyTests(SeamFixture):
             flags,
         )
         self.assertNotIn("\x1b", ctx.diff)
-        self.assertNotIn("\u202e", ctx.diff)
         self.assertIn("\\x1b[2J", ctx.diff)
+        for hidden in "\u202e\u3164\ufe0f\u05d0":
+            self.assertNotIn(hidden, ctx.diff)
+        self.assertIn(r"const is\u3164Admin = '\u05d0\ufe0f';", ctx.diff)
+        self.assertIn(r"id\u3164.js", [f["path"] for f in ctx.result["files"]])
 
     def test_nothing_in_the_change_reaches_a_reviewers_working_tree(self):
         # Setup and instructions reached through links, references and imports.

@@ -8,11 +8,14 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import oc_box
 from oc_box import activity_log, workspace_preferences, workspace_reset
+from oc_box import factory_orch_daemon
 from oc_box import oc_box as box
+
+import factory_held
 
 
 _WITNESS = {"container": "1" * 64, "binding": "2" * 64, "post": "3" * 64}
@@ -99,6 +102,21 @@ class ResetTests(unittest.TestCase):
 
     def reset(self, *options):
         return box.main(["reset", "--workspace", self.data["id"], *options])
+
+    def test_a_factory_coordinator_left_serving_does_not_disturb_reset(self):
+        self.offline.side_effect = lambda box_module, path, data, changes, **_: changes
+        with factory_held.holding(box, self.path, self.data) as held:
+            self.assertEqual(self.reset("--cpus", "4", "--memory", "8g"), 0)
+            self.assertTrue(held.serving.is_alive())  # same container
+            self.assertEqual(self.reset("--recreate"), 0)
+            self.remove.assert_called_once_with(ANY, keep_home=True)
+            held.identity = ("d" * 64, "recreated", 2)  # what a new one reports
+            held.serving.join(20)
+            self.assertFalse(held.serving.is_alive())
+        rows = factory_orch_daemon.saved_runs(self.path)
+        self.assertEqual(
+            [(row["id"], row["state"]) for row in rows], [(factory_held.RUN, "ready")]
+        )
 
     def assert_no_lifecycle(self):
         for operation in (

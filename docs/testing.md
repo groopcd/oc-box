@@ -802,13 +802,16 @@ uv run --no-project --with-editable . --with cryptography \
   python -B tests/smoke_factory_orch_copilot.py
 uv run --no-project --with playwright python -B tests/smoke_web_studio_orch_browser.py \
   --opencode /path/to/opencode --browser chromium
+uv run --no-project --with playwright python -B tests/smoke_web_studio_orch_real.py \
+  --browser chromium
 ```
 
 The sandbox and Copilot smokes drive single stock OpenCode agents. The
 orchestrator smokes drive a whole run from the CLI, but replace `podman exec`, the
-workspace owner and container identity with local stand-ins. The Studio browser
-smoke uses a fake coordinator; repeat it with `--browser firefox`. None of them is
-rootless-Podman acceptance.
+workspace owner and container identity with local stand-ins. The first Studio
+browser smoke uses a fake coordinator; the second uses the real one with the same
+stand-ins. Repeat both with `--browser firefox`. None of them is rootless-Podman
+acceptance.
 
 Recorded results, each for the source named; none is a test of a later commit:
 
@@ -821,6 +824,19 @@ Recorded results, each for the source named; none is a test of a later commit:
   The main flow passed through apply. It found one serious defect (closing a
   `--factory` window ended the run) and smaller ones; their fixes were merged
   later, and no repeat of the full flow on the merged source is recorded.
+- **Integrated `68b9381`:** 505 of 506 Factory tests passed; the failure was an
+  outdated expected message. Smokes: orchestrator 73/73, Copilot 70/70,
+  orchestrator on Copilot 20/20, sandbox 35/35.
+- **Screen security reviews, `68b9381` and `7b00171`:** they found ways to allow
+  or apply what had not been read, including by a repeated key. Fixes were merged
+  after each; no re-review after the second set is recorded.
+- **Disposable virtual machine, `0b8a81e`:** openSUSE Tumbleweed, rootless Podman
+  and a fake Copilot. Passed: closing a `--factory` window, results surviving it,
+  stop and restart, the dashboard and `/factory` with sandboxed agents, a project
+  configuration that redirects tokens, and links into the checkout with the
+  sandbox user. Left open: a Copilot model redirected by the project is listed as
+  usable and then fails, one minor defect and some usability points. Studio was
+  not tested there at this commit.
 - **Live GitHub Copilot, sandbox branch `1a9ab1c`:** one sandboxed agent per model
   completed a small tool task: `claude-haiku-5.5` and `gpt-6-luna` twice,
   `claude-sonnet-5.6` and `gpt-6.2-sol` once. The token was not found in agent

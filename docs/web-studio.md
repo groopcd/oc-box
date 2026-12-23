@@ -148,8 +148,10 @@ click away.
 In full local Studio with a session open, **Factory** sits next to **Chat**. It
 lists orchestrator runs, starts one from a goal, shows the plan, agents, open
 questions, notes, changed and flagged files, checks and reviews, and applies the
-changes when you say so. Looking at it starts no coordinator or agent; **Start
-Factory** and the run actions do. The older review and implementation workflows
-are collapsed below. The view is absent with `--read-only`, `--send-only`,
+changes when you say so. Looking at it starts no coordinator or agent. While
+Factory is stopped it lists the saved runs, and **Start Factory** starts it.
+Buttons that allow, approve or apply unlock once their text has been on screen,
+and wait 0.8 seconds after they appear or change. The older review and
+implementation workflows are collapsed below. The view is absent with `--read-only`, `--send-only`,
 `--ssh` and `--ssh-host`. Requirements, spending limits and sandbox boundaries are
 in the [command reference](cli.md#factory).
