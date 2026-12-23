@@ -530,6 +530,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     an unfinished apply) is what offers the recovery: never discard, forget or
     fail it, and never clear the block except by a recovery. It is saved as
     `uncertain`, so a restart offers it too. Nothing fails an `applying` run.
+  - Only the coordinator removes runs from the list, and only those
+    `protocol.removable` allows. Clearing names the runs the user was shown.
+    Old `engine-<hash>` folders are removed only inside the container, when no
+    process names them and every process can be read.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
   - A reload fails a `ready` run, which lets its results be removed, only on
