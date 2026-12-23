@@ -813,11 +813,15 @@ browser smoke uses a fake coordinator; the second uses the real one with the sam
 stand-ins. Repeat both with `--browser firefox`. None of them is rootless-Podman
 acceptance.
 
-Recorded results, each for the source named. After `c9d658d` the only source
-change holds back Studio's older-workflows section until the orchestrator view is
-drawn, so that a press is not lost to a moving layout. It was checked with the
-Studio browser smokes in Firefox and Chromium and the web module tests
-(`2bf42c6`).
+Recorded results, each for the source named. After `c9d658d` two source changes
+follow. One holds back Studio's older-workflows section until the orchestrator
+view is drawn, so that a press is not lost to a moving layout. It was checked
+with the Studio browser smokes in Firefox and Chromium and the web module tests
+(`2bf42c6`). The other starts the Factory engine in the workspace home
+(`0641df9`). It was checked with the Factory test modules and, with stand-ins
+for Podman, the orchestrator smoke (79/79), the orchestrator on Copilot (28/28)
+and, with the project below the home, the orchestrator (79/79) and sandbox
+(37/37) smokes.
 
 - **Full suite, `c9d658d`:** 7,562 tests. The only 13 failures are environment
   failures that the published source also has (child processes cannot run the
