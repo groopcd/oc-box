@@ -215,15 +215,16 @@ def _inspect(project, revision):
     ).strip()
     if not _OBJECT.fullmatch(commit):
         raise AgentError("commit")
-    dirty = bool(
-        _original_git(
-            project,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=normal",
-            "--ignore-submodules=all",
-        )
+    changed = _original_git(
+        project,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=normal",
+        "--ignore-submodules=all",
     )
+    # oc-box's own marker is in every workspace and is not the user's work.
+    dirty = any(entry not in ("", "?? .oc-box-id") for entry in changed.split("\0"))
     object_format = _original_git(project, "rev-parse", "--show-object-format").strip()
     common = os.path.realpath(
         _original_git(
