@@ -54,6 +54,9 @@ def _words(run):
         "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]],
         "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
         "network": protocol.NETWORK_WARNING,
+        "details_lost": (
+            protocol.DETAILS_LOST_TEXT if result.get("details_lost") else ""
+        ),
         # Which answers each question can take: not all of it may be showable.
         "answers": {
             request["id"]: protocol.request_answers(request)

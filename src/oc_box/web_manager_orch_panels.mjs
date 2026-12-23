@@ -69,7 +69,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-findings", "blockers", "diff", "apply-button",
-    "apply-detail", "plan-hint", "apply-hint",
+    "apply-detail", "details-lost", "plan-hint", "apply-hint",
   ].map(name => [name, find(name)]));
   const actions = Object.fromEntries(["pause", "resume", "stop", "recover", "discard"].map(
     name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
@@ -507,6 +507,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     for (const entry of data.entries) {
       if (entry.seq < target.offset) continue;
       const item = element("li");
+      item.dataset.kind = entry.kind;
       item.append(element("span", label(ENTRY_KINDS, entry.kind), "studio-orch-pill"), element("p", entry.text));
       box.append(item);
       target.offset = entry.seq + 1;
@@ -677,6 +678,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     actions.discard.hidden = !(current.state === "ready" || (finished && current.result &&
       !["applied", "discarded"].includes(current.state)));
     for (const node of Object.values(actions)) node.disabled = !mayWrite();
+    actions.recover.disabled ||= !snapshot().owner;  // it writes into the checkout
     if (confirm?.box === "run" && confirm.opener.hidden) confirm = null;
     renderConfirm(ui["run-confirm"], "run");
     list(ui.warnings, [...words.warnings,
@@ -828,7 +830,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const network = request.kind === "network";
     const once = guardControl(button(network ? "Allow for this agent" : "Allow once", "studio-orch-primary"));
     const all = guardControl(button("Allow for this run"));
-    const deny = button("Deny", "studio-orch-danger");
+    const deny = guardControl(button("Deny", "studio-orch-danger"));
     const reply = button("Reply…");
     const row = element("div", undefined, "studio-orch-buttons");
     row.append(once, all, deny, reply);
@@ -841,7 +843,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     text.addEventListener("input", () => replies.set(draft, text.value), listenerOptions);
     form.hidden = !text.value;
     reply.setAttribute("aria-expanded", String(!form.hidden));
-    const sendReply = element("button", "Send reply and deny");
+    const sendReply = guardControl(element("button", "Send reply and deny"));
     sendReply.type = "submit";
     form.append(text, sendReply);
     const refusal = element("p", "", "studio-orch-warning");
@@ -872,7 +874,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     form.addEventListener("keydown", event => { if (event.key === "Escape") toggle(false); }, listenerOptions);
     form.addEventListener("submit", event => {
       event.preventDefault();
-      if (!event.isTrusted) return;
+      if (!event.isTrusted || sendReply.getAttribute("aria-disabled") !== "false") return;
       const message = tidy(text.value);
       if (bytes(message) > ANSWER_BYTES) say("Shorten the reply to 1,000 bytes or less.");
       else void answer("deny", message);
@@ -937,7 +939,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       const [title, text, open] = current.recoverable === true ?
         ["Recover the unfinished apply", "An earlier apply did not finish in your checkout.", "Go to recovery"] :
         current.state === "awaiting_plan" ? ["Approve the plan", "No agent builds until you approve.", "Go to plan"] :
-          loading(current) ? ["Loading the saved results", "The changes appear here shortly.", ""] :
+          loading(current) ? ["Loading the saved results", snapshot().owner ? "The changes appear here shortly." :
+            "Open the workspace with oc-box start to load them.", ""] :
             ["Review the changes", "Apply them to your checkout, or discard them.", "Go to results"];
       setText(ui["attention-title"], title);
       setText(ui["attention-text"], text);
@@ -1004,11 +1007,17 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       item.append(element("span", name), value);
       return item;
     });
-    // What the last apply or recovery did.
+    // What the last apply or recovery did, and what the next one needs: a ready
+    // run outlives the window, but only an open workspace's checkout can be written.
     const outcome = current.stages.find(stage => stage.id === "apply")?.detail ?? "";
-    setText(ui["apply-detail"], !loading(current) ? outcome && `Apply: ${outcome}` :
+    const closed = snapshot().owner ? "" :
+      current.recoverable === true ? "Open the workspace with oc-box start to recover the apply." :
+        current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
+    setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
-    for (const name of ["files-box", "conflicts-box", "flags-box", "checks-box", "reviews-box"]) ui[name].hidden = true;
+    for (const name of ["files-box", "conflicts-box", "flags-box", "checks-box", "reviews-box", "details-lost"]) {
+      ui[name].hidden = true;
+    }
     ui.apply.hidden = !result;
     if (!result) {
       ackKey = "";
@@ -1019,7 +1028,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const more = result.files_total - result.files.length;
     list(ui.files, [...result.files, ...(more > 0 ? [{ more }] : [])], fileItem);
     ui["conflicts-box"].hidden = !result.conflicts.length;
-    list(ui.conflicts, result.conflicts);
+    list(ui.conflicts, result.conflicts, path => {
+      const item = element("li");
+      item.append(element("code", path));
+      return item;
+    });
     ui["flags-box"].hidden = !result.flags_total;
     setText(ui["flags-count"], plural(result.flags_total, "file"));
     const hidden = result.flags_total - result.flags.length;
@@ -1052,8 +1065,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.plan?.checks.find(planned => planned.name === check.name)?.argv ?? [];
       setText(argv, command.join(" "));
       setText(baseline, BASELINES[check.baseline] ?? "");
+      output.hidden = result.details_lost === true;
       output.disabled = !ready() || ["waiting", "running"].includes(check.state);
     });
+    setText(ui["details-lost"], view.words.details_lost);
+    ui["details-lost"].hidden = !view.words.details_lost;
     ui["reviews-box"].hidden = !result.reviews.length;
     list(ui.reviews, result.reviews, review => {
       const item = element("li");
@@ -1090,7 +1106,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   function mayApply() {
     const current = run(), apply = current?.result?.apply;
     // A "checkout" blocker leaves apply allowed, so that it can be tried again.
-    return mayWrite() && current?.state === "ready" && apply?.allowed === true &&
+    return mayWrite() && snapshot().owner && current?.state === "ready" && apply?.allowed === true &&
       (!apply.needs.includes("flags") || ui.apply.elements.ack_flags.checked) &&
       (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked);
   }
@@ -1113,9 +1129,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }
 
   // ---- guarded controls --------------------------------------------------------
-  // A control that allows, approves, applies or confirms stays disarmed for a
-  // moment after its card appears, changes or moves, and until everything it
-  // allows has been on screen. Disarmed, it is inert.
+  // A control that answers, approves, applies or confirms stays disarmed for a
+  // moment after its card appears, changes or moves, and disarmed it is inert.
+  // One that allows also waits until everything it allows has been on screen.
 
   // Each card's controls, and what they stand for: the part from "from" to "to".
   function guardedCards() {
@@ -1127,10 +1143,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     for (const card of ui.requests.children) {
       const row = card.querySelector(".studio-orch-buttons");
       const parts = Array.from(card.children);
-      add(card.dataset.key, Array.from(row.querySelectorAll("[data-orch-guard]")), {
-        box: card, from: card, to: row, hint: card.lastElementChild,
-        text: parts.slice(0, parts.indexOf(row)).map(part => part.textContent).join("\n"),
-      });
+      const text = parts.slice(0, parts.indexOf(row)).map(part => part.textContent).join("\n");
+      const [once, all, deny] = row.children;
+      add(card.dataset.key, [once, all], { box: card, from: card, to: row, hint: card.lastElementChild, text });
+      // Denying is safe, so it needs no reading; a stray second click must still not do it.
+      add(`${card.dataset.key}/deny`, [deny, card.querySelector("form button")], { text });
     }
     const current = run();
     if (current?.plan) {
@@ -1193,10 +1210,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         region = { left: box.left, right: box.right, top: box.top,
           height: card.to.getBoundingClientRect().top - box.top };
       }
-      const text = region ? `${card.text}|${Math.round(region.right - region.left)}x${Math.round(region.height)}` :
-        card.text;
+      const width = region ? region.right - region.left : 0, height = region?.height ?? 0;
       let state = guards.get(card.id);
-      if (state?.text !== text) guards.set(card.id, state = { text, places: "", since: now, read: [] });
+      // New text or a new size starts over. Sizes vary by a fraction of a pixel as the page scrolls.
+      if (state?.text !== card.text || Math.abs(state.width - width) > 1 || Math.abs(state.height - height) > 1) {
+        guards.set(card.id, state = { text: card.text, width, height, places: "", since: now, read: [] });
+      }
       const places = card.controls.map(node => {
         const place = node.getBoundingClientRect();
         return `${Math.round(place.left)},${Math.round(place.top)}`;

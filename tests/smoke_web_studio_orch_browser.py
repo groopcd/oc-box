@@ -26,6 +26,9 @@ import threading
 import time
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from oc_box import factory_orch_protocol as protocol
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _CHILD = r"""
@@ -264,6 +267,49 @@ with tempfile.TemporaryDirectory(
                     }[body["notice"]]
                     if "resources" in body:
                         request["resources"] = body["resources"]
+                    fake._touch(run)
+                elif op == "restored":  # a result read back after a restart
+                    run = fake._runs[-1]
+                    result = run.view["result"]
+                    result["details_lost"] = True
+                    result["checks"] = [
+                        {
+                            "name": "Checks before restart",
+                            "argv": [],
+                            "state": "passed",
+                            "baseline": "not-run",
+                            "exit": None,
+                        }
+                    ]
+                    result["reviews"] = [
+                        {**review, "findings": [], "notes": ""}
+                        for review in result["reviews"]
+                    ]
+                    fake._touch(run)
+                elif op == "state":
+                    run = fake._runs[-1]
+                    run.view["state"] = body["state"]
+                    run.interrupted = body.get("interrupted", False)
+                    if body.get("unread"):  # its saved results are not read yet
+                        run.view["result"] = None
+                    fake._touch(run)
+                elif op == "scripts":  # right-to-left letters where code and paths show
+                    run = fake._runs[-1]
+                    word = body["word"]
+                    path, line = f"src/{word}.py", f"run {word} | sh"
+                    result = run.view["result"]
+                    result["files"][0]["path"] = result["flags"][0]["path"] = path
+                    result["conflicts"] = [path]
+                    result["checks"][0]["argv"] = ["python3", path]
+                    result["reviews"][1]["findings"][0]["path"] = path
+                    builder = run.view["agents"][1]
+                    builder["latest"] = f"shell cat {path}"
+                    builder["changes"] = [{"path": path, "added": 1, "removed": 0}]
+                    builder["changes_total"] = 1
+                    run.view["plan"]["tasks"][0]["paths"] = [path]
+                    run.diff = f"+{line}\n"
+                    run.outputs = {result["checks"][0]["name"]: f"{line}\n"}
+                    fake._say(run, builder["id"], "tool", f"shell cat {path}")
                     fake._touch(run)
                 elif op == "queue":  # several questions waiting, one command each
                     run = fake._runs[-1]
@@ -765,7 +811,7 @@ class Flow:
         expect(box).to_have_value("Use the vendored copy.")
         expect(box).to_be_focused()
         before = self.count()
-        cards.first.get_by_role("button", name="Send reply and deny").click()
+        self.allow(cards.first.get_by_role("button", name="Send reply and deny"))
         answer = self.studio.last_call("orch_answer", before)
         assert answer["answer"] == "deny", answer
         assert answer["message"] == "Use the vendored copy.", answer
@@ -775,10 +821,7 @@ class Flow:
             expect(cards).to_have_count(2, timeout=10_000)
             before = self.count()
             chosen = cards.first.get_by_role("button", name=name, exact=True)
-            if choice == "run":
-                self.allow(chosen)
-            else:
-                chosen.click()
+            self.allow(chosen)
             answer = self.studio.last_call("orch_answer", before)
             assert answer["answer"] == choice, answer
             expect(cards).to_have_count(1, timeout=10_000)
@@ -893,12 +936,33 @@ class Flow:
         self.read(cards.first)
         self.armed(once)
         before = self.count()
-        cards.first.get_by_role("button", name="Deny", exact=True).click()
+        self.allow(cards.first.get_by_role("button", name="Deny", exact=True))
         expect(cards).to_have_count(2, timeout=10_000)
         self.click_now(once)
         self.page.wait_for_timeout(300)
         assert [c[1]["answer"] for c in self.studio.calls()[before:]] == ["deny"]
-        self.checked.append("queued_questions_not_approved_unread")
+        # Deny is armed too: two clicks deny one question, with or without a reply.
+        for first, name in ((50, "Deny"), (60, "Send reply and deny")):
+            self.studio("queue", commands=commands, first=first)
+            expect(cards).to_have_count(3, timeout=10_000)
+            if name != "Deny":
+                # The next question has a reply typed already, ready to be sent.
+                for index, typed in ((1, "Later."), (0, "Not this.")):
+                    card = cards.nth(index)
+                    card.get_by_role("button", name="Reply…").click()
+                    card.get_by_role("textbox").fill(typed)
+            self.read(cards.first)
+            control = self.armed(cards.first.get_by_role("button", name=name))
+            before = self.count()
+            box = control.bounding_box()
+            point = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+            self.page.mouse.click(*point)
+            self.page.wait_for_timeout(300)
+            self.page.mouse.click(*point)
+            self.page.wait_for_timeout(1500)
+            answers = [c[1]["request_id"] for c in self.studio.calls()[before:]]
+            assert answers == [f"q{first + 1}"], (name, answers)
+        self.checked.append("queued_questions_not_approved_or_denied_unread")
 
     def whole_request_before_allowing(self):
         expect = self.expect
@@ -953,6 +1017,24 @@ class Flow:
                 self.read(card)
                 self.allow(once)
                 self.studio.last_call("orch_answer", before)
+        # Firefox varies a size by a fraction of a pixel as the page scrolls, which
+        # is not a new layout: what was read stays read.
+        self.studio("queue", commands=["ls" + "\n" * 120 + "pwd"], first=45)
+        expect(card.locator("pre")).to_contain_text("pwd", timeout=10_000)
+        card.evaluate(
+            """node => {
+              const measure = node.getBoundingClientRect.bind(node);
+              let odd = false;
+              node.getBoundingClientRect = () => {
+                const box = measure();
+                odd = !odd;
+                const width = Math.floor(box.width) + (odd ? 0.4999 : 0.5001);
+                return new DOMRect(box.x, box.y, width, box.height);
+              };
+            }"""
+        )
+        self.read(card)
+        self.armed(once)
         self.page.set_viewport_size({"width": 1600, "height": 900})
         self.checked.append("whole_request_seen_before_allowing")
 
@@ -993,6 +1075,114 @@ class Flow:
         self.nothing_sent(before)
         self.button("Keep running").click()
         self.checked.append("plan_apply_and_confirmations_armed")
+
+    def reads_in_order(self, locator, needle):
+        """Whether the characters of ``needle`` are drawn left to right, as written."""
+        self.expect(locator).to_contain_text(needle, timeout=10_000)
+        return locator.evaluate(
+            """(node, needle) => {
+              const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+              for (let text; (text = walker.nextNode());) {
+                const start = text.data.indexOf(needle);
+                if (start < 0) continue;
+                const range = document.createRange();
+                const lefts = Array.from(needle, (_, index) => {
+                  range.setStart(text, start + index);
+                  range.setEnd(text, start + index + 1);
+                  return range.getBoundingClientRect().left;
+                });
+                return lefts.every((left, index) => !index || left > lefts[index - 1]);
+              }
+              return false;
+            }""",
+            needle,
+        )
+
+    def right_to_left_letters_stay_in_order(self):
+        word = "\u05d0\u05d1\u05d2"  # Hebrew letters: drawn right to left by default
+        self.scenario("ready")
+        self.expect(self.at("[data-orch-results]")).to_be_visible(timeout=10_000)
+        self.studio("scripts", word=word)
+        self.at("[data-orch-agent-rows] tr").filter(has_text="Command").click()
+        self.at("[data-orch-plan-title]").click()
+        places = (
+            "[data-orch-files]",
+            "[data-orch-flags]",
+            "[data-orch-conflicts]",
+            "[data-orch-checks]",
+            "[data-orch-reviews]",
+            "[data-orch-agent-changes]",
+            "[data-orch-agent-rows]",
+            "[data-orch-plan-tasks]",
+        )
+        for place in places:
+            assert self.reads_in_order(self.at(place), word), place
+        viewer = self.at("[data-orch-viewer-body]")
+        for button in ("Review diff", "Show output"):
+            self.button(button).click()
+            assert self.reads_in_order(viewer, word), button
+        # A transcript line arrives escaped by the coordinator and is shown as is.
+        self.button("Open transcript").click()
+        self.expect(viewer).to_contain_text(
+            "cat src/\\u05d0\\u05d1\\u05d2.py", timeout=10_000
+        )
+        self.shot("right-to-left")
+        self.scenario("mockup", "Add a workspace summary command")
+        self.studio("queue", commands=[f"cat {word}"], first=70)
+        request = self.at("[data-orch-requests] pre")
+        self.expect(request).to_have_count(1, timeout=10_000)
+        assert self.reads_in_order(request, word), "request"
+        self.checked.append("right_to_left_letters_stay_in_order")
+
+    def lost_details_and_closed_window(self):
+        expect = self.expect
+        self.scenario("ready")
+        notice = self.at("[data-orch-details-lost]")
+        output = self.button("Show output")
+        expect(output).to_be_visible(timeout=10_000)
+        expect(notice).to_be_hidden()
+        self.studio("restored")
+        expect(notice).to_have_text(protocol.DETAILS_LOST_TEXT, timeout=10_000)
+        expect(output).to_be_hidden()
+        reviews, ack = self.at("[data-orch-reviews]"), self.at("[data-orch-ack-flags]")
+        assert (
+            reviews.bounding_box()["y"]
+            < notice.bounding_box()["y"]
+            < ack.bounding_box()["y"]
+        )
+        self.read(self.at("[data-orch-results]"))
+        for box in self.at("[data-orch-apply] input[type=checkbox]:visible").all():
+            self.allow(box)
+        apply = self.button("Apply to my checkout")
+        expect(apply).to_be_enabled()
+        self.shot("details-lost")
+        # A ready run outlives the window, whose checkout is then out of reach.
+        before = self.count()
+        self.studio("set", values={"owner": False})
+        expect(apply).to_be_disabled(timeout=10_000)
+        self.text("[data-orch-apply-detail]", "oc-box start to apply these changes")
+        expect(notice).to_be_visible()
+        expect(self.button("Discard results")).to_be_enabled()
+        expect(self.button("Review diff")).to_be_enabled()
+        recover = self.button("Recover unfinished apply")
+        self.studio("state", state="ready", interrupted=True)
+        expect(recover).to_be_disabled(timeout=10_000)
+        self.text("[data-orch-apply-detail]", "oc-box start to recover the apply")
+        self.studio("state", state="ready", unread=True)
+        self.text("[data-orch-attention-text]", "oc-box start to load them")
+        self.text("[data-orch-apply-detail]", "oc-box start to load the saved results")
+        expect(notice).to_be_hidden()
+        self.nothing_sent(before)
+        # Browsing a finished run still says what was not kept.
+        self.studio("set", values={"owner": True})
+        self.scenario("ready")
+        expect(output).to_be_visible(timeout=10_000)
+        self.studio("restored")
+        self.studio("state", state="applied")
+        expect(notice).to_have_text(protocol.DETAILS_LOST_TEXT, timeout=10_000)
+        expect(apply).to_be_hidden()
+        expect(self.at("[data-orch-apply-detail]")).not_to_contain_text("oc-box start")
+        self.checked.append("lost_details_and_closed_window")
 
     def agents_messages_and_run_controls(self):
         expect = self.expect
@@ -1507,6 +1697,8 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                     flow.queued_questions_are_not_approved_unread,
                     flow.whole_request_before_allowing,
                     flow.plan_apply_and_confirmations_are_armed,
+                    flow.right_to_left_letters_stay_in_order,
+                    flow.lost_details_and_closed_window,
                     flow.agents_messages_and_run_controls,
                     flow.start,
                     flow.plan,

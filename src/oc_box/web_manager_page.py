@@ -243,6 +243,7 @@ _FACTORY = b"""\
           <h4>Reviews</h4>
           <ul class="studio-orch-report" data-orch-reviews></ul>
         </div>
+        <p class="studio-orch-warning" data-orch-details-lost hidden></p>
         <form data-orch-apply method="post" autocomplete="off" hidden>
           <label data-orch-ack-flags><input type="checkbox" name="ack_flags" data-orch-guard aria-disabled="true"> I checked the flagged files</label>
           <label data-orch-ack-findings><input type="checkbox" name="ack_findings" data-orch-guard aria-disabled="true"> Apply despite the reviewers' objections</label>
