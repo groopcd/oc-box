@@ -180,6 +180,10 @@ holds a one-use token.
   starts the workspace, not to a running one. Preferences saved with
   `oc-box preferences` apply to clients that connect afterwards.
 - `oc-box sync` stops the container afterwards, even if it was running.
+- Quitting OpenCode 2.x while turns, background commands or subagents (yours
+  included) are running makes `oc-box` ask whether to wait (Enter) or stop (`s`).
+  Closing the terminal window skips that question and the history sync, and
+  `oc-box stop` from another terminal stops at once without syncing.
 - `oc-box backup` needs the launcher exited and leaves the container stopped.
   Without `--host` it excludes the host vault and host settings. `restore` needs a
   destination folder that does not exist yet and creates a new workspace.
