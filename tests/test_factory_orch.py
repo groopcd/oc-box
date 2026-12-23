@@ -1215,6 +1215,147 @@ class UnrecoveredRunTests(OrchestratorCase):
         self.assert_kept(run_id, "uncertain")
 
 
+class RemovingRunsTests(OrchestratorCase):
+    """Finished runs leave the list; nothing else can."""
+
+    def ready(self):
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        return run_id
+
+    def apply_run(self, run_id, *outcome):
+        self.outcomes = [outcome]
+        self.call(
+            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+        )
+        self.in_state(run_id, outcome[0])
+        return run_id
+
+    def discarded(self):
+        run_id = self.ready()
+        self.call("orch_discard", run_id=run_id)
+        return run_id
+
+    def listed(self):
+        return {row["id"] for row in self.call("orch_snapshot")["runs"]}
+
+    def saved(self):
+        state = self.registration.parent / "factory" / protocol.STATE_FILE
+        return {run["id"] for run in json.loads(state.read_text())["runs"]}
+
+    def command(self, action, **options):
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+        args = argparse.Namespace(action=action, json=False, **options)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._orchestrate(
+                box, factory_client, self.registration, {"id": WORKSPACE}, args
+            )
+        return output.getvalue()
+
+    def test_only_a_finished_run_can_be_removed(self):
+        ready = self.ready()
+        doubtful = self.apply_run(self.ready(), "uncertain", "uncertain")
+        applied = self.apply_run(self.ready(), "applied")
+        working = self.building()
+        for run_id in (ready, doubtful, working):
+            self.refused("not-removable", "orch_delete", run_id=run_id)
+        self.assertEqual(self.listed(), {ready, doubtful, applied, working})
+        self.call("orch_delete", run_id=applied)
+        self.assertEqual(self.listed(), {ready, doubtful, working})
+        self.assertEqual(self.saved(), {ready, doubtful, working})
+        self.refused("not-found", "orch_run", run_id=applied)
+        self.refused("not-found", "orch_delete", run_id=applied)
+        self.assertEqual(self.engines.called("prune"), [])
+
+    def test_clearing_removes_only_the_named_finished_runs(self):
+        ready = self.ready()
+        doubtful = self.apply_run(self.ready(), "uncertain", "uncertain")
+        finished = [self.discarded(), self.apply_run(self.ready(), "applied")]
+        finished.append(self.apply_run(self.ready(), "failed"))
+        unnamed = self.discarded()
+        removals = len(self.engines.called("remove"))
+        named = [ready, doubtful, *finished, "F-" + "0" * 16]
+        reply = self.call("orch_clear", run_ids=named)
+        self.assertEqual(reply, {"ok": True, "removed": 3})
+        self.assertEqual(self.listed(), {ready, doubtful, unnamed})
+        self.until(lambda: self.engines.called("prune"))
+        # Results no engine confirmed gone are tried once more.
+        self.until(lambda: len(self.engines.called("remove")) > removals)
+        self.shut_down()
+        self.assertEqual(self.saved(), {ready, doubtful, unnamed})
+        self.start_coordinator()
+        self.assertEqual(self.listed(), {ready, doubtful, unnamed})
+
+    def test_clearing_with_no_run_still_removes_old_programs(self):
+        reply = self.call("orch_clear", run_ids=[])
+        self.assertEqual(reply, {"ok": True, "removed": 0})
+        self.until(lambda: self.engines.called("prune"))
+
+    def test_the_command_line_removes_only_when_confirmed(self):
+        ready, gone, other = self.ready(), self.discarded(), self.discarded()
+        with self.assertRaisesRegex(RuntimeError, "Add --confirm"):
+            self.command("delete-run", run_id=gone, confirm=False)
+        with self.assertRaises(factory_client.FactoryError) as raised:
+            self.command("delete-run", run_id=ready, confirm=False)
+        self.assertEqual(raised.exception.code, "not-removable")
+        self.assertIn("removed", self.command("delete-run", run_id=gone, confirm=True))
+        self.assertEqual(self.listed(), {ready, other})
+        with self.assertRaisesRegex(RuntimeError, "Add --confirm"):
+            self.command("clear-finished", confirm=False)
+        self.assertEqual(self.listed(), {ready, other})
+        output = self.command("clear-finished", confirm=True)
+        self.assertIn(f"{other}  discarded", output)
+        self.assertNotIn(ready, output)
+        self.assertIn("Removed 1 finished run.", output)
+        self.assertEqual(self.listed(), {ready})
+
+    def test_a_discarded_run_does_not_show_apply_as_done(self):
+        def marks(run_id):
+            stages = {s["id"]: s["state"] for s in self.view(run_id)["stages"]}
+            return stages["verify"], stages["apply"]
+
+        ready = self.discarded()
+        self.result_options = {"check": "failed"}
+        failed = self.start()
+        self.in_state(failed, "failed")
+        self.call("orch_discard", run_id=failed)
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.assertEqual(marks(ready), ("done", "waiting"))
+                self.assertEqual(marks(failed), ("failed", "waiting"))
+            self.shut_down()
+            self.start_coordinator()
+
+    def test_a_restored_run_is_named_by_its_id_once(self):
+        run_id = self.ready()
+        self.shut_down()
+        self.start_coordinator()
+        for action, options in (("runs", {}), ("show", {"run_id": run_id})):
+            with self.subTest(action=action):
+                first = self.command(action, **options).splitlines()[0]
+                self.assertEqual(first.count(run_id), 1, first)
+
+    def test_an_older_coordinator_is_named_as_such(self):
+        gone = self.discarded()
+        older = tuple(
+            action
+            for action in protocol.ACTIONS
+            if action not in ("orch_delete", "orch_clear")
+        )
+        with patch.object(factory_service.orch_protocol, "ACTIONS", older):
+            for action, payload in (
+                ("orch_delete", {"run_id": gone}),
+                ("orch_clear", {"run_ids": [gone]}),
+            ):
+                self.refused("orch-outdated", action, **payload)
+            self.window = False  # its window closed: it refuses for that instead
+            self.refused("orch-outdated", "orch_delete", run_id=gone)
+        self.assertEqual(self.listed(), {gone})
+
+
 class RestartTests(OrchestratorCase):
     def test_only_run_facts_survive_and_nothing_resumes(self):
         ready = self.start()

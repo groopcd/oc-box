@@ -57,6 +57,8 @@ _ORCH_ACTIONS = {
     "apply",
     "recover",
     "discard",
+    "delete-run",
+    "clear-finished",
     "shutdown",
 }
 _APPLY_WAIT = 600
@@ -349,6 +351,16 @@ def _orchestrator_commands(command, run_command):
         "discard",
         "Remove a ready or finished run's results. A run with an unfinished apply must be recovered first.",
     )
+    delete = run_command(
+        "delete-run",
+        "Remove an applied, discarded, failed or stopped run from the list.",
+    )
+    delete.add_argument("--confirm", action="store_true", help="remove it")
+    clear = command(
+        "clear-finished",
+        "Remove every applied, discarded, failed and stopped run from the list, and old Factory program folders.",
+    )
+    clear.add_argument("--confirm", action="store_true", help="remove them")
     command("shutdown", "Stop the Factory coordinator when no run is unfinished.")
 
 
@@ -383,7 +395,7 @@ def _print_run(protocol, run):
     else:
         from factory_terminal_orch import command_text
 
-    print(f"{run['id']}  {run['title']}")
+    print("  ".join(filter(None, (run["id"], protocol.own_title(run)))))
     reason = f" ({run['reason']})" if run["reason"] else ""
     paused = ", paused" if run["paused"] else ""
     print(f"State: {run['state']}{reason}{paused} - {run['summary']}")
@@ -592,10 +604,8 @@ def _orchestrate(box, client, path, data, args):
             return
         for row in view["runs"]:
             recover = "  [recover available]" if row["recoverable"] else ""
-            print(
-                f"{row['id']}  {row['state']}  {row['title']}  "
-                f"({row['summary']}){recover}"
-            )
+            named = (row["id"], row["state"], protocol.own_title(row))
+            print(f"{'  '.join(filter(None, named))}  ({row['summary']}){recover}")
         if not view["runs"]:
             print("No orchestrator runs.")
     elif action == "goal":
@@ -685,6 +695,37 @@ def _orchestrate(box, client, path, data, args):
                 "resume-run": "Run resumed.",
                 "discard": "Results discarded.",
             }[action]
+        )
+    elif action == "delete-run":
+        row = next((r for r in view["runs"] if r["id"] == args.run_id), None)
+        if row is None:
+            raise client.FactoryError("not-found")
+        if not protocol.removable(row):
+            raise client.FactoryError("not-removable")
+        if not args.confirm:
+            raise box.BoxError(
+                f"{row['id']} ({row['state']}) would be removed from the run list; "
+                "your checkout is not changed. Add --confirm to remove it."
+            )
+        write("orch_delete", run, view)
+        print("Run removed from the list.")
+    elif action == "clear-finished":
+        rows = [row for row in view["runs"] if protocol.removable(row)]
+        for row in rows:
+            named = (row["id"], row["state"], protocol.own_title(row))
+            print("  ".join(filter(None, named)))
+        if not rows:
+            print("No finished run to remove.")
+        if not args.confirm:
+            raise box.BoxError(
+                "Add --confirm to remove these runs from the list, and old Factory "
+                "program folders nothing uses. Your checkout is not changed."
+            )
+        run_ids = [row["id"] for row in rows]
+        removed = write("orch_clear", {"run_ids": run_ids}, view)["removed"]
+        print(
+            f"Removed {removed} finished run{'' if removed == 1 else 's'}. Old "
+            "program folders go too, where nothing can still be using them."
         )
     elif action == "diff":
         for chunk in pages("orch_diff", run):
@@ -823,8 +864,13 @@ def _print_held(runs):
         "A Factory coordinator is running for this workspace; the window that "
         "started it is closed or not answering."
     )
+    if __package__:
+        from . import factory_orch_protocol as protocol
+    else:
+        import factory_orch_protocol as protocol
     for row in runs:
-        print(f"  {row['id']}  {row['state']}  {row['title']}  ({row['summary']})")
+        named = (row["id"], row["state"], protocol.own_title(row))
+        print(f"  {'  '.join(filter(None, named))}  ({row['summary']})")
     if not runs:
         print("It holds no unfinished run and ends shortly.")
         return
