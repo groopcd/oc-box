@@ -3104,7 +3104,7 @@ class RecoveryHarness(Harness):
                     in warning
                     and "Execution was interrupted; completion notices or final results may be missing."
                     in warning
-                    and "original history-wait failure remains nonzero" in warning
+                    and "Background work is not declared complete." in warning
                 )
             )
         )

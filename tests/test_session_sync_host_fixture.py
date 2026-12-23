@@ -20,7 +20,8 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
-from oc_box import history_activity_wait, history_reader, oc_box as product
+from oc_box import history_activity_wait, history_reader, history_recovery
+from oc_box import oc_box as product
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools/test_session_sync_podman.py"
 spec = importlib.util.spec_from_file_location("session_history_host_runner", SCRIPT)
@@ -3354,11 +3355,13 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                 with self.assertRaises(runner.Refusal):
                     h.verify_interruption_warning()
         h.output = ""
-        h.warning = (
-            "Checked persisted history snapshots were synchronized after stopping "
-            "the workspace. Execution was interrupted; completion notices or final "
-            "results may be missing. The original history-wait failure remains nonzero."
-        )
+        with self.assertRaises(runner.Refusal):
+            h.verify_interruption_warning()
+        # The product's own words, so a rewording cannot drift unnoticed.
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            history_recovery.announce_saved()
+        h.warning = errors.getvalue()
         h.verify_interruption_warning()
 
     def test_scheduler_probe_is_read_only_and_refuses_every_row_not_only_due_work(self):
