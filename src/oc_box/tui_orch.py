@@ -437,6 +437,39 @@ class _Action(Button):
         return super().post_message(message)
 
 
+class _ReadScroll(VerticalScroll):
+    """Moves at once, without animation, so rows that only flash by do not count."""
+
+    DEFAULT_CSS = "_ReadScroll { scrollbar-gutter: stable; }"
+    BINDINGS = [
+        Binding("up", "move(-1)", show=False),
+        Binding("down", "move(1)", show=False),
+        Binding("pageup", "page(-1)", show=False),
+        Binding("pagedown,space", "page(1)", show=False),
+        Binding("home", "edge(0)", show=False),
+        Binding("end", "edge(1)", show=False),
+    ]
+
+    def _go_to(self, row):
+        row = max(0, min(self.max_scroll_y, row))
+        self.scroll_to(y=row, animate=False, force=True)
+
+    def action_move(self, rows):
+        self._go_to(self.scroll_y + rows)
+
+    def action_page(self, pages):
+        step = max(1, self.scrollable_content_region.height - 1)
+        row = self.scroll_y + pages * step
+        if pages > 0 and self.scroll_y >= self.max_scroll_y:
+            # At the end, go back to whatever a jump left unread.
+            missed = self.screen.first_unread()
+            row = row if missed is None else missed
+        self._go_to(row)
+
+    def action_edge(self, end):
+        self._go_to(self.max_scroll_y if end else 0)
+
+
 class _OrchModal(ModalScreen):
     """A window bound to one workspace, coordinator generation and run."""
 
@@ -456,6 +489,8 @@ class _OrchModal(ModalScreen):
     BINDINGS = [("escape", "close", "Close")]
     submit_id = None
     armed_at = 0.0
+    read_id = None  # a _ReadScroll whose every row must be shown before submitting
+    read_all = True
 
     def __init__(self, scope, generation, run_id=None):
         super().__init__()
@@ -465,6 +500,7 @@ class _OrchModal(ModalScreen):
         self.outcome = ""  # about the last write or read
         self.problem = ""  # why submitting is disabled now
         self.hint = ""  # what is still to be done before submitting
+        self.read_rows, self.read_size = set(), None
 
     def status(self, text):
         self.outcome = text
@@ -492,6 +528,7 @@ class _OrchModal(ModalScreen):
                     or self.busy
                     or not self.ready()
                     or not self.armed()
+                    or not self.read_all
                 )
 
     def arm(self):
@@ -521,17 +558,71 @@ class _OrchModal(ModalScreen):
     def on_screen_resume(self):
         if self.closed:
             self.dismiss()
+        elif self.read_id is not None and not self.read_all:
+            self.queue_read()
 
     def action_close(self):
         self.close()
 
     def on_mount(self):
+        if self.read_id is not None and self.must_read():
+            self.read_all = False
+            scroll = self.query_one(self.read_id)
+            for name in ("scroll_y", "virtual_size"):
+                self.watch(scroll, name, self.queue_read, init=False)
+            self.queue_read()
         self.arm()
+        self.refresh_submit()
+
+    def first_unread(self):
+        if self.read_all or self.read_size is None:
+            return None
+        rows = range(self.read_size.height)
+        return next((row for row in rows if row not in self.read_rows), None)
+
+    def must_read(self):
+        """Whether anything here depends on the text having been read."""
+        return bool(self.query(f"#{self.submit_id}"))
+
+    def queue_read(self):
+        # Only what has been painted counts, so look after the next refresh.
+        self.call_after_refresh(self.note_read)
+
+    def note_read(self):
+        if self.closed or not self.is_current or self.read_id is None:
+            return
+        scroll = self.query_one(self.read_id)
+        view, size = scroll.scrollable_content_region.height, scroll.virtual_size
+        if view <= 0 or size.height <= 0:
+            return
+        if size != self.read_size:  # laid out anew: the rows are other rows
+            self.read_size, self.read_rows = size, set()
+        top = int(scroll.scroll_y)
+        self.read_rows.update(range(top, min(size.height, top + view)))
+        unread = [row for row in range(size.height) if row not in self.read_rows]
+        was, self.read_all = self.read_all, not unread
+        hint = ""
+        if unread:
+            last = unread[0]
+            while last + 1 < size.height and last + 1 not in self.read_rows:
+                last += 1
+            more = " and more" if last - unread[0] + 1 < len(unread) else ""
+            hint = (
+                f"Not shown yet: lines {unread[0] + 1}-{last + 1}{more} of "
+                f"{size.height}. PageDown continues."
+            )
+        if self.read_all and not was:
+            self.arm()  # from when the last of it is on screen
+        if hint != self.hint:
+            self.hint = hint
+            self._show_status()
         self.refresh_submit()
 
     def on_resize(self):
         # One-row controls where a short terminal has no room for borders.
         self.set_class(self.app.size.height < 32, "-short")
+        if self.read_id is not None and self.is_mounted:
+            self.queue_read()
 
     def on_button_pressed(self, event):
         event.stop()
@@ -611,6 +702,7 @@ class _Confirm(_OrchModal):
 class _PlanReview(_OrchModal):
     AUTO_FOCUS = "#orch-plan-scroll"
     submit_id = "orch-approve"
+    read_id = "#orch-plan-scroll"
 
     def __init__(self, scope, generation, run):
         super().__init__(scope, generation, run["id"])
@@ -620,7 +712,7 @@ class _PlanReview(_OrchModal):
     def compose(self):
         with Vertical():
             yield Static(Content(_line(self.run["title"])), classes="orch-modal-title")
-            with VerticalScroll(classes="orch-modal-body", id="orch-plan-scroll"):
+            with _ReadScroll(classes="orch-modal-body", id="orch-plan-scroll"):
                 yield Static(plan_content(self.run), markup=False)
             yield Static("", classes="orch-modal-status", markup=False)
             with Horizontal(classes="orch-modal-buttons"):
@@ -659,6 +751,7 @@ class _ApplyReview(_OrchModal):
     DEFAULT_CSS = "_ApplyReview Checkbox { height: auto; width: 1fr; }"
     AUTO_FOCUS = "#orch-apply-scroll"
     submit_id = "orch-apply-confirm"
+    read_id = "#orch-apply-scroll"
 
     def __init__(self, scope, generation, run):
         super().__init__(scope, generation, run["id"])
@@ -674,7 +767,7 @@ class _ApplyReview(_OrchModal):
             )
             # The confirmations follow the results, so the flagged files and
             # objections are passed on the way to them.
-            with VerticalScroll(classes="orch-modal-body", id="orch-apply-scroll"):
+            with _ReadScroll(classes="orch-modal-body", id="orch-apply-scroll"):
                 yield Static(result_content(self.run), markup=False)
                 if "flags" in self.needs:
                     yield Checkbox("I checked the flagged files", id="orch-ack-flags")
@@ -697,8 +790,13 @@ class _ApplyReview(_OrchModal):
     def ready(self):
         return all(self._ack(need) for need in self.needs)
 
+    def refresh_submit(self):
+        super().refresh_submit()
+        for box in self.query(Checkbox):
+            # Also keeps Tab from scrolling straight past what they confirm.
+            box.disabled = not self.read_all
+
     def on_checkbox_changed(self):
-        self.status("" if self.ready() else "To apply, scroll to the end and confirm.")
         self.refresh_submit()
 
     def sync(self, panel):
@@ -718,8 +816,6 @@ class _ApplyReview(_OrchModal):
             problem = " ".join(protocol.BLOCKER_TEXT[item] for item in blockers)
             problem = problem or error_text("not-appliable")
         self.hold(problem)
-        if not problem and not self.busy and not self.ready():
-            self.status("To apply, scroll to the end and confirm.")
 
     def submit(self):
         self.write(
@@ -738,6 +834,7 @@ class _AnswerReview(_OrchModal):
     """The whole question, when it did not fit on screen."""
 
     AUTO_FOCUS = "#orch-question-scroll"
+    read_id = "#orch-question-scroll"
     BINDINGS = [
         ("escape", "close", "Close"),
         ("y", "answer('once')", "Allow once"),
@@ -754,14 +851,13 @@ class _AnswerReview(_OrchModal):
         super().__init__(scope, generation, run_id)
         self.request_id, self.content = request["id"], content
         self.answers = protocol.request_answers(request)
-        self.read_all = False  # allowing waits until the end has been on screen
 
     def compose(self):
         with Vertical():
             yield Static(
                 "Read it all, then answer", classes="orch-modal-title", markup=False
             )
-            with VerticalScroll(classes="orch-modal-body", id="orch-question-scroll"):
+            with _ReadScroll(classes="orch-modal-body", id="orch-question-scroll"):
                 yield Static(self.content, markup=False)
             yield Static("", classes="orch-modal-status", markup=False)
             with _WrapRow(classes="orch-modal-buttons"):
@@ -770,28 +866,8 @@ class _AnswerReview(_OrchModal):
                         yield Button(label, id=f"orch-answer-{answer}")
                 yield Button("Close", id="orch-cancel")
 
-    def on_mount(self):
-        scroll = self.query_one("#orch-question-scroll")
-        self.watch(scroll, "scroll_y", self._note_end, init=False)
-        self.arm()
-        self.call_after_refresh(self._note_end)
-        self.refresh_submit()
-
-    def _note_end(self):
-        scroll = self.query_one("#orch-question-scroll", VerticalScroll)
-        laid_out = scroll.size.height > 0 and scroll.virtual_size.height > 0
-        if not self.read_all and laid_out and scroll.scroll_y >= scroll.max_scroll_y:
-            self.read_all = True
-            self.arm()  # from when the end is on screen
-        hint = (
-            ""
-            if self.read_all or self.answers == ("deny",)
-            else "Scroll to the end to allow."
-        )
-        if hint != self.hint:
-            self.hint = hint
-            self._show_status()
-        self.refresh_submit()
+    def must_read(self):
+        return self.answers != ("deny",)
 
     def refresh_submit(self):
         for answer, _ in self.ANSWERS:
