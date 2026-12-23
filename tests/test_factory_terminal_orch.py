@@ -279,13 +279,32 @@ class OrchestratorMenuTests(_MenuCase):
             self.assertTrue(all(row.startswith("+") for row in rows), rows)
 
     def test_invisible_characters_are_shown(self):
-        with self.fake() as fake:
-            run = fake._runs[-1]
-            run.view["requests"][0]["resources"] = ["rm\u3164-rf\ufe0f"]
-            fake._touch(run)
-            self.menu("1", "q", "1", "", "", "")
-            self.assertIn("rm<U+3164>-rf<U+FE0F>", self.text)
-            self.assertNotIn("\u3164", self.text)
+        raw = "rm\u3164-rf\ufe0f"
+        # Text the coordinator already escaped is not escaped again.
+        for resource in (raw, protocol.visible(raw)):
+            self.shown = []
+            with self.fake() as fake:
+                run = fake._runs[-1]
+                run.view["requests"][0]["resources"] = [resource]
+                fake._touch(run)
+                self.menu("1", "q", "1", "", "", "")
+                self.assertIn(protocol.visible(raw), self.text)
+                self.assertNotIn("\\\\", self.text)
+                self.assertNotIn("\u3164", self.text)
+
+    def test_details_lost_after_a_restart_are_said(self):
+        with self.fake("ready") as fake:
+            fake._runs[-1].view["result"]["details_lost"] = True
+            fake._runs[-1].view["result"]["checks"][0]["state"] = "failed"
+            fake._touch(fake._runs[-1])
+            self.menu("1", "v", "", "", size=(100, 60))
+            self.assertEqual(self.text.count(protocol.DETAILS_LOST_TEXT), 1)
+            self.assertNotIn("output", self.text)
+            self.shown = []
+            self.menu("1", "a", "yes", "yes", "no", "", "", size=(100, 60))
+            # With the results, and again right before what is confirmed.
+            self.assertEqual(self.text.count(protocol.DETAILS_LOST_TEXT), 2)
+            self.assertEqual(fake.calls, [])
 
     def test_plan_is_shown_and_approved_only_on_yes(self):
         with self.fake("plan") as fake:

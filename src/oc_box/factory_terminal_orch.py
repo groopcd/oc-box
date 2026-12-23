@@ -7,7 +7,6 @@ cannot pose as a menu line. The wording about a run's state is shared with the
 Textual view.
 """
 
-import re
 import secrets
 import shlex
 import time
@@ -16,10 +15,12 @@ import unicodedata
 if __package__:
     from . import factory_client, factory_orch_daemon
     from . import factory_orch_protocol as protocol
+    from .factory_text import visible
 else:
     import factory_client
     import factory_orch_daemon
     import factory_orch_protocol as protocol
+    from factory_text import visible
 
 
 WORKFLOWS = "workflows"
@@ -73,21 +74,6 @@ _ANSWER_KEYS = (
     ("r", "deny", "Deny with a reply"),
 )
 _UNCONFIRMED = "Not confirmed: check the run before trying again. Nothing was retried."
-
-
-# Printable characters that show as nothing or as a space, so that text could
-# hide something or look like other text.
-_UNSEEN = re.compile(
-    "[\u00a0\u00ad\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f"
-    "\u2000-\u200f\u202a-\u202f\u205f-\u206f\u2800\u3000\u3164\ufe00-\ufe0f\ufeff"
-    "\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d159\U0001d173-\U0001d17a"
-    "\U000e0000-\U000e0fff]"
-)
-
-
-def visible(value):
-    """Show otherwise invisible characters as ``<U+XXXX>``."""
-    return _UNSEEN.sub(lambda match: f"<U+{ord(match[0]):04X}>", str(value))
 
 
 def _quote(value):
@@ -214,7 +200,8 @@ class _Menu:
 
     def fitted(self, text):
         """Escaped and wrapped, so untrusted text cannot pose as a menu row."""
-        return "\n".join(_rows(visible(text), self.size()[0]))
+        # Prose mode keeps right-to-left letters where the coordinator kept them.
+        return "\n".join(_rows(visible(str(text), prose=True), self.size()[0]))
 
     def show(self, text):
         return self._show(self.fitted(text))
@@ -463,6 +450,8 @@ class _Menu:
 
     def results(self, run, generation=None):
         self.show(_result_text(run))
+        if run["result"]["details_lost"]:  # nor was any check output
+            return
         for check in run["result"]["checks"]:
             if check["state"] not in ("failed", "timeout"):
                 continue
@@ -529,6 +518,8 @@ class _Menu:
         if not apply["allowed"]:
             self.show("\nThese changes cannot be applied now.\n")
             return
+        if result["details_lost"]:  # again, next to what is confirmed
+            self.show(f"\n{protocol.DETAILS_LOST_TEXT}\n")
         acknowledged = {"flags": False, "findings": False}
         for need, prompt in (
             ("flags", "confirm you checked the flagged files"),
@@ -795,6 +786,8 @@ def _result_text(run):
         lines.append("Conflicts")
         lines.extend(f"  {_one(path)}" for path in result["conflicts"])
     lines.append("Checks")
+    if result["details_lost"]:
+        lines.append(f"  {protocol.DETAILS_LOST_TEXT}")
     if not result["checks"]:
         lines.append("  Not tested: there are no checks.")
     for check in result["checks"]:
@@ -832,7 +825,7 @@ def saved_menu(rows, *, show, ask, columns=80):
     for row in rows:
         recover = " · recovery needed" if row["recoverable"] else ""
         line = f"  {row['id']} · {row['state']} · {_one(row['summary'])}{recover}"
-        show("\n".join(_rows(visible(line), columns)) + "\n")
+        show("\n".join(_rows(visible(line, prose=True), columns)) + "\n")
     if rows:
         show("Their details open once Factory runs.\n")
     return ask("[s] Start Factory  [Enter] Back: ") == "s"

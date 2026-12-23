@@ -451,18 +451,46 @@ class OrchestratorViewTests(FastAsyncioTestCase):
             self.assertFalse([line for line in shown if line.startswith("-os")])
 
     async def test_invisible_characters_are_shown(self):
-        async with self.dashboard() as (app, pilot, fake, panel):
+        raw = "rm\u3164-rf \u00a0x\ufe0f"
+        # Text the coordinator already escaped is not escaped again.
+        for resource in (raw, protocol.visible(raw)):
+            async with self.dashboard() as (app, pilot, fake, panel):
+                run = fake._runs[-1]
+                run.view["requests"][0]["resources"] = [resource]
+                run.view["notes"][0]["text"] = "fine\u2800 \u05e9\u05dc\u05d5\u05dd"
+                run.view["agents"][1]["latest"] = "a\u115fb"
+                fake._touch(run)
+                await self.refresh(app, pilot, panel)
+                question = text(app, "#orch-question")
+                self.assertIn(protocol.visible(raw), question)
+                self.assertNotIn("\\\\", question)
+                # Right-to-left words stay readable in prose, as the server has them.
+                self.assertIn(
+                    "fine\\u2800 \u05e9\u05dc\u05d5\u05dd", text(app, "#orch-notes")
+                )
+                table = app.query_one("#orch-agents", DataTable)
+                self.assertEqual(str(table.get_row_at(1)[-1]), "a\\u115fb")
+
+    async def test_details_lost_after_a_restart_are_said(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
             run = fake._runs[-1]
-            run.view["requests"][0]["resources"] = ["rm\u3164-rf \u00a0x\ufe0f"]
-            run.view["notes"][0]["text"] = "fine\u2800\U000e0100"
-            run.view["agents"][1]["latest"] = "a\u115fb"
+            self.assertNotIn(protocol.DETAILS_LOST_TEXT, text(app, "#orch-result"))
+            run.view["result"]["details_lost"] = True
             fake._touch(run)
             await self.refresh(app, pilot, panel)
-            question = text(app, "#orch-question")
-            self.assertIn("rm<U+3164>-rf <U+00A0>x<U+FE0F>", question)
-            self.assertIn("fine<U+2800><U+E0100>", text(app, "#orch-notes"))
-            table = app.query_one("#orch-agents", DataTable)
-            self.assertEqual(str(table.get_row_at(1)[-1]), "a<U+115F>b")
+            self.assertIn(protocol.DETAILS_LOST_TEXT, text(app, "#orch-result"))
+            await self.press(app, pilot, "o")  # no output was kept to open
+            self.assertNotIsInstance(app.screen, tui_orch._PagedText)
+            await self.press(app, pilot, "a")
+            body = app.screen.query_one("#orch-apply-scroll")
+            shown = [str(child.render()) for child in body.children]
+            box = next(
+                i
+                for i, child in enumerate(body.children)
+                if isinstance(child, Checkbox)
+            )
+            self.assertEqual(shown[box - 1], protocol.DETAILS_LOST_TEXT)
+            self.assertIn(protocol.DETAILS_LOST_TEXT, shown[0])
 
     async def test_jumping_to_the_end_does_not_allow_the_unread_middle(self):
         async with self.dashboard(size=(80, 24)) as (app, pilot, fake, panel):
