@@ -2337,11 +2337,16 @@ python3 -I -B /srv/oc-box-harness/tools/test_session_sync_podman.py \
 
 The snapshot case must exercise the actual production history-wait refusal (the
 full 30 seconds, or the final owning exit's early refusal once the retained job
-has stayed unchanged for its static window), old owner closure, full stop proof, exactly one pinned-ID restart/private reader,
+has stayed unchanged for its static window), old owner closure, full stop proof,
+exactly one pinned-ID restart/private reader,
 real verified host archives and final stopped state. The cancellation case uses
 independent control processes; the stop process is preloaded but cannot invoke
 the CLI until the real timeout/owner closure, then publishes intent before held
 admission is released. Missing reproduction is a failure, not a drained-job pass.
+
+Both cases passed on 23 December 2026 with harness `76dc4ed` and candidate
+`5f2a07ef`, on native 2.2.6 and on 2.3.0 (`--native-version 2.3.0`), in a
+disposable openSUSE Tumbleweed VM with rootless Podman 6.2.0.
 Only forwarding observers are permitted; selector support must preserve actual
 production fences, never manufacture them. Reports retain fixed categories and
 source/native/runner identities, never argv/env/transcripts.
