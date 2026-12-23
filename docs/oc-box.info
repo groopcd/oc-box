@@ -3271,7 +3271,7 @@ rotate logs, start a container, or modify the workspace registry,
 project files or session history.  It does not read Podman output or
 native OpenCode logfiles.
 
-When a Factory sandbox or agent server fails, the journal gets a
+When a Factory sandbox, engine or agent server fails, the journal gets a
 ‘factory.failed’ line that names only the step and an errno, signal or
 fixed word, such as ‘step=server-start cause=SIGABRT’.  Include these
 lines when you report a problem.  They are kept beside the activity
@@ -7527,20 +7527,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options237568
-Node: Lifecycle and persistence336995
-Node: Distribution images339414
-Node: Sessions and recovery345070
-Node: Devices and host permissions351756
-Node: Resource reports354113
-Node: Configuration and environment356453
-Node: Files368728
-Node: Exit status379638
-Node: Examples381046
-Node: Troubleshooting383214
-Node: Installation and manuals395881
-Node: Authors and license406465
-Node: See also407072
+Node: Options237576
+Node: Lifecycle and persistence337003
+Node: Distribution images339422
+Node: Sessions and recovery345078
+Node: Devices and host permissions351764
+Node: Resource reports354121
+Node: Configuration and environment356461
+Node: Files368736
+Node: Exit status379646
+Node: Examples381054
+Node: Troubleshooting383222
+Node: Installation and manuals395889
+Node: Authors and license406473
+Node: See also407080
 
 End Tag Table
 

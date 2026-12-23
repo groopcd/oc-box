@@ -616,6 +616,20 @@ class Orchestrator:
                 ):
                     self._noted.append((now, (step, cause)))
 
+    def _engine_journal(self):
+        """``on_notes`` for one engine: nothing once a stop has been asked for,
+        because stopping the workspace ends engines."""
+        try:
+            baseline = self._host.stop_baseline()
+        except FactoryError:
+            baseline = None
+
+        def journal(notes):
+            if baseline is None or self._host.stop_unchanged(baseline):
+                self._journal_failures(notes)
+
+        return journal
+
     def _engine(self, run_id, mode, *, on_event=None, on_exit=None):
         """Start an engine and hand it the workspace server to read."""
         if self._payload is None:
@@ -625,9 +639,12 @@ class Orchestrator:
             port, password = self._host.server(connection)
             command = self._host.engine_command(connection, script)
             link = factory_orch_host.EngineLink(
-                command, data, on_event=on_event, on_exit=on_exit
+                command,
+                data,
+                on_event=on_event,
+                on_exit=on_exit,
+                on_notes=self._engine_journal(),
             )
-            link.on_notes = self._journal_failures
         try:
             info = link.call(
                 "init",

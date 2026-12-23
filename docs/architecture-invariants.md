@@ -366,6 +366,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Never discard the cause of a failed launch or server: `factory_sandbox.note`
     keeps a step and an errno, signal or exception name, which the engine sends
     to the host journal. Fixed user-facing codes and messages do not change.
+    The coordinator adds one for an engine that dies or stops answering, unless a
+    workspace stop was asked for.
   - The private copy holds only what is reachable from the pinned commit. Do not
     use a local clone: it copies staged and stashed content.
   - The only ways out are coordinator sockets (model relay, note tool, approved

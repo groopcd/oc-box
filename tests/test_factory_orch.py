@@ -93,8 +93,10 @@ class Engines:
         self.override = {}
         self.plan = plan()
 
-    def __call__(self, command, data, *, on_event=None, on_exit=None):
-        return Link(self, on_event, on_exit)
+    def __call__(self, command, data, *, on_event=None, on_exit=None, on_notes=None):
+        link = Link(self, on_event, on_exit)
+        link.on_notes = on_notes
+        return link
 
     def handle(self, link, op, args):
         with self.lock:
@@ -467,6 +469,29 @@ class FailureJournalTests(OrchestratorCase):
                 (when - 3600, kept) for when, kept in self.orchestrator._noted
             )
             self.assertEqual(journaled("exec ENOENT"), 31)
+
+    def test_each_engine_is_wired_to_the_journal(self):
+        state = str(self.root / "journal")
+        with patch.dict(os.environ, {"OC_BOX_STATE_HOME": state}):
+            link, _ = self.orchestrator._engine("models", "tool")
+            link.on_notes(["engine SIGKILL"])
+            records = activity_log.read_events(state)
+        self.assertEqual(
+            [(r["workspace"], r["step"], r["cause"]) for r in records],
+            [(WORKSPACE, "engine", "SIGKILL")],
+        )
+
+    def test_engines_ended_by_a_requested_stop_are_not_failures(self):
+        state = str(self.root / "journal")
+        with patch.dict(os.environ, {"OC_BOX_STATE_HOME": state}):
+            journal = self.orchestrator._engine_journal()
+            journal(["engine SIGKILL"])
+            self.host.stop_token = "stop asked"  # ``oc-box stop`` asks first
+            journal(["engine exit"])
+            records = activity_log.read_events(state)
+        self.assertEqual(
+            [(r["step"], r["cause"]) for r in records], [("engine", "SIGKILL")]
+        )
 
 
 class RunTests(OrchestratorCase):
@@ -1920,6 +1945,54 @@ class HostTests(unittest.TestCase):
         link.on_notes = notes.append
         self.assertEqual(link.call("ping"), {})
         self.assertEqual(notes, [["walk ENOENT"]])
+
+    def engine(self, then, notes):
+        """A stand-in engine that says it is ready, reads one request, then ``then``."""
+        script = (
+            "import json, os, signal, sys, time\n"
+            "sys.stdin.readline()\n"
+            "print(json.dumps({'event': 'ready'}), flush=True)\n"
+            "line = sys.stdin.readline()\n" + then
+        )
+        return factory_orch_host.EngineLink(
+            [sys.executable, "-c", script], b"{}", on_notes=notes.extend
+        )
+
+    def test_an_engine_that_dies_or_hangs_leaves_one_note(self):
+        for then, cause in (
+            ("os.kill(os.getpid(), signal.SIGKILL)", "SIGKILL"),
+            ("sys.exit(137)", "SIGKILL"),  # as ``podman exec`` reports it
+            ("sys.exit(1)", "exit"),
+            ("sys.exit(0)", "closed"),
+            ("print('not json', flush=True)", "invalid"),
+            ("time.sleep(5)", "timeout"),
+        ):
+            with self.subTest(cause=cause, then=then):
+                notes = []
+                link = self.engine(then, notes)
+                with self.assertRaises(factory_orch_host.EngineFailure):
+                    link.call("ping", timeout=1 if "sleep" in then else 30)
+                if "sleep" in then:
+                    self.assertEqual(notes, ["engine timeout"])
+                    link.close(wait=1)  # ending it ourselves adds nothing
+                else:
+                    link.close(wait=10)
+                self.assertEqual(notes, [f"engine {cause}"])
+
+    def test_an_engine_that_was_asked_to_end_leaves_no_note(self):
+        notes = []
+        self.engine("sys.exit(0 if not line else 1)", notes).close(wait=10)
+        self.assertEqual(notes, [])
+
+    def test_an_engine_that_dies_while_starting_leaves_a_note(self):
+        notes = []
+        with self.assertRaises(factory_orch_host.EngineFailure):
+            factory_orch_host.EngineLink(
+                [sys.executable, "-c", "import os; os.kill(os.getpid(), 9)"],
+                b"{}",
+                on_notes=notes.extend,
+            )
+        self.assertEqual(notes, ["engine SIGKILL"])
 
     def test_the_engine_command_is_the_private_workspace_exec(self):
         secret = "synthetic-password-" + "x" * 20
