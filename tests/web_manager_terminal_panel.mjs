@@ -431,7 +431,7 @@ test("one explicit host review request with no target or approval fields and hon
   f.click(request);
   assert.deepEqual(f.kinds(), ["requestAttach"]);
   assert.deepEqual(f.calls[0].args, []);
-  assert.match(f.notices()[0], /independent approval on the host/);
+  assert.match(f.notices()[0], /terminal attachment from the host/);
   f.report(status("new"));
   assert.match(f.notices()[0], /no local client has spawned/);
   f.report(status("opening"));
