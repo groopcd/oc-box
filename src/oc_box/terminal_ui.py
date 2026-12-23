@@ -79,6 +79,17 @@ _FACTORY_OPEN_SECONDS = 600.0
 _FACTORY_OPEN_COOLDOWN = 2.0
 _FACTORY_LINE_LIMIT = 1024
 _FACTORY_IO_SLICE = 0.05
+_FACTORY_REFRESH_SECONDS = 2.0
+# What a paging prompt gets back for PageUp and PageDown. Typed text can never
+# hold an escape, so neither can be mistaken for an answer.
+FACTORY_PAGE_UP = b"\x1b[5~\n"
+FACTORY_PAGE_DOWN = b"\x1b[6~\n"
+# Cursor and editing keys, plain or with modifiers: the line editor has no
+# cursor to move, so they are ignored rather than spoiling the line.
+_FACTORY_KEY = re.compile(
+    rb"\x1b(?:\[(?:[0-9;]*[ABCDFH]|[1-8](?:;[0-9]+)?~)|O[ABCDFH])"
+)
+_FACTORY_KEY_START = re.compile(rb"\x1b(?:\[[0-9;]*|O)?")
 # The app redraws from its own screen model, so a menu painted over it stays
 # until the app sees a size change. Give a proxied resize time to arrive.
 _FACTORY_REPAINT_SECONDS = 0.5
@@ -304,6 +315,24 @@ class _FactoryTerminal:
         termios.tcflush(self._input, termios.TCIFLUSH)
         self._prompt_armed = True
 
+    def _quiet(self, seconds, deadline, cancelled):
+        """True once ``seconds`` pass without input, before the handoff ends."""
+        until = time.monotonic() + seconds
+        while not self.cancelled() and not cancelled():
+            now = time.monotonic()
+            if now >= min(deadline, self._deadline):
+                break
+            wait = max(0, min(until - now, _FACTORY_IO_SLICE))
+            if select.select([self._input], [], [], wait)[0]:
+                break
+            if time.monotonic() >= until:
+                return True
+        return False
+
+    def clear(self, *, deadline):
+        """Draw again from the top of the screen instead of below the old copy."""
+        self._send(b"\x1b[H\x1b[J", deadline)
+
     def _ready(self, deadline, cancelled, *, reading):
         while not self.cancelled() and not cancelled():
             remaining = min(deadline, self._deadline) - time.monotonic()
@@ -341,14 +370,21 @@ class _FactoryTerminal:
                 raise OSError("Factory host terminal is unavailable.")
             data = data[count:]
 
-    def line(self, *, deadline, cancelled, prompt=None, echo=False):
+    def line(
+        self, *, deadline, cancelled, prompt=None, echo=False, idle=None, paging=False
+    ):
         """Read one UTF-8 line, including a normalized newline.
 
         A caller may supply the prompt here to flush typeahead immediately
         before displaying it. Callers writing their own prompt must flush
         immediately before that write. Only printable characters are echoed,
         and only on request. Invalid lines are drained, never split into
-        further answers.
+        further answers. Cursor keys are ignored; with ``paging``, PageUp or
+        PageDown on an empty line returns at once as that key.
+
+        ``idle`` is called about every two seconds while nothing is typed or
+        waiting, so a caller can draw its screen and prompt again. Typeahead is
+        flushed only before the first prompt.
         """
         if prompt is not None:
             self.discard_typeahead()
@@ -357,9 +393,16 @@ class _FactoryTerminal:
             return None
         self._prompt_armed = False
         answer = bytearray()
+        key = bytearray()  # an escape sequence that may still become a key
         invalid = False
         shown = codecs.getincrementaldecoder("utf-8")("replace")
-        while self._ready(deadline, cancelled, reading=True):
+        while True:
+            if idle is not None and not (answer or key or invalid):
+                if self._quiet(_FACTORY_REFRESH_SECONDS, deadline, cancelled):
+                    idle()
+                    continue
+            if not self._ready(deadline, cancelled, reading=True):
+                break
             try:
                 chunk = os.read(self._input, _FACTORY_LINE_LIMIT + 1)
             except BlockingIOError:
@@ -368,6 +411,23 @@ class _FactoryTerminal:
                 self._active = False
                 return None
             for value in chunk:
+                if key:
+                    candidate = bytes(key) + bytes((value,))
+                    if _FACTORY_KEY.fullmatch(candidate):
+                        key.clear()
+                        page = candidate + b"\n"
+                        if (
+                            paging
+                            and not (answer or invalid)
+                            and page in (FACTORY_PAGE_UP, FACTORY_PAGE_DOWN)
+                        ):
+                            return page
+                        continue
+                    if len(candidate) <= 16 and _FACTORY_KEY_START.fullmatch(candidate):
+                        key.append(value)
+                        continue
+                    key.clear()
+                    invalid = True  # any other control sequence
                 if value in (3, 4):  # Ctrl-C / Ctrl-D in the relay's raw mode.
                     self._active = False
                     return None
@@ -391,6 +451,9 @@ class _FactoryTerminal:
                         else None
                     )
                 if invalid:
+                    continue
+                if value == 27:
+                    key.append(value)
                     continue
                 if value in (8, 127):
                     removed = bytearray()

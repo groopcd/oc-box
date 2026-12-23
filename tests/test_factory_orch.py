@@ -910,6 +910,18 @@ class RunTests(OrchestratorCase):
             [(m["model"], m["supported"]) for m in models],
             [("x/m", True), ("x/m#high", True), ("x/o", False)],
         )
+        one = self.call("orch_models", model="x/m")["models"]
+        self.assertEqual([m["model"] for m in one], ["x/m", "x/m#high"])
+        self.assertEqual(self.call("orch_models", model="x/none")["models"], [])
+        # A listing too long for variants still gives them for one model.
+        catalog = [
+            {"model": f"x/{n}", "label": "M", "supported": True, "variants": ["a", "b"]}
+            for n in range(protocol.MODELS // 2)
+        ]
+        self.assertFalse(
+            [m for m in factory_orch._compose(catalog) if "#" in m["model"]]
+        )
+        self.assertEqual(len(factory_orch._compose(catalog[:1])), 3)
         for model in ("x/o", "x/none", "x/m#low"):
             with self.assertRaises(factory_client.FactoryError) as raised:
                 self.start(builder_model=model)

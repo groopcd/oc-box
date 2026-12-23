@@ -489,11 +489,12 @@ _REQUESTS = {
 
 
 def valid_request(action, payload):
-    return (
-        isinstance(action, str)
-        and action in _REQUESTS
-        and _object(_REQUESTS[action])(payload)
-    )
+    if not isinstance(action, str) or action not in _REQUESTS:
+        return False
+    fields = _REQUESTS[action]
+    if action == "orch_models" and type(payload) is dict and "model" in payload:
+        fields = {"model": _match(MODEL)}  # one model's entries, variants included
+    return _object(fields)(payload)
 
 
 # Fields a snapshot row and a full run view share.

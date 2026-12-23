@@ -1413,6 +1413,37 @@ class WorkspacePreferenceCliTests(_WorkspaceFixture):
                 ):
                     preferences.read(self.path, WORKSPACE)
 
+    def test_factory_menu_defaults_on_and_is_saved_only_as_a_boolean(self):
+        box = self.box()
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIn(
+                "Factory menu preference: enabled (default).", self.invoke(box)
+            )
+            self.assertIn(
+                "Saved Factory menu preference: disabled.",
+                self.invoke(box, "--factory", "off"),
+            )
+            self.assertIs(preferences.read(self.path, WORKSPACE)["factory"], False)
+            self.assertIn(
+                "Factory menu preference: disabled (saved).", self.invoke(box)
+            )
+            self.assertRegex(
+                self.invoke(box, "--table"), r"Factory menu[^\n]*disabled[^\n]*saved"
+            )
+            saved = json.loads(self.invoke(box, "--factory", "on", "--json"))
+            self.assertIs(saved["factory"], True)
+        for invalid in (None, 0, 1, "on"):
+            with self.subTest(stored=invalid):
+                self.seed(
+                    {
+                        "version": 1,
+                        "workspace": WORKSPACE,
+                        "host_drop": True,
+                        "factory": invalid,
+                    }
+                )
+                self.refuse(preferences.read, self.path, WORKSPACE)
+
     def test_live_history_sync_defaults_on_validates_type_and_saves_without_tty(self):
         box = self.box()
         original = self.path.read_bytes()

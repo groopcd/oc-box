@@ -88,6 +88,10 @@ class ProtocolTests(unittest.TestCase):
                     )
         for action in ("orch_other", "snapshot", None, ["orch_run"]):
             self.assertFalse(protocol.valid_request(action, {}))
+        # One model's entries may be asked for, so that none of its variants drop.
+        self.assertTrue(protocol.valid_request("orch_models", {"model": "x/m"}))
+        for payload in ({"model": "m"}, {"model": "x/m", "extra": 1}, {"other": 1}):
+            self.assertFalse(protocol.valid_request("orch_models", payload))
 
     def test_request_values_are_bounded_and_printable(self):
         start = {**START, "request_key": request_key("2" * 32)}

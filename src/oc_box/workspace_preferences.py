@@ -36,6 +36,7 @@ DEFAULT_HOST_CLIPBOARD_SYMLINKS = True
 DEFAULT_LIVE_HISTORY_SYNC = True
 DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR = True
 DEFAULT_FEATURES_SIDEBAR = True
+DEFAULT_FACTORY = True
 DEFAULT_STARTUP_LOGO = "graphics"
 STARTUP_LOGOS = ("ascii", "graphics")
 ADDON_DEFAULTS = {"activity-timeline": False, "inline-timestamps": False}
@@ -72,6 +73,7 @@ INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
     "Live history sync sidebar preference must be a boolean."
 )
 INVALID_FEATURES_SIDEBAR = "Features sidebar preference must be a boolean."
+INVALID_FACTORY = "Factory menu preference must be a boolean."
 INVALID_ADDON = "A known add-on and a boolean setting are required."
 INVALID_STARTUP_LOGO = "Startup logo preference must be ascii or graphics."
 INVALID_WEB = "Web Studio preferences are invalid or out of bounds."
@@ -444,6 +446,7 @@ def _preferences(directory):
                 "live_history_sync",
                 "live_history_sync_sidebar",
                 "features_sidebar",
+                "factory",
             )
         )
     ):
@@ -859,6 +862,7 @@ def set_preferences(
     live_history_sync=None,
     live_history_sync_sidebar=None,
     features_sidebar=None,
+    factory=None,
     startup_logo=None,
     addon=None,
     web=None,
@@ -882,6 +886,7 @@ def set_preferences(
             features_sidebar,
             INVALID_FEATURES_SIDEBAR,
         ),
+        ("factory", factory, INVALID_FACTORY),
     ):
         if value is not None:
             if type(value) is not bool:
@@ -997,6 +1002,12 @@ def parser():
         metavar="on|off",
         help="save whether future native V2 TUI clients show active oc-box features in the right sidebar (default: on)",
     )
+    result.add_argument(
+        "--factory",
+        choices=("on", "off"),
+        metavar="on|off",
+        help="save whether future launches that start the workspace offer the /factory menu (default: on; --factory and --no-factory override it for one launch)",
+    )
     output = result.add_mutually_exclusive_group()
     output.add_argument(
         "--json", action="store_true", help="emit machine-readable preference status"
@@ -1065,6 +1076,11 @@ def _table(value, source, changed):
                 if value.get("features_sidebar", DEFAULT_FEATURES_SIDEBAR)
                 else "disabled",
                 "saved" if "features_sidebar" in value else "default",
+            ),
+            (
+                "Factory menu",
+                "enabled" if value.get("factory", DEFAULT_FACTORY) else "disabled",
+                "saved" if "factory" in value else "default",
             ),
             (
                 "Startup logo",
@@ -1179,6 +1195,7 @@ def cli(box, args):
                 "live_history_sync",
                 "live_history_sync_sidebar",
                 "features_sidebar",
+                "factory",
             )
             if getattr(args, name) is not None
         }
@@ -1210,6 +1227,7 @@ def cli(box, args):
                 "live_history_sync",
                 "live_history_sync_sidebar",
                 "features_sidebar",
+                "factory",
                 "startup_logo",
             )
             if name in value
@@ -1231,6 +1249,7 @@ def cli(box, args):
             ("live_history_sync", "live history sync"),
             ("live_history_sync_sidebar", "live history sync sidebar"),
             ("features_sidebar", "features sidebar"),
+            ("factory", "Factory menu"),
         ):
             if name in updates:
                 print(
@@ -1256,6 +1275,8 @@ def cli(box, args):
             )
         if "features_sidebar" in updates:
             print("The features sidebar changes on the next native V2 TUI launch.")
+        if "factory" in updates:
+            print("The /factory menu changes on the next launch that starts the workspace.")
     else:
         print(
             "Host drop preference: "
@@ -1283,6 +1304,7 @@ def cli(box, args):
                 "Features sidebar",
                 DEFAULT_FEATURES_SIDEBAR,
             ),
+            ("factory", "Factory menu", DEFAULT_FACTORY),
         ):
             print(
                 label

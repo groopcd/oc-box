@@ -1581,6 +1581,7 @@ class AttachedStudioOwner:
                 prefs.get("live_history_sync_sidebar", True)
             ),
             "features_sidebar": bool(prefs.get("features_sidebar", True)),
+            "factory": bool(prefs.get("factory", True)),
             "startup_logo": str(prefs.get("startup_logo") or "graphics"),
             "activity_timeline": bool(addons.get("activity-timeline", False)),
             "inline_timestamps": bool(addons.get("inline-timestamps", False)),
@@ -1743,6 +1744,7 @@ class AttachedStudioOwner:
                     "live_history_sync",
                     "live_history_sync_sidebar",
                     "features_sidebar",
+                    "factory",
                 ):
                     if key in data and data[key] is not None:
                         if type(data[key]) is not bool:

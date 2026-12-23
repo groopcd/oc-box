@@ -63,6 +63,22 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             box.main(["web", "--factory"])
         self.assertEqual(result.exception.code, 2)
 
+    def test_no_factory_applies_only_to_start_and_excludes_factory(self):
+        for arguments in (["reset", "--no-factory"], ["terminal", "--no-factory"]):
+            with (
+                self.subTest(arguments=arguments),
+                patch.object(box, "find_workspace") as find,
+                self.assertRaisesRegex(box.BoxError, "applies only to start"),
+            ):
+                box.main(arguments)
+            find.assert_not_called()
+        self.assertIsNone(box.parser().parse_args(["start"]).factory)
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            box.parser().parse_args(["start", "--factory", "--no-factory"])
+
     def test_tty_background_group_cannot_start_factory(self):
         with (
             patch("sys.stdin.isatty", return_value=True),
@@ -135,22 +151,36 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             service.CONNECTION.reset(token)
 
     def test_owner_launch_factory_lifetime_and_private_client_environment(self):
-        for outcome in (
-            "ordinary",
-            "success",
-            "start-error",
-            "wait-error",
-            "v1",
-            "unbound",
+        offered = ["publish", "start", "relay", "close", "wait", "history"]
+        without = ["publish", "relay", "wait", "history"]
+        for outcome, events in (
+            ("success", offered),
+            ("start-error", ["publish", "start", "close", "wait"]),
+            ("wait-error", ["publish", "start", "relay", "close", "wait"]),
+            ("v1", []),
+            ("unbound", ["publish", "wait"]),
+            # Without the flag the menu is offered where it can work, and a
+            # launch where it cannot, or where it fails, goes on without it.
+            ("default", offered),
+            ("default-close-error", offered),
+            ("default-start-error", ["publish", "start", "relay", "wait", "history"]),
+            ("default-unbound", without),
+            ("default-background", without),
+            ("default-supervised", without),
+            ("default-in-container", without),
+            ("default-unreadable-choice", without),
+            ("saved-off", without),
+            ("no-factory", without),
+            ("saved-off-asked-for", offered),
         ):
             with self.subTest(outcome=outcome):
-                self.exercise_owner_launch(outcome)
+                self.assertEqual(self.exercise_owner_launch(outcome), events)
 
     def exercise_owner_launch(self, outcome):
         events = []
         with patch.object(service, "socket_path", return_value=self.path):
             owner = service.Owner(box, self.path, self.data)
-        owner.bound = outcome != "unbound"
+        owner.bound = not outcome.endswith("unbound")
         owner.listener = object()
         owner.child = Mock()
         owner.child.poll.return_value = None
@@ -171,14 +201,35 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
         def start_menu():
             self.assertTrue(owner.ready)
             events.append("start")
-            if outcome == "start-error":
+            if outcome.endswith("start-error"):
                 raise OSError("private synthetic error")
 
-        menu = SimpleNamespace(
-            start=start_menu,
-            open=Mock(),
-            close=lambda: events.append("close"),
+        def close_menu():
+            events.append("close")
+            if outcome == "default-close-error":
+                raise TypeError("private synthetic error")
+
+        menu = SimpleNamespace(start=start_menu, open=Mock(), close=close_menu)
+        saved = {"factory": False} if outcome.startswith("saved-off") else {}
+        unreadable = (
+            box.BoxError("private synthetic error")
+            if outcome == "default-unreadable-choice"
+            else None
         )
+        flags = {
+            "success": ["--factory"],
+            "start-error": ["--factory"],
+            "wait-error": ["--factory"],
+            "v1": ["--factory"],
+            "unbound": ["--factory"],
+            "saved-off-asked-for": ["--factory"],
+            "no-factory": ["--no-factory"],
+        }.get(outcome, [])
+        offered = outcome in (
+            "success",
+            "wait-error",
+            "saved-off-asked-for",
+        ) or outcome in ("default", "default-close-error")
         owner.publish = publish_session
         owner.wait_clients = wait_until_clients_exit
         constructor = Mock(return_value=menu)
@@ -191,17 +242,15 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             self.assertNotIn("OPENAI_API_KEY", options["env"])
             self.assertNotIn("OC_BOX_FACTORY_TUI", options["env"])
             self.assertNotIn(self.connection["password"], " ".join(command))
-            if outcome == "ordinary":
-                self.assertNotIn("OC_BOX_FACTORY_TUI", marker)
-                self.assertNotIn("factory_open", options)
-            else:
+            if offered:
                 self.assertEqual(marker["OC_BOX_FACTORY_TUI"], "1")
                 self.assertIs(options["factory_open"], menu.open)
+            else:
+                self.assertNotIn("OC_BOX_FACTORY_TUI", marker)
+                self.assertNotIn("factory_open", options)
             return 0
 
-        args = box.parser().parse_args(
-            ["start", *([] if outcome == "ordinary" else ["--factory"])]
-        )
+        args = box.parser().parse_args(["start", *flags])
         version = "1.19.5" if outcome == "v1" else self.data["opencode_version"]
         token = service.CONNECTION.set(self.connection)
         try:
@@ -218,7 +267,27 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()),
                 patch("sys.stdin.isatty", return_value=True),
                 patch("sys.stdout.isatty", return_value=True),
-                patch.object(box, "_factory_foreground", return_value=True),
+                patch.object(
+                    box,
+                    "_factory_foreground",
+                    return_value=outcome != "default-background",
+                ),
+                patch.object(
+                    box,
+                    "_inside_container",
+                    return_value=outcome == "default-in-container",
+                ),
+                patch.object(
+                    box.runtime_safeguard,
+                    "studio_supervised",
+                    return_value=outcome == "default-supervised",
+                ),
+                patch.object(
+                    box,
+                    "workspace_ui_preferences",
+                    return_value=saved,
+                    side_effect=unreadable,
+                ),
                 patch.object(box, "effective_live_history_sync", return_value=False),
                 patch.object(box, "effective_host_file_open", return_value=False),
                 patch.object(
@@ -260,16 +329,8 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
         finally:
             service.CONNECTION.reset(token)
 
-        expected = {
-            "ordinary": ["publish", "relay", "wait", "history"],
-            "success": ["publish", "start", "relay", "close", "wait", "history"],
-            "start-error": ["publish", "start", "close", "wait"],
-            "wait-error": ["publish", "start", "relay", "close", "wait"],
-            "v1": [],
-            "unbound": ["publish", "wait"],
-        }
-        self.assertEqual(events, expected[outcome])
         if "start" in events:
             constructor.assert_called_once_with(box, self.path, self.data, owner)
         else:
             constructor.assert_not_called()
+        return events

@@ -1703,7 +1703,7 @@ class Orchestrator:
             return {"entries": list(entries), "next": after}
 
     # ---- models -------------------------------------------------------------------
-    def _orch_models(self):
+    def _orch_models(self, model=None):
         with self.lock:
             now = time.monotonic()
             stale = self._catalog is None or now - self._catalog_at > 60
@@ -1715,7 +1715,10 @@ class Orchestrator:
                 state = "ready"
             else:
                 state = "loading" if self._catalog_loading else "failed"
-            models = _compose(self._catalog or [])
+            catalog = self._catalog or []
+            if model is not None:
+                catalog = [item for item in catalog if item["model"] == model]
+            models = _compose(catalog)
         return protocol.fit_models({"state": state, "models": models})
 
     def _load_catalog(self):

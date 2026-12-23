@@ -23,7 +23,17 @@ except ImportError:
 
 def challenge(prompt):
     """Type the code the menu asks for."""
-    return re.search(r"Type ((?:START|APPLY) [0-9a-f]{6})", prompt)[1]
+    return re.search(r"Type ((?:START|APPLY|DISCARD) [0-9a-f]{6})", prompt)[1]
+
+
+class Idle:
+    """Time passing with nothing typed, after ``change`` happened elsewhere."""
+
+    def __init__(self, change=lambda: None):
+        self.change = change
+
+
+CLEAR = "<clear>"
 
 
 class _MenuCase(unittest.TestCase):
@@ -45,9 +55,15 @@ class _MenuCase(unittest.TestCase):
 
     def menu(self, *replies, checked=lambda: True, size=(80, 24)):
         replies, self.shown, self.prompts = list(replies), [], []
+        self.watched = []  # prompts whose screen may be drawn again
 
-        def ask(prompt):
+        def ask(prompt, **options):
             self.prompts.append(prompt)
+            if "idle" in options:
+                self.watched.append(prompt)
+            while replies and isinstance(replies[0], Idle):
+                replies.pop(0).change()
+                options["idle"]()
             if not replies:
                 return None  # the handoff ended
             reply = replies.pop(0)
@@ -62,6 +78,7 @@ class _MenuCase(unittest.TestCase):
             checked=checked,
             pick_models=legacy._pick_models,
             size=lambda: size,
+            clear=lambda: self.shown.append(CLEAR),
         )
         self.assertEqual(replies, [], "unused replies")
         self.text = "".join(self.shown) + "".join(self.prompts)
@@ -72,7 +89,8 @@ class OrchestratorMenuTests(_MenuCase):
     def test_status_is_grouped_and_browsing_changes_nothing(self):
         with self.fake() as fake:
             with patch.object(fake, "_orch_models") as catalog:
-                self.assertIsNone(self.menu("1", "u", "", ""))
+                self.assertIsNone(self.menu("1", "", ""))
+            self.assertNotIn("[u]", self.text)
             catalog.assert_not_called()
             for expected in (
                 "2 need you",
@@ -148,7 +166,7 @@ class OrchestratorMenuTests(_MenuCase):
 
             shown, typed = [], ["1", "q", "1"]
 
-            def ask(prompt):
+            def ask(prompt, **options):
                 if "More (" in prompt:
                     return ""
                 if "Leave it waiting" in prompt:
@@ -186,23 +204,20 @@ class OrchestratorMenuTests(_MenuCase):
             self.menu("1", "q", "1", "run", "", "")
             self.assertIn("nothing was allowed", self.text)
 
-    def test_a_run_loading_its_results_is_waited_for(self):
+    def test_a_run_loading_its_results_updates_by_itself(self):
         with self.fake("ready") as fake:
             run = fake._runs[-1]
             result, run.view["result"] = run.view["result"], None
             fake._touch(run)
-            with patch.object(factory_terminal_orch.time, "sleep"):
-                self.menu("1", "", "")
-            self.assertIn("The saved results are still loading.", self.text)
-            self.assertNotIn("[a] Apply", self.text)
 
-            def loaded(seconds):
+            def loaded():
                 run.view["result"] = result
+                fake._touch(run)
 
-            with patch.object(factory_terminal_orch.time, "sleep", loaded):
-                self.menu("1", "", "")
-            self.assertIn("Loading the saved results", self.text)
-            self.assertIn("[a] Apply", self.text)
+            self.menu("1", Idle(loaded), "", "")
+            self.assertIn("The saved results are still loading.", self.text)
+            self.assertNotIn("[a] Apply", self.prompts[1])
+            self.assertIn("[a] Apply", "".join(self.shown))
 
     def test_a_refusal_while_loading_is_asked_again(self):
         with self.fake("ready") as fake:
@@ -249,7 +264,7 @@ class OrchestratorMenuTests(_MenuCase):
             self.assertEqual(fake._runs[-1].diff[protocol.PAGE_BYTES - 1], "\n")
             shown, typed = [], ["1", "d"]
 
-            def ask(prompt):
+            def ask(prompt, **options):
                 if prompt.startswith("Lines "):
                     return ""
                 return typed.pop(0) if typed else None
@@ -285,7 +300,8 @@ class OrchestratorMenuTests(_MenuCase):
             fake._runs[-1].diff = "".join(
                 f"diff --git a/{name}.py b/{name}.py\n{body}" for name in "abc"
             )
-            keys = ("n", "n", "e", "b", "", "q")
+            up, down = factory_terminal_orch.PAGE_UP, factory_terminal_orch.PAGE_DOWN
+            keys = ("n", "n", "e", up, down, "q")
             self.menu("1", "d", *keys, "", "", size=(80, 24))
             pages = [p.split()[1] for p in self.prompts if p.startswith("Lines ")]
             self.assertEqual(
@@ -325,7 +341,7 @@ class OrchestratorMenuTests(_MenuCase):
             with self.subTest(applies=applies), self.fake("ready") as fake:
                 run_id = fake.run_ids[0]
 
-                def pause(_, fake=fake, applies=applies):
+                def outcome(fake=fake, applies=applies):
                     if applies:
                         fake._runs[-1].view["state"] = "applied"
                         fake._touch(fake._runs[-1])
@@ -333,9 +349,10 @@ class OrchestratorMenuTests(_MenuCase):
                 def code(prompt):
                     return re.search(r"APPLY \w+", prompt)[0]
 
-                with patch.object(factory_terminal_orch.time, "sleep", pause):
-                    self.menu("1", "a", "yes", "yes", code, "", "", size=(80, 200))
-                after = self.text.split("Apply requested.")[1]
+                self.menu(
+                    "1", "a", "yes", "yes", code, Idle(outcome), "", "", size=(80, 200)
+                )
+                after = self.text.split("Apply requested.", 1)[1]
                 self.assertNotIn("unchanged until you apply", after)
                 self.assertNotIn("Stop run", after)
                 expected = "Applied to your" if applies else "Wait for the outcome"
@@ -414,7 +431,7 @@ class OrchestratorMenuTests(_MenuCase):
         with self.fake("ready") as fake:
             run_id = fake.run_ids[0]
             self.menu(
-                "1", "v", "d",
+                "1", "v", "", "d", "",
                 "a", "no",
                 "a", "yes", "yes", "apply",
                 "a", "yes", "yes", challenge,
@@ -530,6 +547,223 @@ class OrchestratorMenuTests(_MenuCase):
             self.assertEqual(fake.calls, [])
 
 
+class AutoRefreshTests(_MenuCase):
+    def test_the_list_is_drawn_again_only_when_it_changes(self):
+        with self.fake() as fake:
+            run = fake._runs[-1]
+
+            def rename():
+                run.view["title"] = "Renamed goal"
+                fake._touch(run)
+
+            self.menu(Idle(), Idle(), Idle(rename), Idle(), "")
+            self.assertEqual(self.shown.count(CLEAR), 2)
+            drawn = "".join(self.shown).split(CLEAR)
+            self.assertNotIn("Renamed goal", drawn[1])
+            self.assertIn("Renamed goal", drawn[2])
+            self.assertIn("[n] New goal", drawn[2])
+            self.assertIn("Updates by itself", drawn[2])
+
+    def test_a_question_that_arrives_can_be_answered(self):
+        with self.fake() as fake:
+            run = fake._runs[-1]
+            requests, run.view["requests"] = run.view["requests"], []
+            first = requests[0]["id"]
+            fake._touch(run)
+
+            def question():
+                run.view["requests"] = requests
+                fake._touch(run)
+
+            # By ID: without its questions the run is listed elsewhere.
+            self.menu(run.view["id"], Idle(question), "q", "1", "y", "", "")
+            self.assertNotIn("Answer a question", self.watched[1])
+            ((action, payload),) = fake.calls
+            self.assertEqual(action, "orch_answer")
+            self.assertEqual(payload["request_id"], first)
+
+    def test_a_choice_acts_on_what_was_read_last(self):
+        with self.fake("plan") as fake:
+            run_id, run = fake.run_ids[0], fake._runs[-1]
+
+            def revise():
+                run.view["plan"].update(revision=2, summary="Revised summary")
+                fake._touch(run)
+
+            # The run's screen reads alike, so it is not drawn again.
+            self.menu("1", Idle(revise), "p", "yes", "", "", size=(80, 200))
+            self.assertIn("Revised summary", self.text)
+            self.assertEqual(
+                fake.calls, [("orch_approve", {"run_id": run_id, "plan_revision": 2})]
+            )
+
+    def test_an_outcome_stays_on_the_screen_when_it_is_drawn_again(self):
+        with self.fake() as fake:
+            run = fake._runs[-1]
+
+            def rename():
+                run.view["title"] = "Renamed goal"
+                fake._touch(run)
+
+            self.menu("zz", Idle(rename), "1", "", "")
+            drawn = "".join(self.shown).split(CLEAR)
+            self.assertIn("That is not a menu choice.", drawn[2])
+            self.assertIn("That is not a menu choice.", drawn[3])
+            self.assertIn("Renamed goal", drawn[3])
+            self.assertNotIn("That is not a menu choice.", drawn[-1])
+
+    def test_only_the_list_and_a_run_are_ever_drawn_again(self):
+        with self.fake("ready") as fake:
+            self.menu(
+                "1",
+                "a", "yes", "yes", "wrong code",
+                "x", "wrong code",
+                "v", "",
+                "",
+                "n", "A goal", "1", "", "", "", "", "wrong code",
+                "",
+                size=(80, 200),
+            )  # fmt: skip
+            self.assertEqual(fake.calls, [])
+            self.assertTrue(self.watched)
+            for prompt in self.watched:
+                self.assertTrue(
+                    prompt.startswith("[n] New goal") or "Back to runs" in prompt,
+                    prompt,
+                )
+            consent = [p for p in self.prompts if "Type " in p]
+            self.assertEqual(len(consent), 5)
+            self.assertFalse(set(consent) & set(self.watched))
+
+
+class PageKeyTests(_MenuCase):
+    def test_page_keys_read_a_question_on_without_skipping_any(self):
+        up, down = factory_terminal_orch.PAGE_UP, factory_terminal_orch.PAGE_DOWN
+        with self.fake() as fake:
+            run = fake._runs[-1]
+            run.view["requests"] = run.view["requests"][:1]
+            command = "".join(f"echo step {number:02}\n" for number in range(40))
+            run.view["requests"][0]["resources"] = [command + "true"]
+            fake._touch(run)
+            shown, turns, typed = [], [], [run.view["id"], "q", "", ""]
+
+            def ask(prompt, **options):
+                if "More (" not in prompt:
+                    return typed.pop(0) if typed else None
+                self.assertTrue(options["paging"])
+                turns.append(prompt)
+                return up if len(turns) == 1 else down
+
+            factory_terminal_orch.menu(
+                self.box,
+                Path("workspace.json"),
+                {"id": WORKSPACE},
+                show=shown.append,
+                ask=ask,
+                checked=lambda: True,
+                pick_models=legacy._pick_models,
+                size=lambda: (80, 12),
+            )
+            # PageUp asked the same again; every line was shown once, in order.
+            self.assertEqual(turns[0], turns[1])
+            text = "".join(shown)
+            rows = [f"| echo step {n:02}\n" for n in range(40)]
+            self.assertEqual([text.count(row) for row in rows], [1] * 40)
+            self.assertEqual(fake.calls, [])
+
+
+class MenuModelTests(_MenuCase):
+    GOAL = ("n", "A goal")
+    REST = ("", "", "", "", "", "")
+
+    def start(self, *model):
+        with self.fake() as fake:
+            asked, listing = [], fake._orch_models
+
+            def orch_models(model=None):
+                asked.append(model)
+                return listing(model)
+
+            with patch.object(fake, "_orch_models", orch_models):
+                self.menu(*self.GOAL, *model, "", "", "", "", challenge, "", "")
+            ((action, payload),) = fake.calls
+            self.assertEqual(action, "orch_start")
+            return payload, asked
+
+    def test_a_model_is_chosen_and_then_its_variant(self):
+        payload, asked = self.start("2", "high")
+        self.assertEqual(payload["planner_model"], "example-b/sonnet#high")
+        self.assertEqual(asked, [None, "example-b/sonnet"])
+        self.assertIn("1. GPT-6.2 Sol", self.text)
+        self.assertIn("2. Claude Sonnet 5.5 — example-b/sonnet\n", self.text)
+        self.assertNotIn("3. ", self.text.split("Variant of")[0].split("models")[-1])
+
+    def test_a_coordinator_that_cannot_list_one_model_still_offers_variants(self):
+        with patch.object(
+            factory_terminal_orch.factory_client,
+            "orch",
+            self.refusing_one_model(factory_terminal_orch.factory_client.orch),
+        ):
+            payload, _ = self.start("2", "1")
+        self.assertEqual(payload["reviewer_model"], "example-b/sonnet#high")
+
+    def refusing_one_model(self, orch):
+        def call(workspace, action, payload=None, **options):
+            if action == "orch_models" and payload:
+                raise factory_terminal_orch.factory_client.FactoryError("invalid")
+            return orch(workspace, action, payload, **options)
+
+        return call
+
+
+class DiscardTests(_MenuCase):
+    def test_discard_needs_its_code(self):
+        with self.fake("ready") as fake:
+            run_id = fake.run_ids[0]
+            self.menu("1", "x", "DISCARD 000000", "x", challenge, "", "")
+            self.assertEqual(fake.calls, [("orch_discard", {"run_id": run_id})])
+            self.assertIn("Nothing was discarded.", self.text)
+            self.assertIn("Removed for good: its combined changes", self.text)
+            self.assertIn("\nYour checkout is not changed.\n", self.text)
+            self.assertIn("Discarded.", self.text)
+            self.assertEqual(self.text.count("[x] Discard"), 2)
+
+    def test_discard_is_offered_where_it_removes_something_safely(self):
+        for state, recoverable, offered in (
+            ("ready", False, True),
+            ("failed", False, True),
+            ("stopped", False, True),
+            ("ready", True, False),
+            ("uncertain", True, False),
+            ("applied", False, False),
+            ("discarded", False, False),
+            ("building", False, False),
+        ):
+            with self.subTest(state=state, recoverable=recoverable):
+                with self.fake("ready") as fake:
+                    fake._runs[-1].view["state"] = state
+                    fake._runs[-1].interrupted = recoverable
+                    fake._touch(fake._runs[-1])
+                    self.menu("1", "", "")
+                    self.assertEqual("[x] Discard" in self.text, offered)
+                    self.assertEqual(
+                        "offered once the apply is recovered" in self.text, recoverable
+                    )
+
+    def test_a_run_that_became_recoverable_meanwhile_is_kept(self):
+        with self.fake("ready") as fake:
+            run = fake._runs[-1]
+
+            def too_late(prompt):
+                run.interrupted = True  # an apply elsewhere did not finish
+                fake._touch(run)
+                return challenge(prompt)
+
+            self.menu("1", "x", too_late, "", "")
+            self.assertEqual(fake.calls, [])
+            self.assertIn("The run changed. Nothing was discarded.", self.text)
+
+
 class OwnerRoutingTests(unittest.TestCase):
     """``open_menu`` and the owner's close, over the fake's real socket."""
 
@@ -552,7 +786,7 @@ class OwnerRoutingTests(unittest.TestCase):
             def write(self, text, *, deadline):
                 written.append(text)
 
-            def line(self, *, deadline, cancelled, prompt=None, echo=False):
+            def line(self, *, deadline, cancelled, prompt=None, echo=False, **_):
                 written.append(prompt)
                 return (replies.pop(0) + "\n").encode()
 
@@ -592,7 +826,7 @@ class OwnerRoutingTests(unittest.TestCase):
             def write(self, text, *, deadline):
                 written.append(text)
 
-            def line(self, *, deadline, cancelled, prompt=None, echo=False):
+            def line(self, *, deadline, cancelled, prompt=None, echo=False, **_):
                 written.append(prompt)
                 return (replies.pop(0) + "\n").encode()
 
@@ -645,7 +879,7 @@ class OwnerRoutingTests(unittest.TestCase):
                 def write(self, text, *, deadline):
                     written.append(text)
 
-                def line(self, *, deadline, cancelled, prompt=None, echo=False):
+                def line(self, *, deadline, cancelled, prompt=None, echo=False, **_):
                     written.append(prompt)
                     return (replies.pop(0) + "\n").encode()
 
@@ -671,12 +905,18 @@ class OwnerRoutingTests(unittest.TestCase):
             ):
                 ensure.side_effect = lambda *args: fake.start()
                 text = open_menu("")
-                self.assertIn("Factory is not running. Saved runs:", text)
-                self.assertIn(f"{READY} · ready · Changes saved", text)
-                self.assertIn(f"{FAILED} · failed", text)
+                self.assertIn("Factory is not running yet", text)
+                self.assertIn(f"1. {READY} · ready · Changes saved", text)
+                self.assertIn(f"2. {FAILED} · failed", text)
+                self.assertIn("[n] New goal", text)
+                text = open_menu("zz", "")
+                self.assertIn("That is not a menu choice. Nothing was started.", text)
                 ensure.assert_not_called()
-                text = open_menu("s", "")
+                # A new goal goes straight to its first question.
+                text = open_menu("n", "", "")
                 ensure.assert_called_once()
+                self.assertIn("Starting Factory", text)
+                self.assertIn("Goal (one line", text)
                 self.assertIn("Add a workspace summary command", text)
                 self.assertEqual(fake.calls, [])
 
@@ -686,14 +926,17 @@ class OwnerRoutingTests(unittest.TestCase):
                 owner = SimpleNamespace(ready=True, closing=False)
                 menu = legacy.OwnerMenu(self.box, None, {"id": WORKSPACE}, owner)
                 menu.close()  # never started: nothing to release
-                menu.start()  # one already serves: it keeps its own lifecycle
+                menu.start()
+                menu._ensure()  # one already serves: it keeps its own lifecycle
                 menu.close()
                 self.assertEqual(fake.calls, [])
                 with (
                     patch.object(factory_orch_daemon, "running", return_value=False),
                     patch.object(factory_orch_daemon, "ensure"),
                 ):
+                    menu = legacy.OwnerMenu(self.box, None, {"id": WORKSPACE}, owner)
                     menu.start()
+                    menu._ensure()
                 menu.close()
                 self.assertEqual(fake.calls, [("orch_shutdown", {})])
                 self.assertEqual(fake.closed, closed)
