@@ -77,7 +77,7 @@ ERRORS = {
     "head-mismatch": "That commit is not this run's result. Use the one 'oc-box factory show' reports.",
     "not-appliable": "These changes cannot be applied now. Read the run's results.",
     "workspace-stopped": "The workspace container is not running.",
-    "owner-required": "Open the workspace with oc-box start first.",
+    "owner-required": "Open the workspace with 'oc-box start' first.",
     "ack-required": "Confirm the flagged files and review objections before applying.",
 }
 
