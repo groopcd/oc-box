@@ -776,6 +776,12 @@ when they start, load the saved values when Settings is opened, and save
 only the values you changed.  Choosing **Inherit** for host file opening
 there removes the saved choice.
 
+Web Studio file previews offer **Open on host** when this setting, or
+the inherited installation policy, allows it as ‘oc-box web’ starts.
+Turning it off applies at once; turning it on applies the next time
+‘oc-box web’ starts.  A terminal client's ‘--no-host-file-open’ does not
+apply to Studio.
+
 ‘--project’ and ‘--workspace’ are mutually exclusive.  With no change
 option this is read-only.  The independent settings accept ‘on’/‘off’
 except ‘--startup-logo’:
@@ -7623,20 +7629,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6916
 Node: Commands12896
-Node: Options241532
-Node: Lifecycle and persistence342266
-Node: Distribution images344685
-Node: Sessions and recovery350341
-Node: Devices and host permissions357027
-Node: Resource reports359384
-Node: Configuration and environment361724
-Node: Files373999
-Node: Exit status384909
-Node: Examples386317
-Node: Troubleshooting388485
-Node: Installation and manuals401152
-Node: Authors and license411736
-Node: See also412343
+Node: Options241842
+Node: Lifecycle and persistence342576
+Node: Distribution images344995
+Node: Sessions and recovery350651
+Node: Devices and host permissions357337
+Node: Resource reports359694
+Node: Configuration and environment362034
+Node: Files374309
+Node: Exit status385219
+Node: Examples386627
+Node: Troubleshooting388795
+Node: Installation and manuals401462
+Node: Authors and license412046
+Node: See also412653
 
 End Tag Table
 

@@ -139,9 +139,7 @@ class InlineSettingsTests(FastAsyncioTestCase):
                         "host-logging-save",
                         *(
                             f"wspref-{field['key']}"
-                            for field in workspace_preferences.controls(
-                                {}, resolve_policy=False
-                            )
+                            for field in workspace_preferences.controls({})
                         ),
                         "save-workspace-preferences",
                     ):

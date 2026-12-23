@@ -14,6 +14,7 @@ import errno
 import os
 import posixpath
 import stat
+from types import SimpleNamespace
 import unicodedata
 
 if __package__:
@@ -22,7 +23,6 @@ if __package__:
         file_preview_host,
         file_preview_io,
         file_preview_png,
-        host_file_open_policy,
         workspace_preferences,
     )
 else:
@@ -30,7 +30,6 @@ else:
     import file_preview_host
     import file_preview_io
     import file_preview_png
-    import host_file_open_policy
     import workspace_preferences
 
 
@@ -385,21 +384,23 @@ def _read_confined_file(host_root, rel_path, max_bytes):
         os.close(root_fd)
 
 
-def _host_open_enabled(owner):
-    """Check whether host_file_open is enabled for this workspace."""
+def host_open_choice(owner):
+    """Whether the saved choice, else the terminal's inherited policy, allows it."""
     try:
-        ws_path = getattr(getattr(owner, "owner", None), "path", None)
-        prefs = (
-            workspace_preferences.read(ws_path, owner.data["id"])
-            if ws_path is not None
-            else {}
+        handle = owner.owner
+        saved = workspace_preferences.read(handle.path, owner.data["id"])
+        launch = SimpleNamespace(
+            host_file_open=None, _saved_host_file_open=saved.get("host_file_open")
         )
-        saved = prefs.get("host_file_open")
-        if isinstance(saved, bool):
-            return saved
-        return bool(host_file_open_policy.enabled())
+        return handle.box.effective_host_file_open(launch, owner.data) is True
     except Exception:
         return False
+
+
+def _host_open_enabled(owner):
+    # Turning it on waits for the next Studio start; turning it off applies at once.
+    started = getattr(owner, "host_file_open_at_start", False) is True
+    return started and host_open_choice(owner)
 
 
 def _validate_image(mime, raw):

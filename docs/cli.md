@@ -669,6 +669,11 @@ load the saved values when Settings is opened, and save only the values you
 changed. Choosing **Inherit** for host file opening there removes the saved
 choice.
 
+Web Studio file previews offer **Open on host** when this setting, or the
+inherited installation policy, allows it as `oc-box web` starts. Turning it off
+applies at once; turning it on applies the next time `oc-box web` starts. A
+terminal client's `--no-host-file-open` does not apply to Studio.
+
 `--project` and `--workspace` are mutually exclusive. With no change option this
 is read-only. The independent settings accept `on`/`off` except `--startup-logo`:
 

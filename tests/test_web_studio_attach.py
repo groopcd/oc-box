@@ -19,6 +19,7 @@ from oc_box import (
     factory_client,
     file_preview,
     history_recovery,
+    host_file_open_policy,
     native_tabs,
     oc_box as box,
     status_report,
@@ -34,7 +35,9 @@ from oc_box import (
     web_manager_workspace_proposals as workspace_proposals,
     web_named_protocol,
     web_studio_attach as attach,
+    web_studio_file_preview,
     web_studio_guest_owner as guest,
+    workspace_preferences,
     workspace_service as service,
 )
 from oc_box.web_manager_operations import Operation, State
@@ -209,6 +212,39 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                 owning=owning,
                 control_socket=control_socket,
             )
+
+    def test_host_open_follows_the_terminal_policy_for_an_unsaved_choice(self):
+        with patch.object(
+            host_file_open_policy, "enabled", autospec=True, return_value=True
+        ) as policy:
+            owner = self._make_owner()
+            self.assertTrue(web_studio_file_preview._host_open_enabled(owner))
+            policy.assert_called_with(
+                box.PACKAGE, home=Path.home(), registry=box.state_root()
+            )
+            fields = owner.live_settings_read()["preference_fields"]
+            self.assertIs(
+                next(f for f in fields if f["key"] == "host_file_open")["inherited"],
+                True,
+            )
+            # The terminal keeps the automatic default off for restored work.
+            owner.data["restored_from"] = "b" * 32
+            self.assertFalse(web_studio_file_preview._host_open_enabled(owner))
+
+    def test_host_open_on_waits_for_a_studio_restart_and_off_applies_at_once(self):
+        def save(enabled):
+            workspace_preferences.set_preferences(
+                self.path, self.data["id"], host_file_open=enabled
+            )
+
+        save(False)
+        owner = self._make_owner()
+        save(True)
+        self.assertFalse(web_studio_file_preview._host_open_enabled(owner))
+        owner = self._make_owner()
+        self.assertTrue(web_studio_file_preview._host_open_enabled(owner))
+        save(False)
+        self.assertFalse(web_studio_file_preview._host_open_enabled(owner))
 
     def test_owner_pins_identity_and_tracks_control_socket_liveness(self):
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)

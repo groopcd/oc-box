@@ -797,7 +797,7 @@ export function mountLiveStudioPanels({
           return /^\d+$/.test(text) ? Number(text) : text;
         };
       } else if (field.inherit) {
-        caption.textContent = `${field.label} (install default: ${field.inherited ? "enabled" : "disabled"})`;
+        if (typeof field.inherited === "boolean") caption.textContent = `${field.label} (install default: ${field.inherited ? "enabled" : "disabled"})`;
         input = makeSelect([["inherit", `Inherit ${field.inherit}`], ["true", "Enabled"], ["false", "Disabled"]], "inherit");
         show = v => { input.value = typeof v === "boolean" ? String(v) : "inherit"; };
         read = () => input.value === "inherit" ? null : input.value === "true";

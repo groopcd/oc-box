@@ -521,6 +521,8 @@ class AttachedStudioOwner:
         self.owner = _AttachedOwnerHandle(
             box, path, self.data, self._connection, self, owner=owner
         )
+        # Like a terminal client, Studio fixes host opening when it starts.
+        self.host_file_open_at_start = web_studio_file_preview.host_open_choice(self)
 
     @property
     def identity(self):
@@ -1561,7 +1563,9 @@ class AttachedStudioOwner:
             prefs = workspace_preferences.read(path, wid)
         except Exception:
             prefs = {"host_drop": True}
-        preference_fields = workspace_preferences.controls(prefs)
+        preference_fields = workspace_preferences.controls(
+            prefs, box=getattr(self.owner, "box", None), data=self.data
+        )
         preferences = {field["key"]: field["value"] for field in preference_fields}
 
         try:

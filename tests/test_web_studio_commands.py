@@ -795,38 +795,6 @@ class WebStudioFilePreviewTests(unittest.TestCase):
             with self.assertRaises(AttachedStudioError):
                 AttachedStudioOwner.host_mount_sources(owner)
 
-    def test_file_preview_follows_the_saved_host_file_open_choice(self):
-        from oc_box import host_file_open_policy, web_studio_file_preview as wfp
-        from oc_box import workspace_preferences as preferences
-
-        workspace = "a" * 32
-        with tempfile.TemporaryDirectory() as td:
-            directory = Path(td).resolve() / workspace
-            directory.mkdir(mode=0o700)
-            path = directory / "workspace.json"
-            path.write_text(json.dumps({"id": workspace}), encoding="utf-8")
-            path.chmod(0o600)
-            owner = SimpleNamespace(
-                data={"id": workspace}, owner=SimpleNamespace(path=path)
-            )
-            for installed in (False, True):
-                with (
-                    self.subTest(installed=installed),
-                    patch.object(
-                        host_file_open_policy, "enabled", return_value=installed
-                    ),
-                ):
-                    preferences.save_controls(path, workspace, {"host_file_open": None})
-                    self.assertIs(wfp._host_open_enabled(owner), installed)
-                    for saved in (True, False):
-                        preferences.set_preferences(
-                            path, workspace, host_file_open=saved
-                        )
-                        self.assertIs(wfp._host_open_enabled(owner), saved)
-            path.with_name(preferences.FILE_NAME).write_text("{}", encoding="utf-8")
-            with patch.object(host_file_open_policy, "enabled", return_value=True):
-                self.assertFalse(wfp._host_open_enabled(owner))
-
 
 if __name__ == "__main__":
     unittest.main()

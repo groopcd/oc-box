@@ -960,9 +960,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   (`api_post_stdin`), never argv; mutating command/draft sends obey and latch
   the fail-closed `_chat_send_blocked` uncertainty fence; responses stay bounded
   under `_CHAT_REPLY_MAX` (512 KiB). Studio "open on host" follows the saved
-  `host_file_open` choice, else the installation policy, and stages a file only
-  after the same project/home mount verification and all-container mount
-  inventory as the terminal opener; refuse when either is unverified.
+  `host_file_open` choice, else the terminal's inherited policy
+  (`effective_host_file_open`), fixed when Studio starts; a later "off" applies
+  at once. A terminal client's launch flags do not apply to Studio. It stages a
+  file only after the same project/home mount verification and all-container
+  mount inventory as the terminal opener; refuse when either is unverified.
   Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.

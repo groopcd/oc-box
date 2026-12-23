@@ -92,17 +92,6 @@ BOOLEAN_FIELDS = (
 )
 
 
-def _host_file_open_default():
-    if __package__:
-        from . import host_file_open_policy
-    else:
-        import host_file_open_policy
-    try:
-        return bool(host_file_open_policy.enabled())
-    except Exception:
-        return False
-
-
 @dataclass(frozen=True)
 class Preference:
     """One choice managed by ``oc-box preferences`` or ``oc-box addon``.
@@ -121,7 +110,7 @@ class Preference:
     maximum: int = 0
     addon: bool = False
     inherit: str = ""  # on/off only: an absent value follows this policy
-    policy: object = None  # returns what the inherited policy currently means
+    policy: object = None  # (box, data) -> what the inherited policy gives now
     note: str = ""  # printed after the command line saves the choice
     invalid: str = ""
     control_label: str = ""  # Studio and TUI wording, when more is needed
@@ -182,7 +171,7 @@ PREFERENCES = (
         None,
         help="save the future-client host file opening preference (otherwise inherit the installation default)",
         inherit="installation policy",
-        policy=_host_file_open_default,
+        policy=lambda box, data: box.effective_host_file_open(None, data),
         invalid=INVALID_HOST_FILE_OPEN,
     ),
     Preference(
@@ -1084,8 +1073,11 @@ def _control_key(item):
     return item.name.replace("-", "_")
 
 
-def controls(saved, *, resolve_policy=True):
-    """Describe every preference and add-on, with its current value, for a screen."""
+def controls(saved, *, box=None, data=None):
+    """Describe every preference and add-on, with its current value, for a screen.
+
+    ``box`` and the workspace ``data`` let inherited choices say what they mean.
+    """
     result = []
     for item in _control_order(PREFERENCES):
         source = saved.get("addons", {}) if item.addon else saved
@@ -1101,9 +1093,12 @@ def controls(saved, *, resolve_policy=True):
             field.update(minimum=item.minimum, maximum=item.maximum)
         if item.inherit:
             field["inherit"] = item.inherit
-            field["inherited"] = (
-                item.policy() if resolve_policy and item.policy else None
-            )
+            field["inherited"] = None
+            if box is not None and item.policy:
+                try:
+                    field["inherited"] = item.policy(box, data) is True
+                except Exception:
+                    pass
         result.append(field)
     return result
 

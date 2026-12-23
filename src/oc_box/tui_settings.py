@@ -127,9 +127,7 @@ class SettingsPanel(Vertical):
         self._host_logging = None
         self._limit_selection = None
         # One control per `oc-box preferences` and `oc-box addon` entry.
-        self._preference_fields = workspace_preferences.controls(
-            {}, resolve_policy=False
-        )
+        self._preference_fields = workspace_preferences.controls({})
         self._preference_saved = None
         self.preference_target = None
 

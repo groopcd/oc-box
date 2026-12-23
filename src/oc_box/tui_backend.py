@@ -994,7 +994,7 @@ class DashboardBackend:
             saved = workspace_preferences.read(path, data["id"])
         except workspace_preferences.PreferenceError as error:
             raise DashboardError(str(error)) from None
-        return workspace_preferences.controls(saved)
+        return workspace_preferences.controls(saved, box=self.box, data=data)
 
     def save_preferences(self, workspace, changes, *, read_only, demo):
         if read_only or demo:
