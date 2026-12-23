@@ -486,8 +486,8 @@ class FakeOrchestratorTests(FakeCase):
         self.assertLessEqual(len(wire.encode()), protocol.LARGE_REPLY_LIMIT - 1024)
         self.assertGreater(protocol._size(full), protocol.LARGE_REPLY_LIMIT)
         self.assertEqual(run["plan"], full["plan"])
-        self.assertEqual(run["requests"], full["requests"][:8])
-        self.assertEqual(len(full["requests"]), 10)
+        self.assertEqual(run["requests"], full["requests"][: protocol.PENDING_REQUESTS])
+        self.assertEqual(len(full["requests"]), protocol.PENDING_REQUESTS + 2)
         self.assertEqual(run["notes"], [])
         self.assertEqual(run["result"]["files_total"], protocol.FILES)
         models = self.call("orch_models")["models"]

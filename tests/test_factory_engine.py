@@ -2,6 +2,7 @@
 
 import base64
 import dataclasses
+import io
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from oc_box import factory_engine, factory_orch_host, factory_relay
 from oc_box import factory_orch_protocol as protocol
@@ -200,6 +202,26 @@ def holds(value, secrets):
     """The secrets found anywhere inside an object graph."""
     text = json.dumps(value, default=repr) + repr(value)
     return sorted(name for name, secret in secrets.items() if secret in text)
+
+
+class RemovalTests(unittest.TestCase):
+    def test_ending_a_run_says_whether_its_folder_is_gone(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        with patch.dict(os.environ, {"HOME": temporary.name}):
+            for keep, reply in ((True, {}), (False, {"removed": True})):
+                with self.subTest(keep=keep):
+                    engine = factory_engine.Engine(io.BytesIO())
+                    engine.op_init(
+                        {
+                            "mode": "run",
+                            "run_id": "F-" + "1" * 16,
+                            "project": temporary.name,
+                        }
+                    )
+                    self.assertTrue(os.path.isdir(engine.run_dir))
+                    self.assertEqual(engine.op_end({"keep": keep}), reply)
+                    self.assertEqual(os.path.isdir(engine.run_dir), keep)
 
 
 class CredentialTests(unittest.TestCase):

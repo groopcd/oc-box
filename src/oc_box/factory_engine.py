@@ -1081,13 +1081,13 @@ class Engine:
         """The coordinator is done with this engine."""
         self.keep = bool(args["keep"])
         self.close_agents()
-        return {}
+        return {} if self.keep else self.op_remove(args)
 
     def op_remove(self, args):
-        """Delete a finished run's stored results."""
+        """Delete a finished run's stored results and say whether they are gone."""
         self.keep = False
         self.remove_results()
-        return {}
+        return {"removed": not os.path.lexists(self.run_dir)}
 
     def close_agents(self):
         for writer in list(self.writers):

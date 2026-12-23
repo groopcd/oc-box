@@ -39,6 +39,21 @@ def command(workspace_id):
     ]
 
 
+def running(workspace_id, *, state_root=None):
+    """Whether the workspace's coordinator answers, whichever window started it.
+
+    The legacy ``snapshot`` also requires the window that started it to still
+    be open, so only an orchestrator action can tell.
+    """
+    try:
+        factory_client.orch(workspace_id, "orch_snapshot", state_root=state_root)
+    except FactoryError as error:
+        if error.code not in ("unavailable", "unverified"):
+            raise
+        return False  # none, or still starting
+    return True
+
+
 def ensure(box, path, data):
     """Make sure this workspace's coordinator runs and can orchestrate.
 
@@ -51,31 +66,29 @@ def ensure(box, path, data):
     ):
         raise FactoryError("invalid")
     state_root = box.state_root()
-    view = factory_client.snapshot(workspace_id, state_root=state_root)
-    if view is None:
-        if not factory_orch_host.WorkspaceHost(box, path, data).owner_ready():
-            raise FactoryError("owner-required")
-        try:
-            process = subprocess.Popen(
-                command(workspace_id),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                cwd="/",
-            )
-        except OSError:
-            raise FactoryError("unavailable") from None
-        deadline = time.monotonic() + _START_SECONDS
-        while view is None:
-            exited = process.poll() is not None
-            view = factory_client.snapshot(workspace_id, state_root=state_root)
-            if view is None and (exited or time.monotonic() > deadline):
-                raise FactoryError("unavailable")
-            if view is None:
-                time.sleep(0.1)
-    if protocol.CAPABILITY not in view["capabilities"]:
-        raise FactoryError("orch-unsupported")
+    if running(workspace_id, state_root=state_root):
+        return
+    if not factory_orch_host.WorkspaceHost(box, path, data).owner_ready():
+        raise FactoryError("owner-required")
+    try:
+        process = subprocess.Popen(
+            command(workspace_id),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd="/",
+        )
+    except OSError:
+        raise FactoryError("unavailable") from None
+    deadline = time.monotonic() + _START_SECONDS
+    while True:
+        exited = process.poll() is not None
+        if running(workspace_id, state_root=state_root):
+            return
+        if exited or time.monotonic() > deadline:
+            raise FactoryError("unavailable")
+        time.sleep(0.1)
 
 
 def working(workspace_id, *, state_root=None):

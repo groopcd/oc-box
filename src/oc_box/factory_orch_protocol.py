@@ -56,7 +56,7 @@ TASK_PATHS = 16
 CHECKS = 4
 ARGS = 16
 PREPARE_COMMANDS = 4
-PENDING_REQUESTS = 8  # shown at once; more wait their turn
+PENDING_REQUESTS = 4  # shown at once; more wait their turn
 REQUEST_ITEMS = 8  # resources, and patterns
 NOTES_SHOWN = 30
 NOTES_PER_AGENT = 10
@@ -83,7 +83,7 @@ PATH_BYTES = 200
 ARG_BYTES = 200
 ACTION_BYTES = 64
 HOST_BYTES = 253
-RESOURCE_BYTES = 300
+RESOURCE_BYTES = 1000
 PROMPT_BYTES = 300  # the text of a pending request
 LATEST_BYTES = 120
 DETAIL_BYTES = 80
@@ -249,6 +249,11 @@ NEEDS_TEXT = {
     "findings": "Confirm the reviewers' objections.",
 }
 NETWORK_WARNING = "The agent can send data to this site."
+# A request that does not fit a view says so in its message.
+HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
+HIDDEN_PATTERNS_NOTICE = (
+    "Not all that 'run' would allow can be shown; answer 'once' or 'deny'."
+)
 
 # ---- identifiers --------------------------------------------------------------
 RUN_ID = re.compile(r"F-[0-9a-f]{16}")
@@ -759,6 +764,14 @@ def valid_reply(action, data):
 def valid_result(result):
     """A ``result`` view, as the combine stage publishes it."""
     return _RESULT(result)
+
+
+def request_answers(request):
+    """The answers a pending request view can take."""
+    message = request["message"] if request["kind"] == "permission" else ""
+    if message == HIDDEN_NOTICE:
+        return ("deny",)
+    return ("once", "deny") if message == HIDDEN_PATTERNS_NOTICE else ANSWERS
 
 
 def valid_note(to, kind, text):

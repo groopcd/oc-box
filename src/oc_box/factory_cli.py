@@ -425,9 +425,13 @@ def _print_run(protocol, run):
                 f"Question {request['id']} from {request['agent_id']}: "
                 f"{request['action']}: {asked}"
             )
-            if request["patterns"]:
-                print("  'run' also allows: " + "; ".join(request["patterns"]))
-        print(f"  oc-box factory answer {run['id']} {request['id']} once|run|deny")
+            answers = protocol.request_answers(request)
+            if answers != protocol.ANSWERS:
+                print("  " + request["message"])
+            if request["patterns"] and "run" in answers:
+                print("  'run' also allows: " + _indent("; ".join(request["patterns"])))
+        choices = "|".join(protocol.request_answers(request))
+        print(f"  oc-box factory answer {run['id']} {request['id']} {choices}")
     if run["notes"]:
         print("Notes:")
     for note in run["notes"]:
@@ -535,7 +539,7 @@ def _orchestrate(box, client, path, data, args):
         )
 
     if action in ("runs", "shutdown"):
-        if client.snapshot(workspace_id, state_root=state_root) is None:
+        if not factory_orch_daemon.running(workspace_id, state_root=state_root):
             print("No Factory coordinator is running for this workspace.")
             return
     else:

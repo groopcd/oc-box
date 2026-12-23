@@ -68,6 +68,7 @@ ERRORS = {
     "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key.",
     "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
     "request-gone": "That question no longer waits for an answer.",
+    "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
     "agent-finished": "That agent has already finished.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
     "not-appliable": "These changes cannot be applied now. Read the run's results.",

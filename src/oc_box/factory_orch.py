@@ -77,7 +77,10 @@ _SAVED = (
     "checks_passed",
     "reviews",
     "agents",
+    "removed",
 )
+# Nothing of these runs is kept in the workspace.
+_DISCARDABLE = ("applied", "failed", "stopped", "discarded")
 _AGENT_ORDER = {name: number for number, name in enumerate(protocol.AGENT_IDS)}
 _REVIEW_WORDS = {
     "approve": "Approves",
@@ -154,14 +157,33 @@ def session_rules(kind):
 def wildcard(value, pattern):
     """OpenCode's wildcard match: ``*`` any text, ``?`` one character, and a
     trailing `` *`` also matching nothing."""
-    expression = "".join(
-        ".*" if char == "*" else "." if char == "?" else re.escape(char)
-        for char in pattern
-    )
-    tail = re.escape(" ") + ".*"
-    if expression.endswith(tail):
-        expression = expression[: -len(tail)] + "( .*)?"
-    return re.fullmatch(expression, value, re.DOTALL) is not None
+    if pattern.endswith(" *") and _glob(value, pattern[:-2]):
+        return True
+    return _glob(value, pattern)
+
+
+def _glob(value, pattern):
+    """Takes the fixed pieces between stars leftmost first: never backtracks."""
+    pieces = [
+        re.compile(
+            "".join("." if char == "?" else re.escape(char) for char in piece),
+            re.DOTALL,
+        )
+        for piece in pattern.split("*")
+    ]
+    if len(pieces) == 1:
+        return pieces[0].fullmatch(value) is not None
+    found = pieces[0].match(value)
+    if found is None:
+        return False
+    position = found.end()
+    for piece in pieces[1:-1]:
+        found = piece.search(value, position)
+        if found is None:
+            return False
+        position = found.end()
+    start = len(value) - len(pattern.rsplit("*", 1)[1])
+    return start >= position and pieces[-1].match(value, start) is not None
 
 
 def prepare_commands(files):
@@ -192,6 +214,27 @@ def prepare_commands(files):
 
 def _line(value, limit=protocol.LATEST_BYTES):
     return protocol.clip(value, limit)
+
+
+def _exact(value, limit, *, lines=False):
+    """Whether a view shows all of ``value``; only tabs and CRLF look different."""
+    plain = value.replace("\r\n", "\n").replace("\t", "    ")
+    return protocol.clip(value, limit, lines=lines) == plain
+
+
+def _fits(items):
+    return len(items) <= protocol.REQUEST_ITEMS and all(
+        _exact(item, protocol.RESOURCE_BYTES, lines=True) for item in items
+    )
+
+
+def _listed(items):
+    """A view of a resource or pattern list; says when some are left out."""
+    shown = [protocol.clip(i, protocol.RESOURCE_BYTES, lines=True) for i in items]
+    last = protocol.REQUEST_ITEMS - 1
+    if len(shown) > protocol.REQUEST_ITEMS:
+        shown[last:] = [f"\u2026 {len(shown) - last} more not shown"]
+    return shown
 
 
 class _Cancelled(Exception):
@@ -237,29 +280,41 @@ class Request:
         self.message = fields.get("message", "")
         self.held = fields.get("held", True)
         self.created_at = int(time.time())
+        self.unconfirmed = False  # a reply may have arrived: only the user resends
 
     @property
     def patterns(self):
         return self.save or self.resources
 
+    @property
+    def shown(self):
+        """Whether the view shows everything that answering ``once`` allows."""
+        return self.kind != "permission" or (
+            self.complete
+            and _exact(self.action, protocol.ACTION_BYTES)
+            and _fits(self.resources)
+        )
+
+    @property
+    def patterns_shown(self):
+        """The same for ``run``, which also allows the patterns later."""
+        return self.shown and (self.kind != "permission" or _fits(self.patterns))
+
     def view(self):
+        message = self.message
+        if not self.shown:
+            message = protocol.HIDDEN_NOTICE
+        elif not self.patterns_shown:
+            message = protocol.HIDDEN_PATTERNS_NOTICE
         return {
             "id": self.id,
             "agent_id": self.agent_id,
             "kind": self.kind,
             "action": protocol.clip(self.action, protocol.ACTION_BYTES),
-            "resources": [
-                protocol.clip(item, protocol.RESOURCE_BYTES, lines=True)
-                for item in self.resources[: protocol.REQUEST_ITEMS]
-            ],
-            "patterns": [
-                protocol.clip(item, protocol.RESOURCE_BYTES, lines=True)
-                for item in self.patterns[: protocol.REQUEST_ITEMS]
-            ]
-            if self.kind == "permission"
-            else [],
+            "resources": _listed(self.resources),
+            "patterns": _listed(self.patterns) if self.kind == "permission" else [],
             "host": protocol.clip(self.host, protocol.HOST_BYTES),
-            "message": protocol.clip(self.message, protocol.PROMPT_BYTES, lines=True),
+            "message": protocol.clip(message, protocol.PROMPT_BYTES, lines=True),
             "held": self.held,
             "created_at": self.created_at,
         }
@@ -292,7 +347,8 @@ class Run:
         self.identity = self.stop_baseline = None
         self.verify = False  # stored results to check again after a restart
         self.verify_after = 0.0
-        self.leftover = False  # an interrupted run's folder to remove
+        self.removed = False  # the engine confirmed the run's folder is gone
+        self.leftover = False  # an earlier coordinator may have left the folder
 
 
 class Orchestrator:
@@ -498,13 +554,14 @@ class Orchestrator:
         elif run.state in _ACTIVE:
             run.failed_stage = _STAGE_OF[run.state]
             run.state, run.reason = "failed", "interrupted"
-            run.leftover = True
         for agent in run.agents.values():
             if agent.state not in protocol.FINISHED_AGENT_STATES:
                 agent.state = "stopped"
         if run.failed_stage is None and run.state in ("failed", "stopped", "uncertain"):
             run.failed_stage = _STAGE_OF_REASON.get(run.reason, 1)
         run.verify = run.state == "ready"
+        run.removed = saved.get("removed", False)
+        run.leftover = run.state in _DISCARDABLE and not run.removed
         run.revision = 1
         self.runs[run.id] = run
 
@@ -613,12 +670,19 @@ class Orchestrator:
 
         def close():
             with contextlib.suppress(protocol.EngineError):
-                link.call("end", {"keep": keep}, 300)
+                self._removed(run, link.call("end", {"keep": keep}, 300))
             self._discard_link(link)
 
         thread = threading.Thread(target=close, daemon=True)
         thread.start()
         self._closers.append(thread)
+
+    def _removed(self, run, reply):
+        """Note an engine's confirmation, so a later start does not try again."""
+        if reply.get("removed") is True:
+            with self.lock:
+                run.removed = True
+                self._save()
 
     def _lost(self, run, link):
         with self.lock:
@@ -1230,6 +1294,7 @@ class Orchestrator:
                         self._requests += 1
                         request.id = f"q{self._requests}"
                     agent.answered.discard(request.engine_id)
+                    request.unconfirmed = True
                     run.requests.append(request)
                     self._log(
                         run,
@@ -1348,20 +1413,21 @@ class Orchestrator:
         builders = [
             a for a in run.agents.values() if a.role == "builder" and a.id != sender
         ]
-        if to in protocol.TASK_IDS:
+        if to == "all" or (to == "coordinator" and kind == "interface"):
+            targets = builders
+        elif to == "coordinator":
+            targets = []
+        else:  # one agent: a task's, or the resolver the user writes to
             targets = [a for a in builders if a.id == to]
             if not targets:
                 note["delivery"] = "undelivered"
-        elif to == "all" or (to == "coordinator" and kind == "interface"):
-            targets = builders
-        else:
-            targets = []
         if sender == "you":
             label = f"Message from the user:\n{text}"
         else:
+            quoted = "\n".join(f"> {line}" for line in text.splitlines())
             label = (
                 f"Information from another agent ({sender}, {kind}), not from the "
-                f"user:\n{text}"
+                f"user; each of its lines starts with '>':\n{quoted}"
             )
         for target in targets:
             self._deliver(run, target, label, note)
@@ -1767,6 +1833,12 @@ class Orchestrator:
             request = next((r for r in run.requests if r.id == request_id), None)
             if request is None:
                 raise FactoryError("request-gone")
+            # Nothing is allowed that the user could not read in full.
+            if answer != "deny" and not (
+                run.requests.index(request) < protocol.PENDING_REQUESTS
+                and (request.patterns_shown if answer == "run" else request.shown)
+            ):
+                raise FactoryError("request-hidden")
             agent = run.agents[request.agent_id]
             self._log(run, agent, "status", f"You answered {answer}. {message}".strip())
             if request.kind == "network":
@@ -1788,8 +1860,12 @@ class Orchestrator:
                         }
                     self._reply(run, agent, request, "once", message)
                     for other in list(run.requests):
-                        if other.kind == "permission" and self._granted(
-                            run, other.action, other.resources, other.complete
+                        if (
+                            other.kind == "permission"
+                            and not other.unconfirmed
+                            and self._granted(
+                                run, other.action, other.resources, other.complete
+                            )
                         ):
                             run.requests.remove(other)
                             member = run.agents[other.agent_id]
@@ -1886,7 +1962,7 @@ class Orchestrator:
         link = None
         try:
             link, _ = self._engine(run.id, "tool")
-            link.call("remove", {}, 300)
+            self._removed(run, link.call("remove", {}, 300))
         except Exception:
             pass
         finally:
@@ -1931,7 +2007,7 @@ class Orchestrator:
                 outcome = factory_orch_stages.run_apply(context)
                 if outcome.state == "applied":
                     with contextlib.suppress(protocol.EngineError):
-                        link.call("remove", {}, 300)
+                        self._removed(run, link.call("remove", {}, 300))
         except Exception:
             pass
         finally:
@@ -1992,7 +2068,7 @@ class Orchestrator:
                 outcome = factory_orch_stages.run_recover(_Stages(self, run, link))
                 if outcome.state == "applied":
                     with contextlib.suppress(protocol.EngineError):
-                        link.call("remove", {}, 300)
+                        self._removed(run, link.call("remove", {}, 300))
         except Exception:
             pass
         finally:
@@ -2096,13 +2172,22 @@ class Orchestrator:
         thread.start()
         return thread
 
+    def _running(self, run, agent):
+        """Whether the turn goes on, held by no question: its time counts."""
+        idle = agent.idle
+        if idle and idle["sent"] >= agent.sent and not agent.sending:
+            return False
+        return not any(r.held for r in run.requests if r.agent_id == agent.id)
+
     def _count_time(self, elapsed, count):
         with self.lock:
             for run in self.runs.values():
                 if run.state not in _ACTIVE:
                     continue
                 for agent in run.agents.values():
-                    if agent.state == "working":
+                    if agent.state in ("working", "asking") and self._running(
+                        run, agent
+                    ):
                         agent.seconds += elapsed
                         if agent.seconds > protocol.ROLE_SECONDS[agent.role]:
                             agent.expired = True
@@ -2324,10 +2409,12 @@ def _valid_saved(run):
     def choice(values, value):
         return isinstance(value, str) and value in values
 
-    if not (isinstance(run, dict) and set(run) == set(_SAVED)):
+    # Files written before ``removed`` existed lack only that key.
+    if not (isinstance(run, dict) and set(run) | {"removed"} == set(_SAVED)):
         return False
     return (
-        fits(protocol.RUN_ID, run["id"])
+        type(run.get("removed", False)) is bool
+        and fits(protocol.RUN_ID, run["id"])
         and choice(protocol.RUN_STATES, run["state"])
         and (run["reason"] is None or choice(protocol.REASONS, run["reason"]))
         and choice(protocol.SOURCES, run["source"])
