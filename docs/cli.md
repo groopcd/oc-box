@@ -6119,9 +6119,11 @@ Legacy env forwarding can use `OPENCODE_AUTH_CONTENT` as a provider-auth
 override. Only `env` credential mode forwards it: `none`, `selected` and global
 vault modes ignore the host variable, without disabling ordinary native OpenCode
 saved/OAuth credential refresh and copying, so your saved logins are still copied.
-Ignoring the variable does not remove a value an earlier launch already stored in
-the workspace. On OpenCode 2.x it is listed as `oc-box auth override` by
-`opencode auth list` inside the container; remove it with `opencode auth logout`.
+On OpenCode 2.x, a launch in `none` or `selected` mode also removes a credential an
+earlier launch created from the variable, listed as `oc-box auth override` by
+`opencode auth list` inside the container; logins made any other way are kept. In
+vault mode, or for one you no longer want elsewhere, remove it with
+`opencode auth logout`. On 1.x, log out of that provider inside the container.
 The launcher sets `OC_BOX_CONTAINER=1`, `OPENCODE_DISABLE_SANDBOX=1`, and
 `OPENCODE_DISABLE_AUTOUPDATE=1` inside it, plus its private profile/config.
 OpenCode's existing Bubblewrap plugin is disabled only for this launch;

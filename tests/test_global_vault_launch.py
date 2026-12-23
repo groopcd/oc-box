@@ -11,7 +11,13 @@ import tempfile
 from unittest import TestCase
 from unittest.mock import patch
 
-from oc_box import credentials, oc_box as box, vault, workspace_service
+from oc_box import (
+    credentials,
+    oc_box as box,
+    opencode_v2_io,
+    vault,
+    workspace_service,
+)
 
 PREFERRED_TEMP = Path("/tmp/opencode")
 
@@ -536,6 +542,10 @@ class GlobalVaultLaunchTests(TestCase):
                 ):
                     box.prepare_runtime(path, data, release)
                 inputs = [call.kwargs.get("input") for call in run.call_args_list]
+                self.assertEqual(
+                    any("auth-drop-override" in c.args[0] for c in run.call_args_list),
+                    release.startswith("2.") and mode in ("none", "selected"),
+                )
                 if release.startswith("2."):
                     self.assertEqual(
                         [call.args for call in legacy.call_args_list],
@@ -544,6 +554,36 @@ class GlobalVaultLaunchTests(TestCase):
                 else:
                     self.assertEqual(blob in inputs, forwarded)
                     self.assertEqual(saved in inputs, not forwarded)
+
+    def test_dropping_overrides_removes_only_what_the_launcher_created(self):
+        def stored(ident, label="oc-box auth override"):
+            return {"id": ident, "label": label, "integrationID": ident, "value": {}}
+
+        current = [
+            stored("cred_ocbox_old"),
+            stored("cred_ocbox_renamed", "Mine"),
+            stored("cred_user", "oc-box auth override"),
+            stored("cred_login", "Login"),
+        ]
+        for drop, expected in ((True, ["cred_ocbox_old"]), (False, [])):
+            with self.subTest(drop=drop):
+                calls = []
+
+                def request(method, route, body=None):
+                    calls.append((method, route))
+                    return {"data": current}
+
+                @contextlib.contextmanager
+                def server(binary):
+                    yield request
+
+                with patch.object(opencode_v2_io, "server", server):
+                    opencode_v2_io.refresh_credentials(
+                        "opencode", [], drop_overrides=drop
+                    )
+                self.assertEqual(
+                    [r.rsplit("/", 1)[1] for m, r in calls if m == "DELETE"], expected
+                )
 
     def test_global_mode_preserves_native_oauth_without_legacy_env_auth_override(self):
         path, data = self.existing()
