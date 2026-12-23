@@ -2156,7 +2156,10 @@ your files unchanged when:
 * A file cannot be replaced safely, for example because of its filesystem or
   access rules.
 
-Edits to other files are fine.
+Edits to other files are fine. A replaced file keeps its access control lists
+and ordinary extended attributes, and apply refuses rather than lose access
+rules. It gets the system's default security label: a custom SELinux label on it
+is not kept.
 
 If an apply was interrupted, `show` offers `recover RUN_ID`. It puts your
 original files back, or confirms that the apply had finished. Files you changed

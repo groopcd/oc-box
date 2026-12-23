@@ -816,7 +816,7 @@ An untracked or ignored file is in the way.
 A file cannot be replaced safely, for example because of its filesystem or access rules.
 @end itemize
 
-Edits to other files are fine.
+Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label on it is not kept.
 
 If an apply was interrupted, @code{show} offers @code{recover RUN_ID}. It puts your original files back, or confirms that the apply had finished. Files you changed since are kept, and an original that cannot return to its place is saved in @code{oc-box-saved} inside the Git folder. Do not delete the @code{oc-box-apply} files there by hand. An apply whose outcome could not be confirmed leaves the run @code{uncertain}: check your checkout, then recover. @code{discard} removes the results of a finished run or of one waiting to be applied.
 

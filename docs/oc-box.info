@@ -2401,7 +2401,10 @@ open.  Apply refuses and leaves your files unchanged when:
    • A file cannot be replaced safely, for example because of its
      filesystem or access rules.
 
-Edits to other files are fine.
+Edits to other files are fine.  A replaced file keeps its access control
+lists and ordinary extended attributes, and apply refuses rather than
+lose access rules.  It gets the system's default security label: a
+custom SELinux label on it is not kept.
 
 If an apply was interrupted, ‘show’ offers ‘recover RUN_ID’.  It puts
 your original files back, or confirms that the apply had finished.
@@ -7527,20 +7530,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options237576
-Node: Lifecycle and persistence337003
-Node: Distribution images339422
-Node: Sessions and recovery345078
-Node: Devices and host permissions351764
-Node: Resource reports354121
-Node: Configuration and environment356461
-Node: Files368736
-Node: Exit status379646
-Node: Examples381054
-Node: Troubleshooting383222
-Node: Installation and manuals395889
-Node: Authors and license406473
-Node: See also407080
+Node: Options237795
+Node: Lifecycle and persistence337222
+Node: Distribution images339641
+Node: Sessions and recovery345297
+Node: Devices and host permissions351983
+Node: Resource reports354340
+Node: Configuration and environment356680
+Node: Files368955
+Node: Exit status379865
+Node: Examples381273
+Node: Troubleshooting383441
+Node: Installation and manuals396108
+Node: Authors and license406692
+Node: See also407299
 
 End Tag Table
 
