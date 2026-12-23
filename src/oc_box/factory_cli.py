@@ -60,6 +60,7 @@ _ORCH_ACTIONS = {
     "shutdown",
 }
 _APPLY_WAIT = 600
+_LOAD_WAIT = 60  # for saved results after the coordinator starts
 _IMPLEMENTATION_ROLES = ("implementer", "reviewer", "independent_reviewer")
 _FULL_COMMIT = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -498,13 +499,22 @@ def _orchestrate(box, client, path, data, args):
     state_root = box.state_root()
 
     def ask(name, payload=None, generation=None):
-        return client.orch(
-            workspace_id,
-            name,
-            payload,
-            state_root=state_root,
-            generation=generation,
-        )
+        deadline = time.monotonic() + _LOAD_WAIT
+        while True:
+            try:
+                return client.orch(
+                    workspace_id,
+                    name,
+                    payload,
+                    state_root=state_root,
+                    generation=generation,
+                )
+            except client.FactoryError as error:
+                # A restarted coordinator is still reading the saved results,
+                # and said so before doing anything.
+                if error.code != "results-loading" or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
 
     def write(name, payload, view):
         return ask(name, payload, view["generation"])
@@ -540,7 +550,19 @@ def _orchestrate(box, client, path, data, args):
 
     if action in ("runs", "shutdown"):
         if not factory_orch_daemon.running(workspace_id, state_root=state_root):
+            saved = factory_orch_daemon.saved_runs(path) if action == "runs" else []
+            if action == "runs" and args.json:
+                reply = {"workspace_id": workspace_id, "running": False, "runs": saved}
+                print(json.dumps(reply, ensure_ascii=True, separators=(",", ":")))
+                return
             print("No Factory coordinator is running for this workspace.")
+            for row in saved:
+                print(f"{row['id']}  {row['state']}  ({row['summary']})")
+            if saved:
+                print(
+                    "To open one, have the workspace open with 'oc-box start', then "
+                    "run 'oc-box factory show RUN_ID'."
+                )
             return
     else:
         factory_orch_daemon.ensure(box, path, data)
@@ -588,7 +610,16 @@ def _orchestrate(box, client, path, data, args):
             note = "" if item["supported"] else "  (not usable by Factory agents)"
             print(f"{item['model']}  {item['label']}{note}")
     elif action == "show":
+        deadline = time.monotonic() + _LOAD_WAIT
         shown = ask("orch_run", run)
+        while (  # a ready run without its result is still being read
+            view["owner"]
+            and shown["run"]["state"] == "ready"
+            and shown["run"]["result"] is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.2)
+            shown = ask("orch_run", run)
         if args.json:
             print(json.dumps(shown, ensure_ascii=True, separators=(",", ":")))
         else:

@@ -389,6 +389,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Match grant wildcards without backtracking.
   - Find the detached coordinator with `orch_snapshot`; the legacy `snapshot`
     fails once the launching window is gone.
+  - Saved results not read yet are `results-loading`, never missing. Listing
+    saved runs without a coordinator reads private state and starts nothing.
+  - A requested workspace stop is every unfinished run's reason (`container`),
+    whatever failed first. Factory labels its owner holds, so a waiting owner
+    does not ask to close them.
   - Persist only run facts (`factory/orch-v1.json`): never goals, titles, plans,
     notes, commands, grants, output or keys, there or in logs. Nothing resumes
     after a restart, and `ready` results are derived from disk again.
