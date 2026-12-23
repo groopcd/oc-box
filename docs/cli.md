@@ -2095,7 +2095,8 @@ checks and reviews; `runs`, `show` and `agent-models` accept `--json`.
 
 Commands, patterns, paths, hosts, names, diffs and check output are shown with
 control, invisible and right-to-left characters written out, for example as
-`\u3164`, so nothing can hide in what you read or change its order. Goals, notes
+`⟦U+3164⟧`, so nothing can hide in what you read or change its order. A `⟦`
+that is really there is written out too, so the two never look alike. Goals, notes
 and review text keep right-to-left letters. Tabs show as spaces. A diff shown
 this way is for reading; apply writes the real content.
 
@@ -2248,7 +2249,8 @@ use. Agents can use:
 The project's own OpenCode configuration cannot choose where a key goes. A model
 must be reachable the same way without it. So a provider or model that only the
 project defines, such as a gateway or a local model server set up there, and a
-project override of a model's endpoint, package or key, do not work in Factory.
+project override of a model's endpoint, package, key or model ID, do not work
+in Factory.
 Define them in your own OpenCode configuration instead.
 
 GitHub's token variables, `COPILOT_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN`,

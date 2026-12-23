@@ -2334,10 +2334,11 @@ activity.
 
 Commands, patterns, paths, hosts, names, diffs and check output are
 shown with control, invisible and right-to-left characters written out,
-for example as ‘\u3164’, so nothing can hide in what you read or change
-its order.  Goals, notes and review text keep right-to-left letters.
-Tabs show as spaces.  A diff shown this way is for reading; apply writes
-the real content.
+for example as ‘⟦U+3164⟧’, so nothing can hide in what you read or
+change its order.  A ‘⟦’ that is really there is written out too, so the
+two never look alike.  Goals, notes and review text keep right-to-left
+letters.  Tabs show as spaces.  A diff shown this way is for reading;
+apply writes the real content.
 
 ‘stop-agent RUN_ID AGENT_ID’ stops one builder and skips its task.
 ‘pause-run’ starts nothing new while running turns finish, and
@@ -2505,8 +2506,8 @@ The project's own OpenCode configuration cannot choose where a key goes.
 A model must be reachable the same way without it.  So a provider or
 model that only the project defines, such as a gateway or a local model
 server set up there, and a project override of a model's endpoint,
-package or key, do not work in Factory.  Define them in your own
-OpenCode configuration instead.
+package, key or model ID, do not work in Factory.  Define them in your
+own OpenCode configuration instead.
 
 GitHub's token variables, ‘COPILOT_GITHUB_TOKEN’, ‘GITHUB_TOKEN’ and
 ‘GH_TOKEN’, sign no other provider in.  Copilot uses only the first of
@@ -7508,20 +7509,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options236361
-Node: Lifecycle and persistence335788
-Node: Distribution images338207
-Node: Sessions and recovery343863
-Node: Devices and host permissions350549
-Node: Resource reports352906
-Node: Configuration and environment355246
-Node: Files367521
-Node: Exit status378431
-Node: Examples379839
-Node: Troubleshooting382007
-Node: Installation and manuals394674
-Node: Authors and license405258
-Node: See also405865
+Node: Options236461
+Node: Lifecycle and persistence335888
+Node: Distribution images338307
+Node: Sessions and recovery343963
+Node: Devices and host permissions350649
+Node: Resource reports353006
+Node: Configuration and environment355346
+Node: Files367621
+Node: Exit status378531
+Node: Examples379939
+Node: Troubleshooting382107
+Node: Installation and manuals394774
+Node: Authors and license405358
+Node: See also405965
 
 End Tag Table
 

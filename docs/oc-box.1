@@ -730,7 +730,7 @@ Builders can send short notes through the coordinator: a finding, a changed inte
 .PP
 \fBshow\fR lists the plan, agents, open questions, notes, changed and flagged files, checks and reviews; \fBruns\fR, \fBshow\fR and \fBagent\-models\fR accept \fB\-\-json\fR\&. \fBtranscript RUN_ID AGENT_ID\fR prints an agent's activity.
 .PP
-Commands, patterns, paths, hosts, names, diffs and check output are shown with control, invisible and right\-to\-left characters written out, for example as \fB\eu3164\fR, so nothing can hide in what you read or change its order. Goals, notes and review text keep right\-to\-left letters. Tabs show as spaces. A diff shown this way is for reading; apply writes the real content.
+Commands, patterns, paths, hosts, names, diffs and check output are shown with control, invisible and right\-to\-left characters written out, for example as \fB⟦U+3164⟧\fR, so nothing can hide in what you read or change its order. A \fB⟦\fR that is really there is written out too, so the two never look alike. Goals, notes and review text keep right\-to\-left letters. Tabs show as spaces. A diff shown this way is for reading; apply writes the real content.
 .PP
 \fBstop\-agent RUN_ID AGENT_ID\fR stops one builder and skips its task. \fBpause\-run\fR starts nothing new while running turns finish, and \fBresume\-run\fR continues. \fBstop\-run\fR ends every agent and removes the results.
 .PP
@@ -803,7 +803,7 @@ API\-key providers, when the workspace's model list gives the model an endpoint 
 .IP "\(bu" 2
 GitHub Copilot, with the sign\-in made in OpenCode inside the workspace, or \fBCOPILOT_GITHUB_TOKEN\fR in the environment of the workspace's OpenCode server. A stored sign\-in is used first. Choose a specific model, not Auto.
 .PP
-The project's own OpenCode configuration cannot choose where a key goes. A model must be reachable the same way without it. So a provider or model that only the project defines, such as a gateway or a local model server set up there, and a project override of a model's endpoint, package or key, do not work in Factory. Define them in your own OpenCode configuration instead.
+The project's own OpenCode configuration cannot choose where a key goes. A model must be reachable the same way without it. So a provider or model that only the project defines, such as a gateway or a local model server set up there, and a project override of a model's endpoint, package, key or model ID, do not work in Factory. Define them in your own OpenCode configuration instead.
 .PP
 GitHub's token variables, \fBCOPILOT_GITHUB_TOKEN\fR, \fBGITHUB_TOKEN\fR and \fBGH_TOKEN\fR, sign no other provider in. Copilot uses only the first of them, and only at a GitHub Copilot address.
 .PP
