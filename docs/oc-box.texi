@@ -302,7 +302,7 @@ oc-box preferences --project ~/devel/demo --table
 
 Web Studio Settings and the TUI Settings tab show every setting listed here, together with the [@code{addon}](#addon) switches. They read the list when they start, load the saved values when Settings is opened, and save only the values you changed. Choosing **Inherit** for host file opening there removes the saved choice.
 
-Web Studio file previews offer **Open on host** when this setting, or the inherited installation policy, allows it as @code{oc-box web} starts. Turning it off applies at once; turning it on applies the next time @code{oc-box web} starts. A terminal client's @code{--no-host-file-open} does not apply to Studio.
+Web Studio file previews offer **Open on host** when this setting, or the inherited installation policy, allows it as @code{oc-box web} starts. Turning it off applies at once. Turning it on applies the next time @code{oc-box web} starts, unless it was already allowed when this one started. A terminal client's @code{--no-host-file-open} does not apply to Studio. Files open on the machine that runs @code{oc-box web}.
 
 @code{--project} and @code{--workspace} are mutually exclusive. With no change option this is read-only. The independent settings accept @code{on}/@code{off} except @code{--startup-logo}:
 

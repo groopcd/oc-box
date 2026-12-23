@@ -265,7 +265,7 @@ oc\-box preferences \-\-project ~/devel/demo \-\-table
 .PP
 Web Studio Settings and the TUI Settings tab show every setting listed here, together with the [\fBaddon\fR](#addon) switches. They read the list when they start, load the saved values when Settings is opened, and save only the values you changed. Choosing **Inherit** for host file opening there removes the saved choice.
 .PP
-Web Studio file previews offer **Open on host** when this setting, or the inherited installation policy, allows it as \fBoc\-box web\fR starts. Turning it off applies at once; turning it on applies the next time \fBoc\-box web\fR starts. A terminal client's \fB\-\-no\-host\-file\-open\fR does not apply to Studio.
+Web Studio file previews offer **Open on host** when this setting, or the inherited installation policy, allows it as \fBoc\-box web\fR starts. Turning it off applies at once. Turning it on applies the next time \fBoc\-box web\fR starts, unless it was already allowed when this one started. A terminal client's \fB\-\-no\-host\-file\-open\fR does not apply to Studio. Files open on the machine that runs \fBoc\-box web\fR\&.
 .PP
 \fB\-\-project\fR and \fB\-\-workspace\fR are mutually exclusive. With no change option this is read\-only. The independent settings accept \fBon\fR/\fBoff\fR except \fB\-\-startup\-logo\fR:
 .PP

@@ -671,8 +671,10 @@ choice.
 
 Web Studio file previews offer **Open on host** when this setting, or the
 inherited installation policy, allows it as `oc-box web` starts. Turning it off
-applies at once; turning it on applies the next time `oc-box web` starts. A
-terminal client's `--no-host-file-open` does not apply to Studio.
+applies at once. Turning it on applies the next time `oc-box web` starts, unless
+it was already allowed when this one started. A terminal client's
+`--no-host-file-open` does not apply to Studio. Files open on the machine that
+runs `oc-box web`.
 
 `--project` and `--workspace` are mutually exclusive. With no change option this
 is read-only. The independent settings accept `on`/`off` except `--startup-logo`:

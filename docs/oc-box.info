@@ -778,9 +778,10 @@ there removes the saved choice.
 
 Web Studio file previews offer **Open on host** when this setting, or
 the inherited installation policy, allows it as ‘oc-box web’ starts.
-Turning it off applies at once; turning it on applies the next time
-‘oc-box web’ starts.  A terminal client's ‘--no-host-file-open’ does not
-apply to Studio.
+Turning it off applies at once.  Turning it on applies the next time
+‘oc-box web’ starts, unless it was already allowed when this one
+started.  A terminal client's ‘--no-host-file-open’ does not apply to
+Studio.  Files open on the machine that runs ‘oc-box web’.
 
 ‘--project’ and ‘--workspace’ are mutually exclusive.  With no change
 option this is read-only.  The independent settings accept ‘on’/‘off’
@@ -7656,20 +7657,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6916
 Node: Commands12896
-Node: Options243084
-Node: Lifecycle and persistence343825
-Node: Distribution images346244
-Node: Sessions and recovery351900
-Node: Devices and host permissions358586
-Node: Resource reports360943
-Node: Configuration and environment363283
-Node: Files376069
-Node: Exit status386979
-Node: Examples388387
-Node: Troubleshooting390555
-Node: Installation and manuals403222
-Node: Authors and license413806
-Node: See also414413
+Node: Options243193
+Node: Lifecycle and persistence343934
+Node: Distribution images346353
+Node: Sessions and recovery352009
+Node: Devices and host permissions358695
+Node: Resource reports361052
+Node: Configuration and environment363392
+Node: Files376178
+Node: Exit status387088
+Node: Examples388496
+Node: Troubleshooting390664
+Node: Installation and manuals403331
+Node: Authors and license413915
+Node: See also414522
 
 End Tag Table
 
