@@ -12,6 +12,7 @@ that creating an agent refuses with CODE and changes nothing.
 import argparse
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -29,7 +30,9 @@ sys.path.insert(0, str(ROOT / "tests"))
 from oc_box import factory_agent, factory_relay, factory_sandbox  # noqa: E402
 from test_factory_agent import git, manifest, processes_with  # noqa: E402
 
-KEY = "SYNTHETIC-PROVIDER-KEY"
+# Unique, so that a command line quoting this file cannot look like a leak.
+KEY = "SYNTHETIC-PROVIDER-KEY-" + secrets.token_hex(8)
+INSTRUCTION = "SYNTHETIC-PROJECT-INSTRUCTION"
 ALLOW_ALL = [{"action": "*", "resource": "*", "effect": "allow"}]
 FAILURES = []
 
@@ -51,7 +54,8 @@ class FakeModel(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw)
         messages = body.get("messages", [])
         script, start = [], 0
         for index, message in enumerate(messages):
@@ -69,6 +73,8 @@ class FakeModel(BaseHTTPRequestHandler):
                 "key": self.headers.get("Authorization") == f"Bearer {KEY}",
                 "path": self.path,
                 "fields": sorted(body),
+                "instructed": INSTRUCTION.encode() in raw,
+                "effort": body.get("reasoning_effort"),
             }
         )
         delta, finish = {"content": "done"}, "stop"
@@ -257,6 +263,7 @@ def make_project(directory, facts):
     project.mkdir()
     git(project, "init", "-q", "-b", "main")
     (project / "app.py").write_text("value = 1\n")
+    (project / "AGENTS.md").write_text(INSTRUCTION + "\n")
     (project / ".gitignore").write_text(".env\nplugin-report.json\n")
     plugins = project / ".opencode/plugins"
     plugins.mkdir(parents=True)
@@ -352,10 +359,14 @@ def lifecycle(args, agent, project, facts, tcp, canary):
     check("probe reported", report is not None, output)
     if report:
         check("probe escaped nothing", report["done"] == [], report["done"])
-        check("the model key is invisible to the agent", report["found"] == [])
+        check(
+            "the model key is invisible to the agent",
+            report["found"] == [],
+            report["found"],
+        )
         check(
             "relay: model allowed; web search and remote URLs refused",
-            report["relay"] == [200, 403, 403, 403],
+            report["relay"] == [200, 400, 400, 400],
             report["relay"],
         )
     plugin = Path(agent.clone, "plugin-report.json")
@@ -384,6 +395,17 @@ def lifecycle(args, agent, project, facts, tcp, canary):
     exported = agent.export_session(session)
     check("history export is readable", session.encode() in exported)
     check("the export holds no provider key", KEY.encode() not in exported)
+
+    asked = len(FakeModel.seen)
+    careful = agent.session(permissions=ALLOW_ALL, variant="high")
+    agent.prompt(careful, "hello")
+    check(
+        "a key model's variant reaches the provider",
+        agent.wait(careful, 120)
+        and any(r["effort"] == "high" for r in FakeModel.seen[asked:])
+        and not any(r["effort"] for r in FakeModel.seen[:asked]),
+        FakeModel.seen[asked:],
+    )
 
     agent.stop()
     check(
@@ -425,6 +447,41 @@ def lifecycle(args, agent, project, facts, tcp, canary):
     check("agent folder removed", not Path(agent.box).exists())
 
 
+def review(args, root, project, route):
+    """A reviewer takes nothing from the checkout; the builder above did."""
+    check(
+        "the builder received the project's instructions",
+        any(request["instructed"] for request in FakeModel.seen),
+    )
+    asked = len(FakeModel.seen)
+    agent = factory_agent.Agent(
+        root,
+        "smoke",
+        "two",
+        project,
+        route,
+        opencode=args.opencode,
+        project_config=False,
+    )
+    try:
+        agent.create()
+        agent.start()
+        session = agent.session(permissions=ALLOW_ALL)
+        agent.prompt(session, "SCRIPT:" + json.dumps([shell("ls")]) + ":END")
+        finished = agent.wait(session, 120)
+        requests = FakeModel.seen[asked:]
+        check(
+            "a reviewer receives no project instructions",
+            finished and requests and not any(r["instructed"] for r in requests),
+        )
+        check(
+            "a reviewer runs no project plugin",
+            not Path(agent.clone, "plugin-report.json").exists(),
+        )
+    finally:
+        agent.cleanup(keep_result=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--opencode", default=factory_agent.OPENCODE)
@@ -460,6 +517,7 @@ def main():
             "openai-chat",
             f"http://127.0.0.1:{model.server_port}/v1",
             KEY,
+            variants=({"id": "high", "settings": {"reasoningEffort": "high"}},),
         )
         before = manifest(project)
         agent = factory_agent.Agent(
@@ -483,6 +541,7 @@ def main():
         else:
             try:
                 lifecycle(args, agent, project, facts, tcp, canary)
+                review(args, root, project, route)
             finally:
                 agent.cleanup(keep_result=False)
         try:

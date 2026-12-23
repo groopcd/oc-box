@@ -186,6 +186,64 @@ class PolicyTests(unittest.TestCase):
             sorted(sandbox.private_entries(etc, skip=(str(private),))),
             [f"{etc}/key", f"{etc}/shadow"],
         )
+        self.assertEqual(sandbox.private_entries(f"{etc}/absent"), [])
+
+    def test_files_changing_during_the_walk_are_walked_again(self):
+        etc = Path(self.directory("etc"))
+        os.chmod(etc, 0o755)
+        (etc / "gone").write_text("x")
+        (etc / "moving").mkdir()
+        (etc / "moving/key").write_text("x")
+        (etc / "moving/key").chmod(0o600)
+        real_lstat, real_scandir = os.lstat, os.scandir
+
+        def vanish(path, *args, **kwargs):
+            if str(path).endswith("/gone") and (etc / "gone").exists():
+                (etc / "gone").unlink()
+            return real_lstat(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(os, "lstat", vanish):
+            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/moving/key"])
+
+        def rename(path):
+            # A folder renamed between being listed and being read.
+            if str(path).endswith("/moving"):
+                (etc / "moving").rename(etc / "moved")
+            return real_scandir(path)
+
+        with unittest.mock.patch.object(os, "scandir", rename):
+            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/moved/key"])
+
+    def test_a_walk_that_keeps_failing_still_refuses(self):
+        etc = self.directory("etc")
+        for error, tries in ((FileNotFoundError(2, "gone"), 5), (OSError(5, "io"), 1)):
+            with self.subTest(type(error).__name__):
+                walk = unittest.mock.Mock(side_effect=error)
+                with unittest.mock.patch.object(sandbox, "_walk_private", walk):
+                    with self.assertRaises(type(error)):
+                        sandbox.private_entries(etc)
+                self.assertEqual(walk.call_count, tries)
+        # A folder that cannot be listed refuses the launch instead of being skipped.
+        failing = unittest.mock.Mock(side_effect=OSError(5, "io"))
+        with unittest.mock.patch.object(os, "scandir", failing):
+            with self.assertRaises(sandbox.Refused) as refused:
+                with sandbox._step("setup"):
+                    sandbox.private_entries(etc)
+        self.assertEqual(refused.exception.code, "setup")
+
+    def test_a_mask_target_replaced_before_the_mount_is_masked_again(self):
+        target = Path(self.directory("etc")) / "shadow"
+        target.write_text("x")
+        mount = unittest.mock.Mock(side_effect=[FileNotFoundError(2, "x"), None])
+        with unittest.mock.patch.object(sandbox, "_mount", mount):
+            sandbox._mask(str(target), False, 0)
+            self.assertEqual(mount.call_count, 2)
+            mount.side_effect = FileNotFoundError(2, "x")
+            with self.assertRaises(FileNotFoundError):
+                sandbox._mask(str(target), False, 0)
+            target.unlink()
+            sandbox._mask(str(target), False, 0)
+        self.assertEqual(mount.call_count, 7)
 
 
 class SystemCallFilterTests(unittest.TestCase):

@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -314,6 +315,141 @@ class AgentFixture(unittest.TestCase):
             ["/bin/sh", "-c", "set -e\n" + script], cwd=agent.clone, **options
         )
         return status, output.decode()
+
+
+@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
+class StoppingTests(AgentFixture):
+    """``stop`` and ``cancel`` from another thread, as a coordinator calls them."""
+
+    def setUp(self):
+        super().setUp()
+        self.nap = f"sleep 6{os.getpid()}"  # recognisable among all processes
+        self.sleeper = ["/bin/sh", "-c", f"touch started; {self.nap}"]
+
+    def in_thread(self, action):
+        outcome = []
+
+        def run():
+            try:
+                outcome.append(action())
+            except factory_agent.AgentError as error:
+                outcome.append(error.code)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, outcome
+
+    def stop_once_started(self, agent, action):
+        marker = Path(agent.clone) / "started"
+        thread, outcome = self.in_thread(action)
+        for _ in range(400):
+            if marker.exists() or not thread.is_alive():
+                break
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), outcome)
+        started = time.monotonic()
+        agent.stop()
+        thread.join(20)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(outcome, ["stopped"])
+        self.assertEqual(processes_with(self.nap), [])
+        marker.unlink()
+
+    def assert_stopped(self, action):
+        with self.assertRaises(factory_agent.AgentError) as raised:
+            action()
+        self.assertEqual(raised.exception.code, "stopped")
+
+    def test_a_running_prepare_or_check_step_is_killed(self):
+        self.checkout()
+        agent = self.agent()
+        agent.create()
+        then = ["/bin/sh", "-c", "touch second"]
+        for label, action in (
+            ("check", lambda: agent.run_step(self.sleeper, timeout=90)),
+            ("prepare", lambda: agent.prepare([self.sleeper, then], timeout=90)),
+        ):
+            with self.subTest(label):
+                self.stop_once_started(agent, action)
+        self.assertFalse((Path(agent.clone) / "second").exists())
+        self.assertEqual(agent.run_step(["/bin/true"]).returncode, 0)
+        agent.cancel()
+        self.assert_stopped(lambda: agent.run_step(["/bin/true"]))
+        self.assert_stopped(agent.changes)
+
+    def test_a_stop_during_a_launch_waits_for_it_and_ends_it(self):
+        self.checkout()
+        agent = self.agent()
+        agent.create()
+        real_spawn = factory_sandbox.spawn
+        stopper = threading.Thread(target=agent.stop)
+        waited = []
+
+        def spawn(spec, **options):
+            stopper.start()
+            stopper.join(0.5)
+            waited.append(stopper.is_alive())
+            return real_spawn(spec, **options)
+
+        started = time.monotonic()
+        with unittest.mock.patch.object(factory_sandbox, "spawn", spawn):
+            self.assert_stopped(
+                lambda: agent.run_step(["/bin/sh", "-c", self.nap], timeout=90)
+            )
+        stopper.join(20)
+        self.assertEqual(waited, [True])
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(processes_with(self.nap), [])
+
+    def test_a_stop_during_create_leaves_no_copy(self):
+        self.checkout()
+        agent = self.agent()
+        real_spawn = factory_sandbox.spawn
+        stoppers = []
+
+        def spawn(spec, **options):
+            if not stoppers:
+                stoppers.append(threading.Thread(target=agent.stop))
+                stoppers[0].start()
+                stoppers[0].join(0.5)
+            return real_spawn(spec, **options)
+
+        with unittest.mock.patch.object(factory_sandbox, "spawn", spawn):
+            self.assert_stopped(agent.create)
+        stoppers[0].join(20)
+        self.assertFalse(Path(agent.directory).exists())
+
+    def test_a_server_that_is_still_starting_is_killed(self):
+        self.checkout()
+        # Stands in for a slow server: bash runs "serve" from the copy.
+        (self.project / "serve").write_text(f"touch started\n{self.nap}\n")
+        git(self.project, "add", "serve")
+        git(self.project, "commit", "-qm", "slow server")
+        agent = self.agent(opencode="/bin/bash")
+        agent.create()
+        self.stop_once_started(agent, lambda: agent.start(timeout=90))
+        self.assertEqual((agent.state, agent.alive), ("stopped", False))
+        self.assertIsNone(agent._relay)
+
+    def test_a_reviewer_and_a_model_variant_change_only_the_settings(self):
+        variants = ({"id": "high", "settings": {"reasoningEffort": "high"}},)
+        route = factory_relay.ModelRoute(
+            "fixture",
+            "fixture-model",
+            "openai-chat",
+            "http://127.0.0.1:9/v1",
+            "k-synthetic",
+            variants=variants,
+        )
+        reviewer = self.agent("two", route=route, project_config=False)
+        plain = self.agent()
+        for name in ("PROJECT_CONFIG", "CLAUDE_CODE"):
+            self.assertEqual(reviewer.environment()[f"OPENCODE_DISABLE_{name}"], "1")
+            self.assertNotIn(f"OPENCODE_DISABLE_{name}", plain.environment())
+        model = reviewer.opencode_config()["providers"]["fixture"]["models"]
+        self.assertEqual(model["fixture-model"]["variants"], list(variants))
+        model = plain.opencode_config()["providers"]["fixture"]["models"]
+        self.assertNotIn("variants", model["fixture-model"])
 
 
 @unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")

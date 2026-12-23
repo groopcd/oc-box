@@ -107,6 +107,8 @@ _MS_BIND, _MS_REC, _MS_PRIVATE = 4096, 16384, 1 << 18
 # inside can use up the slots of the coordinator's control channel.
 _FORWARD_LIMIT = 32
 _CONTROL_LIMIT = 16
+# Tries while system files change underneath the sandbox being set up.
+_CHURN_ATTEMPTS = 5
 _START_TIMEOUT = 60
 
 
@@ -269,8 +271,26 @@ def private_entries(root, skip=()):
     The sandbox maps its user onto the workspace user (container root by default),
     so ownership alone would otherwise expose them.
     """
+    for attempt in range(_CHURN_ATTEMPTS):
+        try:
+            return _walk_private(root, skip)
+        except (FileNotFoundError, NotADirectoryError):
+            # Something was removed or renamed during the walk.
+            if attempt == _CHURN_ATTEMPTS - 1:
+                raise
+
+
+def _walk_private(root, skip):
+    def failed(error):
+        # A folder that was not listed would stay unmasked. Without permission to
+        # list it, the sandbox, which has the same user, cannot list it either.
+        if not isinstance(error, PermissionError):
+            raise error
+
     found = []
-    for directory, names, files in os.walk(root):
+    if not os.path.isdir(root):
+        return found
+    for directory, names, files in os.walk(root, onerror=failed):
         keep = []
         for name in names:
             path = os.path.join(directory, name)
@@ -493,6 +513,22 @@ def _directory_fd(path):
     return os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
+def _mask(path, is_dir, flags):
+    """Hide one private file or folder; one that is gone needs no mask."""
+    for attempt in range(_CHURN_ATTEMPTS):
+        if not os.path.lexists(path):
+            return
+        try:
+            if is_dir:
+                _mount("tmpfs", path, "tmpfs", flags | _MS_RDONLY, "mode=000,size=4k")
+            else:
+                _mount("/dev/null", path, None, _MS_BIND)
+            return
+        except FileNotFoundError:  # removed or replaced just now
+            if attempt == _CHURN_ATTEMPTS - 1:
+                raise
+
+
 def _build_mounts(agent_dir, project, home, toolchains, masked):
     _mount(None, "/", None, _MS_REC | _MS_PRIVATE)
     _mount(agent_dir, agent_dir, None, _MS_BIND | _MS_REC)
@@ -513,12 +549,7 @@ def _build_mounts(agent_dir, project, home, toolchains, masked):
         if os.path.isdir(target):
             _mount(f"/proc/self/fd/{scratch_fd}", target, None, _MS_BIND)
     for path, is_dir in masked:
-        if not os.path.lexists(path):
-            continue
-        if is_dir:
-            _mount("tmpfs", path, "tmpfs", flags | _MS_RDONLY, "mode=000,size=4k")
-        else:
-            _mount("/dev/null", path, None, _MS_BIND)
+        _mask(path, is_dir, flags)
     if os.path.lexists(project):
         _mount("tmpfs", project, "tmpfs", flags | _MS_RDONLY, "mode=000,size=4k")
     _mount("tmpfs", home, "tmpfs", flags, "mode=755,size=1m")

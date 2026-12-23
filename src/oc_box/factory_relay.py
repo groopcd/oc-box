@@ -20,9 +20,11 @@ import ipaddress
 import json
 import os
 import re
+import select
 import socket
 import ssl
 import threading
+import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
@@ -44,7 +46,7 @@ _COPILOT_HOSTS = frozenset(
     f"api.{plan}githubcopilot.com"
     for plan in ("", "individual.", "business.", "enterprise.")
 )
-_COPILOT_APIS = {
+COPILOT_APIS = {
     "@opencode/ai/providers/anthropic": ("anthropic", "/v1/messages"),
     "@opencode/ai/providers/openai-compatible-responses": (
         "openai-responses",
@@ -52,7 +54,16 @@ _COPILOT_APIS = {
     ),
     "@opencode/ai/providers/openai-compatible": ("openai-chat", "/chat/completions"),
 }
-_COPILOT_BETAS = frozenset({"interleaved-thinking-2025-05-14"})
+_COPILOT_APIS = COPILOT_APIS  # until the engine uses the public name
+# The betas behind thinking options OpenCode sends. Others change what a request
+# may carry or what it costs, so they are dropped.
+_COPILOT_BETAS = frozenset(
+    {
+        "interleaved-thinking-2025-05-14",
+        "thinking-binding-controls-2026-08-01",  # thinking.block_binding
+        "thinking-display-titles-2026-12-01",  # thinking.display "titles"
+    }
+)
 _COPILOT_VERSION = "2026-08-01"  # X-GitHub-Api-Version sent by OpenCode 2.6.x
 _INTERACTIONS = frozenset(
     f"conversation-{kind}" for kind in ("agent", "subagent", "background", "compaction")
@@ -81,6 +92,20 @@ _PARSING = threading.BoundedSemaphore(2)
 _METER_LIMIT = 4 * 1024 * 1024
 _REPLY_LIMIT = 64 * 1024 * 1024
 _REQUESTS_AT_ONCE = 4
+# Requests held until the budget covers them, and for how long. OpenCode waits
+# 300 seconds for a reply to begin.
+_HELD_AT_ONCE = 4
+_HOLD_LIMIT = 180
+_HOLD_POLL = 0.2
+# OpenCode takes any 401 or 403 as a sign-in problem and retries only rate
+# limits, so a refusal of ours must not look like one.
+_ERROR_TYPES = {
+    401: "authentication_error",
+    402: "billing_error",
+    403: "permission_error",
+    429: "rate_limit_error",
+    502: "api_error",
+}
 _TUNNELS_AT_ONCE = 64
 
 REASONS = {
@@ -153,6 +178,16 @@ APIS = {
 }
 
 
+# What a key-based model's variant may set. Anything else, headers included,
+# could carry a credential into the sandbox.
+_VARIANT_OPTIONS = {
+    "settings": _words(
+        "reasoningEffort reasoningSummary include textVerbosity thinking effort"
+    ),
+    "body": _words("reasoning_effort reasoning thinking output_config verbosity"),
+}
+
+
 @dataclass(frozen=True)
 class ModelRoute:
     """One model and the key that pays for it. The key never enters a sandbox."""
@@ -164,6 +199,7 @@ class ModelRoute:
     key: str = field(repr=False)
     context: int = 128000
     output: int = 32000
+    variants: tuple = ()
 
     def __post_init__(self):
         self._check_provider()
@@ -177,6 +213,7 @@ class ModelRoute:
             raise RouteError("model")
         if not isinstance(self.key, str) or not _KEY.fullmatch(self.key):
             raise RouteError("credential")
+        self._check_variants()
         try:
             url = urlsplit(self.base_url)
             url.port
@@ -198,6 +235,23 @@ class ModelRoute:
     def _check_provider(self):
         if self.provider in OAUTH_PROVIDERS:
             raise RouteError("oauth")
+
+    def _check_variants(self):
+        """These are copied into the agent's configuration, inside the sandbox."""
+        for variant in self.variants:
+            if not (
+                isinstance(variant, dict)
+                and isinstance(variant.get("id"), str)
+                and variant.keys() <= {"id", *_VARIANT_OPTIONS}
+                and all(
+                    isinstance(variant.get(part, {}), dict)
+                    and variant.get(part, {}).keys() <= allowed
+                    for part, allowed in _VARIANT_OPTIONS.items()
+                )
+            ):
+                raise RouteError("model")
+        if self.variants and self.key in json.dumps(self.variants, default=str):
+            raise RouteError("credential")
 
     @property
     def ident(self):
@@ -312,7 +366,6 @@ class CopilotRoute(ModelRoute):
     enterprise: str = ""
     input: int = 0
     capabilities: dict = field(default_factory=dict)
-    variants: tuple = ()
 
     def __post_init__(self):
         super().__post_init__()
@@ -337,13 +390,16 @@ class CopilotRoute(ModelRoute):
         if self.ident == "auto":
             raise RouteError("auto")
 
+    def _check_variants(self):
+        pass  # OpenCode's own for Copilot; checked with the rest in __post_init__
+
     @property
     def ident(self):
         return self.name or self.model
 
     @property
     def package(self):
-        return next(name for name, (api, _) in _COPILOT_APIS.items() if api == self.api)
+        return next(name for name, (api, _) in COPILOT_APIS.items() if api == self.api)
 
     @classmethod
     def from_native(cls, ident, models, credentials):
@@ -358,7 +414,7 @@ class CopilotRoute(ModelRoute):
                 ),
                 None,
             )
-            if entry is None or entry.get("package") not in _COPILOT_APIS:
+            if entry is None or entry.get("package") not in COPILOT_APIS:
                 raise RouteError("model")
             enterprise = _enterprise(metadata)
             # The catalog's URL follows the account's plan and ends in /v1 for Messages.
@@ -367,7 +423,7 @@ class CopilotRoute(ModelRoute):
             return cls(
                 COPILOT,
                 entry.get("modelID") or ident,
-                _COPILOT_APIS[entry["package"]][0],
+                COPILOT_APIS[entry["package"]][0],
                 copilot_origin(url, enterprise),
                 token,
                 context=limit.get("context", 128000),
@@ -382,7 +438,7 @@ class CopilotRoute(ModelRoute):
             raise RouteError("model") from None
 
     def target(self, suffix, query):
-        path = next(path for api, path in _COPILOT_APIS.values() if api == self.api)
+        path = next(path for api, path in COPILOT_APIS.values() if api == self.api)
         return path if suffix == path and not query else None
 
     def check(self, body):
@@ -648,7 +704,7 @@ class _Scrubber:
 
 
 # ---- spending -----------------------------------------------------------------
-_SPENDING = threading.Lock()
+_SPENDING = threading.Condition()  # notified when a reservation is settled
 _RUN_BUDGETS = {}
 
 
@@ -715,6 +771,7 @@ def _admit(budgets, cost, worst):
             for budget in budgets:
                 budget.reserved -= worst
                 budget.used_tokens += tokens
+            _SPENDING.notify_all()
 
     return settle
 
@@ -870,6 +927,16 @@ def _connect(url):
     return http.client.HTTPConnection(url.hostname, url.port, timeout=600)
 
 
+def _gone(connection):
+    """True once the other end has closed; nothing it sent is consumed."""
+    try:
+        poller = select.poll()
+        poller.register(connection, select.POLLIN)
+        return bool(poller.poll(0)) and not connection.recv(1, socket.MSG_PEEK)
+    except OSError:
+        return True
+
+
 class _ModelHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 120
@@ -895,10 +962,20 @@ class ModelRelay(_Server):
         self.route, self._token, self._connect = route, token.encode(), connect
         # The agent's own budget, then the one its run shares.
         self.budgets = tuple(budgets) if budgets else (Budget(),)
-        # "cut" counts replies ended early, for example by an interrupted session.
-        self.stats = {"forwarded": 0, "cut": 0, "refused": {}}
-        super().__init__(path, _REQUESTS_AT_ONCE * 2)
+        # "cut" counts replies ended early, for example by an interrupted session,
+        # "held" requests that had to wait for the budget.
+        self.stats = {"forwarded": 0, "cut": 0, "held": 0, "refused": {}}
         self._requests = threading.BoundedSemaphore(_REQUESTS_AT_ONCE)
+        self._held = threading.BoundedSemaphore(_HELD_AT_ONCE)
+        self._closed = False
+        # A few connections more than that, so the excess is told to retry.
+        super().__init__(path, _REQUESTS_AT_ONCE + _HELD_AT_ONCE + 4)
+
+    def close(self):
+        with _SPENDING:
+            self._closed = True
+            _SPENDING.notify_all()
+        super().close()
 
     def handle(self, client, held):
         if held:
@@ -925,6 +1002,7 @@ class ModelRelay(_Server):
         self._count(code)
         if handler.unread:
             self._discard_body(handler)
+        # The message must not read as a spent quota when the status is 429.
         message = f"oc-box relay refused the request: {code}"
         if code.endswith("budget-wait"):
             message = f"Waiting for other requests within the spending limit ({code})."
@@ -934,7 +1012,10 @@ class ModelRelay(_Server):
         body = json.dumps(
             {
                 "type": "error",
-                "error": {"type": "permission_error", "message": message},
+                "error": {
+                    "type": _ERROR_TYPES.get(status, "invalid_request_error"),
+                    "message": message,
+                },
             }
         ).encode()
         handler.send_response_only(status)
@@ -957,10 +1038,52 @@ class ModelRelay(_Server):
         handler.close_connection, handler.unread = True, True
         if not self._requests.acquire(blocking=False):
             return self._fail(handler, 429, "busy")
+        handler.active = True  # holds one of the request slots
         try:
             self._forward(handler)
         finally:
-            self._requests.release()
+            if handler.active:
+                self._requests.release()
+
+    def _admit_when_free(self, handler, cost, worst):
+        """Admit a request, holding it while it only has to wait for others.
+
+        OpenCode sends some requests side by side, and the budget may cover only
+        one of them at its worst. A held request keeps no request or parsing slot.
+        Returns None once nobody is waiting for the answer any more.
+        """
+        try:
+            return _admit(self.budgets, cost, worst)
+        except Refusal as refusal:
+            if not str(refusal).endswith("budget-wait"):
+                raise
+            if not self._held.acquire(blocking=False):
+                raise
+        self._requests.release()
+        handler.active = False
+        try:
+            with self._lock:
+                self.stats["held"] += 1
+            deadline = time.monotonic() + _HOLD_LIMIT
+            with _SPENDING:  # released while waiting
+                while not (self._closed or _gone(handler.connection)):
+                    expired = time.monotonic() >= deadline
+                    if self._requests.acquire(blocking=False):
+                        try:
+                            settle = _admit(self.budgets, cost, worst)
+                        except Refusal as refusal:
+                            self._requests.release()
+                            if expired or not str(refusal).endswith("budget-wait"):
+                                raise
+                        else:
+                            handler.active = True
+                            return settle
+                    elif expired:
+                        raise Refusal("busy")
+                    _SPENDING.wait(_HOLD_POLL)
+            return None
+        finally:
+            self._held.release()
 
     def _forward(self, handler):
         route = self.route
@@ -989,11 +1112,14 @@ class ModelRelay(_Server):
                 body = route.check(body)
                 send = route.headers(handler.headers, body)
                 cost, worst = _reservation(route, suffix, body)
-            settle = _admit(self.budgets, cost, worst)
+            settle = self._admit_when_free(handler, cost, worst)
         except Refusal as refusal:
             code = str(refusal)
-            return self._fail(handler, 429 if code.endswith("-wait") else 403, code)
-        self._relay_reply(handler, target, body, send, cost, settle)
+            if code == "busy" or code.endswith("-wait"):
+                return self._fail(handler, 429, code)
+            return self._fail(handler, 402 if "budget-" in code else 400, code)
+        if settle:
+            self._relay_reply(handler, target, body, send, cost, settle)
 
     def _relay_reply(self, handler, target, body, send, reservation, settle):
         route = self.route
