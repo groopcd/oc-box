@@ -229,6 +229,7 @@ class TeardownTests(unittest.TestCase):
         self.assertFalse(folder.exists())
         self.assertEqual(self.modes(), [0o755, 0o755, 0o644])
 
+    @unittest.skipUnless(namespaces_available(), "host has no user namespaces")
     def test_a_process_whose_first_thread_exited_is_still_running(self):
         group = 424242
         code = (
