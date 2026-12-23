@@ -407,7 +407,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     must have the same package and URL, and the same configured key, in the
     catalog of a folder without project config, which also names its variables.
     GitHub's three token variables are read for `github-copilot` alone, after
-    its host is checked.
+    its host is checked. A Copilot model pointing elsewhere than GitHub's hosts
+    is usable only where the user's own setup points it there (an enterprise),
+    and the refusal names the project's config when it does not.
   - Allow nothing the user could not read in full: `once` and `run` need the
     action and every resource displayed unclipped, `run` also every pattern,
     and the question must be among those shown. Quote each line of an agent's
