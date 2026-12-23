@@ -26,6 +26,7 @@ if AVAILABLE:
 
     from oc_box.tui_app import DashboardApp
     from oc_box.tui_backend import DashboardBackend
+    from oc_box.tui_settings import SettingsPanel
 
 WORKSPACE = "a" * 32
 EXTRA = (
@@ -161,6 +162,19 @@ class RegistryTests(_Fixture, unittest.TestCase):
         self.assertEqual(reply["settings"]["preferences"]["new_limit"], 2)
         self.assertTrue(self.saved()["addons"]["new-addon"])
 
+    def test_studio_sidebar_lists_new_switches_and_addons(self):
+        preferences.set_preferences(
+            self.path, WORKSPACE, host_file_open=True, new_switch=True
+        )
+        features = {
+            row["label"]: row["enabled"]
+            for row in AttachedStudioOwner._preference_features(self.studio())
+        }
+        self.assertIs(features["New switch"], True)
+        self.assertIs(features["New add-on"], False)
+        self.assertIs(features["Host file open"], True)
+        self.assertNotIn("New choice", features)
+
     def test_screen_save_restores_inheritance_and_keeps_other_choices(self):
         preferences.set_preferences(
             self.path, WORKSPACE, host_file_open=True, new_switch=True
@@ -257,6 +271,10 @@ class TuiRegistryTests(_Fixture, FastAsyncioTestCase):
                 "Read-only",
                 str(app.query_one("#workspace-preferences-result", Static).render()),
             )
+            label = app.query_one("#wspref-label-host_file_open", Label)
+            label.update("Host file open (install default: enabled)")
+            app.query_one(SettingsPanel).load_preferences(None, [], False)
+            self.assertEqual(str(label.render()), "Host file open")
 
 
 if __name__ == "__main__":

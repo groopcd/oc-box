@@ -349,11 +349,11 @@ class SettingsPanel(Vertical):
             value = shown["value"]
             if field.get("inherit"):
                 widget.value = "inherit" if value is None else str(value).lower()
+                label = field["label"]
                 if shown.get("inherited") is not None:
                     default = "enabled" if shown["inherited"] else "disabled"
-                    self.query_one(f"#wspref-label-{field['key']}", Label).update(
-                        f"{field['label']} (install default: {default})"
-                    )
+                    label += f" (install default: {default})"
+                self.query_one(f"#wspref-label-{field['key']}", Label).update(label)
             else:
                 widget.value = str(value) if field["kind"] == "number" else value
             widget.disabled = not editable
