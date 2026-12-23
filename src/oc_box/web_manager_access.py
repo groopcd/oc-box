@@ -42,8 +42,6 @@ class Capability(Enum):
     SESSION_ARCHIVE = "session-archive"
     SESSION_DELETE = "session-delete"
     WORKSPACE_REMOVE = "workspace-remove"
-    BACKUP = "backup"
-    RESTORE = "restore"
 
 
 def _origin(pattern, value):

@@ -894,7 +894,8 @@ class ImageArchiveSecurityTests(unittest.TestCase):
                 src_project = "/work/source-project"
                 proj_tar = _tar_bytes([(".oc-box-id", tarfile.REGTYPE, src_id + "\n")])
                 home_tar = _tar_bytes([("note.txt", tarfile.REGTYPE, b"home")])
-                reg_tar = backup_archive.registry_payload(src_id, src_project)
+                record = json.dumps({"id": src_id, "project": src_project})
+                reg_tar = _tar_bytes([("workspace.json", tarfile.REGTYPE, record)])
 
                 private, recipient = crypto.generate_identity()
                 enc_dir = root / "enc"

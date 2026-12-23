@@ -42,6 +42,63 @@ def wire(site, method, path, *, origin=None, body=b"", headers=()):
     )
 
 
+class AbsentRouteTests(unittest.TestCase):
+    """Studio offers no session merge, session restore or raw import route."""
+
+    ABSENT = (
+        b"/oc-box/studio/session-restore/propose",
+        b"/oc-box/studio/session-restore/status",
+        b"/oc-box/studio/session-merge/propose",
+        b"/oc-box/studio/session-merge/status",
+        b"/api/experimental/session/import",
+    )
+
+    def parse(self, role, path, fields):
+        site = SimpleNamespace(role=role, authority="a" * 32 + ".localhost:13456")
+        site.origin = "http://" + site.authority
+        body = b"x" * ingress._form_size(fields)
+        request = wire(site, b"POST", path, origin=site.origin, body=body)
+        return ingress._head(
+            request.partition(b"\r\n\r\n")[0],
+            site,
+            manager_reads=True,
+            manager_settings=True,
+            chat=True,
+            live_attach_chat=True,
+            session_ready=True,
+            terminal_enabled=True,
+        )
+
+    def test_session_merge_restore_and_import_are_not_routed(self):
+        operation, _, fields, _ = ingress._SESSION_ACTION_RULES[
+            b"POST " + ingress.SESSION_ACTION_PROPOSE_PATH + b" HTTP/1.1"
+        ]
+        # The same request shape reaches a route that Studio does offer.
+        self.assertIs(
+            self.parse(
+                ports.Role.MANAGER, ingress.SESSION_ACTION_PROPOSE_PATH, fields
+            )[0],
+            operation,
+        )
+        for path in self.ABSENT:
+            for role in (ports.Role.MANAGER, ports.Role.NATIVE):
+                with self.subTest(path=path, role=role):
+                    with self.assertRaises(ingress.IngressError):
+                        self.parse(role, path, fields)
+            with self.subTest(path=path, tables=True):
+                start = b"POST " + path + b" HTTP/1.1"
+                for table in (
+                    ingress._READ_RULES,
+                    ingress._SETTINGS_RULES,
+                    ingress._SESSION_ACTION_RULES,
+                ):
+                    self.assertNotIn(start, table)
+                self.assertNotIn(
+                    (b"POST", path),
+                    [rule[1:3] for rule in ingress._RULES + ingress._PAGE_RULES],
+                )
+
+
 class IngressTests(GuestOwnerFixture, unittest.TestCase):
     def test_factory_scoped_read_opcodes_require_full_local_studio_and_a_body(self):
         full = {

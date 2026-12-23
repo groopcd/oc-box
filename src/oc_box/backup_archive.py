@@ -278,76 +278,6 @@ def _member_size(member):
     return member.size
 
 
-def registry_payload(workspace, project):
-    """Create the registry component from reviewed identity fields in memory."""
-    data = json.dumps({"id": workspace, "project": project}, sort_keys=True).encode()
-    stream = io.BytesIO()
-    with tarfile.open(fileobj=stream, mode="w") as archive:
-        entry = tarfile.TarInfo("workspace.json")
-        entry.mode, entry.size = 0o600, len(data)
-        archive.addfile(entry, io.BytesIO(data))
-    return stream.getvalue()
-
-
-def verify_registry(stream, limit, record_limit, workspace, project):
-    """Check a registry component without writing any archived evidence."""
-    seen = set()
-    types = {}
-    matched = False
-    total = 0
-    with tarfile.open(fileobj=stream, mode="r|", tarinfo=BoundedTarInfo) as archive:
-        for member in archive:
-            if member.name == ".":
-                if seen or not member.isdir() or member.size != 0:
-                    raise ValueError("Invalid root directory archive entry")
-                seen.add(".")
-                continue
-            name = member.name.rstrip("/") if member.isdir() else member.name
-            path = _safe_name(name)
-            total += _member_size(member)
-            if total > limit or name in seen:
-                raise ValueError("Registry archive exceeds its bounds")
-            for parent in path.parents:
-                if types.setdefault(parent, tarfile.DIRTYPE) != tarfile.DIRTYPE:
-                    raise ValueError("Archive would traverse a symlink/non-directory")
-                if len(types) >= 2_000_000:
-                    raise ValueError("Registry archive exceeds its bounds")
-            seen.add(name)
-            if not member.isdir() and path in types:
-                raise ValueError("Archive entry collides with an ancestor directory")
-            if member.isreg():
-                types[path] = tarfile.REGTYPE
-            elif member.islnk():
-                if types.get(_safe_name(member.linkname)) != tarfile.REGTYPE:
-                    raise ValueError("Hardlink must name a prior regular archive entry")
-                types[path] = tarfile.REGTYPE
-            elif member.issym():
-                if "\0" in member.linkname:
-                    raise ValueError("Invalid link target")
-                types[path] = tarfile.SYMTYPE
-            elif member.isdir():
-                types[path] = tarfile.DIRTYPE
-            else:
-                raise ValueError("Device nodes, sockets, and FIFOs are not restored")
-            if name == "workspace.json":
-                if not member.isreg() or member.size > record_limit:
-                    raise ValueError(
-                        "Recovered registry must be a bounded regular file"
-                    )
-                with archive.extractfile(member) as record:
-                    value = json.load(record)
-                matched = (
-                    type(value) is dict
-                    and value.get("id") == workspace
-                    and value.get("project") == project
-                )
-    # Even discarded bytes must pass age's final authentication check.
-    while stream.read(1024 * 1024):
-        pass
-    if not matched:
-        raise ValueError("Recovered registry does not match manifest")
-
-
 def extract(root, limit, owners=False, *, stream=None):
     root = Path(root)
     if root.is_symlink() or not root.is_dir() or any(root.iterdir()):
@@ -1147,11 +1077,6 @@ if __name__ == "__main__":
     extract_parser.add_argument("root", type=Path)
     extract_parser.add_argument("--limit", type=int, required=True)
     extract_parser.add_argument("--owners", action="store_true")
-    verify_parser = actions.add_parser("verify-registry")
-    verify_parser.add_argument("workspace")
-    verify_parser.add_argument("project")
-    verify_parser.add_argument("--limit", type=int, required=True)
-    verify_parser.add_argument("--record-limit", type=int, required=True)
     sanitize_parser = actions.add_parser("sanitize-image")
     sanitize_parser.add_argument("--image-id", required=True)
     sanitize_parser.add_argument("--limit", type=int, required=True)
@@ -1166,16 +1091,6 @@ if __name__ == "__main__":
         if args.limit < 1:
             raise ValueError("A positive extraction bound is required")
         extract(args.root, args.limit, args.owners)
-    elif args.action == "verify-registry":
-        if args.limit < 1 or args.record_limit < 1:
-            raise ValueError("Positive registry verification bounds are required")
-        verify_registry(
-            sys.stdin.buffer,
-            args.limit,
-            args.record_limit,
-            args.workspace,
-            args.project,
-        )
     else:
         if args.limit < 1 or args.decompressed_limit < 1:
             raise ValueError("Positive image archive bounds are required")

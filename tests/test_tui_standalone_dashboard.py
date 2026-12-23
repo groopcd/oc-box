@@ -11,7 +11,7 @@ except ImportError:
     from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import Mock, patch
 
-from oc_box import backups, tui_operation_io as channel, tui_operations, tui_storage
+from oc_box import backups, tui_operation_io as channel, tui_storage
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
 if AVAILABLE:
@@ -207,21 +207,13 @@ class StandaloneBackupMetadataTests(unittest.TestCase):
             ):
                 channel.metadata(forbidden)
 
-    def test_workspace_inspection_checked_summary_accepts_standalone_and_ordinary(self):
-        request = {
-            "workspace": WS_STANDALONE,
-            "project": "/synthetic/project",
-        }
+    def test_workspace_summaries_pass_the_dashboard_channel_check(self):
         for standalone, version in ((True, "2.5.1"), (False, "2.4.1"), (False, None)):
             with self.subTest(standalone=standalone, version=version):
-                inspector = tui_operations._WorkspaceInspection(
-                    request, "/synthetic/project"
-                )
                 summary = backups.dashboard_summary(
                     _sample_manifest(standalone=standalone, opencode_version=version)
                 )
-                inspector.inspection(summary)
-                self.assertEqual(inspector.summary, summary)
+                self.assertEqual(channel.metadata(summary), summary)
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
