@@ -98,7 +98,8 @@ type part of the workspace ID; never suggest `--yes` to skip that.
 | Bash completion | `oc-box completion bash` | references/commands/completion.md |
 | Remove oc-box itself | `oc-box --uninstall` | references/commands/uninstall.md |
 
-Factory has more pages: references/commands/factory-requirements.md,
+Factory has more pages: references/commands/factory-the-factory-menu.md,
+references/commands/factory-requirements.md,
 references/commands/factory-starting-a-run.md,
 references/commands/factory-plan-approval-and-permissions.md,
 references/commands/factory-websites-and-notes.md,
@@ -172,7 +173,9 @@ holds a one-use token.
 - `oc-box terminal` opens a **shell** tied to a session, not the chat. `Ctrl-]`
   detaches and keeps it; `exit` ends it. `oc-box terminal --maintenance` needs the
   running launcher to exit. On OpenCode 1.x, `terminal` is the maintenance shell.
-- `--factory` opens the Factory menu only on the launch that starts the workspace.
+- On OpenCode 2.x the `/factory` menu is on by default, but only on the launch
+  that starts the workspace. `--no-factory` leaves it out once;
+  `oc-box preferences --factory off` saves that choice.
 
 **Timing**
 
