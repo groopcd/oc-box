@@ -1059,6 +1059,7 @@ def client_command(
     live_history_sync_sidebar=False,
     features_sidebar=None,
     factory_open=None,
+    factory_ui=None,
     engine_env=None,
 ):
     """No host pass_env, auth refresh, profiles, or vault unlock on attach.
@@ -1181,9 +1182,17 @@ def client_command(
         and live_connection() is connection
     ):
         raise box.BoxError("Factory requires the interactive private owner TUI.")
+    if factory_ui is not None and not (
+        factory_open is not None
+        and isinstance(factory_ui, str)
+        and re.fullmatch(r"[0-9a-f]{32}", factory_ui)
+    ):
+        raise box.BoxError("Invalid private workspace Factory channel.")
     if native_tui:
         if factory_open is not None:
             names["OC_BOX_FACTORY_TUI"] = "1"
+        if factory_ui is not None:
+            names["OC_BOX_FACTORY_UI"] = factory_ui
         if __package__:
             from . import ui_state
         else:

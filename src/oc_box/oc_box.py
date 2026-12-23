@@ -7292,6 +7292,29 @@ def _inside_container():
     )
 
 
+def _factory_channel(path, data, owner, menu):
+    """The channel for the Factory screens inside OpenCode: off unless enabled."""
+    try:
+        if __package__:
+            from . import factory_ui_channel
+        else:
+            import factory_ui_channel
+    except ImportError:
+        return None
+    if not factory_ui_channel.enabled():
+        return None
+    channel = factory_ui_channel.open_for_owner(
+        sys.modules[__name__], path, data, owner, start=menu._ensure
+    )
+    if channel is None:
+        startup_output.line(
+            "oc-box: The Factory channel could not start; /factory still opens "
+            "the host menu.",
+            flush=True,
+        )
+    return channel
+
+
 def _default_factory_menu(path, data, args, version, owner):
     """The /factory menu for a launch that could take ``--factory``, or None.
 
@@ -7491,6 +7514,7 @@ def launch_client(path, data, args, version, exported, owner=None):
         owner.set_live_history_sync(live_sync is not None)
     live_sync_stop = None
     factory_menu = None
+    factory_channel = None
     try:
         if args.command == "web":
             assert owner is not None
@@ -7531,6 +7555,8 @@ def launch_client(path, data, args, version, exported, owner=None):
                     ) from None
             else:
                 factory_menu = _default_factory_menu(path, data, args, version, owner)
+            if factory_menu is not None:
+                factory_channel = _factory_channel(path, data, owner, factory_menu)
             if not lifecycle_output.concise():
                 startup_output.line(
                     "oc-box: Opening OpenCode; plugins and MCP servers may need time to initialize.",
@@ -7588,6 +7614,11 @@ def launch_client(path, data, args, version, exported, owner=None):
                         if factory_menu is not None
                         else {}
                     ),
+                    **(
+                        {"factory_ui": factory_channel.name}
+                        if factory_channel is not None
+                        else {}
+                    ),
                     **({"activity_timeline": True} if activity_timeline else {}),
                     **({"inline_timestamps": True} if inline_timestamps else {}),
                     **(
@@ -7630,6 +7661,8 @@ def launch_client(path, data, args, version, exported, owner=None):
         earlier_failure = sys.exc_info()[0] is not None
         try:
             try:
+                if factory_channel is not None:
+                    factory_channel.close()
                 # A running workflow holds an owner lease, so stop it first.
                 if factory_menu is not None:
                     factory_menu.close()

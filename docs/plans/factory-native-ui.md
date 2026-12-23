@@ -2,9 +2,22 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status: phase 1 (design and prototype), 23 December 2026, on `v2.1.338.dev0`
-(`40c0b53`). Nothing here is shipped. The prototype uses fake data and has no
-channel to the host.
+Status, 23 December 2026: phase 1 (design and prototype) and phase 2 (host
+channel) are done, on `v2.1.338.dev0` with `fix/factory-first-run` (`83616c3`)
+merged. Nothing here is released. The channel is off by default, and the
+prototype screens still use fake data.
+
+## Decided
+
+1. A host-drawn confirmation for **apply only**. Plan approvals and permission
+   answers given inside OpenCode **can be forged by programs in the container**,
+   and that is accepted.
+2. Before apply the user must have seen the result summary, the flagged files
+   and the reviewers' objections; not the whole diff. "Flagged files" is read
+   here as their diffs, the stricter meaning; the line menu shows their list.
+3. Once the native screen works, the old line menu is **removed**, not kept as a
+   fallback. See [Removing the line menu](#removing-the-line-menu).
+4. The layout of the prototype captures is accepted as a first version.
 
 ## Goal
 
@@ -59,7 +72,8 @@ guard against a hostile process in the container (see Security).
    typed `yes`. A pasted character triggers no key.
 6. Chrome lines are one row and truncated, so they never push text out of view.
 
-The prototype implements these except paged replies and `hidden` requests. Its
+The prototype implements these except paged replies and `hidden` requests. For
+apply it still asks for the whole diff; phase 5 changes that to decision 2. Its
 capture scenario asserts them: an approval key pressed early does nothing, a
 jump to the end stays locked, a resize locks again, a plan revised while open
 locks, a pasted key answers nothing, and Enter alone neither discards nor
@@ -79,47 +93,55 @@ detect one.
 | `plugin_bridge.js` | in-container plugin adapter | Not a host channel |
 | Engine and history workers, `podman exec -i`, JSON lines | host ↔ container | Right transport, but started by the host, not reachable from the TUI |
 
-### Design: a relay the host starts
+### A relay the host starts (built)
 
 ```text
-TUI plugin ── unix socket ── relay (container) ══ pipes of podman exec -i ══ oc-box window process ── coordinator
-                             /run/oc-box-factory-ui/<nonce>.sock            (strict gateway)
+TUI plugin ── unix socket ── factory_ui_relay ══ pipes of podman exec -i ══ factory_ui_channel ── factory_ui_gateway ── coordinator
+                             /run/oc-box-factory-ui/<name>.sock              (owning window)      (checks every line)
 ```
 
-- The owning window starts the relay with `workspace_service.history_worker_command`
-  (the path the history worker already uses) and passes the socket name to its
-  TUI as `OC_BOX_FACTORY_UI`.
-- The relay is stdlib Python fed on stdin. It copies bounded lines and decides
-  nothing. It runs in the container, so **the host treats every byte from it as
-  hostile**.
-- The host listens on nothing. No mount, no network port, no container
-  recreation. SELinux: both socket ends carry the container's own label, and the
-  pipes are those of existing workers (to be confirmed on an enforcing host).
-- Lifetime: the window's. Pipe EOF removes the socket. A failed relay is not
-  restarted. Attached (second) windows get no channel.
+- Off unless the host sets `OC_BOX_FACTORY_CHANNEL=1`; then only for the owning
+  window that offers `/factory`. Its TUI gets `OC_BOX_FACTORY_UI=<name>`.
+- The relay is stdlib Python sent with `history_worker_command`. It copies lines
+  and decides nothing; **the host treats every byte from it as hostile**.
+- The host listens on nothing and gives it no credential. No mount, no network
+  port, no container recreation.
+- It lives as long as the window: stdin EOF removes the socket. A channel that
+  failed is not restarted. Attached (second) windows get none.
 
 ### Protocol
 
-One JSON object per line, one request at a time:
+One request per connection, one JSON line each way:
 
 ```json
 {"v":1,"id":7,"action":"orch_approve","payload":{"run_id":"F-0123456789abcdef","plan_revision":1},"generation":"<32 hex>"}
 {"v":1,"id":7,"ok":false,"error":"plan-changed"}
 ```
 
-Host gateway, in order:
+| Action | What it does |
+| --- | --- |
+| `orch_snapshot`, `orch_run`, `orch_models`, `orch_diff`, `orch_output`, `orch_transcript` | Read |
+| `orch_start`, `orch_approve`, `orch_answer`, `orch_message`, `orch_stop_agent`, `orch_stop`, `orch_pause`, `orch_resume`, `orch_discard` | Change; need `generation` |
+| `start` | Start the coordinator; takes nothing |
+| `apply` `{run_id, head}` | Ask the host to show its confirmation. Refused (`confirm-unavailable`) until phase 5 |
 
-1. At most 16 KiB a line, strict UTF-8 JSON, exact keys, no duplicate keys, deep
-   nesting refused. A framing violation closes the channel for the window.
-2. Action allowlist: the `orch_*` reads; `orch_start`, `orch_approve`,
-   `orch_answer`, `orch_message`, `orch_stop_agent`, `orch_stop`, `orch_pause`,
-   `orch_resume`, `orch_discard`, `orch_apply`; and `start` (start the
-   coordinator). **Not** `orch_shutdown` or `orch_recover`.
-3. `factory_orch_protocol.valid_request`; `source` is set by the host; `base`
-   must be `HEAD`. The workspace is the window's, never named by the caller.
-4. Rate limits (reads 10/s; writes 1/s, burst 3). Writes are never retried.
-5. Replies are the coordinator's, already validated by `factory_client.orch`.
-   Errors are codes from a closed set.
+`orch_apply`, `orch_recover` and `orch_shutdown` are not offered. A test fails
+when the coordinator gains an action that is neither offered nor left out.
+
+The gateway, in order:
+
+1. At most 16 KiB a line, strict UTF-8 JSON, exactly these five keys, no
+   duplicate keys, no fractions, deep nesting refused. Anything else **closes
+   the channel** for the window.
+2. Listed action; `factory_orch_protocol.valid_request` on the payload. For
+   `orch_start` the caller may not send `base` or `source`; the host sets `HEAD`
+   and `terminal`. The workspace is the window's.
+3. Rate: reads 40 then 20/s, changes 5 then 1/s, starts 2 then one per 10 s.
+   Refusals are held 0.2 s. A closing window takes no change.
+4. The next request is read only after the last reply was written, so replies
+   cannot pile up in the host.
+5. Replies are the coordinator's, validated by `factory_client.orch`, or a fixed
+   code. No error text. Changes are never retried.
 
 No request carries a path, an argument list or a command. `goal`, `message` and
 `check` are free text with byte limits; they reach model prompts and lookups,
@@ -143,116 +165,141 @@ never a shell, a path or a format string.
 your main session's shell and tools, every plugin and MCP server, anything your
 project's build or test scripts start. They run as the same user as the TUI.
 
-Factory agents and checks cannot: their sandbox has a private `/run`, a private
-network namespace and Landlock rules that allow no such socket.
+Factory agents and their commands cannot: inside their sandbox the socket's path
+does not exist, and reaching it through `/proc/1/root` is refused.
 
-### What such a process could do
+### What such a process can do
 
 - Read runs, plans, transcripts and diffs of this workspace, including runs
   started from the host.
 - Start runs with any goal and model. This spends money and **keeps the
   workspace running after you close the window**, until the runs end.
-- Approve plans and answer questions, including giving a sandboxed agent network
-  access for a run.
+- **Approve plans and answer permission and network questions**, including
+  giving a sandboxed agent network access for the rest of a run (decision 1).
 - Message, stop, pause and discard runs, losing paid, unapplied work.
-- Apply a ready result, unless the host confirmation is on.
-- **Lie to you**: change the plugin's files, replace the socket (show a harmless
-  diff and send approval for another head), or draw over the screen.
+- Ask the host to show its apply confirmation at a moment you did not choose.
+  It cannot confirm it.
+- Disable the channel for this window, or **lie to you**: change the plugin's
+  files, replace the socket (show a harmless diff and send approval for another
+  plan), or draw over the screen.
 
 What it already had without the channel: write access to your checkout (the
 project is mounted read-write), your model credentials, the network, and the
-files of Factory's agents and results. So a forged apply writes nothing it could
-not write itself.
+files of Factory's agents and results.
 
-What is new: driving a **host** process (starting, approving and answering), and
-a **new parser on the host**. Today a container process can do neither: the line
-menu takes its answers only from your keyboard.
+What is new: driving a **host** process, and a **new parser on the host**. With
+the line menu, a container program cannot approve or answer anything.
 
 ### Mitigations
 
 | Real | Cosmetic against container processes |
 | --- | --- |
-| Strict gateway, allowlist, no paths or arguments | Socket mode 0600 in a 0700 folder (same user) |
-| Host listens on nothing; relay bound to one window and workspace | Random socket name (readable in `/proc`) |
+| Gateway: allowlist, no paths or commands, bounded and rate limited | Socket mode 0600 in a 0700 folder (same user) |
+| Host listens on nothing; channel tied to one window and workspace | Random socket name (readable in `/proc`) |
 | Agent sandbox cannot reach the socket | Any token or signature held by the plugin |
 | Coordinator checks: revision, head, generation, hidden requests, run limits, time and budgets | The plugin's arming delay, read tracking and typed `yes` |
-| Host-side confirmation | `source` field, hidden or greyed actions |
+| Host-side confirmation of apply | `source` field, hidden or greyed actions |
 
-### Host-side confirmation
+### Host-side confirmation of apply (phase 5)
 
-The host process pauses the relay of the terminal, discards typed-ahead input
-and shows **its own** data from the coordinator. This is the current line menu's
-apply flow opened at the requested run: result summary page by page, flagged
-files and objections acknowledged, then a random `APPLY xxxxxx` code. A
-container process cannot write to the screen or be forwarded anything during
-that time, and cannot know the code.
+The channel's `apply` request calls the window's confirmation inside the host
+process; no terminal frame is involved. The host pauses the terminal relay,
+discards typed-ahead input and shows **its own** data from the coordinator:
 
-The request itself triggers it inside the host process; no terminal frame is
-involved.
+- the result summary, page by page, as the line menu does today;
+- the diffs of the flagged files, and a plain statement for any that the diff
+  cannot show (`not-shown`);
+- the reviewers' objections, and flags and objections acknowledged separately;
+- a random `APPLY xxxxxx` code to type. Only then does the host send
+  `orch_apply`, for exactly the head it showed.
 
-| Setting | Host asks for |
-| --- | --- |
-| `apply` (recommended default) | Apply |
-| `all` | Apply, plan approval, permission and network answers |
-| `off` | Nothing |
+A container process cannot write to the screen or be forwarded anything during
+that time, and cannot know the code. Because it can ask again and again, the
+confirmation must allow one request at a time, pause 30 s after a refusal and
+turn itself off for the window after three.
 
-The setting is changed on the host only, never through the channel. One request
-waits at a time; a refusal starts a 30 s pause, and three refusals turn
-channel apply off for the window.
-
-Limits: a container process can draw a look-alike of this screen. Typing into a
-fake authorises nothing on the host, but it can still mislead you. With
-`apply`, plan approval and answers remain forgeable.
+A container process can draw a look-alike of this screen. Typing into a fake
+authorises nothing on the host, but it can still mislead you.
 
 ## Build plan
 
-Effort is size of new code (tests extra, usually as much again).
+Effort is size of new code.
 
-| Phase | Milestone | New and changed files | Effort | Done when |
+| Phase | Milestone | Files | Effort | Done when |
 | --- | --- | --- | --- | --- |
-| 2 Channel | A read reaches the coordinator and returns | new `factory_ui_bridge.py`, `factory_ui_relay.py`; small hooks in `workspace_service.py`, `oc_box.py` | M, ~450 lines | Fake-Podman and hostile-input tests; one round trip on an enforcing SELinux host in a VM |
-| 3 Read screens | Run list, run, transcript, plan, diff, models on real data | new `factory_tui.tsx`, `factory_tui_rules.mjs`; `ui_state.py` packaging, `ui_state_tui.js` | M, ~700 | Node tests; captures on 2.6.6 and 2.6.7; an old or changed API leaves today's `/factory` |
-| 4 Actions | Start, approve, answer, message, stop, pause, discard | as above | M, ~400 | Every screen rule has a test; a full run driven from the TUI with fake models |
-| 5 Apply | Apply with host confirmation | hook in `terminal_ui.py`; reuse `factory_terminal_orch.py` | S–M, ~200 | PTY tests: typed-ahead, pasted and forged requests apply nothing |
-| 6 Release readiness | Audit, host checks, docs | `docs/cli.md`, invariants, tests | M | Security audit; rootless Podman acceptance in a VM; you decide to merge |
-
-Phase 2 comes first because it holds the security risk; review it on its own
-before building on it. Hooks in `oc_box.py` and the line menu wait until the
-other work in those files lands.
+| 2 Channel (**done**) | A request reaches the coordinator and returns | `factory_ui_gateway.py`, `factory_ui_channel.py`, `factory_ui_relay.py`; hooks in `workspace_service.py`, `oc_box.py` | M | Hostile-input tests; live round trip. **Not met:** the same from a host through real `podman exec` failed once, cause unknown |
+| 3 Read screens | Run list, run, transcript, plan, diff, models on real data | new `factory_tui.tsx`, `factory_tui_rules.mjs`; `ui_state.py` packaging, `ui_state_tui.js` | M, ~700 | Node tests; captures on 2.6.6 and 2.6.7 |
+| 4 Actions | New goal with a model **per role**, agent count, plan-first or start at once; approve, answer, message, stop, pause, discard | as above | M, ~450 | Every screen rule has a test; a full run driven from the TUI with fake models |
+| 5 Apply | Host confirmation (decision 2) | new host module from the line menu's paging and apply code; hook in `terminal_ui.py` | S–M, ~250 | PTY tests: typed-ahead, pasted, forged and repeated requests apply nothing |
+| 6 Release and removal | Audit, host checks, docs, channel on by default, line menu removed | `docs/cli.md`, invariants, tests | M | Security audit; rootless Podman acceptance in a VM; you decide to merge |
 
 ### Risks
 
 | Risk | Handling |
 | --- | --- |
-| Approvals move into a place container code can forge | Your decision below; host confirmation |
-| Host gateway bug | Small, separate, no paths or arguments, fuzz tests, review |
-| OpenCode plugin API or dialog behaviour changes | Capability checks, fall back to the line menu, captures per release |
-| `orch_models` drops **all** variants when more than 256 entries would result | Send variants as a list per model (protocol change) in phase 3 |
-| Very large diffs: up to 8 MiB to page and read | Load pages as read; see decision 3 |
-| Merge conflicts with work on the line menu and `oc_box.py` | New files; hooks last |
+| Gateway bug | Small, separate, hostile-input tests; review before phase 3 builds on it |
+| No in-window fallback after removal if the plugin API changes | Capability checks; `oc-box tui` and the CLI still work |
+| Dialog behaviour changes (preselected buttons) | Captures and assertions per OpenCode release |
+| Very large diffs | Load pages as read; only flagged files must be read |
+| Merge conflicts in `oc_box.py` | The hook is one helper and three lines |
 
-## Decisions for you
+## Removing the line menu
 
-1. Host confirmation default: `apply` (recommended), `all`, or `off`.
-2. With `apply`, are forgeable plan approvals and permission answers acceptable?
-   If not, choose `all`, which puts those answers back on the host screen.
-3. What must be read before apply in the TUI? The prototype requires the whole
-   diff; the line menu requires only the result summary. Suggestion: summary plus
-   the diffs of flagged files, the rest optional.
-4. Keep the line menu as fallback (recommended), and as the host confirmation.
+What `/factory`'s line menu does that the native plan does not cover, and where
+it would live once the menu is gone:
 
-## Not verified
+| Line menu today | After removal |
+| --- | --- |
+| `[w]` **Legacy review** (start, per-role findings) | `oc-box tui` Factory section, `oc-box factory start-review` and `findings`, browser dashboard |
+| `[w]` **Legacy Python implementation** (start) | `oc-box tui`, `oc-box factory implement`, browser dashboard |
+| Legacy view run, cancel, pause and resume the queue | `oc-box tui`, `oc-box factory status`, `cancel`, `pause`, `resume` |
+| Recover an unfinished apply | `oc-box factory recover`, `oc-box tui` (`R`), browser. The channel leaves `orch_recover` out; it could join the host confirmation screen |
+| List saved runs without starting the coordinator | `oc-box tui`; the native screen must `start` it, or phase 3 adds a read of saved runs |
+| Per-role models, agent count, start without plan approval | Missing from the prototype; added in phase 4 |
+| Answers and approvals only from your keyboard | Gone for plans and answers (decision 1) |
+| Works with an older coordinator, or if routes and dialogs break | `oc-box tui` and the CLI only |
 
-The relay and gateway are design only. No Podman, SELinux or host run was done.
-The captures show fake data in an isolated OpenCode, not an oc-box workspace.
+Legacy runs still need a coordinator: today the menu can start one; afterwards
+the native screen's `start` or `oc-box factory serve`, and the documentation
+must say so.
 
-## Reproducing the captures
+Code the menu carries that must **move, not be deleted**:
+
+- `factory_terminal_orch.py`: wording and helpers that `tui_orch.py` and
+  `factory_cli.py` import, and the paging and apply flow that phase 5 reuses.
+- `factory_terminal.OwnerMenu`: the coordinator's lifetime in the window and its
+  notices on close; the launch and the channel use it.
+- `terminal_ui.py`: the host terminal handoff, for the apply confirmation.
+
+## Verified and not verified
+
+Phase 2 was run inside an oc-box container (SELinux labels `container_t`): the
+relay at its real path, the gateway, the real coordinator socket of the test
+fake, and a plugin in OpenCode 2.6.7. Reads and a discard went through, both
+forms of apply were refused, closing left no socket or process, and a Factory
+agent sandbox could not reach the socket.
+
+**One host run failed.** In a disposable Fedora 45 VM (SELinux enforcing,
+rootless Podman 6.1.3), the launch hook started the relay through real
+`podman exec -i`, but its socket did not appear within 20 s. The cause is not
+determined: the test script did not check that the container was still running
+and kept no error output. One unconfirmed guess is that the rootless container
+had stopped with the user's last SSH session (no lingering). Until a host run
+passes, treat the channel as **not proven to work outside this container** and
+leave it off.
+
+Also not run: a workspace with devices, and the launch hook against a real
+oc-box workspace. The captures of the screens show fake data.
+
+## Reproducing
 
 ```bash
+uv run --no-project --with-editable . --with cryptography python -B -m unittest \
+  tests.test_factory_ui_channel tests.test_factory_terminal_launch
 node --test tools/prototypes/factory_native/rules.test.mjs
 uv run --no-project --with pyte --with pillow python3 -B \
   tools/prototypes/factory_native/capture.py /tmp/factory-captures
 ```
 
-It needs DejaVu Sans Mono. `OPENCODE_BIN` selects another OpenCode binary.
-OpenCode gets a private HOME and XDG folders and `--standalone`.
+The captures need DejaVu Sans Mono. `OPENCODE_BIN` selects another OpenCode
+binary. OpenCode gets a private HOME and XDG folders and `--standalone`.

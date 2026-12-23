@@ -347,6 +347,22 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   mode that was left on. Ask only a coordinator this launch started to exit
   (`orch_shutdown`), and do so before waiting for workspace clients, since its
   workers hold owner leases. It refuses while a run is unfinished; never force it.
+- **Factory host channel (`factory_ui_gateway.py`, `factory_ui_channel.py`,
+  `factory_ui_relay.py`):** For the Factory screens inside OpenCode; off unless
+  the host sets `OC_BOX_FACTORY_CHANNEL=1`, and only for the owning window that
+  offers `/factory`. See [the design](plans/factory-native-ui.md).
+  - Any process in the container can use it. By decision, that includes starting
+    runs, approving plans and answering permission and network requests. Apply
+    is the exception: only the host's own screen may send `orch_apply`. Never
+    forward it, or accept `ack_flags`/`ack_findings`, from the channel.
+  - The relay is not a security boundary. The gateway treats every byte as
+    hostile: one bounded request at a time, the next only after the last reply
+    is written; anything but the exact envelope closes the channel for good.
+  - Offer only actions listed in the gateway, never paths or commands.
+    `orch_recover` and `orch_shutdown` stay out. The host sets `base` and
+    `source`. Replies carry data or a fixed code, never error text.
+  - The host listens on nothing and gives the relay no credential. A channel
+    that cannot start never stops a launch.
 - **Factory state files:** Write `runs-v2.json`; only read the released
   `runs.json`, so a rollback keeps a file the earlier release accepts. A new
   incompatible record shape needs a new file name, not an edit in place.
