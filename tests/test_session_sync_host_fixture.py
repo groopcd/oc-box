@@ -2870,6 +2870,17 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                     with self.assertRaises(runner.Refusal):
                         h.reproduction()
 
+    def test_popen_stand_in_observes_calls_and_keeps_isinstance(self):
+        h = self.recovery_harness()
+        h.observe_popen = Mock(return_value="observed")
+        real = subprocess.Popen
+        with real([sys.executable, "-c", ""]) as child:
+            with patch.object(subprocess, "Popen", h.popen_observer()):
+                self.assertEqual(subprocess.Popen(["synthetic"], stdin=1), "observed")
+                self.assertIsInstance(child, subprocess.Popen)
+                self.assertNotIsInstance(object(), subprocess.Popen)
+        h.observe_popen.assert_called_once_with(["synthetic"], stdin=1)
+
     def test_reader_observer_guards_both_stores_before_forwarding_the_real_popen(self):
         for defect in (None, "source rows", "destination schedule", "actual failure"):
             h = self.recovery_harness()
