@@ -333,6 +333,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   never add a weaker fallback. The project, the workspace home (except listed
   toolchain folders), added volumes and private system files are hidden, and
   only the agent's folder is writable.
+  - Never grant a tree that holds `/etc`, `/opt` or `/usr/local`. A mask is
+    dropped when its file is replaced from outside, so only files public at
+    launch get a rule, each checked on the descriptor the rule is made from.
   - The private copy holds only what is reachable from the pinned commit. Do not
     use a local clone: it copies staged and stashed content.
   - The only ways out are coordinator sockets. The relay holds the model key,

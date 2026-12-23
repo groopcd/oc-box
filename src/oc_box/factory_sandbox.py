@@ -13,6 +13,7 @@ import contextlib
 import ctypes
 import errno
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -61,6 +62,9 @@ SYSTEM_DIRS = (
     "/lib64",
     "/var/lib/ca-certificates",
 )
+# Private files can live below these, and can be replaced or created while an
+# agent runs, so none of them is granted as a tree.
+GUARDED_DIRS = ("/etc", "/opt", "/usr/local")
 RUNTIME_DIR = "/opt/oc-box/runtime"
 _CONTAINER_MOUNTS = ("/etc/hostname", "/etc/hosts", "/etc/resolv.conf")
 # Interpreters and compilers only, never the folders that hold their credentials
@@ -232,8 +236,20 @@ def toolchain_dirs(home, project):
 
 
 def landlock_rules(agent_dir, toolchains=()):
-    """Every path a sandboxed command may use. Anything absent is denied."""
-    rules = [(path, _READ) for path in (*SYSTEM_DIRS, "/sys", *toolchains)]
+    """Every folder a sandboxed command may use. Anything absent is denied.
+
+    The guarded folders can only be listed: ``system_file_rules`` adds the files.
+    """
+    trees = [path for path in SYSTEM_DIRS if path not in ("/usr", *GUARDED_DIRS)]
+    # /usr folder by folder, so that /usr/local is in no granted tree.
+    with os.scandir("/usr") as entries:
+        trees += sorted(
+            entry.path
+            for entry in entries
+            if entry.path not in GUARDED_DIRS and not entry.is_symlink()
+        )
+    rules = [(path, _READ) for path in (*trees, RUNTIME_DIR, "/sys", *toolchains)]
+    rules.extend((path, READ_DIR) for path in ("/usr", *GUARDED_DIRS))
     rules.append(("/proc", READ_FILE | READ_DIR))
     rules.extend((path, _OWN) for path in (agent_dir, "/tmp", "/var/tmp", "/dev/shm"))
     rules.extend(
@@ -241,6 +257,41 @@ def landlock_rules(agent_dir, toolchains=()):
         for name in ("null", "zero", "full", "random", "urandom")
     )
     return rules
+
+
+def system_file_rules(skip=()):
+    """Rules for the files below the guarded folders that anyone may read now.
+
+    A rule belongs to the file, not to its name, so a private file that replaces
+    one of them, or is created later, has none. A public file that is replaced is
+    unreadable too, until the next launch. Each descriptor is only open until the
+    next one is asked for.
+    """
+
+    def failed(error):
+        # What is not listed gets no rule.
+        if not isinstance(error, (FileNotFoundError, PermissionError)):
+            raise error
+
+    for root in GUARDED_DIRS:
+        if not os.path.isdir(root):
+            continue
+        for path, folders, files, folder in os.fwalk(root, onerror=failed):
+            if path in skip or os.fstat(folder).st_mode & 0o005 != 0o005:
+                folders.clear()
+                continue
+            for name in files:
+                try:
+                    descriptor = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+                except FileNotFoundError:
+                    continue
+                try:
+                    # Judged on the descriptor the rule is made from.
+                    mode = os.fstat(descriptor).st_mode
+                    if stat.S_ISREG(mode) and mode & 0o004:
+                        yield descriptor, EXECUTE | READ_FILE
+                finally:
+                    os.close(descriptor)
 
 
 def mount_points(mountinfo):
@@ -912,7 +963,7 @@ def enter(spec, report_fd):
         with open("/proc/self/mountinfo") as handle:
             points = mount_points(handle.read())
         masked = [(path, os.path.isdir(path)) for path in foreign_mounts(points)]
-        for root in ("/etc", "/opt", "/usr/local"):
+        for root in GUARDED_DIRS:
             masked += [
                 (path, os.path.isdir(path))
                 for path in private_entries(root, (RUNTIME_DIR, project, home))
@@ -956,7 +1007,12 @@ def enter(spec, report_fd):
         os.setsid()  # its own process group, apart from the launcher's
         _drop_capabilities()
     with _step("landlock"):
-        _apply_landlock(landlock_rules(agent_dir, toolchains))
+        _apply_landlock(
+            itertools.chain(
+                landlock_rules(agent_dir, toolchains),
+                system_file_rules((RUNTIME_DIR, project, home)),
+            )
+        )
     with _step("seccomp"):
         install_seccomp(seccomp_program())
     with _step("setup"):

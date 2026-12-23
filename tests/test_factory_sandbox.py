@@ -146,6 +146,51 @@ class PolicyTests(unittest.TestCase):
                 self.assertFalse(rights & sandbox.RESOLVE_UNIX, path)
         paths = {path for path, _ in rules}
         self.assertFalse(paths & {"/", "/home", "/srv", "/var", "/dev", "/run"})
+        # No tree that can be read may hold a folder where private files live.
+        rights_of = dict(rules)
+        for guarded in sandbox.GUARDED_DIRS:
+            self.assertEqual(rights_of[guarded], sandbox.READ_DIR, guarded)
+            for path, rights in rules:
+                if rights & sandbox.READ_FILE:
+                    self.assertFalse(sandbox.inside(guarded, path), (guarded, path))
+        self.assertIn("/usr/bin", paths)
+
+    def granted(self, skip=()):
+        found = {}
+        for descriptor, rights in sandbox.system_file_rules(skip):
+            self.assertEqual(rights, sandbox.EXECUTE | sandbox.READ_FILE)
+            found[os.readlink(f"/proc/self/fd/{descriptor}")] = descriptor
+        return set(found)
+
+    def test_only_files_anyone_may_read_get_a_rule(self):
+        etc = Path(self.directory("etc"))
+        os.chmod(etc, 0o755)
+        for name, mode in (("passwd", 0o644), ("tool", 0o755), ("shadow", 0o640)):
+            (etc / name).write_text(name)
+            (etc / name).chmod(mode)
+        (etc / "link").symlink_to("shadow")
+        for name, mode in (("open", 0o755), ("closed", 0o750), ("skipped", 0o755)):
+            (etc / name).mkdir()
+            (etc / name / "inner").write_text(name)
+            (etc / name / "inner").chmod(0o644)
+            (etc / name).chmod(mode)
+        with unittest.mock.patch.object(sandbox, "GUARDED_DIRS", (str(etc), "/absent")):
+            self.assertEqual(
+                self.granted(skip=(f"{etc}/skipped",)),
+                {f"{etc}/passwd", f"{etc}/tool", f"{etc}/open/inner"},
+            )
+            real_open = os.open
+
+            def replace_then_open(path, flags, *args, **kwargs):
+                # A private file takes the name after it was listed.
+                if path == "passwd":
+                    (etc / "new").write_text("secret")
+                    (etc / "new").chmod(0o600)
+                    (etc / "new").replace(etc / "passwd")
+                return real_open(path, flags, *args, **kwargs)
+
+            with unittest.mock.patch.object(os, "open", replace_then_open):
+                self.assertNotIn(f"{etc}/passwd", self.granted())
 
     def test_added_volumes_below_system_folders_are_hidden(self):
         mountinfo = "\n".join(
@@ -814,6 +859,60 @@ class KernelSandboxTests(unittest.TestCase):
         # /proc still numbers processes as outside: tools that look up their own
         # or a child's ID there (ps, pkill, psutil) do not work in the sandbox.
         self.assertEqual(output.decode().split(), ["143", "-15", "unknown", "False"])
+
+    def test_private_files_arriving_during_a_run_stay_unreadable(self):
+        folders = []
+        for guarded in sandbox.GUARDED_DIRS:
+            if os.access(guarded, os.W_OK):
+                folder = tempfile.mkdtemp(prefix="oc-box-test-", dir=guarded)
+                self.addCleanup(shutil.rmtree, folder, True)
+                os.chmod(folder, 0o755)
+                folders.append(Path(folder))
+        if not folders:
+            self.skipTest("no system folder is writable here")
+
+        def put(path, text, mode):
+            draft = path.with_name(path.name + ".draft")
+            draft.write_text(text)
+            draft.chmod(mode)
+            draft.replace(path)
+
+        for folder in folders:
+            put(folder / "secret", "OLD-SECRET", 0o600)
+            put(folder / "public", "public", 0o644)
+            put(folder / "rewritten", "public", 0o644)
+        script = (
+            "import json, pathlib, sys, time\n"
+            "def read(path):\n"
+            "    try: return pathlib.Path(path).read_text()\n"
+            "    except PermissionError: return None\n"
+            "pathlib.Path('ready').touch()\n"
+            "while not pathlib.Path('go').exists(): time.sleep(0.02)\n"
+            "names = ('secret', 'public', 'rewritten', 'new', 'sub/key', 'sub/open')\n"
+            "print(json.dumps({f + '/' + n: read(f + '/' + n)"
+            " for f in sys.argv[1:] for n in names}))\n"
+        )
+        process = self.launch(
+            self.spec(["/usr/bin/python3", "-I", "-c", script, *map(str, folders)])
+        )
+        for _ in range(500):
+            if (self.agent_dir / "ready").exists():
+                break
+            time.sleep(0.02)
+        for folder in folders:
+            put(folder / "secret", "NEW-SECRET", 0o600)  # replaced
+            put(folder / "rewritten", "NOW-SECRET", 0o600)  # public made private
+            put(folder / "new", "LATER-SECRET", 0o600)  # created
+            (folder / "sub").mkdir(mode=0o755)
+            put(folder / "sub/key", "SUB-SECRET", 0o600)
+            put(folder / "sub/open", "later", 0o644)  # public, but not at launch
+        (self.agent_dir / "go").touch()
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        self.assertEqual(
+            {key: value for key, value in json.loads(output).items() if value},
+            {f"{folder}/public": "public" for folder in folders},
+        )
 
     def test_scratch_space_and_process_count_are_bounded(self):
         script = (
