@@ -376,6 +376,11 @@ def removable(run):
     return run["state"] in REMOVABLE_STATES and not run["recoverable"]
 
 
+def own_title(run):
+    """A run's title; "" where it has none, as after a restart, and shows its ID."""
+    return "" if run["title"] == run["id"] else run["title"]
+
+
 def run_group(state, waiting=False):
     """``waiting`` is True while the run has a pending request."""
     return "needs_you" if waiting else RUN_GROUPS[state]

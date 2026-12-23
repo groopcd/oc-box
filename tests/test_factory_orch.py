@@ -1312,6 +1312,32 @@ class RemovingRunsTests(OrchestratorCase):
         self.assertIn("Removed 1 finished run.", output)
         self.assertEqual(self.listed(), {ready})
 
+    def test_a_discarded_run_does_not_show_apply_as_done(self):
+        def marks(run_id):
+            stages = {s["id"]: s["state"] for s in self.view(run_id)["stages"]}
+            return stages["verify"], stages["apply"]
+
+        ready = self.discarded()
+        self.result_options = {"check": "failed"}
+        failed = self.start()
+        self.in_state(failed, "failed")
+        self.call("orch_discard", run_id=failed)
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.assertEqual(marks(ready), ("done", "waiting"))
+                self.assertEqual(marks(failed), ("failed", "waiting"))
+            self.shut_down()
+            self.start_coordinator()
+
+    def test_a_restored_run_is_named_by_its_id_once(self):
+        run_id = self.ready()
+        self.shut_down()
+        self.start_coordinator()
+        for action, options in (("runs", {}), ("show", {"run_id": run_id})):
+            with self.subTest(action=action):
+                first = self.command(action, **options).splitlines()[0]
+                self.assertEqual(first.count(run_id), 1, first)
+
     def test_an_older_coordinator_is_named_as_such(self):
         gone = self.discarded()
         older = tuple(

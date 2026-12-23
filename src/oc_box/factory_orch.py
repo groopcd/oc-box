@@ -1523,8 +1523,16 @@ class Orchestrator:
     # ---- views ----------------------------------------------------------------
     def _stages(self, run):
         state = run.state
-        if state in ("applied", "discarded"):
+        if state == "applied":
             current, status = len(protocol.STAGES), "done"
+        elif state == "discarded":
+            failed = run.failed_stage
+            if failed is None and run.checks_passed is False:
+                failed = _STAGE_OF["verifying"]
+            if failed is not None:
+                current, status = failed, "failed"
+            else:  # nothing was applied; without a result, nothing is known done
+                current, status = (_STAGE_OF["ready"] if run.head else 0), "waiting"
         elif state in _STAGE_OF and state != "uncertain":
             current, status = _STAGE_OF[state], "active"
         else:

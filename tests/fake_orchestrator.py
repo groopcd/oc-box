@@ -556,8 +556,10 @@ class FakeOrchestrator:
         state = view["state"]
         if state in _STAGE:
             current, status = _STAGE[state], "active"
-        elif state in ("applied", "discarded"):
+        elif state == "applied":
             current, status = len(protocol.STAGES), "done"
+        elif state == "discarded":
+            current, status = len(protocol.STAGES) - 1, "waiting"
         else:
             current = 1 if run.failed_stage is None else run.failed_stage
             status = "failed"

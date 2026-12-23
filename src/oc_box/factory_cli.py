@@ -395,7 +395,7 @@ def _print_run(protocol, run):
     else:
         from factory_terminal_orch import command_text
 
-    print(f"{run['id']}  {run['title']}")
+    print("  ".join(filter(None, (run["id"], protocol.own_title(run)))))
     reason = f" ({run['reason']})" if run["reason"] else ""
     paused = ", paused" if run["paused"] else ""
     print(f"State: {run['state']}{reason}{paused} - {run['summary']}")
@@ -604,10 +604,8 @@ def _orchestrate(box, client, path, data, args):
             return
         for row in view["runs"]:
             recover = "  [recover available]" if row["recoverable"] else ""
-            print(
-                f"{row['id']}  {row['state']}  {row['title']}  "
-                f"({row['summary']}){recover}"
-            )
+            named = (row["id"], row["state"], protocol.own_title(row))
+            print(f"{'  '.join(filter(None, named))}  ({row['summary']}){recover}")
         if not view["runs"]:
             print("No orchestrator runs.")
     elif action == "goal":
@@ -714,7 +712,8 @@ def _orchestrate(box, client, path, data, args):
     elif action == "clear-finished":
         rows = [row for row in view["runs"] if protocol.removable(row)]
         for row in rows:
-            print(f"{row['id']}  {row['state']}  {row['title']}")
+            named = (row["id"], row["state"], protocol.own_title(row))
+            print("  ".join(filter(None, named)))
         if not rows:
             print("No finished run to remove.")
         if not args.confirm:
@@ -865,8 +864,13 @@ def _print_held(runs):
         "A Factory coordinator is running for this workspace; the window that "
         "started it is closed or not answering."
     )
+    if __package__:
+        from . import factory_orch_protocol as protocol
+    else:
+        import factory_orch_protocol as protocol
     for row in runs:
-        print(f"  {row['id']}  {row['state']}  {row['title']}  ({row['summary']})")
+        named = (row["id"], row["state"], protocol.own_title(row))
+        print(f"  {'  '.join(filter(None, named))}  ({row['summary']})")
     if not runs:
         print("It holds no unfinished run and ends shortly.")
         return

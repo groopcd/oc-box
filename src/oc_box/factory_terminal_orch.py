@@ -95,7 +95,9 @@ def _rows(text, columns, *, diff=False):
     """``text`` as screen rows, with nothing dropped.
 
     Long lines continue after a mark, so wrapped text never starts a row the way
-    the menu's own lines do. In a diff the mark keeps the line's own sign.
+    the menu's own lines do. They break between words, and keep the space, so
+    only a word too long for a row is split. A diff breaks anywhere, and its mark
+    keeps the line's own sign.
     """
     rows = []
     for line in text.split("\n"):
@@ -106,13 +108,25 @@ def _rows(text, columns, *, diff=False):
             mark = (line[:1] if line[:1] in ("+", "-") else " ") + "\u21b3 "
         else:
             mark = "  \u21b3 "
-        row, used = "", 0
-        for char in line:
-            if used + _cells(char) >= columns:
+        row, used, start = "", 0, 0  # ``start``: cells the row begins with
+        for piece in [line] if diff else re.split(r"( +)", line):
+            width = sum(map(_cells, piece))
+            fits_a_row = len(mark) + 1 + width < columns
+            if (
+                not diff
+                and not piece.startswith(" ")
+                and used + width >= columns
+                and fits_a_row
+                and used > start
+            ):
                 rows.append(row)
-                row, used = mark, len(mark) + 1
-            row += char
-            used += _cells(char)
+                row, used, start = mark, len(mark) + 1, len(mark) + 1
+            for char in piece:
+                if used + _cells(char) >= columns:
+                    rows.append(row)
+                    row, used, start = mark, len(mark) + 1, len(mark) + 1
+                row += char
+                used += _cells(char)
         rows.append(row)
     return rows
 
@@ -256,14 +270,10 @@ class _Menu:
         pick_models,
         size,
         clear,
-        closes,
     ):
         self.box, self.path, self.data = box, path, data
         self._show, self._ask, self.checked = show, ask, checked
         self.pick_models, self.size, self.clear = pick_models, size, clear
-        self.footer = "Updates by itself"
-        if closes:
-            self.footer += f" · this menu closes at {closes}"
         self.notes = []  # outcomes for the top of the next screen
         self.goal = ""  # kept for another try within this menu only
 
@@ -298,7 +308,7 @@ class _Menu:
 
         def draw():
             self.clear()
-            self.show(f"{notes}{drawn[1]}{self.footer}\n")
+            self.show(f"{notes}{drawn[1]}Updates by itself\n")
 
         def idle():
             nonlocal drawn, state
@@ -570,7 +580,7 @@ class _Menu:
         )
 
     def stop(self, run, generation):
-        self.show(f"\nStop run {run['id']}: {_one(run['title'])}\n")
+        self.show(f"\nStop run {_named(run)}\n")
         if not self.yes("stop this run, ending its agents and removing its results"):
             self.note("The run was not stopped.")
             return
@@ -1002,9 +1012,14 @@ def _asks(run, request):
     return f"{who} asks to {verb}", "\n".join(request["resources"])
 
 
+def _named(run):
+    """``title · ID``, or the ID alone for a run with no title of its own."""
+    return " · ".join(filter(None, (_one(protocol.own_title(run)), run["id"])))
+
+
 def _status_text(run):
     lines = [
-        f"\nRun: {_one(run['title']) or run['id']} · {run['id']}",
+        f"\nRun: {_named(run)}",
         " · ".join(
             STAGE_NAMES[stage["id"]] + _MARKS[stage["state"]] for stage in run["stages"]
         ),
@@ -1170,14 +1185,13 @@ def menu(
     pick_models,
     size=lambda: (80, 24),
     clear=lambda: None,
-    closes="",
     first=None,
 ):
     """Run the orchestrator menu; return ``WORKFLOWS`` to open the other one.
 
     ``ask(prompt, idle=None, paging=False)`` returns None once the host terminal
-    handoff ends, which leaves at once. ``closes`` is when that happens at latest.
-    ``first`` is a choice the user already made on ``saved_menu``.
+    handoff ends, which leaves at once. ``first`` is a choice the user already made
+    on ``saved_menu``.
     """
     return _Menu(
         box,
@@ -1189,5 +1203,4 @@ def menu(
         pick_models=pick_models,
         size=size,
         clear=clear,
-        closes=closes,
     ).runs(first)

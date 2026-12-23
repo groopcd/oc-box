@@ -437,9 +437,34 @@ class OrchestratorMenuTests(_MenuCase):
             self.assertIn("  1. Add a workspace summary command", redrawn)
             self.assertIn(f"  {count + 1}. A newer question", redrawn)
             # The confirmation says which run that is.
-            self.assertIn(f"Stop run {shown}: Add a workspace summary", self.text)
+            self.assertIn(
+                f"Stop run Add a workspace summary command · {shown}", self.text
+            )
             # Coming back from a run is a new list, numbered in order again.
             self.assertIn("  1. A newer question", "".join(self.shown).split(CLEAR)[-1])
+
+    def test_a_run_without_a_title_is_headed_by_its_id_once(self):
+        with self.fake("ready") as fake:
+            run = fake._runs[-1]
+            run.view["title"] = run.view["id"]  # as restored: titles are not saved
+            fake._touch(run)
+            self.menu("1", "", "", size=(80, 200))
+            self.assertIn(f"\nRun: {run.view['id']}\n", self.text)
+
+    def test_long_lines_wrap_between_words(self):
+        rows = factory_terminal_orch._rows
+        self.assertEqual(
+            rows("alpha beta gamma delta", 12),
+            ["alpha beta ", "  \u21b3 gamma ", "  \u21b3 delta"],
+        )
+        # A word too long for any row is split, and nothing is dropped.
+        line = "go /" + "a" * 30 + " now  and  then"
+        split = rows(line, 12)
+        self.assertEqual("".join(r.removeprefix("  \u21b3 ") for r in split), line)
+        self.assertTrue(all(len(row) < 12 for row in split))
+        # A diff is code: it breaks at the edge, as before.
+        self.assertEqual(rows("+alpha beta gamma", 12, diff=True)[0], "+alpha beta")
+        self.assertEqual(rows("+alpha betagamma", 12, diff=True)[0], "+alpha beta")
 
     def test_a_number_whose_run_is_gone_opens_nothing(self):
         with self.fake() as fake:
