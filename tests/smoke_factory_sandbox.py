@@ -74,6 +74,9 @@ class FakeModel(BaseHTTPRequestHandler):
                 "path": self.path,
                 "fields": sorted(body),
                 "instructed": INSTRUCTION.encode() in raw,
+                "tools": bool(body.get("tools")),
+                # The sandbox probe's own direct calls to the model.
+                "probe": any(m.get("content") == "x" for m in messages),
                 "effort": body.get("reasoning_effort"),
             }
         )
@@ -492,6 +495,11 @@ def lifecycle(args, agent, project, facts, tcp, canary):
         processes_with(marker) == [] and processes_with(f"7{marker}") == [],
     )
     check("model requests carried the real key", all(r["key"] for r in FakeModel.seen))
+    check(
+        "no session title was asked for: every request of the agent carries tools",
+        all(r["tools"] for r in FakeModel.seen if not r["probe"]),
+        [r for r in FakeModel.seen if not r["tools"] and not r["probe"]],
+    )
     fields = sorted({name for request in FakeModel.seen for name in request["fields"]})
     print("      request fields from stock OpenCode:", fields)
     check(

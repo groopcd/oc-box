@@ -593,37 +593,37 @@ def run_exhausted(agent, label, code, expected_upstream):
 
 
 def run_parallel(agent):
-    """OpenCode asks for the title while the turn runs: neither may fail."""
+    """Two turns at once, with room in the budget for one request at its worst."""
     first = len(inference(FakeCopilot.seen))
     agent.create()
     agent.start()
-    session = agent.session(permissions=ALLOW_ALL)
+    sessions = [agent.session(permissions=ALLOW_ALL) for _ in range(2)]
     script = [["shell", {"command": "echo one"}]]
     FakeCopilot.delay = 2
     try:
-        agent.prompt(session, "SCRIPT:" + json.dumps(script) + ":END")
-        idle = agent.wait(session, 180)
-        time.sleep(5)  # the title may finish after the turn
+        for session in sessions:
+            agent.prompt(session, "SCRIPT:" + json.dumps(script) + ":END")
+        idle = all([agent.wait(session, 180) for session in sessions])
+        time.sleep(3)  # anything asked for beside the turns would follow
     finally:
         FakeCopilot.delay = 0
-    failures = errors_of(agent.messages(session))
-    info = json.loads(agent.export_session(session))
+    failures = [e for s in sessions for e in errors_of(agent.messages(s))]
     agent.stop()
-    sent = len(inference(FakeCopilot.seen)) - first
-    held = agent.relay_stats.get("held", 0)
+    upstream = inference(FakeCopilot.seen)[first:]
     check(
         "parallel: a request that had to wait is held, not refused",
-        held >= 1 and not agent.relay_stats["refused"],
+        agent.relay_stats.get("held", 0) >= 1 and not agent.relay_stats["refused"],
         agent.relay_stats,
     )
     check(
-        "parallel: the turn finished without an error", idle and not failures, failures
+        "parallel: both turns finished without an error",
+        idle and not failures,
+        failures,
     )
-    title = str((info.get("info") or info).get("title"))
     check(
-        "parallel: the title and both turn steps reached Copilot",
-        sent == 3 and not title.startswith("New session"),
-        (sent, title),
+        "parallel: only the four turn steps reached Copilot, no title request",
+        len(upstream) == 4 and all(r["body"].get("tools") for r in upstream),
+        [bool(r["body"].get("tools")) for r in upstream],
     )
 
 

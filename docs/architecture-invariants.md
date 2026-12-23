@@ -358,6 +358,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     The lower limit comes from a launcher-written read-only file that bash reads
     (`BASH_ENV`), and the config pins bash; MCP, language and formatter servers
     and plugins do not go through it.
+  - Agents never ask for session titles (a title is set at creation and the title
+    agent disabled): a dropped title request is charged its whole reservation.
   - Never discard the cause of a failed launch or server: `factory_sandbox.note`
     keeps a step and an errno, signal or exception name, which the engine sends
     to the host journal. Fixed user-facing codes and messages do not change.
