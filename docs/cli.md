@@ -2185,6 +2185,11 @@ arguments. Agents have no network except the model. A request for another HTTPS
 site asks you in either permission mode: `once` lets that agent reach it, `run`
 every builder, and `deny` refuses. An agent can send data to a site you allow.
 
+Commands, patterns, paths, diffs, check output and model names are shown with
+control, invisible and right-to-left characters written out, as in `\u3164`, so
+nothing in them can hide or change its order. Prose, such as goals, notes and
+review text, keeps right-to-left letters.
+
 `show` lists the plan, agents, open questions, notes between agents, changed
 files, files that run or instruct later (such as OpenCode settings, hooks, CI,
 scripts or files your ignore rules hide), checks and reviews. `message`,

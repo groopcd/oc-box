@@ -2401,6 +2401,11 @@ another HTTPS site asks you in either permission mode: ‘once’ lets that
 agent reach it, ‘run’ every builder, and ‘deny’ refuses.  An agent can
 send data to a site you allow.
 
+Commands, patterns, paths, diffs, check output and model names are shown
+with control, invisible and right-to-left characters written out, as in
+‘\u3164’, so nothing in them can hide or change its order.  Prose, such
+as goals, notes and review text, keeps right-to-left letters.
+
 ‘show’ lists the plan, agents, open questions, notes between agents,
 changed files, files that run or instruct later (such as OpenCode
 settings, hooks, CI, scripts or files your ignore rules hide), checks
@@ -7153,20 +7158,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options219185
-Node: Lifecycle and persistence318307
-Node: Distribution images320726
-Node: Sessions and recovery326382
-Node: Devices and host permissions333068
-Node: Resource reports335425
-Node: Configuration and environment337765
-Node: Files350040
-Node: Exit status360950
-Node: Examples362358
-Node: Troubleshooting364526
-Node: Installation and manuals377193
-Node: Authors and license387777
-Node: See also388384
+Node: Options219469
+Node: Lifecycle and persistence318591
+Node: Distribution images321010
+Node: Sessions and recovery326666
+Node: Devices and host permissions333352
+Node: Resource reports335709
+Node: Configuration and environment338049
+Node: Files350324
+Node: Exit status361234
+Node: Examples362642
+Node: Troubleshooting364810
+Node: Installation and manuals377477
+Node: Authors and license388061
+Node: See also388668
 
 End Tag Table
 

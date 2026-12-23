@@ -410,6 +410,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     and the question must be among those shown. Quote each line of an agent's
     note so it cannot pose as another message.
   - Match grant wildcards without backtracking.
+  - Show what the user approves or compares (commands, patterns, paths, hosts,
+    diffs, output, model names) through `factory_text.visible`, which writes out
+    invisible, default-ignorable and right-to-left characters; prose keeps
+    right-to-left letters. Escape, never drop, and apply it again in the
+    coordinator to whatever an engine reports.
   - Find the detached coordinator with `orch_snapshot`; the legacy `snapshot`
     fails once the launching window is gone.
   - Saved results not read yet are `results-loading`, never missing. Listing
