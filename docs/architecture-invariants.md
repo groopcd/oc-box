@@ -738,6 +738,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## Guarded lifecycle, devices, migration, and cleanup
 
+- **`purge_projection.py` transcript entries**: Plain guarded purge authorizes
+  deleting the private home, so an entry qualifies only when it is finished and
+  everything it refers to is inside it. Add a kind or field only from captured
+  native shapes that are identical in SQLite, in the export and after host
+  import. Unknown and unfinished entries keep refusing; do not relax this to
+  make a particular workspace pass.
 - **`entrypoint_migration.py`**: Explicitly approved one-time host replacement
   of the exact stopped legacy passive command, only during owning guarded start
   and only before runtime enrollment. Preserve canonical names, the project, the

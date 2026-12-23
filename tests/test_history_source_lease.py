@@ -1039,9 +1039,9 @@ class GuardedPurgeTranscriptTests(unittest.TestCase):
                 ),
             ),
             (
-                "unproved snapshot",
+                "malformed snapshot",
                 "UPDATE session_message SET data=? WHERE id=?",
-                (json.dumps({**self.assistant_data, "snapshot": {}}), self.assistant),
+                (json.dumps({**self.assistant_data, "snapshot": "x"}), self.assistant),
             ),
             (
                 "unproved media",
@@ -1074,6 +1074,105 @@ class GuardedPurgeTranscriptTests(unittest.TestCase):
                 with self.assertRaises(bridge.FixedError) as error:
                     self.transcript()
                 self.assertEqual(str(error.exception), bridge.PURGE_TRANSCRIPT_LIMIT)
+
+
+class GuardedPurgeEntryKindTests(unittest.TestCase):
+    """Shapes OpenCode 2.6.7 really writes, and the near misses beside them."""
+
+    PNG = "data:image/png;base64,c3ludGhldGlj"
+
+    def signature(self, **item):
+        item = {"id": "msg_synthetic", "time": {"created": 1}, **item}
+        return bridge._purge_transcript_signature("ses_synthetic", [item])
+
+    def tool(self, **state):
+        part = {"type": "tool", "id": "call_1", "name": "read", "state": state}
+        return {
+            "type": "assistant",
+            "time": {"created": 1, "completed": 2},
+            "content": [part],
+        }
+
+    def refused(self, **item):
+        with self.assertRaises(bridge.FixedError):
+            self.signature(**item)
+
+    def test_finished_session_entries_qualify(self):
+        finished = {"created": 1, "completed": 2}
+        for item in (
+            {"type": "idle", "outcome": "succeeded"},
+            {"type": "idle", "outcome": "interrupted", "error": {}},
+            {"type": "agent-switched", "agent": "plan", "previous": "build"},
+            {"type": "model-switched", "model": {"id": "m", "providerID": "p"}},
+            {"type": "location-switched", "location": {}, "previous": None},
+            {"type": "system", "text": "notice", "metadata": {}},
+            {"type": "synthetic", "text": "job done", "description": "job"},
+            {
+                "type": "shell",
+                "time": finished,
+                "shellID": "sh_1",
+                "command": "echo",
+                "status": "killed",
+                "output": {"output": "", "truncated": False},
+            },
+            {
+                "type": "compaction",
+                "reason": "manual",
+                "status": "completed",
+                "summary": "s",
+            },
+            {"type": "compaction", "reason": "auto", "status": "failed", "error": {}},
+            {"type": "user", "text": "t", "files": [{"data": "eA==", "mime": "a/b"}]},
+            self.tool(status="error", error={"type": "x", "message": "m"}),
+            self.tool(
+                status="completed",
+                content=[{"type": "file", "uri": self.PNG, "mime": "image/png"}],
+            ),
+            {
+                **self.tool(status="completed", content=[{"type": "text", "text": ""}]),
+                "snapshot": {"start": "a", "end": "b", "files": []},
+            },
+        ):
+            with self.subTest(item=item):
+                self.assertRegex(self.signature(**item), r"^[0-9a-f]{64}$")
+
+    def test_unfinished_unknown_or_outside_content_is_refused(self):
+        shell = {"type": "shell", "shellID": "sh_1", "command": "c", "output": {}}
+        for item in (
+            {"type": "skill", "skill": "s", "name": "n", "text": "t"},
+            {"type": ["idle"]},
+            {"type": "idle"},
+            {"type": "idle", "outcome": "pending"},
+            {"type": "idle", "outcome": "succeeded", "path": "/private"},
+            {"type": "agent-switched", "agent": 1},
+            {**shell, "status": "running"},
+            {**shell, "status": "exited"},
+            {"type": "compaction", "reason": "auto", "status": "running"},
+            {"type": "compaction", "reason": "auto", "status": "completed"},
+            {
+                "type": "compaction",
+                "reason": "auto",
+                "status": "completed",
+                "summary": "s",
+                "native": {},
+            },
+            {"type": "user", "text": "t", "files": [{"mime": "a/b"}]},
+            self.tool(status="running", content=[{"type": "text", "text": ""}]),
+            self.tool(status="completed", content=[]),
+            self.tool(status="error"),
+            self.tool(
+                status="completed",
+                content=[{"type": "file", "uri": "file:///x", "mime": "a/b"}],
+            ),
+        ):
+            with self.subTest(item=item):
+                self.refused(**item)
+
+    def test_an_attached_file_may_exceed_the_metadata_bound(self):
+        large = "x" * (bridge._PURGE_METADATA_ROW_BYTES + 1)
+        self.signature(type="user", text=large)
+        with self.assertRaises(bridge.FixedError):
+            bridge._purge_native_metadata({"metadata": {"note": large}})
 
 
 class DatabaseTests(unittest.TestCase):

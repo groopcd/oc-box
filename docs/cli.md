@@ -2838,6 +2838,16 @@ closed before removal). Device mappings, extra Podman options, and uncertain
 transitions are not admitted. No runtime is
 installed and no vault or provider credentials are refreshed.
 
+Every stored conversation entry must be finished and of a recognized kind:
+messages, tool calls that completed or failed, attachments and tool files held
+inside their entry, `!` commands, compaction results, and OpenCode's notices such
+as agent or model changes. Each must be identical in the workspace, in
+OpenCode's export and in the host copy. An unfinished turn, a `skill` entry, a
+file held outside its entry or anything unrecognized refuses, and nothing is
+removed. OpenCode's file snapshots, used by undo and revert, live in the private
+home and are not kept; history synchronization does not copy them either. One
+entry may be up to 32 MiB and all conversations together up to 64 MiB.
+
 The guarded path uses one verified Podman store throughout the final history
 sync and stopped-state check. Only then can it remove the exact container
 and private home, one at a time, without force. It verifies both absences

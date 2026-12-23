@@ -1,5 +1,6 @@
 """Confirmed disposal of an exact old guarded workspace, without startup."""
 
+import base64
 import contextlib
 from dataclasses import dataclass, fields, replace
 import fcntl
@@ -11,6 +12,7 @@ import stat
 import subprocess
 from types import SimpleNamespace
 import time
+import zlib
 
 if __package__:
     from . import (
@@ -106,9 +108,13 @@ def _history_worker_source(package):
 
     projection = (package / "purge_projection.py").read_text(encoding="utf-8")
     bridge = (package / "opencode_v2_io.py").read_text(encoding="utf-8")
-    # This source is shipped with the launcher, not taken from input.
+    # This source is shipped with the launcher, not taken from input. Compressed
+    # to keep the worker under Linux's single-argument limit.
+    encoded = base64.b64encode(zlib.compress(projection.encode("utf-8")))
     return named_native_worker_source(
-        f"_guarded_purge_projection_source = {projection!r}\n" + bridge
+        "import base64, zlib\n"
+        "_guarded_purge_projection_source = "
+        f"zlib.decompress(base64.b64decode({encoded!r})).decode()\n" + bridge
     )
 
 
