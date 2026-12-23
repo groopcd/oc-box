@@ -233,6 +233,24 @@ class RemovalTests(unittest.TestCase):
                     self.assertEqual(os.path.isdir(engine.run_dir), keep)
 
 
+class OldHomeTests(unittest.TestCase):
+    def test_the_old_home_is_the_passwd_home_when_it_is_another_place(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        home = os.path.realpath(temporary.name)
+        args = {"mode": "tool", "run_id": "F-" + "1" * 16, "project": home}
+        for passwd, old in ((home + "-passwd", home + "-passwd"), (home, None)):
+            with (
+                self.subTest(passwd=passwd),
+                patch.dict(os.environ, {"HOME": home}),
+                patch.object(factory_engine.pwd, "getpwuid") as entry,
+            ):
+                entry.return_value.pw_dir = passwd
+                engine = factory_engine.Engine(io.BytesIO())
+                engine.op_init(args)
+                self.assertEqual(engine.old_home, old)
+
+
 class FailureNoteTests(unittest.TestCase):
     def test_the_engine_sends_what_failed_with_its_next_message(self):
         factory_sandbox.take_notes()

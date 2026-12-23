@@ -1,13 +1,16 @@
+import errno
 import json
 import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from oc_box import factory_agent, factory_relay, factory_result
 from oc_box import factory_engine_stages as engine_stages
@@ -112,6 +115,7 @@ class Engine:
     def __init__(self, project, home, run_dir, factory=PlainAgent):
         self.project, self.home, self.run_dir = str(project), str(home), str(run_dir)
         self.factory, self.results, self.agents = factory, {}, []
+        self.old_home = None
 
     def new_agent(self, name):
         agent = self.factory(self, name)
@@ -934,6 +938,108 @@ class StoredResultTests(unittest.TestCase):
                     with self.assertRaises(engine_stages.StageError) as raised:
                         engine_stages._load(engine, name)
                     self.assertEqual(raised.exception.reason, reason)
+
+
+class OldResultTests(unittest.TestCase):
+    """Results that 2.1.338.dev0 stored below the passwd home."""
+
+    FOLDER = ".local/state/oc-box-factory/runs/F-0123456789abcdef"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(os.path.realpath(temporary.name))
+        home, self.old_home = root / "home", root / "passwd"
+        self.run_dir, self.old = home / self.FOLDER, self.old_home / self.FOLDER
+        home.mkdir()
+        self.old.mkdir(parents=True)
+        (self.old / "combined.json").write_bytes(b'{"head": "old"}')
+        (self.old / "combined.bundle").write_bytes(b"bundle")
+        (self.old / "combined.diff").write_bytes(b"diff")
+        (self.old / "t1").mkdir()
+        self.engine = Engine(root, home, self.run_dir)
+        self.engine.old_home = str(self.old_home)
+
+    def fails(self, reason):
+        with self.assertRaises(engine_stages.StageError) as raised:
+            engine_stages._state(self.engine)
+        self.assertEqual(raised.exception.reason, reason)
+
+    def names(self, folder):
+        return sorted(path.name for path in folder.iterdir())
+
+    def test_only_what_is_read_again_is_copied(self):
+        before = self.names(self.old)
+        self.assertEqual(engine_stages._state(self.engine), {"head": "old"})
+        self.assertEqual(self.names(self.run_dir), ["combined.bundle", "combined.json"])
+        self.assertEqual((self.run_dir / "combined.bundle").read_bytes(), b"bundle")
+        for path, mode in (
+            (self.run_dir, 0o700),
+            (self.run_dir / "combined.json", 0o600),
+        ):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+        self.assertEqual(self.names(self.old), before)
+
+    def test_results_in_the_workspace_home_are_not_replaced(self):
+        self.run_dir.mkdir(parents=True)
+        (self.run_dir / "combined.json").write_bytes(b'{"head": "new"}')
+        self.assertEqual(engine_stages._state(self.engine), {"head": "new"})
+
+    def test_only_absent_results_are_bad(self):
+        (self.old / "combined.bundle").unlink()
+        self.fails("artifact")
+        self.assertFalse(self.run_dir.exists())
+        shutil.rmtree(self.old)
+        self.fails("artifact")
+        self.engine.old_home = None
+        self.fails("artifact")
+
+    def test_anything_but_a_plain_file_of_this_user_keeps_the_run(self):
+        bundle, kept = self.old / "combined.bundle", self.old_home / "kept"
+        bundle.rename(kept)
+        for kind, make in (
+            ("link", lambda: bundle.symlink_to(kept)),
+            ("pipe", lambda: os.mkfifo(bundle)),
+            ("folder", bundle.mkdir),
+        ):
+            with self.subTest(kind):
+                make()
+                self.fails("engine")
+                self.assertFalse(self.run_dir.exists())
+                bundle.rmdir() if kind == "folder" else bundle.unlink()
+        kept.rename(bundle)
+        for name, value in (
+            ("os.geteuid", lambda: os.getuid() + 1),
+            ("_BUNDLE_LIMIT", 3),
+        ):
+            target, _, attribute = name.rpartition(".")
+            owner = engine_stages.os if target else engine_stages
+            with self.subTest(name), patch.object(owner, attribute, value):
+                self.fails("engine")
+        self.assertFalse(self.run_dir.exists())
+        self.assertEqual(engine_stages._state(self.engine), {"head": "old"})
+
+    def test_a_linked_folder_is_not_followed(self):
+        for part in (self.old, self.old_home / ".local"):
+            with self.subTest(part.name):
+                moved = part.with_name("moved")
+                part.rename(moved)
+                part.symlink_to(moved)
+                self.fails("engine")
+                self.assertFalse(self.run_dir.exists())
+                part.unlink()
+                moved.rename(part)
+
+    def test_a_failure_of_the_moment_is_tried_again(self):
+        unreadable = OSError(errno.EIO, "synthetic")
+        with patch.object(engine_stages, "_old_file", side_effect=unreadable):
+            self.fails("engine")
+        full = OSError(errno.ENOSPC, "synthetic")
+        with patch.object(engine_stages.os, "fsync", side_effect=[None, full]):
+            self.fails("engine")
+        # The state goes last, and a failed write leaves nothing behind.
+        self.assertEqual(self.names(self.run_dir), ["combined.bundle"])
+        self.assertEqual(engine_stages._state(self.engine), {"head": "old"})
 
 
 class ApplyOutcomeTests(SeamFixture):

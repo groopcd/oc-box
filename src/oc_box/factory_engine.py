@@ -16,6 +16,7 @@ import contextlib
 import http.client
 import json
 import os
+import pwd
 import re
 import signal
 import sys
@@ -731,9 +732,18 @@ def _first_line(text):
     return str(text).strip().split("\n", 1)[0][:200]
 
 
+def _old_home(home):
+    """The passwd home, where 2.1.338.dev0 stored runs, if it is another place."""
+    try:
+        old = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return None
+    return None if old == home else old
+
+
 class Engine:
-    """``project``, ``home``, ``run_dir``, ``new_agent``, ``result`` and ``stop``
-    are also the stages' view of the engine."""
+    """``project``, ``home``, ``old_home``, ``run_dir``, ``new_agent``, ``result``
+    and ``stop`` are also the stages' view of the engine."""
 
     def __init__(self, sink):
         self.sink = sink
@@ -742,6 +752,7 @@ class Engine:
         self.stop = threading.Event()
         self.mode, self.keep = "tool", True
         self.project = self.home = self.root = self.run_dir = self.run_id = None
+        self.old_home = None
         self.workspace = None
         self.routes = {}  # model reference: (route, variant entry)
         self.members = {}
@@ -790,6 +801,7 @@ class Engine:
         self.project = os.path.realpath(args["project"])
         self.home = os.path.realpath(os.environ["HOME"])  # the bootstrap checked it
         os.environ["HOME"] = self.home
+        self.old_home = _old_home(self.home)
         self.root = os.path.join(self.home, _ROOT)
         self.run_dir = os.path.join(self.root, self.run_id)
         if args.get("port"):

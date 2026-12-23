@@ -485,6 +485,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   its sandbox folder, which goes when the agent finishes. The combined bundle and
   diff stay in the workspace home until apply or discard; after a restart `ready`
   results are derived from them again, and what was only in memory is gone.
+  2.1.338.dev0 ran the engine without HOME and stored them below the passwd home.
+  When the workspace home has no state for a run, the engine copies the bundle
+  and state from there: plain files of its own user, through no link, the state
+  last. Only their absence fails the run; anything else keeps it `ready` to be
+  tried again. The old folder is left as it was.
 - **Factory coordinator ownership and lifecycle (`factory_orch_daemon.py`,
   `factory_orch_host.py`, `factory_service.py`):** One coordinator per workspace,
   detached (`factory serve --detached`: own session, no terminal, no secret in
