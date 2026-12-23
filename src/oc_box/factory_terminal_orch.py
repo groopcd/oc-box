@@ -490,11 +490,11 @@ class _Menu:
         return text
 
     def diff(self, run, generation=None):
-        head, offset, lines = run["result"]["head"], 0, [""]
+        head, offset, rows, partial = run["result"]["head"], 0, [], ""
         columns, height = self.size()
         page = max(3, height - 3)
         while True:
-            while offset is not None and len(lines) <= page:
+            while offset is not None and len(rows) <= page:
                 try:
                     data = self.read(
                         "orch_diff", {"run_id": run["id"], "offset": offset}
@@ -505,14 +505,17 @@ class _Menu:
                 if data["head"] != head:
                     self.show("\nThe results changed. Read them again.\n")
                     return
-                first, *rest = data["text"].split("\n")
-                lines[-1] += first
-                lines.extend(rest)
-                offset = data["next"]
-            rows = _rows(visible("\n".join(lines).rstrip("\n")), columns, diff=True)
-            shown, lines = rows[:page], rows[page:] or [""]
+                text, partial, offset = partial + data["text"], "", data["next"]
+                if offset is not None:  # a page can end inside a line
+                    end = text.rfind("\n") + 1
+                    text, partial = text[:end], text[end:]
+                if text:
+                    # Only the last line's own break goes, never a blank line.
+                    text = visible(text.removesuffix("\n"))
+                    rows.extend(_rows(text, columns, diff=True))
+            shown, rows = rows[:page], rows[page:]
             self.show("\n".join(shown) + "\n")
-            if offset is None and lines == [""]:
+            if offset is None and not rows:
                 return
             if self.ask("[Enter] More of the diff  [q] Stop: ") != "":
                 return
