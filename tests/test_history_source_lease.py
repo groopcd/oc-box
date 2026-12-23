@@ -1966,7 +1966,7 @@ class Database24Tests(unittest.TestCase):
                 **options,
             )
 
-        # Recovery reads name no config project and keep refusing it.
+        # Only a named config folder is admitted.
         with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
             check()
         capture = Mock()
@@ -4239,6 +4239,49 @@ class RemoteTests(unittest.TestCase):
 
 
 class GuardedPurgeSourceTests(unittest.TestCase):
+    def test_a_plain_history_read_admits_the_workspace_config_project(self):
+        source = tempfile.TemporaryDirectory()
+        self.addCleanup(source.cleanup)
+        binary = str(Path(source.name) / "opencode")
+        Path(binary).touch(mode=0o700, exist_ok=False)
+        payload = {
+            "guards": "PINNED_GUARDS",
+            "version": "2.6.7",
+            "home": DATA["home"],
+            "project": "/synthetic/project",
+        }
+        seen = []
+
+        def guard(*args, **kwargs):
+            seen.append((kwargs.get("project"), kwargs.get("config_project")))
+            raise bridge.HistorySourceError("system-config")
+
+        def guards(code, namespace):
+            namespace.update(
+                _check_24_host_service=lambda *_: None,
+                Refusal=history_reader.Refusal,
+            )
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                bridge,
+                "_history_source_payload",
+                return_value=json.dumps(payload).encode() + b"\n",
+            ),
+            patch.object(bridge, "exec", side_effect=guards, create=True),
+            patch.object(bridge, "history_source_database", side_effect=guard),
+            patch.object(bridge, "require_control_pipe", return_value=17),
+            patch.object(bridge.os, "chdir"),
+            patch.object(bridge.signal, "signal"),
+            patch.object(bridge.signal, "setitimer"),
+        ):
+            with self.assertRaisesRegex(bridge.HistorySourceError, "^system-config$"):
+                bridge.history_source_lease(binary)
+        self.assertEqual(
+            seen, [("/synthetic/project", DATA["home"] + "/.config/opencode")]
+        )
+
     def test_sealed_wrapper_hands_its_verified_descriptor_to_purge_worker(self):
         # Enter the real worker and stop at its version check. Only the
         # unrelated database and discovery environment are synthetic.
@@ -4623,6 +4666,10 @@ def _check_version(output, version):
 
                 def guard(*args, **kwargs):
                     seen_projects.append(kwargs.get("project"))
+                    self.assertEqual(
+                        kwargs.get("config_project"),
+                        DATA["home"] + "/.config/opencode",
+                    )
                     kwargs["purge_inventory"](database)
                     return None
 
