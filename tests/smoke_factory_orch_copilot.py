@@ -540,6 +540,10 @@ def drive(box, config, project):
         [(r["path"], effort(r)) for r in requests],
     )
 
+    cli(box, "discard", run_id)
+    status, output = cli(box, "shutdown")
+    check("shutdown stops the idle coordinator", status == 0, (status, output))
+
     sent = json.dumps(SEEN)
     check(
         "GH_TOKEN and GITHUB_TOKEN were never used",
@@ -619,6 +623,7 @@ def main(argv=None):
     finally:
         with contextlib.suppress(Exception):
             cli(box, "shutdown")
+        harness.stop_coordinator(config)
         workspace.stdin.close()
         with contextlib.suppress(subprocess.TimeoutExpired):
             workspace.wait(30)

@@ -526,6 +526,18 @@ def kill_coordinator(config):
     until(dead, 10)
 
 
+def stop_coordinator(config):
+    """No smoke leaves a detached coordinator behind, however it ended."""
+    try:
+        pid = int(Path(config["pid_file"]).read_text())
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        return
+    own = str(Path(config["pid_file"]).with_name("config.json")).encode()
+    if own in argv:  # still ours, not a reused number
+        kill_coordinator(config)
+
+
 def interrupt_an_apply(project):
     """Leave a real apply unfinished: it wrote, then died before committing."""
     base = git(project, "rev-parse", "HEAD").strip()
@@ -970,6 +982,7 @@ def main(argv=None):
     finally:
         with contextlib.suppress(Exception):
             cli(box, "shutdown")
+        stop_coordinator(config)
         server.stdin.close()
         server.wait(30)
         model.shutdown()
