@@ -40,12 +40,14 @@ class QuitAskTests(unittest.TestCase):
         states = list(states)
         self.queries = 0
         self.prompts = []
+        self.options = []
         typed = list(typed)
         stdin = Terminal() if terminal else io.StringIO()
         stdout = Terminal() if terminal else io.StringIO()
         stdin.readline = lambda: typed.pop(0)
 
-        def api(_box, _data, _connection, _method, route, **_options):
+        def api(_box, _data, _connection, _method, route, **options):
+            self.options.append(options)
             state = states[0]
             if route.endswith("/job") and len(states) > 1:
                 states.pop(0)
@@ -94,6 +96,11 @@ class QuitAskTests(unittest.TestCase):
                     output,
                 )
                 self.assertEqual(self.queries, 1)
+
+    def test_no_query_reads_what_the_user_is_typing(self):
+        self.run_offer([BUSY, IDLE, IDLE])
+        self.assertTrue(self.options)
+        self.assertTrue(all(options.get("no_stdin") for options in self.options))
 
     def test_the_prompt_is_written_to_stdout(self):
         output = self.run_offer([BUSY], answer="s")

@@ -1412,7 +1412,9 @@ def web_session_catalog(box, data, connection, members, *, timeout=4):
     return inventory
 
 
-def api(box, data, connection, method, target, value=None, *, timeout=60):
+def api(
+    box, data, connection, method, target, value=None, *, timeout=60, no_stdin=False
+):
     args = [
         box.CONTAINER_OPENCODE,
         "api",
@@ -1423,13 +1425,13 @@ def api(box, data, connection, method, target, value=None, *, timeout=60):
     ]
     if value is not None:
         args.extend(["--data", json.dumps(value)])
-    # Empty input: `podman exec -i` would otherwise read what the user types.
     result = box.run(
         client_command(box, data, connection, args),
         capture=True,
         private=True,
         timeout=timeout,
-        input="",
+        # `podman exec -i` would otherwise read what the user is typing.
+        **({"input": ""} if no_stdin else {}),
     )
     # Native api prints nothing for successful HTTP 204 replies (permission
     # rejection, session deletion, reload, etc.). Match the private HTTP bridge's
@@ -2113,12 +2115,25 @@ def _quit_work(box, data, connection):
     finished job's notice can still wake its conversation.
     """
     try:
-        active = api(box, data, connection, "GET", "/api/session/active", timeout=10)[
-            "data"
-        ]
-        jobs = api(box, data, connection, "GET", "/api/experimental/job", timeout=10)[
-            "data"
-        ]
+        # The user may be typing an answer while these run.
+        active = api(
+            box,
+            data,
+            connection,
+            "GET",
+            "/api/session/active",
+            timeout=10,
+            no_stdin=True,
+        )["data"]
+        jobs = api(
+            box,
+            data,
+            connection,
+            "GET",
+            "/api/experimental/job",
+            timeout=10,
+            no_stdin=True,
+        )["data"]
         running = [job for job in jobs if job["status"] == "running"]
         live = [job.get("kind") for job in running]
         settling = any(job["status"] in ("completed", "error") for job in jobs)
