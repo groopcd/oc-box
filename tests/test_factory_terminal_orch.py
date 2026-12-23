@@ -905,12 +905,18 @@ class OwnerRoutingTests(unittest.TestCase):
             ):
                 ensure.side_effect = lambda *args: fake.start()
                 text = open_menu("")
-                self.assertIn("Factory is not running. Saved runs:", text)
-                self.assertIn(f"{READY} · ready · Changes saved", text)
-                self.assertIn(f"{FAILED} · failed", text)
+                self.assertIn("Factory is not running yet", text)
+                self.assertIn(f"1. {READY} · ready · Changes saved", text)
+                self.assertIn(f"2. {FAILED} · failed", text)
+                self.assertIn("[n] New goal", text)
+                text = open_menu("zz", "")
+                self.assertIn("That is not a menu choice. Nothing was started.", text)
                 ensure.assert_not_called()
-                text = open_menu("s", "")
+                # A new goal goes straight to its first question.
+                text = open_menu("n", "", "")
                 ensure.assert_called_once()
+                self.assertIn("Starting Factory", text)
+                self.assertIn("Goal (one line", text)
                 self.assertIn("Add a workspace summary command", text)
                 self.assertEqual(fake.calls, [])
 
@@ -920,14 +926,17 @@ class OwnerRoutingTests(unittest.TestCase):
                 owner = SimpleNamespace(ready=True, closing=False)
                 menu = legacy.OwnerMenu(self.box, None, {"id": WORKSPACE}, owner)
                 menu.close()  # never started: nothing to release
-                menu.start()  # one already serves: it keeps its own lifecycle
+                menu.start()
+                menu._ensure()  # one already serves: it keeps its own lifecycle
                 menu.close()
                 self.assertEqual(fake.calls, [])
                 with (
                     patch.object(factory_orch_daemon, "running", return_value=False),
                     patch.object(factory_orch_daemon, "ensure"),
                 ):
+                    menu = legacy.OwnerMenu(self.box, None, {"id": WORKSPACE}, owner)
                     menu.start()
+                    menu._ensure()
                 menu.close()
                 self.assertEqual(fake.calls, [("orch_shutdown", {})])
                 self.assertEqual(fake.closed, closed)

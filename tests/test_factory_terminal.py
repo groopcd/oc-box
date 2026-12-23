@@ -131,6 +131,8 @@ class FactoryTerminalTests(unittest.TestCase):
             ):
                 owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
                 owner_menu.start()
+                ensure.assert_not_called()  # nothing runs until the menu needs it
+                owner_menu._ensure()
                 owner_menu.close()
                 owner_menu.close()
             self.assertEqual(ensure.call_count, int(not running))
@@ -175,6 +177,7 @@ class FactoryTerminalTests(unittest.TestCase):
             ):
                 owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
                 owner_menu.start()
+                owner_menu._ensure()
                 owner_menu.close()
                 owner_menu.close()
             lines = [call.args[0] for call in printed.call_args_list]
@@ -184,25 +187,18 @@ class FactoryTerminalTests(unittest.TestCase):
             if saved in said:
                 self.assertIn("kept only while the workspace runs", lines[0])
 
-    def test_owner_reports_a_fixed_startup_refusal(self):
+    def test_owner_checks_the_window_and_starts_nothing(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
         with (
-            patch.object(menu.factory_orch_daemon, "running", return_value=False),
-            patch.object(
-                menu.factory_orch_daemon,
-                "ensure",
-                side_effect=menu.factory_client.FactoryError("unavailable"),
-            ),
+            patch.object(menu.factory_orch_daemon, "ensure") as ensure,
             patch.object(menu.factory_client, "orch") as orch,
         ):
-            with self.assertRaisesRegex(
-                self.box.BoxError, "Factory could not start for this workspace owner"
-            ):
+            owner_menu.start()
+            self.owner.ready = False
+            with self.assertRaisesRegex(self.box.BoxError, "ready private workspace"):
                 owner_menu.start()
-            owner_menu.close()
-        self.assertNotIn(
-            "orch_shutdown", [call.args[1] for call in orch.call_args_list]
-        )
+        ensure.assert_not_called()
+        orch.assert_not_called()
 
     def test_owner_leaves_an_older_coordinator_to_serve_the_workflows(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)

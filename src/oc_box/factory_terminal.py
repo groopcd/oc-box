@@ -43,10 +43,11 @@ _BACK = object()
 
 
 class OwnerMenu:
-    """Start the workspace owner's Factory coordinator and let it go with the window.
+    """The workspace owner's /factory menu and the coordinator it comes to need.
 
-    The coordinator is a background process, so agent runs outlive this window:
-    on close it is asked to exit, which it refuses while any run is unfinished.
+    The coordinator is a background process started only when the menu needs it,
+    so agent runs outlive this window: on close it is asked to exit, which it
+    refuses while any run is unfinished.
     """
 
     def __init__(self, box, path, data, owner):
@@ -54,18 +55,11 @@ class OwnerMenu:
         self._started = False  # by this window; another one keeps its own lifecycle
 
     def start(self):
+        """Check the owner; nothing runs until the menu needs it."""
         if not self.owner.ready or self.owner.closing:
             raise self.box.BoxError(
                 "Factory requires the ready private workspace owner."
             )
-        try:
-            self._ensure()
-        except factory_client.FactoryError as error:
-            # An older coordinator still serves the review workflows.
-            if error.code != "orch-unsupported":
-                raise self.box.BoxError(
-                    "Factory could not start for this workspace owner."
-                ) from None
 
     def _ensure(self):
         """Start a coordinator when none answers; this window then releases it.
@@ -80,7 +74,7 @@ class OwnerMenu:
             self._started = True
 
     def open(self, session, terminal, *, deadline, cancelled):
-        # Opening the menu starts nothing; it offers to when nothing runs.
+        # Opening the menu starts nothing; choosing something in it may.
         open_menu(
             self.box,
             self.path,
@@ -156,7 +150,7 @@ def open_menu(
 ):
     """Treat a native menu request as advisory; admit work only from host input.
 
-    ``start`` starts the coordinator when the user asks for it here.
+    ``start`` starts the coordinator when a choice here needs it.
     """
     workspace_id = data["id"]
     state_root = box.state_root()
@@ -260,16 +254,17 @@ def open_menu(
                 if error.code != "orch-unsupported":
                     raise
                 orchestrates, older = False, True
-            view = None
+            view = first = None
             if not orchestrates:
                 view = factory_client.snapshot(workspace_id, state_root=state_root)
                 if view is None and not older:
                     saved = factory_orch_daemon.saved_runs(path)
-                    wanted = factory_terminal_orch.saved_menu(
+                    first = factory_terminal_orch.saved_menu(
                         saved, show=show, ask=ask, columns=size()[0]
                     )
-                    if not wanted or not verified(attached):
+                    if first is None or not verified(attached):
                         return
+                    show("\nStarting Factory…\n")
                     if start is None:
                         factory_orch_daemon.ensure(box, path, data)
                     else:
@@ -290,6 +285,7 @@ def open_menu(
                         closes=strftime(
                             "%H:%M", localtime(time() + deadline - monotonic())
                         ),
+                        first=first,
                     )
                     != factory_terminal_orch.WORKFLOWS
                 ):
@@ -308,7 +304,9 @@ def open_menu(
             generation = view["generation"]
             paused = view.get("paused") is True
             show(
-                "\nFactory · live workspace" + (" · queue paused" if paused else "") + "\n"
+                "\nFactory · live workspace"
+                + (" · queue paused" if paused else "")
+                + "\n"
             )
             runs = []
             for row in view["runs"][:8]:

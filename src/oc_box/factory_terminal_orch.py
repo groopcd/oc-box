@@ -405,9 +405,14 @@ class _Menu:
         )
         return "\n".join(lines) + "\n", prompt, (snapshot, listed)
 
-    def runs(self):
+    def runs(self, first=None):
+        """The list screen; ``first`` was already chosen before it could be shown."""
         while True:
-            choice, (snapshot, listed) = self.watch(self._list_screen)
+            if first is None:
+                choice, (snapshot, listed) = self.watch(self._list_screen)
+            else:
+                choice, first = first, None
+                snapshot, listed = self._list_screen()[2]
             if not choice:
                 return None
             if choice == "w":
@@ -1065,21 +1070,33 @@ def _result_text(run):
 
 
 def saved_menu(rows, *, show, ask, columns=80):
-    """List the saved runs while no coordinator runs; True to start Factory.
+    """The menu while no coordinator runs; the choice that needs one, or None.
 
-    Only their saved facts exist, so a run is named by its ID.
+    That is ``"n"``, ``"w"`` or a run's ID. Only saved facts exist yet, so a run
+    is named by its ID.
     """
     show(
-        "\nFactory is not running."
-        + (" Saved runs:\n" if rows else " There are no saved runs.\n")
+        "\nFactory is not running yet; choosing something here starts it.\n"
+        + ("Saved runs:\n" if rows else "There are no saved runs.\n")
     )
-    for row in rows:
+    for number, row in enumerate(rows, 1):
         recover = " · recovery needed" if row["recoverable"] else ""
-        line = f"  {row['id']} · {row['state']} · {_one(row['summary'])}{recover}"
-        show("\n".join(_rows(visible(line, prose=True), columns)) + "\n")
-    if rows:
-        show("Their details open once Factory runs.\n")
-    return ask("[s] Start Factory  [Enter] Back: ") == "s"
+        line = f"  {number}. {row['id']} · {row['state']} · {_one(row['summary'])}"
+        show("\n".join(_rows(visible(line + recover, prose=True), columns)) + "\n")
+    ids = [row["id"] for row in rows]
+    prompt = (
+        "[n] New goal  "
+        + ("[number] Open a run  " if rows else "")
+        + "[w] Review and implementation workflows\n[Enter] Back: "
+    )
+    while choice := ask(prompt):
+        if choice in ("n", "w", *ids):
+            return choice
+        if choice.isascii() and choice.isdecimal() and len(choice) <= 2:
+            if 1 <= int(choice) <= len(ids):
+                return ids[int(choice) - 1]
+        show("That is not a menu choice. Nothing was started.\n")
+    return None
 
 
 def menu(
@@ -1094,11 +1111,13 @@ def menu(
     size=lambda: (80, 24),
     clear=lambda: None,
     closes="",
+    first=None,
 ):
     """Run the orchestrator menu; return ``WORKFLOWS`` to open the other one.
 
     ``ask(prompt, idle=None, paging=False)`` returns None once the host terminal
     handoff ends, which leaves at once. ``closes`` is when that happens at latest.
+    ``first`` is a choice the user already made on ``saved_menu``.
     """
     return _Menu(
         box,
@@ -1111,4 +1130,4 @@ def menu(
         size=size,
         clear=clear,
         closes=closes,
-    ).runs()
+    ).runs(first)

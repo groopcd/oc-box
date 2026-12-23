@@ -8,7 +8,7 @@ oc-box - persistent rootless Podman environments for mainline OpenCode.
 
 ```text
 oc-box create [--project PATH] [--standalone] [--opencode-version VERSION] [--verify-runtime] [--seed-config] [--no-start] [CREATE-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
-oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [--factory] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [--factory | --no-factory] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
 oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box sync --repair-interrupted [--project PATH | --workspace ID]
@@ -20,7 +20,7 @@ oc-box factory ACTION [--project PATH | --workspace ID] [ACTION-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box list
 oc-box distros
@@ -657,6 +657,7 @@ oc-box preferences --project ~/devel/demo --image-preview on
 oc-box preferences --project ~/devel/demo --live-history-sync off
 oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
 oc-box preferences --project ~/devel/demo --features-sidebar off
+oc-box preferences --project ~/devel/demo --factory off
 oc-box preferences --project ~/devel/demo --startup-logo graphics
 oc-box preferences --project ~/devel/demo --json
 oc-box preferences --project ~/devel/demo --table
@@ -675,6 +676,7 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--live-history-sync` | `on`: run paced background history sync during owning V2 launches |
 | `--live-history-sync-sidebar` | `on`: show live history sync status in the right sidebar when live sync is enabled |
 | `--features-sidebar` | `on`: show active oc-box features in the right sidebar on native V2 TUI clients |
+| `--factory` | `on`: offer the `/factory` menu on launches that start the workspace |
 | `--startup-logo ascii\|graphics` | `graphics`: cube PNG where supported; otherwise `[/]` |
 
 The symlink preference can be saved independently, even while clipboard
@@ -2003,7 +2005,8 @@ a terminal, finish it with Ctrl-D. The text of `message` (2000 bytes) and of
 
 In Studio, open the Factory tab, describe the goal, choose a model and press
 **Start agents**. In the dashboard, open Factory (key `8`) and press `n`. For the
-`/factory` menu, start the workspace with `oc-box start --factory`; the menu asks
+`/factory` menu, use the OpenCode 2.x terminal of the `oc-box start` that started
+the workspace (see `--factory`); the menu asks
 you to type a one-time code before anything starts.
 
 A workspace keeps at most four unfinished runs, including runs whose changes wait
@@ -2253,8 +2256,8 @@ the result says so. Runs that were working are marked interrupted, and nothing
 resumes by itself.
 
 The screens list saved runs while Factory is stopped, and start it only when you
-ask: `g` or a new goal in the dashboard, `s` in the `/factory` menu, or
-**Start Factory** in Studio.
+ask: `g` or a new goal in the dashboard, a new goal, saved run or review workflow
+in the `/factory` menu, or **Start Factory** in Studio.
 
 ### factory — models, sign-ins and spending
 
@@ -2502,17 +2505,17 @@ printf '%s\n' 'FROM docker.io/library/debian:stable-slim' \
 podman build -t localhost/factory-python-tests:local factory-image
 ```
 
-For the owning OpenCode V2 terminal, use `oc-box start --factory` on the host.
-In an ordinary workspace conversation, use `/factory` or **Open Factory** in the
-command palette. The host menu first lists orchestrator runs; choose the review
+In an ordinary conversation in the OpenCode 2.x terminal of the `oc-box start`
+that started the workspace, use `/factory` or **Open Factory** in the command
+palette (see `--factory`). The host menu first lists orchestrator runs; choose the review
 and implementation workflows from there to list, inspect or cancel their runs,
 pause or resume the queue, and start a review or a Python implementation after
 you confirm its inputs. Choose a run by its list number or ID. The menu closes
-after ten minutes. The owning launch starts a coordinator if none answers and
-asks it to exit when OpenCode exits: unfinished reviews and implementations are
-then interrupted and unapproved patches are discarded. See
+after ten minutes. If the menu had to start a coordinator, its window asks it to
+exit when OpenCode exits: unfinished reviews and implementations are then
+interrupted and unapproved patches are discarded. See
 `factory — closing, quitting and stopping` for a coordinator that stays for
-orchestrator runs. This option is scoped to the current launch.
+orchestrator runs.
 
 For model-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP
 bridge from the host. A bridge without commits is read-only. Passing both full
@@ -5251,16 +5254,39 @@ oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 
 ### --factory
 
-Enable the Factory menu for an owning, foreground `oc-box start` launch with
-stock OpenCode V2. Use `/factory` or **Open Factory** in the terminal command
-palette. It works only on the launch that starts the workspace; stop a running
-workspace first. The launch starts a background Factory coordinator if none
-answers. Opening the menu starts nothing: with no coordinator running, it lists
-the saved runs and offers to start one with `s`. Starting a run requires a host confirmation of the exact inputs: a typed
-one-time code. The option applies to this launch only. See
+Offer the Factory menu in the OpenCode terminal: use `/factory` or **Open
+Factory** in its command palette. It is **on by default** for every launch that
+can offer it: an owning, foreground `oc-box start` with a stable OpenCode 2.x
+TUI, run on the host and not supervised by Studio. Elsewhere the launch goes on
+without it, and a problem with the menu never stops a default launch.
+
+`--factory` asks for it explicitly: it overrides a saved choice and refuses to
+launch where the menu cannot be offered, for example on a workspace that is
+already running. It applies to this launch only and saves nothing. To keep the
+menu off (or on) without a flag, save the choice for the workspace:
+
+```sh
+oc-box preferences --project ~/devel/demo --factory off
+```
+
+No coordinator starts at launch, so `oc-box factory serve` still works while the
+menu has not been used. The menu starts one when you choose something that needs
+it: a new goal, a saved run or the review and implementation workflows. Opening
+the menu starts nothing, and starting a run requires a host confirmation of the
+exact inputs, a typed one-time code. See
 `factory — closing, quitting and stopping` for what happens to runs at exit.
 The menu uses the native TUI command capability. If the installed native client
 does not provide it, use the Factory tab or the host `oc-box factory` commands.
+
+Any process in the workspace container can ask the host to open this menu by
+writing the same terminal sequence. The menu runs on the host, reads only what
+you type at it and starts nothing by itself, but it can interrupt what you were
+typing. Turn it off with `--no-factory` or the saved choice if that matters.
+
+### --no-factory
+
+Start without the `/factory` menu this time, whatever the saved choice. Only
+`start` accepts it. Use `oc-box preferences --factory off` to save the choice.
 
 ### --features-sidebar
 
