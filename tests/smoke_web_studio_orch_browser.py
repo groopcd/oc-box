@@ -364,11 +364,15 @@ def open_factory(page, studio):
     from playwright.sync_api import expect
 
     page.goto(studio.url, wait_until="domcontentloaded", timeout=30_000)
+    # Studio ignores this tab while it is still opening the chat.
+    expect(page.locator("#workspace-studio-transcript")).to_contain_text(
+        "No text messages yet", timeout=30_000
+    )
     tab = page.locator("#studio-factory-tabs").get_by_role("button", name="Factory")
-    expect(tab).to_be_visible(timeout=30_000)
     expect(tab).to_be_enabled(timeout=30_000)
     tab.click()
     panel = page.locator("#studio-factory")
+    expect(panel).to_be_visible()
     expect(panel.locator("[data-orch-connection]")).to_have_text(
         "● Connected", timeout=15_000
     )
@@ -436,6 +440,23 @@ class Flow:
         self.expect(model.locator("option[disabled]")).to_have_count(1)
         model.select_option("example-a/sol")
 
+    def header_whole(self):
+        scrolled, offset = self.page.evaluate(
+            """() => {
+              const panel = document.getElementById("studio-factory");
+              const header = panel.querySelector(".studio-orch-top");
+              return [panel.scrollTop,
+                header.getBoundingClientRect().top - panel.getBoundingClientRect().top];
+            }"""
+        )
+        assert scrolled == 0 and offset >= 0, (scrolled, offset)
+
+    def top_shot(self, name):
+        # Scripted clicks scroll the panel; a screenshot starts from its top.
+        self.page.evaluate("document.getElementById('studio-factory').scrollTop = 0")
+        self.header_whole()
+        self.shot(name)
+
     # ---- behaviors ------------------------------------------------------------
     def overview(self):
         expect = self.expect
@@ -453,6 +474,11 @@ class Flow:
         expect(self.at("[data-factory-queue]")).to_be_hidden()
         rows = self.at("[data-orch-agent-rows] tr")
         expect(rows).to_have_count(6)
+        # On opening, nothing is scrolled under the toolbar above the panel.
+        self.header_whole()
+        self.page.set_viewport_size({"width": 1440, "height": 845})
+        self.header_whole()
+        self.page.set_viewport_size({"width": 1600, "height": 900})
         rows.filter(has_text="Tests").click()
         expect(self.at("[data-orch-agent-name]")).to_have_text("Tests")
         expect(self.at("[data-orch-agent-changes]")).to_contain_text(
@@ -461,9 +487,9 @@ class Flow:
         expect(self.at("[data-orch-agent-changes]")).to_contain_text("+48")
         expect(self.at("[data-orch-note-list] li")).to_have_count(3)
         expect(self.at("[data-orch-stages] li")).to_have_count(5)
-        self.shot("mockup-1600")
+        self.top_shot("mockup-1600")
         self.page.set_viewport_size({"width": 1440, "height": 845})
-        self.shot("mockup-1440")
+        self.top_shot("mockup-1440")
         self.page.set_viewport_size({"width": 1600, "height": 900})
         self.checked.append("mockup_overview")
 
