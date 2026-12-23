@@ -1613,7 +1613,9 @@ def _scripts(box, version, stage=_STAGE):
         "sdk", (package / "sync_config.py").read_text(encoding="utf-8"), compact=True
     )
     bridge = _source(
-        "bridge", (package / "opencode_v2_io.py").read_text(encoding="utf-8")
+        "bridge",
+        (package / "opencode_v2_io.py").read_text(encoding="utf-8"),
+        compact=True,
     )
     overlay = box.container_build_config(version, home=_HOME)
     profile = {

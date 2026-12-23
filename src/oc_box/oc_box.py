@@ -4992,7 +4992,9 @@ def prepare_runtime(
                     for entry in entries
                     if entry.get("integrationID") not in replaced
                 ] + overrides
-            if entries:
+            # Modes that forward nothing also take back an earlier forward.
+            drop = credentials.effective_policy(data)["mode"] in ("none", "selected")
+            if entries or drop:
                 with _exec_workdir("/"):
                     auth_import_cmd = exec_command(
                         data,
@@ -5000,7 +5002,7 @@ def prepare_runtime(
                             *runtime_safeguard.SYSTEM_HELPER,
                             "-c",
                             bridge,
-                            "auth",
+                            "auth-drop-override" if drop else "auth",
                             CONTAINER_OPENCODE,
                         ],
                     )

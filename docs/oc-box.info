@@ -6042,15 +6042,17 @@ Legacy env forwarding can use ‘OPENCODE_AUTH_CONTENT’ as a provider-auth
 override.  Only ‘env’ credential mode forwards it: ‘none’, ‘selected’
 and global vault modes ignore the host variable, without disabling
 ordinary native OpenCode saved/OAuth credential refresh and copying, so
-your saved logins are still copied.  Ignoring the variable does not
-remove a value an earlier launch already stored in the workspace.  On
-OpenCode 2.x it is listed as ‘oc-box auth override’ by ‘opencode auth
-list’ inside the container; remove it with ‘opencode auth logout’.  The
-launcher sets ‘OC_BOX_CONTAINER=1’, ‘OPENCODE_DISABLE_SANDBOX=1’, and
-‘OPENCODE_DISABLE_AUTOUPDATE=1’ inside it, plus its private
-profile/config.  OpenCode's existing Bubblewrap plugin is disabled only
-for this launch; Podman is the environment boundary.  No OpenCode fork
-is installed.
+your saved logins are still copied.  On OpenCode 2.x, a launch in ‘none’
+or ‘selected’ mode also removes a credential an earlier launch created
+from the variable, listed as ‘oc-box auth override’ by ‘opencode auth
+list’ inside the container; logins made any other way are kept.  In
+vault mode, or for one you no longer want elsewhere, remove it with
+‘opencode auth logout’.  On 1.x, log out of that provider inside the
+container.  The launcher sets ‘OC_BOX_CONTAINER=1’,
+‘OPENCODE_DISABLE_SANDBOX=1’, and ‘OPENCODE_DISABLE_AUTOUPDATE=1’ inside
+it, plus its private profile/config.  OpenCode's existing Bubblewrap
+plugin is disabled only for this launch; Podman is the environment
+boundary.  No OpenCode fork is installed.
 
 
 File: oc-box.info,  Node: Files,  Next: Exit status,  Prev: Configuration and environment,  Up: Top
@@ -6853,13 +6855,13 @@ Node: Sessions and recovery309319
 Node: Devices and host permissions316005
 Node: Resource reports318362
 Node: Configuration and environment320702
-Node: Files332431
-Node: Exit status343341
-Node: Examples344749
-Node: Troubleshooting346917
-Node: Installation and manuals359584
-Node: Authors and license370168
-Node: See also370775
+Node: Files332594
+Node: Exit status343504
+Node: Examples344912
+Node: Troubleshooting347080
+Node: Installation and manuals359747
+Node: Authors and license370331
+Node: See also370938
 
 End Tag Table
 
