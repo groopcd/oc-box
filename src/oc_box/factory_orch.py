@@ -353,6 +353,7 @@ class Run:
         self.verify = False  # stored results to check again after a restart
         self.verify_after = 0.0
         self.wanted = 0  # higher: a user waits for these results
+        self.restored = False  # saved by an earlier coordinator
         self.removed = False  # the engine confirmed the run's folder is gone
         self.leftover = False  # an earlier coordinator may have left the folder
 
@@ -1620,6 +1621,8 @@ class Orchestrator:
     def _orch_output(self, run_id, check, offset):
         with self.lock:
             run = self._find(run_id)
+            if run.restored and check not in run.outputs:
+                raise FactoryError("output-lost")  # never saved
             self._results(run)
             if check not in run.outputs:
                 raise FactoryError("not-found")
@@ -1709,10 +1712,18 @@ class Orchestrator:
             if unfinished >= protocol.UNFINISHED_RUNS:
                 raise FactoryError("orch-limit")
             models = {role: payload[role + "_model"] for role in protocol.ROLES}
-            if self._catalog is not None and not all(
-                map(self._usable, models.values())
-            ):
-                raise FactoryError("orch-models")
+            if self._catalog is not None:
+                refused = [ref for ref in models.values() if not self._usable(ref)]
+                if refused:
+                    named = {ref.partition("#")[0] for ref in refused}
+                    project = any(
+                        item["model"] in named
+                        and item.get("refusal") == "project-model"
+                        for item in self._catalog
+                    )
+                    raise FactoryError(
+                        "orch-project-model" if project else "orch-models"
+                    )
             if len(self._keys) >= _STARTS:
                 raise FactoryError("receipt-capacity")
             if len(self.runs) >= protocol.KEPT_RUNS:
@@ -2362,6 +2373,7 @@ def _restored(saved, order):
     if run.failed_stage is None and run.state in ("failed", "stopped", "uncertain"):
         run.failed_stage = _STAGE_OF_REASON.get(run.reason, 1)
     run.verify = run.state == "ready"
+    run.restored = True
     run.removed = saved.get("removed", False)
     run.leftover = run.state in _DISCARDABLE and not run.removed
     run.revision = 1
@@ -2391,6 +2403,10 @@ def _summary(run, unloaded):
     if state == "building":
         count = sum(a.state == "working" for a in run.agents.values())
         return f"{count} agent{'s' * (count != 1)} working"
+    if state == "failed" and run.reason == "model" and run.failed_stage is not None:
+        # Why the model could not be used, where that is known.
+        if detail := run.details.get(protocol.STAGES[run.failed_stage]):
+            return detail
     if state in ("failed", "uncertain"):
         return protocol.REASON_TEXT[run.reason or "uncertain"]
     if state == "ready" and run.checkout_blocked:

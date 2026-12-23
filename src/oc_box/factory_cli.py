@@ -457,15 +457,21 @@ def _print_result(protocol, run, result):
             else f"+{file['added']} -{file['removed']}"
         )
         print(f"  {file['status']} {file['path']}  {counts}")
+    if (more := result["files_total"] - len(result["files"])) > 0:
+        print(f"  \u2026 {more} more not shown")
     for flag in result["flags"]:
         print(f"  Flagged: {flag['path']} ({flag['category']})")
+    if (more := result["flags_total"] - len(result["flags"])) > 0:
+        print(f"  Flagged: \u2026 {more} more not shown")
     for path in result["conflicts"]:
         print(f"  Conflict resolved: {path}")
     for check in result["checks"]:
         base = (
             "" if check["baseline"] == "not-run" else f", on base {check['baseline']}"
         )
-        print(f"  Check {check['name']}: {check['state']}{base}")
+        # What is left of the checks after a restart is one line, not a check.
+        label = check["name"] if result["details_lost"] else f"Check {check['name']}"
+        print(f"  {label}: {check['state']}{base}")
     if not result["checks"]:
         print("  Checks: not tested")
     if result["details_lost"]:
@@ -485,7 +491,9 @@ def _print_result(protocol, run, result):
         flags = "".join(f" --ack-{need}" for need in apply["needs"])
         for need in apply["needs"]:
             print("  " + protocol.NEEDS_TEXT[need])
-        print(f"  Apply: oc-box factory apply {run['id']} --head {result['head']}{flags}")
+        print(
+            f"  Apply: oc-box factory apply {run['id']} --head {result['head']}{flags}"
+        )
 
 
 def _orchestrate(box, client, path, data, args):
@@ -546,9 +554,7 @@ def _orchestrate(box, client, path, data, args):
     elif action == "message":
         text = _read_text(box, protocol.MESSAGE_BYTES, "message")
     elif action == "answer":
-        text = (
-            _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
-        )
+        text = _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
 
     if action in ("runs", "shutdown"):
         if not factory_orch_daemon.running(workspace_id, state_root=state_root):
@@ -792,9 +798,7 @@ def _held_runs(client, workspace_id, state_root):
         view = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
     except client.FactoryError:
         return None
-    return [
-        row for row in view["runs"] if row["state"] not in protocol.FINISHED_STATES
-    ]
+    return [row for row in view["runs"] if row["state"] not in protocol.FINISHED_STATES]
 
 
 def _print_held(runs):
@@ -814,7 +818,9 @@ def _print_held(runs):
             "the command."
         )
     if len(ready) < len(runs):
-        print("Let the others finish, or end one with 'oc-box factory stop-run RUN_ID'.")
+        print(
+            "Let the others finish, or end one with 'oc-box factory stop-run RUN_ID'."
+        )
     print(
         "Or end it all with 'oc-box stop': working runs are interrupted, and ready "
         "results stay saved without their plan and review details."
