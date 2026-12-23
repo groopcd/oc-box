@@ -16,7 +16,6 @@ import contextlib
 import http.client
 import json
 import os
-import pwd
 import re
 import signal
 import sys
@@ -789,9 +788,7 @@ class Engine:
     def op_init(self, args):
         self.mode, self.run_id = args["mode"], args["run_id"]
         self.project = os.path.realpath(args["project"])
-        self.home = os.path.realpath(
-            os.environ.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
-        )
+        self.home = os.path.realpath(os.environ["HOME"])  # the bootstrap checked it
         os.environ["HOME"] = self.home
         self.root = os.path.join(self.home, _ROOT)
         self.run_dir = os.path.join(self.root, self.run_id)

@@ -1996,7 +1996,12 @@ class HostTests(unittest.TestCase):
 
     def test_the_engine_command_is_the_private_workspace_exec(self):
         secret = "synthetic-password-" + "x" * 20
-        data = {"id": WORKSPACE, "container": "oc-box-example", "project": "/p"}
+        data = {
+            "id": WORKSPACE,
+            "container": "oc-box-example",
+            "project": "/p",
+            "home": "/home/example",
+        }
         host = factory_orch_host.WorkspaceHost(oc_box, self.path, data)
         connection = {
             "url": "http://127.0.0.1:4096",
@@ -2008,10 +2013,51 @@ class HostTests(unittest.TestCase):
         self.assertEqual(list(command[:3]), ["podman", "exec", "-i"])
         self.assertIn("c" * 64, command)  # pinned, not looked up by name
         self.assertEqual(list(command[-2:]), ["-c", "print()"])
+        cleared = command.index("/usr/bin/env")
+        self.assertEqual(
+            list(command[cleared + 1 : cleared + 5]),
+            ["-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=/home/example"],
+        )
+        self.assertNotIn("=", command[cleared + 5])  # the interpreter comes next
         self.assertNotIn(secret, " ".join(command))
         self.assertNotIn(secret, str(command.environment))
         self.assertEqual(host.server(connection), (4096, secret))
         self.assertEqual(host.project(), "/p")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "no system Python")
+    def test_the_engine_takes_its_home_from_the_workspace_or_does_not_start(self):
+        """Launched as in the container, where ``env -i`` clears the environment."""
+        home = self.path.parent.parent / "home"
+        home.mkdir()
+        script, payload = factory_orch_host.engine_payload()
+
+        class Exec(list):
+            def __init__(self, argv):
+                super().__init__(argv)
+                self.environment = {}
+
+        def start(**workspace):
+            data = {"id": WORKSPACE, "container": "oc-box-example", **workspace}
+            host = factory_orch_host.WorkspaceHost(oc_box, self.path, data)
+            with patch.object(host, "identity", lambda: ("c" * 64, "start", 1)):
+                command = host.engine_command({}, script)
+            # Without Podman: what follows the container's name.
+            inside = command[command.index("/usr/bin/env") :]
+            link = factory_orch_host.EngineLink(Exec(inside), payload)
+            self.addCleanup(link.close, wait=10)
+            return link
+
+        init = {"mode": "tool", "run_id": "home", "project": "/p"}
+        self.assertEqual(start(home=str(home)).call("init", init)["home"], str(home))
+        self.assertTrue(list(home.glob(".local/state/oc-box-factory/engine-*")))
+        absent = str(home / "absent")
+        for unusable in ({}, {"home": ""}, {"home": "home"}, {"home": absent}):
+            with (
+                self.subTest(unusable),
+                self.assertRaises(factory_orch_host.EngineFailure),
+            ):
+                start(**unusable)
+        self.assertFalse(os.path.exists(absent))
 
     def test_an_owner_is_ready_when_its_control_socket_answers(self):
         self.assertFalse(self.host.owner_ready())
