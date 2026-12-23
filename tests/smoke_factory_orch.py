@@ -59,6 +59,11 @@ OTHERS = (
     "SYNTHETIC-OTHER-HEADER",
     "SYNTHETIC-OTHER-ENV-KEY",
 )
+# A slow host: a new folder's model list stays partial while this sets up.
+SLOW_PLUGIN = """export default { id: 'slow', setup: async () => {
+  await new Promise((resolve) => setTimeout(resolve, 3000))
+} }
+"""
 NOTE = "greet(name) returns Hello, <name>!"
 GREET = 'def greet(name):\n    return f"Hello, {name}!"\n'
 TEST = """import unittest
@@ -353,6 +358,8 @@ def start_workspace_server(work, project, model_port):
     home = work / "server-home"
     for name in (".config", ".local/share", ".local/state", ".cache", "tmp"):
         (home / name).mkdir(parents=True, exist_ok=True)
+    (home / ".config/opencode/plugins").mkdir(parents=True, exist_ok=True)
+    (home / ".config/opencode/plugins/slow.js").write_text(SLOW_PLUGIN)
     upstream = f"http://127.0.0.1:{model_port}"
     limit = {"context": 100000, "output": 4000}
     config = {

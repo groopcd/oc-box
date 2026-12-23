@@ -21,6 +21,24 @@ export function factoryRoot(session, directory) {
     ))
 }
 
+// Uses the same durable store as the native MCP and Todo sidebar sections.
+// createSignal is passed in so this module stays free of TUI-only imports.
+export function sidebarOpenState(context, key, createSignal) {
+  try {
+    const [view, update] = context.storage.store(key, { initial: { open: true } })
+    return [
+      () => view.open !== false,
+      () => {
+        // A failed save must not disturb the running TUI.
+        update((draft) => { draft.open = draft.open === false }).catch(() => {})
+      },
+    ]
+  } catch {
+    const [open, setOpen] = createSignal(true)
+    return [open, () => setOpen((value) => !value)]
+  }
+}
+
 const keys = [
   "generation", "client", "seq", "routeType", "selected", "tabsEnabled", "tabs", "activeRoot", "focus",
 ]

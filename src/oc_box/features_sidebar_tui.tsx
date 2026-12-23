@@ -5,6 +5,7 @@ import {
   collapsedSummary,
   parseFeaturesEnv,
 } from "./features_sidebar_state.mjs"
+import { sidebarOpenState } from "./ui_state_memory.js"
 
 type RuntimeOverrides = Record<string, string>
 
@@ -25,7 +26,7 @@ function FeaturesSidebarSection(props: {
   getRuntime: () => RuntimeOverrides
   subscribeRuntime?: (listener: (next: RuntimeOverrides) => void) => () => void
 }) {
-  const [open, setOpen] = createSignal(true)
+  const [open, toggleOpen] = sidebarOpenState(props.context, "features-view", createSignal)
   const [overrides, setOverrides] = createSignal<RuntimeOverrides>({
     ...props.getRuntime(),
   })
@@ -43,7 +44,7 @@ function FeaturesSidebarSection(props: {
         <box
           flexDirection="row"
           gap={1}
-          onMouseDown={() => setOpen((value) => !value)}
+          onMouseDown={toggleOpen}
         >
           <text fg={props.context.theme?.text?.base}>
             {open() ? "▼" : "▶"}

@@ -261,6 +261,7 @@ export function progressBar(percent, width = 10) {
 
 export function collapsedSummary(view) {
   if (!object(view) || typeof view.label !== "string" || !view.label) return ""
+  if (view.tone === "warning") return view.label
   if (Number.isInteger(view.percent) && view.percent >= 0 && view.percent <= 100) {
     return `${view.percent}%`
   }
