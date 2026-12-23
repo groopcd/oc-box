@@ -196,6 +196,15 @@ def open_menu(
             and not ended()
         )
 
+    def unchanged(generation):
+        """The live view, while the coordinator read earlier still serves it."""
+        view = factory_client.snapshot(workspace_id, state_root=state_root)
+        if view is None:
+            raise factory_client.why_unavailable(workspace_id, state_root=state_root)
+        if view["generation"] != generation:
+            raise factory_client.FactoryError("unavailable")
+        return view
+
     if not factory_mcp._session_id(session) or factory_mcp.FACTORY_SESSION_ID.fullmatch(
         session
     ):
@@ -257,7 +266,9 @@ def open_menu(
                         "that started Factory. They return once its agent runs finish."
                     )
             if view is None:
-                raise factory_client.FactoryError("unavailable")
+                raise factory_client.why_unavailable(
+                    workspace_id, state_root=state_root
+                )
             generation = view["generation"]
             paused = view.get("paused") is True
             show(
@@ -297,12 +308,7 @@ def open_menu(
                 if run_id is None or not verified(attached):
                     return leave("No run was selected. Nothing was changed.")
                 if choice == "v":
-                    latest = factory_client.snapshot(
-                        workspace_id, state_root=state_root
-                    )
-                    if latest is None or latest["generation"] != generation:
-                        raise factory_client.FactoryError("unavailable")
-                    _show_run(latest, run_id, show)
+                    _show_run(unchanged(generation), run_id, show)
                     ask("Press Enter to return to OpenCode. ")
                     return
                 if choice == "c":
@@ -377,9 +383,7 @@ def open_menu(
                 )
                 if receipt != challenge or not verified(attached):
                     return leave("The code did not match. Nothing was started.")
-                latest = factory_client.snapshot(workspace_id, state_root=state_root)
-                if latest is None or latest["generation"] != generation:
-                    raise factory_client.FactoryError("unavailable")
+                unchanged(generation)
                 if ended():
                     return
                 started = factory_client.start_review_workflow(

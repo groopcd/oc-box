@@ -135,6 +135,7 @@ class FactoryTerminalTests(unittest.TestCase):
         owner_pid=os.getpid(),
         before_admit=None,
         finding="Synthetic finding.",
+        views=None,
     ):
         terminal = Mock()
         terminal.line.side_effect = replies
@@ -159,7 +160,7 @@ class FactoryTerminalTests(unittest.TestCase):
             patch.object(
                 menu.factory_client,
                 "snapshot",
-                side_effect=[self.snapshot, before_admit or self.snapshot],
+                side_effect=views or [self.snapshot, before_admit or self.snapshot],
             ),
             patch.object(
                 menu.factory_client,
@@ -231,6 +232,27 @@ class FactoryTerminalTests(unittest.TestCase):
         self.assertTrue(
             start.call_args.kwargs["request_key"].startswith(GENERATION + ".")
         )
+
+    def test_a_coordinator_left_by_an_earlier_window_is_named(self):
+        why = menu.factory_client.FactoryError("owner-gone")
+        start = [b"r\n", b"base\n", b"\n", b"1\n", b"\n", b"START 1b2c3d\n", b"\n"]
+        for replies, views, older in (
+            (start, [self.snapshot, None], False),
+            ([b"v\n", b"1\n", b"\n"], [self.snapshot, None], False),
+            ([b"\n"], [None], True),  # an older coordinator, refusing from the start
+        ):
+            running = {"return_value": False}
+            if older:
+                code = menu.factory_client.FactoryError("orch-unsupported")
+                running = {"side_effect": code}
+            with (
+                self.subTest(replies=replies[0]),
+                patch.object(menu.factory_orch_daemon, "running", **running),
+                patch.object(menu.factory_client, "why_unavailable", return_value=why),
+            ):
+                started, _, shown = self.use_menu(replies, views=views)
+                self.assertIn(str(why), shown)
+                started.assert_not_called()
 
     def test_reading_findings_cannot_admit_work(self):
         start, findings, shown = self.use_menu(
