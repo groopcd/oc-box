@@ -130,7 +130,10 @@ class ProtocolTests(unittest.TestCase):
 
     def test_text_is_normalised_clipped_and_paged_on_character_boundaries(self):
         self.assertEqual(protocol.normalize("a\r\nb\rc\td\x1b"), "a\nb\nc    d")
-        self.assertEqual(protocol.clip("a\nb\x07\udcff", 20), "a b\\x07\\udcff")
+        self.assertEqual(
+            protocol.clip("a\nb\x07\udcff", 40),
+            "a b\u27e6U+0007\u27e7\u27e6U+DCFF\u27e7",
+        )
         self.assertEqual(protocol.clip("a\nb", 20, lines=True), "a\nb")
         cut = protocol.clip("é" * 100, 10)
         self.assertEqual(cut, "ééé\u2026")
@@ -184,31 +187,30 @@ class ProtocolTests(unittest.TestCase):
             self.assertIn(told, protocol.plan_problem(reply))
 
     def test_what_could_hide_or_reorder_text_is_written_out(self):
-        hidden = {
-            "\u3164": r"\u3164",  # Hangul filler: a letter that draws nothing
-            "\u115f": r"\u115f",
-            "\uffa0": r"\uffa0",
-            "\ufe0f": r"\ufe0f",  # variation selectors
-            "\U000e0100": r"\U000e0100",
-            "\U000e0041": r"\U000e0041",  # tag letters
-            "\u200b": r"\u200b",
-            "\u202e": r"\u202e",
-            "\xad": r"\xad",
-            "\xa0": r"\xa0",
-            "\u2800": r"\u2800",
-            "\x1b": r"\x1b",
-            "\r": r"\r",
-        }
-        for char, escaped in hidden.items():
+        hidden = (
+            "\u3164\u115f\uffa0"  # fillers: letters that draw nothing
+            "\ufe0f\U000e0100\U000e0041"  # variation selectors, tag letters
+            "\u200b\u202e\xad\xa0\u2800\x1b\r"
+        )
+        for char in hidden:
             for prose in (False, True):
                 with self.subTest(char=ascii(char), prose=prose):
-                    shown = protocol.visible(f"a{char}b", prose=prose)
-                    self.assertEqual(shown, f"a{escaped}b")
+                    shown = protocol.visible(f"a{char}b", prose=prose, raw=True)
+                    self.assertEqual(shown, f"a\u27e6U+{ord(char):04X}\u27e7b")
                     self.assertEqual(protocol.visible(shown, prose=prose), shown)
+        # An escape never looks like the same letters typed.
+        alike = ("\u202e", "\\u202e", "U+202E", "\u27e6U+202E\u27e7")
+        self.assertEqual(
+            len({protocol.visible(text, raw=True) for text in alike}), len(alike)
+        )
+        self.assertEqual(
+            protocol.visible(alike[-1], raw=True), "\u27e6U+27E6\u27e7U+202E\u27e7"
+        )
+        self.assertEqual(protocol.visible("\\x1b \\u3164", raw=True), "\\x1b \\u3164")
         # Right-to-left letters and digits reorder a command; prose keeps them.
         for text in ("\u05d0\u05d1", "\u0645\u0631\u062d\u0628\u0627", "\u0661"):
             with self.subTest(text=ascii(text)):
-                self.assertTrue(protocol.visible(text).isascii())
+                self.assertFalse(set(text) & set(protocol.visible(text)))
                 self.assertEqual(protocol.visible(text, prose=True), text)
         plain = "caf\u00e9 cafe\u0301 \u6f22\u5b57 \u2705 $HOME\n-x"
         self.assertEqual(protocol.visible(plain), plain)
@@ -220,7 +222,7 @@ class ProtocolTests(unittest.TestCase):
         plan = protocol.parse_plan(json.dumps(hidden))
         self.assertEqual(plan["tasks"][0]["paths"], ["a\u3164b"])  # runs as written
         self.assertEqual(
-            protocol.shown_plan(plan)["tasks"][0]["paths"], [r"a\u3164b"]
+            protocol.shown_plan(plan)["tasks"][0]["paths"], ["a\u27e6U+3164\u27e7b"]
         )
         for long in (
             {**PLAN, "tasks": [{**task, "paths": ["\u3164" * 40]}]},

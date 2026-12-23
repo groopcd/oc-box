@@ -330,13 +330,13 @@ def normalize(value):
     return value if _printable(value) else "".join(filter(_allowed, value))
 
 
-def clip(value, limit, *, lines=False, prose=False):
+def clip(value, limit, *, lines=False, prose=False, shown=False):
     """Make untrusted text safe for a view: ``visible``, as ``prose`` or not, and
-    a cut value ends with an ellipsis."""
+    a cut value ends with an ellipsis. ``shown`` text went through it before."""
     value = str(value)[: limit + 1].replace("\r\n", "\n")
     if not lines:
         value = value.replace("\n", " ")
-    value = visible(value, prose=prose)
+    value = visible(value, prose=prose, raw=not shown)
     data = value.encode()
     if len(data) <= limit:
         return value
@@ -827,7 +827,10 @@ def shown_plan(plan):
     """A plan as its user reads it: paths and commands strictly, words as prose."""
 
     def words(text):
-        return visible(text, prose=True)
+        return visible(text, prose=True, raw=True)
+
+    def exact(text):
+        return visible(text, raw=True)
 
     return {
         **plan,
@@ -837,14 +840,14 @@ def shown_plan(plan):
                 **task,
                 "name": words(task["name"]),
                 "goal": words(task["goal"]),
-                "paths": [visible(path) for path in task["paths"]],
+                "paths": [exact(path) for path in task["paths"]],
             }
             for task in plan["tasks"]
         ],
         "checks": [
             {
-                "name": visible(check["name"]),
-                "argv": [visible(arg) for arg in check["argv"]],
+                "name": exact(check["name"]),
+                "argv": [exact(arg) for arg in check["argv"]],
             }
             for check in plan["checks"]
         ],
@@ -926,7 +929,7 @@ def parse_plan(reply):
     value = _plan_value(reply)
     # The user approves the shown form, so it too must fit: nothing is cut.
     if not _PLAN_REPLY(value) or not _PLAN_REPLY(
-        {**shown_plan(value), "title": visible(value["title"], prose=True)}
+        {**shown_plan(value), "title": visible(value["title"], prose=True, raw=True)}
     ):
         return None
     del value["version"]

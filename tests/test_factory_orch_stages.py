@@ -494,11 +494,14 @@ class VerifyTests(SeamFixture):
             flags,
         )
         self.assertNotIn("\x1b", ctx.diff)
-        self.assertIn("\\x1b[2J", ctx.diff)
+        self.assertIn("\u27e6U+001B\u27e7[2J", ctx.diff)
         for hidden in "\u202e\u3164\ufe0f\u05d0":
             self.assertNotIn(hidden, ctx.diff)
-        self.assertIn(r"const is\u3164Admin = '\u05d0\ufe0f';", ctx.diff)
-        self.assertIn(r"id\u3164.js", [f["path"] for f in ctx.result["files"]])
+        mark = "\u27e6U+{}\u27e7".format
+        self.assertIn(
+            f"const is{mark(3164)}Admin = '{mark('05D0')}{mark('FE0F')}';", ctx.diff
+        )
+        self.assertIn(f"id{mark(3164)}.js", [f["path"] for f in ctx.result["files"]])
 
     def test_nothing_in_the_change_reaches_a_reviewers_working_tree(self):
         # Setup and instructions reached through links, references and imports.
@@ -810,6 +813,18 @@ class VerifyTests(SeamFixture):
             self.base, commit, 1, old.bundle, False, False
         )
         self.assertEqual(self.run_stages(ctx)[:2], ("failed", "artifact"))
+
+
+class StoredResultTests(unittest.TestCase):
+    def test_only_a_missing_file_says_the_stored_results_are_bad(self):
+        with tempfile.TemporaryDirectory() as run_dir:
+            engine = Engine(run_dir, run_dir, run_dir)
+            os.mkdir(os.path.join(run_dir, "unreadable"))  # reading it fails
+            for name, reason in (("gone", "artifact"), ("unreadable", "engine")):
+                with self.subTest(name=name):
+                    with self.assertRaises(engine_stages.StageError) as raised:
+                        engine_stages._load(engine, name)
+                    self.assertEqual(raised.exception.reason, reason)
 
 
 class ApplyOutcomeTests(SeamFixture):

@@ -33,6 +33,9 @@ _IGNORABLE = (
     (0xE0000, 0xE0FFF),
 )
 _RIGHT_TO_LEFT = frozenset({"R", "AL", "AN"})
+# Starts every escape. It is rare in real text and, where that does have it, it is
+# written out itself, so an escape and the same letters typed never look alike.
+_MARK = "\u27e6"  # as in \u27e6U+202E\u27e7
 
 
 def _readable(char, prose):
@@ -46,21 +49,29 @@ def _readable(char, prose):
     return prose or unicodedata.bidirectional(char) not in _RIGHT_TO_LEFT
 
 
-def visible(text, *, prose=False):
+def _escape(char):
+    return f"{_MARK}U+{ord(char):04X}\u27e7"
+
+
+def visible(text, *, prose=False, raw=False):
     """``text`` with what a reader could miss or misread written as an escape,
-    such as ``\\u3164``.
+    such as ``\u27e6U+3164\u27e7``.
 
     For commands, patterns, paths, hosts, diffs and names, which are approved or
     compared, that is every invisible, default-ignorable and right-to-left
     character. ``prose`` keeps right-to-left letters. Newlines stay and tabs
-    become spaces. Applying it twice changes nothing more.
+    become spaces.
+
+    ``raw`` marks the one first pass over text that never went through here: it
+    also writes out the escape mark itself. Without it, applying this to shown
+    text changes nothing, as screens may.
     """
     text = text.replace("\t", "    ")
     if text.isascii() and text.replace("\n", "").isprintable():
         return text
     return "".join(
         char
-        if _readable(char, prose)
-        else char.encode("unicode_escape").decode("ascii")
+        if _readable(char, prose) and not (raw and char == _MARK)
+        else _escape(char)
         for char in text
     )

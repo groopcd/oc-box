@@ -67,8 +67,9 @@ def _extra(ctx, name, *args):
         method(*args)
 
 
-def _path(text):
-    return protocol.clip(text, protocol.PATH_BYTES) or "?"
+def _path(text, *, shown=True):
+    """A path the engine reported; ``shown`` when it wrote it for showing."""
+    return protocol.clip(text, protocol.PATH_BYTES, shown=shown) or "?"
 
 
 def run_combine_and_verify(ctx):
@@ -106,7 +107,9 @@ def _verify(ctx):
     if combined.get("empty"):
         return Outcome("failed", "no-changes")
     conflicted = [path for path, _ in combined["conflicts"]]
-    result["conflicts"] = [_path(path) for path in conflicted[: protocol.CONFLICTS]]
+    result["conflicts"] = [
+        _path(path, shown=False) for path in conflicted[: protocol.CONFLICTS]
+    ]
     if conflicted:
         result["head"] = combined["head"]  # with markers; never applied
         ctx.publish(result, "")
@@ -432,7 +435,7 @@ def run_recover(ctx):
     detail = f"Recovered; kept your {kept[0]}" if kept else "Recovered"
     if state == "clean":  # it never wrote anything, or it had finished
         detail = "Nothing to recover; check your checkout"
-    ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES))
+    ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES, shown=True))
     return Outcome("ready")
 
 
@@ -467,12 +470,12 @@ def run_apply(ctx):
         detail = _REFUSALS.get(reply.get("code"), "Apply was refused")
         if paths := reply.get("paths"):
             detail = f"{detail}: {paths[0]}"
-        ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES))
+        ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES, shown=True))
         return Outcome("ready", "checkout")
     detail = "Unclear result: check your checkout"
     if state == "uncertain" and reply.get("code") == "incomplete":
         detail = "Not every file was restored; recover the apply"
     elif state == "uncertain" and reply.get("paths"):
         detail = f"Kept files you changed: {reply['paths'][0]}"
-    ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES))
+    ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES, shown=True))
     return Outcome("uncertain", "uncertain")

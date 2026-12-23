@@ -524,10 +524,11 @@ class OrchestratorViewTests(FastAsyncioTestCase):
                 self.assertNotIn("\\\\", question)
                 # Right-to-left words stay readable in prose, as the server has them.
                 self.assertIn(
-                    "fine\\u2800 \u05e9\u05dc\u05d5\u05dd", text(app, "#orch-notes")
+                    "fine\u27e6U+2800\u27e7 \u05e9\u05dc\u05d5\u05dd",
+                    text(app, "#orch-notes"),
                 )
                 table = app.query_one("#orch-agents", DataTable)
-                self.assertEqual(str(table.get_row_at(1)[-1]), "a\\u115fb")
+                self.assertEqual(str(table.get_row_at(1)[-1]), "a\u27e6U+115F\u27e7b")
 
     async def test_details_lost_after_a_restart_are_said(self):
         async with self.dashboard("ready") as (app, pilot, fake, panel):

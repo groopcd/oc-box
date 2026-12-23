@@ -215,8 +215,8 @@ def prepare_commands(files):
     return commands
 
 
-def _line(value, limit=protocol.LATEST_BYTES):
-    return protocol.clip(value, limit)
+def _line(value, limit=protocol.LATEST_BYTES, *, shown=False):
+    return protocol.clip(value, limit, shown=shown)
 
 
 def _exact(value, limit, *, lines=False):
@@ -225,7 +225,7 @@ def _exact(value, limit, *, lines=False):
     show as escapes."""
     plain = value.replace("\r\n", "\n").replace("\t", "    ")
     return protocol._printable(plain) and (
-        protocol.clip(value, limit, lines=lines) == protocol.visible(plain)
+        protocol.clip(value, limit, lines=lines) == protocol.visible(plain, raw=True)
     )
 
 
@@ -544,6 +544,7 @@ class Orchestrator:
             protocol.ENTRY_BYTES,
             lines=True,
             prose=kind in ("reply", "prompt", "note"),
+            shown=kind == "note",
         )
         agent.transcript.append({"seq": agent.sequence, "kind": kind, "text": text})
         agent.size += len(text.encode())
@@ -1139,7 +1140,9 @@ class Orchestrator:
         with self.lock:
             if run.cancelled:
                 return
-            run.details[stage] = protocol.clip(detail, protocol.DETAIL_BYTES)
+            run.details[stage] = protocol.clip(
+                detail, protocol.DETAIL_BYTES, shown=True
+            )
             if stage == "combine" and run.state in ("building", "preparing"):
                 run.state = "combining"
             elif stage == "verify" and run.state == "combining":
@@ -1165,7 +1168,7 @@ class Orchestrator:
             elif kind == "requests" and isinstance(event.get("requests"), list):
                 self._reconcile(run, agent, event["requests"])
             elif kind == "update":
-                agent.latest = _line(str(event.get("latest", "")))
+                agent.latest = str(event.get("latest", ""))[: protocol.LATEST_BYTES + 1]
                 entries = event.get("entries")
                 for entry in entries if isinstance(entries, list) else ():
                     if isinstance(entry, dict) and entry.get("kind") in (
@@ -1493,7 +1496,7 @@ class Orchestrator:
                     else status
                     if index == current
                     else "waiting",
-                    "detail": protocol.clip(detail, protocol.DETAIL_BYTES),
+                    "detail": protocol.clip(detail, protocol.DETAIL_BYTES, shown=True),
                 }
             )
         return stages
@@ -1752,9 +1755,7 @@ class Orchestrator:
             run.max_agents = payload["max_agents"]
             run.base = payload["base"]
             run.goal = payload["goal"]
-            run.title = protocol.clip(
-                run.goal.strip(), protocol.TITLE_BYTES, prose=True
-            )
+            run.title = run.goal.strip()[: protocol.TITLE_BYTES + 1]
             self.runs[run.id] = run
             self._keys[key] = (digest, run.id)
             self.lost = False
@@ -2072,24 +2073,30 @@ class Orchestrator:
 
     # ---- restart -------------------------------------------------------------------
     def _verify_stored(self, run):
-        """After a restart, a ``ready`` run keeps only what still checks out."""
+        """After a restart, a ``ready`` run keeps only what still checks out.
+
+        Only a verdict on the stored results, ``artifact`` or another head, fails
+        the run, which lets them be removed. Anything else is tried again later.
+        """
         link, result, diff = None, None, ""
         try:
             link, _ = self._engine(run.id, "tool")
-            summary = link.call("stage-describe", {"base": run.base}, 1800)
-            if summary.get("error") or summary.get("head") != run.head:
+            summary = _stored(link.call("stage-describe", {"base": run.base}, 1800))
+            if summary["head"] != run.head:
                 raise _Fail("artifact")
             pages, offset = [], 0
             while offset is not None:
-                page = link.call("stage-diff", {"offset": offset}, 600)
+                page = _stored(link.call("stage-diff", {"offset": offset}, 600))
                 pages.append(page["text"])
                 offset = page["next"]
             diff = "".join(pages)
             result = _stored_result(run, summary)
-        except (_Fail, KeyError, TypeError):
+            if not protocol.valid_result(result):
+                result = None
+        except _Fail:
             result = False
         except Exception:
-            result = None  # the engine is not available: try again later
+            result = None  # it may pass: keep the results and try again
         finally:
             if link is not None:
                 self._discard_link(link)
@@ -2100,7 +2107,7 @@ class Orchestrator:
                 run.verify_after = time.monotonic() + 30
                 return
             run.verify = False
-            if result is False or not protocol.valid_result(result):
+            if result is False:
                 self._end(run, "failed", "artifact")
                 return
             run.result, run.diff = result, protocol.visible(diff)
@@ -2453,8 +2460,8 @@ def _recoverable(run):
 
 def _shown_result(result):
     """A result as its reader approves it, whatever the engine reported."""
-    path = functools.partial(protocol.clip, limit=protocol.PATH_BYTES)
-    words = functools.partial(protocol.clip, lines=True, prose=True)
+    path = functools.partial(protocol.clip, limit=protocol.PATH_BYTES, shown=True)
+    words = functools.partial(protocol.clip, lines=True, prose=True, shown=True)
     name = functools.partial(protocol.clip, limit=protocol.NAME_BYTES)
     return {
         **result,
@@ -2498,7 +2505,7 @@ def _run_row(run, summary):
         "state": run.state,
         "reason": run.reason,
         "paused": run.paused,
-        "summary": _line(summary, protocol.SUMMARY_BYTES),
+        "summary": _line(summary, protocol.SUMMARY_BYTES, shown=True),
         "attention": len(run.requests) or int(run.state in ("awaiting_plan", "ready")),
         "revision": run.revision,
         "created_at": run.created_at,
@@ -2547,6 +2554,14 @@ def _compose(catalog):
         if item.get("supported") is not True:
             add(item["model"], str(item.get("label", "")), False)
     return list({m["model"]: m for m in models}.values())[: protocol.MODELS]
+
+
+def _stored(reply):
+    """An engine's reply about stored results. Only ``artifact`` says they are
+    bad; a refused sandbox or another fault may not happen again."""
+    if error := reply.get("error"):
+        raise _Fail(error) if error == "artifact" else ValueError(error)
+    return reply
 
 
 def _stored_result(run, summary):
