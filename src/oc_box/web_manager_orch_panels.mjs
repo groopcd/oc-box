@@ -40,6 +40,14 @@ const NOTE_KINDS = { finding: "Finding", interface: "Interface", blocker: "Block
 const DELIVERIES = { queued: "Queued", undelivered: "Not delivered", unverified: "Delivery unconfirmed" };
 const ENTRY_KINDS = { prompt: "Prompt", reply: "Reply", tool: "Tool", note: "Note", status: "Status" };
 
+// Studio's words for refusals whose shared text speaks to the command line.
+const REFUSALS = {
+  "head-mismatch": "The results changed since they were shown. Check them again before applying.",
+  "shutdown-active": "A run is still working or waiting for you. Let it finish or stop it first.",
+  "shutdown-ready": "A run's changes still wait for you. Apply or discard it first.",
+  "results-loading": "The saved results are still loading. Trying again shortly.",
+};
+
 const label = (table, key) => Object.hasOwn(table, key) ? table[key] : key;
 const bytes = value => encoder.encode(value).byteLength;
 const tidy = value => value.replace(/\r\n?/gu, "\n").replace(/\t/gu, "    ");
@@ -73,6 +81,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   let shown = false;
   let status = "loading", statusText = "";
   let view = null;  // the last read: snapshot, run, words, sandbox
+  let saved = [];  // the runs a stopped coordinator left, listed by ID
   let workspace = "", coordinator = "";
   let selectedRun = "", selectedAgent = "";
   let epoch = 0, timer = null, reading = false, writing = false;
@@ -149,6 +158,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   const agentName = id => id === "you" ? "You" : id === "coordinator" ? "Coordinator" :
     id === "all" ? "All agents" : run()?.agents.find(agent => agent.id === id)?.name ?? label(NAMES, id);
   const modelName = model => catalog?.models.find(item => item.model === model)?.label || model;
+  const atGoal = () => ui.goal.contains(document.activeElement);
 
   // ---- transport ---------------------------------------------------------------
 
@@ -222,12 +232,14 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     changed: "Factory restarted since this was shown. Nothing was sent.",
   };
 
+  const why = result => Object.hasOwn(REFUSALS, result?.code ?? "") ? REFUSALS[result.code] :
+    result?.message || label(outcomes, result?.status);
+
   async function act(action, payload, done = "") {
     if (!mayWrite()) return null;
     confirm = null;
     const result = await send(action, payload);
-    say(result.status === "ok" ? done : result.message || label(outcomes, result.status),
-      result.status === "unconfirmed");
+    say(result.status === "ok" ? done : why(result), result.status === "unconfirmed");
     render();
     return result;
   }
@@ -262,6 +274,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     status = next;
     statusText = text;
     view = null;
+    if (next !== "stopped") saved = [];
     stale = true;
     if (shownData && !keepFeedback) say("");
     forget();
@@ -272,6 +285,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   function accept(data) {
     if (typeof data?.status !== "string") return lose("error", "Factory's answer could not be read.");
     workspace = typeof data.workspace_id === "string" ? data.workspace_id : workspace;
+    saved = data.status === "stopped" && Array.isArray(data.saved) ? data.saved : [];
     if (data.status !== "ready") return lose(data.status, data.message);
     const replaced = coordinator !== "" && coordinator !== data.snapshot.generation;
     if (replaced) {
@@ -336,7 +350,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     schedule(0);
   }
 
+  // Listing the models starts an engine in the container, so only a user at the
+  // goal form asks for it: looking at runs never does.
   async function followCatalog(ticket) {
+    if (!atGoal()) return;
     const generation = snapshot().generation;
     const now = win.performance.now();
     if (catalog?.generation === generation && (catalog.state === "ready" ||
@@ -385,7 +402,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       unconfirmedStart = result.status === "unconfirmed";
       say(unconfirmedStart ?
         "The start could not be confirmed. It was not sent again. Check the run list before starting another run." :
-        result.message || label(outcomes, result.status), unconfirmedStart);
+        why(result), unconfirmedStart);
     }
     render();
   }
@@ -417,8 +434,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       const value = await ask(target.kind, { run_id: target.run_id, ...target.detail, offset: target.offset });
       if (viewer !== target || !ready() || value === null) return;
       const result = value.orch;
+      target.retry = result?.code === "results-loading";  // ask again on the next read
       if (result?.status !== "ok") {
-        setText(ui["viewer-status"], result?.message || "This could not be read.");
+        setText(ui["viewer-status"], result?.message || result?.code ? why(result) : "This could not be read.");
         return;
       }
       const { data } = result;
@@ -480,7 +498,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
 
   async function followViewer(ticket) {
     // A transcript grows without the run changing, so it is tailed on each read.
-    if (ticket === epoch && viewer?.kind === "orch_transcript") await loadViewer(viewer);
+    if (ticket === epoch && (viewer?.kind === "orch_transcript" || viewer?.retry)) await loadViewer(viewer);
   }
 
   // ---- drawing -----------------------------------------------------------------
@@ -490,17 +508,20 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     pill(ui.connection, names[status] ?? "Unavailable", status === "ready" ? "ok" : "quiet");
     ui.slots.hidden = !ready();
     if (ready()) pill(ui.slots, `${snapshot().slots.used} of ${snapshot().slots.total} agent slots in use`, "info");
-    const count = ready() ? snapshot().attention : 0;
+    const count = ready() ? snapshot().attention : saved.filter(row => row.group === "needs_you").length;
     badge.hidden = count === 0;
     setText(badge, count ? String(count) : "");
     badge.title = count ? `${plural(count, "run")} need${count === 1 ? "s" : ""} you` : "";
   }
 
   function renderRuns() {
-    const rows = ready() ? snapshot().runs : [];
+    const rows = ready() ? snapshot().runs : saved;
     const groups = GROUPS.map(([id, name]) => ({ id, name, rows: rows.filter(row => row.group === id) }))
       .filter(group => group.rows.length);
-    if (!groups.length) groups.push({ id: "none", rows: [], name: ready() ? "No runs yet" : "Nothing to show" });
+    if (!groups.length) {
+      groups.push({ id: "none", rows: [],
+        name: ready() ? "No runs yet" : status === "stopped" ? "No saved runs" : "Nothing to show" });
+    }
     reconcile(ui["run-list"], groups, group => group.id, () => {
       const node = element("section");
       node.append(element("h4"), element("ul"));
@@ -547,7 +568,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     else if (status === "stopped") hint = "Start Factory to choose a model. Your goal is kept.";
     else if (!ready()) hint = "";
     else if (!snapshot().owner) hint = "Open the workspace with oc-box start before starting a run.";
-    else if (catalog === null || catalog.state === "loading") hint = "Loading models…";
+    else if (catalog === null || catalog.state === "loading") {
+      hint = atGoal() ? "Loading models…" : "Models load when you use this form.";
+    }
     else if (catalog.state === "failed") hint = "Factory could not list the workspace's models.";
     else if (!models.some(item => item.supported)) hint = "No enabled model can be used by Factory.";
     else if (!chosenModels()) hint = "Choose a model to start.";
@@ -558,7 +581,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
 
   function renderNotice() {
     let text = "";
-    if (status === "stopped") text = "Factory is not running for this workspace.";
+    if (status === "stopped") {
+      text = "Factory is not running for this workspace.";
+      if (saved.some(row => row.id === selectedRun)) text += ` Start Factory to open ${selectedRun}.`;
+      else if (saved.length) text += " Its saved runs are listed; start Factory to open one.";
+      if (statusText) text += ` ${statusText}`;
+    }
     else if (status === "offline") text = "Studio cannot reach Factory. Runs are hidden until it can.";
     else if (status === "orch-unsupported") {
       text = statusText || "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.";
@@ -805,7 +833,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       const result = await act("orch_answer",
         { run_id: current.id, request_id: request.id, answer: choice, message });
       if (result && result.status !== "ok") {
-        refusals.set(draft, result.message || label(outcomes, result.status));
+        refusals.set(draft, why(result));
         render();
       }
     };
@@ -874,6 +902,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }
   }
 
+  // After a restart, a ready run's saved results are read again before they show.
+  const loading = current => current.state === "ready" && !current.result;
+
   function renderAttention() {
     const current = run();
     const waiting = current && !current.requests.length &&
@@ -883,10 +914,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       const [title, text, open] = current.recoverable === true ?
         ["Recover the unfinished apply", "An earlier apply did not finish in your checkout.", "Go to recovery"] :
         current.state === "awaiting_plan" ? ["Approve the plan", "No agent builds until you approve.", "Go to plan"] :
-          ["Review the changes", "Apply them to your checkout, or discard them.", "Go to results"];
+          loading(current) ? ["Loading the saved results", "The changes appear here shortly.", ""] :
+            ["Review the changes", "Apply them to your checkout, or discard them.", "Go to results"];
       setText(ui["attention-title"], title);
       setText(ui["attention-text"], text);
       setText(ui["attention-open"], open);
+      ui["attention-open"].hidden = !open;
     }
     const others = ready() ? snapshot().runs.filter(row => row.group === "needs_you" && row.id !== selectedRun) : [];
     ui.others.hidden = !others.length;
@@ -930,13 +963,15 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const current = run(), result = current?.result;
     ui.results.hidden = !current;
     if (!current) return;
-    const absent = [FINISHED.includes(current.state) ? "None" : "Waiting", "quiet"];
+    const absent = [loading(current) ? "Loading" : FINISHED.includes(current.state) ? "None" : "Waiting", "quiet"];
     const report = !result ? absent :
       result.checks.some(check => ["failed", "timeout"].includes(check.state)) ? ["Failed", "bad"] :
       current.state === "verifying" || result.reviews.some(review => review.decision === "pending") ?
         ["Waiting", "quiet"] : ["Ready", "ok"];
     list(ui["results-rows"], [
-      ["Plan", !current.plan ? absent : current.state === "awaiting_plan" ? ["Needs you", "warn"] : ["Approved", "ok"]],
+      // A restarted coordinator keeps no plan, but these runs had theirs approved.
+      ["Plan", !current.plan && !["ready", "applying", "applied"].includes(current.state) ? absent :
+        current.state === "awaiting_plan" ? ["Needs you", "warn"] : ["Approved", "ok"]],
       ["Combined diff", result ? ["Ready", "ok"] : absent],
       ["Test and review report", report],
     ], ([name, [state, tone]]) => {
@@ -948,7 +983,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     });
     // What the last apply or recovery did.
     const outcome = current.stages.find(stage => stage.id === "apply")?.detail ?? "";
-    setText(ui["apply-detail"], outcome ? `Apply: ${outcome}` : "");
+    setText(ui["apply-detail"], !loading(current) ? outcome && `Apply: ${outcome}` :
+      snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
     for (const name of ["files-box", "conflicts-box", "flags-box", "checks-box", "reviews-box"]) ui[name].hidden = true;
     ui.apply.hidden = !result;
     if (!result) {
@@ -1069,6 +1105,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }
   });
   on(ui.goal, "change", renderGoal);
+  on(ui.goal, "focusin", () => {
+    renderGoal();
+    schedule(0);
+  });
   on(ui.ack, "click", () => {
     unconfirmedStart = false;
     say("");
@@ -1078,8 +1118,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   on(ui.connect, "click", async () => {
     if (status !== "stopped" || writing) return;
     const result = await send("connect", {});
-    say(result.status === "ok" ? "Factory started." : result.message || label(outcomes, result.status),
-      result.status === "unconfirmed");
+    say(result.status === "ok" ? "Factory started." : why(result), result.status === "unconfirmed");
     render();
   });
   on(actions.pause, "click", () => act("orch_pause", { run_id: selectedRun }, "Paused. Running turns finish."));

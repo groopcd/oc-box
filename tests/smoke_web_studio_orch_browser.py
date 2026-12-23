@@ -100,7 +100,8 @@ with tempfile.TemporaryDirectory(
     fake = config = reviewer = None
     lock = threading.Lock()
     ensured = []
-    extra = {"categories": False, "refuse_ensure": False}
+    extra = {"categories": False, "refuse_ensure": False, "loading": 0}
+    saved, listed = [], []  # a stopped coordinator's runs; model listings asked
     try:
         version = native_api(url, password, "GET", "/api/info")["version"]
         session = native_api(url, password, "POST", "/api/session", {
@@ -157,6 +158,19 @@ with tempfile.TemporaryDirectory(
                 return snapshot()
 
             fake._orch_snapshot = counted
+            models, diff = fake._orch_models, fake._orch_diff
+
+            def counted_models():
+                listed.append(True)
+                return models()
+
+            def loading_diff(**kwargs):
+                if extra["loading"]:
+                    extra["loading"] -= 1
+                    raise factory_client.FactoryError("results-loading")
+                return diff(**kwargs)
+
+            fake._orch_models, fake._orch_diff = counted_models, loading_diff
             fake.start()
 
         def ensure(_box, _path, _data):
@@ -209,8 +223,19 @@ with tempfile.TemporaryDirectory(
             if op == "reads":  # run-list reads of the present coordinator
                 return {"count": reads.count(fake.generation)}
             if op == "stop":
+                saved[:] = [{**row, "title": row["id"]} for row in fake._orch_snapshot()["runs"]]
                 fake.close()
                 return {}
+            if op == "models":
+                return {"count": len(listed)}
+            if op == "loading":
+                extra["loading"] = body["count"]
+                return {}
+            if op == "kill":
+                coord.kill_coordinator(config)
+                return {}
+            if op == "coordinators":
+                return {"count": len(coord.running(*serve_command(None)))}
             if op == "refuse_ensure":
                 extra["refuse_ensure"] = True
                 return {}
@@ -316,6 +341,7 @@ with tempfile.TemporaryDirectory(
             else [
                 patch.object(protocol, "valid_reply", lenient_reply),
                 patch.object(factory_orch_daemon, "ensure", ensure),
+                patch.object(factory_orch_daemon, "saved_runs", lambda _path: saved),
             ]
         )
         with contextlib.ExitStack() as patches:
@@ -549,6 +575,7 @@ class Flow:
 
     def choose_models(self):
         model = self.at('[data-orch-goal] [name="model"]')
+        model.focus()  # using the form is what loads the models
         self.expect(model.locator("option")).to_have_count(4, timeout=10_000)
         self.expect(model.locator("option[disabled]")).to_have_count(1)
         model.select_option("example-a/sol")
@@ -570,7 +597,61 @@ class Flow:
         self.header_whole()
         self.shot(name)
 
+    def listed(self):
+        return self.studio("models")["count"]
+
     # ---- behaviors ------------------------------------------------------------
+    def browsing_starts_nothing(self):
+        expect = self.expect
+        model = self.at('[data-orch-goal] [name="model"]')
+        goal = self.at('[data-orch-goal] [name="goal"]')
+        rows = self.at("[data-orch-agent-rows] tr")
+        tests = rows.filter(has_text="Tests")
+        # Runs are labeled with model IDs until someone turns to the goal form.
+        expect(tests).to_contain_text("example-a/sol", timeout=10_000)
+        for title in (
+            "Config loader tidy-up",
+            "Flaky import test",
+            "Add a workspace summary command",
+        ):
+            self.run_button(title).click()
+            expect(self.at("[data-orch-run-title]")).to_have_text(title)
+        rows.filter(has_text="Command").click()
+        self.button("Open transcript").click()
+        self.button("Close").click()
+        self.page.wait_for_timeout(3000)
+        assert self.listed() == 0
+        expect(model.locator("option")).to_have_count(1)
+        expect(self.at("[data-orch-goal-status]")).to_have_text(
+            "Models load when you use this form."
+        )
+        goal.focus()
+        expect(model.locator("option")).to_have_count(4, timeout=10_000)
+        expect(tests).to_contain_text("GPT-6.2 Sol")
+        assert self.listed() == 1
+        # A list still loading is asked for again only while the form has focus.
+        elsewhere = self.run_button("Add a workspace summary command")
+        elsewhere.focus()
+        self.scenario("mockup")
+        self.studio("set", values={"models_state": "loading"})
+        before = self.listed()
+        self.page.wait_for_timeout(2500)
+        assert self.listed() == before
+        goal.focus()
+        deadline = time.monotonic() + 10
+        while self.listed() < before + 2:
+            assert time.monotonic() < deadline, "No retry at the goal form"
+            time.sleep(0.2)
+        elsewhere.focus()
+        self.page.wait_for_timeout(1500)
+        stopped = self.listed()
+        self.page.wait_for_timeout(2500)
+        assert self.listed() == stopped
+        self.studio("set", values={"models_state": "ready"})
+        goal.focus()
+        expect(model.locator("option")).to_have_count(4, timeout=10_000)
+        self.checked.append("browsing_lists_no_models")
+
     def overview(self):
         expect = self.expect
         self.text("[data-orch-slots]", "3 of 4 agent slots in use")
@@ -752,6 +833,14 @@ class Flow:
         # Reviewers take no messages.
         self.at("[data-orch-agent-rows] tr").filter(has_text="Reviewer 1").click()
         expect(self.at("[data-orch-agent-message]")).to_be_hidden()
+        for code, words in (
+            ("shutdown-active", "still working or waiting for you"),
+            ("shutdown-ready", "Apply or discard it first"),
+        ):
+            self.studio("fail", code=code)
+            self.button("Pause").click()
+            self.text("[data-orch-feedback]", words)
+            expect(self.button("Pause")).to_be_enabled(timeout=10_000)
         before = self.count()
         self.button("Pause").click()
         self.studio.last_call("orch_pause", before)
@@ -827,6 +916,7 @@ class Flow:
         expect(self.at('[data-orch-goal] [name="reviewer_model"]')).to_have_value(
             "example-b/sonnet#high"
         )
+        goal.focus()
         expect(start).to_be_enabled(timeout=10_000)
         # Over 4 KiB on the wire, which only this request kind carries.
         long_goal = '"' * 3900
@@ -873,6 +963,25 @@ class Flow:
         self.scenario("ready")
         apply = self.button("Apply to my checkout")
         expect(apply).to_be_disabled(timeout=10_000)
+        # After a restart a ready run is shown before its results are read.
+        self.studio("patch", values={"result": None})
+        self.text("[data-orch-apply-detail]", "Loading the saved results")
+        expect(self.at("[data-orch-attention-title]")).to_have_text(
+            "Loading the saved results"
+        )
+        expect(self.at("[data-orch-attention-open]")).to_be_hidden()
+        expect(self.at("[data-orch-results-rows]")).to_contain_text(
+            "Combined diffLoading"
+        )
+        expect(apply).to_be_hidden()
+        self.scenario("ready")
+        expect(apply).to_be_disabled(timeout=10_000)
+        # A read that is too early is repeated until the results are there.
+        self.studio("loading", count=2)
+        self.button("Review diff").click()
+        self.text("[data-orch-viewer-status]", "still loading")
+        self.text("[data-orch-viewer-body]", "summarize()")
+        self.button("Close").click()
         self.studio("categories")
         flags = self.at("[data-orch-flags]")
         expect(flags).to_contain_text("Changes ignore rules", timeout=10_000)
@@ -902,6 +1011,10 @@ class Flow:
         self.shot("ready")
         self.at("[data-orch-results]").scroll_into_view_if_needed()
         self.shot("ready-results")
+        self.studio("fail", code="head-mismatch")
+        apply.click()
+        self.text("[data-orch-feedback]", "changed since they were shown")
+        expect(apply).to_be_enabled(timeout=10_000)
         before = self.count()
         apply.click()
         sent = self.studio.last_call("orch_apply", before)
@@ -1056,6 +1169,16 @@ class Flow:
         expect(self.at("[data-orch-run]")).to_be_hidden()
         expect(goal).to_have_value("A typed goal")
         expect(self.button("Start agents")).to_be_disabled()
+        # What the coordinator saved is listed by ID, without starting one.
+        runs = self.at("[data-orch-run-list] button")
+        expect(runs).to_have_count(5)
+        expect(runs.first.locator("strong")).to_have_text(re.compile(r"F-[0-9a-f]{16}"))
+        expect(self.tab.locator(".studio-orch-badge")).to_have_text("2")
+        chosen = runs.first.locator("strong").text_content()
+        runs.first.click()
+        self.text("[data-orch-notice-text]", f"Start Factory to open {chosen}")
+        expect(runs.first).to_be_focused()
+        self.shot("saved-runs")
         connect = self.button("Start Factory")
         connect.focus()
         self.page.wait_for_timeout(2500)
@@ -1078,6 +1201,7 @@ class Flow:
             "● Connected", timeout=15_000
         )
         assert self.studio("ensured")["count"] == ensured + 2
+        goal.focus()
         expect(self.button("Start agents")).to_be_enabled(timeout=10_000)
         expect(goal).to_have_value("A typed goal")
         goal.fill("")
@@ -1166,6 +1290,7 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                 open_factory(page, studio)
                 flow = Flow(page, studio, browser_name, shots)
                 for step in (
+                    flow.browsing_starts_nothing,
                     flow.overview,
                     flow.requests_and_keyboard,
                     flow.limited_answers,

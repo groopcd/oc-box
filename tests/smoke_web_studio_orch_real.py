@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -109,7 +110,9 @@ class Flow:
         self.expect(start).to_be_enabled(timeout=60_000)
         start.click()
         self.expect(self.field("goal")).to_have_value("", timeout=60_000)
-        self.expect(self.at("[data-orch-feedback]")).to_contain_text("Started run")
+        feedback = self.at("[data-orch-feedback]")
+        self.expect(feedback).to_contain_text("Started run")
+        return re.search(r"F-[0-9a-f]{16}", feedback.text_content())[0]
 
     def question(self, seconds=120, answered=()):
         """The next unanswered question, or None once the run has ended."""
@@ -135,6 +138,10 @@ class Flow:
         expect(connection).to_have_text("Not running", timeout=15_000)
         self.button("Start Factory").click()
         expect(connection).to_have_text("● Connected", timeout=60_000)
+        options = self.field("model").locator("option")
+        self.page.wait_for_timeout(3000)
+        expect(options).to_have_count(1)  # no engine just for looking
+        self.field("goal").click()
         expect(self.field("model").locator('option[value="fake/m"]')).to_have_count(
             1, timeout=60_000
         )
@@ -251,6 +258,35 @@ class Flow:
         self.shot("applied")
         self.checked.append("applied_uncommitted_to_the_checkout")
 
+    def reopen(self):
+        expect = self.expect
+        run_id = self.start("SCENARIO-REOPEN: add two files.", "start", "auto")
+        self.state("Ready to apply", 240)
+        self.studio("kill")
+        connection = self.at("[data-orch-connection]")
+        expect(connection).to_have_text("Not running", timeout=15_000)
+        saved = self.at("[data-orch-run-list] button").filter(has_text=run_id)
+        expect(saved).to_contain_text("Changes saved; not opened yet", timeout=15_000)
+        saved.click()
+        expect(self.at("[data-orch-notice-text]")).to_contain_text(
+            f"Start Factory to open {run_id}"
+        )
+        self.page.wait_for_timeout(2500)
+        assert self.studio("coordinators")["count"] == 0  # listing started none
+        self.shot("saved")
+        self.button("Start Factory").click()
+        expect(connection).to_have_text("● Connected", timeout=60_000)
+        self.state("Ready to apply", 60)
+        files = self.at("[data-orch-files]")
+        expect(files).to_contain_text("t1.txt", timeout=90_000)
+        expect(files).to_contain_text("t2.txt")
+        for box in self.at("[data-orch-apply] input[type=checkbox]:visible").all():
+            box.check()
+        self.button("Apply to my checkout").click()
+        self.state("Applied", 120)
+        assert {"t1.txt", "t2.txt"} <= set(self.studio("checkout")["files"])
+        self.checked.append("listed_reopened_and_applied_a_saved_run")
+
     def stop(self):
         self.start("SCENARIO-STOP wait here", "start", "auto")
         self.state("Building", 180)
@@ -320,6 +356,7 @@ def run(studio, browser_name, executable, shots):
                 flow.answers,
                 flow.results,
                 flow.apply,
+                flow.reopen,
                 flow.stop,
                 flow.long_commands,
             ):

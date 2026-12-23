@@ -29,6 +29,7 @@ class StudioOrchestratorTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.state_root = Path(directory.name)
+        self.registration = self.state_root / WORKSPACE / "workspace.json"
         self.box = SimpleNamespace(state_root=lambda: self.state_root)
 
     def fake(self, scenario="mockup"):
@@ -48,7 +49,9 @@ class StudioOrchestratorTests(unittest.TestCase):
         )
 
     def read(self, text, client=factory_client):
-        return web_manager_orch.read(client, self.state_root, WORKSPACE, text)
+        return web_manager_orch.read(
+            client, self.state_root, self.registration, WORKSPACE, text
+        )
 
     def write(self, text):
         return web_manager_orch.write(
@@ -120,7 +123,7 @@ class StudioOrchestratorTests(unittest.TestCase):
     def test_view_reports_why_there_is_nothing_to_show(self):
         self.assertEqual(
             self.read(self.text("view")),
-            {"status": "stopped", "workspace_id": WORKSPACE},
+            {"status": "stopped", "saved": [], "workspace_id": WORKSPACE},
         )
         self.assertEqual(
             self.read(self.text("view"), client=SimpleNamespace())["status"],
@@ -128,6 +131,21 @@ class StudioOrchestratorTests(unittest.TestCase):
         )
         self.fake("unavailable")
         self.assertIn("Linux 7.1", self.read(self.text("view"))["sandbox"])
+
+    def test_a_stopped_factory_lists_its_saved_runs_and_starts_nothing(self):
+        rows = [{"id": "F-" + "1" * 16, "title": "F-" + "1" * 16}]
+        with (
+            patch.object(factory_orch_daemon, "saved_runs", return_value=rows) as saved,
+            patch.object(factory_orch_daemon, "ensure") as ensure,
+        ):
+            view = self.read(self.text("view"))
+            saved.side_effect = factory_client.FactoryError("storage")
+            unreadable = self.read(self.text("view"))
+        self.assertEqual((view["status"], view["saved"]), ("stopped", rows))
+        saved.assert_called_with(self.registration)
+        ensure.assert_not_called()
+        self.assertEqual(unreadable["saved"], [])
+        self.assertEqual(unreadable["message"], factory_client.ERRORS["storage"])
 
     def test_the_browser_envelope_is_bound_to_this_workspace(self):
         fake = self.fake()

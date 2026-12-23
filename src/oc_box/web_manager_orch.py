@@ -70,14 +70,26 @@ def _sandbox_text(code):
     return REASONS[code]
 
 
-def _view(client, state_root, workspace_id, generation, payload):
+def _stopped(client, path):
+    """No coordinator listens. Listing what it saved starts and changes nothing."""
+    if __package__:
+        from . import factory_orch_daemon
+    else:
+        import factory_orch_daemon
+    try:
+        return {"status": "stopped", "saved": factory_orch_daemon.saved_runs(path)}
+    except client.FactoryError as error:
+        return {"status": "stopped", "saved": [], "message": str(error)}
+
+
+def _view(client, state_root, path, workspace_id, generation, payload):
     """The run list, and the selected run unless the browser already has it."""
     run_id, revision = payload.get("run_id"), payload.get("revision")
     try:
         snapshot = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
     except client.FactoryError as error:
         if error.code == "unavailable":  # no coordinator is listening
-            return {"status": "stopped"}
+            return _stopped(client, path)
         return {**_refusal(error), "status": error.code}
     view = {
         "status": "ready",
@@ -107,8 +119,8 @@ def _view(client, state_root, workspace_id, generation, payload):
     return {**view, "run": run, "words": _words(run)}
 
 
-def read(client, state_root, workspace_id, text):
-    """Answer one read from the orchestrator view."""
+def read(client, state_root, path, workspace_id, text):
+    """Answer one read from the orchestrator view. ``path`` is workspace.json."""
     request = _request(text, workspace_id)
     if request is None:
         return {"status": "refused"}
@@ -116,7 +128,7 @@ def read(client, state_root, workspace_id, text):
     if not callable(getattr(client, "orch", None)):
         return {"status": "orch-unsupported", "workspace_id": workspace_id}
     if action == "view":
-        view = _view(client, state_root, workspace_id, generation, payload)
+        view = _view(client, state_root, path, workspace_id, generation, payload)
         return {**view, "workspace_id": workspace_id}
     if action not in _PAGES or generation is None:
         return {"status": "refused"}
