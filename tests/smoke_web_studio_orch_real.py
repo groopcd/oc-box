@@ -20,6 +20,7 @@ import sys
 import time
 
 from smoke_web_studio_orch_browser import Studio, launch
+from oc_box import factory_orch_protocol as protocol
 
 OPENCODE = "/opt/oc-box/runtime/bin/opencode"
 GOAL = "Add a greet(name) function and a unit test for it."
@@ -310,6 +311,11 @@ class Flow:
         files = self.at("[data-orch-files]")
         expect(files).to_contain_text("t1.txt", timeout=90_000)
         expect(files).to_contain_text("t2.txt")
+        # Only the verdicts were kept across the restart, and Studio says so.
+        expect(self.at("[data-orch-details-lost]")).to_have_text(
+            protocol.DETAILS_LOST_TEXT
+        )
+        expect(self.button("Show output")).to_be_hidden()
         self.read(self.at("[data-orch-results]"))
         for box in self.at("[data-orch-apply] input[type=checkbox]:visible").all():
             self.allow(box)

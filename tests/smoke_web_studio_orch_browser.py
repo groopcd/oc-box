@@ -26,6 +26,9 @@ import threading
 import time
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from oc_box import factory_orch_protocol as protocol
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _CHILD = r"""
@@ -264,6 +267,31 @@ with tempfile.TemporaryDirectory(
                     }[body["notice"]]
                     if "resources" in body:
                         request["resources"] = body["resources"]
+                    fake._touch(run)
+                elif op == "restored":  # a result read back after a restart
+                    run = fake._runs[-1]
+                    result = run.view["result"]
+                    result["details_lost"] = True
+                    result["checks"] = [
+                        {
+                            "name": "Checks before restart",
+                            "argv": [],
+                            "state": "passed",
+                            "baseline": "not-run",
+                            "exit": None,
+                        }
+                    ]
+                    result["reviews"] = [
+                        {**review, "findings": [], "notes": ""}
+                        for review in result["reviews"]
+                    ]
+                    fake._touch(run)
+                elif op == "state":
+                    run = fake._runs[-1]
+                    run.view["state"] = body["state"]
+                    run.interrupted = body.get("interrupted", False)
+                    if body.get("unread"):  # its saved results are not read yet
+                        run.view["result"] = None
                     fake._touch(run)
                 elif op == "scripts":  # right-to-left letters where code and paths show
                     run = fake._runs[-1]
@@ -1090,9 +1118,14 @@ class Flow:
         for place in places:
             assert self.reads_in_order(self.at(place), word), place
         viewer = self.at("[data-orch-viewer-body]")
-        for button in ("Review diff", "Show output", "Open transcript"):
+        for button in ("Review diff", "Show output"):
             self.button(button).click()
             assert self.reads_in_order(viewer, word), button
+        # A transcript line arrives escaped by the coordinator and is shown as is.
+        self.button("Open transcript").click()
+        self.expect(viewer).to_contain_text(
+            "cat src/\\u05d0\\u05d1\\u05d2.py", timeout=10_000
+        )
         self.shot("right-to-left")
         self.scenario("mockup", "Add a workspace summary command")
         self.studio("queue", commands=[f"cat {word}"], first=70)
@@ -1100,6 +1133,56 @@ class Flow:
         self.expect(request).to_have_count(1, timeout=10_000)
         assert self.reads_in_order(request, word), "request"
         self.checked.append("right_to_left_letters_stay_in_order")
+
+    def lost_details_and_closed_window(self):
+        expect = self.expect
+        self.scenario("ready")
+        notice = self.at("[data-orch-details-lost]")
+        output = self.button("Show output")
+        expect(output).to_be_visible(timeout=10_000)
+        expect(notice).to_be_hidden()
+        self.studio("restored")
+        expect(notice).to_have_text(protocol.DETAILS_LOST_TEXT, timeout=10_000)
+        expect(output).to_be_hidden()
+        reviews, ack = self.at("[data-orch-reviews]"), self.at("[data-orch-ack-flags]")
+        assert (
+            reviews.bounding_box()["y"]
+            < notice.bounding_box()["y"]
+            < ack.bounding_box()["y"]
+        )
+        self.read(self.at("[data-orch-results]"))
+        for box in self.at("[data-orch-apply] input[type=checkbox]:visible").all():
+            self.allow(box)
+        apply = self.button("Apply to my checkout")
+        expect(apply).to_be_enabled()
+        self.shot("details-lost")
+        # A ready run outlives the window, whose checkout is then out of reach.
+        before = self.count()
+        self.studio("set", values={"owner": False})
+        expect(apply).to_be_disabled(timeout=10_000)
+        self.text("[data-orch-apply-detail]", "oc-box start to apply these changes")
+        expect(notice).to_be_visible()
+        expect(self.button("Discard results")).to_be_enabled()
+        expect(self.button("Review diff")).to_be_enabled()
+        recover = self.button("Recover unfinished apply")
+        self.studio("state", state="ready", interrupted=True)
+        expect(recover).to_be_disabled(timeout=10_000)
+        self.text("[data-orch-apply-detail]", "oc-box start to recover the apply")
+        self.studio("state", state="ready", unread=True)
+        self.text("[data-orch-attention-text]", "oc-box start to load them")
+        self.text("[data-orch-apply-detail]", "oc-box start to load the saved results")
+        expect(notice).to_be_hidden()
+        self.nothing_sent(before)
+        # Browsing a finished run still says what was not kept.
+        self.studio("set", values={"owner": True})
+        self.scenario("ready")
+        expect(output).to_be_visible(timeout=10_000)
+        self.studio("restored")
+        self.studio("state", state="applied")
+        expect(notice).to_have_text(protocol.DETAILS_LOST_TEXT, timeout=10_000)
+        expect(apply).to_be_hidden()
+        expect(self.at("[data-orch-apply-detail]")).not_to_contain_text("oc-box start")
+        self.checked.append("lost_details_and_closed_window")
 
     def agents_messages_and_run_controls(self):
         expect = self.expect
@@ -1615,6 +1698,7 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                     flow.whole_request_before_allowing,
                     flow.plan_apply_and_confirmations_are_armed,
                     flow.right_to_left_letters_stay_in_order,
+                    flow.lost_details_and_closed_window,
                     flow.agents_messages_and_run_controls,
                     flow.start,
                     flow.plan,

@@ -69,7 +69,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-findings", "blockers", "diff", "apply-button",
-    "apply-detail", "plan-hint", "apply-hint",
+    "apply-detail", "details-lost", "plan-hint", "apply-hint",
   ].map(name => [name, find(name)]));
   const actions = Object.fromEntries(["pause", "resume", "stop", "recover", "discard"].map(
     name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
@@ -678,6 +678,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     actions.discard.hidden = !(current.state === "ready" || (finished && current.result &&
       !["applied", "discarded"].includes(current.state)));
     for (const node of Object.values(actions)) node.disabled = !mayWrite();
+    actions.recover.disabled ||= !snapshot().owner;  // it writes into the checkout
     if (confirm?.box === "run" && confirm.opener.hidden) confirm = null;
     renderConfirm(ui["run-confirm"], "run");
     list(ui.warnings, [...words.warnings,
@@ -938,7 +939,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       const [title, text, open] = current.recoverable === true ?
         ["Recover the unfinished apply", "An earlier apply did not finish in your checkout.", "Go to recovery"] :
         current.state === "awaiting_plan" ? ["Approve the plan", "No agent builds until you approve.", "Go to plan"] :
-          loading(current) ? ["Loading the saved results", "The changes appear here shortly.", ""] :
+          loading(current) ? ["Loading the saved results", snapshot().owner ? "The changes appear here shortly." :
+            "Open the workspace with oc-box start to load them.", ""] :
             ["Review the changes", "Apply them to your checkout, or discard them.", "Go to results"];
       setText(ui["attention-title"], title);
       setText(ui["attention-text"], text);
@@ -1005,11 +1007,17 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       item.append(element("span", name), value);
       return item;
     });
-    // What the last apply or recovery did.
+    // What the last apply or recovery did, and what the next one needs: a ready
+    // run outlives the window, but only an open workspace's checkout can be written.
     const outcome = current.stages.find(stage => stage.id === "apply")?.detail ?? "";
-    setText(ui["apply-detail"], !loading(current) ? outcome && `Apply: ${outcome}` :
+    const closed = snapshot().owner ? "" :
+      current.recoverable === true ? "Open the workspace with oc-box start to recover the apply." :
+        current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
+    setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
-    for (const name of ["files-box", "conflicts-box", "flags-box", "checks-box", "reviews-box"]) ui[name].hidden = true;
+    for (const name of ["files-box", "conflicts-box", "flags-box", "checks-box", "reviews-box", "details-lost"]) {
+      ui[name].hidden = true;
+    }
     ui.apply.hidden = !result;
     if (!result) {
       ackKey = "";
@@ -1057,8 +1065,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.plan?.checks.find(planned => planned.name === check.name)?.argv ?? [];
       setText(argv, command.join(" "));
       setText(baseline, BASELINES[check.baseline] ?? "");
+      output.hidden = result.details_lost === true;
       output.disabled = !ready() || ["waiting", "running"].includes(check.state);
     });
+    setText(ui["details-lost"], view.words.details_lost);
+    ui["details-lost"].hidden = !view.words.details_lost;
     ui["reviews-box"].hidden = !result.reviews.length;
     list(ui.reviews, result.reviews, review => {
       const item = element("li");
@@ -1095,7 +1106,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   function mayApply() {
     const current = run(), apply = current?.result?.apply;
     // A "checkout" blocker leaves apply allowed, so that it can be tried again.
-    return mayWrite() && current?.state === "ready" && apply?.allowed === true &&
+    return mayWrite() && snapshot().owner && current?.state === "ready" && apply?.allowed === true &&
       (!apply.needs.includes("flags") || ui.apply.elements.ack_flags.checked) &&
       (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked);
   }

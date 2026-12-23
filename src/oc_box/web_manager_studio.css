@@ -2560,11 +2560,15 @@ details.studio-orch-card {
   font-size: 12.5px;
 }
 
+/* The same width enabled or not: a button that moves is disarmed again. */
+#studio-factory .studio-orch-primary {
+  font-weight: 700;
+}
+
 #studio-factory .studio-orch-primary:not(:disabled) {
   border-color: var(--workspace-accent);
   background: var(--workspace-accent);
   color: var(--workspace-bg);
-  font-weight: 700;
 }
 
 #studio-factory .studio-orch-primary:hover:not(:disabled) {
