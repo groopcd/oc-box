@@ -7,6 +7,7 @@ cannot pose as a menu line. The wording about a run's state is shared with the
 Textual view.
 """
 
+import re
 import secrets
 import shlex
 import time
@@ -74,28 +75,47 @@ _ANSWER_KEYS = (
 _UNCONFIRMED = "Not confirmed: check the run before trying again. Nothing was retried."
 
 
+# Printable characters that show as nothing or as a space, so that text could
+# hide something or look like other text.
+_UNSEEN = re.compile(
+    "[\u00a0\u00ad\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f"
+    "\u2000-\u200f\u202a-\u202f\u205f-\u206f\u2800\u3000\u3164\ufe00-\ufe0f\ufeff"
+    "\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d159\U0001d173-\U0001d17a"
+    "\U000e0000-\U000e0fff]"
+)
+
+
+def visible(value):
+    """Show otherwise invisible characters as ``<U+XXXX>``."""
+    return _UNSEEN.sub(lambda match: f"<U+{ord(match[0]):04X}>", str(value))
+
+
 def _quote(value):
     return "\n".join(f"  | {line}" for line in str(value).split("\n"))
 
 
 def _cells(char):
-    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
+    # Ambiguous widths count double: wrapping early is safe, late is not.
+    return 2 if unicodedata.east_asian_width(char) in "WFA" else 1
 
 
-def _rows(text, columns):
+def _rows(text, columns, *, diff=False):
     """``text`` as screen rows, with nothing dropped.
 
-    Long lines continue indented, so wrapped text never starts in the menu's own
-    column.
+    Long lines continue after a mark, so wrapped text never starts a row the way
+    the menu's own lines do. In a diff the mark keeps the line's own sign.
     """
     rows = []
     for line in text.split("\n"):
-        mark = "  \u21b3 " if line.startswith("  | ") else "    "
+        if diff:
+            mark = (line[:1] if line[:1] in ("+", "-") else " ") + "\u21b3 "
+        else:
+            mark = "  \u21b3 "
         row, used = "", 0
         for char in line:
             if used + _cells(char) >= columns:
                 rows.append(row)
-                row, used = mark, len(mark)
+                row, used = mark, len(mark) + 1
             row += char
             used += _cells(char)
         rows.append(row)
@@ -188,9 +208,19 @@ def blocker_notes(run):
 class _Menu:
     def __init__(self, box, path, data, *, show, ask, checked, pick_models, size):
         self.box, self.path, self.data = box, path, data
-        self.show, self.ask, self.checked = show, ask, checked
+        self._show, self._ask, self.checked = show, ask, checked
         self.pick_models, self.size = pick_models, size
         self.goal = ""  # kept for another try within this menu only
+
+    def fitted(self, text):
+        """Escaped and wrapped, so untrusted text cannot pose as a menu row."""
+        return "\n".join(_rows(visible(text), self.size()[0]))
+
+    def show(self, text):
+        return self._show(self.fitted(text))
+
+    def ask(self, prompt):
+        return self._ask(self.fitted(prompt))
 
     def read(self, action, payload=None):
         for attempt in range(1, _LOAD_TRIES + 1):
@@ -479,7 +509,7 @@ class _Menu:
                 lines[-1] += first
                 lines.extend(rest)
                 offset = data["next"]
-            rows = _rows("\n".join(lines).rstrip("\n"), columns)
+            rows = _rows(visible("\n".join(lines).rstrip("\n")), columns, diff=True)
             shown, lines = rows[:page], rows[page:] or [""]
             self.show("\n".join(shown) + "\n")
             if offset is None and lines == [""]:
@@ -664,7 +694,7 @@ def _asks(run, request):
 
 def _status_text(run):
     lines = [
-        f"\n{_one(run['title']) or run['id']} · {run['id']}",
+        f"\nRun: {_one(run['title']) or run['id']} · {run['id']}",
         " · ".join(
             STAGE_NAMES[stage["id"]] + _MARKS[stage["state"]] for stage in run["stages"]
         ),
@@ -787,7 +817,7 @@ def _result_text(run):
     return "\n".join(lines) + "\n"
 
 
-def saved_menu(rows, *, show, ask):
+def saved_menu(rows, *, show, ask, columns=80):
     """List the saved runs while no coordinator runs; True to start Factory.
 
     Only their saved facts exist, so a run is named by its ID.
@@ -798,7 +828,8 @@ def saved_menu(rows, *, show, ask):
     )
     for row in rows:
         recover = " · recovery needed" if row["recoverable"] else ""
-        show(f"  {row['id']} · {row['state']} · {_one(row['summary'])}{recover}\n")
+        line = f"  {row['id']} · {row['state']} · {_one(row['summary'])}{recover}"
+        show("\n".join(_rows(visible(line), columns)) + "\n")
     if rows:
         show("Their details open once Factory runs.\n")
     return ask("[s] Start Factory  [Enter] Back: ") == "s"

@@ -224,7 +224,10 @@ def open_menu(
                 view = factory_client.snapshot(workspace_id, state_root=state_root)
                 if view is None and not older:
                     saved = factory_orch_daemon.saved_runs(path)
-                    wanted = factory_terminal_orch.saved_menu(saved, show=show, ask=ask)
+                    size = getattr(terminal, "size", lambda: (80, 24))
+                    wanted = factory_terminal_orch.saved_menu(
+                        saved, show=show, ask=ask, columns=size()[0]
+                    )
                     if not wanted or not verified(attached):
                         return
                     if start is None:

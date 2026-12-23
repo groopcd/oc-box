@@ -222,6 +222,40 @@ class OrchestratorMenuTests(_MenuCase):
             self.assertIn("not the one you read", self.text)
             self.assertNotIn("oc-box factory show", self.text)
 
+    def test_padded_text_cannot_start_a_row_like_the_menu(self):
+        ready = "Ready to review. Your checkout is unchanged until you apply."
+        with self.fake() as fake:
+            run = fake._runs[-1]
+            run.view["title"] = "x" + " " * 40 + ready[:30]
+            run.view["agents"][1]["latest"] = "x" + " " * 57 + ready
+            fake._touch(run)
+            self.menu("1", "", "", size=(40, 200))
+            rows = "".join(self.shown).split("\n")
+            self.assertTrue(all(len(row) < 40 for row in rows), max(rows, key=len))
+            self.assertFalse(
+                [row for row in rows if row.startswith(("Ready to", "y to"))]
+            )
+
+    def test_wrapped_diff_lines_keep_their_sign(self):
+        with self.fake("ready") as fake:
+            fake._runs[-1].diff = "@@ -1 +1 @@\n+" + "a" * 150 + "\n-old\n context\n"
+            self.menu("1", "d", "", "", size=(40, 200))
+            diff = next(t for t in self.shown if "@@ -1 +1 @@" in t)
+            rows = [
+                row for row in diff.split("\n") if "a" in row and "context" not in row
+            ]
+            self.assertGreater(len(rows), 1)
+            self.assertTrue(all(row.startswith("+") for row in rows), rows)
+
+    def test_invisible_characters_are_shown(self):
+        with self.fake() as fake:
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = ["rm\u3164-rf\ufe0f"]
+            fake._touch(run)
+            self.menu("1", "q", "1", "", "", "")
+            self.assertIn("rm<U+3164>-rf<U+FE0F>", self.text)
+            self.assertNotIn("\u3164", self.text)
+
     def test_plan_is_shown_and_approved_only_on_yes(self):
         with self.fake("plan") as fake:
             run_id = fake.run_ids[0]

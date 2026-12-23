@@ -42,6 +42,7 @@ if __package__:
         loading,
         stage_detail,
         state_text,
+        visible,
     )
     from .tui_factory import _WrapRow
 else:
@@ -54,6 +55,7 @@ else:
         loading,
         stage_detail,
         state_text,
+        visible,
     )
     from tui_factory import _WrapRow
 
@@ -143,7 +145,7 @@ _LOGGING = (
 
 
 def _line(value):
-    return "".join(char if char.isprintable() else " " for char in str(value))
+    return "".join(char if char.isprintable() else " " for char in visible(value))
 
 
 def _block(value, prefix="  "):
@@ -453,6 +455,7 @@ class _OrchModal(ModalScreen):
     """
     BINDINGS = [("escape", "close", "Close")]
     submit_id = None
+    armed_at = 0.0
 
     def __init__(self, scope, generation, run_id=None):
         super().__init__()
@@ -484,7 +487,25 @@ class _OrchModal(ModalScreen):
     def refresh_submit(self):
         if self.submit_id is not None:
             for button in self.query(f"#{self.submit_id}"):
-                button.disabled = bool(self.problem) or self.busy or not self.ready()
+                button.disabled = (
+                    bool(self.problem)
+                    or self.busy
+                    or not self.ready()
+                    or not self.armed()
+                )
+
+    def arm(self):
+        """Accept changes only once this has been on screen for a moment.
+
+        A repeated key or a double click must not answer what was not read.
+        """
+        seconds = self.panel.arm_seconds
+        self.armed_at = time.monotonic() + seconds
+        if seconds > 0:
+            self.set_timer(seconds + 0.02, self.refresh_submit)
+
+    def armed(self):
+        return time.monotonic() >= self.armed_at
 
     def sync(self, panel):
         """Re-check this window against the newest state."""
@@ -505,6 +526,7 @@ class _OrchModal(ModalScreen):
         self.close()
 
     def on_mount(self):
+        self.arm()
         self.refresh_submit()
 
     def on_resize(self):
@@ -751,6 +773,7 @@ class _AnswerReview(_OrchModal):
     def on_mount(self):
         scroll = self.query_one("#orch-question-scroll")
         self.watch(scroll, "scroll_y", self._note_end, init=False)
+        self.arm()
         self.call_after_refresh(self._note_end)
         self.refresh_submit()
 
@@ -759,6 +782,7 @@ class _AnswerReview(_OrchModal):
         laid_out = scroll.size.height > 0 and scroll.virtual_size.height > 0
         if not self.read_all and laid_out and scroll.scroll_y >= scroll.max_scroll_y:
             self.read_all = True
+            self.arm()  # from when the end is on screen
         hint = (
             ""
             if self.read_all or self.answers == ("deny",)
@@ -779,6 +803,7 @@ class _AnswerReview(_OrchModal):
             answer in self.answers
             and not self.problem
             and not self.busy
+            and self.armed()
             and (answer == "deny" or self.read_all)
         )
 
@@ -900,6 +925,7 @@ class _PagedText(_OrchModal):
         self.title_text, self.action_name, self.payload = title, action, payload
         self.follow = follow  # a transcript keeps being read
         self.head = None  # the diff's commit
+        self.partial = ""  # an unfinished line, shown with the next page
         self.position = 0
         self.reading = False
         self.lost = False
@@ -972,11 +998,18 @@ class _PagedText(_OrchModal):
                 "Read-only transcript." if self.shown else "Nothing recorded yet."
             )
         else:
-            if data["text"]:
+            # A page can end inside a line, whose rest would then look like a
+            # line of its own: hold it for the next page.
+            text, self.partial = self.partial + data["text"], ""
+            if data["next"] is not None:
+                end = text.rfind("\n") + 1
+                text, self.partial = text[:end], text[end:]
+            if text:
+                text = text.removesuffix("\n")
                 content = (
-                    _diff_content(data["text"])
+                    _diff_content(text)
                     if self.action_name == "orch_diff"
-                    else Content(data["text"])
+                    else Content("\n".join(map(_line, text.split("\n"))))
                 )
                 pages.mount(Static(content, markup=False))
                 self.shown += 1
@@ -1091,6 +1124,7 @@ class _GoalForm(_OrchModal):
     def on_mount(self):
         if self.again:
             self.status(self._unconfirmed())
+        self.arm()
         self.refresh_submit()
         self.panel.read_models(self)
 
@@ -1814,7 +1848,7 @@ class OrchPanel(Vertical, can_focus=True):
             ),
         ]
         if detail := stage_detail(run):
-            parts.append(Content.styled(detail, "$warning"))
+            parts.append(Content.styled(_line(detail), "$warning"))
         if waiting:
             parts.append(Content.styled(error_text("owner-required"), "$warning"))
         for warning in run["warnings"]:
@@ -1985,7 +2019,7 @@ class OrchPanel(Vertical, can_focus=True):
                     return request
         return requests[0] if requests else None
 
-    def _render_card(self, *, chosen=False):
+    def _render_card(self):
         card = self.query_one("#orch-card")
         request = self._shown_request()
         card.display = request is not None
@@ -1996,9 +2030,9 @@ class OrchPanel(Vertical, can_focus=True):
         shown = (self._run["id"], request["id"])
         if shown != self._request:
             self._request = shown
-            # A deliberate choice can be answered at once; a change that
-            # arrived by itself must be on screen long enough to be read.
-            self._armed_at = 0 if chosen else time.monotonic() + self.arm_seconds
+            # Whatever changed it, even "]", an answer waits until it was shown:
+            # a fast second key would act on text not yet laid out.
+            self._armed_at = time.monotonic() + self.arm_seconds
             self.query_one("#orch-card-scroll", VerticalScroll).scroll_home(
                 animate=False
             )
@@ -2244,7 +2278,7 @@ class OrchPanel(Vertical, can_focus=True):
             self._agent = key
             self._request_picked = None
             self._render_agent()
-            self._render_card(chosen=True)
+            self._render_card()
             self._render_controls()
 
     def on_data_table_row_selected(self, event):
@@ -2272,7 +2306,7 @@ class OrchPanel(Vertical, can_focus=True):
         shown = self._shown_request()
         index = (requests.index(shown) + 1) % len(requests)
         self._request_picked = requests[index]["id"]
-        self._render_card(chosen=True)
+        self._render_card()
         self._render_controls()
 
     def _seen(self):
@@ -2290,7 +2324,7 @@ class OrchPanel(Vertical, can_focus=True):
         if self._writing() or self._request is None or answer not in self._answers:
             return
         seen = self._seen()
-        if seen and answer != "deny" and time.monotonic() < self._armed_at:
+        if seen and time.monotonic() < self._armed_at:
             self.app._message("The question just changed: read it, then answer.")
             return
         run_id, request_id = self._request
