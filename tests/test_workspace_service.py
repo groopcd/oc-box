@@ -1491,7 +1491,10 @@ class WorkspaceServiceTests(unittest.TestCase):
                 ),
                 {"data": {}},
             )
-        run.assert_called_once_with(command, capture=True, private=True, timeout=0.75)
+        # Empty input keeps the query from reading what the user types.
+        run.assert_called_once_with(
+            command, capture=True, private=True, timeout=0.75, input=""
+        )
 
     def test_live_terminal_joins_without_lifecycle_lock_unlock_refresh_or_stop(self):
         with (

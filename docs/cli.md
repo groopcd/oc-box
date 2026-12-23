@@ -1255,11 +1255,15 @@ When the OpenCode 2.x UI of `oc-box start`, `reset` or `web` ends while
 conversation turns, background commands or subagents are still running, the
 launcher says what is running and asks whether to wait or stop. Pressing Enter
 waits until that work has finished; typing `s`, at the question or at any later
-point, stops it. `oc-box stop` from another terminal also ends the wait. Work
-that needs an answer in the closed UI cannot finish, so stop it. Nothing is
-asked when nothing is running, and without a terminal to ask on the launcher
-stops the work. Closing the terminal window skips the exit steps, including this
-question and history synchronization.
+point, stops it and syncs history. Work that needs an answer in the closed UI
+cannot finish, so stop it. Nothing is asked when nothing is running, and without
+a terminal to ask on the launcher stops the work. Closing the terminal window
+skips the exit steps, including this question and history synchronization.
+
+`oc-box stop` from another terminal also ends the wait, but it is not the same
+as typing `s`: it stops the container at once, as it does while the UI is open.
+History is then not synced, and `oc-box sync` alone does not settle work that was
+interrupted this way. The conversations stay in the workspace.
 
 Stopping interrupts running turns and cancels background jobs. Their remaining
 output is not produced, and `oc-box` does not resume them at the next start.

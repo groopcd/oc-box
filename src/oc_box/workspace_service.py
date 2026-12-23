@@ -1423,11 +1423,13 @@ def api(box, data, connection, method, target, value=None, *, timeout=60):
     ]
     if value is not None:
         args.extend(["--data", json.dumps(value)])
+    # Empty input: `podman exec -i` would otherwise read what the user types.
     result = box.run(
         client_command(box, data, connection, args),
         capture=True,
         private=True,
         timeout=timeout,
+        input="",
     )
     # Native api prints nothing for successful HTTP 204 replies (permission
     # rejection, session deletion, reload, etc.). Match the private HTTP bridge's

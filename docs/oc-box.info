@@ -1407,12 +1407,17 @@ When the OpenCode 2.x UI of ‘oc-box start’, ‘reset’ or ‘web’ ends wh
 conversation turns, background commands or subagents are still running,
 the launcher says what is running and asks whether to wait or stop.
 Pressing Enter waits until that work has finished; typing ‘s’, at the
-question or at any later point, stops it.  ‘oc-box stop’ from another
-terminal also ends the wait.  Work that needs an answer in the closed UI
-cannot finish, so stop it.  Nothing is asked when nothing is running,
-and without a terminal to ask on the launcher stops the work.  Closing
-the terminal window skips the exit steps, including this question and
-history synchronization.
+question or at any later point, stops it and syncs history.  Work that
+needs an answer in the closed UI cannot finish, so stop it.  Nothing is
+asked when nothing is running, and without a terminal to ask on the
+launcher stops the work.  Closing the terminal window skips the exit
+steps, including this question and history synchronization.
+
+‘oc-box stop’ from another terminal also ends the wait, but it is not
+the same as typing ‘s’: it stops the container at once, as it does while
+the UI is open.  History is then not synced, and ‘oc-box sync’ alone
+does not settle work that was interrupted this way.  The conversations
+stay in the workspace.
 
 Stopping interrupts running turns and cancels background jobs.  Their
 remaining output is not produced, and ‘oc-box’ does not resume them at
@@ -7548,20 +7553,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options238925
-Node: Lifecycle and persistence338359
-Node: Distribution images340778
-Node: Sessions and recovery346434
-Node: Devices and host permissions353120
-Node: Resource reports355477
-Node: Configuration and environment357817
-Node: Files370092
-Node: Exit status381002
-Node: Examples382410
-Node: Troubleshooting384578
-Node: Installation and manuals397245
-Node: Authors and license407829
-Node: See also408436
+Node: Options239201
+Node: Lifecycle and persistence338635
+Node: Distribution images341054
+Node: Sessions and recovery346710
+Node: Devices and host permissions353396
+Node: Resource reports355753
+Node: Configuration and environment358093
+Node: Files370368
+Node: Exit status381278
+Node: Examples382686
+Node: Troubleshooting384854
+Node: Installation and manuals397521
+Node: Authors and license408105
+Node: See also408712
 
 End Tag Table
 
