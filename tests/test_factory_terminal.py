@@ -51,7 +51,7 @@ class FactoryTerminalTests(unittest.TestCase):
                 patch.object(
                     menu.factory_client,
                     "orch",
-                    return_value={"generation": GENERATION},
+                    return_value={"generation": GENERATION, "runs": []},
                 ) as orch,
             ):
                 owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
@@ -61,29 +61,38 @@ class FactoryTerminalTests(unittest.TestCase):
             self.assertEqual(ensure.call_count, int(not running))
             self.assertEqual(
                 [call.args[1] for call in orch.call_args_list],
-                [] if running else ["orch_snapshot", "orch_shutdown"],
+                # A window that did not start it only reads.
+                ["orch_snapshot"] if running else ["orch_snapshot", "orch_shutdown"],
             )
 
     def test_owner_says_what_closing_does_to_unfinished_runs(self):
         stopping, stays, saved = "Stopping Factory", "stays open", "still wait"
-        for state, refusal, said in (
-            ("running", None, [stopping]),
-            ("complete", None, []),
-            ("awaiting_approval", "shutdown-active", [stays]),
-            ("complete", "shutdown-active", []),
-            ("complete", "shutdown-ready", [saved]),
-            ("running", "shutdown-ready", [saved, stopping]),
+        for state, refusal, agents, started, said in (
+            ("running", None, (), True, [stopping]),
+            ("complete", None, (), True, []),
+            ("awaiting_approval", "shutdown-active", (), True, [stays]),
+            ("complete", "shutdown-active", ("building",), True, []),
+            ("complete", "shutdown-active", ("ready", "building"), True, [saved]),
+            ("complete", "shutdown-ready", ("ready",), True, [saved]),
+            ("running", "shutdown-ready", ("ready",), True, [saved, stopping]),
+            # A window that did not start Factory may still be what stops it.
+            ("complete", None, ("ready",), False, [saved]),
         ):
             view = {**self.snapshot, "runs": [{"id": RUN, "state": state}]}
 
             def orch(workspace, action, payload=None, **options):
                 if action == "orch_shutdown" and refusal:
                     raise menu.factory_client.FactoryError(refusal)
-                return {"generation": GENERATION}
+                return {
+                    "generation": GENERATION,
+                    "runs": [{"state": value} for value in agents],
+                }
 
             with (
-                self.subTest(state=state, refusal=refusal),
-                patch.object(menu.factory_orch_daemon, "running", return_value=False),
+                self.subTest(state=state, agents=agents, started=started),
+                patch.object(
+                    menu.factory_orch_daemon, "running", return_value=not started
+                ),
                 patch.object(menu.factory_orch_daemon, "ensure"),
                 patch.object(menu.factory_client, "snapshot", return_value=view),
                 patch.object(menu.factory_client, "orch", side_effect=orch),
@@ -92,10 +101,13 @@ class FactoryTerminalTests(unittest.TestCase):
                 owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
                 owner_menu.start()
                 owner_menu.close()
+                owner_menu.close()
             lines = [call.args[0] for call in printed.call_args_list]
             self.assertEqual(len(lines), len(said), lines)
             for line, expected in zip(lines, said):
                 self.assertIn(expected, line)
+            if saved in said:
+                self.assertIn("kept only while the workspace runs", lines[0])
 
     def test_owner_reports_a_fixed_startup_refusal(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
@@ -113,7 +125,9 @@ class FactoryTerminalTests(unittest.TestCase):
             ):
                 owner_menu.start()
             owner_menu.close()
-        orch.assert_not_called()
+        self.assertNotIn(
+            "orch_shutdown", [call.args[1] for call in orch.call_args_list]
+        )
 
     def test_owner_leaves_an_older_coordinator_to_serve_the_workflows(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
@@ -135,6 +149,7 @@ class FactoryTerminalTests(unittest.TestCase):
         owner_pid=os.getpid(),
         before_admit=None,
         finding="Synthetic finding.",
+        views=None,
     ):
         terminal = Mock()
         terminal.line.side_effect = replies
@@ -159,7 +174,7 @@ class FactoryTerminalTests(unittest.TestCase):
             patch.object(
                 menu.factory_client,
                 "snapshot",
-                side_effect=[self.snapshot, before_admit or self.snapshot],
+                side_effect=views or [self.snapshot, before_admit or self.snapshot],
             ),
             patch.object(
                 menu.factory_client,
@@ -231,6 +246,27 @@ class FactoryTerminalTests(unittest.TestCase):
         self.assertTrue(
             start.call_args.kwargs["request_key"].startswith(GENERATION + ".")
         )
+
+    def test_a_coordinator_left_by_an_earlier_window_is_named(self):
+        why = menu.factory_client.FactoryError("owner-gone")
+        start = [b"r\n", b"base\n", b"\n", b"1\n", b"\n", b"START 1b2c3d\n", b"\n"]
+        for replies, views, older in (
+            (start, [self.snapshot, None], False),
+            ([b"v\n", b"1\n", b"\n"], [self.snapshot, None], False),
+            ([b"\n"], [None], True),  # an older coordinator, refusing from the start
+        ):
+            running = {"return_value": False}
+            if older:
+                code = menu.factory_client.FactoryError("orch-unsupported")
+                running = {"side_effect": code}
+            with (
+                self.subTest(replies=replies[0]),
+                patch.object(menu.factory_orch_daemon, "running", **running),
+                patch.object(menu.factory_client, "why_unavailable", return_value=why),
+            ):
+                started, _, shown = self.use_menu(replies, views=views)
+                self.assertIn(str(why), shown)
+                started.assert_not_called()
 
     def test_reading_findings_cannot_admit_work(self):
         start, findings, shown = self.use_menu(

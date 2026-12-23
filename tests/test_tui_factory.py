@@ -1254,6 +1254,48 @@ class DashboardFactoryTests(FastAsyncioTestCase):
                         self.assertEqual(panel._current_run()["id"], NEW_RUN)
                     self.assertEqual(api.calls, [])
 
+    async def test_a_coordinator_left_by_an_earlier_window_is_named(self):
+        why = factory_client.FactoryError("owner-gone")
+        api = _Factory()
+        live, api.view = api.view, None
+        api.why_unavailable = lambda workspace, *, state_root: (
+            why if workspace == WORKSPACE else api.FactoryError("unavailable")
+        )
+        async with self.dashboard(api) as (app, pilot, _):
+            summary = app.query_one("#factory-summary", Static)
+            self.assertEqual(str(summary.content), str(why))
+            app.query_one("#workspace-picker", Select).value = OTHER
+            await self.settle(app, pilot)
+            self.assertIn("offline", str(summary.content))
+            app.query_one("#workspace-picker", Select).value = WORKSPACE
+            await self.settle(app, pilot)
+            self.assertEqual(str(summary.content), str(why))
+            api.view = live
+            app.action_refresh()
+            await self.settle(app, pilot)
+            self.assertNotIn(str(why), str(summary.content))
+
+    async def test_a_refused_verify_keeps_the_receipt_and_says_why(self):
+        api = _WorkflowFactory()
+        api.lose_before_admission = True
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            await self.approve_review(app, pilot)
+
+            def refuse(*args, **kwargs):
+                raise api.FactoryError("owner-gone")
+
+            api.start_review_workflow = refuse
+            with patch.object(app, "_message") as message:
+                await pilot.click("#factory-verify_review")
+                await self.settle(app, pilot)
+            self.assertEqual(
+                message.call_args.args[0], factory_client.ERRORS["owner-gone"]
+            )
+            self.assertTrue(panel.query_one("#factory-verify_review", Button).display)
+            self.assertIn(WORKSPACE, panel._pending_reviews)
+
     async def test_completed_roles_open_literal_scrollable_findings_off_loop(self):
         api = _Factory("finding_target")
         api.complete_step("coder")
@@ -2146,6 +2188,10 @@ class DashboardFactoryTests(FastAsyncioTestCase):
             self.assertIn("self-reported, so read the patch", details)
 
     def test_model_requirement_messages_match_the_client_wording(self):
+        self.assertEqual(
+            tui_factory._ACTION_MESSAGES["owner-gone"],
+            factory_client.ERRORS["owner-gone"],
+        )
         for code in ("models-required", "implementation-models-required"):
             with self.subTest(code):
                 self.assertEqual(
