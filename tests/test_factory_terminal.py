@@ -1,6 +1,7 @@
 import os
 from contextlib import contextmanager
 from pathlib import Path
+import re
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -186,6 +187,31 @@ class FactoryTerminalTests(unittest.TestCase):
                 self.assertIn(expected, line)
             if saved in said:
                 self.assertIn("kept only while the workspace runs", lines[0])
+
+    def test_owner_words_the_reminder_for_each_kind_of_waiting_run(self):
+        ready = {"id": RUN, "state": "ready", "recoverable": False}
+        unsure = {"id": "F-unsure", "state": "uncertain", "recoverable": True}
+        blocked = {"id": "F-blocked", "state": "ready", "recoverable": True}
+        for rows, discardable, stuck in (
+            ([ready], True, []),
+            ([unsure], False, ["F-unsure"]),
+            ([blocked], False, ["F-blocked"]),
+            ([blocked, unsure, ready], True, ["F-blocked", "F-unsure"]),
+        ):
+            reply = {"generation": GENERATION, "runs": rows}
+            with (
+                self.subTest(rows=[row["id"] for row in rows]),
+                patch.object(menu.factory_client, "orch", return_value=reply),
+                patch("builtins.print") as printed,
+            ):
+                menu.OwnerMenu(self.box, self.path, self.data, self.owner).close()
+            text = "\n".join(call.args[0] for call in printed.call_args_list)
+            self.assertEqual("apply or discard them" in text, discardable, text)
+            self.assertEqual(
+                re.findall(r"oc-box factory recover (\S+)", text), stuck, text
+            )
+            if stuck:  # said first: nothing else can be applied before it
+                self.assertIn("Recover it", printed.call_args_list[0].args[0])
 
     def test_owner_checks_the_window_and_starts_nothing(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
