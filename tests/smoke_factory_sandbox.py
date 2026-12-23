@@ -243,6 +243,15 @@ def shell(command):
     return ["shell", {"command": command, "timeout": 120000}]
 
 
+def gone(marker):
+    """True once no process with that marker is left running."""
+    for _ in range(100):
+        if not processes_with(marker):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def make_project(directory, facts):
     project = directory / "project"
     project.mkdir()
@@ -366,12 +375,21 @@ def lifecycle(args, agent, project, facts, tcp, canary):
     check("a long command is running", processes_with(f"6{marker}") != [])
     check("interrupt is accepted", agent.interrupt(session))
     check("the interrupted session goes idle", agent.wait(session, 60))
+    check("interrupt kills the command", gone(f"6{marker}"))
+    timed = [["shell", {"command": f"sleep 7{marker}", "timeout": 3000}]]
+    agent.prompt(session, "SCRIPT:" + json.dumps(timed) + ":END")
+    check("a timed-out command ends its turn", agent.wait(session, 120))
+    # Stock OpenCode keeps it running in the background; stop() must end it.
+    check("it is still running in the background", processes_with(f"7{marker}") != [])
     exported = agent.export_session(session)
     check("history export is readable", session.encode() in exported)
     check("the export holds no provider key", KEY.encode() not in exported)
 
     agent.stop()
-    check("stop leaves no agent process", processes_with(marker) == [])
+    check(
+        "stop leaves no agent process",
+        processes_with(marker) == [] and processes_with(f"7{marker}") == [],
+    )
     check("model requests carried the real key", all(r["key"] for r in FakeModel.seen))
     fields = sorted({name for request in FakeModel.seen for name in request["fields"]})
     print("      request fields from stock OpenCode:", fields)

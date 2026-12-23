@@ -1,10 +1,1210 @@
-"""Factory run engine inside the workspace. Not built yet: it exits at once."""
+"""One Factory run's agents, inside the workspace container.
 
+The coordinator on the host starts this with ``podman exec`` and speaks JSON
+lines on its standard streams: requests ``{"seq","op","args"}``, replies
+``{"seq","ok","data"}`` or ``{"seq","ok","error","detail","uncertain"}``, and
+events ``{"event","agent",...}``. The engine runs the agents, their relays,
+network gate and note sockets; the coordinator makes every decision.
+
+Model keys are read here, from the workspace's own OpenCode server, and stay in
+this process's memory. When the stream ends, or nothing arrives for a minute,
+every agent is stopped. An apply that is writing is finished first.
+"""
+
+import base64
+import contextlib
+import http.client
+import json
+import os
+import pwd
+import re
+import signal
 import sys
+import threading
+import time
+from urllib.parse import urlencode, urlsplit
+
+if __package__:
+    from . import (
+        factory_agent,
+        factory_engine_stages,
+        factory_relay,
+        factory_sandbox,
+    )
+else:
+    import factory_agent
+    import factory_engine_stages
+    import factory_relay
+    import factory_sandbox
+
+
+LINE_LIMIT = 1024 * 1024
+PING_SECONDS = 60
+POLL_SECONDS = 0.5
+HOLD_SECONDS = 120
+PENDING_HOSTS = 8  # questions waiting at once, per agent
+ASKED_HOSTS = 20  # distinct hosts one agent may ask about
+NOTE_PORT = 47814
+NOTES_PER_AGENT, NOTES_PER_RUN = 10, 40
+_NOTE_BYTES = 500
+_NOTE_TARGETS = ("coordinator", "all", "t1", "t2", "t3", "t4", "t5", "t6")
+_NOTE_KINDS = ("finding", "interface", "blocker", "question")
+_REPLY_LIMIT = 200 * 1024  # an agent's final reply, within one protocol line
+_API_LIMIT = 16 * 1024 * 1024
+_MODELS = 3000
+_ROOT = ".local/state/oc-box-factory/runs"
+_PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
+_WRITERS = ("stage-apply", "stage-recover")  # they change the user's checkout
+_CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
+# The only environment variable that may sign Copilot in. GITHUB_TOKEN and
+# GH_TOKEN serve other purposes and are never read for it.
+_COPILOT_VARIABLE = "COPILOT_GITHUB_TOKEN"
+# Variant fields that select reasoning behaviour; nothing else is copied.
+_VARIANT_SETTINGS = (
+    "reasoningEffort",
+    "reasoningSummary",
+    "include",
+    "textVerbosity",
+    "thinking",
+    "effort",
+)
+_VARIANT_BODY = (
+    "reasoning_effort",
+    "reasoning",
+    "thinking",
+    "output_config",
+    "verbosity",
+)
+
+# Catalog packages that speak one of the relay's three request formats.
+_PACKAGES = {
+    **dict.fromkeys(
+        (
+            "@opencode/ai/providers/anthropic",
+            "@opencode/ai/providers/anthropic-compatible",
+            "@opencode/ai/providers/minimax/messages",
+            "aisdk:@ai-sdk/anthropic",
+        ),
+        "anthropic",
+    ),
+    **dict.fromkeys(
+        (
+            "@opencode/ai/providers/openai/responses",
+            "@opencode/ai/providers/openai-compatible/responses",
+            "@opencode/ai/providers/meta/responses",
+            "aisdk:@ai-sdk/openai",
+        ),
+        "openai-responses",
+    ),
+    **dict.fromkeys(
+        (
+            "@opencode/ai/providers/openai-compatible",
+            "@opencode/ai/providers/openai/chat",
+            "@opencode/ai/providers/alibaba/chat",
+            "@opencode/ai/providers/baseten",
+            "@opencode/ai/providers/cerebras",
+            "@opencode/ai/providers/cohere/chat",
+            "@opencode/ai/providers/deepinfra",
+            "@opencode/ai/providers/deepseek",
+            "@opencode/ai/providers/digitalocean",
+            "@opencode/ai/providers/fireworks",
+            "@opencode/ai/providers/groq",
+            "@opencode/ai/providers/mistral",
+            "@opencode/ai/providers/moonshot/chat",
+            "@opencode/ai/providers/openrouter",
+            "@opencode/ai/providers/togetherai",
+            "@opencode/ai/providers/venice",
+            "@opencode/ai/providers/vercel-ai-gateway",
+            "@opencode/ai/providers/xai",
+            "@opencode/ai/providers/zai-coding-plan/chat",
+            "@opencode/ai/providers/zai/chat",
+            "aisdk:@ai-sdk/openai-compatible",
+        ),
+        "openai-chat",
+    ),
+}
+
+
+class Fault(Exception):
+    """An operation failed; ``uncertain`` means it may have taken effect."""
+
+    def __init__(self, code, detail="", *, uncertain=False):
+        self.code, self.detail, self.uncertain = code, detail, uncertain
+        super().__init__(code)
+
+
+# ---- the workspace's own server -------------------------------------------------
+class Workspace:
+    """Read from the workspace's OpenCode server, over its loopback port."""
+
+    def __init__(self, port, password, project):
+        self.port, self.project = int(port), project
+        self._authorization = "Basic " + base64.b64encode(
+            f"opencode:{password}".encode()
+        ).decode("ascii")
+
+    def get(self, path, *, location=False):
+        if location:
+            path += "?" + urlencode({"location[directory]": self.project})
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        try:
+            connection.request(
+                "GET",
+                path,
+                headers={
+                    "Authorization": self._authorization,
+                    "Accept-Encoding": "identity",
+                },
+            )
+            response = connection.getresponse()
+            body = response.read(_API_LIMIT + 1)
+            if response.status != 200 or len(body) > _API_LIMIT:
+                raise Fault("server")
+            value = json.loads(body)
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            raise Fault("server") from None
+        finally:
+            connection.close()
+        if not isinstance(value, dict):
+            raise Fault("server")
+        return value
+
+
+def _items(value):
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _plain_url(value):
+    """A base URL without user info or query, which could hold a key."""
+    if not isinstance(value, str) or "${" in value:
+        return None
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return None
+    if "@" in url.netloc or url.query or url.fragment:
+        return None
+    return value
+
+
+def _public_variant(variant):
+    """Only what selects a variant; anything else could hold a secret."""
+    public = {"id": variant["id"]}
+    for field, allowed in (("settings", _VARIANT_SETTINGS), ("body", _VARIANT_BODY)):
+        value = variant.get(field)
+        if isinstance(value, dict):
+            public[field] = {key: value[key] for key in allowed if key in value}
+    return public
+
+
+def _public_entry(entry):
+    """A catalog model without its configured key, headers or request body."""
+    settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
+    base = _plain_url(settings.get("baseURL"))
+    public = {
+        key: entry[key]
+        for key in (
+            "providerID",
+            "id",
+            "modelID",
+            "name",
+            "enabled",
+            "type",
+            "package",
+            "capabilities",
+            "limit",
+        )
+        if key in entry
+    }
+    public["settings"] = {"baseURL": base} if base else {}
+    public["configured"] = isinstance(settings.get("apiKey"), str)
+    public["variants"] = [
+        _public_variant(variant)
+        for variant in _items(entry.get("variants"))
+        if isinstance(variant.get("id"), str)
+    ]
+    return public
+
+
+def read_provider_secret(workspace, provider, ident, integration, variables):
+    """The only code that reads a secret, and only for the chosen provider.
+
+    It follows OpenCode's order: the active stored sign-in of ``integration``,
+    else the model's configured key, else one of ``variables`` in the workspace
+    server's environment. For GitHub Copilot a configured key is no sign-in and
+    the only variable is ``COPILOT_GITHUB_TOKEN``. Every other secret is dropped
+    before it returns, and nothing is logged or raised. Returns ``(stored
+    entries, key or None)``.
+    """
+    entries = [
+        item
+        for item in _items(workspace.get("/api/credential").get("data"))
+        if item.get("integrationID") == integration and item.get("active") is True
+    ]
+    if entries:
+        return entries, None
+    if provider == factory_relay.COPILOT:
+        wanted = _COPILOT_VARIABLE.encode()
+        variables = [name for name in variables if name == wanted]
+    else:
+        for item in _items(workspace.get("/api/model", location=True).get("data")):
+            if item.get("providerID") == provider and item.get("id") == ident:
+                settings = item.get("settings")
+                if isinstance(settings, dict) and isinstance(
+                    settings.get("apiKey"), str
+                ):
+                    return [], settings["apiKey"]
+    if variables:
+        # Environment keys are in no reply: read the named one from the server.
+        found = {}
+        with contextlib.suppress(OSError, TypeError, ValueError):
+            pid = int(workspace.get("/api/info").get("pid"))
+            with open(f"/proc/{pid}/environ", "rb") as handle:
+                for item in handle.read(1 << 20).split(b"\0"):
+                    name, separator, value = item.partition(b"=")
+                    if separator and name in variables and value:
+                        found[name] = value
+        for name in variables:
+            if name in found:
+                return [], found[name].decode("utf-8", "replace")
+    return [], None
+
+
+class Catalog:
+    """The workspace's model catalog, with every secret dropped on arrival.
+
+    ``route`` turns one model reference into a relay route, as OpenCode itself
+    would resolve it, through ``read_provider_secret``.
+    """
+
+    def __init__(self, workspace):
+        self._workspace = workspace
+        self.models = [
+            _public_entry(entry)
+            for entry in _items(
+                workspace.get("/api/model", location=True).get("data")
+            )
+        ]
+        self.providers = {
+            item.get("id"): item.get("integrationID") or item.get("id")
+            for item in _items(
+                workspace.get("/api/provider", location=True).get("data")
+            )
+        }
+        # Connection types and names only; this route returns no secret values.
+        self.integrations = {
+            item.get("id"): [
+                {key: str(c.get(key, "")) for key in ("type", "name", "method")}
+                for c in _items(item.get("connections"))
+            ]
+            for item in _items(
+                workspace.get("/api/integration", location=True).get("data")
+            )
+        }
+
+    def chat_models(self):
+        for entry in self.models:
+            if (
+                entry.get("enabled") is True
+                and entry.get("type") in (None, "chat")
+                and isinstance(entry.get("providerID"), str)
+                and isinstance(entry.get("id"), str)
+                and "/" not in entry["providerID"]
+                and "#" not in entry["id"]
+            ):
+                yield entry
+
+    def _connections(self, provider):
+        integration = self.providers.get(provider, provider)
+        return integration, self.integrations.get(integration, [])
+
+    def supported(self, entry):
+        """Whether a route looks possible; no secret is read for this."""
+        provider = entry["providerID"]
+        _, connections = self._connections(provider)
+        stored = [c for c in connections if c["type"] == "credential"]
+        if provider == factory_relay.COPILOT:
+            signed_in = bool(stored) or any(
+                c["type"] == "env" and c["name"] == _COPILOT_VARIABLE
+                for c in connections
+            )
+            return (
+                signed_in
+                and entry.get("package") in factory_relay._COPILOT_APIS
+                and entry["id"] != "auto"
+            )
+        if (
+            provider in factory_relay.OAUTH_PROVIDERS
+            or entry.get("package") not in _PACKAGES
+            or not entry["settings"].get("baseURL")
+        ):
+            return False
+        if stored:
+            return any(c["method"] == "key" for c in stored)
+        return entry["configured"] or any(c["type"] == "env" for c in connections)
+
+    def _refusal(self, entry):
+        """Why ``supported`` says no, as a route error code."""
+        provider, package = entry["providerID"], entry.get("package")
+        if provider == factory_relay.COPILOT:
+            if entry["id"] == "auto":
+                return "auto"
+            return "signin" if package in factory_relay._COPILOT_APIS else "model"
+        _, connections = self._connections(provider)
+        if provider in factory_relay.OAUTH_PROVIDERS or any(
+            c["type"] == "credential" and c["method"] != "key" for c in connections
+        ):
+            return "oauth"
+        return "credential" if package in _PACKAGES else "route"
+
+    def route(self, ref):
+        """``(route, variant entry or None)`` for ``provider/model[#variant]``."""
+        provider, _, rest = ref.partition("/")
+        ident, _, variant = rest.partition("#")
+        matches = [
+            entry
+            for entry in self.chat_models()
+            if entry["providerID"] == provider and entry["id"] == ident
+        ]
+        if len(matches) != 1:
+            raise factory_relay.RouteError("model")
+        entry, chosen = matches[0], None
+        if variant:
+            chosen = next((v for v in entry["variants"] if v["id"] == variant), None)
+            if chosen is None:
+                raise factory_relay.RouteError("model")
+        if not self.supported(entry):
+            raise factory_relay.RouteError(self._refusal(entry))
+        integration, connections = self._connections(provider)
+        entries, key = read_provider_secret(
+            self._workspace,
+            provider,
+            ident,
+            integration,
+            [c["name"].encode() for c in connections if c["type"] == "env"],
+        )
+        try:
+            if provider == factory_relay.COPILOT:
+                if key:  # from the environment, as the credential the route takes
+                    entries = [
+                        {
+                            "integrationID": factory_relay.COPILOT,
+                            "active": True,
+                            "value": {"type": "key", "key": key},
+                        }
+                    ]
+                route = factory_relay.CopilotRoute.from_native(ident, [entry], entries)
+            else:
+                if entries:
+                    value = entries[0].get("value")
+                    if not (
+                        isinstance(value, dict) and value.get("type") in ("key", "api")
+                    ):
+                        raise factory_relay.RouteError("oauth")
+                    key = value.get("key")
+                if not key:
+                    raise factory_relay.RouteError("credential")
+                limit = entry.get("limit") or {}
+                route = factory_relay.ModelRoute(
+                    provider,
+                    entry.get("modelID") or ident,
+                    _PACKAGES[entry["package"]],
+                    entry["settings"]["baseURL"],
+                    key,
+                    context=limit.get("context") or 128000,
+                    output=limit.get("output") or 32000,
+                )
+        except (AttributeError, KeyError, TypeError):
+            raise factory_relay.RouteError("model") from None
+        if chosen is not None and route.key in json.dumps(chosen):
+            raise factory_relay.RouteError("credential")
+        return route, chosen
+
+    def listing(self):
+        found = [
+            {
+                "model": f"{entry['providerID']}/{entry['id']}",
+                "label": str(entry.get("name") or entry["id"])[:200],
+                "supported": self.supported(entry),
+                "variants": [str(v["id"]) for v in entry["variants"][:24]],
+            }
+            for entry in self.chat_models()
+        ]
+        found.sort(key=lambda item: (not item["supported"], item["model"]))
+        return found[:_MODELS]
+
+
+# ---- agents ---------------------------------------------------------------------
+class EngineAgent(factory_agent.Agent):
+    """An agent the engine can cancel from another thread, with its extras."""
+
+    def __init__(
+        self, *args, project_config=True, variant=None, variant_entry=None, **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+        self.project_config = project_config
+        self.variant, self._variant_entry = variant, variant_entry
+        self.cancelled = False
+
+    def environment(self, box=None):
+        env = super().environment(box)
+        if not self.project_config:
+            # A reviewer takes no setup or instructions from the checkout.
+            env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        return env
+
+    def opencode_config(self):
+        config = super().opencode_config()
+        if self._variant_entry and not isinstance(
+            self.route, factory_relay.CopilotRoute
+        ):
+            models = config["providers"][self.route.provider]["models"]
+            models[self.route.model]["variants"] = [self._variant_entry]
+        return config
+
+    def prepare(self, commands, *, timeout=900):
+        return super().prepare(
+            [[part.replace("{venv}", self.venv) for part in argv] for argv in commands],
+            timeout=timeout,
+        )
+
+    def _spec(self, argv, **spec):
+        if self.cancelled:  # nothing more may start
+            raise factory_sandbox.Refused("setup")
+        return super()._spec(argv, **spec)
+
+    def cancel(self):
+        """Stop everything the agent runs, also from under a running step."""
+        self.cancelled = True
+        with contextlib.suppress(Exception):
+            self.stop()
+
+
+class Member:
+    """One coordinator-visible agent and what its watcher has seen."""
+
+    def __init__(self, ident, agent):
+        self.id, self.agent = ident, agent
+        self.session = None
+        self.lock = threading.Lock()  # sending a prompt against seeing the turn end
+        self.prompts = []  # message IDs sent
+        self.seen = set()
+        self.parts = set()  # reported (message, part)
+        self.requests = ()
+        self.reported = None
+        self.latest = ""
+        self.stopping = threading.Event()
+        self.watcher = None
+        self.notes = 0
+        self.proxy = self.listener = None
+        self.hosts = {}  # host: [answered event, allow, expired]
+        self.denied = set()
+        self.asked = 0
+
+    def close_sockets(self):
+        for entry in list(self.hosts.values()):
+            entry[0].set()
+        if self.proxy is not None:
+            self.proxy.close()
+        if self.listener is not None:
+            self.listener.close()
+
+
+class NoteSocket:
+    """Where one agent's note tool arrives; the socket names the sender."""
+
+    def __init__(self, path, handle):
+        self.path, self._handle = path, handle
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        self._listener = factory_relay.unix_listener(path)
+        self._slots = threading.BoundedSemaphore(4)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                client, _ = self._listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._one, args=(client,), daemon=True).start()
+
+    def _one(self, client):
+        with client, contextlib.suppress(Exception):
+            if not self._slots.acquire(blocking=False):
+                return
+            try:
+                client.settimeout(10)
+                with client.makefile("rb") as stream:
+                    value = json.loads(stream.readline(8192))
+                refusal = self._handle(value)
+                reply = {"ok": refusal is None, "message": refusal or "Note recorded."}
+                client.sendall(json.dumps(reply).encode() + b"\n")
+            finally:
+                self._slots.release()
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self._listener.close()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path)
+
+
+def _write_note_tool(agent):
+    """Copy the note tool into the agent's box before anything untrusted ran."""
+    with open(os.path.join(os.path.dirname(__file__), "factory_note.py"), "rb") as file:
+        source = file.read()
+    folder = os.open(
+        os.path.join(agent.box, "config"),
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+    )
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        descriptor = os.open("factory_note.py", flags, 0o600, dir_fd=folder)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(source)
+    finally:
+        os.close(folder)
+
+
+def _describe(part):
+    """One line about a tool call, for the transcript."""
+    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    value = state.get("input") if isinstance(state.get("input"), dict) else {}
+    hint = next(
+        (
+            str(value[key])
+            for key in ("command", "path", "filePath", "pattern", "text", "code")
+            if value.get(key)
+        ),
+        "",
+    )
+    text = f"{part.get('name', 'tool')} {hint}".strip()
+    if state.get("status") == "error":
+        error = state.get("error") if isinstance(state.get("error"), dict) else {}
+        text += f" — {error.get('message', 'failed')}"
+    return text[:2000]
+
+
+def _first_line(text):
+    return str(text).strip().split("\n", 1)[0][:200]
+
+
+class Engine:
+    """``project``, ``home``, ``run_dir``, ``new_agent``, ``result`` and ``stop``
+    are also the stages' view of the engine."""
+
+    def __init__(self, sink):
+        self.sink = sink
+        self._write = threading.Lock()
+        self.lock = threading.RLock()
+        self.stop = threading.Event()
+        self.mode, self.keep = "tool", True
+        self.project = self.home = self.root = self.run_dir = self.run_id = None
+        self.workspace = None
+        self.routes = {}  # model reference: (route, variant entry)
+        self.members = {}
+        self.copies = []  # agents made for the stages
+        self.results = {}
+        self.writers = []
+        self.notes = 0
+
+    # ---- stage seam ----------------------------------------------------------
+    def new_agent(self, name):
+        agent = EngineAgent(
+            self.root, self.run_id, name, self.project, None, home=self.home
+        )
+        with self.lock:
+            self.copies.append(agent)
+        return agent
+
+    def result(self, agent_id):
+        with self.lock:
+            return self.results[agent_id]
+
+    # ---- output --------------------------------------------------------------
+    def send(self, value):
+        data = json.dumps(value, separators=(",", ":")).encode() + b"\n"
+        if len(data) > LINE_LIMIT:
+            if "seq" not in value:
+                return
+            data = (
+                json.dumps({"seq": value["seq"], "ok": False, "error": "engine"}) + "\n"
+            ).encode()
+        try:
+            with self._write:
+                self.sink.write(data)
+                self.sink.flush()
+        except (OSError, ValueError):
+            self.stop.set()
+
+    def emit(self, event, agent, **fields):
+        self.send({"event": event, "agent": agent, **fields})
+
+    # ---- setup ---------------------------------------------------------------
+    def op_init(self, args):
+        self.mode, self.run_id = args["mode"], args["run_id"]
+        self.project = os.path.realpath(args["project"])
+        self.home = os.path.realpath(
+            os.environ.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
+        )
+        os.environ["HOME"] = self.home
+        self.root = os.path.join(self.home, _ROOT)
+        self.run_dir = os.path.join(self.root, self.run_id)
+        if args.get("port"):
+            self.workspace = Workspace(args["port"], args["password"], self.project)
+        if self.mode == "run":
+            os.makedirs(self.run_dir, 0o700, exist_ok=True)
+            # Keeps the folder while agents' own folders come and go.
+            with open(os.path.join(self.run_dir, "run"), "a"):
+                pass
+        sandbox = None
+        try:
+            factory_sandbox.check_host()
+            factory_sandbox.check_layout(
+                os.path.join(self.run_dir, "agent", "box"), self.project, self.home
+            )
+        except factory_sandbox.Refused as refused:
+            sandbox = refused.code
+        return {"home": self.home, "sandbox": sandbox}
+
+    def _catalog(self):
+        if self.workspace is None:
+            raise Fault("server")
+        return Catalog(self.workspace)
+
+    def op_models(self, args):
+        return {"models": self._catalog().listing()}
+
+    def op_resolve(self, args):
+        """Build the routes the run needs; the keys stay here."""
+        catalog = self._catalog()
+        for ref in args["models"]:
+            try:
+                self.routes[ref] = catalog.route(ref)
+            except factory_relay.RouteError as error:
+                raise Fault("model", error.code) from None
+        return {}
+
+    def op_base(self, args):
+        """The top-level names of one commit, for the preparation rules."""
+        names = factory_agent._original_git(
+            self.project, "ls-tree", "--name-only", "-z", args["base"], "--"
+        ).split("\0")
+        return {"files": [n for n in names if _CHECKOUT_FILES.fullmatch(n)][:2000]}
+
+    # ---- agents --------------------------------------------------------------
+    def _member(self, agent_id):
+        with self.lock:
+            member = self.members.get(agent_id)
+        if member is None:
+            raise Fault("engine", "no such agent")
+        return member
+
+    def op_open(self, args):
+        """Make an agent's copy, prepare it and start its server and session."""
+        ident = args["agent"]
+        route, variant_entry = self.routes[args["ref"]]
+        variant = args["ref"].partition("#")[2] or None
+        directory = os.path.join(os.path.realpath(self.root), self.run_id, ident)
+        config, env, forward = {}, {}, {}
+        if args.get("notes"):
+            config["mcp"] = {
+                "servers": {
+                    "factory": {
+                        "type": "local",
+                        "command": [
+                            "/usr/bin/python3",
+                            "-I",
+                            "-B",
+                            os.path.join(directory, "box", "config", "factory_note.py"),
+                        ],
+                        "codemode": False,
+                    }
+                }
+            }
+            forward[NOTE_PORT] = os.path.join(directory, "ctl", "note.sock")
+        if args.get("network"):
+            proxy = f"http://127.0.0.1:{factory_agent.PROXY_PORT}"
+            env["HTTPS_PROXY"] = env["https_proxy"] = proxy
+            env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+            forward[factory_agent.PROXY_PORT] = os.path.join(
+                directory, "ctl", "net.sock"
+            )
+        agent = EngineAgent(
+            self.root,
+            self.run_id,
+            ident,
+            self.project,
+            route,
+            home=self.home,
+            config_extra=config,
+            env_extra=env,
+            forward_extra=forward,
+            project_config=args.get("project_config", True),
+            variant=variant,
+            variant_entry=variant_entry,
+        )
+        member = Member(ident, agent)
+        with self.lock:
+            if ident in self.members:
+                raise Fault("engine", "agent exists")
+            self.members[ident] = member
+        try:
+            checkout = agent.create(args["base"])
+            if args.get("notes"):
+                _write_note_tool(agent)
+            steps = agent.prepare(args["prepare"]) if args.get("prepare") else []
+            if args.get("source"):
+                factory_engine_stages.load_bundle(self, agent, args["source"])
+            if args.get("notes"):
+                member.listener = NoteSocket(
+                    forward[NOTE_PORT], lambda value: self._note(member, value)
+                )
+            if args.get("network"):
+                member.proxy = factory_relay.EgressProxy(
+                    forward[factory_agent.PROXY_PORT],
+                    args.get("hosts") or (),
+                    decide=lambda host: self._decide(member, host),
+                )
+            agent.start()
+            member.session = agent.session(
+                permissions=args["rules"], variant=agent.variant
+            )
+        except BaseException:
+            self._discard(member)
+            raise
+        member.watcher = threading.Thread(
+            target=self._watch, args=(member,), daemon=True
+        )
+        member.watcher.start()
+        return {
+            "commit": checkout.commit,
+            "dirty": checkout.dirty,
+            "prepared": all(step.returncode == 0 for step in steps),
+        }
+
+    def _api(self, member, method, path, body=None):
+        status, data = member.agent.request(method, path, body)
+        if status not in (200, 204):
+            raise factory_agent.AgentError("api")
+        try:
+            value = json.loads(data) if data else {}
+        except (ValueError, RecursionError):
+            raise factory_agent.AgentError("api") from None
+        if not isinstance(value, dict):
+            raise factory_agent.AgentError("api")
+        return value
+
+    def op_prompt(self, args):
+        member = self._member(args["agent"])
+        path = f"/api/session/{member.session}/prompt"
+        body = {"text": args["text"], "delivery": args.get("delivery", "queue")}
+        with member.lock:
+            try:
+                reply = self._api(member, "POST", path, body)
+                message = reply["data"]["id"]
+                if not isinstance(message, str):
+                    raise KeyError
+            except (factory_agent.AgentError, KeyError, TypeError):
+                raise Fault("server", uncertain=True) from None
+            member.prompts.append(message)
+            return {"sent": len(member.prompts)}
+
+    def op_permission(self, args):
+        member = self._member(args["agent"])
+        request = args["request"]
+        if not _PERMISSION.fullmatch(request):
+            raise Fault("engine")
+        body = {"decision": args["decision"]}
+        if args.get("message"):
+            body["message"] = args["message"]
+        try:
+            status, _ = member.agent.request(
+                "POST",
+                f"/api/session/{member.session}/permission/{request}/reply",
+                body,
+            )
+        except factory_agent.AgentError:
+            status = 0
+        if status in (200, 204):
+            return {"ok": True}
+        with member.lock:
+            member.requests = None  # report the pending list again
+        if status == 404:
+            return {"gone": True}
+        raise Fault("server", uncertain=True)
+
+    def op_host(self, args):
+        """The user's answer about one host."""
+        member = self._member(args["agent"])
+        host = args["host"]
+        with self.lock:
+            entry = member.hosts.pop(host, None)
+            if args["allow"]:
+                if member.proxy is not None:
+                    member.proxy.approve(host)
+            else:
+                member.denied.add(host)
+        held = entry is not None and not entry[2]
+        if entry is not None:
+            entry[1] = args["allow"]
+            entry[0].set()
+        return {"held": held}
+
+    def op_allow_host(self, args):
+        member = self._member(args["agent"])
+        if member.proxy is not None:
+            member.proxy.approve(args["host"])
+        return {}
+
+    def _decide(self, member, host):
+        """One question per host; a connection waits at most two minutes."""
+        ask = False
+        with self.lock:
+            if host in member.denied or member.stopping.is_set():
+                return False
+            entry = member.hosts.get(host)
+            if entry is None:
+                if len(member.hosts) >= PENDING_HOSTS or member.asked >= ASKED_HOSTS:
+                    return False
+                member.asked += 1
+                entry = member.hosts[host] = [threading.Event(), False, False]
+                ask = True
+            elif entry[2]:
+                return False
+        if ask:
+            self.emit("host", member.id, host=host)
+        entry[0].wait(HOLD_SECONDS)
+        with self.lock:
+            expired = not entry[0].is_set() and not entry[2]
+            if expired:
+                entry[2] = True
+        if expired:
+            self.emit("host-expired", member.id, host=host)
+        return entry[1]
+
+    def _note(self, member, value):
+        """None when recorded, else why not."""
+        if not isinstance(value, dict):
+            return "The note was not understood."
+        to, kind, text = value.get("to"), value.get("kind"), value.get("text")
+        if (
+            to not in _NOTE_TARGETS
+            or kind not in _NOTE_KINDS
+            or not isinstance(text, str)
+            or not text.strip()
+            or len(text.encode("utf-8", "replace")) > _NOTE_BYTES
+        ):
+            return (
+                "Use to: coordinator, all or a task ID; kind: finding, interface, "
+                "blocker or question; and at most 500 bytes of text."
+            )
+        if to == member.id:
+            return "That note is addressed to yourself."
+        with self.lock:
+            if member.notes >= NOTES_PER_AGENT or self.notes >= NOTES_PER_RUN:
+                return "No more notes can be sent in this run."
+            member.notes += 1
+            self.notes += 1
+        self.emit("note", member.id, to=to, kind=kind, text=text)
+        return None
+
+    def _watch(self, member):
+        while not member.stopping.wait(POLL_SECONDS):
+            if not member.agent.alive:
+                self.emit("gone", member.id)
+                return
+            try:
+                self._poll(member)
+            except (
+                factory_agent.AgentError,
+                AttributeError,
+                IndexError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ):
+                continue
+
+    def _poll(self, member):
+        base = f"/api/session/{member.session}"
+        with member.lock:
+            sent = len(member.prompts)
+            pending = self._api(member, "GET", base + "/permission")["data"]
+            ids = tuple(sorted(str(item["id"]) for item in pending))
+            if ids != member.requests:
+                member.requests = ids
+                self.emit(
+                    "requests",
+                    member.id,
+                    requests=[
+                        {
+                            "id": str(item["id"]),
+                            "action": str(item.get("action", ""))[:200],
+                            "resources": [
+                                str(r)[:1000] for r in item.get("resources") or []
+                            ][:16],
+                            # A cut list is never approved from an earlier grant.
+                            "complete": len(item.get("resources") or []) <= 16
+                            and all(
+                                len(str(r)) <= 1000
+                                for r in item.get("resources") or []
+                            ),
+                            "save": [str(r)[:1000] for r in item.get("save") or []][
+                                :16
+                            ],
+                            "message": str(item.get("message") or "")[:1000],
+                        }
+                        for item in pending[:16]
+                    ],
+                )
+            page = self._api(member, "GET", base + "/message?order=desc&limit=50")[
+                "data"
+            ]
+            self._report(member, page)
+            if pending or not sent or not page or page[0].get("type") != "idle":
+                return
+            key = (page[0]["id"], sent)
+            if key == member.reported or not all(
+                p in member.seen for p in member.prompts
+            ):
+                return
+            if self._api(member, "GET", base + "/inbox").get("data"):
+                return  # more input waits: the turn is not over
+            member.reported = key
+            agent = member.agent
+            reply = []
+            for message in page:  # newest first
+                if message.get("type") == "user":
+                    break
+                if message.get("type") == "assistant":
+                    reply[:0] = [
+                        part.get("text", "")
+                        for part in message.get("content") or []
+                        if part.get("type") == "text"
+                    ]
+            self.emit(
+                "idle",
+                member.id,
+                sent=sent,
+                outcome=str(page[0].get("outcome")),
+                reply="\n".join(reply)[-_REPLY_LIMIT:],
+                spent=agent.budget.exhausted or agent.run_budget.exhausted,
+            )
+
+    def _report(self, member, page):
+        """New transcript entries and the agent's latest activity."""
+        entries, latest = [], member.latest
+        for position, message in enumerate(reversed(page)):
+            ident, kind = message["id"], message.get("type")
+            member.seen.add(ident)
+            if kind == "assistant":
+                finished = (message.get("time") or {}).get("completed") is not None
+                finished = finished or position < len(page) - 1
+                for number, part in enumerate(message.get("content") or []):
+                    key = (ident, number)
+                    if part.get("type") == "tool":
+                        status = (part.get("state") or {}).get("status")
+                        latest = _describe(part)
+                        if status not in ("completed", "error") or key in member.parts:
+                            continue
+                        entries.append({"kind": "tool", "text": _describe(part)})
+                    elif part.get("type") == "text" and part.get("text", "").strip():
+                        latest = _first_line(part["text"])
+                        if not finished or key in member.parts:
+                            continue
+                        entries.append({"kind": "reply", "text": part["text"][:8192]})
+                    else:
+                        continue
+                    member.parts.add(key)
+            elif kind == "idle" and (ident, 0) not in member.parts:
+                member.parts.add((ident, 0))
+                entries.append(
+                    {"kind": "status", "text": f"Turn {message.get('outcome')}"}
+                )
+        if entries or latest != member.latest:
+            member.latest = latest
+            self.emit("update", member.id, latest=latest, entries=entries[-50:])
+
+    def op_changes(self, args):
+        member = self._member(args["agent"])
+        changes = member.agent.changes()
+        return {"changes": changes[:200], "total": len(changes)}
+
+    def _quiet(self, member):
+        member.stopping.set()
+        if member.watcher is not None:
+            member.watcher.join(30)
+        member.close_sockets()
+        member.agent.stop()
+
+    def op_finish(self, args):
+        """Stop an agent; with ``collect``, keep its commits for the stages."""
+        member = self._member(args["agent"])
+        self._quiet(member)
+        agent = member.agent
+        changes = []
+        with contextlib.suppress(factory_agent.AgentError):
+            changes = agent.changes()
+        commits = 0
+        if args.get("collect"):
+            result = agent.collect(commit_leftovers=True)
+            with self.lock:
+                self.results[member.id] = result
+            commits = result.commits
+        agent.cleanup(keep_result=True)
+        return {
+            "changes": changes[:200],
+            "total": len(changes),
+            "commits": commits,
+            "spend": agent.spend()["agent"],
+        }
+
+    def _discard(self, member):
+        member.stopping.set()
+        member.agent.cancel()
+        with contextlib.suppress(Exception):
+            self._quiet(member)
+        with contextlib.suppress(factory_agent.AgentError, OSError):
+            member.agent.cleanup(keep_result=False)
+
+    def op_discard(self, args):
+        member = self._member(args["agent"])
+        self._discard(member)
+        return {}
+
+    # ---- the end ---------------------------------------------------------------
+    def op_end(self, args):
+        """The coordinator is done with this engine."""
+        self.keep = bool(args["keep"])
+        self.close_agents()
+        return {} if self.keep else self.op_remove(args)
+
+    def op_remove(self, args):
+        """Delete a finished run's stored results and say whether they are gone."""
+        self.keep = False
+        self.remove_results()
+        return {"removed": not os.path.lexists(self.run_dir)}
+
+    def close_agents(self):
+        for writer in list(self.writers):
+            writer.join()
+        with self.lock:
+            members = list(self.members.values())
+            copies = list(self.copies)
+        for member in members:
+            member.stopping.set()
+            member.agent.cancel()
+        for agent in copies:
+            agent.cancel()
+        for member in members:
+            if member.agent.state != "removed":
+                self._discard(member)
+        for agent in copies:
+            with contextlib.suppress(Exception):
+                agent.cleanup(keep_result=False)
+
+    def remove_results(self):
+        if self.run_dir and os.path.dirname(self.run_dir) == self.root:
+            # A folder with processes that may still live has its own folder left.
+            with contextlib.suppress(factory_agent.AgentError):
+                factory_agent._remove_tree(self.run_dir)
+
+    def shutdown(self):
+        self.stop.set()
+        self.close_agents()
+        if self.mode == "run" and not self.keep:
+            self.remove_results()
+
+    # ---- dispatch ----------------------------------------------------------------
+    def _operation(self, name):
+        if name in factory_engine_stages.HANDLERS:
+            handler = factory_engine_stages.HANDLERS[name]
+            return lambda args: handler(self, args)
+        if re.fullmatch(r"[a-z]+(-[a-z]+)*", name):
+            return getattr(self, "op_" + name.replace("-", "_"), None)
+        return None
+
+    def _run(self, sequence, operation, args):
+        try:
+            reply = {"seq": sequence, "ok": True, "data": operation(args)}
+        except Fault as fault:
+            reply = _failure(sequence, fault.code, fault.detail, fault.uncertain)
+        except factory_relay.RouteError as error:
+            reply = _failure(sequence, "model", error.code)
+        except factory_sandbox.Refused as refused:
+            reply = _failure(sequence, "sandbox", refused.code)
+        except factory_agent.AgentError as error:
+            code = {"opencode": "sandbox", "server": "server", "api": "server"}.get(
+                error.code, "artifact" if error.code == "bundle" else "engine"
+            )
+            reply = _failure(sequence, code, error.code)
+        except Exception:
+            reply = _failure(sequence, "engine", uncertain=True)
+        self.send(reply)
+
+    def dispatch(self, line):
+        try:
+            message = json.loads(line)
+            sequence, name = message["seq"], message["op"]
+            args = message.get("args") or {}
+            if name == "ping":
+                self.send({"seq": sequence, "ok": True, "data": {}})
+                return
+            operation = self._operation(name)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            self.stop.set()
+            return
+        if operation is None:
+            self.send(_failure(sequence, "engine", "unknown operation"))
+            return
+        thread = threading.Thread(
+            target=self._run, args=(sequence, operation, args), daemon=True
+        )
+        if name in _WRITERS:
+            self.writers.append(thread)
+        thread.start()
+
+
+def _failure(sequence, code, detail="", uncertain=False):
+    return {
+        "seq": sequence,
+        "ok": False,
+        "error": code,
+        "detail": detail,
+        "uncertain": uncertain,
+    }
 
 
 def main(argv=None):
-    return 1
+    sink = os.fdopen(os.dup(1), "wb")
+    null = os.open(os.devnull, os.O_RDWR)
+    os.dup2(null, 1)  # nothing else may write into the protocol
+    engine = Engine(sink)
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, lambda *_: engine.stop.set())
+    heard = [time.monotonic()]
+
+    def read():
+        source = sys.stdin.buffer
+        while not engine.stop.is_set():
+            line = source.readline(LINE_LIMIT + 1)
+            if not line or len(line) > LINE_LIMIT:
+                break
+            heard[0] = time.monotonic()
+            engine.dispatch(line)
+        engine.stop.set()
+
+    engine.send({"event": "ready", "agent": None})
+    threading.Thread(target=read, daemon=True).start()
+    while not engine.stop.wait(1):
+        if time.monotonic() - heard[0] > PING_SECONDS:
+            break
+    engine.shutdown()
+    return 0
 
 
 if __name__ == "__main__":

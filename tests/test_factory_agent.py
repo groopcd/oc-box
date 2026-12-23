@@ -1,8 +1,12 @@
 import json
 import os
 import shutil
+import signal
+import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -99,6 +103,22 @@ class FlagTests(unittest.TestCase):
         for path in ("src/app.py", "README.md", "docs/setup.py.md"):
             self.assertEqual(factory_result.categories("100644", path), [])
 
+    def test_what_runs_or_instructs_later_is_flagged(self):
+        paths = (
+            "AGENTS.md CLAUDE.md .claude/settings.json .claude/skills/x/SKILL.md "
+            ".agents/skills/x/SKILL.md requirements.txt uv.lock package-lock.json "
+            ".pylintrc bunfig.toml mise.toml .mise.toml .eslintrc.cjs "
+            ".devcontainer.json x.code-workspace .forgejo/workflows/ci.yml "
+            ".travis.yml gradle/wrapper/gradle-wrapper.properties "
+            "Directory.Build.targets pytest.ini .vimrc .nvim.lua "
+            ".helix/languages.toml turbo.json .OpenCode/plugins/x.js go.sum .env.local "
+            "rust-toolchain.toml gulpfile.js Gruntfile.js SConstruct deno.json "
+            "Package.swift mix.exs build.sbt tasks.py .yarn/releases/y.cjs"
+        ).split()
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(factory_result.categories("100644", path))
+
     def test_only_a_bundle_with_one_head_and_a_base_is_accepted(self):
         oid = "a" * 40
         good = f"# v2 git bundle\n-{oid} subject HEAD\n{oid} HEAD\n\nPACK".encode()
@@ -140,6 +160,102 @@ class FlagTests(unittest.TestCase):
                     factory_result.read_review(
                         json.dumps({**report, **change}), oid, "b", uncommitted=False
                     )
+
+
+class TeardownTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.victim = self.root / "original"
+        (self.victim / "hooks").mkdir(parents=True)
+        (self.victim / "file").write_text("x")
+        self.victim.chmod(0o755)
+        (self.victim / "hooks").chmod(0o755)
+        (self.victim / "file").chmod(0o644)
+
+    def modes(self):
+        return [
+            stat.S_IMODE((self.victim / name).stat().st_mode)
+            for name in (".", "hooks", "file")
+        ]
+
+    def test_removal_never_changes_permissions_through_a_link(self):
+        folder = self.root / "box"
+        (folder / "locked/inner").mkdir(parents=True)
+        (folder / "swapped").mkdir()
+        for name, target in (("a", "."), ("b", "hooks"), ("c", "file")):
+            (folder / name).symlink_to(self.victim / target)
+        (folder / "locked").chmod(0)
+        real_chmod = os.chmod
+
+        def swap_then_chmod(path, mode, **options):
+            name = os.fspath(path)
+            if name.startswith("/proc/self/fd/"):
+                name = os.readlink(name)
+            swapped = folder / "swapped"
+            if name == str(swapped) and not swapped.is_symlink():
+                # What a surviving process would do between the check and the use.
+                swapped.rmdir()
+                swapped.symlink_to(self.victim)
+            return real_chmod(path, mode, **options)
+
+        with unittest.mock.patch.object(os, "chmod", swap_then_chmod):
+            factory_agent._remove_tree(str(folder))
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.modes(), [0o755, 0o755, 0o644])
+
+    @unittest.skipUnless(namespaces_available(), "host has no user namespaces")
+    def test_a_process_whose_first_thread_exited_is_still_running(self):
+        group = 424242
+        code = (
+            "import ctypes, os, threading, time\n"
+            "libc, gid = ctypes.CDLL(None), os.getgid()\n"
+            "libc.unshare(0x10000000)  # the group map that marks a launch\n"
+            "open('/proc/self/setgroups', 'w').write('deny')\n"
+            f"open('/proc/self/gid_map', 'w').write(f'{group} {{gid}} 1')\n"
+            "threading.Thread(target=time.sleep, args=(20,)).start()\n"
+            "libc.syscall(60, 0)\n"
+        )
+        process = subprocess.Popen([sys.executable, "-c", code])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        stat_file = Path(f"/proc/{process.pid}/stat")
+        for _ in range(100):
+            if b") Z " in stat_file.read_bytes():
+                break
+            time.sleep(0.05)
+        self.assertIn(b") Z ", stat_file.read_bytes())
+        self.assertTrue(factory_agent._belongs(process.pid, group))
+        process.kill()
+        process.wait()
+        self.assertFalse(factory_agent._belongs(process.pid, group))
+
+    def test_stop_cuts_the_way_out_first_and_does_not_wait_on_a_held_pipe(self):
+        route = factory_relay.ModelRoute(
+            "fixture", "fixture-model", "openai-chat", "http://127.0.0.1:9/v1", "k"
+        )
+        agent = factory_agent.Agent(self.root, "run", "one", self.root, route)
+        server = subprocess.Popen(
+            ["/bin/sh", "-c", "sleep 30 & read line; exit 0"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            start_new_session=True,
+        )
+        self.addCleanup(os.killpg, server.pid, signal.SIGKILL)
+        order = []
+
+        class Relay:
+            stats = {}
+
+            def close(self):
+                order.append(server.poll())  # None: the server was still running
+
+        agent._server, agent._relay = server, Relay()
+        agent._discard_output(server.stdout)
+        started = time.monotonic()
+        agent.stop()
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(order, [None])
 
 
 class AgentFixture(unittest.TestCase):

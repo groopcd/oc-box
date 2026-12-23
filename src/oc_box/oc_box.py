@@ -7263,6 +7263,22 @@ _FACTORY_OWNER_REQUIRED = (
 _FACTORY_VERSION_REQUIRED = "--factory requires a stable native OpenCode 2.x TUI."
 
 
+def _factory_notice(path, data):
+    """A normal exit waits while Factory runs work; say so."""
+    if not (path.parent / "factory").is_dir():
+        return
+    if __package__:
+        from .factory_orch_daemon import working
+    else:
+        from factory_orch_daemon import working
+    if working(data["id"], state_root=state_root()):
+        startup_output.line(
+            "oc-box: Factory is working; the workspace stays open until its runs "
+            "finish. Use 'oc-box stop' to interrupt them.",
+            flush=True,
+        )
+
+
 def _factory_foreground():
     try:
         return (
@@ -7575,6 +7591,7 @@ def launch_client(path, data, args, version, exported, owner=None):
                 startup_output.line(f"oc-box: {message}", file=sys.stderr, flush=True)
             finally:
                 if owner:
+                    _factory_notice(path, data)
                     owner.wait_clients()
         finally:
             if live_sync is not None:

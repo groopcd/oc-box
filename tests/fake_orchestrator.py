@@ -31,7 +31,15 @@ from oc_box import factory_orch_protocol as protocol
 from oc_box.factory_client import FactoryError
 
 
-SCENARIOS = ("mockup", "plan", "ready", "failed", "unavailable", "limits")
+SCENARIOS = (
+    "mockup",
+    "plan",
+    "ready",
+    "failed",
+    "unavailable",
+    "limits",
+    "recover",
+)
 WORKSPACE = "1" * 32
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -83,7 +91,8 @@ _SUMMARY = {
     "stopped": "Stopped",
 }
 _ROW = (
-    "id title group state reason paused summary attention revision created_at"
+    "id title group state reason paused summary attention revision created_at "
+    "recoverable"
 ).split()
 
 
@@ -466,6 +475,7 @@ class FakeOrchestrator:
             "summary": "",
             "attention": 0,
             "revision": 0,
+            "recoverable": False,
             "created_at": int(time.time()) - 3600 + self._count,
             "source": source,
             "base": base,
@@ -493,6 +503,7 @@ class FakeOrchestrator:
             diff=diff,
             outputs=dict(outputs or {}),
             transcripts={},
+            interrupted=False,  # an unfinished apply blocks this ready run
         )
         self._runs.append(run)
         self._touch(run)
@@ -506,6 +517,9 @@ class FakeOrchestrator:
                 agent["state"], agent["id"] in waiting
             )
         state = view["state"]
+        view["recoverable"] = state == "uncertain" or (
+            state == "ready" and run.interrupted
+        )
         view["group"] = protocol.run_group(state, bool(waiting))
         view["attention"] = len(view["requests"]) or int(
             state in ("awaiting_plan", "ready")
@@ -840,13 +854,25 @@ class FakeOrchestrator:
         if view["result"]["head"] != head:
             raise FactoryError("digest-mismatch")
         apply = view["result"]["apply"]
-        if apply["blockers"]:
+        if set(apply["blockers"]) - {"checkout"}:  # "checkout" may be retried
             raise FactoryError("not-appliable")
         if ("flags" in apply["needs"] and not ack_flags) or (
             "findings" in apply["needs"] and not ack_findings
         ):
             raise FactoryError("ack-required")
         view["state"] = "applying"
+        apply["blockers"] = []
+        return self._done(run)
+
+    def _orch_recover(self, run_id):
+        run = self._find(run_id)
+        view = run.view
+        if not view["recoverable"]:
+            raise FactoryError("not-appliable")
+        run.interrupted = False
+        view.update(state="ready", reason=None)
+        if view["result"] is not None:
+            view["result"]["apply"]["blockers"] = []
         return self._done(run)
 
     def _orch_shutdown(self):
@@ -1047,6 +1073,30 @@ class FakeOrchestrator:
             diff=DIFF,
             outputs={CHECK["name"]: "1 failed, 2 passed in 0.34s\n"},
         )
+
+    def _scenario_recover(self):
+        """A ready run blocked by an unfinished apply, and an uncertain one."""
+        doubtful = self._add(
+            "Rename the settings module",
+            "uncertain",
+            reason="uncertain",
+            plan=_plan(),
+            result=_result(),
+            diff=DIFF,
+            failed_stage=4,
+        )
+        doubtful.view["result"]["apply"].update(allowed=False, blockers=["state"])
+        blocked = self._add(
+            "Add a workspace summary command",
+            "ready",
+            plan=_plan(),
+            result=_result(),
+            diff=DIFF,
+        )
+        blocked.interrupted = True
+        blocked.view["result"]["apply"]["blockers"] = ["checkout"]
+        self._touch(blocked)
+        blocked.view["stages"][4]["detail"] = "Recover the unfinished apply first"
 
     def _scenario_unavailable(self):
         self.available, self.unavailable = False, "kernel"

@@ -75,7 +75,15 @@ fi
         self.assertEqual(self.complete("factory", "pro"), ["propose-edit"])
         self.assertEqual(self.complete("factory", "ins"), ["inspect-edit"])
         self.assertEqual(self.complete("factory", "test"), ["test-edit"])
-        self.assertEqual(self.complete("factory", "app"), ["approve-edit"])
+        self.assertEqual(
+            set(self.complete("factory", "app")),
+            {"approve-edit", "approve-plan", "apply"},
+        )
+        self.assertEqual(self.complete("factory", "goal", "--approval", "s"), ["start"])
+        self.assertEqual(
+            self.complete("factory", "answer", "F-" + "0" * 16, "q1", "d"), ["deny"]
+        )
+        self.assertIn("--head", self.complete("factory", "apply", "--"))
         self.assertEqual(self.complete("factory", "status", "--j"), ["--json"])
         self.assertEqual(self.complete("factory", "models", "--j"), ["--json"])
         self.assertEqual(self.complete("factory", "bridge", "--s"), ["--session"])

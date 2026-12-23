@@ -1926,8 +1926,9 @@ are not host acceptance.
 
 ### factory
 
-Factory is an opt-in foreground coordinator for an existing private OpenCode 2.x
-workspace. The first workflow runs two independent, read-only review sessions
+Factory is an opt-in coordinator for an existing private OpenCode 2.x workspace.
+Its orchestrator, described at the end of this section, builds toward a goal
+with several agents. The first workflow runs two independent, read-only review sessions
 against the same committed Git diff. The sessions can use one shared model or
 different models. They do not edit the checkout or run tests. The diff is sent
 to the selected providers, and review replies stay in the native sessions.
@@ -2125,6 +2126,77 @@ earlier release is imported from `runs.json`, which is then left unchanged so
 that `oc-box upgrade --rollback` still has a file the earlier release accepts.
 The two are not merged: a rolled-back release does not see newer runs or model
 choices, and runs made while rolled back do not appear after upgrading again.
+
+Orchestrator runs: you state a goal; a planner splits it into one to six tasks;
+builders work in parallel, each in its own sandboxed copy of the committed
+project; their changes are combined, checked offline and reviewed by two
+read-only agents. Nothing reaches your checkout until you apply it. Open the
+workspace with `oc-box start` first. These commands start a background
+coordinator when needed, so `factory serve` is not required. Runs keep going
+after the terminal that opened the workspace closes; a normal exit of the
+workspace waits while runs are working, and `oc-box stop` interrupts them.
+
+```sh
+printf '%s\n' 'Add a summary command with tests' |
+  oc-box factory goal --model provider-a/coding-model
+oc-box factory runs
+oc-box factory show RUN_ID
+oc-box factory approve-plan RUN_ID
+oc-box factory answer RUN_ID q1 once
+oc-box factory diff RUN_ID
+oc-box factory apply RUN_ID --head HEAD_COMMIT
+```
+
+The sandbox needs Linux 7.1 or later on x86_64 with Landlock ABI 9 and
+unprivileged user namespaces, and the project must be a Git repository. Agents
+see committed files only; `show` warns when the checkout has uncommitted
+changes. A model needs an API key, stored in the workspace, configured, or in the
+workspace server's environment, or a GitHub Copilot sign-in; other OAuth
+sign-ins cannot be used. Copilot may be signed in inside OpenCode or through
+`COPILOT_GITHUB_TOKEN` in the workspace server's environment; `GH_TOKEN` and
+`GITHUB_TOKEN` are not used for it. `factory agent-models` lists the usable
+models. The
+keys stay in the workspace container, outside every agent sandbox. Each agent
+may make at most 100 model requests or use about 3 million tokens, and each run
+300 requests or 8 million tokens.
+
+Options of `goal`:
+
+* `--model`, or `--planner`, `--builder` and `--reviewer`, as `provider/model`
+  or `provider/model#variant`.
+* `--approval ask` (default) waits for `approve-plan`; `start` proceeds.
+* `--permissions ask` (default) asks before shell commands and other tools that
+  do more than read and edit the agent's own copy; `auto` does not. Answering
+  `run` allows the same pattern for the rest of the run. Nothing is allowed
+  that cannot be shown in full: a request with more than 8 commands, or a
+  command or pattern over 1000 bytes or with control characters, says so and
+  offers only `deny` (or `once` and `deny` when just the `run` patterns do not
+  fit). Four questions are shown at once. These prompts are not a security
+  boundary; the sandbox is.
+* `--agents 1` to `4` sets how many agents work at once (default 3). At most four
+  agents run in one workspace.
+* `--base` takes `HEAD` (default) or a full commit ID.
+
+The goal, `message` text and a `--reply` are read from stdin, never from
+arguments. Agents have no network except the model. A request for another HTTPS
+site asks you in either permission mode: `once` lets that agent reach it, `run`
+every builder, and `deny` refuses. An agent can send data to a site you allow.
+
+`show` lists the plan, agents, open questions, notes between agents, changed
+files, files that run or instruct later (such as OpenCode settings, hooks, CI,
+scripts or files your ignore rules hide), checks and reviews. `message`,
+`stop-run`, `stop-agent`, `pause-run` and `resume-run` steer a run; `diff`,
+`output` and `transcript` show the changes, a check's output and an agent's
+activity. `apply --head` writes the reviewed changes into the working tree,
+uncommitted; add `--ack-flags` or `--ack-findings` when `show` asks. It refuses
+when HEAD moved, a merge or rebase is in progress, or you changed the same
+files. If an apply was interrupted, `show` offers `recover RUN_ID`, which puts
+your original files back. `discard` removes a finished or ready run's results,
+and `shutdown` stops an idle coordinator.
+
+The coordinator saves only run facts in `orch-v1.json`. Goals, titles, plans,
+notes and transcripts stay in memory, so after a restart a run is shown by its
+ID, and runs that were working are marked interrupted.
 
 ### terminal
 

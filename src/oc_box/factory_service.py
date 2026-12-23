@@ -15,10 +15,12 @@ from contextlib import contextmanager, suppress
 
 if __package__:
     from . import factory_client, factory_edit, workspace_service
+    from . import factory_orch_protocol as orch_protocol
     from .factory_client import FactoryError
 else:
     import factory_client
     import factory_edit
+    import factory_orch_protocol as orch_protocol
     import workspace_service
     from factory_client import FactoryError
 
@@ -2006,14 +2008,14 @@ def _worker(book, stop, native_review, native_error):
         stop.set()
 
 
-def _answer(stream, book, workspace_id, owner_is_current):
+def _answer(stream, book, workspace_id, owner_is_current, orchestrator=None):
     stream.settimeout(1)
     if not factory_client.same_user(stream):
         return
     response = {"version": factory_client.VERSION, "workspace_id": workspace_id}
-    limit = factory_client.REPLY_LIMIT
+    limit, ascii_only = factory_client.REPLY_LIMIT, True
     try:
-        request = factory_client.read_record(stream, factory_client.REQUEST_LIMIT)
+        request = factory_client.read_record(stream, orch_protocol.REQUEST_LIMIT)
         if (
             set(request) - {"generation"}
             != {"version", "workspace_id", "action", "payload"}
@@ -2023,24 +2025,43 @@ def _answer(stream, book, workspace_id, owner_is_current):
             or type(request["payload"]) is not dict
         ):
             raise FactoryError("invalid")
-        generation = request.get("generation", book.generation)
-        if (
-            generation != book.generation
-            or (
-                request["action"] in {"finding_target", "start_workflow"}
-                and "generation" not in request
-            )
-            or not owner_is_current()
-        ):
-            raise FactoryError("unavailable")
         action = request["action"]
-        limit = factory_client.reply_limit(action)
-        response["data"] = book.request(action, request["payload"])
+        if orchestrator is not None and action in orch_protocol.ACTIONS:
+            # Orchestrator actions check the container, not the launching owner.
+            limit, ascii_only = factory_client.reply_limit(action), False
+            generation = request.get("generation")
+            if generation not in (None, book.generation) or (
+                generation is None and action in orch_protocol.WRITE_ACTIONS
+            ):
+                raise FactoryError("unavailable")
+            response["data"] = orchestrator.handle(action, request["payload"])
+        else:
+            factory_client.encode_record(
+                request, factory_client.REQUEST_LIMIT, ensure_ascii=False
+            )
+            generation = request.get("generation", book.generation)
+            if (
+                generation != book.generation
+                or (
+                    action in {"finding_target", "start_workflow"}
+                    and "generation" not in request
+                )
+                or not owner_is_current()
+            ):
+                raise FactoryError("unavailable")
+            limit = factory_client.reply_limit(action)
+            data = book.request(action, request["payload"])
+            if orchestrator is not None and action == "snapshot":
+                capabilities = [*data["capabilities"], orch_protocol.CAPABILITY]
+                data = {**data, "capabilities": capabilities}
+            response["data"] = data
     except FactoryError as exc:
         response["error"] = exc.code
     except (ValueError, RecursionError):
         response["error"] = "invalid"
-    stream.sendall(factory_client.encode_record(response, limit))
+    stream.sendall(
+        factory_client.encode_record(response, limit, ensure_ascii=ascii_only)
+    )
 
 
 def _owner_socket_stamp(address):
@@ -2075,6 +2096,23 @@ def _owner_is_ready(address, stamp, peer_pid, workspace_id):
         return False
 
 
+def _serving(stop, owner_is_current, orchestrator, detached):
+    """Whether the coordinator has a reason to keep answering."""
+    if orchestrator is None:
+        return not stop.is_set() and owner_is_current()
+    if orchestrator.shutdown_requested:
+        return False
+    if stop.is_set():  # a normal exit of the owner waits for the work
+        return not detached and orchestrator.active()
+    if not detached:
+        return owner_is_current() or orchestrator.active()
+    if orchestrator.lost:
+        return False
+    if owner_is_current():
+        return not orchestrator.idle_expired()
+    return orchestrator.active()  # runs go on; ready ones are reopened later
+
+
 def _listen(
     endpoint,
     book,
@@ -2084,6 +2122,8 @@ def _listen(
     *,
     stop=None,
     ready=None,
+    orchestrator=None,
+    detached=False,
 ):
     stop = threading.Event() if stop is None else stop
     with socket.socket(socket.AF_UNIX) as server:
@@ -2108,21 +2148,39 @@ def _listen(
             server.listen(8)
             server.settimeout(0.5)
             worker.start()
+            if orchestrator is not None:
+                orchestrator.start()
             if ready is not None:
                 ready.set()
-            while not stop.is_set() and owner_is_current():
+            waiting = False
+            while _serving(stop, owner_is_current, orchestrator, detached):
+                if stop.is_set() and not waiting:
+                    waiting = True
+                    print(
+                        "oc-box: Factory is working. Waiting for its runs; "
+                        "use 'oc-box stop' to interrupt them.",
+                        flush=True,
+                    )
                 try:
                     stream, _ = server.accept()
                 except TimeoutError:
                     continue
                 with stream, suppress(OSError, FactoryError):
-                    _answer(stream, book, book.workspace_id, owner_is_current)
+                    _answer(
+                        stream,
+                        book,
+                        book.workspace_id,
+                        owner_is_current,
+                        orchestrator,
+                    )
         finally:
             stop.set()
             with book.condition:
                 book.condition.notify_all()
             if worker.ident is not None:
                 worker.join()
+            if orchestrator is not None:
+                orchestrator.close()
             with suppress(FileNotFoundError):
                 if endpoint.lstat().st_ino == address_id:
                     endpoint.unlink()
@@ -2130,12 +2188,18 @@ def _listen(
         raise FactoryError("storage")
 
 
-def serve(box, path, data, *, stop=None, ready=None):
-    """Explicit foreground launch. Idle observation does not hold a native lease."""
+def serve(box, path, data, *, stop=None, ready=None, detached=False):
+    """Explicit launch. Idle observation does not hold a native lease.
+
+    ``detached`` is the terminal-less coordinator that ``factory_orch_daemon``
+    starts: its orchestrator runs go on after the owner's window closes.
+    """
     if __package__:
-        from . import native_preflight
+        from . import factory_orch, factory_orch_host, native_preflight
         from .factory_native import NativeError, NativeReview
     else:
+        import factory_orch
+        import factory_orch_host
         import native_preflight
         from factory_native import NativeError, NativeReview
 
@@ -2166,6 +2230,12 @@ def serve(box, path, data, *, stop=None, ready=None):
             workspace_id, state_root=box.state_root(), create=True
         )
         book = _RunBook(directory, workspace_id)
+        orchestrator = factory_orch.Orchestrator(
+            factory_orch_host.WorkspaceHost(box, path, data),
+            directory,
+            workspace_id,
+            book.generation,
+        )
         with native_preflight._termination():
             _listen(
                 address,
@@ -2175,4 +2245,6 @@ def serve(box, path, data, *, stop=None, ready=None):
                 owner_is_current,
                 stop=stop,
                 ready=ready,
+                orchestrator=orchestrator,
+                detached=detached,
             )
