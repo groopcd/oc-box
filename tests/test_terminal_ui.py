@@ -238,9 +238,30 @@ class FactoryUserInputTests(unittest.TestCase):
                 pieces = [content[i : i + 1] for i in range(len(content))]
                 self.assertFalse(self.acts(*pieces, gap=0.001))
 
-    def test_a_pause_ends_a_sequence_and_old_input_expires(self):
-        # Escape, then typing: the pause shows it began no sequence.
-        self.assertTrue(self.acts(b"\x1b", b"]", gap=2.0))
+    def test_only_idle_input_ends_a_sequence_and_old_input_expires(self):
+        user = terminal_ui._UserInput()
+        # A reply split across reads, however far apart the reads are.
+        user.feed(b"\x1b[12", 100.0)
+        user.feed(b";40R", 103.0)
+        self.assertFalse(user.recent(103.0))
+        # Escape, then typing: input seen idle shows it began no sequence.
+        user.feed(b"\x1b]", 104.0)
+        user.quiet(104.1)
+        user.quiet(104.5)  # not idle long enough yet
+        user.feed(b"a", 104.6)
+        self.assertFalse(user.recent(104.6))
+        user.quiet(105.0)
+        user.quiet(106.0)
+        user.feed(b"a", 106.1)
+        self.assertTrue(user.recent(106.1))
+        # After a menu, which discards input, nothing counts until it is idle.
+        user.spend()
+        user.feed(b"0R", 107.0)
+        self.assertFalse(user.recent(107.0))
+        user.quiet(108.0)
+        user.quiet(109.0)
+        user.feed(b"\r", 109.1)
+        self.assertTrue(user.recent(109.1))
         self.assertTrue(self.acts(b"\x1b]", b"\r"))  # no reply holds a return
         user = terminal_ui._UserInput()
         self.assertFalse(user.recent(100.0))
@@ -524,6 +545,68 @@ while len(sizes) < 2:
             restored = shown[shown.index(b"GOT abc") : shown.index(b"SIZE 23;")]
             for sequence in (b"?1003h", b"?1006h", b"?2004h", b"<u", b"?25l"):
                 self.assertIn(b"\x1b[" + sequence, restored)
+            self.assertEqual(process.wait(timeout=5), 0)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+    def test_a_reply_cut_off_while_the_relay_is_busy_is_not_typing(self):
+        # The guest asks for the cursor position many times, then reads nothing,
+        # so the relay blocks with half a reply read and the rest still queued.
+        driver = r"""
+import fcntl, os, sys, termios
+from oc_box import terminal_ui
+
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+def open_menu(session_id, terminal, *, deadline, cancelled):
+    terminal.write('OPENED', deadline=deadline)
+
+raise SystemExit(terminal_ui.run_tui(
+    [sys.executable, '-I', '-B', '-c', sys.argv[1]],
+    show_loading=False, factory_open=open_menu,
+))
+"""
+        queries = 20000
+        guest = rf"""
+import os, select, time, tty
+tty.setraw(0)
+os.write(1, b'\x1b[6n' * {queries} + b'ASKED;')
+time.sleep(2.5)
+while select.select([0], [], [], 1.5)[0]:
+    os.read(0, 4096)
+os.write(1, {FRAME!r} + b'SENT;')
+time.sleep(1.5)
+os.write(1, b'END;')
+"""
+        master, slave = pty.openpty()
+        for fd in (master, slave):
+            self.addCleanup(os.close, fd)
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", driver, guest],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        )
+        os.set_blocking(master, False)
+        output, replies, asked = bytearray(), b"", False
+        deadline = time.monotonic() + 20
+        try:
+            while b"END;" not in output and time.monotonic() < deadline:
+                writers = [master] if replies else []
+                readable, writable, _ = select.select([master], writers, [], 1)
+                if readable:
+                    output.extend(os.read(master, 8192))
+                if not asked and b"ASKED;" in output:
+                    replies, asked = b"\x1b[24;80R" * queries, True
+                if writable:
+                    replies = replies[os.write(master, replies) :]
+            self.assertIn(b"SENT;", output)
+            self.assertEqual(replies, b"")
+            self.assertNotIn(b"OPENED", output)
             self.assertEqual(process.wait(timeout=5), 0)
         finally:
             if process.poll() is None:

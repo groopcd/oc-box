@@ -283,16 +283,28 @@ class _UserInput:
         self._units = host_drop_input._Units()
         self._state = "text"
         self._params = ""
-        self._intermediate = self._paste = False
-        self._read = self._acted = -float("inf")
+        self._intermediate = self._paste = self._adrift = False
+        self._quiet_since = None
+        self._acted = -float("inf")
+
+    def quiet(self, now):
+        """Note that nothing was waiting to be read at ``now``.
+
+        A sequence arrives at once, so input that stayed idle ends an unfinished
+        one. Time between reads proves nothing: a relay busy writing leaves the
+        rest of a reply queued. What is unread stays queued, though, so two looks
+        that find nothing, with no read between them, mean nothing arrived.
+        """
+        if self._quiet_since is None:
+            self._quiet_since = now
+        elif now - self._quiet_since >= _FACTORY_SEQUENCE_SECONDS:
+            self._state = "text"
+            self._paste = self._adrift = False
 
     def feed(self, content, now):
-        # A sequence arrives at once, so what follows a pause starts afresh.
-        if now - self._read > _FACTORY_SEQUENCE_SECONDS:
-            self._state, self._paste = "text", False
-        self._read = now
+        self._quiet_since = None
         for code, _ in self._units.feed(content):
-            if code is not None and self._press(code):
+            if code is not None and self._press(code) and not self._adrift:
                 self._acted = now
 
     def recent(self, now):
@@ -301,6 +313,8 @@ class _UserInput:
     def spend(self):
         """One press or click opens one menu."""
         self._acted = -float("inf")
+        # The menu discarded input, so what comes next may start mid-reply.
+        self._adrift, self._quiet_since = True, None
 
     def _press(self, code):
         state = self._state
@@ -893,6 +907,8 @@ def run_tui(
             if repaint_due is not None:
                 wait = max(0, min(wait, repaint_due - now))
             ready, _, _ = select.select(readers, [], [], wait)
+            if user_input is not None and input_fd not in ready:
+                user_input.quiet(time.monotonic())
             if repaint_due is not None and time.monotonic() >= repaint_due:
                 repaint_due = None
                 resize()
