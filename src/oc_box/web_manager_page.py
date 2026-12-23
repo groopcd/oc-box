@@ -84,6 +84,7 @@ _FACTORY = b"""\
     <p data-orch-slots hidden></p>
   </header>
   <div class="studio-orch">
+    <button type="button" class="studio-orch-jump" data-orch-jump hidden></button>
     <nav class="studio-orch-card studio-orch-runs" aria-labelledby="studio-orch-runs-title">
       <p class="studio-orch-eyebrow">Factory</p>
       <h3 id="studio-orch-runs-title">Runs</h3>

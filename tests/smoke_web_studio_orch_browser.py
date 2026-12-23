@@ -300,6 +300,15 @@ with tempfile.TemporaryDirectory(
                     plan["prepare"] = [body["prepare"]]
                     run.view["result"]["checks"][0]["argv"] = body["check"]
                     fake._touch(run)
+                elif op == "answered":  # every question was answered elsewhere
+                    run = fake._runs[-1]
+                    del run.view["requests"][:]
+                    fake._touch(run)
+                elif op == "long_plan":
+                    run = fake._runs[-1]
+                    for task in run.view["plan"]["tasks"]:
+                        task["goal"] = "step\n" * 20
+                    fake._touch(run)
                 elif op == "scripts":  # right-to-left letters where code and paths show
                     run = fake._runs[-1]
                     word = body["word"]
@@ -320,7 +329,8 @@ with tempfile.TemporaryDirectory(
                     fake._touch(run)
                 elif op == "queue":  # several questions waiting, one command each
                     run = fake._runs[-1]
-                    del run.view["requests"][:]
+                    if not body.get("keep"):
+                        del run.view["requests"][:]
                     for number, command in enumerate(body["commands"], 1):
                         fake._request(
                             run, f"q{body['first'] + number}", "t2", "permission",
@@ -1212,6 +1222,97 @@ class Flow:
             ), place
         self.checked.append("arguments_keep_their_boundaries")
 
+    def requests_out_of_view_are_pointed_to(self):
+        expect = self.expect
+        notice = self.at("[data-orch-jump]")
+        cards = self.at("[data-orch-requests] section")
+        goal = self.at('[data-orch-goal] [name="goal"]')
+        to_end = """() => {
+          // Room below, so both cards can be scrolled right out of view.
+          document.querySelector(".studio-orch-main").style.paddingBottom = "1500px";
+          document.getElementById("studio-factory").scrollTop = 1400;
+          scrollTo(0, document.scrollingElement.scrollTop || 1400);
+        }"""
+        for number, size in enumerate(((1440, 700), (390, 700))):
+            self.page.set_viewport_size({"width": size[0], "height": size[1]})
+            self.scenario("mockup", "Add a workspace summary command")
+            expect(cards).to_have_count(2, timeout=10_000)
+            self.page.evaluate("() => scrollTo(0, 0)")
+            goal.evaluate("node => node.focus({preventScroll: true})")
+            self.page.evaluate(to_end)
+            expect(notice).to_have_text("\u2191 2 requests waiting", timeout=10_000)
+            self.studio("queue", commands=["ls"], first=80 + number, keep=True)
+            expect(notice).to_have_text("\u2191 3 requests waiting", timeout=10_000)
+            expect(notice).to_be_in_viewport()
+            expect(goal).to_be_focused()  # appearing takes no focus
+            self.shot(f"request-above-{size[0]}")
+            before = self.count()
+            notice.click()
+            heading = cards.first.get_by_role("heading")
+            expect(heading).to_be_focused()
+            expect(heading).to_be_in_viewport()
+            expect(notice).to_be_hidden()
+            self.page.keyboard.press("Enter")
+            once = cards.first.get_by_role("button", name="Allow once", exact=True)
+            expect(once).to_have_attribute("aria-disabled", "true")
+            self.nothing_sent(before)
+        # What the notice covers has not been read, and the rest still can be.
+        self.page.set_viewport_size({"width": 1440, "height": 800})
+        self.scenario("plan")
+        self.studio("queue", commands=["ls"], first=85, keep=True)
+        self.studio("long_plan")
+        expect(cards).to_have_count(1, timeout=10_000)
+        expect(self.at("[data-orch-plan-tasks]")).to_contain_text("step\nstep")
+        approve = self.button("Approve plan")
+        expect(approve).to_be_visible(timeout=10_000)
+        down = """async offset => {
+          const panel = document.getElementById("studio-factory");
+          const plan = document.querySelector("[data-orch-plan]");
+          const frame = () => new Promise(done => setTimeout(done, 150));
+          panel.scrollTop += plan.getBoundingClientRect().top - panel.getBoundingClientRect().top - offset;
+          await frame();
+          const below = () => plan.getBoundingClientRect().bottom > panel.getBoundingClientRect().bottom;
+          for (let step = 0; step < 100 && below(); step++) {
+            panel.scrollTop += 120;
+            await frame();
+          }
+        }"""
+        self.page.evaluate(
+            "document.querySelector('.studio-orch-main').style.paddingBottom = '900px'"
+        )
+        # With its top under the notice, a resize starts the reading over.
+        self.page.evaluate(
+            """() => {
+              const panel = document.getElementById("studio-factory");
+              const plan = document.querySelector("[data-orch-plan]");
+              panel.scrollTop += plan.getBoundingClientRect().top - panel.getBoundingClientRect().top - 4;
+            }"""
+        )
+        expect(notice).to_be_visible(timeout=10_000)
+        self.page.set_viewport_size({"width": 1440, "height": 780})
+        self.page.evaluate(down, 4)  # its top only ever shows under the notice
+        expect(notice).to_be_visible()
+        self.page.wait_for_timeout(1500)
+        expect(approve).to_have_attribute("aria-disabled", "true")
+        self.page.evaluate(down, 60)
+        expect(notice).to_be_visible()
+        expect(approve).to_have_attribute("aria-disabled", "false", timeout=10_000)
+        # The notice leaving disarms, in case a click was on its way to it.
+        approve.evaluate(
+            """node => {
+              window.__disarmed = 0;
+              new MutationObserver(() => {
+                if (node.getAttribute("aria-disabled") === "true") window.__disarmed++;
+              }).observe(node, {attributes: true});
+            }"""
+        )
+        self.studio("answered")
+        expect(notice).to_be_hidden(timeout=10_000)
+        expect(approve).to_have_attribute("aria-disabled", "false", timeout=10_000)
+        assert self.page.evaluate("window.__disarmed") > 0
+        self.page.set_viewport_size({"width": 1600, "height": 900})
+        self.checked.append("requests_out_of_view_are_pointed_to")
+
     def agents_messages_and_run_controls(self):
         expect = self.expect
         self.scenario("mockup", "Add a workspace summary command")
@@ -1452,6 +1553,13 @@ class Flow:
         # Nothing can pause or stop a write into the checkout.
         expect(self.button("Pause")).to_be_hidden()
         expect(self.button("Stop run")).to_be_hidden()
+        # What was said about applying goes once the run is applied.
+        feedback = self.at("[data-orch-feedback]")
+        expect(feedback).to_have_text("Applying to your checkout.")
+        self.page.wait_for_timeout(1500)
+        expect(feedback).to_have_text("Applying to your checkout.")
+        self.studio("advance")
+        expect(feedback).to_have_text("", timeout=10_000)
         self.checked.append("flags_findings_diff_output_apply")
 
     def failed(self):
@@ -1728,6 +1836,7 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                     flow.right_to_left_letters_stay_in_order,
                     flow.lost_details_and_closed_window,
                     flow.arguments_keep_their_boundaries,
+                    flow.requests_out_of_view_are_pointed_to,
                     flow.agents_messages_and_run_controls,
                     flow.start,
                     flow.plan,

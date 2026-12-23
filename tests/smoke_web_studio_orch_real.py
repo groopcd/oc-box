@@ -282,6 +282,7 @@ class Flow:
         expect(apply).to_be_enabled(timeout=10_000)
         self.allow(apply)
         self.state("Applied", 120)
+        expect(self.at("[data-orch-feedback]")).to_have_text("", timeout=10_000)
         after = self.studio("checkout")
         assert {"greet.py", "test_greet.py"} <= set(after["files"]), after
         assert after["head"] == before["head"], after
