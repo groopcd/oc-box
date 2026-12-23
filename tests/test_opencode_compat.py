@@ -255,7 +255,10 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
             fileobj=io.BytesIO(box.config_archive(self.data)), mode="r:gz"
         ) as archive:
             names = archive.getnames()
-            self.assertNotIn("service.json", names)
+            # Only oc-box's own setting; nothing from the host service file.
+            self.assertEqual(
+                json.load(archive.extractfile("service.json")), {"disabled": True}
+            )
             self.assertIn("cli.json", names)
             self.assertIn("plugins/oc-box-build-permissions/index.js", names)
             config = json.load(archive.extractfile("opencode.json"))
@@ -291,10 +294,12 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
         )
         (config / "node_modules").mkdir()
         (config / "node_modules/cached").touch()
-        lock = json.dumps({
-            "lockfileVersion": 3,
-            "packages": {"node_modules/@opencode/plugin": {"version": "2.2.6"}},
-        })
+        lock = json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {"node_modules/@opencode/plugin": {"version": "2.2.6"}},
+            }
+        )
         (config / "package-lock.json").write_text(lock)
         (config / "node_modules/.package-lock.json").write_text(lock)
         sdk = config / "node_modules/@opencode/plugin"

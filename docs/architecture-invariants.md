@@ -282,6 +282,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
   native imports; CLI conflict success is not proof of synchronization.
+- **No in-container background service (V2):** only `serve --service` resumes
+  claimed sessions, and it cannot see that another server on the same database
+  is still running them. The copied config sets `disabled: true` in
+  `service.json`, merged into a standalone workspace's own settings. Never copy
+  host `service*.json`, start that service from oc-box code, or register a
+  private oc-box server as it (a native `service stop`/`restart` would then kill
+  the window). Explicit native `service start`/`restart` is not prevented.
 - **`workspace_service.py`**: Foreground V2 owner, same-user runtime-socket
   client leases, and host-loopback HTTP/WebSocket relay. Control credentials
   remain ephemeral memory only; no published container/LAN ports or shared host
@@ -333,6 +340,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   never add a weaker fallback. The project, the workspace home (except listed
   toolchain folders), added volumes and private system files are hidden, and
   only the agent's folder is writable.
+  - Never grant a tree that holds `/etc`, `/opt` or `/usr/local`. A mask is
+    dropped when its file is replaced from outside, so only files public at
+    launch get a rule, each checked on the descriptor the rule is made from.
+  - Walks of system folders skip what changes under them and never refuse for it:
+    builds and tests create and delete files there, and rules decide what can be
+    read. Masks over private files are only a second layer.
+  - The forwarder runs under a higher process limit than the command, and
+    OpenCode's commands under a lower one than its server, so neither can be
+    starved of threads. Losing a thread or a connection must not stop a listener.
   - The private copy holds only what is reachable from the pinned commit. Do not
     use a local clone: it copies staged and stashed content.
   - The only ways out are coordinator sockets. The relay holds the model key,
@@ -363,8 +379,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     (a new one cannot be mounted), so `ps`, `pkill` and `psutil` fail inside.
   - `stop` may come from another thread: every launch takes the same lock, and a
     command it kills makes its operation raise instead of returning a result.
-  - `project_config=False` is for reviewers. OpenCode still adds a nested
-    `AGENTS.md` near files it reads, so their checkout must stay at the base.
+  - `project_config=False` is for reviewers. Their server starts with empty
+    home, configuration, data, cache and virtual environment folders. OpenCode
+    still adds a nested `AGENTS.md` near files it reads, so their checkout must
+    stay at the base.
   - A variant of a key-based model may only select options; never copy its
     headers or connection settings into the sandbox.
   - Change permissions in agent folders only through descriptors that pin a

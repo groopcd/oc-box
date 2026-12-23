@@ -8,13 +8,13 @@ inside the sandbox. One owner per ``Agent``; it is not thread-safe.
 import base64
 import contextlib
 import copy
+import errno
 import http.client
 import json
 import os
 import re
 import secrets
 import select
-import shutil
 import signal
 import socket
 import stat
@@ -50,8 +50,13 @@ _CHANGES_LIMIT = 4 * 1024 * 1024
 _TAG_LIMIT = 5000
 # Settings that keep an agent inside its sandbox; extras may not replace them.
 _OWN_CONFIG = frozenset({"update", "model", "providers"})
-_OWN_ENV = frozenset({"HOME", "PATH", "TMPDIR", "VIRTUAL_ENV"})
+_OWN_ENV = frozenset({"HOME", "PATH", "TMPDIR", "VIRTUAL_ENV", "BASH_ENV"})
 _OWN_ENV_PREFIXES = ("XDG_", "OPENCODE_")
+# Of a launch's processes and threads, those kept for OpenCode itself. It aborts
+# when it cannot start a thread, so its commands must not be able to use them all.
+_SERVER_THREADS = 256
+# What a reviewer's server must not take over from an earlier command.
+_SETUP_FOLDERS = ("home", "config", "data", "cache", "state", "tmp", "setup")
 # For the coordinator's own steps inside the sandbox: nothing from the agent's
 # home, toolchains or virtual environment may stand in for a system tool.
 _STEP_ENV = {
@@ -424,7 +429,10 @@ def _extras(config, env, forward):
             and os.path.isabs(path)
         ):
             raise AgentError("extra")
-    if config.keys() & _OWN_CONFIG:
+    agents = config.get("agents", {})
+    if config.keys() & _OWN_CONFIG or not (
+        isinstance(agents, dict) and isinstance(agents.get("title", {}), dict)
+    ):
         raise AgentError("extra")
     return copy.deepcopy(config), env, forward
 
@@ -455,19 +463,61 @@ def _unlock(name, parent=None):
 
 
 def _remove_tree(path):
-    """Delete an agent folder once nothing from the agent is running."""
+    """Delete an agent folder once nothing from the agent is running.
+
+    Folders are moved up into the first one and emptied there, so no depth of
+    nesting takes more descriptors, recursion or path length. Every step works
+    from a descriptor of a real folder and follows no link.
+    """
     if not os.path.lexists(path):
         return
     try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            os.unlink(path)
+            return
         _unlock(path)
-        # Both walks go by directory descriptor and never follow links.
-        for _, names, _, parent in os.fwalk(path):
-            for name in names:
-                with contextlib.suppress(OSError):
-                    _unlock(name, parent)
-        shutil.rmtree(path)
-    except (OSError, RecursionError):
+        top = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            pending = _clear(top, top)
+            while pending:
+                name = pending.pop()
+                try:
+                    folder = os.open(
+                        name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=top,
+                    )
+                except OSError as error:
+                    if error.errno not in (errno.ENOTDIR, errno.ELOOP):
+                        raise
+                    os.unlink(name, dir_fd=top)  # no longer a folder
+                    continue
+                try:
+                    pending += _clear(folder, top)
+                finally:
+                    os.close(folder)
+                os.rmdir(name, dir_fd=top)
+        finally:
+            os.close(top)
+        os.rmdir(path)
+    except OSError:
         raise AgentError("remove") from None
+
+
+def _clear(folder, top):
+    """Delete the files in ``folder``; move its folders into ``top`` and name them."""
+    with os.scandir(folder) as entries:
+        entries = list(entries)
+    moved = []
+    for entry in entries:
+        if entry.is_dir(follow_symlinks=False):
+            _unlock(entry.name, folder)  # moving a folder needs write permission
+            name = "removing-" + secrets.token_hex(12)
+            os.rename(entry.name, name, src_dir_fd=folder, dst_dir_fd=top)
+            moved.append(name)
+        else:
+            os.unlink(entry.name, dir_fd=folder)
+    return moved
 
 
 class Agent:
@@ -480,7 +530,10 @@ class Agent:
     With ``project_config=False`` OpenCode loads no configuration, instructions,
     skills, plugins or MCP servers from the checkout, except that it still adds a
     nested ``AGENTS.md`` when it reads a file beside or below it. Keep content
-    nobody reviewed out of such a checkout.
+    nobody reviewed out of such a checkout. ``start`` then also empties the home,
+    configuration, data, cache, temporary and virtual environment folders, so
+    nothing ``prepare`` or ``run_step`` left there is loaded or run; what they
+    changed in the checkout itself stays.
 
     ``stop`` and ``cancel`` may be called from another thread.
     """
@@ -886,12 +939,14 @@ class Agent:
             provider = self._copilot_provider(route)
         else:
             provider = self._api_provider(route)
+        agents = dict(self._config_extra.get("agents", {}))
+        # Titles would otherwise ask for a cheaper catalog model.
+        agents["title"] = {**agents.get("title", {}), "model": name}
         return {
             **self._config_extra,
             "update": "disable",
             "model": name,
-            # Titles would otherwise ask for a cheaper catalog model.
-            "agents": {"title": {"model": name}},
+            "agents": agents,
             "providers": {route.provider: provider},
         }
 
@@ -940,9 +995,13 @@ class Agent:
         """Start this agent's private, unmodified OpenCode server."""
         self._require("ready")
         stops = self._stops
+        if not self.project_config and self._steps:
+            raise AgentError("state")  # before anything that would stop them
         try:
             with self._launching:
                 self._check_stopped(stops)
+                if not self.project_config:
+                    self._forget_setup()
                 output = self._launch_server()
             self._await_server(output, time.monotonic() + timeout)
             with self._launching:
@@ -957,6 +1016,28 @@ class Agent:
                 raise AgentError("stopped") from None
             raise
 
+    def _forget_setup(self):
+        """Empty every folder a server loads or runs things from."""
+        if self._steps:  # a command still running could put them back
+            raise AgentError("state")
+        for name in _SETUP_FOLDERS:
+            path = os.path.join(self.box, name)
+            _remove_tree(path)
+            os.mkdir(path, 0o700)
+        _remove_tree(self.venv)  # its programs would come first on PATH
+
+    def _command_limits(self):
+        """A file that gives every command of the agent a lower process limit.
+
+        OpenCode runs commands with ``bash -c``, which reads ``BASH_ENV`` first.
+        """
+        path = os.path.join(self.box, "command-limits.sh")
+        _remove_tree(path)  # the agent can write here, so it could be a link
+        with open(path, "x") as handle:
+            limit = factory_sandbox.PROCESS_LIMIT - _SERVER_THREADS
+            handle.write(f"ulimit -u {limit} 2>/dev/null\n")
+        return path
+
     def _launch_server(self):
         """Start the relay and the server; return a descriptor of its output."""
         model = os.path.join(self._ctl, "model.sock")
@@ -967,6 +1048,7 @@ class Agent:
             budgets=(self.budget, self.run_budget),
         )
         env = {**self.environment(), **self._env_extra}
+        env["BASH_ENV"] = self._command_limits()
         env["OPENCODE_PASSWORD"] = self._password
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
         self.state = "running"

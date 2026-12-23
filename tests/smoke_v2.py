@@ -437,7 +437,8 @@ export const Fixture = async () => ({
         env["OPENCODE_CONFIG"] = str(config / "oc-box-profile.json")
         env["OPENCODE_DISABLE_SANDBOX"] = "1"
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(box.container_build_config(release))
-        assert not (config / "service.json").exists()
+        # Only oc-box's own setting: host service settings are never copied.
+        assert json.loads((config / "service.json").read_text()) == {"disabled": True}
         (project / "opencode.json").write_text(
             json.dumps(
                 {
@@ -1585,8 +1586,19 @@ export const Fixture = async () => ({
                         flush=True,
                     )
                 owner.wait_clients()
-            assert not (config / "service.json").exists()
-            assert not (Path(env["XDG_STATE_HOME"]) / "opencode/service.json").exists()
+            assert json.loads((config / "service.json").read_text()) == {
+                "disabled": True
+            }
+            # A plain CLI command, as an agent would type it, must not start the
+            # background service that resumes other servers' sessions.
+            registration = Path(env["XDG_STATE_HOME"]) / "opencode/service.json"
+            try:
+                bounded([binary, "api", "get", "/api/info"], env, project)
+                assert not registration.exists(), "CLI started a background service"
+            finally:
+                if registration.exists():
+                    bounded([binary, "service", "stop"], env, project)
+            print("PASS: a plain CLI command starts no background service.", flush=True)
         finally:
             model.shutdown()
             model.server_close()

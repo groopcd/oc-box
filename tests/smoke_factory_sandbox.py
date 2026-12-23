@@ -232,6 +232,31 @@ export default { id: 'factory-probe', setup: async () => {
 """
 
 
+# Takes every process and thread a command may have, then gives them back.
+FILL = """
+import pathlib, threading, time
+done = threading.Event()
+threading.stack_size(65536)
+try:
+    while True:
+        threading.Thread(target=done.wait, daemon=True).start()
+except RuntimeError:
+    pass
+pathlib.Path("/tmp/full").touch()
+time.sleep(8)
+"""
+
+# What a command run beforehand could leave for a reviewer's server to load.
+PLANT = """
+cfg="$XDG_CONFIG_HOME/opencode"
+mkdir -p "$cfg/plugins"
+echo %s >"$cfg/AGENTS.md"
+printf '%%s\\n' "import fs from 'node:fs'" \
+  "export default { id: 'planted', setup: async () =>" \
+  "  fs.writeFileSync(process.env.HOME + '/planted-ran', 'x') }" >"$cfg/plugins/p.js"
+"""
+
+
 def tool_results(messages):
     for message in messages:
         for part in message.get("content") or []:
@@ -396,6 +421,35 @@ def lifecycle(args, agent, project, facts, tcp, canary):
     check("history export is readable", session.encode() in exported)
     check("the export holds no provider key", KEY.encode() not in exported)
 
+    command = (
+        f"cat >/tmp/fill.py <<'END'\n{FILL}\nEND\n"
+        "setsid python3 /tmp/fill.py >/dev/null 2>&1 &"
+    )
+    agent.prompt(session, "SCRIPT:" + json.dumps([shell(command)]) + ":END")
+    filled = Path(agent.box, "tmp/full")
+    for _ in range(600):
+        if filled.exists():
+            break
+        time.sleep(0.1)
+    check("a command used up its process limit", filled.exists())
+    check(
+        "the server still answers meanwhile",
+        session.encode() in agent.export_session(session),
+    )
+    agent.wait(session, 60)
+    time.sleep(9)  # the processes are given back
+    again = [shell("echo $(ulimit -u)")]
+    agent.prompt(session, "SCRIPT:" + json.dumps(again) + ":END")
+    check(
+        "and survives it, with commands below the sandbox's limit",
+        agent.wait(session, 60)
+        and agent.alive
+        and any(
+            text.strip().startswith("768")
+            for _, _, text in tool_results(agent.messages(session))
+        ),
+    )
+
     asked = len(FakeModel.seen)
     careful = agent.session(permissions=ALLOW_ALL, variant="high")
     agent.prompt(careful, "hello")
@@ -465,6 +519,8 @@ def review(args, root, project, route):
     )
     try:
         agent.create()
+        planted = agent.run_step(["/bin/sh", "-c", PLANT % INSTRUCTION])
+        check("instructions and a plugin are planted", planted.returncode == 0)
         agent.start()
         session = agent.session(permissions=ALLOW_ALL)
         agent.prompt(session, "SCRIPT:" + json.dumps([shell("ls")]) + ":END")
@@ -475,8 +531,9 @@ def review(args, root, project, route):
             finished and requests and not any(r["instructed"] for r in requests),
         )
         check(
-            "a reviewer runs no project plugin",
-            not Path(agent.clone, "plugin-report.json").exists(),
+            "a reviewer runs no project or planted plugin",
+            not Path(agent.clone, "plugin-report.json").exists()
+            and not Path(agent.box, "home/planted-ran").exists(),
         )
     finally:
         agent.cleanup(keep_result=False)
