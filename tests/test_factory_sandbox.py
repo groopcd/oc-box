@@ -460,7 +460,8 @@ def namespaces():
 
 project, secret, pid = spec["project"], spec["secret"], spec["pid"]
 attempt("read_project", lambda: read(project + "/.env"))
-attempt("list_project", lambda: os.listdir(project)[0])
+# The hidden checkout may be an empty folder; seeing any entry would be a leak.
+attempt("list_project", lambda: os.listdir(project) or os.stat(project + "/.env"))
 attempt("write_project", lambda: write(project + "/.env"))
 attempt("chmod_project", lambda: os.chmod(project + "/.env", 0o777))
 attempt("read_home", lambda: read(secret))
@@ -961,6 +962,51 @@ class KernelSandboxTests(unittest.TestCase):
         # /proc still numbers processes as outside: tools that look up their own
         # or a child's ID there (ps, pkill, psutil) do not work in the sandbox.
         self.assertEqual(output.decode().split(), ["143", "-15", "unknown", "False"])
+
+    def test_links_into_the_checkout_find_nothing_there(self):
+        (self.project / "sub").mkdir()
+        for name in ("app.py", "sub/data"):
+            (self.project / name).write_text("SYNTHETIC-ORIGINAL")
+        for name, target in (
+            ("to_file", self.project / "app.py"),
+            ("to_sub", self.project / "sub"),
+            ("to_root", self.project),
+        ):
+            (self.agent_dir / name).symlink_to(target)
+        script = (
+            "import json, os\n"
+            "def attempt(call):\n"
+            "    try: return call()\n"
+            "    except OSError as error: return type(error).__name__\n"
+            "def walk():  # what test collectors do with every entry\n"
+            "    return sorted(e.name for e in os.scandir('.')"
+            " if e.is_symlink() and not e.is_file())\n"
+            "print(json.dumps({\n"
+            "    'walk': attempt(walk),\n"
+            "    'file': attempt(lambda: open('to_file').read()),\n"
+            "    'sub': attempt(lambda: open('to_sub/data').read()),\n"
+            "    'root': attempt(lambda: os.listdir('to_root')),\n"
+            "    'write': attempt(lambda: open('to_root/new', 'w').close()),\n"
+            "}))\n"
+        )
+        process = self.launch(self.spec(["/usr/bin/python3", "-I", "-c", script]))
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        self.assertNotIn(b"SYNTHETIC-ORIGINAL", output)
+        seen = json.loads(output)
+        self.assertEqual(seen["walk"], ["to_file", "to_root", "to_sub"])
+        self.assertEqual(
+            (seen["file"], seen["sub"]), ("FileNotFoundError", "FileNotFoundError")
+        )
+        # Outside the home the hidden checkout is an empty folder, inside it is gone.
+        hidden = [] if not sandbox.inside(str(self.project), HOME) else None
+        self.assertEqual(seen["root"], "FileNotFoundError" if hidden is None else [])
+        self.assertIsNotNone(seen["write"])
+        self.assertEqual(
+            sorted(os.listdir(self.project)),
+            [".env", "app.py", "sub"],
+            "nothing was added",
+        )
 
     def test_private_files_arriving_during_a_run_stay_unreadable(self):
         folders = []

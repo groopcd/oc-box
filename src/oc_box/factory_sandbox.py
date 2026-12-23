@@ -586,6 +586,7 @@ def _mask(path, is_dir, flags, required):
 
 
 def _build_mounts(agent_dir, project, home, toolchains, masked):
+    """Arrange what the sandbox sees; return the empty folders it may list."""
     _mount(None, "/", None, _MS_REC | _MS_PRIVATE)
     _mount(agent_dir, agent_dir, None, _MS_BIND | _MS_REC)
     _set_read_only("/")
@@ -606,8 +607,12 @@ def _build_mounts(agent_dir, project, home, toolchains, masked):
             _mount(f"/proc/self/fd/{scratch_fd}", target, None, _MS_BIND)
     for path, is_dir, required in masked:
         _mask(path, is_dir, flags, required)
+    empty = []
     if os.path.lexists(project):
-        _mount("tmpfs", project, "tmpfs", flags | _MS_RDONLY, "mode=000,size=4k")
+        # Empty and listable: a link into the checkout finds nothing there, rather
+        # than failing with "permission denied" and stopping tools that follow it.
+        _mount("tmpfs", project, "tmpfs", flags | _MS_RDONLY, "mode=755,size=4k")
+        empty.append(project)
     _mount("tmpfs", home, "tmpfs", flags, "mode=755,size=1m")
     for path, descriptor in tools:
         os.makedirs(path, exist_ok=True)
@@ -621,6 +626,7 @@ def _build_mounts(agent_dir, project, home, toolchains, masked):
     os.close(scratch_fd)
     if os.path.exists(project) and os.listdir(project):
         raise Refused("mounts")
+    return empty
 
 
 def _new_namespaces(gid):
@@ -1009,7 +1015,7 @@ def enter(spec, report_fd):
         resource.setrlimit(resource.RLIMIT_NPROC, (limit, limit))
         command_limit = max(limit - spare, limit // 2)
     with _step("mounts"):
-        _build_mounts(agent_dir, project, home, toolchains, masked)
+        empty = _build_mounts(agent_dir, project, home, toolchains, masked)
     with _step("network"):
         _loopback_up()
     with _step("setup"):
@@ -1035,6 +1041,7 @@ def enter(spec, report_fd):
         _apply_landlock(
             itertools.chain(
                 landlock_rules(agent_dir, toolchains),
+                [(path, READ_DIR) for path in empty],
                 system_file_rules((RUNTIME_DIR, project, home)),
             )
         )
