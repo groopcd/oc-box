@@ -10,6 +10,8 @@ updates are distinct; read its source and scope qualifications.
   investigation, recovery design and follow-up observations.
 - [Native 2.3 recovery preparation for stable 1.6](native-2.3-recovery.md):
   historical scope and original validation requirements, not a new host pass.
+- [Factory inside OpenCode](factory-native-ui.md): a prototype of the native
+  screens, the container-to-host channel, its security and the build plan.
 - [Host-owned terminal input](trusted-terminal-input.md): possible clipboard
   and click authorization outside a raw PTY input stream.
 - [Browser workspace runtime](web-runtime.md): workspace layouts,
