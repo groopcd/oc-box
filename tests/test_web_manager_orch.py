@@ -1,11 +1,15 @@
 import json
+import random
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from oc_box import factory_client, factory_orch_daemon, web_manager_orch
+from oc_box import factory_client, factory_orch_daemon, factory_terminal_orch
+from oc_box import web_manager_orch
 from oc_box import factory_orch_protocol as protocol
 from oc_box import web_studio_attach as attach
 from fake_orchestrator import WORKSPACE, FakeOrchestrator
@@ -22,6 +26,66 @@ START = {
     "builder_model": "example-a/sol",
     "reviewer_model": "example-b/sonnet#high",
 }
+
+
+@unittest.skipUnless(
+    shutil.which("node") and shutil.which("bash"), "Node.js and bash are required"
+)
+class StudioCommandTextTests(unittest.TestCase):
+    def shown(self, commands):
+        module = Path(web_manager_orch.__file__).with_name(
+            "web_manager_orch_panels.mjs"
+        )
+        script = (
+            "const [module, commands] = process.argv.slice(1);"
+            "const {commandText} = await import(module);"
+            "console.log(JSON.stringify(JSON.parse(commands).map(commandText)));"
+        )
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script]
+            + [module.as_uri(), json.dumps(commands)],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+        return json.loads(result.stdout)
+
+    def test_commands_keep_their_argument_boundaries(self):
+        commands = [
+            ["pytest", "-k", "not slow"],
+            ["pytest", "-k", "not", "slow"],
+            ["sh", "-c", "echo 'a b'"],
+            ["sh", "-c", "'$x' \"y\""],
+            ["py", "-c", "print('\\u3164')"],
+            ["a", "", "it's\\"],
+        ]
+        alphabet = "ab -'\"$`\\;|&<>(){}[]*?~#!=%^\u00e9"
+        pick = random.Random(1).choices
+        commands += [
+            ["tool"] + ["".join(pick(alphabet, k=n % 7)) for n in range(i, i + 4)]
+            for i in range(200)
+        ]
+        shown = self.shown(commands + [["A=b", "c=d"]])
+        assigned = shown.pop()
+        self.assertEqual(assigned, "'A=b' c=d")  # not an assignment
+        self.assertEqual(
+            shown, [factory_terminal_orch.command_text(argv) for argv in commands]
+        )
+        # bash, running each line, gets the same program and arguments.
+        script = (
+            "command_not_found_handle() { printf '%s\\0' \"$@\" $'\\1'; }\n"
+            "PATH=/nonexistent\n" + "\n".join(shown + [assigned])
+        )
+        read = subprocess.run(
+            [shutil.which("bash"), "--norc", "-c", script],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        ).stdout.decode()
+        self.assertEqual(
+            [part.split("\0")[:-1] for part in read.split("\1\0")[:-1]],
+            commands + [["A=b", "c=d"]],
+        )
 
 
 class StudioOrchestratorTests(unittest.TestCase):

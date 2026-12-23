@@ -55,6 +55,18 @@ const bytes = value => encoder.encode(value).byteLength;
 const tidy = value => value.replace(/\r\n?/gu, "\n").replace(/\t/gu, "    ");
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
+const BARE_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/u;
+// Inside double quotes a backslash only escapes these, so others stay as they are.
+const ESCAPED = /["$`]|\\(?=[\\"$`]|$)/gu;
+
+// One shell command line that bash reads back as exactly these arguments, quoted
+// as command_text does in the terminal views.
+export const commandText = argv => argv.map((arg, index) => {
+  // Unquoted, a first word with "=" would be read as an assignment.
+  if (BARE_WORD.test(arg) && (index > 0 || !arg.includes("="))) return arg;
+  return arg.includes("'") ? `"${arg.replace(ESCAPED, "\\$&")}"` : `'${arg}'`;
+}).join(" ");
+
 export function mountOrchestrator({ document, panel, tab, runLive, alive, listenerOptions }) {
   const win = document.defaultView;
   const find = name => panel.querySelector(`[data-orch-${name}]`);
@@ -721,10 +733,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     list(ui["plan-checks"], plan.checks.length ? plan.checks : [null], check => {
       const item = element("li");
       if (!check) item.textContent = "No checks: the result will not be tested.";
-      else item.append(element("strong", check.name), element("code", check.argv.join(" ")));
+      else item.append(element("strong", check.name), element("code", commandText(check.argv)));
       return item;
     });
-    list(ui["plan-prepare"], plan.prepare.map(argv => argv.join(" ")), command => {
+    list(ui["plan-prepare"], plan.prepare.map(commandText), command => {
       const item = element("li");
       item.append("Installs dependencies first, from package registries only: ", element("code", command));
       return item;
@@ -1063,7 +1075,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       // A large view drops these; the plan holds the same commands.
       const command = check.argv.length ? check.argv :
         current.plan?.checks.find(planned => planned.name === check.name)?.argv ?? [];
-      setText(argv, command.join(" "));
+      setText(argv, commandText(command));
       setText(baseline, BASELINES[check.baseline] ?? "");
       output.hidden = result.details_lost === true;
       output.disabled = !ready() || ["waiting", "running"].includes(check.state);

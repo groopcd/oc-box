@@ -2902,7 +2902,8 @@ details.studio-orch-card {
 #studio-factory .studio-orch .studio-orch-request pre,
 #studio-factory .studio-orch .studio-orch-patterns code,
 #studio-factory .studio-orch .studio-orch-asked,
-#studio-factory .studio-orch [data-orch-plan-details] :is(p, code) {
+#studio-factory .studio-orch [data-orch-plan-details] :is(p, code),
+#studio-factory .studio-orch [data-orch-checks] code {
   white-space: break-spaces;
 }
 
