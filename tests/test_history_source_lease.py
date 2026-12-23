@@ -1844,6 +1844,40 @@ class Database24Tests(unittest.TestCase):
                 ):
                     self.check("2.4.5", preflight=True)
 
+    def test_only_the_named_config_project_is_admitted_beside_the_workspace(self):
+        config = self.project.parent / "config-project"
+        config.mkdir()
+        row = (
+            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+            "VALUES (?, ?, 1, 1, '[]')"
+        )
+        self.create()
+        self.update("ALTER TABLE session_v2 ADD COLUMN directory TEXT")
+        self.update("ALTER TABLE session_v2 ADD COLUMN revert TEXT")
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(row, ("configdir", str(config)))
+
+        def check(**options):
+            return bridge.history_source_database(
+                self.guards,
+                self.database,
+                version="2.6.7",
+                project=str(self.project),
+                preflight=True,
+                **options,
+            )
+
+        # Recovery reads name no config project and keep refusing it.
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+            check()
+        capture = Mock()
+        self.assertIsNone(check(purge_inventory=capture, config_project=str(config)))
+        capture.assert_called_once()
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(row, ("foreign", "/synthetic/other"))
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+            check(purge_inventory=Mock(), config_project=str(config))
+
     def test_push_state_and_project_state_enforced_uniformly_across_2x_and_purge(self):
         for release in ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0"):
             for purge_mode in (False, True):

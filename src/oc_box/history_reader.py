@@ -1090,11 +1090,11 @@ def _check_2x_capability_tables(connection):
     return names
 
 
-def _history_source_2x_refusal(connection, project):
+def _history_source_2x_refusal(connection, *projects):
     """Return a lease-only refusal category using the stdin-supplied guards."""
     return _startup_state_refusal(
         connection,
-        (project,),
+        projects,
         capability_tables=True,
     )
 

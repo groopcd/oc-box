@@ -1500,6 +1500,7 @@ def history_source_database(
     preflight=False,
     purge_inventory=None,
     project=None,
+    config_project=None,
 ):
     """Read execution metadata only; never initialize, migrate or edit a store.
 
@@ -1589,7 +1590,9 @@ def history_source_database(
                 require_transcript_columns=purge_inventory is not None,
                 serial_store_check=(
                     lambda snapshot: guards["_history_source_2x_refusal"](
-                        snapshot, project
+                        snapshot,
+                        project,
+                        *((config_project,) if config_project else ()),
                     )
                 )
                 if exact
@@ -1898,6 +1901,12 @@ def history_source_lease(binary, *, purge_read=False):
             }
             if purge_read:
                 database_options["purge_inventory"] = capture_inventory
+                # OpenCode registers the workspace's own config folder as a
+                # project. No conversation may live there; the inventory checks
+                # every session against the workspace project.
+                database_options["config_project"] = (
+                    settings["home"] + "/.config/opencode"
+                )
         except guards["Refusal"] as error:
             raise HistorySourceError(error.category) from None
         except OSError:
