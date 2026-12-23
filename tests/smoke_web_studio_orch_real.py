@@ -81,6 +81,32 @@ class Flow:
         root = self.panel if within is None else within
         return root.get_by_role("button", name=name, exact=True)
 
+    def read(self, box):
+        """Scroll through a card the way a reader would, so all of it is seen."""
+        box.evaluate(
+            """async node => {
+              const frame = () => new Promise(done => requestAnimationFrame(() => setTimeout(done, 30)));
+              const panel = document.getElementById("studio-factory");
+              const below = () => node.getBoundingClientRect().bottom >
+                Math.min(innerHeight, panel.getBoundingClientRect().bottom);
+              node.scrollIntoView({block: "start"});
+              await frame();
+              for (let step = 0; step < 400 && below(); step++) {
+                panel.scrollTop += 120;
+                await frame();
+              }
+            }"""
+        )
+
+    def allow(self, control):
+        """Use a control once it has been still long enough to be armed."""
+        control.scroll_into_view_if_needed()
+        self.page.wait_for_timeout(200)  # for the view to notice any movement
+        self.expect(control).to_have_attribute("aria-disabled", "false", timeout=10_000)
+        # A plain mouse click: Playwright's would scroll first, which disarms.
+        box = control.bounding_box()
+        self.page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+
     def field(self, name):
         return self.at(f'[data-orch-goal] [name="{name}"]')
 
@@ -136,7 +162,7 @@ class Flow:
         expect = self.expect
         connection = self.at("[data-orch-connection]")
         expect(connection).to_have_text("Not running", timeout=15_000)
-        self.button("Start Factory").click()
+        self.allow(self.button("Start Factory"))
         expect(connection).to_have_text("● Connected", timeout=60_000)
         options = self.field("model").locator("option")
         self.page.wait_for_timeout(3000)
@@ -157,7 +183,8 @@ class Flow:
         self.expect(self.at("[data-orch-plan-tasks] > li")).to_have_count(2)
         self.expect(self.at("[data-orch-plan-checks]")).to_contain_text("Unit tests")
         self.shot("plan")
-        approve.click()
+        self.read(self.at("[data-orch-plan]"))
+        self.allow(approve)
         self.checked.append("approved_the_plan")
 
     def answers(self):
@@ -182,7 +209,8 @@ class Flow:
                 )
                 self.button("Send message").click()
                 expect(self.at("[data-orch-feedback]")).to_have_text("Message sent.")
-                self.button("Allow for this run", card).click()
+                self.read(card)
+                self.allow(self.button("Allow for this run", card))
             elif subject == "rm -rf build":
                 self.button("Reply…", card).click()
                 card.get_by_role("textbox", name="Reply to the agent").fill(
@@ -190,7 +218,8 @@ class Flow:
                 )
                 self.button("Send reply and deny", card).click()
             else:
-                self.button("Allow once", card).click()
+                self.read(card)
+                self.allow(self.button("Allow once", card))
             expect(card).to_have_count(0, timeout=30_000)
             answered.add(ident)
             self.asked.append((subject, title))
@@ -245,11 +274,12 @@ class Flow:
         expect = self.expect
         before = self.studio("checkout")
         assert "greet.py" not in before["files"], before
+        self.read(self.at("[data-orch-results]"))
         for box in self.at("[data-orch-apply] input[type=checkbox]:visible").all():
-            box.check()
+            self.allow(box)
         apply = self.button("Apply to my checkout")
         expect(apply).to_be_enabled(timeout=10_000)
-        apply.click()
+        self.allow(apply)
         self.state("Applied", 120)
         after = self.studio("checkout")
         assert {"greet.py", "test_greet.py"} <= set(after["files"]), after
@@ -274,15 +304,16 @@ class Flow:
         self.page.wait_for_timeout(2500)
         assert self.studio("coordinators")["count"] == 0  # listing started none
         self.shot("saved")
-        self.button("Start Factory").click()
+        self.allow(self.button("Start Factory"))
         expect(connection).to_have_text("● Connected", timeout=60_000)
         self.state("Ready to apply", 60)
         files = self.at("[data-orch-files]")
         expect(files).to_contain_text("t1.txt", timeout=90_000)
         expect(files).to_contain_text("t2.txt")
+        self.read(self.at("[data-orch-results]"))
         for box in self.at("[data-orch-apply] input[type=checkbox]:visible").all():
-            box.check()
-        self.button("Apply to my checkout").click()
+            self.allow(box)
+        self.allow(self.button("Apply to my checkout"))
         self.state("Applied", 120)
         assert {"t1.txt", "t2.txt"} <= set(self.studio("checkout")["files"])
         self.checked.append("listed_reopened_and_applied_a_saved_run")
@@ -297,7 +328,7 @@ class Flow:
         self.button("Resume").click()
         self.expect(self.button("Pause")).to_be_visible(timeout=30_000)
         self.button("Stop run").click()
-        self.button("Stop run", self.at("[data-orch-run-confirm]")).click()
+        self.allow(self.button("Stop run", self.at("[data-orch-run-confirm]")))
         self.state("Stopped")
         self.checked.append("paused_resumed_and_stopped")
 
@@ -309,7 +340,8 @@ class Flow:
         once = self.button("Allow once", card)
         expect(once).to_be_enabled()
         expect(self.button("Deny", card)).to_be_enabled()
-        once.click()
+        self.read(card)
+        self.allow(once)
         expect(card).to_have_count(0, timeout=30_000)
         _, subject, _, card = self.question(120, answered={ident})
         assert subject != HIDDEN and len(subject) < len(HIDDEN), len(subject)

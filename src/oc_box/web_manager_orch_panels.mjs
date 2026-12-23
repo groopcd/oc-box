@@ -6,6 +6,8 @@ const RUN = /^F-[0-9a-f]{16}$/u;
 const GOAL_BYTES = 4000, MESSAGE_BYTES = 2000, ANSWER_BYTES = 1000;
 const POLL_MS = 1000, BADGE_MS = 10000, CATALOG_RETRY_MS = 15000;
 const ENTRIES_SHOWN = 500;
+const ARM_MS = 800;  // as in the Textual view: before a card that changed can be allowed
+const GUARD_MS = 100;
 
 const GROUPS = [["needs_you", "Needs you"], ["working", "Working"], ["done", "Done"], ["failed", "Failed"]];
 const RUN_STATES = {
@@ -67,7 +69,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-findings", "blockers", "diff", "apply-button",
-    "apply-detail",
+    "apply-detail", "plan-hint", "apply-hint",
   ].map(name => [name, find(name)]));
   const actions = Object.fromEntries(["pause", "resume", "stop", "recover", "discard"].map(
     name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
@@ -96,6 +98,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   // Typed messages and replies, kept while their run cannot be shown.
   const drafts = new Map(), replies = new Map();
   const refusals = new Map();  // why an answer was not taken, shown on its question
+  const guards = new Map();  // card -> what of it has been on screen, and since when it is still
+  let guardTimer = null, guardFrame = 0;
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -108,6 +112,19 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const node = element("button", text, className);
     node.type = "button";
     return node;
+  }
+
+  function guardControl(node) {
+    node.setAttribute("data-orch-guard", "");
+    node.setAttribute("aria-disabled", "true");
+    return node;
+  }
+
+  // Focus never lands on a control that allows, so a repeated key cannot use it.
+  function instead(control) {
+    return control.closest(".studio-orch-request")?.querySelector("h3") ??
+      (control.closest("[data-orch-plan]") ? ui["plan-title"] :
+        control.closest("[data-orch-results]") ? ui.results.querySelector("h3") : ui["run-title"]);
   }
 
   function setText(node, text) {
@@ -141,7 +158,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }
     for (const node of known.values()) node.remove();
     if (focused && document.activeElement !== focused && focused.isConnected) {
-      focused.focus({ preventScroll: true });
+      (focused.hasAttribute("data-orch-guard") ? instead(focused) : focused).focus({ preventScroll: true });
     }
   }
 
@@ -208,6 +225,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const generation = snapshot()?.generation ?? "";
     refocus = panel.contains(document.activeElement) ? document.activeElement : null;
     refocusRequest = ui.requests.contains(refocus);
+    // Focus leaves a control that allows before the write: Firefox keeps it on a disabled button.
+    if (refocus?.hasAttribute("data-orch-guard")) {
+      refocus = instead(refocus);
+      refocus.focus({ preventScroll: true });
+    }
     writing = stale = true;
     epoch += 1;
     win.clearTimeout(timer);
@@ -322,9 +344,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       return;
     }
     let target = refocus.isConnected && !refocus.disabled && !refocus.closest("[hidden]") ? refocus : null;
-    if (!target && run()) {
-      target = (refocusRequest && ui.requests.querySelector("button:not(:disabled):not([hidden])")) || ui["run-title"];
-    }
+    if (!target && run()) target = (refocusRequest && ui.requests.querySelector("h3")) || ui["run-title"];
     target?.focus({ preventScroll: true });
     if (target) refocus = null;
   }
@@ -607,7 +627,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }
     reconcile(box, [wanted], item => `${item.action}:${item.payload.agent_id ?? ""}`, item => {
       const row = element("div");
-      const yes = button(item.yes, item.action === "orch_recover" ? "studio-orch-primary" : "studio-orch-danger");
+      const yes = guardControl(
+        button(item.yes, item.action === "orch_recover" ? "studio-orch-primary" : "studio-orch-danger"));
       const no = button(item.no);
       yes.addEventListener("click", event => {
         if (event.isTrusted) void act(item.action, item.payload, item.done);
@@ -803,9 +824,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     card.setAttribute("aria-labelledby", id);
     const title = element("h3");
     title.id = id;
+    title.tabIndex = -1;
     const network = request.kind === "network";
-    const once = button(network ? "Allow for this agent" : "Allow once", "studio-orch-primary");
-    const all = button("Allow for this run");
+    const once = guardControl(button(network ? "Allow for this agent" : "Allow once", "studio-orch-primary"));
+    const all = guardControl(button("Allow for this run"));
     const deny = button("Deny", "studio-orch-danger");
     const reply = button("Reply…");
     const row = element("div", undefined, "studio-orch-buttons");
@@ -827,7 +849,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     card.append(element("p", "Needs you", "studio-orch-eyebrow"), title,
       element("div", undefined, "studio-orch-subjects"), element("p", "", "studio-orch-asked"),
       element("div", undefined, "studio-orch-patterns"), element("p", "", "studio-orch-warning"),
-      element("p", "", "studio-orch-muted"), refusal, row, form);
+      element("p", "", "studio-orch-muted"), refusal, row, form,
+      element("p", "Scroll through the whole request to allow it.", "studio-orch-read-hint"));
     const answer = async (choice, message = "") => {
       refusals.delete(draft);
       const result = await act("orch_answer",
@@ -892,13 +915,13 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         warning.hidden = !network;
         setText(hold, request.held ? "The agent waits until you answer." :
           "The connection was already refused. If you allow it, the agent is told to retry.");
-        for (const node of [...buttons.children, card.lastElementChild.lastElementChild]) {
+        for (const node of [...buttons.children, card.querySelector("form button")]) {
           node.disabled = !mayWrite();
         }
         buttons.lastElementChild.disabled = false;
       });
     if (focused && !ui.requests.contains(document.activeElement) && !writing) {
-      (ui.requests.querySelector("button:not([hidden])") ?? ui["run-title"]).focus({ preventScroll: true });
+      (ui.requests.querySelector("h3") ?? ui["run-title"]).focus({ preventScroll: true });
     }
   }
 
@@ -1086,7 +1109,135 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     renderNotes();
     renderResults();
     if (!run()) closeViewer();
+    guard();
   }
+
+  // ---- guarded controls --------------------------------------------------------
+  // A control that allows, approves, applies or confirms stays disarmed for a
+  // moment after its card appears, changes or moves, and until everything it
+  // allows has been on screen. Disarmed, it is inert.
+
+  // Each card's controls, and what they stand for: the part from "from" to "to".
+  function guardedCards() {
+    const cards = [];
+    const add = (id, controls, card = {}) => {
+      const shownControls = controls.filter(node => node.getClientRects().length);
+      if (shownControls.length) cards.push({ text: "", ...card, id, controls: shownControls });
+    };
+    for (const card of ui.requests.children) {
+      const row = card.querySelector(".studio-orch-buttons");
+      const parts = Array.from(card.children);
+      add(card.dataset.key, Array.from(row.querySelectorAll("[data-orch-guard]")), {
+        box: card, from: card, to: row, hint: card.lastElementChild,
+        text: parts.slice(0, parts.indexOf(row)).map(part => part.textContent).join("\n"),
+      });
+    }
+    const current = run();
+    if (current?.plan) {
+      add(`plan/${current.id}/${current.plan.revision}`, [ui.approve], {
+        box: ui.plan, from: ui.plan, to: ui.approve, hint: ui["plan-hint"], text: ui["plan-details"].textContent,
+      });
+    }
+    if (current?.result) {
+      const { needs } = current.result.apply;
+      // The confirmations follow what they confirm, which must have been read.
+      const from = needs.includes("flags") ? ui["flags-box"] : needs.includes("findings") ? ui["reviews-box"] : null;
+      add(`apply/${current.id}/${current.result.head}/${needs}`,
+        [ui["apply-button"], ui.apply.elements.ack_flags, ui.apply.elements.ack_findings],
+        { box: ui.results, from, to: ui.apply, hint: ui["apply-hint"],
+          text: ui["flags-box"].textContent + ui["reviews-box"].textContent });
+    }
+    for (const name of ["run-confirm", "agent-confirm"]) {
+      const yes = ui[name].querySelector("[data-orch-guard]");
+      if (yes) add(`${name}/${ui[name].textContent}`, [yes]);
+    }
+    add("connect", [ui.connect]);
+    return cards;
+  }
+
+  // Notes the part of a card that is on screen and has nothing on top of it.
+  function noteRead(state, box, region) {
+    const view = win.visualViewport, clip = panel.getBoundingClientRect();
+    const left = view?.offsetLeft ?? 0, above = view?.offsetTop ?? 0;
+    if (region.left < Math.max(left, clip.left) - 1 ||
+        region.right > Math.min(left + (view?.width ?? win.innerWidth), clip.right) + 1) return;
+    const top = Math.max(0, Math.max(above, clip.top) - region.top);
+    const bottom = Math.min(region.height,
+      Math.min(above + (view?.height ?? win.innerHeight), clip.bottom) - region.top);
+    if (bottom - top < 2) return;
+    const x = (region.left + region.right) / 2;
+    if ([top + 1, (top + bottom) / 2, bottom - 1].some(
+      y => !box.contains(document.elementFromPoint(x, region.top + y)))) return;
+    const spans = [...state.read, [top, bottom]].sort((a, b) => a[0] - b[0]);
+    state.read = [spans[0]];
+    for (const [start, end] of spans.slice(1)) {
+      const last = state.read.at(-1);
+      if (start <= last[1] + 1) last[1] = Math.max(last[1], end);
+      else state.read.push([start, end]);
+    }
+  }
+
+  function guard() {
+    const now = win.performance.now();
+    const cards = shown ? guardedCards() : [];
+    const present = new Set(cards.map(card => card.id));
+    for (const id of guards.keys()) if (!present.has(id)) guards.delete(id);
+    const hinted = new Set(cards.map(card => card.hint));
+    for (const hint of panel.querySelectorAll(".studio-orch-read-hint")) {
+      if (!hinted.has(hint)) hint.classList.remove("studio-orch-unread");
+    }
+    for (const card of cards) {
+      let region = null;
+      if (card.from) {
+        const box = card.from.getBoundingClientRect();
+        region = { left: box.left, right: box.right, top: box.top,
+          height: card.to.getBoundingClientRect().top - box.top };
+      }
+      const text = region ? `${card.text}|${Math.round(region.right - region.left)}x${Math.round(region.height)}` :
+        card.text;
+      let state = guards.get(card.id);
+      if (state?.text !== text) guards.set(card.id, state = { text, places: "", since: now, read: [] });
+      const places = card.controls.map(node => {
+        const place = node.getBoundingClientRect();
+        return `${Math.round(place.left)},${Math.round(place.top)}`;
+      }).join(" ");
+      if (state.places !== places) Object.assign(state, { places, since: now });
+      if (region) noteRead(state, card.box, region);
+      const seen = !region || region.height < 2 ||
+        (state.read.length === 1 && state.read[0][0] <= 1 && state.read[0][1] >= region.height - 1);
+      const armed = seen && now - state.since >= ARM_MS;
+      for (const node of card.controls) node.setAttribute("aria-disabled", String(!armed));
+      card.hint?.classList.toggle("studio-orch-unread", !seen);
+    }
+  }
+
+  function guardSoon() {
+    if (!guardFrame) guardFrame = win.requestAnimationFrame(() => { guardFrame = 0; guard(); });
+  }
+
+  // A resize or zoom lays the text out again, so it has to be read again.
+  function guardAfresh() {
+    guards.clear();
+    guardSoon();
+  }
+
+  // Checked again at the moment of use, in case the card moved since the last look.
+  panel.addEventListener("click", event => {
+    const control = event.target.closest?.("[data-orch-guard]");
+    if (!control) return;
+    guard();
+    if (event.detail > 1 || control.getAttribute("aria-disabled") !== "false") {
+      event.preventDefault();  // a checkbox stays as it was, and no form is sent
+      event.stopImmediatePropagation();
+    }
+  }, { ...listenerOptions, capture: true });
+  panel.addEventListener("keydown", event => {
+    if (event.repeat && event.target.closest?.("[data-orch-guard]")) event.preventDefault();
+  }, { ...listenerOptions, capture: true });
+  document.addEventListener("scroll", guardSoon, { ...listenerOptions, capture: true, passive: true });
+  win.addEventListener("resize", guardAfresh, listenerOptions);
+  win.visualViewport?.addEventListener("resize", guardAfresh, listenerOptions);
+  win.visualViewport?.addEventListener("scroll", guardSoon, listenerOptions);
 
   // ---- events ------------------------------------------------------------------
 
@@ -1181,7 +1332,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const current = run();
     const plan = current?.state === "awaiting_plan";
     if (plan) ui["plan-details"].open = true;
-    const target = current?.recoverable === true ? actions.recover : plan ? ui.approve : ui.diff;
+    const target = current?.recoverable === true ? actions.recover : plan ? ui["plan-title"] : ui.diff;
     target.scrollIntoView({ block: "nearest" });
     target.focus({ preventScroll: true });
   });
@@ -1189,7 +1340,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   ui.apply.addEventListener("submit", event => {
     event.preventDefault();
     const current = run();
-    if (!event.isTrusted || !mayApply()) return;
+    if (!event.isTrusted || !mayApply() || ui["apply-button"].getAttribute("aria-disabled") !== "false") return;
     const { needs } = current.result.apply;
     void act("orch_apply", {
       run_id: current.id, head: current.result.head,
@@ -1219,6 +1370,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }
   listenerOptions.signal.addEventListener("abort", () => {
     opened = shown = false;
+    win.clearInterval(guardTimer);
     suspend("loading");
     ui.goal.reset();
     badge.remove();
@@ -1229,6 +1381,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     show() {
       if (shown) return;
       opened = shown = true;
+      guardTimer = win.setInterval(guard, GUARD_MS);
       status = view ? status : "loading";
       render();
       schedule(0);
@@ -1236,6 +1389,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     hide() {
       if (!shown) return;
       shown = false;
+      win.clearInterval(guardTimer);
       // Keep only what the tab badge needs; the next visit reads the rest afresh.
       epoch += 1;
       stale = true;
