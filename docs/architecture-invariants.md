@@ -330,8 +330,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   and never fails on its account. No coordinator starts at launch: opening the
   menu starts nothing, and only a choice in it (new goal, saved run or review
   workflows) starts one scoped to that owner. Any process in the container can
-  write the signal that opens the menu, so it must never do more than show a
-  host menu: every change needs input typed there. Only the run list and a run's
+  write the signal that opens the menu, so the relay honours it once, within ten
+  seconds of a key press or mouse click, and it must never do more than show a
+  host menu: every change needs input typed there. Never count what a terminal
+  sends by itself, some of it on request of the guest (query replies, reports,
+  focus, motion), and keep `ENQ` out of the output, whose answerback looks typed. Only the run list and a run's
   screen are redrawn, and only while nothing is typed; never redraw a prompt
   that asks for consent. The native palette and slash action send
   only an advisory session ID through the terminal relay. The host revalidates
