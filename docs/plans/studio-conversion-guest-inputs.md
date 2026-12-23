@@ -1,5 +1,8 @@
 # Private Studio conversion deployment inputs
 
+> **Removed:** the installed Studio path and its acceptance harness were deleted.
+> This page is kept as a design record; the files and commands it names are gone.
+
 The approval runner does not provision the test guest or sign deployment inputs.
 Its root embedding must obtain the expected SHA-256 from the independently
 authenticated disposable-guest authority. A hash computed from the incoming

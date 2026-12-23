@@ -1,5 +1,10 @@
 # External installed Studio batch
 
+> **Removed:** the installed Studio path and its acceptance harness were deleted.
+> This page is kept as a design record. The batch runner, exercise and contract
+> modules remain only until the Studio release route is decided; they cannot run
+> a batch.
+
 This is preparation, not acceptance. Do not start a batch until the exact
 runtime, installed exercise, and reviewed browser oracle are frozen together.
 The existing paired resident wrapper is a runtime entry, not by itself a live

@@ -1,5 +1,8 @@
 # Installed Studio: Original crop desktop handoff
 
+> **Removed:** the installed Studio path and its acceptance harness were deleted.
+> This page is kept as a design record; the files and commands it names are gone.
+
 The exact-area adapter accepts a `DesktopAdmission` only from an active
 projection in `tools/studio_installed_fixture/original_capture_admission.py`.
 There is no independent CLI, public socket, environment flag or caller-supplied

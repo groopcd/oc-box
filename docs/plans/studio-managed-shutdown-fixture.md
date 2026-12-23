@@ -1,5 +1,8 @@
 # Studio managed shutdown: Phase 4 evidence handoff
 
+> **Removed:** the installed Studio path and its acceptance harness were deleted.
+> This page is kept as a design record; the files and commands it names are gone.
+
 This is preparation for a source-pinned release fixture, **not an execution
 record**. The [read-only adapter and oracle](../../tools/check_studio_shutdown_fixture.py)
 accepts new private v2 observations for exact product source
