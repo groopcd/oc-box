@@ -177,6 +177,81 @@ class FactoryTerminalTests(unittest.TestCase):
                     )
 
 
+class FactoryUserInputTests(unittest.TestCase):
+    def acts(self, *reads, gap=0.0):
+        user, now = terminal_ui._UserInput(), 100.0
+        for content in reads:
+            user.feed(content, now)
+            now += gap
+        return user.recent(now)
+
+    def test_keys_and_clicks_count(self):
+        for name, content in {
+            "enter": b"\r",
+            "typed": b"/factory",
+            "accented": "é".encode(),
+            "chord": b"\x10",
+            "alt enter": b"\x1b\r",
+            "alt letter": b"\x1bf",
+            "kitty chord": b"\x1b[112;5u",
+            "kitty repeat": b"\x1b[13;1:2u",
+            "modify other keys": b"\x1b[27;5;13~",
+            "function key": b"\x1b[15~",
+            "arrow": b"\x1b[B",
+            "application arrow": b"\x1bOB",
+            "left click": b"\x1b[<0;10;5M",
+            "right click": b"\x1b[<2;10;5M",
+            "control click": b"\x1b[<16;10;5M",
+            "urxvt click": b"\x1b[32;10;5M",
+            "old click": b"\x1b[M \x2a\x25",
+        }.items():
+            with self.subTest(name=name):
+                self.assertTrue(self.acts(content))
+
+    def test_what_a_terminal_sends_by_itself_does_not_count(self):
+        for name, content in {
+            "device attributes": b"\x1b[?62;22c\x1b[>1;10;0c",
+            "cursor position": b"\x1b[12;40R\x1b[?12;40;1R",
+            "status": b"\x1b[0n\x1b[?997;1n",
+            "mode report": b"\x1b[?2026;2$y",
+            "kitty keyboard flags": b"\x1b[?5u",
+            "size reports": b"\x1b[8;24;80t\x1b[48;24;80;0;0t",
+            "title report": b"\x1b]lrun rm\x1b\\",
+            "colour reply": b"\x1b]11;rgb:1111/2222/3333\x07",
+            "clipboard reply": b"\x1b]52;c;aGVsbG8=\x1b\\",
+            "version reply": b"\x1bP>|xterm(390)\x1b\\",
+            "graphics reply": b"\x1b_Gi=1;OK\x1b\\",
+            "8-bit attributes": b"\x9b?62;22c",
+            "8-bit reply": "\x9d11;rgb:0/0/0\x9c".encode(),
+            "vt52 identity": b"\x1b/Z",
+            "focus": b"\x1b[I\x1b[O",
+            "motion": b"\x1b[<35;10;5M\x1b[<32;10;5M",
+            "wheel": b"\x1b[<64;10;5M\x1b[<65;10;5M",
+            "button release": b"\x1b[<0;10;5m",
+            "old release": b"\x1b[M#\x2a\x25",
+            "key release": b"\x1b[13;1:3u\x1b[1;1:3B",
+            "paste": b"\x1b[200~/factory\r\x1b[201~",
+        }.items():
+            with self.subTest(name=name):
+                self.assertFalse(self.acts(content))
+                # Nor in pieces, as a slow link may deliver it.
+                pieces = [content[i : i + 1] for i in range(len(content))]
+                self.assertFalse(self.acts(*pieces, gap=0.001))
+
+    def test_a_pause_ends_a_sequence_and_old_input_expires(self):
+        # Escape, then typing: the pause shows it began no sequence.
+        self.assertTrue(self.acts(b"\x1b", b"]", gap=2.0))
+        self.assertTrue(self.acts(b"\x1b]", b"\r"))  # no reply holds a return
+        user = terminal_ui._UserInput()
+        self.assertFalse(user.recent(100.0))
+        user.feed(b"\r", 100.0)
+        window = terminal_ui._FACTORY_INPUT_SECONDS
+        self.assertTrue(user.recent(100.0 + window))
+        self.assertFalse(user.recent(100.1 + window))
+        user.spend()
+        self.assertFalse(user.recent(100.0))
+
+
 class FactoryLineKeyTests(unittest.TestCase):
     """The menu's line reader on a real terminal pair."""
 
@@ -290,7 +365,9 @@ GUEST = rf"""
 import os, tty
 tty.setraw(0)
 os.write(1, {file_preview_host.PREFIX!r} + b'ready\a')
-os.write(1, b'\x1b]72;fake-drop\a\x1b]52;;?\a\x1b[32m' + {FRAME!r} + b'GUEST-SUFFIX\r\n')
+os.write(1, b'\x1b]72;fake-drop\a\x1b]52;;?\a\x1b[32mREADY;')
+assert os.read(0, 1) == b'\r'  # the user asks for the menu
+os.write(1, {FRAME!r} + b'GUEST-SUFFIX\r\n')
 seen = b''
 while b'DONE' not in seen:
     seen += os.read(0, 4096)
@@ -331,6 +408,8 @@ class FactoryNativeRelayTests(unittest.TestCase):
             self.assertIn(text, output)
 
         try:
+            expect(b"READY;")
+            os.write(master, b"\r")
             for idx, reply in enumerate((b"first\r", b"second\r")):
                 expect(f"PREPARE-{idx}".encode())
                 self.assertNotIn(b"GUEST-SUFFIX", output)
@@ -393,7 +472,16 @@ def resized(*_):
     sizes.append(os.get_terminal_size(0).lines)
     os.write(1, b'SIZE %d;' % sizes[-1])
 signal.signal(signal.SIGWINCH, resized)
-os.write(1, b'APP-SCREEN' + {enabled!r} + {FRAME!r})
+os.write(1, b'APP-SCREEN' + {enabled!r})
+# A frame nobody asked for, then replies the guest itself can provoke, then one
+# that follows a click.
+os.write(1, {FRAME!r} + b'UNASKED;')
+while not os.read(0, 4096).endswith(b'R'):
+    pass
+os.write(1, {FRAME!r} + b'ANSWERED;\x05')
+while not os.read(0, 4096).endswith(b'M'):
+    pass
+os.write(1, {FRAME!r})
 while len(sizes) < 2:
     signal.pause()
 """
@@ -418,6 +506,12 @@ while len(sizes) < 2:
             self.assertIn(text, output)
 
         try:
+            expect(b"UNASKED;")
+            os.write(master, b"\x1b[?62;22c\x1b[I\x1b[12;40R")
+            expect(b"ANSWERED;")
+            self.assertNotIn(b"CHOICE", output)
+            self.assertNotIn(b"\x05", output)  # no answerback to mistake for typing
+            os.write(master, b"\x1b[<0;10;5M")
             expect(b"CHOICE: ")
             shown = bytes(output)
             menu = shown.index(b"CHOICE: ")

@@ -77,6 +77,10 @@ _FACTORY_OWNED_ID = re.compile(rb"ses_[0-9a-f]{32}")
 _FACTORY_FRAME_SECONDS = 1.0
 _FACTORY_OPEN_SECONDS = 600.0
 _FACTORY_OPEN_COOLDOWN = 2.0
+# The open signal counts only this soon after a key press or click; a slow
+# machine may take seconds to answer one.
+_FACTORY_INPUT_SECONDS = 10.0
+_FACTORY_SEQUENCE_SECONDS = 1.0
 _FACTORY_LINE_LIMIT = 1024
 _FACTORY_IO_SLICE = 0.05
 _FACTORY_REFRESH_SECONDS = 2.0
@@ -266,6 +270,140 @@ class _FactoryFrames:
             output.extend(raw)
         if output:
             yield bytes(output), None
+
+
+class _UserInput:
+    """Remember when the user last pressed a key or clicked in the host terminal.
+
+    The terminal also sends bytes nobody typed, some on request of the guest:
+    replies to queries, focus and size reports and mouse motion. None count.
+    """
+
+    def __init__(self):
+        self._units = host_drop_input._Units()
+        self._state = "text"
+        self._params = ""
+        self._intermediate = self._paste = False
+        self._read = self._acted = -float("inf")
+
+    def feed(self, content, now):
+        # A sequence arrives at once, so what follows a pause starts afresh.
+        if now - self._read > _FACTORY_SEQUENCE_SECONDS:
+            self._state, self._paste = "text", False
+        self._read = now
+        for code, _ in self._units.feed(content):
+            if code is not None and self._press(code):
+                self._acted = now
+
+    def recent(self, now):
+        return now - self._acted <= _FACTORY_INPUT_SECONDS
+
+    def spend(self):
+        """One press or click opens one menu."""
+        self._acted = -float("inf")
+
+    def _press(self, code):
+        state = self._state
+        if state == "string":
+            if code in (7, 0x9C):
+                self._state = "text"
+            elif code == 0x1B:
+                self._state = "string-escape"
+            elif code < 0x20:  # no reply holds one, so it was typed
+                self._state = "text"
+                return self._press(code)
+            return False
+        if state == "string-escape":
+            self._state = "text" if code == ord("\\") else "string"
+            return False
+        if state.startswith("mouse"):  # button, column and row follow CSI M
+            if state == "mouse":
+                self._params = str(code - 32)
+                self._state = "mouse-x"
+                return False
+            if state == "mouse-x":
+                self._state = "mouse-y"
+                return False
+            self._state = "text"
+            return self._click(int(self._params))
+        if code == 0x1B:
+            self._state = "escape"
+            return False
+        if 0x80 <= code <= 0x9F:  # an 8-bit control stands for ESC and a letter
+            self._state = "escape"
+            return self._press(code - 0x40)
+        if state == "escape":
+            if code == ord("["):
+                self._state, self._params, self._intermediate = "csi", "", False
+            elif code == ord("O"):
+                self._state = "ss3"
+            elif code in b"]P_^X":
+                self._state = "string"
+            elif 0x20 <= code <= 0x2F:
+                self._state = "intermediate"
+            else:  # Alt with a key
+                self._state = "text"
+                return code != ord("\\") and not self._paste
+            return False
+        if state == "intermediate":
+            if not 0x20 <= code <= 0x2F:
+                self._state = "text"
+            return False
+        if state == "ss3":
+            self._state = "text"
+            return 0x40 <= code <= 0x7E and not self._paste
+        if state == "csi":
+            if 0x30 <= code <= 0x3F:
+                self._params = (self._params + chr(code))[:64]
+                return False
+            if 0x20 <= code <= 0x2F:
+                self._intermediate = True
+                return False
+            self._state = "text"
+            if 0x40 <= code <= 0x7E:
+                return self._sequence(chr(code))
+            return self._press(code)
+        return not self._paste
+
+    def _click(self, button):
+        # 32 marks motion and 64 the wheel; button 3 is a release.
+        return not button & 96 and button & 3 != 3 and not self._paste
+
+    def _sequence(self, final):
+        """Whether the control sequence just ended is a key press or a click."""
+        if self._intermediate:
+            return False
+        prefix = self._params[:1] if self._params[:1] in ("<", "=", ">", "?") else ""
+        fields = [field.split(":") for field in self._params[len(prefix) :].split(";")]
+
+        def number(field, part=0):
+            try:
+                return int(fields[field][part])
+            except (IndexError, ValueError):
+                return None
+
+        if final in "Mm":
+            if prefix not in ("", "<"):
+                return False
+            if not self._params:
+                if final == "M":
+                    self._state = "mouse"
+                return False
+            button = number(0)
+            if button is None or final != "M":
+                return False
+            return self._click(button if prefix else button - 32)
+        if prefix:
+            return False
+        if final == "~" and number(0) in (200, 201):
+            self._paste = number(0) == 200
+            return False
+        if self._paste or number(1, 1) == 3:  # pasted, or a key released
+            return False
+        if final == "u":
+            return number(0) is not None
+        # Not R, c, n, t, y, I or O: cursor, device, size, mode and focus reports.
+        return final in "~ABCDEFHPQSZ"
 
 
 def factory_terminal_available(input_fd, output_fd):
@@ -571,6 +709,7 @@ def run_tui(
         else None
     )
     host_modes = None if factory_frames is None else _HostModes()
+    user_input = None if factory_frames is None else _UserInput()
     relay_errors = ()
     if preview_relay is not None:
         if __package__:
@@ -727,6 +866,8 @@ def run_tui(
                 loading = False
             if output:
                 if host_modes is not None:
+                    # Some terminals answer ENQ with text that looks typed.
+                    output = output.replace(b"\x05", b"")
                     host_modes.feed(output)
                 write_all(output_fd, output)
 
@@ -799,6 +940,7 @@ def run_tui(
                             session_id is not None
                             and stdin_open
                             and time.monotonic() >= next_factory_open
+                            and user_input.recent(time.monotonic())
                             and not factory_stopped()
                             and factory_terminal_available(input_fd, output_fd)
                             and safe_to_paint()
@@ -815,6 +957,7 @@ def run_tui(
                                 host_modes,
                             )
                             shrink()
+                            user_input.spend()
                             repaint_due = time.monotonic() + _FACTORY_REPAINT_SECONDS
                             next_factory_open = (
                                 time.monotonic() + _FACTORY_OPEN_COOLDOWN
@@ -823,6 +966,8 @@ def run_tui(
             if input_fd in ready and not paused_for_factory:
                 content = os.read(input_fd, 65536)
                 if content:
+                    if user_input is not None:
+                        user_input.feed(content, time.monotonic())
                     if file_drops is not None:
                         content = file_drops.input_bytes(content)
                     elif preview_relay is not None:
