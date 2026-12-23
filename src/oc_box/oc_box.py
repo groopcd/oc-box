@@ -4938,9 +4938,16 @@ def prepare_runtime(
             Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
             / "opencode/auth.json"
         )
+        # A host provider blob is environment forwarding, so only `env` mode may
+        # carry it in. Saved native logins are copied separately in every mode.
+        ambient_auth = (
+            os.environ.get("OPENCODE_AUTH_CONTENT")
+            if credentials.effective_policy(data)["mode"] == "env"
+            else None
+        )
         auth_content = None
         if not v2:
-            auth_content = os.environ.get("OPENCODE_AUTH_CONTENT") or (
+            auth_content = ambient_auth or (
                 auth.read_text() if auth.is_file() else None
             )
         if auth_content:
@@ -4984,20 +4991,17 @@ def prepare_runtime(
             if not isinstance(entries, list):
                 raise BoxError("Invalid OpenCode 2.x credential export.")
             # Native saved/OAuth credentials remain independent of env forwarding.
-            # A vault-first launch must not reintroduce an ambient legacy env blob.
-            if credentials.effective_policy(data)["mode"] != "vault" and os.environ.get(
-                "OPENCODE_AUTH_CONTENT"
-            ):
-                overrides = opencode_compat.legacy_credentials(
-                    os.environ["OPENCODE_AUTH_CONTENT"]
-                )
+            if ambient_auth:
+                overrides = opencode_compat.legacy_credentials(ambient_auth)
                 replaced = {entry["integrationID"] for entry in overrides}
                 entries = [
                     entry
                     for entry in entries
                     if entry.get("integrationID") not in replaced
                 ] + overrides
-            if entries:
+            # Modes that forward nothing also take back an earlier forward.
+            drop = credentials.effective_policy(data)["mode"] in ("none", "selected")
+            if entries or drop:
                 with _exec_workdir("/"):
                     auth_import_cmd = exec_command(
                         data,
@@ -5005,7 +5009,7 @@ def prepare_runtime(
                             *runtime_safeguard.SYSTEM_HELPER,
                             "-c",
                             bridge,
-                            "auth",
+                            "auth-drop-override" if drop else "auth",
                             CONTAINER_OPENCODE,
                         ],
                     )
@@ -7337,6 +7341,26 @@ def _factory_foreground():
         return False
 
 
+def _offer_to_wait(path, data, owner):
+    """Let the user keep running work alive a while longer before quit stops it."""
+    try:
+        baseline = workspace_control.observe(path)
+    except workspace_control.ControlError:
+        return
+
+    def interrupted():
+        if owner.child is not None and owner.child.poll() is not None:
+            return True
+        try:
+            return workspace_control.observe(path) != baseline
+        except workspace_control.ControlError:
+            return True
+
+    workspace_service.offer_to_wait(
+        sys.modules[__name__], data, owner.connection, interrupted=interrupted
+    )
+
+
 def launch_client(path, data, args, version, exported, owner=None):
     factory_requested = getattr(args, "factory", False) is True
     if factory_requested and (
@@ -7722,6 +7746,13 @@ def launch_client(path, data, args, version, exported, owner=None):
                 and (owner_child is None or owner_child.poll() is None)
                 and opencode_compat.major(version) == 2
             ):
+                if (
+                    type(owner) is workspace_service.Owner
+                    and args.command in ("start", "reset", "web")
+                    and owner._named_stop_token is None
+                    and owner._guest_stop_token is None
+                ):
+                    _offer_to_wait(path, data, owner)
                 if (
                     workspace_service.cancel_background_jobs_on_exit
                     is _DEFAULT_CANCEL_BACKGROUND_JOBS

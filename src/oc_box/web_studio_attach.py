@@ -521,6 +521,8 @@ class AttachedStudioOwner:
         self.owner = _AttachedOwnerHandle(
             box, path, self.data, self._connection, self, owner=owner
         )
+        # Like a terminal client, Studio fixes host opening when it starts.
+        self.host_file_open_at_start = web_studio_file_preview.host_open_choice(self)
 
     @property
     def identity(self):
@@ -1546,13 +1548,11 @@ class AttachedStudioOwner:
         """Read all live-safe workspace preferences, host logging, and resource ceilings."""
         if __package__:
             from . import (
-                host_file_open_policy,
                 log_config,
                 resource_monitor,
                 status_report,
             )
         else:
-            import host_file_open_policy
             import log_config
             import resource_monitor
             import status_report
@@ -1563,29 +1563,10 @@ class AttachedStudioOwner:
             prefs = workspace_preferences.read(path, wid)
         except Exception:
             prefs = {"host_drop": True}
-        addons = prefs.get("addons") if isinstance(prefs.get("addons"), dict) else {}
-        try:
-            default_file_open = bool(host_file_open_policy.enabled())
-        except Exception:
-            default_file_open = False
-        file_open_val = prefs.get("host_file_open")
-        preferences = {
-            "host_drop": bool(prefs.get("host_drop", True)),
-            "host_clipboard": bool(prefs.get("host_clipboard", False)),
-            "host_clipboard_symlinks": bool(prefs.get("host_clipboard_symlinks", True)),
-            "host_file_open": None if file_open_val is None else bool(file_open_val),
-            "host_file_open_default": default_file_open,
-            "image_preview": bool(prefs.get("image_preview", False)),
-            "live_history_sync": bool(prefs.get("live_history_sync", True)),
-            "live_history_sync_sidebar": bool(
-                prefs.get("live_history_sync_sidebar", True)
-            ),
-            "features_sidebar": bool(prefs.get("features_sidebar", True)),
-            "factory": bool(prefs.get("factory", True)),
-            "startup_logo": str(prefs.get("startup_logo") or "graphics"),
-            "activity_timeline": bool(addons.get("activity-timeline", False)),
-            "inline_timestamps": bool(addons.get("inline-timestamps", False)),
-        }
+        preference_fields = workspace_preferences.controls(
+            prefs, box=getattr(self.owner, "box", None), data=self.data
+        )
+        preferences = {field["key"]: field["value"] for field in preference_fields}
 
         try:
             log_snap = log_config.load_host_settings()
@@ -1659,6 +1640,7 @@ class AttachedStudioOwner:
         return {
             "dashboard": dashboard,
             "preferences": preferences,
+            "preference_fields": preference_fields,
             "logging": logging_data,
             "ceilings": ceilings,
             "configured_limits": configured,
@@ -1734,41 +1716,7 @@ class AttachedStudioOwner:
             if not isinstance(data, dict):
                 return {"ok": False, "message": "Invalid preference values."}
             try:
-                kwargs = {}
-                for key in (
-                    "host_drop",
-                    "host_clipboard",
-                    "host_clipboard_symlinks",
-                    "host_file_open",
-                    "image_preview",
-                    "live_history_sync",
-                    "live_history_sync_sidebar",
-                    "features_sidebar",
-                    "factory",
-                ):
-                    if key in data and data[key] is not None:
-                        if type(data[key]) is not bool:
-                            return {"ok": False, "message": f"Invalid value for {key}."}
-                        kwargs[key] = data[key]
-                if "startup_logo" in data and data["startup_logo"] is not None:
-                    if data["startup_logo"] not in workspace_preferences.STARTUP_LOGOS:
-                        return {"ok": False, "message": "Invalid startup logo choice."}
-                    kwargs["startup_logo"] = data["startup_logo"]
-                if kwargs:
-                    workspace_preferences.set_preferences(path, wid, **kwargs)
-                for field_name, addon_name in (
-                    ("activity_timeline", "activity-timeline"),
-                    ("inline_timestamps", "inline-timestamps"),
-                ):
-                    if field_name in data and data[field_name] is not None:
-                        if type(data[field_name]) is not bool:
-                            return {
-                                "ok": False,
-                                "message": f"Invalid value for {addon_name}.",
-                            }
-                        workspace_preferences.set_preferences(
-                            path, wid, addon=(addon_name, data[field_name])
-                        )
+                changed = workspace_preferences.save_controls(path, wid, data)
             except workspace_preferences.PreferenceError as exc:
                 return {"ok": False, "message": str(exc)}
             except Exception:
@@ -1778,7 +1726,9 @@ class AttachedStudioOwner:
                 }
             return {
                 "ok": True,
-                "message": "Saved workspace preferences (applies to future client launches).",
+                "message": "Saved workspace preferences (applies to future client launches)."
+                if changed
+                else "No preference changes.",
                 "settings": self.live_settings_read(),
             }
 
@@ -2615,6 +2565,46 @@ class AttachedStudioOwner:
             return None
         verify()
         return result.stdout
+
+    def host_mount_sources(self, *, deadline=None, check=None):
+        """Host paths containers can reach, or None when host open is unverified."""
+        if __package__:
+            from . import file_preview, history_recovery
+        else:
+            import file_preview
+            import history_recovery
+
+        def verify():
+            if check is not None:
+                check()
+            if not self._in_original_scope():
+                raise AttachedStudioError(
+                    "Live workspace service is no longer available."
+                )
+
+        box = self.owner.box
+        container = self.identity.container_id
+        verify()
+        with history_recovery.budget(self._read_timeout(deadline, 10)):
+            # The same checks as the terminal opener: verified project and home
+            # mounts, then every host path mounted into any local container.
+            binding = file_preview.client_binding(
+                box,
+                self.pinned_data(),
+                self._connection,
+                engine_env=self._engine_env,
+                notify=False,
+            )
+            if binding is None or binding[0] != container:
+                return None
+            sources = file_preview.host_export_mounts(
+                box,
+                self.pinned_data(),
+                container,
+                engine_env=self._engine_env,
+            )
+        verify()
+        return sources
 
     def live_file_preview(self, payload, *, deadline=None, check=None):
         """Handle Studio confined workspace file preview or optional host open."""

@@ -254,6 +254,26 @@ class OldHomeTests(unittest.TestCase):
                 engine.op_init(args)
                 self.assertEqual(engine.old_home, old)
 
+    def test_the_old_copy_goes_only_when_the_user_removes_the_run(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(os.path.realpath(temporary.name))
+        home, passwd, run_id = root / "home", root / "passwd", "F-" + "1" * 16
+        old = passwd / factory_engine._ROOT / run_id
+        old.mkdir(parents=True)
+        home.mkdir()
+        with (
+            patch.dict(os.environ, {"HOME": str(home)}),
+            patch.object(factory_engine.pwd, "getpwuid") as entry,
+        ):
+            entry.return_value.pw_dir = str(passwd)
+            engine = factory_engine.Engine(io.BytesIO())
+            engine.op_init({"mode": "tool", "run_id": run_id, "project": str(root)})
+            self.assertEqual(engine.op_remove({}), {"removed": True})
+            self.assertTrue(old.is_dir())
+            self.assertEqual(engine.op_remove({"for_good": True}), {"removed": True})
+            self.assertFalse(old.exists())
+
 
 class ProgramFolderTests(unittest.TestCase):
     """Old engine program folders go only when nothing can be running from them."""

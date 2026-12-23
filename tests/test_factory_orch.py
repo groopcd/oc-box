@@ -1255,6 +1255,30 @@ class RemovingRunsTests(OrchestratorCase):
             )
         return output.getvalue()
 
+    def asked(self):
+        """Which removals also asked for what an earlier release kept."""
+        return [bool(a.get("for_good")) for a in self.engines.called("remove")]
+
+    def test_only_the_users_removal_is_for_good(self):
+        applied = self.apply_run(self.ready(), "applied")
+        self.until(lambda: self.asked() == [False])  # apply leaves it, for a rollback
+        self.call("orch_delete", run_id=applied)
+        self.until(lambda: self.asked() == [False, True])
+        self.discarded()
+        self.until(lambda: self.asked() == [False, True, True])
+        second = self.apply_run(self.ready(), "applied")
+        self.until(lambda: len(self.asked()) == 4)
+        self.call("orch_clear", run_ids=[second])
+        self.until(lambda: self.asked()[3:] == [False, True])
+
+    def test_a_discard_that_failed_is_tried_again_as_one(self):
+        self.engines.override["remove"] = lambda link, args: {"removed": False}
+        self.discarded()
+        self.until(lambda: self.asked() == [True])
+        self.shut_down()
+        self.start_coordinator()
+        self.until(lambda: self.asked() == [True, True])
+
     def test_only_a_finished_run_can_be_removed(self):
         ready = self.ready()
         doubtful = self.apply_run(self.ready(), "uncertain", "uncertain")

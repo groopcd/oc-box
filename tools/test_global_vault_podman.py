@@ -70,7 +70,7 @@ from oc_box.version_info import get_version_info
 PREFIX = "oc-box-gv-host-"
 FORMAT = "oc-box-global-vault-host-acceptance"
 NATIVE_VERSION = DEFAULT_NATIVE_VERSION
-PODMAN_CONFIGFILE_OMISSIONS = frozenset({"6.1.4", "6.2.0"})
+PODMAN_CONFIGFILE_OMISSIONS = frozenset({"6.1.4", "6.2.0", "6.2.1"})
 PROJECTS = ("source-a", "source-b", "restored-full")
 KEY = "ACCEPTANCE_API_KEY"
 SIDE = "ACCEPTANCE_SIDE_SECRET"
@@ -727,11 +727,12 @@ def validate_store_info(root, info, temporary=None):
         actual = store.get(field)
         require(isinstance(actual, str) and Path(actual) == expected, "private-store")
         require(no_symlinks(actual).resolve(strict=True) == expected, "private-store")
-    # Podman 5.6.2 exposes configFile. The audited v6.1.4 and v6.2.0
+    # Podman 5.6.2 exposes configFile. The audited v6.1.4, v6.2.0 and v6.2.1
     # StoreInfo structs omit it; define/version.go reports Version with
     # that exact capitalization. Only these exact omissions are recognized:
     # https://github.com/containers/podman/blob/v6.1.4/libpod/define/info.go
     # https://github.com/containers/podman/blob/v6.2.0/libpod/define/info.go
+    # https://github.com/containers/podman/blob/v6.2.1/libpod/define/info.go
     # Unknown omissions fail closed. Exposed fields are ALWAYS validated.
     # This exception also revalidates the exact selector source,
     # native executable mapping and private config; it is not label-only proof.

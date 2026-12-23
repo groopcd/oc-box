@@ -141,6 +141,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   reuse the CLI fixed-limit transaction, including exact readback and pending
   intent. Never start, stop, or recreate the workspace for this action. Demo and
   read-only mode cannot save.
+- **Workspace preferences and add-ons (`workspace_preferences.PREFERENCES`)**:
+  The single list of `oc-box preferences` and `oc-box addon` entries. The CLI,
+  Web Studio Settings and TUI Settings build their controls from it; do not add
+  per-entry interface code. A new entry still needs its launch behaviour, its
+  `docs/cli.md` line and its shell completion. Screens save only changed values
+  through `save_controls`, so an older view cannot undo another writer, and
+  `None` returns an inheriting choice to its policy. TUI demo never reads the
+  preference file; demo and read-only never write it. `BOOLEAN_FIELDS` (the
+  reviewed, positionally encoded web-manager save) and the Studio dashboard
+  `web` values are separate and are not extended by the list.
 - **`tui_sessions.py`**: Paginated metadata-only catalogs and private UI
   favorites. Preserve source/store identity, verified controller-archive
   provenance, native child cascades, and process-local activity limits.
@@ -300,6 +310,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   service. Owners wait for attached clients before sync/stop, and lifecycle
   locks remain exclusive against reset/purge/backup. Attach never refreshes
   credentials.
+- **Quit with running work (V2):** `offer_to_wait` asks before the exit stop.
+  It only delays the ordinary interrupt, job cancellation, settle and sync; it
+  never replaces them, and no failure in it may skip history sync. Without a
+  terminal it proceeds to the stop.
 - **Factory coordination (`factory_client.py`, `factory_service.py`):** An explicit
   per-workspace coordinator serves one versioned protocol on a private,
   same-user Unix socket. Browsing never prepares a workspace or starts the
@@ -349,7 +363,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   mode that was left on. The idle limit counts from the last input, not from
   redraws. A menu the user did not end says why and holds the terminal until an
   Enter on an empty line after a pause, discarding what is typed meanwhile:
-  never return to the app under someone who is typing. Ask only a coordinator this launch started to exit
+  never return to the app under someone who is typing. `suspend` must reset
+  whatever makes Enter send something else, and that screen must stay leavable. Ask only a coordinator this launch started to exit
   (`orch_shutdown`), and do so before waiting for workspace clients, since its
   workers hold owner leases. It refuses while a run is unfinished; never force it.
 - **Factory state files:** Write `runs-v2.json`; only read the released
@@ -499,7 +514,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   When the workspace home has no state for a run, the engine copies the bundle
   and state from there: plain files of its own user, through no link, the state
   last. Only their absence fails the run; anything else keeps it `ready` to be
-  tried again. The old folder is left as it was.
+  tried again. The old folder is kept, for a rollback, until the user removes the
+  run (discard, delete or clear-finished); then it is removed, through no link.
 - **Factory coordinator ownership and lifecycle (`factory_orch_daemon.py`,
   `factory_orch_host.py`, `factory_service.py`):** One coordinator per workspace,
   detached (`factory serve --detached`: own session, no terminal, no secret in
@@ -761,8 +777,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   verified resource disposal. Empty alternate storage does not establish
   absence; incomplete or unverified outcomes stop the pass and do not authorize
   a retry or startup.
-- **`podman_config_layers.py`**: Only the checked local Podman 6.2.0 disposal
-  profile. Snapshot standard packaged/site/user configuration and drop-ins,
+- **`podman_config_layers.py`**: Only the checked local Podman 6.2.0 and 6.2.1
+  disposal profiles. 6.2.1 was admitted because its `cmd/`, `libpod/define`,
+  SQLite state and vendored storage/common modules match 6.2.0; repeat that
+  comparison before admitting another release. Snapshot standard packaged/site/user configuration and drop-ins,
   following its audited lookup and merge forms. Guarded disposal resolves and
   pins concrete store paths, reads only the existing `DBConfig` row, and checks
   the current kernel boot marker before opening the native runtime. Use sealed
@@ -950,7 +968,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   shell, `/btw`, and session-title payloads cross private stdin
   (`api_post_stdin`), never argv; mutating command/draft sends obey and latch
   the fail-closed `_chat_send_blocked` uncertainty fence; responses stay bounded
-  under `_CHAT_REPLY_MAX` (512 KiB). Persisted Web Studio dashboard preferences
+  under `_CHAT_REPLY_MAX` (512 KiB). Studio "open on host" follows the saved
+  `host_file_open` choice, else the terminal's inherited policy
+  (`effective_host_file_open`), fixed when Studio starts; a later "off" applies
+  at once. A terminal client's launch flags do not apply to Studio. It stages a
+  file only after the same project/home mount verification and all-container
+  mount inventory as the terminal opener; refuse when either is unverified.
+  Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.
 - **Live Studio Questions**: Project only native question forms in the selected

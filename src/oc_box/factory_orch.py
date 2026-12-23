@@ -1984,14 +1984,12 @@ class Orchestrator:
                 raise FactoryError("not-stoppable")
             if _recoverable(run):
                 raise FactoryError("recover-first")
-            stored = run.state == "ready"
             run.result, run.diff, run.outputs = None, "", {}
             run.verify = False
             if run.state != "applied":
                 run.state, run.reason = "discarded", None
             self._touch(run)
-        if stored:
-            self._writer(self._remove_results, run)
+        self._writer(self._remove_results, run, True)
         return {"ok": True}
 
     def _orch_delete(self, run_id):
@@ -2017,14 +2015,13 @@ class Orchestrator:
         self._touch()
         if self.broken:
             raise FactoryError("storage")
-        # Results not confirmed gone would otherwise never be tried again.
-        left = [run for run in runs if not run.removed]
-        if left or programs:
-            self._writer(self._tidy, left, programs)
+        # Every one, as only an engine knows what an earlier release still keeps.
+        if runs or programs:
+            self._writer(self._tidy, runs, programs)
 
     def _tidy(self, runs, programs):
         for run in runs:
-            self._remove_results(run)
+            self._remove_results(run, True)
         if not programs:
             return
         link = None
@@ -2044,12 +2041,15 @@ class Orchestrator:
             self._writers.append(thread)
         thread.start()
 
-    def _remove_results(self, run):
-        """Best effort: what is left stays private in the workspace home."""
+    def _remove_results(self, run, for_good=False):
+        """Best effort: what is left stays private in the workspace.
+        ``for_good``: the user removed the run."""
         link = None
         try:
             link, _ = self._engine(run.id, "tool")
-            self._removed(run, link.call("remove", {}, 300))
+            # A discard that failed is tried again as one.
+            for_good = for_good or run.state == "discarded"
+            self._removed(run, link.call("remove", {"for_good": for_good}, 300))
         except Exception:
             pass
         finally:

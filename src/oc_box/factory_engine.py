@@ -1371,10 +1371,17 @@ class Engine:
         return {} if self.keep else self.op_remove(args)
 
     def op_remove(self, args):
-        """Delete a finished run's stored results and say whether they are gone."""
+        """Delete a finished run's stored results and say whether they are gone.
+
+        ``for_good``: the user removed the run, so what 2.1.338.dev0 kept of it
+        goes too. Until then a rollback to that release may need it.
+        """
         self.keep = False
         self.remove_results()
-        return {"removed": not os.path.lexists(self.run_dir)}
+        gone = not os.path.lexists(self.run_dir)
+        if args.get("for_good") and os.path.dirname(self.run_dir) == self.root:
+            gone = factory_engine_stages.remove_old(self) and gone
+        return {"removed": gone}
 
     def close_agents(self):
         for writer in list(self.writers):

@@ -109,9 +109,10 @@ _FACTORY_KEY_START = re.compile(rb"\x1b(?:\[[0-9;]*|O)?")
 # The app redraws from its own screen model, so a menu painted over it stays
 # until the app sees a size change. Give a proxied resize time to arrive.
 _FACTORY_REPAINT_SECONDS = 0.5
-# Modes under which the host terminal sends input that the user did not type.
+# Modes under which the host terminal sends input that the user did not type, or
+# sends Enter as something else (9001, win32 input).
 _REPORTING_MODES = frozenset(
-    (9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048)
+    (9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048, 9001)
 )
 _CSI = re.compile(rb"\x1b\[([<=>?]?)([0-9;:]*)[ -/]*([@-~])")
 _CSI_TAIL = re.compile(rb"\x1b(?:\[[<=>?]?[0-9;:]*[ -/]*)?\Z")
@@ -124,6 +125,7 @@ class _HostModes:
         self._tail = b""
         self._reporting = {}
         self._hidden_cursor = self._no_wrap = self._kitty_keys = False
+        self._newline = False
         self._modify_keys = b""
 
     def feed(self, content):
@@ -149,6 +151,8 @@ class _HostModes:
                     self._reporting.pop(mode, None)
                     if enabled:
                         self._reporting[mode] = None
+        elif not prefix and final in (b"h", b"l") and b"20" in parameters.split(b";"):
+            self._newline = final == b"h"
         elif prefix in (b">", b"=") and final == b"u":
             self._kitty_keys = True
         elif prefix == b">" and final == b"m":
@@ -163,10 +167,10 @@ class _HostModes:
             output += b"\x1b[>0u"
         if self._modify_keys:
             output += b"\x1b[>4;0m"
-        # End a synchronized update, then reset attributes, scroll region and
-        # character set before clearing.
+        # End a synchronized update, then reset newline mode (Enter would send two
+        # bytes), attributes, scroll region and character set before clearing.
         return output + (
-            b"\x1b[?2026l\x1b[0m\x1b[r\x1b(B\x0f\x1b[?7h\x1b[?25h\x1b[2J\x1b[H"
+            b"\x1b[?2026l\x1b[20l\x1b[0m\x1b[r\x1b(B\x0f\x1b[?7h\x1b[?25h\x1b[2J\x1b[H"
         )
 
     def resume(self):
@@ -178,6 +182,8 @@ class _HostModes:
             output += b"\x1b[>4;" + self._modify_keys + b"m"
         if self._no_wrap:
             output += b"\x1b[?7l"
+        if self._newline:
+            output += b"\x1b[20h"
         if self._hidden_cursor:
             output += b"\x1b[?25l"
         return output
@@ -514,7 +520,8 @@ class _FactoryTerminal:
                 if not content:
                     return
                 now = time.monotonic()
-                enter = content in (b"\r", b"\n")
+                # CR LF too, in case the terminal kept newline mode.
+                enter = content in (b"\r", b"\n", b"\r\n")
                 if enter and empty and now - typed >= _FACTORY_PAUSE_SECONDS:
                     return
                 if enter:

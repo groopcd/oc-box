@@ -1493,6 +1493,28 @@ class WorkspaceServiceTests(unittest.TestCase):
             )
         run.assert_called_once_with(command, capture=True, private=True, timeout=0.75)
 
+    def test_api_without_stdin_passes_empty_input(self):
+        command = box.ContainerCommand(["synthetic-native-api"], {})
+        with (
+            patch.object(service, "client_command", return_value=command),
+            patch.object(
+                box,
+                "run",
+                return_value=subprocess.CompletedProcess(command, 0, "", ""),
+            ) as run,
+        ):
+            service.api(
+                box,
+                self.data,
+                self.connection,
+                "GET",
+                "/api/session/active",
+                no_stdin=True,
+            )
+        run.assert_called_once_with(
+            command, capture=True, private=True, timeout=60, input=""
+        )
+
     def test_live_terminal_joins_without_lifecycle_lock_unlock_refresh_or_stop(self):
         with (
             contextlib.redirect_stdout(io.StringIO()),
