@@ -2137,9 +2137,9 @@ after the terminal that opened the workspace closes; a normal exit of the
 workspace waits while runs are working, and `oc-box stop` interrupts them. The
 coordinator also stays for runs whose changes wait for you, with their plans,
 findings and check output, without holding up a quit or start. It ends when you
-have applied or discarded them, or with the workspace container. While it runs
-for an earlier window, `factory status` and the review and implementation
-workflows are unavailable in a new one.
+have applied or discarded them, or with the workspace container. Once its window
+is closed, `factory status` says what it holds and how to finish; the review and
+implementation workflows and `factory serve` are unavailable until it ends.
 
 ```sh
 printf '%s\n' 'Add a summary command with tests' |
