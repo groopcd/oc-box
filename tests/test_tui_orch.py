@@ -1,0 +1,743 @@
+"""Textual Pilot coverage for the Factory orchestrator view, against the fake."""
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from oc_box import factory_orch_daemon
+from oc_box import factory_orch_protocol as protocol
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+    import test_tui_factory as fixtures
+    from fake_orchestrator import SCENARIOS, FakeOrchestrator
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
+    from tests import test_tui_factory as fixtures
+    from tests.fake_orchestrator import SCENARIOS, FakeOrchestrator
+
+AVAILABLE = fixtures.AVAILABLE
+if AVAILABLE:
+    from textual.widgets import (
+        Button,
+        Checkbox,
+        Collapsible,
+        DataTable,
+        OptionList,
+        Select,
+        Static,
+        TextArea,
+    )
+
+    from oc_box import tui_orch
+    from oc_box.tui_app import DashboardApp
+
+WORKSPACE = fixtures.WORKSPACE
+SIZES = ((120, 40), (80, 24), (60, 20))
+
+
+needs_recovery = unittest.skipUnless(
+    "orch_recover" in protocol.WRITE_ACTIONS, "needs the recovery contract"
+)
+
+
+def text(app, selector):
+    return str(app.screen.query_one(selector, Static).content)
+
+
+@unittest.skipUnless(AVAILABLE, "Textual is not installed")
+class OrchestratorViewTests(FastAsyncioTestCase):
+    async def settle(self, app, pilot):
+        for _ in range(3):
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    @asynccontextmanager
+    async def dashboard(self, scenario="mockup", size=(120, 40), read_only=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = FakeOrchestrator(root, WORKSPACE, scenario)
+            fake.start()
+            try:
+                with patch.object(factory_orch_daemon, "ensure") as ensure:
+                    app = DashboardApp(fixtures._Backend(root), read_only=read_only)
+                    async with app.run_test(size=size) as pilot:
+                        app._poll_timer.pause()
+                        await self.settle(app, pilot)
+                        await pilot.press("8")
+                        await self.settle(app, pilot)
+                        panel = app.query_one(tui_orch.OrchPanel)
+                        panel.arm_seconds = panel._armed_at = 0
+                        fake.ensure = ensure
+                        yield app, pilot, fake, panel
+            finally:
+                fake.close()
+
+    async def refresh(self, app, pilot, panel):
+        panel._last_read = 0
+        panel.refresh_snapshot()
+        await self.settle(app, pilot)
+
+    async def press(self, app, pilot, *keys):
+        for key in keys:
+            await pilot.press(key)
+            await self.settle(app, pilot)
+
+    async def click(self, app, pilot, selector):
+        app.screen.query_one(selector, Button).press()
+        await self.settle(app, pilot)
+
+    def writes(self, fake):
+        return [(action, payload) for action, payload in fake.calls]
+
+    async def test_groups_agents_question_notes_and_badge(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            runs = app.query_one("#orch-runs", OptionList)
+            listed = [
+                str(runs.get_option_at_index(index).prompt)
+                for index in range(runs.option_count)
+            ]
+            self.assertEqual(
+                [item for item in listed if item.isupper() or "(" in item[:16]],
+                ["NEEDS YOU (2)", "WORKING (1)", "DONE (1)", "FAILED (1)"],
+            )
+            self.assertIs(app.screen.focused, runs)
+            self.assertIn("Add a workspace summary command", text(app, "#orch-head"))
+            self.assertIn("unchanged until you apply", text(app, "#orch-head"))
+            table = app.query_one("#orch-agents", DataTable)
+            names = [str(table.get_row_at(i)[0]) for i in range(table.row_count)]
+            self.assertEqual(
+                names, ["Planner", "Command", "Tests", "Docs", "2 reviewers"]
+            )
+            question = text(app, "#orch-question")
+            self.assertIn("Tests agent asks to run: pip install pytest-mock", question)
+            self.assertIn("For this run: pip install *", question)
+            notes = text(app, "#orch-notes")
+            for expected in (
+                "summary() now returns a dict, not text.",
+                "Docs → coordinator",
+                "You → Command",
+            ):
+                self.assertIn(expected, notes)
+            self.assertIn("2", str(app.query_one("#nav-factory", Button).label))
+            self.assertTrue(app.query_one("#factory-legacy", Collapsible).collapsed)
+
+    async def test_keys_work_after_opening_the_tab_from_navigation(self):
+        for size in ((120, 40), (80, 24)):
+            with self.subTest(size=size):
+                async with self.dashboard(size=size) as (app, pilot, fake, panel):
+                    await self.press(app, pilot, "7")
+                    if size[0] == 120:
+                        await pilot.click("#nav-factory")
+                    else:
+                        # Choose it in the compact section picker by keyboard.
+                        picker = app.query_one("#section-picker", Select)
+                        picker.focus()
+                        await self.press(app, pilot, "enter", "down", "enter")
+                    await self.settle(app, pilot)
+                    self.assertEqual(app.query_one("#content").active, "factory")
+                    await self.press(app, pilot, "n")
+                    self.assertIsInstance(app.screen, tui_orch._GoalForm)
+
+    async def test_answers_are_bound_to_the_shown_question(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            run_id = fake.run_ids[0]
+            await self.press(app, pilot, "y")
+            question = text(app, "#orch-question")
+            self.assertIn("Command agent asks to reach: api.example.com", question)
+            self.assertIn(protocol.NETWORK_WARNING, question)
+            self.assertIn("refused for now", question)
+            await self.press(app, pilot, "Y")
+            self.assertEqual(
+                self.writes(fake),
+                [
+                    (
+                        "orch_answer",
+                        {
+                            "run_id": run_id,
+                            "request_id": "q1",
+                            "answer": "once",
+                            "message": "",
+                        },
+                    ),
+                    (
+                        "orch_answer",
+                        {
+                            "run_id": run_id,
+                            "request_id": "q2",
+                            "answer": "run",
+                            "message": "",
+                        },
+                    ),
+                ],
+            )
+            self.assertFalse(app.query_one("#orch-card").display)
+            await self.press(app, pilot, "y", "d")
+            self.assertEqual(len(fake.calls), 2)
+
+    async def test_key_hints_work_with_the_mouse(self):
+        async with self.dashboard(size=(120, 40)) as (app, pilot, fake, panel):
+            for selector in ("#orch-do-answer-deny", "#orch-do-pause"):
+                self.assertTrue(await pilot.click(selector))
+                await self.settle(app, pilot)
+            self.assertEqual(
+                [action for action, _ in fake.calls], ["orch_answer", "orch_pause"]
+            )
+            self.assertEqual(fake.calls[0][1]["answer"], "deny")
+
+    async def test_reply_text_survives_an_outage(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "r")
+            app.screen.query_one("#orch-text", TextArea).load_text("Later.")
+            fake.fail_next("unavailable", "orch_snapshot")
+            await self.refresh(app, pilot, panel)
+            self.assertIsInstance(app.screen, tui_orch._TextInput)
+            self.assertTrue(app.screen.query_one("#orch-send", Button).disabled)
+            self.assertEqual(
+                app.screen.query_one("#orch-text", TextArea).text, "Later."
+            )
+            await self.refresh(app, pilot, panel)
+            self.assertFalse(app.screen.query_one("#orch-send", Button).disabled)
+
+    async def test_reply_keeps_typed_text_and_never_resends(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "r")
+            self.assertIsInstance(app.screen, tui_orch._TextInput)
+            app.screen.query_one("#orch-text", TextArea).load_text("Use the stdlib.")
+            await pilot.pause()
+            fake.fail_next("plan-changed")
+            await self.click(app, pilot, "#orch-send")
+            self.assertIsInstance(app.screen, tui_orch._TextInput)
+            self.assertEqual(
+                app.screen.query_one("#orch-text", TextArea).text, "Use the stdlib."
+            )
+            fake.fail_next("unverified")
+            await self.click(app, pilot, "#orch-send")
+            self.assertIn("Nothing was retried", text(app, ".orch-modal-status"))
+            self.assertEqual(
+                [(p["answer"], p["message"]) for _, p in fake.calls],
+                [("deny", "Use the stdlib.")] * 2,
+            )
+            # The lost reply had taken effect: the question is gone, so no resend.
+            self.assertTrue(app.screen.query_one("#orch-send", Button).disabled)
+            await self.press(app, pilot, "escape")
+            self.assertEqual(len(fake.calls), 2)
+
+    async def test_a_question_that_changed_by_itself_cannot_be_allowed_blindly(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            panel.arm_seconds = 60
+            run = fake._runs[-1]
+            run.view["requests"].pop(0)  # answered elsewhere
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertIn("api.example.com", text(app, "#orch-question"))
+            await self.press(app, pilot, "y", "Y")
+            self.assertEqual(fake.calls, [])
+            await self.press(app, pilot, "d")
+            self.assertEqual(fake.calls[0][1]["answer"], "deny")
+
+    async def test_an_unseen_question_is_shown_in_full_before_it_is_allowed(self):
+        async with self.dashboard(size=(60, 20)) as (app, pilot, fake, panel):
+            self.assertTrue(panel.has_class("-narrow"))
+            await self.press(app, pilot, "y")
+            self.assertIsInstance(app.screen, tui_orch._AnswerReview)
+            self.assertEqual(fake.calls, [])
+            await self.click(app, pilot, "#orch-answer-once")
+            self.assertEqual(fake.calls[0][1]["answer"], "once")
+            self.assertNotIsInstance(app.screen, tui_orch._AnswerReview)
+
+    async def test_a_long_command_is_reviewed_before_it_is_allowed(self):
+        async with self.dashboard(size=(80, 24)) as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = ["echo ok\n" * 30 + "rm -rf build"]
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "y")
+            self.assertIsInstance(app.screen, tui_orch._AnswerReview)
+            self.assertIn("rm -rf build", text(app, "#orch-question-scroll Static"))
+            self.assertEqual(fake.calls, [])
+
+    async def limited(self, fake, app, pilot, panel, notice):
+        run = fake._runs[-1]
+        run.view["requests"][0]["message"] = notice
+        fake._touch(run)
+        await self.refresh(app, pilot, panel)
+        panel._armed_at = 0
+        self.assertIn(notice, text(app, "#orch-question"))
+        self.assertNotIn("For this run:", text(app, "#orch-question"))
+
+    def shown_answers(self, app):
+        return [
+            name
+            for name in ("answer-once", "answer-run", "answer-deny", "reply")
+            if app.query_one(f"#orch-do-{name}").display
+        ]
+
+    async def test_a_hidden_request_can_only_be_denied(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.limited(fake, app, pilot, panel, protocol.HIDDEN_NOTICE)
+            self.assertEqual(self.shown_answers(app), ["answer-deny", "reply"])
+            await self.press(app, pilot, "y", "Y")
+            self.assertEqual(len(app.screen_stack), 1)
+            self.assertEqual(fake.calls, [])
+            await self.press(app, pilot, "d")
+            self.assertEqual(fake.calls[0][1]["answer"], "deny")
+
+    async def test_hidden_patterns_leave_no_answer_for_the_run(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.limited(fake, app, pilot, panel, protocol.HIDDEN_PATTERNS_NOTICE)
+            self.assertEqual(
+                self.shown_answers(app), ["answer-once", "answer-deny", "reply"]
+            )
+            await self.press(app, pilot, "Y")
+            self.assertEqual(fake.calls, [])
+            await self.press(app, pilot, "y")
+            self.assertEqual(fake.calls[0][1]["answer"], "once")
+
+    async def test_allowing_a_long_command_waits_for_its_end(self):
+        command = "echo " + "a" * 990
+        async with self.dashboard(size=(60, 20)) as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = [command, "true\n" * 40 + "end"]
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "y")
+            review = app.screen
+            self.assertIsInstance(review, tui_orch._AnswerReview)
+            shown = text(app, "#orch-question-scroll Static").replace("\n  ", "")
+            self.assertIn(command, shown)
+            once = review.query_one("#orch-answer-once", Button)
+            self.assertTrue(once.disabled)
+            self.assertFalse(review.query_one("#orch-answer-deny", Button).disabled)
+            await self.press(app, pilot, "y", "Y")
+            self.assertEqual(fake.calls, [])
+            await self.press(app, pilot, "end")
+            self.assertFalse(once.disabled)
+            await self.press(app, pilot, "y")
+            self.assertEqual(fake.calls[0][1]["answer"], "once")
+
+    async def test_a_hidden_request_refusal_is_explained(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            fake.fail_next("request-hidden", "orch_answer")
+            await self.press(app, pilot, "Y")
+            self.assertIn("nothing was allowed", text(app, "#notice"))
+            self.assertTrue(app.query_one("#orch-card").display)
+
+    async def test_new_goal_sends_the_chosen_inputs(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "P", "n")
+            self.assertEqual(fake.ensure.call_count, 1)
+            form = app.screen
+            self.assertIsInstance(form, tui_orch._GoalForm)
+            options = [value for _, value in form.query_one("#orch-model")._options]
+            self.assertIn("example-a/sol", options)
+            self.assertNotIn("github-copilot/sonnet", options)
+            form.query_one("#orch-goal", TextArea).load_text("Add a summary command.")
+            form.query_one("#orch-model", Select).value = "example-a/sol"
+            form.query_one(
+                "#orch-model-reviewer", Select
+            ).value = "example-b/sonnet#high"
+            form.query_one("#orch-agents-limit", Select).value = 2
+            await pilot.pause()
+            await self.click(app, pilot, "#orch-start")
+            ((action, payload),) = fake.calls
+            self.assertEqual(action, "orch_start")
+            payload.pop("request_key")
+            self.assertEqual(
+                payload,
+                {
+                    "base": "HEAD",
+                    "goal": "Add a summary command.",
+                    "approval": "ask",
+                    "permissions": "auto",
+                    "max_agents": 2,
+                    "planner_model": "example-a/sol",
+                    "builder_model": "example-a/sol",
+                    "reviewer_model": "example-b/sonnet#high",
+                    "source": "textual",
+                },
+            )
+            self.assertNotIsInstance(app.screen, tui_orch._GoalForm)
+            self.assertEqual(panel._selected, fake.run_ids[0])
+            self.assertIn("Add a summary command.", text(app, "#orch-head"))
+            self.assertEqual(panel._drafts, {})
+
+    async def test_unconfirmed_start_waits_for_the_user_and_cannot_start_twice(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            count = len(fake.run_ids)
+            await self.press(app, pilot, "n")
+            form = app.screen
+            form.query_one("#orch-goal", TextArea).load_text("Tidy the loader.")
+            form.query_one("#orch-model", Select).value = "example-a/sol"
+            await pilot.pause()
+            fake.fail_next("unverified", "orch_start")
+            await self.click(app, pilot, "#orch-start")
+            self.assertIs(app.screen, form)
+            self.assertEqual(
+                form.query_one("#orch-goal", TextArea).text, "Tidy the loader."
+            )
+            self.assertIn("not confirmed", text(app, ".orch-modal-status"))
+            self.assertEqual(
+                str(form.query_one("#orch-start", Button).label), "Start again"
+            )
+            await self.refresh(app, pilot, panel)
+            self.assertEqual(len(fake.calls), 1)
+            await self.click(app, pilot, "#orch-start")
+            self.assertEqual(len(fake.calls), 2)
+            self.assertEqual(fake.calls[0], fake.calls[1])
+            self.assertEqual(len(fake.run_ids), count + 1)
+
+    async def test_one_unreadable_run_keeps_the_list_and_recovers(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            runs = panel.query_one("#orch-runs", OptionList)
+            count = runs.option_count
+            run = fake._runs[-1]
+            fake._touch(run)
+            fake.fail_next("unverified", "orch_run")
+            await self.refresh(app, pilot, panel)
+            self.assertIn("could not be read", text(app, "#orch-head"))
+            self.assertFalse(app.query_one("#orch-card").display)
+            self.assertEqual(runs.option_count, count)
+            await self.refresh(app, pilot, panel)
+            self.assertIn("Add a workspace summary command", text(app, "#orch-head"))
+
+    async def test_offline_clears_stale_state_and_keeps_typed_input(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "n")
+            form = app.screen
+            form.query_one("#orch-goal", TextArea).load_text("Keep me.")
+            form.query_one("#orch-model", Select).value = "example-a/sol"
+            await pilot.pause()
+            fake.close()
+            await self.refresh(app, pilot, panel)
+            self.assertIs(app.screen, form)
+            self.assertTrue(form.query_one("#orch-start", Button).disabled)
+            self.assertIn("unavailable", text(app, ".orch-modal-status"))
+            self.assertEqual(form.query_one("#orch-goal", TextArea).text, "Keep me.")
+            self.assertEqual(panel.query_one("#orch-runs", OptionList).option_count, 0)
+            self.assertIsNone(panel.run_view(panel._selected))
+            self.assertFalse(panel.query_one("#orch-card").display)
+            self.assertEqual(
+                str(app.screen_stack[0].query_one("#nav-factory", Button).label),
+                "8 Factory",
+            )
+            await self.press(app, pilot, "escape", "y", "d", "X", "a", "space")
+            self.assertEqual(fake.calls, [])
+            self.assertEqual(panel._drafts[WORKSPACE], "Keep me.")
+            self.assertIn("offline", text(app, "#orch-summary"))
+
+    async def test_a_replaced_coordinator_closes_bound_windows(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "X")
+            self.assertIsInstance(app.screen, tui_orch._Confirm)
+            fake.generation = "f" * 32
+            await self.refresh(app, pilot, panel)
+            self.assertNotIsInstance(app.screen, tui_orch._Confirm)
+            self.assertEqual(fake.calls, [])
+
+    async def test_switching_workspace_closes_windows_and_clears_the_view(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "m")
+            self.assertIsInstance(app.screen, tui_orch._TextInput)
+            app.screen_stack[0].query_one(
+                "#workspace-picker", Select
+            ).value = fixtures.OTHER
+            await self.settle(app, pilot)
+            self.assertNotIsInstance(app.screen, tui_orch._TextInput)
+            self.assertEqual(panel.query_one("#orch-runs", OptionList).option_count, 0)
+
+    async def test_message_and_stop_agent_act_on_the_selected_builder(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            run_id = fake.run_ids[0]
+            table = app.query_one("#orch-agents", DataTable)
+            table.move_cursor(row=1)
+            await self.settle(app, pilot)
+            await self.press(app, pilot, "m")
+            app.screen.query_one("#orch-text", TextArea).load_text("Short output.")
+            await pilot.pause()
+            await self.click(app, pilot, "#orch-send")
+            await self.press(app, pilot, "x")
+            self.assertIsInstance(app.screen, tui_orch._Confirm)
+            self.assertEqual(app.screen.focused.id, "orch-cancel")
+            await self.click(app, pilot, "#orch-confirm")
+            self.assertEqual(
+                self.writes(fake),
+                [
+                    (
+                        "orch_message",
+                        {"run_id": run_id, "agent_id": "t1", "text": "Short output."},
+                    ),
+                    ("orch_stop_agent", {"run_id": run_id, "agent_id": "t1"}),
+                ],
+            )
+            self.assertIn("skipped", text(app, "#orch-head"))
+
+    async def test_pause_resume_and_stop_run(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "space")
+            self.assertIn("Paused", text(app, "#orch-head"))
+            await self.press(app, pilot, "space", "X")
+            await self.click(app, pilot, "#orch-confirm")
+            self.assertEqual(
+                [action for action, _ in fake.calls],
+                ["orch_pause", "orch_resume", "orch_stop"],
+            )
+            self.assertFalse(app.query_one("#orch-card").display)
+
+    async def test_plan_is_read_and_approved_at_its_revision(self):
+        async with self.dashboard("plan") as (app, pilot, fake, panel):
+            plan = text(app, "#orch-plan")
+            for expected in (
+                "Cover the new command",
+                "python3 -m pytest -q",
+                "uv sync --frozen",
+            ):
+                self.assertIn(expected, plan)
+            await self.press(app, pilot, "a")
+            self.assertIsInstance(app.screen, tui_orch._PlanReview)
+            self.assertEqual(fake.calls, [])
+            await self.click(app, pilot, "#orch-approve")
+            self.assertEqual(
+                self.writes(fake),
+                [
+                    (
+                        "orch_approve",
+                        {"run_id": fake.run_ids[0], "plan_revision": 1},
+                    )
+                ],
+            )
+            self.assertFalse(app.query_one("#orch-plan").display)
+
+    async def test_a_changed_plan_cannot_be_approved(self):
+        async with self.dashboard("plan") as (app, pilot, fake, panel):
+            await self.press(app, pilot, "a")
+            run = fake._runs[-1]
+            run.view["plan"]["revision"] = 2
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertTrue(app.screen.query_one("#orch-approve", Button).disabled)
+            self.assertIn("plan changed", text(app, ".orch-modal-status"))
+
+    async def test_apply_needs_both_acknowledgements_and_binds_the_head(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            result = text(app, "#orch-result")
+            for expected in (
+                "scripts/release.sh · script",
+                "Unit tests: passed",
+                "Requests changes",
+                "A missing workspace is not handled.",
+                "uncommitted",
+            ):
+                self.assertIn(expected, result + text(app, "#orch-head"))
+            await self.press(app, pilot, "a")
+            apply = app.screen.query_one("#orch-apply-confirm", Button)
+            self.assertTrue(apply.disabled)
+            app.screen.query_one("#orch-ack-flags", Checkbox).value = True
+            await pilot.pause()
+            self.assertTrue(apply.disabled)
+            app.screen.query_one("#orch-ack-findings", Checkbox).value = True
+            await pilot.pause()
+            self.assertFalse(apply.disabled)
+            await self.click(app, pilot, "#orch-apply-confirm")
+            self.assertEqual(
+                self.writes(fake),
+                [
+                    (
+                        "orch_apply",
+                        {
+                            "run_id": fake.run_ids[0],
+                            "head": "b" * 40,
+                            "ack_flags": True,
+                            "ack_findings": True,
+                        },
+                    )
+                ],
+            )
+            self.assertNotIsInstance(app.screen, tui_orch._ApplyReview)
+
+    async def test_failed_runs_give_reasons_and_offer_no_apply(self):
+        async with self.dashboard("failed") as (app, pilot, fake, panel):
+            self.assertIn(protocol.REASON_TEXT["checks"], text(app, "#orch-head"))
+            self.assertIn("on the base commit: passed", text(app, "#orch-result"))
+            await self.press(app, pilot, "a")
+            self.assertEqual(len(app.screen_stack), 1)
+            await self.press(app, pilot, "o")
+            self.assertIn("1 failed, 2 passed", text(app, "#orch-pages Static"))
+            await self.press(app, pilot, "escape", "D")
+            await self.click(app, pilot, "#orch-confirm")
+            self.assertEqual(fake.calls[-1][0], "orch_discard")
+
+    async def test_diff_and_transcript_are_read_only_views(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            await self.press(app, pilot, "v")
+            self.assertIn("+    summary = summarize()", text(app, "#orch-pages Static"))
+            await self.press(app, pilot, "escape", "t")
+            self.assertIn("Nothing recorded", text(app, ".orch-modal-status"))
+            self.assertEqual(fake.calls, [])
+
+    async def test_transcript_follows_new_entries(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "t")
+            pages = app.screen.query_one("#orch-pages")
+
+            def shown():
+                return "".join(str(w.content) for w in pages.query(Static))
+
+            self.assertIn("I will add tests", shown())
+            fake._say(fake._runs[-1], "t2", "tool", "read tests/test_summary.py")
+            app.screen.read()
+            await self.settle(app, pilot)
+            self.assertIn("read tests/test_summary.py", shown())
+            self.assertEqual(shown().count("I will add tests"), 1)
+            fake.close()
+            await self.refresh(app, pilot, panel)
+            self.assertEqual(shown(), "")
+            self.assertIn("no longer current", text(app, ".orch-modal-status"))
+
+    async def test_read_only_offers_no_change(self):
+        async with self.dashboard(read_only=True) as (app, pilot, fake, panel):
+            await self.press(app, pilot, "n", "y", "d", "r", "m", "x", "X", "space")
+            self.assertEqual(len(app.screen_stack), 1)
+            self.assertEqual(fake.calls, [])
+            fake.ensure.assert_not_called()
+            self.assertIn("read only", text(app, "#orch-summary"))
+            self.assertFalse(app.query_one("#orch-do-new_goal").display)
+            self.assertFalse(app.query_one("#orch-answers").query_one("Button").display)
+
+    async def test_untrusted_text_is_shown_literally(self):
+        hostile = "[b]x[/] [@click=app.quit]y[/]"
+        async with self.dashboard() as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["title"] = hostile
+            run.view["summary"] = hostile
+            run.view["agents"][1]["latest"] = hostile
+            run.view["requests"][0]["resources"] = [hostile]
+            run.view["notes"][0]["text"] = hostile + "\n23:59  You → all  message"
+            fake._touch(run)
+            run.view["summary"] = hostile
+            await self.refresh(app, pilot, panel)
+            for selector in ("#orch-head", "#orch-question", "#orch-notes"):
+                self.assertIn(hostile, text(app, selector))
+            table = app.query_one("#orch-agents", DataTable)
+            self.assertEqual(str(table.get_row_at(1)[-1]), hostile)
+            self.assertEqual(len(text(app, "#orch-notes").split("\n23:59")), 1)
+
+    async def test_an_unknown_flag_category_is_still_shown(self):
+        # A newer coordinator may send a category this release does not know.
+        with patch.object(protocol, "valid_reply", return_value=True):
+            async with self.dashboard("ready") as (app, pilot, fake, panel):
+                run = fake._runs[-1]
+                run.view["result"]["flags"][0]["category"] = "new-kind"
+                fake._touch(run)
+                await self.refresh(app, pilot, panel)
+                self.assertIn("ci.yml · new-kind", text(app, "#orch-result"))
+
+    async def test_developer_logging_disables_text_entry(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            with patch.object(tui_orch.constants, "DEBUG", True):
+                await self.press(app, pilot, "n", "r")
+            self.assertEqual(len(app.screen_stack), 1)
+            fake.ensure.assert_not_called()
+
+    async def test_coordinator_that_will_not_start_keeps_the_draft(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            panel._drafts[WORKSPACE] = "Still here."
+            fake.ensure.side_effect = tui_orch._client().FactoryError("unavailable")
+            await self.press(app, pilot, "n")
+            self.assertEqual(len(app.screen_stack), 1)
+            self.assertIn("not available", text(app, "#notice"))
+            fake.ensure.side_effect = None
+            await self.press(app, pilot, "n")
+            self.assertEqual(
+                app.screen.query_one("#orch-goal", TextArea).text, "Still here."
+            )
+
+    async def test_every_change_makes_sure_the_coordinator_runs(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "d", "space")
+            self.assertEqual(fake.ensure.call_count, 2)
+            fake.ensure.side_effect = tui_orch._client().FactoryError("owner-required")
+            await self.press(app, pilot, "space")
+            self.assertIn("Open the workspace", text(app, "#notice"))
+            self.assertEqual(
+                [action for action, _ in fake.calls], ["orch_answer", "orch_pause"]
+            )
+
+    @needs_recovery
+    async def test_recovery_is_offered_only_for_recoverable_runs(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "R")
+            self.assertEqual(len(app.screen_stack), 1)
+            self.assertFalse(app.query_one("#orch-do-recover").display)
+        async with self.dashboard("recover") as (app, pilot, fake, panel):
+            run_id = fake.run_ids[0]
+            head = text(app, "#orch-head")
+            self.assertIn("did not finish cleanly", head)
+            self.assertIn("Apply: Recover the unfinished apply first", head)
+            self.assertIn(
+                "Recover the unfinished apply before", text(app, "#orch-result")
+            )
+            await self.press(app, pilot, "R")
+            self.assertEqual(app.screen.focused.id, "orch-cancel")
+            await self.click(app, pilot, "#orch-confirm")
+            self.assertEqual(fake.calls, [("orch_recover", {"run_id": run_id})])
+            self.assertFalse(app.query_one("#orch-do-recover").display)
+
+    @needs_recovery
+    async def test_a_refused_checkout_can_be_applied_again(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["result"]["apply"].update(blockers=["checkout"], needs=[])
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertIn("The last apply was refused.", text(app, "#orch-result"))
+            await self.press(app, pilot, "a")
+            await self.click(app, pilot, "#orch-apply-confirm")
+            self.assertEqual([action for action, _ in fake.calls], ["orch_apply"])
+
+    async def test_every_scenario_renders_at_every_size(self):
+        for scenario in SCENARIOS:
+            for size in SIZES:
+                with self.subTest(scenario=scenario, size=size):
+                    async with self.dashboard(scenario, size=size) as (
+                        app,
+                        pilot,
+                        fake,
+                        panel,
+                    ):
+                        width, height = size
+                        shown = [
+                            button
+                            for selector in ("#orch-bar", "#orch-keys")
+                            for button in panel.query_one(selector).query(
+                                tui_orch._Action
+                            )
+                            if button.display and button.region.area
+                        ]
+                        self.assertTrue(shown)
+                        for button in shown:
+                            self.assertLessEqual(button.region.right, width)
+                            self.assertLessEqual(button.region.bottom, height)
+                        if scenario == "unavailable":
+                            self.assertIn("Linux 7.1", text(app, "#orch-notice"))
+                            continue
+                        narrow = panel.has_class("-narrow")
+                        self.assertEqual(narrow, width == 60)
+                        self.assertTrue(app.query_one("#orch-runs").region.area)
+                        if narrow:
+                            await self.press(app, pilot, "enter")
+                            self.assertFalse(app.query_one("#orch-runs").region.area)
+                        self.assertTrue(app.query_one("#orch-main").region.area)
+                        if panel.run_view(panel._selected)["requests"]:
+                            card = app.query_one("#orch-card")
+                            if width >= 80:
+                                self.assertGreater(card.region.area, 0)
+                        if narrow:
+                            await self.press(app, pilot, "escape")
+                            self.assertTrue(app.query_one("#orch-runs").region.area)
+
+
+if __name__ == "__main__":
+    unittest.main()

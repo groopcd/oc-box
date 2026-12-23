@@ -23,6 +23,7 @@ from textual.widgets import (
     Static,
     TabbedContent,
     TextArea,
+    Collapsible,
 )
 from textual.widget import Widget
 
@@ -732,6 +733,7 @@ class FactoryPanel(Vertical, can_focus=True):
         self._awaiting_refresh = False
         self._started_run = None
         self._details_target = None
+        self._folded = True  # the section's state as last set by this panel
         # A receipt is specific to one registration. Keep it through service
         # replacement or navigation in this dashboard, never in user files.
         self._pending_reviews = {}
@@ -937,6 +939,24 @@ class FactoryPanel(Vertical, can_focus=True):
         self.query_one("#factory-details-scroll").display = snapshot is not None
         self.query_one("#factory-run-details").display = snapshot is not None
         self._render_run()
+        self._sync_section()
+
+    def _sync_section(self):
+        """Fold these workflows away only while the orchestrator is offered.
+
+        A coordinator without it leaves them as the tab's only controls. After the
+        user folds or unfolds the section themselves, it is left alone.
+        """
+        if self._snapshot is None:
+            return
+        section = next(
+            (node for node in self.ancestors if isinstance(node, Collapsible)), None
+        )
+        if section is None or section.collapsed != self._folded:
+            return
+        capabilities = self._snapshot.get("capabilities")
+        self._folded = isinstance(capabilities, list) and "orchestrate" in capabilities
+        section.collapsed = self._folded
 
     def _forms(self):
         return [
