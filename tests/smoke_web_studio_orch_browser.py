@@ -651,7 +651,7 @@ class Flow:
     def choose_models(self):
         model = self.at('[data-orch-goal] [name="model"]')
         model.focus()  # using the form is what loads the models
-        self.expect(model.locator("option")).to_have_count(4, timeout=10_000)
+        self.expect(model.locator("option")).to_have_count(5, timeout=10_000)
         self.expect(model.locator("option[disabled]")).to_have_count(1)
         model.select_option("example-a/sol")
 
@@ -736,7 +736,7 @@ class Flow:
             "Models load when you use this form."
         )
         goal.focus()
-        expect(model.locator("option")).to_have_count(4, timeout=10_000)
+        expect(model.locator("option")).to_have_count(5, timeout=10_000)
         expect(tests).to_contain_text("GPT-6.2 Sol")
         assert self.listed() == 1
         # A list still loading is asked for again only while the form has focus.
@@ -759,7 +759,7 @@ class Flow:
         assert self.listed() == stopped
         self.studio("set", values={"models_state": "ready"})
         goal.focus()
-        expect(model.locator("option")).to_have_count(4, timeout=10_000)
+        expect(model.locator("option")).to_have_count(5, timeout=10_000)
         self.checked.append("browsing_lists_no_models")
 
     def overview(self):
