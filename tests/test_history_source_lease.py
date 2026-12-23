@@ -1972,6 +1972,15 @@ class Database24Tests(unittest.TestCase):
         capture = Mock()
         self.assertIsNone(check(purge_inventory=capture, config_project=str(config)))
         capture.assert_called_once()
+        # A home without that folder is judged exactly as if none were named.
+        missing = str(self.project.parent / "no-config")
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+            check(config_project=missing)
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM project WHERE id='configdir'")
+        self.assertIsNone(check(config_project=missing))
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(row, ("configdir", str(config)))
         with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             db.execute(row, ("foreign", "/synthetic/other"))
         with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):

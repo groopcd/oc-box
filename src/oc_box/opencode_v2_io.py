@@ -1591,9 +1591,7 @@ def history_source_database(
                 require_transcript_columns=purge_inventory is not None,
                 serial_store_check=(
                     lambda snapshot: guards["_history_source_2x_refusal"](
-                        snapshot,
-                        project,
-                        *((config_project,) if config_project else ()),
+                        snapshot, project, config_project
                     )
                 )
                 if exact
