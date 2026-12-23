@@ -17,7 +17,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oc_box import factory_cli, factory_client, factory_native, factory_orch
+from oc_box import activity_log, factory_cli, factory_client, factory_native
+from oc_box import factory_orch
 from oc_box import factory_mcp, factory_orch_daemon, factory_orch_host
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
@@ -423,6 +424,24 @@ class OrchestratorCase(unittest.TestCase):
                     "complete": True,
                     "message": "",
                 }
+            ],
+        )
+
+
+class FailureJournalTests(OrchestratorCase):
+    def test_only_known_words_from_the_engine_are_journaled(self):
+        state = str(self.root / "journal")
+        with patch.dict(os.environ, {"OC_BOX_STATE_HOME": state}):
+            self.orchestrator._journal_failures(
+                ["walk ENOENT", "server-exit SIGABRT", "/etc secret", 5]
+            )
+            self.orchestrator._journal_failures("walk ENOENT")
+            records = activity_log.read_events(state)
+        self.assertEqual(
+            [(r["workspace"], r["step"], r["cause"]) for r in records],
+            [
+                (WORKSPACE, "walk", "ENOENT"),
+                (WORKSPACE, "server-exit", "SIGABRT"),
             ],
         )
 
@@ -1695,6 +1714,22 @@ class HostTests(unittest.TestCase):
         self.assertTrue(self.host.stop_unchanged(baseline))
         workspace_control.request_stop(self.path)
         self.assertFalse(self.host.stop_unchanged(baseline))
+
+    def test_engine_failure_notes_reach_their_handler(self):
+        script = (
+            "import json, sys\n"
+            "sys.stdin.readline()\n"
+            "print(json.dumps({'event': 'ready'}), flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    print(json.dumps({'seq': json.loads(line)['seq'], 'ok': True,"
+            " 'data': {}, 'diagnostics': ['walk ENOENT']}), flush=True)\n"
+        )
+        link = factory_orch_host.EngineLink([sys.executable, "-c", script], b"{}")
+        self.addCleanup(link.close, wait=10)
+        notes = []
+        link.on_notes = notes.append
+        self.assertEqual(link.call("ping"), {})
+        self.assertEqual(notes, [["walk ENOENT"]])
 
     def test_the_engine_command_is_the_private_workspace_exec(self):
         secret = "synthetic-password-" + "x" * 20

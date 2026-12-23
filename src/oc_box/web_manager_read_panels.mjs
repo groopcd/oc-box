@@ -174,7 +174,7 @@ const logTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 const words = text => new Set(text.trim().split(/\s+/u));
 const activityEvents = words(`command.started command.finished command.failed tui.started tui.finished
   session.archived session.unarchived session.deleted session.favorited lifecycle.stage lifecycle.notice
-  history.cancel history.wait history.pass history.recovery history.result`);
+  history.cancel history.wait history.pass history.recovery history.result factory.failed`);
 const preparationEvents = words("preparation.started preparation.finished");
 const preparationCommands = words("start reset sync web runtime-check");
 const preparationStages = words(`container-image baseline-packages baseline-tools native-cli-install
@@ -182,6 +182,11 @@ const preparationStages = words(`container-image baseline-packages baseline-tool
 const stages = words(`backend version workspace container credentials configuration bootstrap dependencies service
   session client history-cancel history-wait history-sync history-recovery standalone private-endpoint post-stop-reader
   foreground-query background-query poll-delay shutdown`);
+// Errno and signal names differ between systems, and Python has checked them.
+const systemCause = /^(?:E|SIG)[A-Z0-9]{1,20}$/u;
+const causeWords = words(`check timeout closed exit invalid http other OSError ValueError TypeError KeyError
+  IndexError AttributeError RuntimeError MemoryError RecursionError UnicodeDecodeError JSONDecodeError
+  RemoteDisconnected BadStatusLine IncompleteRead`);
 const logCategories = {
   command: words(`start stop sync reset repair terminal web upgrade secrets credentials backup backup-info
     restore purge list distros status doctor runtime-check completion tui sessions`),
@@ -191,6 +196,8 @@ const logCategories = {
     refused startup-failed holder-active schema io interrupted not-needed sync-failed scope-unavailable
     client-failed source-unavailable stop-requested video-state machine-state blob-state host-service-state
     build-plugin-failed stage-image scratch-creation write-unclean`),
+  step: words(`platform kernel landlock userns mounts network seccomp layout setup descriptors paths walk
+    fork init command exec launch forwarder server-start server-request server-exit reap engine`),
 };
 const logMetrics = words(`sessions exported unchanged updated pending interrupted inventory_ms db_hash_ms
   archive_check_ms export_ms archive_ms destination_ms db_fastpath_hits foreground jobs_running
@@ -322,7 +329,10 @@ function logMessage(source, message) {
     const [key, value, extra] = token.split("=");
     if (value === undefined || extra !== undefined || seen.has(key)) return false;
     seen.add(key);
-    if (Object.hasOwn(logCategories, key)) {
+    if ((key === "step" || key === "cause") && event !== "factory.failed") return false;
+    if (key === "cause") {
+      if (!causeWords.has(value) && !systemCause.test(value)) return false;
+    } else if (Object.hasOwn(logCategories, key)) {
       const choices = !preparation ? logCategories[key] :
         key === "command" ? preparationCommands : key === "stage" ? preparationStages : logCategories[key];
       if (!choices.has(value)) return false;

@@ -49,7 +49,7 @@ _OUTPUT_LIMIT = 64 * 1024
 _CHANGES_LIMIT = 4 * 1024 * 1024
 _TAG_LIMIT = 5000
 # Settings that keep an agent inside its sandbox; extras may not replace them.
-_OWN_CONFIG = frozenset({"update", "model", "providers"})
+_OWN_CONFIG = frozenset({"update", "model", "providers", "shell"})
 _OWN_ENV = frozenset({"HOME", "PATH", "TMPDIR", "VIRTUAL_ENV", "BASH_ENV"})
 _OWN_ENV_PREFIXES = ("XDG_", "OPENCODE_")
 # Of a launch's processes and threads, those kept for OpenCode itself. It aborts
@@ -90,8 +90,8 @@ REASONS = {
 
 
 class AgentError(Exception):
-    def __init__(self, code):
-        self.code = code
+    def __init__(self, code, cause=None):
+        self.code, self.cause = code, cause  # see factory_sandbox.note
         super().__init__(REASONS[code])
 
 
@@ -669,6 +669,7 @@ class Agent:
     def _reap(self, *gids):
         for gid in gids or list(self._gids):
             if not reap(gid):
+                factory_sandbox.note("reap", "timeout")
                 raise AgentError("survivors")
             self._gids.discard(gid)
 
@@ -942,8 +943,11 @@ class Agent:
         agents = dict(self._config_extra.get("agents", {}))
         # Titles would otherwise ask for a cheaper catalog model.
         agents["title"] = {**agents.get("title", {}), "model": name}
+        # The project could otherwise choose "sh", which reads no BASH_ENV.
+        shell = {"shell": "/bin/bash"} if os.path.exists("/bin/bash") else {}
         return {
             **self._config_extra,
+            **shell,
             "update": "disable",
             "model": name,
             "agents": agents,
@@ -1009,8 +1013,10 @@ class Agent:
                 self._discard_output(self._server.stdout)
             query = urlencode({"location[directory]": self.clone})
             self._json("GET", "/api/location?" + query)
-        except BaseException:
+        except BaseException as error:
             stopped = self._cancelled or stops != self._stops
+            if not stopped and isinstance(error, AgentError):
+                factory_sandbox.note("server-start", error.cause or "other")
             self.stop()
             if stopped:
                 raise AgentError("stopped") from None
@@ -1026,18 +1032,6 @@ class Agent:
             os.mkdir(path, 0o700)
         _remove_tree(self.venv)  # its programs would come first on PATH
 
-    def _command_limits(self):
-        """A file that gives every command of the agent a lower process limit.
-
-        OpenCode runs commands with ``bash -c``, which reads ``BASH_ENV`` first.
-        """
-        path = os.path.join(self.box, "command-limits.sh")
-        _remove_tree(path)  # the agent can write here, so it could be a link
-        with open(path, "x") as handle:
-            limit = factory_sandbox.PROCESS_LIMIT - _SERVER_THREADS
-            handle.write(f"ulimit -u {limit} 2>/dev/null\n")
-        return path
-
     def _launch_server(self):
         """Start the relay and the server; return a descriptor of its output."""
         model = os.path.join(self._ctl, "model.sock")
@@ -1048,7 +1042,7 @@ class Agent:
             budgets=(self.budget, self.run_budget),
         )
         env = {**self.environment(), **self._env_extra}
-        env["BASH_ENV"] = self._command_limits()
+        env["BASH_ENV"] = factory_sandbox.COMMAND_LIMITS
         env["OPENCODE_PASSWORD"] = self._password
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
         self.state = "running"
@@ -1069,6 +1063,7 @@ class Agent:
                 forward={**self._forward_extra, MODEL_PORT: model},
                 api_fd=listener.fileno(),
             )
+            spec["command_processes"] = factory_sandbox.PROCESS_LIMIT - _SERVER_THREADS
             # Closing stdin stops the server, also if this process dies.
             self._server = factory_sandbox.spawn(
                 spec,
@@ -1086,11 +1081,11 @@ class Agent:
             while b"\n" not in received:
                 left = deadline - time.monotonic()
                 if left <= 0 or len(received) > 65536:
-                    raise AgentError("server")
+                    raise AgentError("server", "timeout" if left <= 0 else "invalid")
                 if select.select([descriptor], [], [], min(left, 1))[0]:
                     chunk = os.read(descriptor, 4096)
                     if not chunk:
-                        raise AgentError("server")
+                        raise AgentError("server", self._ending())
                     received += chunk
         finally:
             os.close(descriptor)
@@ -1115,12 +1110,22 @@ class Agent:
         server = self._server  # ``stop`` may run in another thread
         return server is not None and server.poll() is None
 
+    def _ending(self):
+        """How the server that stopped answering ended, for the diagnostics."""
+        server, status = self._server, None
+        if server is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                status = server.wait(2)
+        return factory_sandbox.exit_cause(status)
+
     def request(self, method, path, body=None, *, timeout=60, limit=_REPLY_LIMIT):
         """One bounded request to the agent's server; its reply is untrusted."""
         self._require("running")
         # The agent could kill its server and listen in its place.
         if not self.alive:
-            raise AgentError("server")
+            cause = self._ending()
+            factory_sandbox.note("server-exit", cause)
+            raise AgentError("server", cause)
         token = base64.b64encode(f"opencode:{self._password}".encode()).decode()
         connection = _UnixHTTP(os.path.join(self._ctl, "api.sock"), timeout)
         # A reply that trickles in would otherwise outlive the socket timeout.
@@ -1130,6 +1135,7 @@ class Agent:
         )
         watchdog.daemon = True
         watchdog.start()
+        started, stops = time.monotonic(), self._stops
         try:
             connection.request(
                 method,
@@ -1145,8 +1151,12 @@ class Agent:
             if len(data) > limit:
                 raise AgentError("api")
             return response.status, data
-        except (OSError, http.client.HTTPException, ValueError):
-            raise AgentError("api") from None
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            late = time.monotonic() - started >= timeout
+            cause = "timeout" if late else factory_sandbox.cause_of(error)
+            if stops == self._stops:  # not because the agent was stopped
+                factory_sandbox.note("server-request", cause)
+            raise AgentError("api", cause) from None
         finally:
             watchdog.cancel()
             connection.close()
@@ -1158,7 +1168,9 @@ class Agent:
         except (ValueError, RecursionError):
             value = None
         if not isinstance(value, dict):
-            raise AgentError("api")
+            cause = "http" if status != 200 else "invalid"
+            factory_sandbox.note("server-request", cause)
+            raise AgentError("api", cause)
         return value
 
     def _session_path(self, session, suffix="", base="/api/session/"):
@@ -1238,6 +1250,9 @@ class Agent:
                 factory_sandbox.end(process)
             server, self._server = self._server, None
             if server is not None:
+                if server.poll() not in (None, 0):  # it died by itself
+                    cause = factory_sandbox.exit_cause(server.poll())
+                    factory_sandbox.note("server-exit", cause)
                 with contextlib.suppress(OSError):
                     server.stdin.close()
                 with contextlib.suppress(subprocess.TimeoutExpired):

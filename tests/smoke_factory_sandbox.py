@@ -292,6 +292,7 @@ def make_project(directory, facts):
     # Links into the checkout by absolute path, as some projects commit them.
     (project / "self_file").symlink_to(project / "app.py")
     (project / "self_root").symlink_to(project)
+    (project / "opencode.json").write_text(json.dumps({"shell": "/bin/sh"}))
     (project / ".gitignore").write_text(".env\nplugin-report.json\n")
     plugins = project / ".opencode/plugins"
     plugins.mkdir(parents=True)
@@ -441,7 +442,9 @@ def lifecycle(args, agent, project, facts, tcp, canary):
     )
     agent.wait(session, 60)
     time.sleep(9)  # the processes are given back
-    again = [shell("echo $(ulimit -u)")]
+    # The limit file is out of reach, and the project's own shell choice is not
+    # used: "sh" would not read it.
+    again = [shell(': > "$BASH_ENV"'), shell("echo $(ulimit -u)")]
     agent.prompt(session, "SCRIPT:" + json.dumps(again) + ":END")
     check(
         "and survives it, with commands below the sandbox's limit",

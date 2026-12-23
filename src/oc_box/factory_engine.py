@@ -749,6 +749,8 @@ class Engine:
 
     # ---- output --------------------------------------------------------------
     def send(self, value):
+        if notes := factory_sandbox.take_notes():
+            value = {**value, "diagnostics": notes}
         data = json.dumps(value, separators=(",", ":")).encode() + b"\n"
         if len(data) > LINE_LIMIT:
             if "seq" not in value:
@@ -1268,7 +1270,8 @@ class Engine:
                 error.code, "artifact" if error.code == "bundle" else "engine"
             )
             reply = _failure(sequence, code, error.code)
-        except Exception:
+        except Exception as error:
+            factory_sandbox.note("engine", factory_sandbox.cause_of(error))
             reply = _failure(sequence, "engine", uncertain=True)
         self.send(reply)
 

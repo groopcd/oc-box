@@ -21,11 +21,12 @@ import time
 import uuid
 
 if __package__:
-    from . import factory_orch_host, factory_orch_stages, factory_relay
+    from . import activity_log, factory_orch_host, factory_orch_stages, factory_relay
     from . import factory_sandbox
     from . import factory_orch_protocol as protocol
     from .factory_client import FactoryError
 else:
+    import activity_log
     import factory_orch_host
     import factory_orch_protocol as protocol
     import factory_orch_stages
@@ -582,6 +583,14 @@ class Orchestrator:
         self._touch(run)
 
     # ---- engine -----------------------------------------------------------------
+    def _journal_failures(self, notes):
+        """Keep why the engine says something failed; the journal takes known words."""
+        for note in notes[:32] if isinstance(notes, list) else ():
+            step, _, cause = str(note).partition(" ")
+            activity_log.record_event(
+                "factory.failed", workspace=self.workspace_id, step=step, cause=cause
+            )
+
     def _engine(self, run_id, mode, *, on_event=None, on_exit=None):
         """Start an engine and hand it the workspace server to read."""
         if self._payload is None:
@@ -593,6 +602,7 @@ class Orchestrator:
             link = factory_orch_host.EngineLink(
                 command, data, on_event=on_event, on_exit=on_exit
             )
+            link.on_notes = self._journal_failures
         try:
             info = link.call(
                 "init",
