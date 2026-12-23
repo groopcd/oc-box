@@ -14,7 +14,7 @@ import threading
 import time
 import tty
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_box import file_preview_host, host_drop_input, terminal_ui
 
@@ -340,6 +340,98 @@ class FactoryLineKeyTests(unittest.TestCase):
         self.assertGreaterEqual(calls[1] - calls[0], 0.1)
 
 
+class FactoryClosingTests(unittest.TestCase):
+    """A menu that ends by itself must not let typing through to the app."""
+
+    def setUp(self):
+        self.master, self.slave = pty.openpty()
+        for fd in (self.master, self.slave):
+            self.addCleanup(os.close, fd)
+        tty.setraw(self.slave)
+        available = patch.object(
+            terminal_ui, "factory_terminal_available", return_value=True
+        )
+        available.start()
+        self.addCleanup(available.stop)
+
+    def terminal(self, idle=None, stopped=lambda: False):
+        return terminal_ui._FactoryTerminal(
+            self.slave, self.slave, time.monotonic() + (idle or 30), stopped, idle
+        )
+
+    def typing(self, *pieces):
+        """Type ``(pause, bytes)`` pieces from another thread."""
+
+        def type_them():
+            for pause, piece in pieces:
+                time.sleep(pause)
+                os.write(self.master, piece)
+
+        typist = threading.Thread(target=type_them)
+        typist.start()
+        self.addCleanup(typist.join)
+
+    def read(self, terminal, **options):
+        return terminal.line(
+            prompt="> ", deadline=float("inf"), cancelled=terminal.cancelled, **options
+        )
+
+    def test_the_idle_limit_counts_from_input_and_not_from_redraws(self):
+        self.typing(*[(0.25, b"a")] * 6, (0.25, b"\r"))
+        terminal = self.terminal(idle=0.6)
+        self.assertEqual(self.read(terminal), b"aaaaaa\n")  # 1.75 s in all
+        self.assertIsNone(terminal.closing_reason())
+        redraws = []
+        started = time.monotonic()
+        with patch.object(terminal_ui, "_FACTORY_REFRESH_SECONDS", 0.1):
+            self.assertIsNone(self.read(terminal, idle=lambda: redraws.append(1)))
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertGreater(len(redraws), 2)
+        self.assertEqual(terminal.closing_reason(), "idle")
+
+    def test_each_way_of_ending_is_told_apart(self):
+        for typed, reason in ((b"\x1b\r", "input"), (b"\x03", None)):
+            with self.subTest(typed=typed):
+                self.typing((0.05, typed))
+                terminal = self.terminal()
+                self.assertIsNone(self.read(terminal))
+                self.assertEqual(terminal.closing_reason(), reason)
+        terminal = self.terminal(stopped=lambda: True)
+        self.assertEqual(terminal.closing_reason(), "stopping")
+        terminal = self.terminal()
+        terminal.abandon("error")
+        terminal._send = written = Mock()
+        self.assertIsNone(self.read(terminal))  # at once, with no new prompt
+        written.assert_not_called()
+
+    def test_a_closed_menu_waits_for_a_lone_enter_after_a_pause(self):
+        self.typing(
+            (0.1, b"ARD 123\r"),  # the end of the line being typed
+            (0.05, b"\r"),  # at once: no pause
+            (0.1, b"more answers"),
+            (0.5, b"\r"),  # after a pause, but it ends a line
+            (0.5, b"\r"),
+        )
+        started = time.monotonic()
+        with patch.object(terminal_ui, "_FACTORY_PAUSE_SECONDS", 0.3):
+            self.terminal().hold("idle")
+        self.assertGreater(time.monotonic() - started, 1.2)
+        self.assertEqual(select.select([self.slave], [], [], 0)[0], [])
+        shown = os.read(self.master, 4096)
+        self.assertIn(b"Factory closed: nothing was typed for 10 minutes.", shown)
+        self.assertIn(b"Press Enter on its own to return.", shown)
+
+    def test_a_window_that_is_going_away_is_not_held_for_long(self):
+        for reason, stopped in (("stopping", False), ("idle", True)):
+            with (
+                self.subTest(reason=reason),
+                patch.object(terminal_ui, "_FACTORY_LEAVING_SECONDS", 0.3),
+            ):
+                started = time.monotonic()
+                self.terminal(stopped=lambda: stopped).hold(reason)
+                self.assertLess(time.monotonic() - started, 2)
+
+
 DRIVER = r"""
 import fcntl, os, select, sys, termios
 from oc_box import file_preview_host, host_drop, terminal_ui
@@ -607,6 +699,75 @@ os.write(1, b'END;')
             self.assertIn(b"SENT;", output)
             self.assertEqual(replies, b"")
             self.assertNotIn(b"OPENED", output)
+            self.assertEqual(process.wait(timeout=5), 0)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+    def test_what_is_typed_after_an_expired_menu_never_reaches_the_app(self):
+        driver = r"""
+import fcntl, os, sys, termios
+from oc_box import terminal_ui
+
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+terminal_ui._FACTORY_IDLE_SECONDS = 1.5
+
+def open_menu(session_id, terminal, *, deadline, cancelled):
+    terminal.line(prompt='CHOICE: ', deadline=deadline, cancelled=cancelled, echo=True)
+
+raise SystemExit(terminal_ui.run_tui(
+    [sys.executable, '-I', '-B', '-c', sys.argv[1]],
+    show_loading=False, factory_open=open_menu,
+))
+"""
+        guest = rf"""
+import os, tty
+tty.setraw(0)
+os.write(1, b'READY;')
+assert os.read(0, 1) == b'\r'
+os.write(1, {FRAME!r})
+got = b''
+while not got.endswith(b'DONE'):
+    got += os.read(0, 4096)
+os.write(1, b'GOT %r;' % got)
+"""
+        master, slave = pty.openpty()
+        for fd in (master, slave):
+            self.addCleanup(os.close, fd)
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", driver, guest],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        )
+        output = bytearray()
+
+        def expect(text, seconds=6):
+            deadline = time.monotonic() + seconds
+            while text not in output and (remaining := deadline - time.monotonic()) > 0:
+                if select.select([master], [], [], remaining)[0]:
+                    output.extend(os.read(master, 8192))
+            self.assertIn(text, output)
+
+        try:
+            expect(b"READY;")
+            os.write(master, b"\r")
+            expect("Opening Factory\u2026".encode())
+            expect(b"CHOICE: ")
+            self.assertLess(output.index(b"Opening Factory"), output.index(b"CHOICE"))
+            os.write(master, b"DISC")
+            expect(b"Press Enter to return to OpenCode.")
+            self.assertIn(b"Factory closed: nothing was typed for", output)
+            os.write(master, b"ARD 1b2c3d\r")
+            os.write(master, b"Add a summary command\r2\r\r")
+            time.sleep(1.3)
+            os.write(master, b"\r")  # deliberate
+            time.sleep(0.5)
+            os.write(master, b"DONE")
+            expect(b"GOT b'DONE';")
             self.assertEqual(process.wait(timeout=5), 0)
         finally:
             if process.poll() is None:
