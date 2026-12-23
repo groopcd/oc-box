@@ -138,3 +138,18 @@ and attachment workflows while keeping the Sessions rail and Session Sidebar one
 click away.
 
 ![Live oc-box web Studio Chat focus layout showing full-width fluid Markdown rendering alongside the Sessions rail and Session Sidebar](assets/web/chat-focus.png)
+
+---
+
+## 8. Factory view
+
+> Development source only; the orchestrator is not yet in a published release.
+
+In full local Studio with a session open, **Factory** sits next to **Chat**. It
+lists orchestrator runs, starts one from a goal, shows the plan, agents, open
+questions, notes, changed and flagged files, checks and reviews, and applies the
+changes when you say so. Looking at it starts no coordinator or agent; **Start
+Factory** and the run actions do. The older review and implementation workflows
+are collapsed below. The view is absent with `--read-only`, `--send-only`,
+`--ssh` and `--ssh-host`. Requirements, spending limits and sandbox boundaries are
+in the [command reference](cli.md#factory).

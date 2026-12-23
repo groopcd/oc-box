@@ -14,7 +14,7 @@
 | Understand the experimental boundary | [Design and scope](#design-and-scope) · [Stable-release validation gate](#stable-release-validation-gate) |
 | Install or restore dashboard dependencies | [Installation](#installation) · [Missing dependencies after a GitHub upgrade](#missing-tui-dependencies-after-a-github-upgrade) · [Card redesign availability](#card-redesign-availability) |
 | Launch, navigate and use the clipboard | [Launch and navigation](#launch-and-navigation) · [Copying and pasting](#copying-and-pasting) |
-| Find a dashboard section | [TUI guide](#tui-guide): [Status](#1-status), [Settings](#2-settings), [Sessions](#3-sessions), [Terminals](#4-terminals), [Logs](#5-logs), [Storage](#6-storage), [Backup/restore](#7-backuprestore) |
+| Find a dashboard section | [TUI guide](#tui-guide): [Status](#1-status), [Settings](#2-settings), [Sessions](#3-sessions), [Terminals](#4-terminals), [Logs](#5-logs), [Storage](#6-storage), [Backup/restore](#7-backuprestore), [Factory](#8-factory) |
 | Review private prompts and cancellation | [Paths and passwords](#paths-and-passwords) · [Progress and cancellation](#progress-and-cancellation) |
 
 ---
@@ -206,6 +206,7 @@ not gain a container-mode bypass from the existence of demo mode.
 | --- | --- |
 | `1`–`5` | Status, Settings, Sessions, Terminals, Logs |
 | `6`, `7` | Storage, Backup/restore |
+| `8` | Factory |
 | `r` | Refresh the current view |
 | `s` or `F2` | Open all dashboard settings outside focused text inputs or the native shell |
 | `Ctrl+L` | Open Logs and focus the log search |
@@ -798,6 +799,43 @@ refer only to newly restored sessions. Existing history is not overwritten and
 restored work is not run. Native import success alone is not accepted: history
 and inventory are verified afterward. A partial failure reports observed new and
 attempted IDs for explicit recovery, not an atomic rollback or automatic delete.
+
+### 8. Factory
+
+The Factory section shows the selected workspace's orchestrator runs: you give a
+goal, agents build it in sandboxed copies, and nothing reaches your project until
+you apply it. Read the [command reference](cli.md#factory) for requirements,
+spending limits, sign-ins and what the sandbox does not protect. The older review
+and Python implementation workflows are in the collapsed **Review and
+implementation workflows** section below the runs.
+
+Browsing starts no coordinator, workspace or agent. Pressing `n` for a new goal
+starts the coordinator if none is running. With `--read-only` nothing can be
+started, answered or changed. When the workspace is not running, or no
+coordinator answers, the section says that Factory is offline;
+`oc-box factory runs` lists saved runs without starting anything.
+
+| Key | Action |
+| --- | --- |
+| `n` | New goal |
+| `P` | Switch the permissions of new goals between `ask` and `auto` |
+| `p` | Read the plan, and approve it |
+| `y`, `Y`, `d` | Answer a question: once, for this run, or deny |
+| `r` | Deny with a reply to the agent |
+| `]` | Next question |
+| `m`, `x` | Message or stop the selected builder |
+| `t` | Read the selected agent's activity |
+| `v`, `o` | Read the diff or a check's output |
+| `Space`, `X` | Pause or resume, or stop the run |
+| `a` | Review the results and apply them |
+| `R` | Recover an unfinished apply |
+| `D` | Discard the results |
+| `Escape` | Back to the run list on a narrow terminal |
+
+These keys act inside the Factory section, and only those that fit the selected
+run are offered. A question that is not fully on screen is opened for reading
+before it can be allowed. Applying asks you to confirm flagged files and
+reviewers' objections when there are any.
 
 ### Paths and passwords
 

@@ -47,6 +47,20 @@ isolation, real-provider behavior, every distro/runtime/device combination or
 security certification. Each release must meet the applicable
 [publication gates](../CONTRIBUTING.md#release-gate-and-publication-checklist).
 
+## Factory orchestrator (unreleased)
+
+The orchestrator and its agent sandbox are in development source after
+`v2.1.172.dev0` and are not in any published release. See the
+[command reference](cli.md#factory) for requirements and limits, and the
+[testing record](testing.md#factory-orchestrator-and-agent-sandbox) for what was
+checked on which source.
+
+Not established so far: a full run with real models, any real API-key provider,
+GitHub Copilot Enterprise, hosts other than openSUSE Tumbleweed, logout
+survival, a full-suite or virtual machine run of the final source, and the
+publication security audit. The live Copilot checks were small tool tasks inside
+the sandbox only.
+
 ## Historical observations retained from the project overview
 
 These are deliberately source-scoped records, not blanket claims for current

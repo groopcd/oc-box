@@ -21,6 +21,7 @@ reports. Source/native identities below retain their original wording and scope.
 
 | Area | Sections |
 | --- | --- |
+| Factory | [Orchestrator and agent sandbox](#factory-orchestrator-and-agent-sandbox) · [Review and offline navigation](#factory-review-and-offline-navigation) |
 | Browser clients and selection reports | [Browser attachments](#experimental-browser-attachment-adapter) · [Web sessions](#open-tui-sessions-in-the-web-interface) · [Native TUI selection reports](#cooperative-native-tui-selection-reports) |
 | Host files and dashboard | [Temporary host-file tools](#experimental-temporary-host-file-tools) · [Host-image attachments](#experimental-host-image-attachments) · [Native TUI host drops](#experimental-transparent-native-tui-host-drops) · [Workspace manager](#experimental-workspace-manager) |
 | Launcher help, output and activity journal | [Command help](#command-help) · [Quiet lifecycle and severity-based logs](#quiet-lifecycle-and-severity-based-logs) |
@@ -781,6 +782,54 @@ admission, exact-run status, and removal on lease close. The Studio browser
 smoke also verifies that Factory stays selected while offline, clears the
 previous run view, rejects stale responses, and preserves the Chat draft.
 Neither fixture establishes real rootless-Podman worker execution.
+
+### Factory orchestrator and agent sandbox
+
+The sandbox checks need a host that meets the
+[orchestrator requirements](cli.md#factory), normally from inside a workspace
+container. The sandbox refuses a `HOME` below `/tmp`, so give the tests a normal
+home. All models and sign-ins in these checks are synthetic.
+
+```sh
+uv run --no-project --with-editable . --with cryptography \
+  python -B -m unittest discover -s tests -p 'test_*factory*.py'
+uv run --no-project --with-editable . --with cryptography \
+  python -B -m unittest discover -s tests -p 'test_*orch*.py'
+python3 -B tests/smoke_factory_sandbox.py --opencode /opt/oc-box/runtime/bin/opencode
+python3 -B tests/smoke_factory_copilot.py --opencode /opt/oc-box/runtime/bin/opencode
+python3 -B tests/smoke_factory_orch.py
+uv run --no-project --with-editable . --with cryptography \
+  python -B tests/smoke_factory_orch_copilot.py
+uv run --no-project --with playwright python -B tests/smoke_web_studio_orch_browser.py \
+  --opencode /path/to/opencode --browser chromium
+```
+
+The sandbox and Copilot smokes drive single stock OpenCode agents. The
+orchestrator smokes drive a whole run from the CLI, but replace `podman exec`, the
+workspace owner and container identity with local stand-ins. The Studio browser
+smoke uses a fake coordinator; repeat it with `--browser firefox`. None of them is
+rootless-Podman acceptance.
+
+Recorded results, each for the source named; none is a test of a later commit:
+
+- **Full suite, integrated `88dbb64`:** 7,379 tests. Besides 13 environment
+  failures that the released source also has, 36 sandbox tests failed because the
+  runner put `HOME` below `/tmp`; their three modules then passed 86/86 with a
+  normal home.
+- **Disposable virtual machine, `88dbb64`:** openSUSE Tumbleweed, rootless Podman,
+  stock OpenCode 2.6.7 and a fake Copilot with a synthetic environment sign-in.
+  The main flow passed through apply. It found one serious defect (closing a
+  `--factory` window ended the run) and smaller ones; their fixes were merged
+  later, and no repeat of the full flow on the merged source is recorded.
+- **Live GitHub Copilot, sandbox branch `1a9ab1c`:** one sandboxed agent per model
+  completed a small tool task: `claude-haiku-5.5` and `gpt-6-luna` twice,
+  `claude-sonnet-5.6` and `gpt-6.2-sol` once. The token was not found in agent
+  configuration, files or processes, the original checkout was unchanged and no
+  process was left. These were not orchestrator runs: no planner, builders in
+  parallel, checks, reviews or apply used a real model.
+
+No real API-key provider was exercised, no other distribution was tried, and no
+publication security audit is recorded for the orchestrator.
 
 ### Reviewed 5573965 candidate evidence
 
