@@ -546,9 +546,9 @@ def smoke(version, parent, network, *, initial=OLD, canary=False):
                     assert marker.is_file(), (
                         "native shell did not inherit the owner environment"
                     )
-                    assert not (config / "service.json").exists(), (
-                        "unexpected shared-service config"
-                    )
+                    assert json.loads((config / "service.json").read_text()) == {
+                        "disabled": True
+                    }, "unexpected shared-service config"
                     child.stdin.close()
                     assert child.wait(timeout=15) == 0
                 finally:

@@ -282,6 +282,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
   native imports; CLI conflict success is not proof of synchronization.
+- **No in-container background service (V2):** only `serve --service` resumes
+  claimed sessions, and it cannot see that another server on the same database
+  is still running them. The copied config sets `disabled: true` in
+  `service.json`, merged into a standalone workspace's own settings. Never copy
+  host `service*.json`, start that service from oc-box code, or register a
+  private oc-box server as it (a native `service stop`/`restart` would then kill
+  the window). Explicit native `service start`/`restart` is not prevented.
 - **`workspace_service.py`**: Foreground V2 owner, same-user runtime-socket
   client leases, and host-loopback HTTP/WebSocket relay. Control credentials
   remain ephemeral memory only; no published container/LAN ports or shared host

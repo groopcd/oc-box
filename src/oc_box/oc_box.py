@@ -4403,6 +4403,11 @@ def config_archive(
             if key not in merged:
                 overlay[key] = True
         add_bytes("oc-box-profile.json", json.dumps(overlay).encode())
+        if v2:
+            # oc-box's servers are private, so a plain CLI command would start a
+            # background service on the same database. That service resumes every
+            # unfinished session, even ones another server is still running.
+            add_bytes("service.json", b'{"disabled": true}\n')
         add_bytes(
             "plugins/oc-box-build-permissions/index.js"
             if v2
