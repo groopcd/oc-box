@@ -122,10 +122,9 @@ class Engine:
         return self.results[agent_id]
 
 
-def approval(prompt, decision="approve", findings=(), head=None):
-    head = head or re.search(r'"head": "([0-9a-f]+)"', prompt)[1]
+def approval(prompt, decision="approve", findings=(), change_set=None):
     reply = {
-        "head": head,
+        "change_set": change_set or re.search(r"CS-[A-Z2-7]{8}", prompt)[0],
         "decision": decision,
         "findings": list(findings),
         "notes": "",
@@ -151,13 +150,15 @@ class Context:
         assert len(line) < 1 << 20, op
         return json.loads(line)["data"]
 
-    def run_agent(self, agent_id, role, prompt, *, source, access):
+    def run_agent(self, agent_id, role, prompt, *, source, access, again=None):
         agent = self.box.new_agent(agent_id + str(len(self.box.agents)))
         agent.create(self.base)
         engine_stages.load_bundle(self.box, agent, source)
         self.prompts[agent_id] = prompt
         behave = self.behaviour.get(agent_id, lambda agent, prompt: approval(prompt))
         reply = behave(agent, prompt)
+        if again is not None and (follow_up := again(reply)):
+            reply = behave(agent, follow_up)
         if access == "build":
             self.box.results[agent_id] = agent.collect(commit_leftovers=True)
         return reply
@@ -410,6 +411,34 @@ class VerifyTests(SeamFixture):
         self.assertFalse(ctx.result["apply"]["allowed"])
         self.assertIn("one.txt", ctx.diff)
 
+    def test_a_reviewer_that_replaces_the_change_set_is_asked_once_more(self):
+        # As seen with a real model: it looked the value up in its folder, which
+        # is at the base, and put the base commit in its place.
+        for corrects, decision in ((True, "approve"), (False, "invalid")):
+            with self.subTest(corrects=corrects):
+                self.setUp()
+                asked = []
+
+                def doubting(agent, prompt):
+                    asked.append(prompt)
+                    if corrects and len(asked) > 1:
+                        return approval(prompt)
+                    reply = approval(asked[0], change_set=self.base)
+                    return (
+                        "The value in the request template does not match the "
+                        f"repository, so I did not use it.\n{reply}"
+                    )
+
+                ctx = self.context(FIRST, agents={"r2": doubting})
+                outcome = self.run_stages(ctx)
+                self.assertEqual(ctx.result["reviews"][1]["decision"], decision)
+                self.assertEqual(ctx.result["apply"]["allowed"], corrects)
+                first, again = asked  # once, however it answers
+                self.assertNotIn(outcome.head, first)
+                self.assertIn("It is not a Git commit", first)
+                expected = re.search(r"CS-[A-Z2-7]{8}", first)[0]
+                self.assertIn(f"change_set must be exactly {expected}.", again)
+
     def test_only_a_well_formed_approval_of_this_head_allows_apply(self):
         def reply(**options):
             return lambda agent, prompt: approval(prompt, **options)
@@ -419,7 +448,7 @@ class VerifyTests(SeamFixture):
 
         finding = {"path": "one.txt", "line": 1, "text": "x" * 500}
         for behaviour, decision in (
-            (reply(head="0" * 40), "invalid"),
+            (reply(change_set="0" * 40), "invalid"),
             (reply(decision="maybe"), "invalid"),
             (reply(findings=[{"path": "a"}]), "invalid"),
             (lambda agent, prompt: "I approve.", "invalid"),

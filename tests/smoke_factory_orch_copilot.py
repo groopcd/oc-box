@@ -198,8 +198,13 @@ def decide(path, body):
         }
         return prompt, None, f"```json\n{json.dumps(plan)}\n```"
     if "Review the combined changes" in prompt:
-        head = re.search(r'"head": "([0-9a-f]+)"', prompt)[1]
-        review = {"head": head, "decision": "approve", "findings": [], "notes": ""}
+        change_set = re.search(r"CS-[A-Z2-7]{8}", prompt)[0]
+        review = {
+            "change_set": change_set,
+            "decision": "approve",
+            "findings": [],
+            "notes": "",
+        }
         return prompt, None, f"```json\n{json.dumps(review)}\n```"
     if "Your task (t1," in prompt and done == 0:
         command = f"printf '%s' '{GREET}' > greet.py"

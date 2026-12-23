@@ -851,20 +851,79 @@ def shown_plan(plan):
     }
 
 
+def _plan_value(reply):
+    """The planner's JSON: the last fenced ``json`` block, or else the whole reply;
+    None when there is none to read."""
+    if not isinstance(reply, str) or len(reply) > PLAN_REPLY_BYTES:
+        return None
+    blocks = _FENCE.findall(reply)
+    try:
+        return json.loads(
+            blocks[-1] if blocks else reply, object_pairs_hook=_unique_keys
+        )
+    except (ValueError, RecursionError):
+        return None
+
+
+def plan_problem(reply):
+    """What to tell a planner whose reply ``parse_plan`` refuses."""
+    value = _plan_value(reply)
+    if value is None:
+        return "There is no readable JSON object in it, or the reply is too long."
+    keys = ("version", "title", "summary", "tasks", "checks")
+    if type(value) is not dict or set(value) != set(keys):
+        return f"The object needs exactly the keys {', '.join(keys)}."
+    if type(value["version"]) is not int or value["version"] != 1:
+        return "version must be 1."
+    if not _text(TITLE_BYTES, empty=False)(value["title"]):
+        return f"title must be one line of 1 to {TITLE_BYTES} bytes."
+    if not _text(PLAN_SUMMARY_BYTES, lines=True)(value["summary"]):
+        return f"summary must be text of at most {PLAN_SUMMARY_BYTES} bytes."
+    tasks = value["tasks"]
+    if type(tasks) is not list or not 1 <= len(tasks) <= TASKS:
+        return f"tasks must be a list of 1 to {TASKS} tasks."
+    rules = {
+        "id": "be t1 to t6",
+        "name": f"be one line of 1 to {NAME_BYTES} bytes",
+        "goal": f"be 1 to {TASK_BYTES} bytes",
+        "paths": f"be at most {TASK_PATHS} different paths of {PATH_BYTES} bytes each",
+    }
+    for number, task in enumerate(tasks, 1):
+        if type(task) is not dict or set(task) != set(_TASK_FIELDS):
+            return f"Task {number} needs exactly the keys {', '.join(_TASK_FIELDS)}."
+        for key, rule in rules.items():
+            if not _TASK_FIELDS[key](task[key]):
+                return f"The {key} of task {number} must {rule}."
+    if not _TASKS(tasks):
+        return "Every task needs its own id and its own name."
+    checks = value["checks"]
+    if type(checks) is not list or len(checks) > CHECKS:
+        return f"checks must be a list of at most {CHECKS}."
+    for number, check in enumerate(checks, 1):
+        if type(check) is not dict or set(check) != {"name", "argv"}:
+            return f"Check {number} needs exactly the keys name and argv."
+        if not _text(NAME_BYTES, empty=False)(check["name"]):
+            return f"The name of check {number} must be 1 to {NAME_BYTES} bytes."
+        if not (_ARGV(check["argv"]) and check["argv"][0]):
+            return (
+                f"The argv of check {number} must be 1 to {ARGS} strings of at most "
+                f"{ARG_BYTES} bytes each, the first not empty."
+            )
+    if not _PLAN_CHECKS(checks):
+        return "Every check needs its own name."
+    # Only the shown form is refused: written-out characters take more room.
+    return (
+        "Text with control, invisible or right-to-left characters is too long as it "
+        "is shown; use plain text."
+    )
+
+
 def parse_plan(reply):
     """``{title, summary, tasks, checks}`` from the planner's final reply, or None.
 
     The plan is the last fenced ``json`` block, or else the whole reply.
     """
-    if not isinstance(reply, str) or len(reply) > PLAN_REPLY_BYTES:
-        return None
-    blocks = _FENCE.findall(reply)
-    try:
-        value = json.loads(
-            blocks[-1] if blocks else reply, object_pairs_hook=_unique_keys
-        )
-    except (ValueError, RecursionError):
-        return None
+    value = _plan_value(reply)
     # The user approves the shown form, so it too must fit: nothing is cut.
     if not _PLAN_REPLY(value) or not _PLAN_REPLY(
         {**shown_plan(value), "title": visible(value["title"], prose=True)}

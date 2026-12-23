@@ -153,6 +153,36 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(seen, entries)
         self.assertEqual(protocol.page_entries(entries, 19), (entries[-1:], None))
 
+    def test_a_refused_plan_says_which_key_or_limit_was_broken(self):
+        task, check = PLAN["tasks"][0], PLAN["checks"][0]
+
+        def tasks(*changes):
+            return {"tasks": [{**task, **change} for change in changes]}
+
+        for change, told in (
+            ({"title": "x" * 81}, "title must be one line of 1 to 80 bytes."),
+            ({"summary": "x" * 401}, "summary must be text of at most 400 bytes."),
+            ({"version": 2}, "version must be 1."),
+            (tasks(*[{}] * 7), "tasks must be a list of 1 to 6 tasks."),
+            (tasks({"goal": "x" * 1501}), "The goal of task 1 must be"),
+            (tasks({"extra": 1}), "Task 1 needs exactly the keys"),
+            (tasks({"id": "t9"}), "The id of task 1 must be t1 to t6."),
+            (tasks({}, {}), "its own id and its own name"),
+            ({"checks": [{**check, "argv": [""]}]}, "The argv of check 1 must be"),
+            ({"checks": [{**check, "name": "x" * 33}]}, "The name of check 1"),
+            (tasks({"paths": ["\u3164" * 40]}), "use plain text"),
+        ):
+            with self.subTest(told=told):
+                reply = json.dumps({**PLAN, **change})
+                self.assertIsNone(protocol.parse_plan(reply))
+                self.assertIn(told, protocol.plan_problem(reply))
+        for reply, told in (
+            ("no plan", "no readable JSON object"),
+            ('{"version": 1, "version": 1}', "no readable JSON object"),
+            (json.dumps({"version": 1}), "needs exactly the keys version, title"),
+        ):
+            self.assertIn(told, protocol.plan_problem(reply))
+
     def test_what_could_hide_or_reorder_text_is_written_out(self):
         hidden = {
             "\u3164": r"\u3164",  # Hangul filler: a letter that draws nothing

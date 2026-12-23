@@ -726,6 +726,61 @@ class RunTests(OrchestratorCase):
             "Factory agents need an API key for the chosen model.",
         )
 
+    def test_an_unusable_plan_is_asked_for_once_more_naming_the_problem(self):
+        self.engines.hold.add("planner")
+        good = plan()
+        long = {**good, "title": "x" * (protocol.TITLE_BYTES + 1)}
+        for second, state in ((good, "awaiting_plan"), (long, "failed")):
+            with self.subTest(state=state):
+                asked = len(self.engines.called("prompt", "planner"))
+
+                def prompts():
+                    return self.engines.called("prompt", "planner")[asked:]
+
+                run_id = self.start(approval="ask")
+                self.until(prompts)
+                self.engines.plan = long
+                self.engines.idle("planner", run=run_id)
+                self.until(lambda: len(prompts()) == 2)
+                self.assertIn("title must be", prompts()[1]["text"])
+                self.engines.plan = second
+                self.engines.idle("planner", run=run_id)
+                run = self.in_state(run_id, state)
+                self.assertEqual(len(prompts()), 2)  # once, not until it works
+                if state == "failed":
+                    self.assertEqual(run["reason"], "plan")
+                else:
+                    self.call("orch_stop", run_id=run_id)
+
+    def test_a_follow_up_runs_in_the_same_agent_session(self):
+        replies = []
+
+        def combine(ctx):
+            def again(reply):
+                return None if replies else replies.append(reply) or "Once more."
+
+            ctx.run_agent(
+                "r1",
+                "reviewer",
+                "Review.",
+                source="combined",
+                access="read-only",
+                again=again,
+            )
+            return self.combine(ctx)
+
+        patcher = patch.object(
+            factory_orch.factory_orch_stages, "run_combine_and_verify", combine
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        texts = [args["text"] for args in self.engines.called("prompt", "r1")]
+        self.assertEqual(texts, ["Review.", "Once more."])
+        opened = self.engines.called("open", "r1")
+        self.assertEqual(len(opened), 1)
+
     def test_a_lost_owner_is_replaced_by_the_next_one(self):
         self.building()
         self.until(lambda: self.host.leases == 1)
