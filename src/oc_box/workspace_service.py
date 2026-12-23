@@ -2117,9 +2117,12 @@ def _quit_work(box, data, connection):
         jobs = api(box, data, connection, "GET", "/api/experimental/job", timeout=10)[
             "data"
         ]
-        live = [job.get("kind") for job in jobs if job["status"] == "running"]
+        running = [job for job in jobs if job["status"] == "running"]
+        live = [job.get("kind") for job in running]
         settling = any(job["status"] in ("completed", "error") for job in jobs)
-        counts = [(len(active), "conversation turn")]
+        # A running subagent's session is also active; report it only once.
+        turns = set(active) - {job.get("childSessionID") for job in running}
+        counts = [(len(turns), "conversation turn")]
         for kind, label in _WORK_LABELS.items():
             counts.append((live.count(kind), label))
         other = sum(kind not in _WORK_LABELS for kind in live)
@@ -2166,7 +2169,9 @@ def offer_to_wait(box, data, connection, *, interrupted, interval=2.0):
         say(f"Still running: {work[0]}.")
         say("  Enter  wait for it to finish, then sync history")
         say("  s      stop it now, then sync history")
-        if input("oc-box: Wait or stop? [Enter/s] ").strip().lower().startswith("s"):
+        # input() writes its own prompt to stderr, which may be redirected.
+        say("Wait or stop? [Enter/s]")
+        if input().strip().lower().startswith("s"):
             return
         say("Waiting. Type s and press Enter to stop now.")
         shown, quiet, settled, unreadable = work[0], 0, 0, 0

@@ -57,7 +57,7 @@ class QuitAskTests(unittest.TestCase):
                 raise state
             return {"data": state[0 if route.endswith("/active") else 1]}
 
-        def ask(prompt):
+        def ask(*prompt):
             self.prompts.append(prompt)
             if isinstance(answer, BaseException):
                 raise answer
@@ -94,6 +94,19 @@ class QuitAskTests(unittest.TestCase):
                     output,
                 )
                 self.assertEqual(self.queries, 1)
+
+    def test_the_prompt_is_written_to_stdout(self):
+        output = self.run_offer([BUSY], answer="s")
+        self.assertIn("Wait or stop? [Enter/s]", output)
+        self.assertEqual(self.prompts, [()])
+
+    def test_a_running_subagent_is_not_also_counted_as_a_turn(self):
+        child = dict(job("subagent"), childSessionID="ses_child")
+        active = {"ses_one": {"type": "running"}, "ses_child": {"type": "running"}}
+        output = self.run_offer([(active, [child])], answer="s")
+        self.assertIn(
+            "Still running: 1 conversation turn, 1 background subagent.", output
+        )
 
     def test_wait_is_the_default_and_needs_two_quiet_checks(self):
         only_job = ({}, [job()])
