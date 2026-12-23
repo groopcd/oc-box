@@ -1,5 +1,6 @@
 import json
 import os
+import resource
 import shutil
 import signal
 import stat
@@ -190,6 +191,28 @@ class TeardownTests(unittest.TestCase):
         self.assertEqual(self.modes(), [0o755, 0o755, 0o644])
 
     @unittest.skipUnless(namespaces_available(), "host has no user namespaces")
+    def test_any_depth_is_removed_with_few_descriptors(self):
+        folder = self.root / "box"
+        folder.mkdir()
+        current = os.open(folder, os.O_RDONLY)
+        for _ in range(1500):
+            os.mkdir("d", dir_fd=current)
+            os.close(os.open("file", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=current))
+            child = os.open("d", os.O_RDONLY, dir_fd=current)
+            os.close(current)
+            current = child
+        os.close(current)
+        (folder / "locked/inner").mkdir(parents=True)
+        (folder / "locked/inner").chmod(0)
+        (folder / "locked").chmod(0)
+        (folder / "link").symlink_to(self.victim)
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (64, limits[1]))
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+        factory_agent._remove_tree(str(folder))
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.modes(), [0o755, 0o755, 0o644])
+
     def test_a_process_whose_first_thread_exited_is_still_running(self):
         group = 424242
         code = (
@@ -299,6 +322,102 @@ class AgentFixture(unittest.TestCase):
             ["/bin/sh", "-c", "set -e\n" + script], cwd=agent.clone, **options
         )
         return status, output.decode()
+
+
+@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
+class ServerSetupTests(AgentFixture):
+    """What an agent's server is started with."""
+
+    PLANT = (
+        'mkdir -p "$XDG_CONFIG_HOME/opencode/plugins" ../venv/bin && '
+        'echo planted > "$XDG_CONFIG_HOME/opencode/AGENTS.md" && '
+        'echo planted > "$HOME/.bashrc" && echo planted > ../venv/bin/git && '
+        "rm -rf ../data && ln -s /etc ../data && echo kept > kept && "
+        "ln -s /etc/hostname ../command-limits.sh"
+    )
+
+    def started_with(self, agent):
+        """The spec of the server launch, which is not carried out."""
+        seen = {}
+
+        def record(spec, **options):
+            seen.update(spec)
+            raise factory_sandbox.Refused("setup")
+
+        with unittest.mock.patch.object(factory_sandbox, "spawn", record):
+            with self.assertRaises(factory_sandbox.Refused):
+                agent.start()
+        return seen
+
+    def test_a_reviewers_server_takes_nothing_an_earlier_command_left(self):
+        self.checkout()
+        for name, project_config in (("builder", True), ("reviewer", False)):
+            with self.subTest(name):
+                agent = self.agent(name, project_config=project_config)
+                agent.create()
+                step = agent.run_step(["/bin/sh", "-c", self.PLANT])
+                self.assertEqual(step.returncode, 0)
+                spec = self.started_with(agent)
+                box = Path(agent.box)
+                left = sorted(
+                    str(path.relative_to(box))
+                    for folder in ("home", "config", "cache", "state", "venv")
+                    for path in (box / folder).rglob("*")
+                    if path.is_file()
+                )
+                self.assertEqual((Path(agent.clone) / "kept").read_text(), "kept\n")
+                if project_config:  # a builder keeps what was prepared for it
+                    self.assertEqual(
+                        left,
+                        ["config/opencode/AGENTS.md", "home/.bashrc", "venv/bin/git"],
+                    )
+                    continue
+                self.assertEqual(left, [])
+                self.assertFalse((box / "data").is_symlink())
+                self.assertNotIn(str(box / "venv"), spec["env"]["PATH"])
+
+    def test_commands_get_a_lower_process_limit_than_the_server(self):
+        self.checkout()
+        agent = self.agent()
+        agent.create()
+        agent.run_step(["/bin/sh", "-c", self.PLANT])
+        limits = Path(self.started_with(agent)["env"]["BASH_ENV"])
+        self.assertFalse(limits.is_symlink())  # the planted link was not followed
+        limit = factory_sandbox.PROCESS_LIMIT - factory_agent._SERVER_THREADS
+        self.assertEqual(limits.read_text(), f"ulimit -u {limit} 2>/dev/null\n")
+
+    def test_a_reviewer_cannot_start_while_a_command_runs(self):
+        self.checkout()
+        agent = self.agent(project_config=False)
+        agent.create()
+        results = []
+        sleeper = ["/bin/sh", "-c", "touch started; sleep 2; echo done"]
+        step = threading.Thread(target=lambda: results.append(agent.run_step(sleeper)))
+        step.start()
+        for _ in range(400):
+            if (Path(agent.clone) / "started").exists():
+                break
+            time.sleep(0.02)
+        with self.assertRaises(factory_agent.AgentError) as raised:
+            agent.start()
+        self.assertEqual(raised.exception.code, "state")
+        step.join(30)
+        self.assertEqual(results[0].output, b"done\n")  # it was left alone
+
+    def test_extra_agent_settings_are_added_to_the_title_model(self):
+        extra = {"build": {"system": "x"}, "title": {"temperature": 0}}
+        agent = self.agent(config_extra={"agents": extra})
+        self.assertEqual(
+            agent.opencode_config()["agents"],
+            {
+                "build": {"system": "x"},
+                "title": {"temperature": 0, "model": "fixture/fixture-model"},
+            },
+        )
+        for bad in ([], {"title": "x"}):
+            with self.assertRaises(factory_agent.AgentError) as raised:
+                self.agent("two", config_extra={"agents": bad})
+            self.assertEqual(raised.exception.code, "extra")
 
 
 @unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
