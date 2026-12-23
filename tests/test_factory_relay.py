@@ -373,7 +373,9 @@ class RequestPolicyTests(unittest.TestCase):
             b'{"model":"fixture-model","messages":[],'
             b'"tools":[{"type":"web_search"}],"tools":[]}'
         )
-        for raw in (duplicate, b"[]", b"{", b"\xff", b"[" * 100000):
+        many = b'{"model":"fixture-model","messages":[],"metadata":['
+        many += b"[]," * 300_000 + b"[]]}"
+        for raw in (duplicate, b"[]", b"{", b"\xff", b"[" * 100000, many):
             with self.subTest(raw=raw[:30]):
                 with self.assertRaises(relay.Refusal) as raised:
                     self.check("openai-chat", None, raw)
@@ -385,7 +387,7 @@ class UpstreamTests(unittest.TestCase):
 
     def setUp(self):
         test = self
-        self.received = []
+        self.received, self.hold = [], None
         self.reply = (200, {}, [b"data: ", b"done\n\n"])
 
         class Upstream(BaseHTTPRequestHandler):
@@ -395,6 +397,8 @@ class UpstreamTests(unittest.TestCase):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 test.received.append((self.path, dict(self.headers), body))
+                if test.hold:
+                    test.hold.wait(10)
                 status, headers, chunks = test.reply
                 self.send_response(status)
                 for name, value in headers.items():
@@ -476,6 +480,7 @@ class ModelRelayTests(UpstreamTests):
             ({"path": "/model/chat/completions?x=1"}, 404, "path"),
             ({"body": chat(web_search_options={})}, 403, "field"),
             ({"Content-Encoding": "gzip"}, 413, "size"),
+            ({"body": chat(user="x" * 8_400_000)}, 413, "size"),
         ):
             with self.subTest(arguments=arguments):
                 response, data = self.post(**arguments)
@@ -595,6 +600,8 @@ class CopilotRelayTests(UpstreamTests):
             ({"model": "gpt-6"}, "model"),
             ({"tools": [{"type": "mcp", "server_url": "https://x.invalid"}]}, "tool"),
             ({"input": [{"type": "item_reference", "id": "x"}]}, "content"),
+            ({"input": [{"id": "msg_x"}]}, "content"),
+            ({"input": [{"type": "message", "id": "msg_x"}]}, "content"),
         ):
             with self.subTest(extra=extra):
                 response, data = self.post({**body, **extra}, "/model/responses")
@@ -708,9 +715,10 @@ class BudgetTests(UpstreamTests):
         messages = {"model": "fixture-model", "max_tokens": 700, "messages": []}
         for number, (api, path, body, reply, least) in enumerate(
             (
-                ("anthropic", "messages", messages, partial, 700),
+                # Never below the model's limit of 1000, whatever is asked for.
+                ("anthropic", "messages", messages, partial, 1000),
                 ("openai-chat", "chat/completions", chat(), silent, 1000),
-                ("openai-chat", "chat/completions", chat(max_tokens=40), silent, 40),
+                ("openai-chat", "chat/completions", chat(max_tokens=40), silent, 1000),
             )
         ):
             with self.subTest(number=number):
@@ -719,7 +727,7 @@ class BudgetTests(UpstreamTests):
                 self.reply = reply
                 self.post(body, f"/model/{path}")
                 self.settled(budget)
-                self.assertTrue(least <= budget.used_tokens < least + 100, budget)
+                self.assertTrue(least <= budget.used_tokens < least + 200, budget)
 
     def test_a_request_that_may_not_fit_is_never_sent(self):
         budget = relay.Budget(requests=10, tokens=999)
@@ -731,6 +739,51 @@ class BudgetTests(UpstreamTests):
         self.assertEqual((self.received, budget.used_tokens), ([], 0))
         self.assertEqual(budget.exhausted, "tokens")
 
+    def test_parallel_requests_cannot_overshoot_the_budget_together(self):
+        budget = relay.Budget(requests=100, tokens=300_000)
+        model_route = route(base=self.base, output=32_000)
+        self.serve(model_route, budgets=[budget])
+        release = threading.Event()
+        self.addCleanup(release.set)
+        usage = {"prompt_tokens": 100, "completion_tokens": 32_000}
+        self.reply = events({"choices": [], "usage": usage}, done=True)
+        self.hold = release
+        results = []
+        threads = [
+            threading.Thread(
+                target=lambda: results.append(self.post(chat(max_tokens=1)))
+            )
+            for _ in range(8)
+        ]
+        for thread in threads:
+            thread.start()
+        for _ in range(500):
+            if len(results) >= 7:
+                break
+            time.sleep(0.01)
+        # One may use up to 160 000 tokens: a second could not also be covered.
+        self.assertEqual(len(self.received), 1)
+        waiting = [r for r, _ in results if r.status == 429]
+        self.assertEqual(len(waiting), len(results))
+        self.assertTrue(all(r.getheader("Retry-After") for r in waiting))
+        self.assertIsNone(budget.exhausted)
+        release.set()
+        for thread in threads:
+            thread.join(10)
+        self.settled(budget)
+        self.assertEqual(self.post()[0].status, 200)  # the retry goes through
+        self.settled(budget)
+        self.assertLessEqual(budget.used_tokens, budget.tokens)
+
+    def test_a_budget_below_the_context_size_still_serves_one_at_a_time(self):
+        budget = relay.Budget(requests=10, tokens=10_000)
+        self.served([budget])
+        self.reply = CHAT_REPLY
+        for _ in range(3):
+            self.assertEqual(self.post()[0].status, 200)
+            self.settled(budget)
+        self.assertEqual(budget.used_tokens, 360)
+
     def test_provider_errors_cost_no_tokens(self):
         budget = relay.Budget()
         self.served([budget])
@@ -741,7 +794,7 @@ class BudgetTests(UpstreamTests):
         self.assertEqual((budget.used_requests, budget.used_tokens), (3, 0))
 
     def test_agents_of_one_run_share_a_budget(self):
-        shared = relay.Budget(requests=100, tokens=1300)
+        shared = relay.Budget(requests=100, tokens=1400)
         first, second = relay.Budget(), relay.Budget()
         self.served([first, shared], name="first.sock")
         self.served([second, shared], name="second.sock")

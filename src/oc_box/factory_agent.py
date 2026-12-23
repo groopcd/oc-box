@@ -17,6 +17,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -269,14 +270,27 @@ def _members(gid):
 
 
 def _belongs(pid, gid):
+    """True while any thread of a process from that launch is still running.
+
+    A process whose first thread exited looks like a zombie although its other
+    threads run, so every thread is checked.
+    """
     try:
-        with open(f"/proc/{pid}/gid_map") as handle:
-            fields = handle.read(128).split()
-        with open(f"/proc/{pid}/stat", "rb") as handle:
-            state = handle.read(512).rpartition(b") ")[2][:1]
+        threads = os.listdir(f"/proc/{pid}/task")
     except OSError:
         return False
-    return len(fields) == 3 and fields[0] == str(gid) and state not in (b"Z", b"X")
+    for thread in threads:
+        try:
+            with open(f"/proc/{pid}/task/{thread}/stat", "rb") as handle:
+                state = handle.read(512).rpartition(b") ")[2][:1]
+            if state in (b"Z", b"X"):
+                continue
+            with open(f"/proc/{pid}/task/{thread}/gid_map") as handle:
+                fields = handle.read(128).split()
+        except OSError:
+            continue
+        return len(fields) == 3 and fields[0] == str(gid)
+    return False
 
 
 def _send(pid, gid, number):
@@ -294,10 +308,11 @@ def _send(pid, gid, number):
 
 
 def reap(gid, rounds=500):
-    """Kill everything from one launch, however it detached. True when none is left.
+    """Confirm that nothing from one launch is left. True when none is.
 
-    Members are stopped before any is killed, so a forking process cannot stay
-    ahead of the sweep.
+    Ending a launch already kills its whole PID namespace; this checks that, and
+    kills anything that is somehow still there. It never reports success for a
+    launch with a running thread.
     """
     stopped = set()
     for _ in range(rounds):
@@ -423,20 +438,31 @@ def _standard_input(data):
         yield handle
 
 
+def _unlock(name, parent=None):
+    """Make one folder removable, never following a symbolic link.
+
+    The descriptor pins the entry itself, so swapping the name afterwards cannot
+    move the permission change to another file.
+    """
+    pinned = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if stat.S_ISDIR(os.fstat(pinned).st_mode):
+            os.chmod(f"/proc/self/fd/{pinned}", 0o700)
+    finally:
+        os.close(pinned)
+
+
 def _remove_tree(path):
     """Delete an agent folder once nothing from the agent is running."""
     if not os.path.lexists(path):
         return
     try:
-        os.chmod(path, 0o700)
-        # Make folders the agent locked removable. Very deep paths are left to
-        # rmtree, which walks by descriptor.
-        for directory, names, _ in os.walk(path):
+        _unlock(path)
+        # Both walks go by directory descriptor and never follow links.
+        for _, names, _, parent in os.fwalk(path):
             for name in names:
-                child = os.path.join(directory, name)
                 with contextlib.suppress(OSError):
-                    if not os.path.islink(child):
-                        os.chmod(child, 0o700)
+                    _unlock(name, parent)
         shutil.rmtree(path)
     except (OSError, RecursionError):
         raise AgentError("remove") from None
@@ -485,7 +511,7 @@ class Agent:
         self._token = secrets.token_urlsafe(32)
         self._password = secrets.token_urlsafe(32)
         self._gids = set()
-        self._server = self._relay = self._original = None
+        self._server = self._relay = self._original = self._drain = None
         self._owned = False  # only a folder this object made may be removed
         self.state = "new"
         self.relay_stats, self.egress_events = {}, []
@@ -594,15 +620,16 @@ class Agent:
         output, cut = bytearray(), []
 
         def drain():
-            for chunk in iter(lambda: process.stdout.read1(65536), b""):
-                output.extend(chunk)
-                if len(output) > limit:
-                    cut.append(True)
-                    if tail:
-                        del output[:-limit]
-                    else:
-                        output.clear()
-                        process.kill()
+            with process.stdout:  # only this thread ever touches the stream
+                for chunk in iter(lambda: process.stdout.read1(65536), b""):
+                    output.extend(chunk)
+                    if len(output) > limit:
+                        cut.append(True)
+                        if tail:
+                            del output[:-limit]
+                        else:
+                            output.clear()
+                            process.terminate()
 
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
@@ -611,12 +638,9 @@ class Agent:
         except subprocess.TimeoutExpired:
             status = None
         finally:
-            process.kill()
-            process.wait()
-            # Also closes pipes held by anything left behind.
+            factory_sandbox.end(process)
             self._reap(spec["gid"])
             reader.join(30)
-            process.stdout.close()
         return status, bytes(output), bool(cut)
 
     def _check_opencode(self):
@@ -926,20 +950,24 @@ class Agent:
                 if not chunk:
                     raise AgentError("server")
                 received += chunk
-        stream = self._server.stdout
-
-        def discard():
-            with contextlib.suppress(OSError, ValueError):
-                while stream.read1(65536):
-                    pass
-
-        threading.Thread(target=discard, daemon=True).start()
+        self._discard_output(self._server.stdout)
         query = urlencode({"location[directory]": self.clone})
         self._json("GET", "/api/location?" + query)
 
     def spend(self):
         """What this agent and its run have used of their budgets."""
         return {"agent": self.budget.snapshot(), "run": self.run_budget.snapshot()}
+
+    def _discard_output(self, stream):
+        def discard():
+            # Owns the stream: closing it from another thread would block while
+            # this one is reading.
+            with contextlib.suppress(OSError, ValueError), stream:
+                while stream.read1(65536):
+                    pass
+
+        self._drain = threading.Thread(target=discard, daemon=True)
+        self._drain.start()
 
     @property
     def alive(self):
@@ -1053,22 +1081,24 @@ class Agent:
 
     def stop(self):
         """Stop the server and every process the agent ever started."""
-        if self._server is not None:
-            server = self._server
-            with contextlib.suppress(OSError):
-                server.stdin.close()
-            try:
-                server.wait(10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
-            server.stdout.close()
-            self._server = None
-        if self._relay is not None:  # close the way out before sweeping
+        if self._relay is not None:  # first close the way out
             self._relay.close()
             self.relay_stats = self._relay.stats
             self._relay = None
+        server, self._server = self._server, None
+        if server is not None:
+            with contextlib.suppress(OSError):
+                server.stdin.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                server.wait(10)
+            factory_sandbox.end(server)
         self._reap()
+        # Pipes last, once nothing can hold the other end.
+        if self._drain is not None:
+            self._drain.join(5)
+            self._drain = None
+        elif server is not None:
+            server.stdout.close()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(self._ctl, "api.sock"))
         if self.state == "running":

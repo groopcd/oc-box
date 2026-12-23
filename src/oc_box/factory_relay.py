@@ -73,10 +73,14 @@ AGENT_REQUESTS, AGENT_TOKENS = 100, 3_000_000
 RUN_REQUESTS, RUN_TOKENS = 300, 8_000_000
 _OUTPUT_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 
-_BODY_LIMIT = 32 * 1024 * 1024
+# Request parsing memory is bounded: by size, by the number of JSON values a body
+# can hold, and by how many are parsed at once in this process.
+_BODY_LIMIT = 8 * 1024 * 1024
+_VALUE_LIMIT = 400_000
+_PARSING = threading.BoundedSemaphore(2)
 _METER_LIMIT = 4 * 1024 * 1024
 _REPLY_LIMIT = 64 * 1024 * 1024
-_REQUESTS_AT_ONCE = 8
+_REQUESTS_AT_ONCE = 4
 _TUNNELS_AT_ONCE = 64
 
 REASONS = {
@@ -535,8 +539,11 @@ def _check_responses(request):
     if isinstance(items, str):
         return
     for item in _objects(items):
+        # A bare {"id": ...} is a reference to something the provider stored.
+        _require("type" in item or "role" in item)
         kind = item.get("type", "message")
         if kind == "message":
+            _require(isinstance(item.get("role"), str))
             _check_response_parts(item.get("content"))
         elif kind in ("function_call_output", "custom_tool_call_output"):
             _check_response_parts(item.get("output"))
@@ -587,6 +594,9 @@ def check_request(route, body):
     checked here.
     """
     api = APIS[route.api]
+    # Every value needs a separator or a bracket, so this bounds what parsing builds.
+    if body.count(b",") + body.count(b"[") + body.count(b"{") > _VALUE_LIMIT:
+        raise Refusal("body")
     try:
         request = json.loads(body.decode("utf-8"), object_pairs_hook=_unique)
         _require(isinstance(request, dict), "body")
@@ -674,46 +684,54 @@ def run_budget(run):
         return _RUN_BUDGETS[run]
 
 
-def _admit(budgets, reservation):
+def _admit(budgets, cost, worst):
     """Count one request against the agent's and the run's budget, or neither.
 
-    Returns the function that replaces the reservation with the real cost.
+    ``cost`` bounds what this request may use and ``worst`` what any request to
+    this model may use. Requests run in parallel only while the budget covers each
+    of them at its worst, so parallel requests cannot overshoot it together.
+    Returns the function that replaces the hold with the real cost.
     """
     with _SPENDING:
         for scope, budget in zip(("", "run-"), budgets):
             if budget.used_requests >= budget.requests:
                 kind = "requests"
-            elif budget.used_tokens + budget.reserved + reservation > budget.tokens:
+            elif budget.used_tokens + cost > budget.tokens:
                 kind = "tokens"
+            elif budget.reserved and (
+                budget.used_tokens + budget.reserved + worst > budget.tokens
+            ):
+                raise Refusal(f"{scope}budget-wait")  # retry when one has settled
             else:
                 continue
             budget.exhausted = kind
             raise Refusal(f"{scope}budget-{kind}")
         for budget in budgets:
             budget.used_requests += 1
-            budget.reserved += reservation
+            budget.reserved += worst
 
     def settle(tokens):
         with _SPENDING:
             for budget in budgets:
-                budget.reserved -= reservation
+                budget.reserved -= worst
                 budget.used_tokens += tokens
 
     return settle
 
 
 def _reservation(route, path, body):
-    """The most a request is expected to cost, before the provider says."""
+    """What one request may cost, and what any request to this model may cost."""
     if path.endswith("/count_tokens"):
-        return 0
+        return 0, 0
     request = json.loads(body)
-    # The largest limit named: a provider may honour any one of them.
-    asked = [
-        request[name]
-        for name in _OUTPUT_FIELDS
-        if type(request.get(name)) is int and request[name] > 0
-    ]
-    return len(body) // 4 + max(asked, default=route.output)
+    # Never below the model's own limit, whatever the request names.
+    output = max(
+        [route.output]
+        + [request[name] for name in _OUTPUT_FIELDS if type(request.get(name)) is int]
+    )
+    # Two bytes a token is well below what text and code average.
+    cost = len(body) // 2 + output
+    return cost, max(cost, route.context + route.output)
 
 
 class _Meter:
@@ -859,6 +877,13 @@ class _ModelHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def send_error(self, *args, **kwargs):
+        # Read the body first, or the client sees a broken pipe instead of this.
+        headers = getattr(self, "headers", None)
+        if headers is not None:
+            self.server._discard_body(self)
+        super().send_error(*args, **kwargs)
+
     def do_POST(self):
         self.server.forward(self)
 
@@ -901,7 +926,9 @@ class ModelRelay(_Server):
         if handler.unread:
             self._discard_body(handler)
         message = f"oc-box relay refused the request: {code}"
-        if "budget-" in code:
+        if code.endswith("budget-wait"):
+            message = f"Waiting for other requests within the spending limit ({code})."
+        elif "budget-" in code:
             message = f"The Factory spending limit is used up ({code})."
         # Both shapes, so either kind of client shows the message.
         body = json.dumps(
@@ -911,6 +938,8 @@ class ModelRelay(_Server):
             }
         ).encode()
         handler.send_response_only(status)
+        if status == 429:
+            handler.send_header("Retry-After", "2")
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(body)))
         handler.send_header("Connection", "close")
@@ -956,16 +985,18 @@ class ModelRelay(_Server):
         if len(body) != int(length):
             return self._fail(handler, 400, "body")
         try:
-            body = route.check(body)
-            reservation = _reservation(route, suffix, body)
-            settle = _admit(self.budgets, reservation)
+            with _PARSING:
+                body = route.check(body)
+                send = route.headers(handler.headers, body)
+                cost, worst = _reservation(route, suffix, body)
+            settle = _admit(self.budgets, cost, worst)
         except Refusal as refusal:
-            return self._fail(handler, 403, str(refusal))
-        self._relay_reply(handler, target, body, reservation, settle)
+            code = str(refusal)
+            return self._fail(handler, 429 if code.endswith("-wait") else 403, code)
+        self._relay_reply(handler, target, body, send, cost, settle)
 
-    def _relay_reply(self, handler, target, body, reservation, settle):
+    def _relay_reply(self, handler, target, body, send, reservation, settle):
         route = self.route
-        send = route.headers(handler.headers, body)
         upstream = (self._connect or _connect)(urlsplit(route.base_url))
         # What the request costs unless the provider reports a complete count.
         cost, meter, started = 0, None, False
