@@ -346,6 +346,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Walks of system folders skip what changes under them and never refuse for it:
     builds and tests create and delete files there, and rules decide what can be
     read. Masks over private files are only a second layer.
+  - The hidden checkout is an empty, listable folder, so links into it find
+    nothing. The sandbox user and group are named in copies of `/etc/passwd` and
+    `/etc/group` mounted over them inside the sandbox, from public content only.
   - The forwarder runs under a higher process limit than the command, and
     OpenCode's commands under a lower one than its server, so neither can be
     starved of threads. Losing a thread or a connection must not stop a listener.

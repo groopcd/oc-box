@@ -163,6 +163,26 @@ class PolicyTests(unittest.TestCase):
             found[os.readlink(f"/proc/self/fd/{descriptor}")] = descriptor
         return set(found)
 
+    def test_account_copies_hold_only_what_anyone_may_read(self):
+        etc = Path(self.directory("etc"))
+        for name, mode in (("public", 0o644), ("private", 0o640)):
+            (etc / name).write_bytes(b"root:x:0:0::/root:/bin/sh\n")
+            (etc / name).chmod(mode)
+        (etc / "link").symlink_to("private")  # judged by the file it leads to
+        entry = b"agent:x"
+        self.assertEqual(
+            sandbox._account_copy(str(etc / "public"), entry),
+            b"agent:x\nroot:x:0:0::/root:/bin/sh\n",
+        )
+        for name in ("private", "link"):
+            copy = sandbox._account_copy(str(etc / name), entry)
+            self.assertEqual(copy, b"agent:x\n")
+        (_, user), group = sandbox._accounts(4242, "/home/u/a")
+        self.assertTrue(user.startswith(b"agent:x:1000:4242:Factory agent:/home/u/a:/"))
+        self.assertEqual(group, ("/etc/group", b"agent:x:4242:"))
+        # A path that would break the format does not get into it.
+        self.assertIn(b":/:/", sandbox._accounts(1, "/odd:home")[0][1])
+
     def test_only_files_anyone_may_read_get_a_rule(self):
         etc = Path(self.directory("etc"))
         os.chmod(etc, 0o755)
@@ -1006,6 +1026,38 @@ class KernelSandboxTests(unittest.TestCase):
             sorted(os.listdir(self.project)),
             [".env", "app.py", "sub"],
             "nothing was added",
+        )
+
+    def test_the_sandbox_user_and_group_have_names(self):
+        before = Path("/etc/passwd").read_bytes(), Path("/etc/group").read_bytes()
+        script = (
+            "import grp, json, os, pwd, subprocess\n"
+            "def run(*argv):\n"
+            "    return subprocess.run(argv, capture_output=True, text=True).stdout\n"
+            "def attempt(call):\n"
+            "    try: return call()\n"
+            "    except OSError as error: return type(error).__name__\n"
+            "user = pwd.getpwuid(os.getuid())\n"
+            "print(json.dumps({\n"
+            "    'user': [user.pw_name, user.pw_dir, user.pw_gid == os.getgid()],\n"
+            "    'group': grp.getgrgid(os.getgid()).gr_name,\n"
+            "    'root': pwd.getpwnam('root').pw_uid,\n"
+            "    'id': [run('id', '-un'), run('id', '-gn')],\n"
+            "    'append': attempt(lambda: open('/etc/passwd', 'a').close()),\n"
+            "    'shadow': attempt(lambda: open('/etc/shadow').read()),\n"
+            "}))\n"
+        )
+        process = self.launch(self.spec(["/usr/bin/python3", "-I", "-c", script]))
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        seen = json.loads(output)
+        self.assertEqual(seen["user"], ["agent", str(self.agent_dir), True])
+        self.assertEqual((seen["group"], seen["root"]), ("agent", 0))
+        self.assertEqual(seen["id"], ["agent\n", "agent\n"])
+        self.assertIsNotNone(seen["append"])  # the copy cannot be changed
+        self.assertIn(seen["shadow"], ("PermissionError", "FileNotFoundError", ""))
+        self.assertEqual(
+            (Path("/etc/passwd").read_bytes(), Path("/etc/group").read_bytes()), before
         )
 
     def test_private_files_arriving_during_a_run_stay_unreadable(self):
