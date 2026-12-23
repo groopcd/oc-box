@@ -65,6 +65,8 @@ class ProtocolTests(unittest.TestCase):
             "orch_resume": run,
             "orch_discard": run,
             "orch_recover": run,
+            "orch_delete": run,
+            "orch_clear": {"run_ids": [RUN]},
             "orch_apply": {
                 **run,
                 "head": HEAD,
@@ -86,6 +88,8 @@ class ProtocolTests(unittest.TestCase):
                     self.assertFalse(
                         protocol.valid_request(action, {**payload, key: None})
                     )
+        for run_ids in ([RUN, RUN], ["F-1"], RUN):
+            self.assertFalse(protocol.valid_request("orch_clear", {"run_ids": run_ids}))
         for action in ("orch_other", "snapshot", None, ["orch_run"]):
             self.assertFalse(protocol.valid_request(action, {}))
         # One model's entries may be asked for, so that none of its variants drop.
