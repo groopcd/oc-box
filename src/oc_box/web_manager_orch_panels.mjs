@@ -81,7 +81,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-findings", "blockers", "diff", "apply-button",
-    "apply-detail", "details-lost", "plan-hint", "apply-hint",
+    "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump",
   ].map(name => [name, find(name)]));
   const actions = Object.fromEntries(["pause", "resume", "stop", "recover", "discard"].map(
     name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
@@ -105,6 +105,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   let viewer = null;
   let confirm = null;
   let unconfirmedStart = false, keepFeedback = false;
+  let underway = null;  // {id, text}: a message true only while that run is applying
   let refocus = null, refocusRequest = false;
   let planShown = "", ackKey = "", messageKey = "";
   // Typed messages and replies, kept while their run cannot be shown.
@@ -274,6 +275,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     confirm = null;
     const result = await send(action, payload);
     say(result.status === "ok" ? done : why(result), result.status === "unconfirmed");
+    // Apply and recover are only accepted here; the run shows when they end.
+    underway = result.status === "ok" && ["orch_apply", "orch_recover"].includes(action) ?
+      { id: payload.run_id, text: done } : null;
     render();
     return result;
   }
@@ -330,6 +334,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }
     coordinator = data.snapshot.generation;
     const rows = data.snapshot.runs;
+    if (underway && rows.find(row => row.id === underway.id)?.state !== "applying") {
+      if (ui.feedback.textContent === underway.text) say("");
+      underway = null;
+    }
     if (!rows.some(row => row.id === selectedRun)) {
       const next = shown ? GROUPS.flatMap(([group]) => rows.filter(row => row.group === group))[0]?.id ?? "" : "";
       if (next !== selectedRun) select(next);
@@ -1190,7 +1198,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const left = view?.offsetLeft ?? 0, above = view?.offsetTop ?? 0;
     if (region.left < Math.max(left, clip.left) - 1 ||
         region.right > Math.min(left + (view?.width ?? win.innerWidth), clip.right) + 1) return;
-    const top = Math.max(0, Math.max(above, clip.top) - region.top);
+    const under = ui.jump.hidden ? above : ui.jump.getBoundingClientRect().bottom;  // covered is unseen
+    const top = Math.max(0, Math.max(above, clip.top, under) - region.top);
     const bottom = Math.min(region.height,
       Math.min(above + (view?.height ?? win.innerHeight), clip.bottom) - region.top);
     if (bottom - top < 2) return;
@@ -1206,7 +1215,17 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }
   }
 
+  // Requests are listed first, so one out of view is above; say so over the content.
+  function pointToRequests() {
+    const last = shown ? ui.requests.lastElementChild : null;
+    const top = Math.max(panel.getBoundingClientRect().top, win.visualViewport?.offsetTop ?? 0);
+    const gone = last !== null && last.getBoundingClientRect().bottom < top + 48;
+    if (gone) setText(ui.jump, `\u2191 ${plural(ui.requests.childElementCount, "request")} waiting`);
+    ui.jump.hidden = !gone;
+  }
+
   function guard() {
+    pointToRequests();  // before noting what is read, which the notice may cover
     const now = win.performance.now();
     const cards = shown ? guardedCards() : [];
     const present = new Set(cards.map(card => card.id));
@@ -1228,10 +1247,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       if (state?.text !== card.text || Math.abs(state.width - width) > 1 || Math.abs(state.height - height) > 1) {
         guards.set(card.id, state = { text: card.text, width, height, places: "", since: now, read: [] });
       }
-      const places = card.controls.map(node => {
+      // The notice coming or going counts as movement: a click may have been meant for it.
+      const places = [ui.jump.hidden, ...card.controls.map(node => {
         const place = node.getBoundingClientRect();
         return `${Math.round(place.left)},${Math.round(place.top)}`;
-      }).join(" ");
+      })].join(" ");
       if (state.places !== places) Object.assign(state, { places, since: now });
       if (region) noteRead(state, card.box, region);
       const seen = !region || region.height < 2 ||
@@ -1366,6 +1386,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const target = current?.recoverable === true ? actions.recover : plan ? ui["plan-title"] : ui.diff;
     target.scrollIntoView({ block: "nearest" });
     target.focus({ preventScroll: true });
+  });
+  on(ui.jump, "click", () => {
+    const first = ui.requests.firstElementChild;
+    if (!first) return;
+    first.querySelector("h3").focus({ preventScroll: true });  // never a control that answers
+    first.scrollIntoView({ block: "start" });
   });
   on(ui.apply, "change", () => { ui["apply-button"].disabled = !mayApply(); });
   ui.apply.addEventListener("submit", event => {
