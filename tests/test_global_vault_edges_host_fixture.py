@@ -109,6 +109,86 @@ class GlobalVaultEdgesHostFixtureTests(unittest.TestCase):
         self.addCleanup(manager.__exit__, None, None, None)
         return value
 
+    def refuse_with_journal(self, change):
+        """Run one mocked refusal whose private journal is altered in between."""
+        journal = self.root / "registry" / edge.JOURNAL
+        journal.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        journal.write_bytes(b'{"event":"command.started"}\n')
+
+        def snapshot():
+            return {
+                "ciphertext": "a" * 64,
+                "registry": fixture.tree_digest(self.root / "registry"),
+            }
+
+        def snapshots():
+            yield snapshot()
+            yield snapshot()  # Lazily taken after the mocked child has run.
+
+        def drive(*args, **kwargs):
+            change(journal)
+            return {
+                "exit_code": 1,
+                "value": {"exit_code": 1, "genuine_missing_crypto": False},
+                "prompts": 0,
+                "refusals": ["corrupt-vault"],
+            }
+
+        with (
+            patch.object(edge, "checkpoint"),
+            patch.object(edge, "install_cipher"),
+            patch.object(edge, "stopped_snapshot", side_effect=snapshots()),
+            patch.object(edge, "drive_child", side_effect=drive),
+        ):
+            edge.failure_case(
+                self.root, "corrupt-vault", "start", "synthetic", sys.executable
+            )
+
+    def test_refusal_may_append_to_the_private_journal(self):
+        self.record()
+        self.cipher_evidence()
+
+        def append(journal):
+            with journal.open("ab") as stream:
+                stream.write(b'{"event":"command.failed"}\n')
+            (journal.parent / "activity.lock").write_bytes(b"")
+
+        self.refuse_with_journal(append)
+        self.assertEqual(self.report("corrupt-vault-start")["status"], "PASS")
+
+    def test_refusal_may_not_rewrite_the_journal_or_change_other_registry_files(self):
+        self.record()
+        self.cipher_evidence()
+
+        def rewrite(journal):
+            journal.write_bytes(b'{"event":"command.failed","rewritten":true}\n')
+
+        def foreign(journal):
+            (journal.parent / "activity.jsonl.1").write_bytes(b"rotated\n")
+
+        for change in (rewrite, foreign):
+            with self.subTest(change=change.__name__):
+                with self.assertRaises(edge.CaseFailure):
+                    self.refuse_with_journal(change)
+                report = self.report("corrupt-vault-start")
+                self.assertEqual(report["primary_category"], "state-changed")
+                for leftover in self.root.glob("edges-corrupt-vault-start-*"):
+                    leftover.unlink()
+
+    def test_journal_is_scanned_for_secrets_before_any_resource_query(self):
+        journal = self.root / "registry" / edge.JOURNAL
+        journal.parent.mkdir(mode=0o700, parents=True)
+        journal.write_bytes(b"synthetic-forbidden-passphrase\n")
+        with (
+            patch.object(edge, "checkpoint"),
+            patch.object(fixture, "workspace_records") as resources,
+            self.assertRaisesRegex(fixture.FixtureError, "journal-secret"),
+        ):
+            edge.stopped_snapshot(
+                self.root, forbidden=("synthetic-forbidden-passphrase",)
+            )
+        resources.assert_not_called()
+
     def record(self, name="source-a"):
         with patch.dict(os.environ, fixture.isolated_env(self.root), clear=True):
             path, data = box.create_workspace(self.root / name, "tumbleweed")

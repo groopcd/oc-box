@@ -2660,6 +2660,22 @@ class RecoveryHarness(Harness):
             self.source_fence = True
         return response
 
+    def popen_observer(self):
+        """A Popen stand-in that product isinstance() checks still accept."""
+        real, observe = subprocess.Popen, self.observe_popen
+
+        class Observed(type):
+            def __call__(cls, command, *args, **options):
+                return observe(command, *args, **options)
+
+            def __instancecheck__(cls, value):
+                return isinstance(value, real)
+
+        class Popen(real, metaclass=Observed):
+            pass
+
+        return Popen
+
     def observe_popen(self, command, *args, **options):
         reader = (
             self.closed.is_set()
@@ -2787,7 +2803,7 @@ class RecoveryHarness(Harness):
             for target, name, replacement in (
                 (self.box, "run_tui", client),
                 (self.box, "run", self.observe_run),
-                (subprocess, "Popen", self.observe_popen),
+                (subprocess, "Popen", self.popen_observer()),
                 (self.service, "api", self.observe_api),
                 (self.box.history_recovery, "recover", self.observe_recovery),
                 (self.service.Owner, "publish", published),

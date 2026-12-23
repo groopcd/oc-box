@@ -64,6 +64,8 @@ provider error or forced-owner-shutdown secondary error prevents PASS.
   stopped restore, retained source/ciphertext, and private bounded activity logs.
   Journal inspection accepts the legitimate private `activity.lock` plus up to
   four data files, and requires nonempty, valid fixed-category metadata records.
+  The separate private preparation ring is held to the same rules with its own
+  narrower event, stage and command vocabulary; the opt-in detail ring is refused.
 
 The backup oracle distinguishes data deliberately disclosed in native tool
 results/history from a **never-read external source sentinel**. The former may

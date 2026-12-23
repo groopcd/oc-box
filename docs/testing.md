@@ -2813,6 +2813,12 @@ the entire container-home manifest remain protected. Removal checks require the
 same verified native PID across the ciphertext change. Catalog verdicts use one
 post-teardown counter snapshot; this does not prove daemon handlers drained.
 
+The current harness also treats the launcher's private activity journal
+(`registry/log/activity.jsonl` and its lock) as diagnostic, because a refused
+command is journaled: a refusal may only append to it, and it is scanned for the
+same synthetic values. Every other registry file remains protected. This rule is
+newer than the accepted run described here.
+
 This accepted run covers dynamic entry removal, initialized-empty and absent
 vaults, and wrong-passphrase/corrupt/missing-crypto start/reset preservation.
 It does not establish every policy-override transition or structured OAuth copy/
