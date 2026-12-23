@@ -86,10 +86,28 @@ class OwnerMenu:
         )
 
     def close(self):
-        if not self._started:
-            return
-        self._started = False
+        started, self._started = self._started, None
+        if started is None:
+            return  # already closed
         workspace_id, state_root = self.data["id"], self.box.state_root()
+        try:
+            current = factory_client.orch(
+                workspace_id, "orch_snapshot", state_root=state_root
+            )
+        except factory_client.FactoryError:
+            return  # no coordinator, or one that knows no agent runs
+        # Whichever window started Factory, this one may be what keeps the
+        # workspace running.
+        if any(run["state"] == "ready" for run in current["runs"]):
+            print(
+                "oc-box: Factory changes still wait for you and are saved. Their "
+                "review notes and check output are kept only while the workspace "
+                "runs, so apply or discard them (or read those) before stopping "
+                "it. After a stop, open the workspace again to apply or discard.",
+                flush=True,
+            )
+        if not started:
+            return
         view = factory_client.snapshot(workspace_id, state_root=state_root)
         if view is None:
             return
@@ -98,9 +116,6 @@ class OwnerMenu:
             for row in view["runs"]
         )
         try:
-            current = factory_client.orch(
-                workspace_id, "orch_snapshot", state_root=state_root
-            )
             factory_client.orch(
                 workspace_id,
                 "orch_shutdown",
@@ -120,12 +135,6 @@ class OwnerMenu:
                 return
             if error.code != "shutdown-ready":
                 return
-            # Nothing still works, so the coordinator leaves with this window.
-            print(
-                "oc-box: A Factory run's changes still wait for you. They are "
-                "saved: open the workspace again to apply or discard them.",
-                flush=True,
-            )
         if unfinished:
             print(
                 "oc-box: Stopping Factory. Unfinished runs are interrupted and "
@@ -263,7 +272,8 @@ def open_menu(
                 if view is None:
                     return leave(
                         "Review and implementation workflows belong to the window "
-                        "that started Factory. They return once its agent runs finish."
+                        "that started Factory. They return once its agent runs have "
+                        "finished and waiting changes are applied or discarded."
                     )
             if view is None:
                 raise factory_client.why_unavailable(

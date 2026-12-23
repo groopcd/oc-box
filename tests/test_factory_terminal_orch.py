@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -249,7 +250,7 @@ class OrchestratorMenuTests(_MenuCase):
             shown, typed = [], ["1", "d"]
 
             def ask(prompt):
-                if "More of the diff" in prompt:
+                if prompt.startswith("Lines "):
                     return ""
                 return typed.pop(0) if typed else None
 
@@ -277,6 +278,87 @@ class OrchestratorMenuTests(_MenuCase):
             ]
             self.assertGreater(len(rows), 1)
             self.assertTrue(all(row.startswith("+") for row in rows), rows)
+
+    def test_a_long_diff_can_be_left_or_jumped_through(self):
+        body = "".join(f"+line {number}\n" for number in range(500))
+        with self.fake("ready") as fake:
+            fake._runs[-1].diff = "".join(
+                f"diff --git a/{name}.py b/{name}.py\n{body}" for name in "abc"
+            )
+            keys = ("n", "n", "e", "b", "", "q")
+            self.menu("1", "d", *keys, "", "", size=(80, 24))
+            pages = [p.split()[1] for p in self.prompts if p.startswith("Lines ")]
+            self.assertEqual(
+                pages,
+                [
+                    "1-21",
+                    "502-522",  # the second file
+                    "1003-1023",
+                    "1483-1503",  # the end
+                    "1462-1482",
+                    "1483-1503",
+                ],
+            )
+            self.assertIn("diff --git a/c.py b/c.py\n+line 0\n", self.text)
+            self.assertEqual(fake.calls, [])
+
+    def test_check_output_is_read_behind_a_bar(self):
+        with self.fake("failed") as fake:
+            run = fake._runs[-1]
+            checks = run.view["result"]["checks"]
+            checks.append({**checks[0], "name": "Lint", "state": "passed", "exit": 0})
+            run.outputs["Lint"] = "[u] Refresh\n" * 30 + "clean\n"
+            fake._touch(run)
+            # A long output opens at its end.
+            self.menu("1", "o", "2", "b", "q", "", "", size=(80, 24))
+            self.assertIn("1. Unit tests: failed", self.text)
+            self.assertIn("  | [u] Refresh\n  | clean", self.text)
+            self.assertNotIn("\n[u] Refresh\n[u]", self.text)
+            pages = [p.split()[1] for p in self.prompts if p.startswith("Lines ")]
+            self.assertEqual(pages, ["11-31", "1-21"])
+            self.shown = []
+            self.menu("1", "o", "1", "", "")
+            self.assertIn("  | 1 failed, 2 passed", self.text)
+
+    def test_after_apply_there_is_no_stop_and_no_stale_promise(self):
+        for applies in (False, True):
+            with self.subTest(applies=applies), self.fake("ready") as fake:
+                run_id = fake.run_ids[0]
+
+                def pause(_, fake=fake, applies=applies):
+                    if applies:
+                        fake._runs[-1].view["state"] = "applied"
+                        fake._touch(fake._runs[-1])
+
+                def code(prompt):
+                    return re.search(r"APPLY \w+", prompt)[0]
+
+                with patch.object(factory_terminal_orch.time, "sleep", pause):
+                    self.menu("1", "a", "yes", "yes", code, "", "", size=(80, 200))
+                after = self.text.split("Apply requested.")[1]
+                self.assertNotIn("unchanged until you apply", after)
+                self.assertNotIn("Stop run", after)
+                expected = "Applied to your" if applies else "Wait for the outcome"
+                self.assertIn(expected, after)
+                self.assertEqual(fake.calls[0][1]["run_id"], run_id)
+
+    def test_check_commands_are_quoted_to_be_read(self):
+        for argv, shown in (
+            (["pytest", "-k", "not slow"], "pytest -k 'not slow'"),
+            (["sh", "-c", "echo 'a b'"], "sh -c \"echo 'a b'\""),
+            (["sh", "-c", "'$x' \"y\""], 'sh -c "\'\\$x\' \\"y\\""'),
+            (["py", "-c", "print('\\u3164')"], "py -c \"print('\\u3164')\""),
+            (["a", "", "it's\\"], "a '' \"it's\\\\\""),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(factory_terminal_orch.command_text(argv), shown)
+                # A shell reads the same arguments back.
+                read = subprocess.run(
+                    ["sh", "-c", "printf '%s\\0' " + shown],
+                    capture_output=True,
+                    check=True,
+                ).stdout
+                self.assertEqual(read.decode().split("\0")[:-1], argv)
 
     def test_invisible_characters_are_shown(self):
         raw = "rm\u3164-rf\ufe0f"
