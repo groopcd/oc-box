@@ -1898,15 +1898,12 @@ def history_source_lease(binary, *, purge_read=False):
                 "version": release,
                 "expected": expected,
                 "project": settings["directory"] if purge_read else settings["project"],
+                # OpenCode registers the workspace's own config folder as a
+                # project; admit exactly that folder beside the workspace.
+                "config_project": settings["home"] + "/.config/opencode",
             }
             if purge_read:
                 database_options["purge_inventory"] = capture_inventory
-                # OpenCode registers the workspace's own config folder as a
-                # project. No conversation may live there; the inventory checks
-                # every session against the workspace project.
-                database_options["config_project"] = (
-                    settings["home"] + "/.config/opencode"
-                )
         except guards["Refusal"] as error:
             raise HistorySourceError(error.category) from None
         except OSError:
