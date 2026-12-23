@@ -375,6 +375,11 @@ def _indent(text, prefix="      "):
 
 
 def _print_run(protocol, run):
+    if __package__:
+        from .factory_terminal_orch import command_text  # quoted as the screens do
+    else:
+        from factory_terminal_orch import command_text
+
     print(f"{run['id']}  {run['title']}")
     reason = f" ({run['reason']})" if run["reason"] else ""
     paused = ", paused" if run["paused"] else ""
@@ -401,9 +406,9 @@ def _print_run(protocol, run):
             paths = f"  [{', '.join(task['paths'])}]" if task["paths"] else ""
             print(f"  {task['id']} {task['name']}: {_indent(task['goal'])}{paths}")
         for check in plan["checks"]:
-            print(f"  Check {check['name']}: {' '.join(check['argv'])}")
+            print(f"  Check {check['name']}: {command_text(check['argv'])}")
         for argv in plan["prepare"]:
-            print(f"  Prepare: {' '.join(argv)}")
+            print(f"  Prepare: {command_text(argv)}")
     if run["agents"]:
         print("Agents:")
     for agent in run["agents"]:

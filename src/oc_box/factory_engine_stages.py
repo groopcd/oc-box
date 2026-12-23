@@ -1573,8 +1573,10 @@ def _load(engine, name):
     try:
         with open(os.path.join(engine.run_dir, name), "rb") as handle:
             data = handle.read(_BUNDLE_LIMIT + 1)
-    except OSError:
+    except FileNotFoundError:
         raise StageError("artifact") from None
+    except OSError:  # the stored results may be fine
+        raise StageError("engine") from None
     if len(data) > _BUNDLE_LIMIT:
         raise StageError("artifact")
     return data
@@ -1705,7 +1707,7 @@ def _listed(flags):
 
 def _section(path, old, new, hunks, note=""):
     """``(diff text, lines added, lines removed, content left out)``."""
-    label = visible(path)
+    label = visible(path, raw=True)
     header = f"diff --git a/{label} b/{label}\n"
     if old is None:
         header += f"new file mode {new[0]}\n"
@@ -1719,7 +1721,9 @@ def _section(path, old, new, hunks, note=""):
         return header, 0, 0, False
     if hunks is not None:
         with contextlib.suppress(UnicodeError):
-            lines = [visible(line) for line in hunks.decode("utf-8").split("\n")]
+            lines = [
+                visible(line, raw=True) for line in hunks.decode("utf-8").split("\n")
+            ]
             added = sum(line.startswith("+") for line in lines)
             removed = sum(line.startswith("-") for line in lines)
             first = "/dev/null" if old is None else f"a/{label}"
@@ -1922,7 +1926,7 @@ def _describe(engine, args):
         if size > _DIFF_LIMIT:
             raise StageError("artifact")
         sections.append(section)
-        shown = visible(path)[:200]
+        shown = visible(path, raw=True)[:200]
         status = "A" if old is None else "D" if new is None else "M"
         if status == "M" and (old[0] == "120000") != (new[0] == "120000"):
             status = "T"
@@ -2052,7 +2056,7 @@ def _check(engine, args):
     return {
         "state": "timeout" if status is None else "failed" if status else "passed",
         "exit": status,
-        "output": "\n".join(visible(line) for line in tail.split("\n")),
+        "output": "\n".join(visible(line, raw=True) for line in tail.split("\n")),
     }
 
 
@@ -2074,7 +2078,7 @@ def _apply_stored(engine, args):
         return {
             "state": "uncertain" if doubtful else "refused",
             "code": error.code,
-            "paths": [visible(path)[:200] for path in error.paths[:20]],
+            "paths": [visible(path, raw=True)[:200] for path in error.paths[:20]],
         }
     return {"state": "applied"}
 
@@ -2087,13 +2091,16 @@ def _recover_apply(engine, args):
         return {
             "state": "incomplete",
             "code": error.code,
-            "paths": [visible(path)[:200] for path in error.paths[:20]],
+            "paths": [visible(path, raw=True)[:200] for path in error.paths[:20]],
         }
     return {
         "state": result["state"],
         "head": result["head"],
-        "kept": [visible(path)[:200] for path in result["kept"][:20]],
-        "saved": [[visible(path)[:200], place] for path, place in result["saved"][:20]],
+        "kept": [visible(path, raw=True)[:200] for path in result["kept"][:20]],
+        "saved": [
+            [visible(path, raw=True)[:200], place]
+            for path, place in result["saved"][:20]
+        ],
     }
 
 

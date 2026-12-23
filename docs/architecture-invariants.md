@@ -400,8 +400,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     Without a stored active sign-in it takes `COPILOT_GITHUB_TOKEN` only, never
     `GH_TOKEN` or `GITHUB_TOKEN`.
   - The committed project config chooses no destination and no secret: a model
-    must have the same package and URL, and the same configured key, in the
-    catalog of a folder without project config, which also names its variables.
+    must have the same package, URL, model ID and configured key in the catalog
+    of a folder without project config, which also names its variables. Both
+    catalogs are waited for: a cold server loads one only when asked.
     GitHub's three token variables are read for `github-copilot` alone, after
     its host is checked. A Copilot model pointing elsewhere than GitHub's hosts
     is usable only where the user's own setup points it there (an enterprise),
@@ -436,9 +437,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Show what the user approves or compares (commands, patterns, paths, hosts,
     diffs, output, model names) through `factory_text.visible`, which writes out
     invisible, default-ignorable and right-to-left characters; prose keeps
-    right-to-left letters. Escape, never drop, and apply it again in the
-    coordinator to whatever an engine reports. A request with control or format
-    characters can only be denied, and a plan must fit its limits as shown.
+    right-to-left letters. Escape, never drop. Text that never went through it
+    takes one `raw=True` pass, which also writes out the escape mark; shown text
+    is passed again only without it, in the coordinator over whatever an engine
+    reports and in the screens. A request with control or format characters can
+    only be denied, and a plan must fit its limits as shown.
+  - A review names what it judged by `_change_set(head)`, which does not look
+    like a commit. A plan or review that cannot be read is asked for once more in
+    the same session; parsing stays strict, and unreadable never means approval.
   - Never resend after an unconfirmed prompt, reply or apply; only the user's
     answer to that question repeats a reply. A turn is over only when every sent
     prompt was seen, no input waits and nothing is pending.
@@ -491,6 +497,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     and starts nothing.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
+  - A reload fails a `ready` run, which lets its results be removed, only on
+    `artifact` or another head. Any other error is retried.
 - **Factory screens approve only what was shown (`tui_orch.py`,
   `factory_terminal_orch.py`, `web_manager_orch_panels.mjs`):** Untrusted text
   is drawn as text, never markup or control sequences, and cannot start a menu

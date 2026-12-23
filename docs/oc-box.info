@@ -2334,10 +2334,11 @@ activity.
 
 Commands, patterns, paths, hosts, names, diffs and check output are
 shown with control, invisible and right-to-left characters written out,
-for example as ‘\u3164’, so nothing can hide in what you read or change
-its order.  Goals, notes and review text keep right-to-left letters.
-Tabs show as spaces.  A diff shown this way is for reading; apply writes
-the real content.
+for example as ‘⟦U+3164⟧’, so nothing can hide in what you read or
+change its order.  A ‘⟦’ that is really there is written out too, so the
+two never look alike.  Goals, notes and review text keep right-to-left
+letters.  Tabs show as spaces.  A diff shown this way is for reading;
+apply writes the real content.
 
 ‘stop-agent RUN_ID AGENT_ID’ stops one builder and skips its task.
 ‘pause-run’ starts nothing new while running turns finish, and
@@ -2345,11 +2346,14 @@ the real content.
 results.
 
 A builder that fails, reaches a limit, or reports a blocker without
-changing anything fails the whole run.  A reviewer that fails or reaches
-a limit counts as a missing review, which blocks apply; reviews are not
-repeated.  Time limits count while an agent works, not while it waits
-for your answer: 15 minutes for the planner and each reviewer, 45 for a
-builder or the resolver, and 15 for each installation or check command.
+changing anything fails the whole run.  A plan or review that cannot be
+read is asked for once more, saying what was wrong, within the same
+limits.  A reviewer whose reply still cannot be read, or that fails or
+reaches a limit, counts as a missing review, which blocks apply; a
+review is not repeated otherwise.  Time limits count while an agent
+works, not while it waits for your answer: 15 minutes for the planner
+and each reviewer, 45 for a builder or the resolver, and 15 for each
+installation or check command.
 
 4.21 factory — checks, reviews and apply
 ========================================
@@ -2502,8 +2506,8 @@ The project's own OpenCode configuration cannot choose where a key goes.
 A model must be reachable the same way without it.  So a provider or
 model that only the project defines, such as a gateway or a local model
 server set up there, and a project override of a model's endpoint,
-package or key, do not work in Factory.  Define them in your own
-OpenCode configuration instead.
+package, key or model ID, do not work in Factory.  Define them in your
+own OpenCode configuration instead.
 
 GitHub's token variables, ‘COPILOT_GITHUB_TOKEN’, ‘GITHUB_TOKEN’ and
 ‘GH_TOKEN’, sign no other provider in.  Copilot uses only the first of
@@ -7518,20 +7522,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options236935
-Node: Lifecycle and persistence336362
-Node: Distribution images338781
-Node: Sessions and recovery344437
-Node: Devices and host permissions351123
-Node: Resource reports353480
-Node: Configuration and environment355820
-Node: Files368095
-Node: Exit status379005
-Node: Examples380413
-Node: Troubleshooting382581
-Node: Installation and manuals395248
-Node: Authors and license405832
-Node: See also406439
+Node: Options237192
+Node: Lifecycle and persistence336619
+Node: Distribution images339038
+Node: Sessions and recovery344694
+Node: Devices and host permissions351380
+Node: Resource reports353737
+Node: Configuration and environment356077
+Node: Files368352
+Node: Exit status379262
+Node: Examples380670
+Node: Troubleshooting382838
+Node: Installation and manuals395505
+Node: Authors and license406089
+Node: See also406696
 
 End Tag Table
 

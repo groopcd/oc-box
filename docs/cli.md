@@ -2095,7 +2095,8 @@ checks and reviews; `runs`, `show` and `agent-models` accept `--json`.
 
 Commands, patterns, paths, hosts, names, diffs and check output are shown with
 control, invisible and right-to-left characters written out, for example as
-`\u3164`, so nothing can hide in what you read or change its order. Goals, notes
+`⟦U+3164⟧`, so nothing can hide in what you read or change its order. A `⟦`
+that is really there is written out too, so the two never look alike. Goals, notes
 and review text keep right-to-left letters. Tabs show as spaces. A diff shown
 this way is for reading; apply writes the real content.
 
@@ -2104,8 +2105,10 @@ starts nothing new while running turns finish, and `resume-run` continues.
 `stop-run` ends every agent and removes the results.
 
 A builder that fails, reaches a limit, or reports a blocker without changing
-anything fails the whole run. A reviewer that fails or reaches a limit counts as
-a missing review, which blocks apply; reviews are not repeated. Time limits count
+anything fails the whole run. A plan or review that cannot be read is asked for
+once more, saying what was wrong, within the same limits. A reviewer whose reply
+still cannot be read, or that fails or reaches a limit, counts as a missing
+review, which blocks apply; a review is not repeated otherwise. Time limits count
 while an agent works, not while it waits for your answer: 15 minutes for the
 planner and each reviewer, 45 for a builder or the resolver, and 15 for each
 installation or check command.
@@ -2246,7 +2249,8 @@ use. Agents can use:
 The project's own OpenCode configuration cannot choose where a key goes. A model
 must be reachable the same way without it. So a provider or model that only the
 project defines, such as a gateway or a local model server set up there, and a
-project override of a model's endpoint, package or key, do not work in Factory.
+project override of a model's endpoint, package, key or model ID, do not work
+in Factory.
 Define them in your own OpenCode configuration instead.
 
 GitHub's token variables, `COPILOT_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN`,

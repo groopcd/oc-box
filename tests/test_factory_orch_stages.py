@@ -122,10 +122,9 @@ class Engine:
         return self.results[agent_id]
 
 
-def approval(prompt, decision="approve", findings=(), head=None):
-    head = head or re.search(r'"head": "([0-9a-f]+)"', prompt)[1]
+def approval(prompt, decision="approve", findings=(), change_set=None):
     reply = {
-        "head": head,
+        "change_set": change_set or re.search(r"CS-[A-Z2-7]{8}", prompt)[0],
         "decision": decision,
         "findings": list(findings),
         "notes": "",
@@ -151,13 +150,15 @@ class Context:
         assert len(line) < 1 << 20, op
         return json.loads(line)["data"]
 
-    def run_agent(self, agent_id, role, prompt, *, source, access):
+    def run_agent(self, agent_id, role, prompt, *, source, access, again=None):
         agent = self.box.new_agent(agent_id + str(len(self.box.agents)))
         agent.create(self.base)
         engine_stages.load_bundle(self.box, agent, source)
         self.prompts[agent_id] = prompt
         behave = self.behaviour.get(agent_id, lambda agent, prompt: approval(prompt))
         reply = behave(agent, prompt)
+        if again is not None and (follow_up := again(reply)):
+            reply = behave(agent, follow_up)
         if access == "build":
             self.box.results[agent_id] = agent.collect(commit_leftovers=True)
         return reply
@@ -410,6 +411,34 @@ class VerifyTests(SeamFixture):
         self.assertFalse(ctx.result["apply"]["allowed"])
         self.assertIn("one.txt", ctx.diff)
 
+    def test_a_reviewer_that_replaces_the_change_set_is_asked_once_more(self):
+        # As seen with a real model: it looked the value up in its folder, which
+        # is at the base, and put the base commit in its place.
+        for corrects, decision in ((True, "approve"), (False, "invalid")):
+            with self.subTest(corrects=corrects):
+                self.setUp()
+                asked = []
+
+                def doubting(agent, prompt):
+                    asked.append(prompt)
+                    if corrects and len(asked) > 1:
+                        return approval(prompt)
+                    reply = approval(asked[0], change_set=self.base)
+                    return (
+                        "The value in the request template does not match the "
+                        f"repository, so I did not use it.\n{reply}"
+                    )
+
+                ctx = self.context(FIRST, agents={"r2": doubting})
+                outcome = self.run_stages(ctx)
+                self.assertEqual(ctx.result["reviews"][1]["decision"], decision)
+                self.assertEqual(ctx.result["apply"]["allowed"], corrects)
+                first, again = asked  # once, however it answers
+                self.assertNotIn(outcome.head, first)
+                self.assertIn("It is not a Git commit", first)
+                expected = re.search(r"CS-[A-Z2-7]{8}", first)[0]
+                self.assertIn(f"change_set must be exactly {expected}.", again)
+
     def test_only_a_well_formed_approval_of_this_head_allows_apply(self):
         def reply(**options):
             return lambda agent, prompt: approval(prompt, **options)
@@ -419,7 +448,7 @@ class VerifyTests(SeamFixture):
 
         finding = {"path": "one.txt", "line": 1, "text": "x" * 500}
         for behaviour, decision in (
-            (reply(head="0" * 40), "invalid"),
+            (reply(change_set="0" * 40), "invalid"),
             (reply(decision="maybe"), "invalid"),
             (reply(findings=[{"path": "a"}]), "invalid"),
             (lambda agent, prompt: "I approve.", "invalid"),
@@ -465,11 +494,14 @@ class VerifyTests(SeamFixture):
             flags,
         )
         self.assertNotIn("\x1b", ctx.diff)
-        self.assertIn("\\x1b[2J", ctx.diff)
+        self.assertIn("\u27e6U+001B\u27e7[2J", ctx.diff)
         for hidden in "\u202e\u3164\ufe0f\u05d0":
             self.assertNotIn(hidden, ctx.diff)
-        self.assertIn(r"const is\u3164Admin = '\u05d0\ufe0f';", ctx.diff)
-        self.assertIn(r"id\u3164.js", [f["path"] for f in ctx.result["files"]])
+        mark = "\u27e6U+{}\u27e7".format
+        self.assertIn(
+            f"const is{mark(3164)}Admin = '{mark('05D0')}{mark('FE0F')}';", ctx.diff
+        )
+        self.assertIn(f"id{mark(3164)}.js", [f["path"] for f in ctx.result["files"]])
 
     def test_nothing_in_the_change_reaches_a_reviewers_working_tree(self):
         # Setup and instructions reached through links, references and imports.
@@ -781,6 +813,18 @@ class VerifyTests(SeamFixture):
             self.base, commit, 1, old.bundle, False, False
         )
         self.assertEqual(self.run_stages(ctx)[:2], ("failed", "artifact"))
+
+
+class StoredResultTests(unittest.TestCase):
+    def test_only_a_missing_file_says_the_stored_results_are_bad(self):
+        with tempfile.TemporaryDirectory() as run_dir:
+            engine = Engine(run_dir, run_dir, run_dir)
+            os.mkdir(os.path.join(run_dir, "unreadable"))  # reading it fails
+            for name, reason in (("gone", "artifact"), ("unreadable", "engine")):
+                with self.subTest(name=name):
+                    with self.assertRaises(engine_stages.StageError) as raised:
+                        engine_stages._load(engine, name)
+                    self.assertEqual(raised.exception.reason, reason)
 
 
 class ApplyOutcomeTests(SeamFixture):
