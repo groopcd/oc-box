@@ -2680,7 +2680,8 @@ class RecoveryHarness(Harness):
     def observe_popen(self, command, *args, **options):
         reader = (
             self.closed.is_set()
-            and (self.box.PACKAGE / "history_reader.py").read_text() in command
+            # The reader's source arrives on stdin; argv carries its loader.
+            and self.box.history_reader._STDIN_BOOTSTRAP in command
             and "lease" in command
         )
         if reader:

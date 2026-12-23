@@ -20,7 +20,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
-from oc_box import history_activity_wait, oc_box as product
+from oc_box import history_activity_wait, history_reader, oc_box as product
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools/test_session_sync_podman.py"
 spec = importlib.util.spec_from_file_location("session_history_host_runner", SCRIPT)
@@ -2915,16 +2915,24 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                 return child
 
             h.raw_popen = Mock(side_effect=popen)
-            command = [
-                "podman",
-                "exec",
-                "-i",
-                h.container_id,
-                "/usr/bin/env",
-                "-i",
-                (h.box.PACKAGE / "history_reader.py").read_text(),
+            # Build the argv with the product, so a change to how the reader is
+            # launched cannot leave the observer silently matching nothing.
+            h.box.history_reader = history_reader
+            command = history_reader.Reader._helper_command(
+                SimpleNamespace(
+                    box=h.box,
+                    data={"home": "/home/synthetic"},
+                    audited_startup=False,
+                    _runtime_digest=None,
+                    _container_command=lambda argv, h=h: product.ContainerCommand(
+                        ["podman", "exec", "-i", h.container_id, "/usr/bin/env", "-i"]
+                        + argv,
+                        {},
+                    ),
+                ),
                 "lease",
-            ]
+                ["/synthetic/opencode"],
+            )
             with self.subTest(defect=defect):
                 if defect is None:
                     self.assertIs(
