@@ -2525,7 +2525,7 @@ oc-box --project ~/devel/demo --no-vault
 
 The recommended primary V2 oc-box workflow is global vault-first, without sourcing a file or registering project selections. Native OpenCode saved/OAuth credential refresh and copying remain independent in every mode, including global vault mode. oc-box never imports or rewrites plaintext OpenCode JSON secrets into its vault.
 
-Legacy env forwarding can use @code{OPENCODE_AUTH_CONTENT} as a provider-auth override; configured global vault mode suppresses this ambient override, without disabling ordinary native OpenCode saved/OAuth credential refresh and copying. The launcher sets @code{OC_BOX_CONTAINER=1}, @code{OPENCODE_DISABLE_SANDBOX=1}, and @code{OPENCODE_DISABLE_AUTOUPDATE=1} inside it, plus its private profile/config. OpenCode's existing Bubblewrap plugin is disabled only for this launch; Podman is the environment boundary. No OpenCode fork is installed.
+Legacy env forwarding can use @code{OPENCODE_AUTH_CONTENT} as a provider-auth override. Only @code{env} credential mode forwards it: @code{none}, @code{selected} and global vault modes ignore the host variable, without disabling ordinary native OpenCode saved/OAuth credential refresh and copying. The launcher sets @code{OC_BOX_CONTAINER=1}, @code{OPENCODE_DISABLE_SANDBOX=1}, and @code{OPENCODE_DISABLE_AUTOUPDATE=1} inside it, plus its private profile/config. OpenCode's existing Bubblewrap plugin is disabled only for this launch; Podman is the environment boundary. No OpenCode fork is installed.
 
 @node Files
 @chapter Files
