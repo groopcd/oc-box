@@ -422,6 +422,35 @@ class OrchestratorMenuTests(_MenuCase):
                 [("orch_approve", {"run_id": run_id, "plan_revision": 1})],
             )
 
+    def test_a_number_keeps_the_run_it_was_shown_beside(self):
+        with self.fake() as fake:
+            shown = fake.run_ids[0]  # listed as 1, under "Needs you"
+            count = len(fake.run_ids)
+
+            def newer():  # it sorts above, as the list is redrawn
+                fake._add("A newer question", "awaiting_plan")
+
+            # A mistyped choice stays on the same list, so numbers stay too.
+            self.menu(Idle(newer), "zz", "1", "s", "yes", "", "")
+            self.assertEqual(fake.calls, [("orch_stop", {"run_id": shown})])
+            redrawn = "".join(self.shown).split(CLEAR)[2]
+            self.assertIn("  1. Add a workspace summary command", redrawn)
+            self.assertIn(f"  {count + 1}. A newer question", redrawn)
+            # The confirmation says which run that is.
+            self.assertIn(f"Stop run {shown}: Add a workspace summary", self.text)
+            # Coming back from a run is a new list, numbered in order again.
+            self.assertIn("  1. A newer question", "".join(self.shown).split(CLEAR)[-1])
+
+    def test_a_number_whose_run_is_gone_opens_nothing(self):
+        with self.fake() as fake:
+
+            def gone():
+                fake._runs.remove(fake._runs[-1])
+                fake.revision += 1
+
+            self.menu(Idle(gone), "1", "")
+            self.assertIn("That is not a menu choice.", self.text)
+
     def test_stop_needs_yes(self):
         with self.fake() as fake:
             run_id = fake.run_ids[0]
@@ -1009,6 +1038,14 @@ class RecoveryMenuTests(_MenuCase):
             self.assertIn("Apply: Recover the unfinished apply first", self.text)
             self.assertIn("puts your original files back", self.text)
             self.assertEqual(fake.calls, [("orch_recover", {"run_id": run_id})])
+
+    def test_declining_recovery_says_so_on_the_next_screen(self):
+        with self.fake("recover") as fake:
+            self.menu("1", "c", "no", "", "")
+            screens = "".join(self.shown).split(CLEAR)
+            said = [s for s in screens if s.startswith("\nNothing was changed.\n")]
+            self.assertEqual(len(said), 1)
+            self.assertEqual(fake.calls, [])
 
     def test_a_refused_checkout_can_be_applied_again(self):
         with self.fake("ready") as fake:

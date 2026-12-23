@@ -377,7 +377,10 @@ class _Menu:
         return True
 
     # ---- the run list -------------------------------------------------------
-    def _list_screen(self):
+    def _list_screen(self, numbers):
+        """``numbers`` holds each run's number for as long as this list is open.
+        It is drawn again while the user reads it, and runs move about: a number
+        must still open the run it was shown beside."""
         snapshot = self.read("orch_snapshot")
         slots = snapshot["slots"]
         lines = [
@@ -386,17 +389,18 @@ class _Menu:
         ]
         if snapshot["unavailable"] is not None:
             lines.append(_sandbox_text(snapshot["unavailable"]))
-        listed = []
+        listed = {}  # number: run ID, of the runs shown now
         for group, heading in _GROUPS:
             rows = [row for row in snapshot["runs"] if row["group"] == group]
             if rows:
                 lines.append(heading)
             for row in rows:
-                listed.append(row["id"])
+                number = numbers.setdefault(row["id"], len(numbers) + 1)
+                listed[number] = row["id"]
                 paused = "paused · " if row["paused"] else ""
                 recover = " · recovery needed" if row.get("recoverable") else ""
                 lines.append(
-                    f"  {len(listed)}. {_one(row['title']) or row['id']} · "
+                    f"  {number}. {_one(row['title']) or row['id']} · "
                     f"{paused}{_one(row['summary'])}{recover}"
                 )
         if not listed:
@@ -412,33 +416,39 @@ class _Menu:
 
     def runs(self, first=None):
         """The list screen; ``first`` was already chosen before it could be shown."""
+        numbers = {}
         while True:
             if first is None:
-                choice, (snapshot, listed) = self.watch(self._list_screen)
+                choice, (snapshot, listed) = self.watch(
+                    lambda: self._list_screen(numbers)
+                )
             else:
                 choice, first = first, None
-                snapshot, listed = self._list_screen()[2]
+                snapshot, listed = self._list_screen(numbers)[2]
             if not choice:
                 return None
             if choice == "w":
                 return WORKFLOWS
             if choice == "n":
+                numbers.clear()  # leaving the list: the next one starts afresh
                 run_id = self.new_goal(snapshot)
                 if run_id is not None and not self.run(run_id):
                     return None
                 continue
             if choice == "c" and any(map(protocol.removable, snapshot["runs"])):
+                numbers.clear()
                 self.clear_finished(snapshot)
                 continue
             run_id = None
             if choice.isascii() and choice.isdecimal() and len(choice) <= 2:
-                if 1 <= int(choice) <= len(listed):
-                    run_id = listed[int(choice) - 1]
-            elif choice in listed:
+                run_id = listed.get(int(choice))
+            elif choice in listed.values():
                 run_id = choice
             if run_id is None:
                 self.note("That is not a menu choice. Nothing was changed.")
-            elif not self.run(run_id):
+                continue
+            numbers.clear()
+            if not self.run(run_id):
                 return None
 
     # ---- one run -------------------------------------------------------------
@@ -560,6 +570,7 @@ class _Menu:
         )
 
     def stop(self, run, generation):
+        self.show(f"\nStop run {run['id']}: {_one(run['title'])}\n")
         if not self.yes("stop this run, ending its agents and removing its results"):
             self.note("The run was not stopped.")
             return
@@ -571,7 +582,7 @@ class _Menu:
             "finish, or confirms that it had. Files you changed since are kept.\n"
         )
         if not self.yes("recover the unfinished apply in your checkout"):
-            self.show("Nothing was changed.\n")
+            self.note("Nothing was changed.")
             return
         self.change(
             "orch_recover",
