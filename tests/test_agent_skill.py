@@ -5,9 +5,9 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import sys
 import tarfile
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -156,12 +156,17 @@ class SkillContentTests(unittest.TestCase):
     def test_skill_sources_are_installed_and_packaged(self):
         for name in ("agent_skill.py", "agent_skill.md"):
             self.assertIn(name, installation.CORE_RUNTIME_FILES)
+        self.assertIn(agent_skill.MANUAL, installation.MANUAL_FILES)
+        self.assertLessEqual(set(agent_skill.GUIDES), set(installation.MANUAL_FILES))
+
+    @unittest.skipIf(sys.version_info < (3, 11), "reads pyproject.toml with tomllib")
+    def test_skill_guide_is_package_data(self):
+        import tomllib
+
         project = tomllib.loads((APP / "pyproject.toml").read_text())
         self.assertIn(
             "agent_skill.md", project["tool"]["setuptools"]["package-data"]["oc_box"]
         )
-        self.assertIn(agent_skill.MANUAL, installation.MANUAL_FILES)
-        self.assertLessEqual(set(agent_skill.GUIDES), set(installation.MANUAL_FILES))
 
 
 class SkillDeliveryTests(unittest.TestCase):
