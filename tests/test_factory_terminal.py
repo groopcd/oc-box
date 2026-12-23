@@ -40,15 +40,14 @@ class FactoryTerminalTests(unittest.TestCase):
         }
 
     def test_owner_starts_and_releases_only_its_own_coordinator(self):
-        for existing in (self.snapshot, None):
+        for running in (True, False):
             with (
-                self.subTest(existing=existing is not None),
-                patch.object(
-                    menu.factory_client,
-                    "snapshot",
-                    side_effect=[existing, self.snapshot],
-                ),
+                self.subTest(running=running),
+                patch.object(menu.factory_orch_daemon, "running", return_value=running),
                 patch.object(menu.factory_orch_daemon, "ensure") as ensure,
+                patch.object(
+                    menu.factory_client, "snapshot", return_value=self.snapshot
+                ),
                 patch.object(
                     menu.factory_client,
                     "orch",
@@ -59,10 +58,10 @@ class FactoryTerminalTests(unittest.TestCase):
                 owner_menu.start()
                 owner_menu.close()
                 owner_menu.close()
-            self.assertEqual(ensure.call_count, int(existing is None))
+            self.assertEqual(ensure.call_count, int(not running))
             self.assertEqual(
                 [call.args[1] for call in orch.call_args_list],
-                ["orch_snapshot", "orch_shutdown"] if existing is None else [],
+                [] if running else ["orch_snapshot", "orch_shutdown"],
             )
 
     def test_owner_says_what_closing_does_to_unfinished_runs(self):
@@ -72,7 +71,7 @@ class FactoryTerminalTests(unittest.TestCase):
             ("awaiting_approval", True, "stays open"),
             ("complete", True, None),
         ):
-            running = {**self.snapshot, "runs": [{"id": RUN, "state": state}]}
+            view = {**self.snapshot, "runs": [{"id": RUN, "state": state}]}
 
             def orch(workspace, action, payload=None, **options):
                 if action == "orch_shutdown" and refused:
@@ -81,10 +80,9 @@ class FactoryTerminalTests(unittest.TestCase):
 
             with (
                 self.subTest(state=state, refused=refused),
-                patch.object(
-                    menu.factory_client, "snapshot", side_effect=[None, running]
-                ),
+                patch.object(menu.factory_orch_daemon, "running", return_value=False),
                 patch.object(menu.factory_orch_daemon, "ensure"),
+                patch.object(menu.factory_client, "snapshot", return_value=view),
                 patch.object(menu.factory_client, "orch", side_effect=orch),
                 patch("builtins.print") as printed,
             ):
@@ -99,7 +97,7 @@ class FactoryTerminalTests(unittest.TestCase):
     def test_owner_reports_a_fixed_startup_refusal(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
         with (
-            patch.object(menu.factory_client, "snapshot", return_value=None),
+            patch.object(menu.factory_orch_daemon, "running", return_value=False),
             patch.object(
                 menu.factory_orch_daemon,
                 "ensure",
@@ -113,6 +111,19 @@ class FactoryTerminalTests(unittest.TestCase):
                 owner_menu.start()
             owner_menu.close()
         orch.assert_not_called()
+
+    def test_owner_leaves_an_older_coordinator_to_serve_the_workflows(self):
+        owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
+        with (
+            patch.object(
+                menu.factory_orch_daemon,
+                "running",
+                side_effect=menu.factory_client.FactoryError("orch-unsupported"),
+            ),
+            patch.object(menu.factory_orch_daemon, "ensure") as ensure,
+        ):
+            owner_menu.start()
+        ensure.assert_not_called()
 
     def use_menu(
         self,

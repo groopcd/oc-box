@@ -259,6 +259,72 @@ class OrchestratorViewTests(FastAsyncioTestCase):
             self.assertIn("rm -rf build", text(app, "#orch-question-scroll Static"))
             self.assertEqual(fake.calls, [])
 
+    async def limited(self, fake, app, pilot, panel, notice):
+        run = fake._runs[-1]
+        run.view["requests"][0]["message"] = notice
+        fake._touch(run)
+        await self.refresh(app, pilot, panel)
+        panel._armed_at = 0
+        self.assertIn(notice, text(app, "#orch-question"))
+        self.assertNotIn("For this run:", text(app, "#orch-question"))
+
+    def shown_answers(self, app):
+        return [
+            name
+            for name in ("answer-once", "answer-run", "answer-deny", "reply")
+            if app.query_one(f"#orch-do-{name}").display
+        ]
+
+    async def test_a_hidden_request_can_only_be_denied(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.limited(fake, app, pilot, panel, protocol.HIDDEN_NOTICE)
+            self.assertEqual(self.shown_answers(app), ["answer-deny", "reply"])
+            await self.press(app, pilot, "y", "Y")
+            self.assertEqual(len(app.screen_stack), 1)
+            self.assertEqual(fake.calls, [])
+            await self.press(app, pilot, "d")
+            self.assertEqual(fake.calls[0][1]["answer"], "deny")
+
+    async def test_hidden_patterns_leave_no_answer_for_the_run(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.limited(fake, app, pilot, panel, protocol.HIDDEN_PATTERNS_NOTICE)
+            self.assertEqual(
+                self.shown_answers(app), ["answer-once", "answer-deny", "reply"]
+            )
+            await self.press(app, pilot, "Y")
+            self.assertEqual(fake.calls, [])
+            await self.press(app, pilot, "y")
+            self.assertEqual(fake.calls[0][1]["answer"], "once")
+
+    async def test_allowing_a_long_command_waits_for_its_end(self):
+        command = "echo " + "a" * 990
+        async with self.dashboard(size=(60, 20)) as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = [command, "true\n" * 40 + "end"]
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "y")
+            review = app.screen
+            self.assertIsInstance(review, tui_orch._AnswerReview)
+            shown = text(app, "#orch-question-scroll Static").replace("\n  ", "")
+            self.assertIn(command, shown)
+            once = review.query_one("#orch-answer-once", Button)
+            self.assertTrue(once.disabled)
+            self.assertFalse(review.query_one("#orch-answer-deny", Button).disabled)
+            await self.press(app, pilot, "y", "Y")
+            self.assertEqual(fake.calls, [])
+            await self.press(app, pilot, "end")
+            self.assertFalse(once.disabled)
+            await self.press(app, pilot, "y")
+            self.assertEqual(fake.calls[0][1]["answer"], "once")
+
+    async def test_a_hidden_request_refusal_is_explained(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            fake.fail_next("request-hidden", "orch_answer")
+            await self.press(app, pilot, "Y")
+            self.assertIn("nothing was allowed", text(app, "#notice"))
+            self.assertTrue(app.query_one("#orch-card").display)
+
     async def test_new_goal_sends_the_chosen_inputs(self):
         async with self.dashboard() as (app, pilot, fake, panel):
             await self.press(app, pilot, "P", "n")

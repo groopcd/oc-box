@@ -10,6 +10,7 @@ Textual view.
 import secrets
 import shlex
 import time
+import unicodedata
 
 if __package__:
     from . import factory_client, factory_orch_daemon
@@ -58,13 +59,44 @@ _DECISIONS = {
     "changes-requested": "requests changes",
     "invalid": "unreadable review",
 }
-_DIFF_LINES = 40
 _OUTPUT_LINES = 20
+# What is typed, the answer it sends and its label. "run" is a whole word so that
+# a reflex "y" cannot grant it.
+_ANSWER_KEYS = (
+    ("y", "once", "Allow once"),
+    ("run", "run", "Allow for this run"),
+    ("d", "deny", "Deny"),
+    ("r", "deny", "Deny with a reply"),
+)
 _UNCONFIRMED = "Not confirmed: check the run before trying again. Nothing was retried."
 
 
 def _quote(value):
     return "\n".join(f"  | {line}" for line in str(value).split("\n"))
+
+
+def _cells(char):
+    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
+
+
+def _rows(text, columns):
+    """``text`` as screen rows, with nothing dropped.
+
+    Long lines continue indented, so wrapped text never starts in the menu's own
+    column.
+    """
+    rows = []
+    for line in text.split("\n"):
+        mark = "  \u21b3 " if line.startswith("  | ") else "    "
+        row, used = "", 0
+        for char in line:
+            if used + _cells(char) >= columns:
+                rows.append(row)
+                row, used = mark, len(mark)
+            row += char
+            used += _cells(char)
+        rows.append(row)
+    return rows
 
 
 def _one(value):
@@ -137,10 +169,10 @@ def blocker_notes(run):
 
 
 class _Menu:
-    def __init__(self, box, path, data, *, show, ask, checked, pick_models):
+    def __init__(self, box, path, data, *, show, ask, checked, pick_models, size):
         self.box, self.path, self.data = box, path, data
         self.show, self.ask, self.checked = show, ask, checked
-        self.pick_models = pick_models
+        self.pick_models, self.size = pick_models, size
         self.goal = ""  # kept for another try within this menu only
 
     def read(self, action, payload=None):
@@ -171,6 +203,21 @@ class _Menu:
 
     def yes(self, prompt):
         return self.ask(f"Type yes to {prompt}: ") == "yes"
+
+    def read_through(self, text):
+        """Show all of ``text`` a screenful at a time; False if left before the end.
+
+        The menu has no scrollback, so nothing may scroll past unread before an
+        answer that depends on it is offered.
+        """
+        columns, height = self.size()
+        rows, page = _rows(text, columns), max(3, height - 3)
+        for start in range(0, len(rows), page):
+            self.show("\n".join(rows[start : start + page]) + "\n")
+            left = len(rows) - start - page
+            if left > 0 and self.ask(f"[Enter] More ({left} lines)  [q] Stop: ") != "":
+                return False
+        return True
 
     # ---- the run list -------------------------------------------------------
     def runs(self):
@@ -264,11 +311,10 @@ class _Menu:
                 self.show("That is not a menu choice. Nothing was changed.\n")
 
     def plan(self, run, generation=None):
-        self.show(_plan_text(run))
+        return self.read_through(_plan_text(run))
 
     def approve(self, run, generation):
-        self.plan(run)
-        if not self.yes("approve this plan and start the agents"):
+        if not self.plan(run) or not self.yes("approve this plan and start the agents"):
             self.show("The plan was not approved.\n")
             return
         self.change(
@@ -289,13 +335,17 @@ class _Menu:
                 self.show("That is not a question. Nothing was answered.\n")
                 return
             request = requests[int(choice[:3]) - 1]
-        self.show(_question_text(run, request))
+        if not self.read_through(_question_text(run, request)):
+            self.show("The question still waits.\n")
+            return
+        allowed = protocol.request_answers(request)
+        offered = [item for item in _ANSWER_KEYS if item[1] in allowed]
         choice = self.ask(
-            "[y] Allow once  [run] Allow for this run  [d] Deny  "
-            "[r] Deny with a reply\n[Enter] Leave it waiting: "
+            "  ".join(f"[{key}] {label}" for key, _, label in offered)
+            + "\n[Enter] Leave it waiting: "
         )
-        answers = {"y": "once", "run": "run", "d": "deny", "r": "deny"}
-        if choice not in answers:
+        answer = next((answer for key, answer, _ in offered if key == choice), None)
+        if answer is None:
             self.show("The question still waits.\n")
             return
         message = ""
@@ -310,7 +360,7 @@ class _Menu:
             {
                 "run_id": run["id"],
                 "request_id": request["id"],
-                "answer": answers[choice],
+                "answer": answer,
                 "message": message,
             },
             generation,
@@ -318,7 +368,7 @@ class _Menu:
                 "once": "Allowed once.",
                 "run": "Allowed for this run.",
                 "deny": "Denied.",
-            }[answers[choice]],
+            }[answer],
         )
 
     def stop(self, run, generation):
@@ -372,8 +422,10 @@ class _Menu:
 
     def diff(self, run, generation=None):
         head, offset, lines = run["result"]["head"], 0, [""]
+        columns, height = self.size()
+        page = max(3, height - 3)
         while True:
-            while offset is not None and len(lines) <= _DIFF_LINES:
+            while offset is not None and len(lines) <= page:
                 try:
                     data = self.read(
                         "orch_diff", {"run_id": run["id"], "offset": offset}
@@ -388,8 +440,9 @@ class _Menu:
                 lines[-1] += first
                 lines.extend(rest)
                 offset = data["next"]
-            shown, lines = lines[:_DIFF_LINES], lines[_DIFF_LINES:] or [""]
-            self.show("\n" + "\n".join(shown).rstrip("\n") + "\n")
+            rows = _rows("\n".join(lines).rstrip("\n"), columns)
+            shown, lines = rows[:page], rows[page:] or [""]
+            self.show("\n".join(shown) + "\n")
             if offset is None and lines == [""]:
                 return
             if self.ask("[Enter] More of the diff  [q] Stop: ") != "":
@@ -397,7 +450,9 @@ class _Menu:
 
     def apply(self, run, generation):
         result = run["result"]
-        self.show(_result_text(run))
+        if not self.read_through(_result_text(run)):
+            self.show("Nothing was applied.\n")
+            return
         apply = result["apply"]
         if not apply["allowed"]:
             self.show("\nThese changes cannot be applied now.\n")
@@ -599,15 +654,20 @@ def _status_text(run):
 
 def _question_text(run, request):
     heading, wanted = _asks(run, request)
-    lines = [f"\n{heading}:", _quote(wanted)]
-    if request["message"]:
+    answers = protocol.request_answers(request)
+    limited = answers != protocol.ANSWERS
+    lines = [""]
+    if limited:
+        lines.append(f"! {_one(request['message'])}")
+    lines += [f"{heading}:", _quote(wanted)]
+    if request["message"] and not limited:
         lines.append(_quote(request["message"]))
     if not request["held"]:
         lines.append("It was refused for now. Allowing lets it retry.")
     if request["kind"] == "network":
         lines.append(protocol.NETWORK_WARNING)
         lines.append("Once: this agent until it finishes. For this run: every builder.")
-    else:
+    elif "run" in answers:
         lines.append("For this run would also allow:")
         lines.extend(
             _quote(item) for item in request["patterns"] or request["resources"]
@@ -688,11 +748,18 @@ def _result_text(run):
     return "\n".join(lines) + "\n"
 
 
-def menu(box, path, data, *, show, ask, checked, pick_models):
+def menu(box, path, data, *, show, ask, checked, pick_models, size=lambda: (80, 24)):
     """Run the orchestrator menu; return ``WORKFLOWS`` to open the other one.
 
     ``ask`` returns None once the host terminal handoff ends, which leaves at once.
     """
     return _Menu(
-        box, path, data, show=show, ask=ask, checked=checked, pick_models=pick_models
+        box,
+        path,
+        data,
+        show=show,
+        ask=ask,
+        checked=checked,
+        pick_models=pick_models,
+        size=size,
     ).runs()

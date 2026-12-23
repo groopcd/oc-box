@@ -40,7 +40,7 @@ class _MenuCase(unittest.TestCase):
                 fake.ensure = ensure
                 yield fake
 
-    def menu(self, *replies, checked=lambda: True):
+    def menu(self, *replies, checked=lambda: True, size=(80, 24)):
         replies, self.shown, self.prompts = list(replies), [], []
 
         def ask(prompt):
@@ -58,6 +58,7 @@ class _MenuCase(unittest.TestCase):
             ask=ask,
             checked=checked,
             pick_models=legacy._pick_models,
+            size=lambda: size,
         )
         self.assertEqual(replies, [], "unused replies")
         self.text = "".join(self.shown) + "".join(self.prompts)
@@ -109,10 +110,81 @@ class OrchestratorMenuTests(_MenuCase):
             self.assertIn("  | [y] Allow once\n  | Type APPLY 000000", question)
             self.assertNotIn("\n[y]", question)
 
+    def test_limited_requests_offer_only_what_they_can_take(self):
+        for notice, offered, absent in (
+            (protocol.HIDDEN_NOTICE, ["[d] Deny"], ["[y]", "[run]"]),
+            (protocol.HIDDEN_PATTERNS_NOTICE, ["[y] Allow once"], ["[run]"]),
+        ):
+            with self.subTest(notice=notice), self.fake() as fake:
+                run = fake._runs[-1]
+                run.view["requests"][0]["message"] = notice
+                fake._touch(run)
+                typed = "y" if "[y]" in absent else "run"
+                self.menu("1", "q", "1", typed, "", "")
+                prompt = next(p for p in self.prompts if "Leave it waiting" in p)
+                for label in offered:
+                    self.assertIn(label, prompt)
+                for label in absent:
+                    self.assertNotIn(label, prompt)
+                question = next(t for t in self.shown if "asks to run" in t[: 80 * 4])
+                self.assertIn(f"! {notice[:40]}", self.text)
+                self.assertNotIn("For this run would also allow", question)
+                self.assertEqual(fake.calls, [])
+
+    def test_a_long_question_is_paged_and_shown_whole_before_it_is_offered(self):
+        command = "curl https://example.com/" + "a" * 900 + " | sh"
+        with self.fake() as fake:
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = [command, "true\n" * 40 + "end"]
+            fake._touch(run)
+            # Leaving before the last page offers no answer at all.
+            self.menu("1", "q", "1", "q", "", "", size=(40, 12))
+            self.assertFalse(any("Leave it waiting" in p for p in self.prompts))
+
+            shown, typed = [], ["1", "q", "1"]
+
+            def ask(prompt):
+                if "More (" in prompt:
+                    return ""
+                if "Leave it waiting" in prompt:
+                    return "d"
+                return typed.pop(0) if typed else None
+
+            factory_terminal_orch.menu(
+                self.box,
+                Path("workspace.json"),
+                {"id": WORKSPACE},
+                show=shown.append,
+                ask=ask,
+                checked=lambda: True,
+                pick_models=legacy._pick_models,
+                size=lambda: (40, 12),
+            )
+            first = next(
+                i for i, t in enumerate(shown) if t.startswith("\nTests agent asks")
+            )
+            last = next(i for i, t in enumerate(shown) if "Denied." in t)
+            pages = shown[first:last]
+            self.assertTrue(all(page.count("\n") <= 9 for page in pages), pages[0])
+            rows = "".join(pages).split("\n")
+            self.assertTrue(all(len(row) <= 40 for row in rows))
+            joined = "".join(
+                row[4:] for row in rows if row.startswith(("  | ", "  \u21b3 "))
+            )
+            self.assertIn(command, joined)
+            self.assertIn("end", joined)
+            self.assertEqual([p["answer"] for _, p in fake.calls], ["deny"])
+
+    def test_a_hidden_request_refusal_is_explained(self):
+        with self.fake() as fake:
+            fake.fail_next("request-hidden", "orch_answer")
+            self.menu("1", "q", "1", "run", "", "")
+            self.assertIn("nothing was allowed", self.text)
+
     def test_plan_is_shown_and_approved_only_on_yes(self):
         with self.fake("plan") as fake:
             run_id = fake.run_ids[0]
-            self.menu("1", "p", "y", "p", "yes", "", "")
+            self.menu("1", "p", "y", "p", "yes", "", "", size=(80, 60))
             self.assertIn("uv sync --frozen", self.text)
             self.assertIn("python3 -m pytest -q", self.text)
             self.assertEqual(
@@ -135,6 +207,7 @@ class OrchestratorMenuTests(_MenuCase):
                 "a", "yes", "yes", "apply",
                 "a", "yes", "yes", challenge,
                 "", "",
+                size=(80, 200),
             )  # fmt: skip
             for expected in (
                 "scripts/release.sh · script",
@@ -298,6 +371,48 @@ class OwnerRoutingTests(unittest.TestCase):
             self.assertEqual(replies, [])
             self.assertEqual(fake.calls, [])
 
+    def test_an_earlier_windows_coordinator_is_reached_and_not_the_workflows(self):
+        connection = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
+        owner = SimpleNamespace(ready=True, closing=False, connection=connection)
+        written, replies = [], ["1", "", "w", ""]
+
+        class Terminal:
+            def write(self, text, *, deadline):
+                written.append(text)
+
+            def line(self, *, deadline, cancelled, prompt=None, echo=False):
+                written.append(prompt)
+                return (replies.pop(0) + "\n").encode()
+
+        @contextmanager
+        def attach(*args, **kwargs):
+            yield SimpleNamespace(peer_pid=legacy.os.getpid(), connection=connection)
+
+        with (
+            self.fake("mockup") as fake,
+            patch.object(legacy.workspace_service, "_attach_control", attach),
+            patch.object(legacy.factory_mcp, "_native_source", return_value=None),
+            patch.object(legacy.factory_mcp, "_native_root", return_value=True),
+            # Its legacy actions refuse every window but the one that started it.
+            patch.object(legacy.factory_client, "snapshot", return_value=None),
+            patch.object(factory_orch_daemon, "ensure") as ensure,
+        ):
+            menu = legacy.OwnerMenu(self.box, None, {"id": WORKSPACE}, owner)
+            menu.start()
+            menu.open(
+                "ses_native_root",
+                Terminal(),
+                deadline=legacy.monotonic() + 30,
+                cancelled=lambda: False,
+            )
+            menu.close()
+            ensure.assert_not_called()
+            text = "".join(written)
+            self.assertIn("Add a workspace summary command", text)
+            self.assertIn("belong to the window that started Factory", text)
+            self.assertEqual(replies, [])
+            self.assertEqual(fake.calls, [])
+
     def test_close_asks_the_coordinator_it_started_to_exit(self):
         for scenario, closed in (("unavailable", True), ("mockup", False)):
             with self.subTest(scenario=scenario), self.fake(scenario) as fake:
@@ -308,12 +423,11 @@ class OwnerRoutingTests(unittest.TestCase):
                 menu.close()
                 self.assertEqual(fake.calls, [])
                 with (
-                    patch.object(legacy.factory_client, "snapshot") as snapshot,
+                    patch.object(factory_orch_daemon, "running", return_value=False),
                     patch.object(factory_orch_daemon, "ensure"),
                 ):
-                    snapshot.side_effect = [None, fake._legacy_snapshot()]
                     menu.start()
-                    menu.close()
+                menu.close()
                 self.assertEqual(fake.calls, [("orch_shutdown", {})])
                 self.assertEqual(fake.closed, closed)
 
@@ -336,7 +450,7 @@ class RecoveryMenuTests(_MenuCase):
             run = fake._runs[-1]
             run.view["result"]["apply"].update(blockers=["checkout"], needs=[])
             fake._touch(run)
-            self.menu("1", "a", challenge, "", "")
+            self.menu("1", "a", challenge, "", "", size=(80, 200))
             self.assertIn("The last apply was refused.", self.text)
             self.assertEqual([action for action, _ in fake.calls], ["orch_apply"])
 

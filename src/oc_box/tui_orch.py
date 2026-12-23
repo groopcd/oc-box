@@ -208,6 +208,8 @@ def request_parts(request, agent):
         return f"{who} asks to reach:", host, grant
     action = _line(request["action"])
     verb = "run" if action in ("bash", "shell") else f"use {action or 'a tool'} on"
+    if "run" not in protocol.request_answers(request):
+        return f"{who} asks to {verb}:", "\n".join(request["resources"]), ""
     covered = request["patterns"] or request["resources"]
     if len(covered) == 1 and "\n" not in covered[0] and len(covered[0]) <= 48:
         grant = f"For this run: {_line(covered[0])}"
@@ -219,7 +221,11 @@ def request_parts(request, agent):
 def question_content(request, agent):
     """Everything a yes or no would cover."""
     heading, wanted, grant = request_parts(request, agent)
-    parts = [(heading, "bold $warning")]
+    parts = []
+    if protocol.request_answers(request) != protocol.ANSWERS:
+        # First, so a long command cannot push the reason out of sight.
+        parts.append((_line(request["message"]) + "\n", "bold $error"))
+    parts.append((heading, "bold $warning"))
     if "\n" not in wanted and len(wanted) < 60:
         parts.append(f" {_line(wanted)}\n")
     else:
@@ -231,7 +237,9 @@ def question_content(request, agent):
 
 def request_details(request):
     lines = []
-    if request["message"]:
+    if protocol.request_answers(request) != protocol.ANSWERS:
+        pass  # its message is the reason, shown above the request
+    elif request["message"]:
         lines.append((_block(request["message"], "") + "\n", "$text-muted"))
     elif request["held"]:
         lines.append(("The agent waits until you answer.\n", "$text-muted"))
@@ -454,13 +462,14 @@ class _OrchModal(ModalScreen):
         self.closed = False
         self.outcome = ""  # about the last write or read
         self.problem = ""  # why submitting is disabled now
+        self.hint = ""  # what is still to be done before submitting
 
     def status(self, text):
         self.outcome = text
         self._show_status()
 
     def _show_status(self):
-        text = "\n".join(filter(None, (self.outcome, self.problem)))
+        text = "\n".join(filter(None, (self.outcome, self.problem, self.hint)))
         for widget in self.query(".orch-modal-status"):
             widget.update(Content(text))
 
@@ -720,9 +729,11 @@ class _AnswerReview(_OrchModal):
         ("deny", "Deny"),
     )
 
-    def __init__(self, scope, generation, run_id, request_id, content):
+    def __init__(self, scope, generation, run_id, request, content):
         super().__init__(scope, generation, run_id)
-        self.request_id, self.content = request_id, content
+        self.request_id, self.content = request["id"], content
+        self.answers = protocol.request_answers(request)
+        self.read_all = False  # allowing waits until the end has been on screen
 
     def compose(self):
         with Vertical():
@@ -734,27 +745,65 @@ class _AnswerReview(_OrchModal):
             yield Static("", classes="orch-modal-status", markup=False)
             with _WrapRow(classes="orch-modal-buttons"):
                 for answer, label in self.ANSWERS:
-                    yield Button(label, id=f"orch-answer-{answer}")
+                    if answer in self.answers:
+                        yield Button(label, id=f"orch-answer-{answer}")
                 yield Button("Close", id="orch-cancel")
+
+    def on_mount(self):
+        scroll = self.query_one("#orch-question-scroll")
+        self.watch(scroll, "scroll_y", self._note_end, init=False)
+        self.call_after_refresh(self._note_end)
+        self.refresh_submit()
+
+    def _note_end(self):
+        scroll = self.query_one("#orch-question-scroll", VerticalScroll)
+        laid_out = scroll.size.height > 0 and scroll.virtual_size.height > 0
+        if not self.read_all and laid_out and scroll.scroll_y >= scroll.max_scroll_y:
+            self.read_all = True
+        hint = (
+            ""
+            if self.read_all or self.answers == ("deny",)
+            else "Scroll to the end to allow."
+        )
+        if hint != self.hint:
+            self.hint = hint
+            self._show_status()
+        self.refresh_submit()
 
     def refresh_submit(self):
         for answer, _ in self.ANSWERS:
             for button in self.query(f"#orch-answer-{answer}"):
-                button.disabled = bool(self.problem) or self.busy
+                button.disabled = not self._possible(answer)
+
+    def _possible(self, answer):
+        return (
+            answer in self.answers
+            and not self.problem
+            and not self.busy
+            and (answer == "deny" or self.read_all)
+        )
 
     def sync(self, panel):
         run = panel.run_view(self.run_id)
+        request = next(
+            (
+                item
+                for item in (run["requests"] if run else ())
+                if item["id"] == self.request_id
+            ),
+            None,
+        )
         problem = ""
         if not panel.writable(self.generation):
             problem = _STATUS_LOST
-        elif run is None or all(
-            item["id"] != self.request_id for item in run["requests"]
-        ):
+        elif request is None:
             problem = _error_text("request-gone")
+        elif protocol.request_answers(request) != self.answers:
+            problem = "This question changed. Close and read it again."
         self.hold(problem)
 
     def action_answer(self, answer):
-        if not self.problem and not self.busy:
+        if self._possible(answer):
             self.write(
                 "orch_answer",
                 {
@@ -1238,6 +1287,7 @@ class OrchPanel(Vertical, can_focus=True):
         self.awaiting_refresh = False
         self._agent = None
         self._request = None
+        self._answers = ()  # what the shown question can be answered with
         self._request_picked = None
         self._armed_at = 0
         self.arm_seconds = _ARM_SECONDS
@@ -1850,6 +1900,7 @@ class OrchPanel(Vertical, can_focus=True):
         if request is None:
             self._request = None
             return
+        self._answers = protocol.request_answers(request)
         shown = (self._run["id"], request["id"])
         if shown != self._request:
             self._request = shown
@@ -1968,7 +2019,11 @@ class OrchPanel(Vertical, can_focus=True):
             return False
         if action == "pause" or action == "stop_run":
             return writer and _active(run)
-        if action in ("answer", "reply"):
+        if action == "answer":
+            return (
+                writer and self._request is not None and parameters[0] in self._answers
+            )
+        if action == "reply":
             return writer and self._request is not None
         if action == "next_request":
             return len(run["requests"]) > 1
@@ -2133,7 +2188,7 @@ class OrchPanel(Vertical, can_focus=True):
         )
 
     def action_answer(self, answer):
-        if self._writing() or self._request is None:
+        if self._writing() or self._request is None or answer not in self._answers:
             return
         seen = self._seen()
         if seen and answer != "deny" and time.monotonic() < self._armed_at:
@@ -2147,7 +2202,7 @@ class OrchPanel(Vertical, can_focus=True):
                     self._scope,
                     self.snapshot["generation"],
                     run_id,
-                    request_id,
+                    request,
                     question_content(request, self._agent_record(request["agent_id"])),
                 )
             )

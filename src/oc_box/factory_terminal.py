@@ -1,5 +1,6 @@
 """Host-owned Factory menu for the private native terminal relay."""
 
+from contextlib import suppress
 import hmac
 import os
 import secrets
@@ -50,20 +51,31 @@ class OwnerMenu:
             raise self.box.BoxError(
                 "Factory requires the ready private workspace owner."
             )
-        if (
-            factory_client.snapshot(self.data["id"], state_root=self.box.state_root())
-            is not None
-        ):
-            return
         try:
+            self._ensure()
+        except factory_client.FactoryError as error:
+            # An older coordinator still serves the review workflows.
+            if error.code != "orch-unsupported":
+                raise self.box.BoxError(
+                    "Factory could not start for this workspace owner."
+                ) from None
+
+    def _ensure(self):
+        """Start a coordinator when none answers; this window then releases it.
+
+        Only an orchestrator action can tell: an earlier window's coordinator
+        refuses the legacy ones while its runs keep it serving.
+        """
+        if not factory_orch_daemon.running(
+            self.data["id"], state_root=self.box.state_root()
+        ):
             factory_orch_daemon.ensure(self.box, self.path, self.data)
-        except factory_client.FactoryError:
-            raise self.box.BoxError(
-                "Factory could not start for this workspace owner."
-            ) from None
-        self._started = True
+            self._started = True
 
     def open(self, session, terminal, *, deadline, cancelled):
+        # An earlier window's coordinator may have finished its runs and left.
+        with suppress(factory_client.FactoryError):
+            self._ensure()
         open_menu(
             self.box,
             self.path,
@@ -182,10 +194,15 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
         ) as attached:
             if not verified(attached):
                 raise factory_client.FactoryError("unavailable")
-            view = factory_client.snapshot(workspace_id, state_root=state_root)
-            if view is None:
-                raise factory_client.FactoryError("unavailable")
-            if "orchestrate" in view.get("capabilities", ()):
+            try:
+                orchestrates = factory_orch_daemon.running(
+                    workspace_id, state_root=state_root
+                )
+            except factory_client.FactoryError as error:
+                if error.code != "orch-unsupported":
+                    raise
+                orchestrates = False
+            if orchestrates:
                 if __package__:
                     from . import factory_terminal_orch
                 else:
@@ -199,13 +216,19 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                         ask=ask,
                         checked=lambda: verified(attached),
                         pick_models=_pick_models,
+                        size=getattr(terminal, "size", lambda: (80, 24)),
                     )
                     != factory_terminal_orch.WORKFLOWS
                 ):
                     return
-                view = factory_client.snapshot(workspace_id, state_root=state_root)
-                if view is None:
-                    raise factory_client.FactoryError("unavailable")
+            view = factory_client.snapshot(workspace_id, state_root=state_root)
+            if view is None:
+                if orchestrates:
+                    return leave(
+                        "Review and implementation workflows belong to the window "
+                        "that started Factory. They return once its agent runs finish."
+                    )
+                raise factory_client.FactoryError("unavailable")
             generation = view["generation"]
             paused = view.get("paused") is True
             show(
