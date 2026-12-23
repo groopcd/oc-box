@@ -719,21 +719,22 @@ audit. These are isolated fixtures with no real provider calls, user data or
 host Podman/WSL2 acceptance.
 
 For a failed check, the workflow repeats the same case on the same oc-box source
-and runs it against a known-good OpenCode release (`2.6.1` initially). It files
-one issue per version only if the candidate fails twice and the control passes.
-An inconclusive result, including setup or runner failures, is eligible for
-retry after six hours. The bot-owned **OpenCode compatibility check history**
-issue and its result comments prevent duplicate work across runs. Keep them if
-the tracking issue is closed. Native test jobs have read-only repository access;
-the reporting job records only the exact versions, source revisions, fixed check
-outcomes and run links.
+and runs it against a known-good OpenCode release (`2.6.1` initially). It reports
+a regression only if the candidate fails twice and the control passes: the run
+fails, and its summary lists the exact versions, source revisions, fixed check
+outcomes and next step. An inconclusive result, including setup or runner
+failures, is eligible for retry after six hours.
 
-To check a specific published OpenCode version without opening an issue, use
+The check never writes issues or comments. Scheduled runs keep their results in
+the GitHub Actions cache to avoid repeating work, and still read the older
+**OpenCode compatibility check history** issue. If the cache is lost, versions
+recorded only there are checked again. All jobs have read-only repository access.
+
+To check a specific published OpenCode version, use
 **Actions → Upstream OpenCode compatibility → Run workflow** and enter an exact
-version such as `2.6.4`. For a confirmed `devel` failure, a maintainer can assign
-the generated issue to GitHub Copilot cloud agent, targeting `devel`. If the
-failed stable checks pass on `devel`, review the existing fix for stable. Review,
-merge and release approval follow the normal repository process.
+version such as `2.6.4`. If the failed stable checks pass on `devel`, review the
+existing fix for stable. Review, merge and release approval follow the normal
+repository process.
 
 ### Live Studio dual-browser regression (Chromium and Firefox)
 

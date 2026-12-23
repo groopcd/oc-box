@@ -36,7 +36,7 @@ def stable_version(value):
     )
 
 
-def request(url, *, token=None, data=None):
+def request(url, *, token=None):
     headers = {
         "User-Agent": "oc-box-upstream-compatibility",
         "Accept": "application/json",
@@ -45,11 +45,30 @@ def request(url, *, token=None, data=None):
     if token:
         # Do not forward the repository token across an HTTP redirect.
         req.add_unredirected_header("Authorization", "Bearer " + token)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-        req.data = json.dumps(data).encode()
     with urlopen(req, timeout=30) as reply:
         return json.loads(reply.read(32 * 1024 * 1024))
+
+
+def checked_result(version, timestamp, passed, complete, run):
+    if not (
+        stable_version(version)
+        and type(timestamp) is int
+        and type(passed) is bool
+        and type(complete) is bool
+        and re.fullmatch(r"[0-9]+/[0-9]+", run)
+    ):
+        raise ValueError("Invalid recorded result.")
+    return (timestamp, passed, complete, run)
+
+
+def load_history(path):
+    """Results of earlier scheduled runs, kept in the Actions cache."""
+    if path is None or not path.is_file():
+        return {}
+    return {
+        version: checked_result(version, *result)
+        for version, result in json.loads(path.read_text()).items()
+    }
 
 
 class Repository:
@@ -63,13 +82,6 @@ class Repository:
         query = "?" + urlencode(params) if params else ""
         return request(
             f"https://api.github.com/repos/{self.name}/{path}{query}", token=self.token
-        )
-
-    def post(self, path, **data):
-        return request(
-            f"https://api.github.com/repos/{self.name}/{path}",
-            token=self.token,
-            data=data,
         )
 
     def pages(self, path, **params):
@@ -97,18 +109,8 @@ class Repository:
             for comment in self.pages(f"issues/{issue}/comments"):
                 first = comment["body"].split("\n", 1)[0]
                 if comment["user"]["login"] == BOT and first.startswith(RESULT):
-                    version, timestamp, passed, complete, run = json.loads(
-                        first[len(RESULT) : -4]
-                    )
-                    if not (
-                        stable_version(version)
-                        and type(timestamp) is int
-                        and type(passed) is bool
-                        and type(complete) is bool
-                        and re.fullmatch(r"[0-9]+/[0-9]+", run)
-                    ):
-                        raise ValueError("Invalid recorded result.")
-                    history[version] = (timestamp, passed, complete, run)
+                    version, *result = json.loads(first[len(RESULT) : -4])
+                    history[version] = checked_result(version, *result)
         return history
 
 
@@ -143,7 +145,7 @@ def control_version(version, timestamps, history):
     return FIRST_RELEASE if version == INITIAL_CONTROL else INITIAL_CONTROL
 
 
-def discover(requested):
+def discover(requested, history_path=None):
     repo = Repository()
     index = request(f"{REGISTRY}/@opencode%2fcli")
     timestamps = {
@@ -151,7 +153,11 @@ def discover(requested):
         for version, stamp in index["time"].items()
         if stable_version(version) and version in index["versions"]
     }
-    history = repo.history(repo.issues().get(TRACKER)) if not requested else {}
+    history = {}
+    if not requested:
+        # The old tracker issue is only read; newer results come from the cache.
+        history = repo.history(repo.issues().get(TRACKER))
+        history.update(load_history(history_path))
     versions = select_versions(timestamps, history, requested, time.time())
     matrix = [
         {"version": version, "control": control_version(version, timestamps, history)}
@@ -386,11 +392,11 @@ def describe(results, sources):
 def next_action(results):
     if results["devel"]["regression"]:
         return (
-            "Assign this issue to Copilot if enabled, targeting `devel`. Reproduce the pinned failure "
-            "and add regression coverage before proposing a fix. Keep release audit gates intact."
+            "Reproduce the pinned failure on `devel` and add regression coverage before "
+            "proposing a fix. Keep release audit gates intact."
         )
     if set(results["stable"]["regression"]) & set(results["devel"]["uncertain"]):
-        return "Retry the inconclusive `devel` checks before assigning a fix."
+        return "Retry the inconclusive `devel` checks before proposing a fix."
     return "The affected checks passed on `devel`. Review the existing fix for stable."
 
 
@@ -408,17 +414,13 @@ def verdict_messages(version, results, sources):
     return messages
 
 
-def report(out, *, record):
+def report(out, *, history_path=None):
     matrix = json.loads(os.environ["MATRIX"])["include"]
     sources = json.loads(os.environ["SOURCES"])
-    repo = Repository() if record else None
-    issues = repo.issues() if repo else {}
-    tracker = issues.get(TRACKER)
-    history = repo.history(tracker) if repo else {}
+    history = load_history(history_path)
     run = int(os.environ["GITHUB_RUN_ID"])
     attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
     run_id = f"{run}/{attempt}"
-    link = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}/attempts/{attempt}"
     messages = []
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
         for entry in matrix:
@@ -430,37 +432,23 @@ def report(out, *, record):
             complete = not any(result["uncertain"] for result in results.values())
             regression = any(result["regression"] for result in results.values())
             messages.extend(verdict_messages(version, results, sources))
-            previous = history.get(version)
-            if not repo or (previous and (previous[2] or previous[3] == run_id)):
-                continue
-            marker = f"<!-- oc-box upstream OpenCode regression: {version} -->"
-            if regression and marker not in issues:
-                repo.post(
-                    "issues",
-                    title=f"OpenCode {version} compatibility regression",
-                    body=f"{marker}\n\n{heading}\n\n{detail}\n\n[Workflow and reproduction inputs]({link}). "
-                    f"Use **Run workflow** with `{version}` for a report-only retry.\n\n{next_action(results)}",
+            if regression:
+                print(
+                    f"Use **Run workflow** with `{version}` for a report-only retry. "
+                    f"{next_action(results)}\n",
+                    file=summary,
                 )
-            if not tracker:
-                tracker = repo.post(
-                    "issues",
-                    title="OpenCode compatibility check history",
-                    body=f"{TRACKER}\n\nAutomated results for new stable OpenCode 2.x versions. "
-                    "Keep this issue and its result comments for deduplication and retry history.",
-                )["number"]
-            receipt = json.dumps(
-                [
-                    version,
-                    int(time.time()),
-                    complete and not regression,
-                    complete,
-                    run_id,
-                ]
+            previous = history.get(version)
+            if previous and (previous[2] or previous[3] == run_id):
+                continue
+            history[version] = (
+                int(time.time()),
+                complete and not regression,
+                complete,
+                run_id,
             )
-            repo.post(
-                f"issues/{tracker}/comments",
-                body=f"{RESULT}{receipt} -->\n\n{heading}\n\n{detail}\n\n[Workflow run]({link})",
-            )
+    if history_path is not None:
+        history_path.write_text(json.dumps(history, sort_keys=True) + "\n")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         print(f"verdict={'failed' if messages else 'passed'}", file=output)
         print(f"details={' '.join(messages)}", file=output)
@@ -472,22 +460,23 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     detector = commands.add_parser("discover")
     detector.add_argument("--version", default="")
+    detector.add_argument("--history", type=Path)
     tester = commands.add_parser("test")
     tester.add_argument("version")
     tester.add_argument("control")
     tester.add_argument("checkout", type=Path)
     reporter = commands.add_parser("report")
-    reporter.add_argument("--record", action="store_true")
+    reporter.add_argument("--history", type=Path)
     for command in (tester, reporter):
         command.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "discover":
-            discover(args.version)
+            discover(args.version, args.history)
         elif args.command == "test":
             test_version(args.version, args.control, args.checkout.resolve(), args.out)
         else:
-            return report(args.out, record=args.record)
+            return report(args.out, history_path=args.history)
     except (KeyError, OSError, TypeError, ValueError, subprocess.TimeoutExpired):
         print(
             f"OpenCode compatibility {args.command} could not complete.",
