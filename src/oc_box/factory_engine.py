@@ -1031,8 +1031,7 @@ class Engine:
                             # A cut list is never approved from an earlier grant.
                             "complete": len(item.get("resources") or []) <= 16
                             and all(
-                                len(str(r)) <= 1000
-                                for r in item.get("resources") or []
+                                len(str(r)) <= 1000 for r in item.get("resources") or []
                             ),
                             "save": [str(r)[:1000] for r in item.get("save") or []][
                                 :16

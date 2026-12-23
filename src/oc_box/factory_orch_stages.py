@@ -250,7 +250,7 @@ def _run_side(ctx, side, numbers, result, diff):
             if side == "head":
                 check["state"], check["exit"] = reply["state"], reply["exit"]
                 tail = reply["output"].encode()[-protocol.OUTPUT_TAIL :]
-                output = protocol.normalize(tail.decode("utf-8", "ignore"))
+                output = protocol.visible(tail.decode("utf-8", "ignore"))
                 _extra(ctx, "check_output", check["name"], output)
             else:
                 passed = reply["state"] == "passed"
@@ -324,10 +324,10 @@ def _unique(pairs):
     return value
 
 
-def _clean(text, limit, *, lines=False):
+def _clean(text, limit, *, lines=False, prose=False):
     if type(text) is not str:
         raise ValueError
-    return protocol.clip(protocol.normalize(text), limit, lines=lines)
+    return protocol.clip(text, limit, lines=lines, prose=prose)
 
 
 def _read_review(reply, head):
@@ -355,13 +355,17 @@ def _read_review(reply, head):
             {
                 "path": _clean(finding["path"], protocol.PATH_BYTES),
                 "line": line,
-                "text": _clean(finding["text"], protocol.FINDING_BYTES, lines=True),
+                "text": _clean(
+                    finding["text"], protocol.FINDING_BYTES, lines=True, prose=True
+                ),
             }
         )
     return {
         "decision": value["decision"],
         "findings": findings[: protocol.FINDINGS],
-        "notes": _clean(value["notes"], protocol.REVIEW_NOTES_BYTES, lines=True),
+        "notes": _clean(
+            value["notes"], protocol.REVIEW_NOTES_BYTES, lines=True, prose=True
+        ),
     }
 
 

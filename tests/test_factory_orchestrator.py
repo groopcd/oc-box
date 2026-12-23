@@ -130,7 +130,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_text_is_normalised_clipped_and_paged_on_character_boundaries(self):
         self.assertEqual(protocol.normalize("a\r\nb\rc\td\x1b"), "a\nb\nc    d")
-        self.assertEqual(protocol.clip("a\nb\x07\udcff", 20), "a b\ufffd\ufffd")
+        self.assertEqual(protocol.clip("a\nb\x07\udcff", 20), "a b\\x07\\udcff")
         self.assertEqual(protocol.clip("a\nb", 20, lines=True), "a\nb")
         cut = protocol.clip("é" * 100, 10)
         self.assertEqual(cut, "ééé\u2026")
@@ -152,6 +152,52 @@ class ProtocolTests(unittest.TestCase):
             seen += chosen
         self.assertEqual(seen, entries)
         self.assertEqual(protocol.page_entries(entries, 19), (entries[-1:], None))
+
+    def test_what_could_hide_or_reorder_text_is_written_out(self):
+        hidden = {
+            "\u3164": r"\u3164",  # Hangul filler: a letter that draws nothing
+            "\u115f": r"\u115f",
+            "\uffa0": r"\uffa0",
+            "\ufe0f": r"\ufe0f",  # variation selectors
+            "\U000e0100": r"\U000e0100",
+            "\U000e0041": r"\U000e0041",  # tag letters
+            "\u200b": r"\u200b",
+            "\u202e": r"\u202e",
+            "\xad": r"\xad",
+            "\xa0": r"\xa0",
+            "\u2800": r"\u2800",
+            "\x1b": r"\x1b",
+            "\r": r"\r",
+        }
+        for char, escaped in hidden.items():
+            for prose in (False, True):
+                with self.subTest(char=ascii(char), prose=prose):
+                    shown = protocol.visible(f"a{char}b", prose=prose)
+                    self.assertEqual(shown, f"a{escaped}b")
+                    self.assertEqual(protocol.visible(shown, prose=prose), shown)
+        # Right-to-left letters and digits reorder a command; prose keeps them.
+        for text in ("\u05d0\u05d1", "\u0645\u0631\u062d\u0628\u0627", "\u0661"):
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(protocol.visible(text).isascii())
+                self.assertEqual(protocol.visible(text, prose=True), text)
+        plain = "caf\u00e9 cafe\u0301 \u6f22\u5b57 \u2705 $HOME\n-x"
+        self.assertEqual(protocol.visible(plain), plain)
+        self.assertEqual(protocol.visible("a\tb"), "a    b")
+
+    def test_a_plan_must_fit_as_it_is_shown(self):
+        task = PLAN["tasks"][0]
+        hidden = {**PLAN, "tasks": [{**task, "paths": ["a\u3164b"]}]}
+        plan = protocol.parse_plan(json.dumps(hidden))
+        self.assertEqual(plan["tasks"][0]["paths"], ["a\u3164b"])  # runs as written
+        self.assertEqual(
+            protocol.shown_plan(plan)["tasks"][0]["paths"], [r"a\u3164b"]
+        )
+        for long in (
+            {**PLAN, "tasks": [{**task, "paths": ["\u3164" * 40]}]},
+            {**PLAN, "checks": [{"name": "x", "argv": ["\u05d0" * 40]}]},
+            {**PLAN, "title": "\u3164" * 20},
+        ):
+            self.assertIsNone(protocol.parse_plan(json.dumps(long)))
 
     def test_the_plan_is_the_last_json_block_or_the_whole_reply(self):
         expected = {key: PLAN[key] for key in PLAN if key != "version"}

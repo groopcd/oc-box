@@ -989,9 +989,7 @@ class ServiceTests(OrchestratorCase):
         self.window = False
         state_root = self.root / "state"
         self.assertIsNone(factory_client.snapshot(WORKSPACE, state_root=state_root))
-        self.assertTrue(
-            factory_orch_daemon.running(WORKSPACE, state_root=state_root)
-        )
+        self.assertTrue(factory_orch_daemon.running(WORKSPACE, state_root=state_root))
         box = SimpleNamespace(state_root=lambda: state_root)
         with patch.object(factory_orch_daemon.subprocess, "Popen") as popen:
             factory_orch_daemon.ensure(box, self.registration, {"id": WORKSPACE})
@@ -1124,9 +1122,7 @@ class SafetyTests(OrchestratorCase):
         self.assertEqual(request["message"], "engine words")
         self.assertEqual(protocol.request_answers(request), protocol.ANSWERS)
         self.answer(run_id, request, "run")
-        self.assertEqual(
-            self.orchestrator.runs[run_id].grants, {("shell", "printf *")}
-        )
+        self.assertEqual(self.orchestrator.runs[run_id].grants, {("shell", "printf *")})
 
     def test_a_question_beyond_those_shown_cannot_be_allowed(self):
         run_id = self.building()
@@ -1256,9 +1252,7 @@ class SafetyTests(OrchestratorCase):
         run_id = self.building()
         self.finish_builders(run_id)
         self.until(lambda: self.engines.called("prompt", "resolver"))
-        self.call(
-            "orch_message", run_id=run_id, agent_id="resolver", text="Keep both."
-        )
+        self.call("orch_message", run_id=run_id, agent_id="resolver", text="Keep both.")
         self.until(lambda: len(self.engines.called("prompt", "resolver")) == 2)
         self.assertEqual(
             self.engines.called("prompt", "resolver")[-1]["text"],
@@ -1267,6 +1261,80 @@ class SafetyTests(OrchestratorCase):
         self.until(lambda: self.view(run_id)["notes"][-1]["delivery"] == "delivered")
         self.engines.idle("resolver", run=run_id)
         self.in_state(run_id, "ready")
+
+    def test_what_is_approved_or_compared_hides_and_reorders_nothing(self):
+        filler, hebrew = "\u3164", "\u05d0"
+        shown, letter = r"\u3164", r"\u05d0"
+
+        def combine(ctx):
+            view = result(findings=True)
+            view["files"][0]["path"] = f"a{filler}.py"
+            view["checks"][0].update(name=f"Un{filler}", argv=["true", hebrew])
+            view["reviews"][1].update(
+                notes=f"{hebrew} {filler}",
+                findings=[{"path": hebrew, "line": 1, "text": f"{hebrew}{filler}"}],
+            )
+            ctx.publish(view, f"+pass{filler}word = '{hebrew}'\n")
+            ctx.check_output(f"Un{filler}", f"ok {filler}\n")
+            return protocol.Outcome("ready", None, HEAD)
+
+        patcher = patch.object(
+            factory_orch.factory_orch_stages, "run_combine_and_verify", combine
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.engines.plan = plan(tasks=1)
+        self.engines.plan["tasks"][0].update(goal=hebrew, paths=[f"x{filler}"])
+        self.engines.plan["checks"] = [{"name": "Unit", "argv": ["true", hebrew]}]
+        self.engines.hold.add("t1")
+        run_id = self.start()
+        self.until(lambda: self.engines.called("prompt", "t1"))
+        view = self.view(run_id)
+        task = view["plan"]["tasks"][0]
+        self.assertEqual((task["goal"], task["paths"]), (hebrew, [f"x{shown}"]))
+        self.assertEqual(view["plan"]["checks"][0]["argv"], ["true", letter])
+
+        # Written out, so it can be allowed: the grant keeps the command as sent.
+        command = f"cat {hebrew}{filler}"
+        self.ask("per_a", [command])
+        request = self.question(run_id)
+        self.assertEqual(request["resources"], [f"cat {letter}{shown}"])
+        self.assertEqual(protocol.request_answers(request), protocol.ANSWERS)
+        self.answer(run_id, request, "run")
+        self.assertEqual(self.orchestrator.runs[run_id].grants, {("shell", command)})
+        # Control characters are written out too, but can still only be denied.
+        self.ask("per_b", ["ls\x1b[2K"])
+        hidden = self.question(run_id, [request["id"]])
+        self.assertEqual(hidden["resources"], [r"ls\x1b[2K"])
+        self.assertEqual(protocol.request_answers(hidden), ("deny",))
+        self.answer(run_id, hidden, "deny")
+
+        self.engines.emit(
+            "note", "t1", to="coordinator", kind="finding", text=f"{hebrew}{filler}"
+        )
+        self.until(lambda: self.view(run_id)["notes"])
+        self.assertEqual(self.view(run_id)["notes"][0]["text"], f"{hebrew}{shown}")
+
+        self.engines.idle("t1", run=run_id)
+        self.in_state(run_id, "ready")
+        view = self.view(run_id)["result"]
+        self.assertEqual(view["files"][0]["path"], f"a{shown}.py")
+        check = view["checks"][0]
+        self.assertEqual(
+            (check["name"], check["argv"]), (f"Un{shown}", ["true", letter])
+        )
+        review = view["reviews"][1]
+        self.assertEqual(review["notes"], f"{hebrew} {shown}")
+        self.assertEqual(
+            review["findings"][0],
+            {"path": letter, "line": 1, "text": f"{hebrew}{shown}"},
+        )
+        self.assertEqual(
+            self.call("orch_diff", run_id=run_id, offset=0)["text"],
+            f"+pass{shown}word = '{letter}'\n",
+        )
+        output = self.call("orch_output", run_id=run_id, check=check["name"], offset=0)
+        self.assertEqual(output["text"], f"ok {shown}\n")
 
 
 class ReopenTests(OrchestratorCase):
@@ -1337,9 +1405,7 @@ class ReopenTests(OrchestratorCase):
         self.gate.set()
         self.until(lambda: len(self.order) == 3 and self.view(middle)["result"])
         self.assertEqual(self.order, [newest, oldest, middle])  # asked for first
-        self.assertEqual(
-            self.call("orch_diff", run_id=oldest, offset=0)["text"], DIFF
-        )
+        self.assertEqual(self.call("orch_diff", run_id=oldest, offset=0)["text"], DIFF)
         self.call("orch_apply", **self.apply_args(oldest))
         self.in_state(oldest, "applied")
 
@@ -1409,9 +1475,7 @@ class ReopenTests(OrchestratorCase):
         reply = json.loads(self.cli("runs", json=True))
         self.assertEqual((reply["running"], reply["runs"]), (False, rows))
         state_root = self.root / "state"
-        self.assertFalse(
-            factory_orch_daemon.running(WORKSPACE, state_root=state_root)
-        )
+        self.assertFalse(factory_orch_daemon.running(WORKSPACE, state_root=state_root))
         self.assertEqual(state.read_bytes(), before)
 
         state.write_bytes(b"{")

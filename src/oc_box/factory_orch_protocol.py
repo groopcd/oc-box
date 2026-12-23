@@ -1,10 +1,12 @@
 """Constants and validators for the Factory orchestrator protocol.
 
-Shared by the coordinator, every client surface and the test fixture. It imports
-no other oc-box module. Sizes are UTF-8 bytes unless a name says otherwise.
+Shared by the coordinator, every client surface and the test fixture. Of oc-box
+it imports only ``factory_text``. Sizes are UTF-8 bytes unless a name says
+otherwise.
 
 Text in a view comes from models, agents and project files: render it as plain
-text and never as markup or terminal control sequences.
+text and never as markup or terminal control sequences. The coordinator already
+passed it through ``visible``; do the same with any other untrusted text.
 """
 
 import copy
@@ -12,6 +14,11 @@ import json
 import re
 import unicodedata
 from typing import NamedTuple
+
+if __package__:
+    from .factory_text import visible
+else:
+    from factory_text import visible
 
 
 # ---- transport ----------------------------------------------------------------
@@ -255,7 +262,9 @@ HIDDEN_PATTERNS_NOTICE = (
     "Not all that 'run' would allow can be shown; answer 'once' or 'deny'."
 )
 # What a model refused for the project's config shows as its stage's detail.
-PROJECT_MODEL_TEXT = "The project's config defines or changes this model's endpoint or key."
+PROJECT_MODEL_TEXT = (
+    "The project's config defines or changes this model's endpoint or key."
+)
 
 # ---- identifiers --------------------------------------------------------------
 RUN_ID = re.compile(r"F-[0-9a-f]{16}")
@@ -316,13 +325,13 @@ def normalize(value):
     return value if _printable(value) else "".join(filter(_allowed, value))
 
 
-def clip(value, limit, *, lines=False):
-    """Make untrusted text safe for a view; a cut value ends with an ellipsis."""
-    value = str(value)[: limit + 1].replace("\r\n", "\n").replace("\t", "    ")
+def clip(value, limit, *, lines=False, prose=False):
+    """Make untrusted text safe for a view: ``visible``, as ``prose`` or not, and
+    a cut value ends with an ellipsis."""
+    value = str(value)[: limit + 1].replace("\r\n", "\n")
     if not lines:
         value = value.replace("\n", " ")
-    if not _printable(value):
-        value = "".join(char if _allowed(char) else "\ufffd" for char in value)
+    value = visible(value, prose=prose)
     data = value.encode()
     if len(data) <= limit:
         return value
@@ -807,6 +816,34 @@ def _unique_keys(pairs):
     return value
 
 
+def shown_plan(plan):
+    """A plan as its user reads it: paths and commands strictly, words as prose."""
+
+    def words(text):
+        return visible(text, prose=True)
+
+    return {
+        **plan,
+        "summary": words(plan["summary"]),
+        "tasks": [
+            {
+                **task,
+                "name": words(task["name"]),
+                "goal": words(task["goal"]),
+                "paths": [visible(path) for path in task["paths"]],
+            }
+            for task in plan["tasks"]
+        ],
+        "checks": [
+            {
+                "name": visible(check["name"]),
+                "argv": [visible(arg) for arg in check["argv"]],
+            }
+            for check in plan["checks"]
+        ],
+    }
+
+
 def parse_plan(reply):
     """``{title, summary, tasks, checks}`` from the planner's final reply, or None.
 
@@ -821,7 +858,10 @@ def parse_plan(reply):
         )
     except (ValueError, RecursionError):
         return None
-    if not _PLAN_REPLY(value):
+    # The user approves the shown form, so it too must fit: nothing is cut.
+    if not _PLAN_REPLY(value) or not _PLAN_REPLY(
+        {**shown_plan(value), "title": visible(value["title"], prose=True)}
+    ):
         return None
     del value["version"]
     return value
