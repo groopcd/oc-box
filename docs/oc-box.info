@@ -1428,8 +1428,8 @@ the owner.
 The retired single-origin ‘/auth/oc-box-sessions’ iframe wrapper and
 ‘--studio’, ‘--attachments’, and ‘--workspace-layout’ flags have been
 removed.  Browser-side Studio UI external acceptance currently covers
-Brave (‘studio-workspace-only-v2-brave’); Firefox support remains
-deferred for a follow-up release.
+Brave (‘studio-workspace-only-v2-brave’); the automated browser tests
+run in both Chromium and Firefox.
 
 When the OpenCode 2.x UI of ‘oc-box start’, ‘reset’ or ‘web’ ends while
 conversation turns, background commands or subagents are still running,
@@ -7734,20 +7734,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7090
 Node: Commands13267
-Node: Options245247
-Node: Lifecycle and persistence347436
-Node: Distribution images350090
-Node: Sessions and recovery355749
-Node: Devices and host permissions362719
-Node: Resource reports365076
-Node: Configuration and environment367438
-Node: Files381221
-Node: Exit status392219
-Node: Examples393627
-Node: Troubleshooting395795
-Node: Installation and manuals408466
-Node: Authors and license419257
-Node: See also419864
+Node: Options245251
+Node: Lifecycle and persistence347440
+Node: Distribution images350094
+Node: Sessions and recovery355753
+Node: Devices and host permissions362723
+Node: Resource reports365080
+Node: Configuration and environment367442
+Node: Files381225
+Node: Exit status392223
+Node: Examples393631
+Node: Troubleshooting395799
+Node: Installation and manuals408470
+Node: Authors and license419261
+Node: See also419868
 
 End Tag Table
 

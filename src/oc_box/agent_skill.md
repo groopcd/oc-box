@@ -8,6 +8,9 @@ description: Use for any question or task about oc-box, the launcher that runs t
 
 Installed version when this workspace was launched: **{{VERSION}}**
 
+If that says *a source checkout*, oc-box runs straight from a git checkout:
+`oc-box upgrade` does not change it, and the user updates it with git.
+
 ## How to help
 
 - You are **inside** the container. `oc-box` runs on the **user's computer** and
@@ -42,7 +45,8 @@ Installed version when this workspace was launched: **{{VERSION}}**
 | `oc-box purge --all` | **Deleted** | **Deleted**, and the host copies of its conversations | **Deleted** |
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
-conversations: `purge` destroys them. Back it up first.
+conversations: `purge` destroys them. Back it up first. `purge` asks the user to
+type part of the workspace ID; never suggest `--yes` to skip that.
 
 ### Freeing disk space
 
@@ -52,7 +56,8 @@ conversations: `purge` destroys them. Back it up first.
 - Before a rebuild: save anything needed outside the home and project folders
   (including git worktrees and clones in `/tmp`), and check for running work.
   Rebuilding and `oc-box stop` also fail Factory runs that are working or waiting.
-- Preview with `oc-box reset --plan`. Then `oc-box stop`, then `oc-box reset`.
+- Preview with `oc-box reset --plan`. Then exit OpenCode, run `oc-box stop`, then
+  `oc-box reset`. It does not ask for confirmation.
 - A conversation whose folder was in `/tmp` loses that folder; move it into the
   project folder first.
 
@@ -112,6 +117,47 @@ references/guides/opencode-2.md. What is exposed to the agent:
 references/guides/security.md. Plugins on a plain host:
 references/guides/host-plugins.md. Clipboard setup:
 references/guides/host-clipboard-testing.md.
+
+## Common requests
+
+**Restart the container.** There is no restart command, and you cannot restart
+your own container. Exit OpenCode, then `oc-box stop`, then `oc-box`.
+
+**Change limits without rebuilding.** Exit OpenCode, `oc-box stop`, then for
+example `oc-box reset --memory 16g`, then `oc-box`.
+
+**Add a device.** First look here (`ls -l /dev/...`): it may already be mapped.
+Otherwise exit OpenCode and run `oc-box reset --recreate --device /dev/NAME`,
+which rebuilds and keeps the devices already saved. See
+references/topics/devices-and-host-permissions.md for group access and SELinux.
+
+**Add an API key.** `oc-box secrets init` (first time only), then
+`oc-box secrets set ANTHROPIC_API_KEY` with the provider's variable name; the key
+is typed at a hidden prompt, never here. Then exit and start `oc-box` again. If
+the provider or MCP server needs an `{env:NAME}` reference in the OpenCode
+config, see references/topics/configuration-and-environment.md.
+
+**Read a file from the user's computer.** `oc-box share PATH` reads text and
+images only. For a PDF, the user pastes its host path into the prompt (host drop,
+up to 8 MiB), attaches it in `oc-box web`, or copies it into the project folder.
+Whatever you read goes to the model provider.
+
+**Move to another computer.** Exit OpenCode, then:
+
+1. `oc-box backup --host --project PATH --output FILE.ocbox`
+2. On the new computer, install oc-box, `age`, rootless Podman and OpenCode, and
+   do not start OpenCode there yet.
+3. `oc-box restore FILE.ocbox --host --include-opencode --project NEW_PATH`,
+   where `NEW_PATH` does not exist yet.
+
+Host OpenCode 2.x sign-ins need an extra export step, and existing files are
+never replaced: read
+references/commands/include-host-settings-for-migration.md and
+references/commands/restore-host-settings-on-a-new-machine.md first.
+
+**Browser certificate warning.** It can only come from `oc-box web --ssl`; see
+references/options/ssl.md. Never ask the user to paste the Studio link, which
+holds a one-use token.
 
 ## Easy to get wrong
 
