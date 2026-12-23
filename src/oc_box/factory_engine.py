@@ -800,44 +800,78 @@ def _programs_in_use(proc):
     return used
 
 
-def prune_programs(base, own, proc="/proc"):
-    """Remove the engine program folders in ``base`` that nothing can still be
-    using, keeping ``own``. Whatever is unexpected stays. Returns how many went.
+def _open_below(home, relative):
+    """A folder below ``home``, reached through no link."""
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    folder = os.open(home, flags)
+    try:
+        for part in relative.split(os.sep):
+            step = os.open(part, flags | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = step
+    except OSError:
+        os.close(folder)
+        raise
+    return folder
+
+
+def _remove_program(parent, name):
+    """Remove one program folder if it holds only what an engine writes."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        folder = os.open(name, flags, dir_fd=parent)
+    except OSError:
+        return False
+    try:
+        files = os.listdir(folder)
+        if os.fstat(folder).st_uid != os.getuid() or not all(
+            _PROGRAM_FILE.fullmatch(item)
+            and stat.S_ISREG(
+                os.stat(item, dir_fd=folder, follow_symlinks=False).st_mode
+            )
+            for item in files
+        ):
+            return False
+        for item in files:
+            os.unlink(item, dir_fd=folder)
+        os.rmdir(name, dir_fd=parent)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(folder)
+
+
+def prune_programs(base, own, proc="/proc", *, old_home=None):
+    """Remove the engine program folders that nothing can still be using, keeping
+    ``own``, from ``base`` and from where 2.1.338.dev0 kept them below
+    ``old_home``. Whatever is unexpected stays. Returns how many went.
 
     Only ``own`` can be started again meanwhile: a workspace has one coordinator.
     """
     mine = _PROGRAM.fullmatch(os.path.basename(own))
     if mine is None or os.path.dirname(own) != os.path.realpath(base):
         return 0
-    names = os.listdir(base)  # listed first: a later process is seen below
-    used = _programs_in_use(proc)
-    if used is None:
-        return 0
-    removed = 0
-    for name in names:
-        found = _PROGRAM.fullmatch(name)
-        if found is None or found[1] == mine[1] or found[1] in used:
-            continue
-        with contextlib.suppress(OSError):
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-            folder = os.open(os.path.join(base, name), flags)
-            try:
-                files = os.listdir(folder)
-                if os.fstat(folder).st_uid != os.getuid() or not all(
-                    _PROGRAM_FILE.fullmatch(item)
-                    and stat.S_ISREG(
-                        os.stat(item, dir_fd=folder, follow_symlinks=False).st_mode
-                    )
-                    for item in files
-                ):
-                    continue
-                for item in files:
-                    os.unlink(item, dir_fd=folder)
-                os.rmdir(os.path.join(base, name))
-                removed += 1
-            finally:
-                os.close(folder)
-    return removed
+    folders = [os.open(base, os.O_RDONLY | os.O_DIRECTORY)]
+    try:
+        if old_home is not None:
+            with contextlib.suppress(OSError):
+                folders.append(_open_below(old_home, os.path.dirname(_ROOT)))
+        # Listed first: a process started later is seen below.
+        listed = [(folder, os.listdir(folder)) for folder in folders]
+        used = _programs_in_use(proc)
+        if used is None:
+            return 0
+        used.add(mine[1])
+        return sum(
+            _remove_program(folder, name)
+            for folder, names in listed
+            for name in names
+            if (found := _PROGRAM.fullmatch(name)) and found[1] not in used
+        )
+    finally:
+        for folder in folders:
+            os.close(folder)
 
 
 class Engine:
@@ -1370,7 +1404,8 @@ class Engine:
     def op_prune(self, args):
         """Remove the program folders of earlier releases that nothing uses."""
         own = os.path.dirname(os.path.realpath(__file__))
-        return {"removed": prune_programs(os.path.dirname(self.root), own)}
+        base = os.path.dirname(self.root)
+        return {"removed": prune_programs(base, own, old_home=self.old_home)}
 
     def remove_results(self):
         if self.run_dir and os.path.dirname(self.run_dir) == self.root:

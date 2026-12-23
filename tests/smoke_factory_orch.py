@@ -1032,6 +1032,17 @@ def drive_clear(box, config, run_id):
     old = base / ("engine-" + "0" * 32)
     old.mkdir()
     (old / "factory_engine.py").write_text("")
+    # 2.1.338.dev0 kept them below the passwd home. What is already there is not
+    # this test's to remove: a process that names it keeps it.
+    passwd = Path(pwd.getpwuid(os.getuid()).pw_dir, ".local/state/oc-box-factory")
+    there = [path.name for path in passwd.glob("engine-*")]
+    hold = "import sys; sys.stdin.read()"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", hold, *there], stdin=subprocess.PIPE
+    )
+    left = passwd / ("engine-" + "1" * 32)
+    left.mkdir(parents=True)
+    (left / "factory_engine.py").write_text("")
     status, output = cli(box, "clear-finished")
     check(
         "clearing only lists the finished runs until confirmed",
@@ -1046,6 +1057,14 @@ def drive_clear(box, config, run_id):
         and {path.name for path in base.glob("engine-*")} == current,
         sorted(path.name for path in base.glob("engine-*")),
     )
+    check(
+        "so does one that 2.1.338.dev0 left below the passwd home",
+        until(lambda: not left.exists())
+        and sorted(path.name for path in passwd.glob("engine-*")) == sorted(there),
+        sorted(path.name for path in passwd.glob("engine-*")),
+    )
+    holder.communicate()
+    shutil.rmtree(left, ignore_errors=True)
     status, output = cli(box, "runs")
     check(
         "the list is empty afterwards",

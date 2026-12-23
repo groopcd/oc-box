@@ -2393,8 +2393,8 @@ those at once.  Without ‘--confirm’ they only say what would go.  A run
 that is unfinished, waits to be applied or still needs recovery is never
 removed: discard a waiting one first.  Neither command changes your
 checkout.  ‘clear-finished’ also removes the program folders that
-earlier releases left in the workspace home, where no process can still
-be using them.
+earlier releases left in the workspace home (and under ‘/root’, where
+‘v2.1.338.dev0’ kept them), where no process can still be using them.
 
 A builder that fails, reaches a limit, or reports a blocker without
 changing anything fails the whole run.  A plan or review that cannot be
@@ -7656,20 +7656,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6916
 Node: Commands12896
-Node: Options243023
-Node: Lifecycle and persistence343764
-Node: Distribution images346183
-Node: Sessions and recovery351839
-Node: Devices and host permissions358525
-Node: Resource reports360882
-Node: Configuration and environment363222
-Node: Files376008
-Node: Exit status386918
-Node: Examples388326
-Node: Troubleshooting390494
-Node: Installation and manuals403161
-Node: Authors and license413745
-Node: See also414352
+Node: Options243084
+Node: Lifecycle and persistence343825
+Node: Distribution images346244
+Node: Sessions and recovery351900
+Node: Devices and host permissions358586
+Node: Resource reports360943
+Node: Configuration and environment363283
+Node: Files376069
+Node: Exit status386979
+Node: Examples388387
+Node: Troubleshooting390555
+Node: Installation and manuals403222
+Node: Authors and license413806
+Node: See also414413
 
 End Tag Table
 

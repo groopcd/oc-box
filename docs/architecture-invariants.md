@@ -553,8 +553,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     `uncertain`, so a restart offers it too. Nothing fails an `applying` run.
   - Only the coordinator removes runs from the list, and only those
     `protocol.removable` allows. Clearing names the runs the user was shown.
-    Old `engine-<hash>` folders are removed only inside the container, when no
-    process names them and every process can be read.
+    Old `engine-<hash>` folders, in the workspace home and where 2.1.338.dev0
+    kept them below the passwd home, are removed only inside the container, when
+    no process names them and every process can be read. Stored runs stay.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
   - A reload fails a `ready` run, which lets its results be removed, only on
