@@ -5,6 +5,7 @@ survive closing the window that started them. The coordinator's private lock
 keeps it single.
 """
 
+import os
 import subprocess
 import sys
 import time
@@ -52,6 +53,32 @@ def running(workspace_id, *, state_root=None):
             raise
         return False  # none, or still starting
     return True
+
+
+def saved_runs(path):
+    """The saved runs as snapshot rows, newest first, without a coordinator.
+
+    ``path`` is the workspace registration. This only reads private state:
+    nothing is started or changed. Titles are not saved, so a row has its ID.
+    """
+    if __package__:
+        from . import factory_orch
+    else:
+        import factory_orch
+    try:
+        directory = os.open(
+            path.parent / "factory", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise FactoryError("storage") from None
+    try:
+        return factory_orch.saved_rows(directory)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        raise FactoryError("storage") from None
+    finally:
+        os.close(directory)
 
 
 def ensure(box, path, data):

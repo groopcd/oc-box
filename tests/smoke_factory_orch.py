@@ -101,6 +101,8 @@ def _script(prompt):
     task = "t1" if "Your task (t1," in prompt else "t2"
     if "SCENARIO-CONFLICT" in prompt:
         return [_write("README.md", f"A greeting project.\nFrom {task}.\n")]
+    if "SCENARIO-REOPEN" in prompt:
+        return [_write(f"{task}.txt", "hello\n")]
     if "SCENARIO-STOP" in prompt:
         return [_shell("sleep 61")]
     if "SCENARIO-KILL" in prompt:
@@ -923,6 +925,41 @@ def drive_stop(box, config, project):
         until(lambda: not run_folder(config, run_id).exists()),
     )
     check("the original is unchanged", snapshot_of(project) == before)
+
+
+def drive_reopen(box, config, project):
+    """A ready run is listed, read and applied after its coordinator is gone."""
+    options = ("--approval", "start", "--permissions", "auto")
+    run_id = start_run(box, "SCENARIO-REOPEN: add two files.", *options)
+    run = wait_for(box, run_id, settled)
+    check("a run is ready to reopen", run["state"] == "ready", run)
+    head = (run["result"] or {}).get("head") or "0" * 40
+    status, output = cli(box, "shutdown")
+    check(
+        "shutdown says to apply or discard it",
+        "Apply or discard" in str(status),
+        (status, output),
+    )
+    kill_coordinator(config)
+    status, output = cli(box, "runs")
+    check(
+        "without a coordinator the saved run is listed",
+        status == 0 and f"{run_id}  ready" in output and "factory show" in output,
+        (status, output),
+    )
+    status, output = cli(box, "diff", run_id)
+    check(
+        "the first diff waits for the saved result",
+        status == 0 and "+++ b/t1.txt" in output,
+        (status, output),
+    )
+    kill_coordinator(config)
+    status, output = cli(box, "apply", run_id, "--head", head)
+    check(
+        "the first apply does too",
+        status == 0 and (project / "t2.txt").read_text() == "hello\n",
+        (status, output),
+    )
     status, output = cli(box, "shutdown")
     check("shutdown stops the idle coordinator", status == 0, (status, output))
 
@@ -979,6 +1016,7 @@ def main(argv=None):
         drive(box, config, project, reviewer)
         drive_conflict(box, config, project, reviewer)
         drive_stop(box, config, project)
+        drive_reopen(box, config, project)
     finally:
         with contextlib.suppress(Exception):
             cli(box, "shutdown")

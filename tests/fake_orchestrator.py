@@ -852,7 +852,7 @@ class FakeOrchestrator:
         if view["state"] != "ready":
             raise FactoryError("not-appliable")
         if view["result"]["head"] != head:
-            raise FactoryError("digest-mismatch")
+            raise FactoryError("head-mismatch")
         apply = view["result"]["apply"]
         if set(apply["blockers"]) - {"checkout"}:  # "checkout" may be retried
             raise FactoryError("not-appliable")
@@ -876,8 +876,9 @@ class FakeOrchestrator:
         return self._done(run)
 
     def _orch_shutdown(self):
-        if self._unfinished():
-            raise FactoryError("not-stoppable")
+        if unfinished := self._unfinished():
+            ready = all(run.view["state"] == "ready" for run in unfinished)
+            raise FactoryError("shutdown-ready" if ready else "shutdown-active")
         self.closed = True
         return {"ok": True}
 
