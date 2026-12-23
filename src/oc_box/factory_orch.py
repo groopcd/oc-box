@@ -9,6 +9,7 @@ Goals, titles, plans, notes, commands, grants, output and keys stay in memory
 written to ``factory/orch-v1.json``.
 """
 
+import collections
 import contextlib
 import functools
 import hashlib
@@ -108,6 +109,12 @@ _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
 _PENDING = 64  # requests kept per run
 _STARTS = 1024  # remembered start keys
 _CHANGE_TICKS = 5
+_RELOAD_SECONDS = 30  # before a failed reload is tried again, doubling each time
+_RELOAD_LIMIT_SECONDS = 3600
+_RELOAD_ASKED_SECONDS = 5  # the least between tries for someone who is waiting
+_NOTE_SECONDS = 3600  # what the next two limits on failure rows count over
+_NOTE_ROWS = 30
+_NOTE_REPEATS = 3  # of which this many may say the same
 
 _PLANNER = """You are the planner of a Factory run. After you, agents work in parallel, each on one task in its own private copy of this repository, and their changes are combined. You can only read.
 
@@ -354,7 +361,8 @@ class Run:
         self.link = None
         self.identity = self.stop_baseline = None
         self.verify = False  # stored results to check again after a restart
-        self.verify_after = 0.0
+        self.verify_after = self.verify_tried = 0.0
+        self.verify_failed = 0  # tries in a row
         self.wanted = 0  # higher: a user waits for these results
         self.restored = False  # saved by an earlier coordinator
         self.removed = False  # the engine confirmed the run's folder is gone
@@ -386,6 +394,8 @@ class Orchestrator:
         self._catalog_loading = False
         self._drivers, self._writers, self._closers = [], [], []
         self._links = set()
+        self._noted = collections.deque()  # (when, step and cause) journalled
+        self._noting = threading.Lock()
         self._lease = None
         self._payload = None
         self._saved = None
@@ -587,12 +597,24 @@ class Orchestrator:
 
     # ---- engine -----------------------------------------------------------------
     def _journal_failures(self, notes):
-        """Keep why the engine says something failed; the journal takes known words."""
+        """Keep why the engine says something failed; the journal takes known
+        words, and only so many an hour, so what repeats cannot fill it."""
         for note in notes[:32] if isinstance(notes, list) else ():
             step, _, cause = str(note).partition(" ")
-            activity_log.record_event(
-                "factory.failed", workspace=self.workspace_id, step=step, cause=cause
-            )
+            with self._noting:
+                now = time.monotonic()
+                while self._noted and self._noted[0][0] <= now - _NOTE_SECONDS:
+                    self._noted.popleft()
+                same = sum(kept == (step, cause) for _, kept in self._noted)
+                if len(self._noted) >= _NOTE_ROWS or same >= _NOTE_REPEATS:
+                    continue
+                if activity_log.record_event(
+                    "factory.failed",
+                    workspace=self.workspace_id,
+                    step=step,
+                    cause=cause,
+                ):
+                    self._noted.append((now, (step, cause)))
 
     def _engine(self, run_id, mode, *, on_event=None, on_exit=None):
         """Start an engine and hand it the workspace server to read."""
@@ -1618,7 +1640,10 @@ class Orchestrator:
         """Refuse for now while a ready run's saved results are not read yet."""
         if _unloaded(run):
             self._want(run)
-            run.verify_after = 0.0  # asked for: no waiting out a failed try
+            # Asked for, a failed try is not waited out; screens ask every second.
+            run.verify_after = min(
+                run.verify_after, run.verify_tried + _RELOAD_ASKED_SECONDS
+            )
             raise FactoryError("results-loading" if self.owner else "owner-required")
 
     def _orch_run(self, run_id):
@@ -2114,9 +2139,14 @@ class Orchestrator:
             if run.state != "ready" or not run.verify:
                 return
             if result is None:
-                run.verify_after = time.monotonic() + 30
+                run.verify_tried = time.monotonic()
+                run.verify_after = run.verify_tried + min(
+                    _RELOAD_SECONDS * 2 ** min(run.verify_failed, 10),
+                    _RELOAD_LIMIT_SECONDS,
+                )
+                run.verify_failed += 1
                 return
-            run.verify = False
+            run.verify, run.verify_failed = False, 0
             if result is False:
                 self._end(run, "failed", "artifact")
                 return

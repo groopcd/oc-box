@@ -2958,7 +2958,9 @@ history. It does not read Podman output or native OpenCode logfiles.
 When a Factory sandbox or agent server fails, the journal gets a `factory.failed`
 line that names only the step and an errno, signal or fixed word, such as
 `step=server-start cause=SIGABRT`. Include these lines when you report a problem.
-They are kept beside the activity files and are not sent to journald.
+They are kept beside the activity files and are not sent to journald. A failure
+that keeps repeating is written only a few times an hour, and these lines take at
+most a quarter of what `oc-box logs` shows while there is other activity.
 
 Use `oc-box logs --tail` for the preparation view: container creation and
 image pulls, baseline packages, runtime tools, the matching OpenCode CLI, and

@@ -290,7 +290,8 @@ class LogsCliTests(unittest.TestCase):
         )
         options = dict(limit=10000, level=None, workspace=None, strict_snapshot=True)
         self.assertEqual(
-            summary.call_args_list, [call(None, preparation_only=True, **options)] * 4
+            summary.call_args_list,
+            [call(None, preparation_only=True, sliding=True, **options)] * 4,
         )
         self.assertEqual(details.call_args_list, [call(None, **options)] * 4)
 
@@ -887,6 +888,7 @@ class LogsCliTests(unittest.TestCase):
                     level="warn",
                     workspace=None,
                     strict_snapshot=True,
+                    sliding=True,
                 )
             ]
             * len(snapshots),

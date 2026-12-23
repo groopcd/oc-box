@@ -446,6 +446,28 @@ class FailureJournalTests(OrchestratorCase):
             ],
         )
 
+    def test_what_repeats_is_journaled_only_so_often(self):
+        state = str(self.root / "journal")
+        with patch.dict(os.environ, {"OC_BOX_STATE_HOME": state}):
+
+            def journaled(*notes):
+                for first in range(0, len(notes), 32):
+                    self.orchestrator._journal_failures(list(notes[first : first + 32]))
+                return len(activity_log.read_events(state))
+
+            self.assertEqual(journaled(*["exec ENOENT"] * 500), 3)
+            others = [
+                f"{step} {cause}"
+                for step in sorted(activity_log.FACTORY_STEPS)
+                for cause in ("ENOENT", "EACCES")
+            ]
+            self.assertEqual(journaled(*others), 30)
+            # An hour later they are journaled again.
+            self.orchestrator._noted = collections.deque(
+                (when - 3600, kept) for when, kept in self.orchestrator._noted
+            )
+            self.assertEqual(journaled("exec ENOENT"), 31)
+
 
 class RunTests(OrchestratorCase):
     def test_plan_approval_then_build_combine_and_apply(self):
@@ -1515,6 +1537,7 @@ class ReopenTests(StoredResultsCase):
         self.call("orch_apply", **self.apply_args(oldest))
         self.in_state(oldest, "applied")
 
+    @patch.object(factory_orch, "_RELOAD_ASKED_SECONDS", 0)
     def test_a_passing_fault_while_reloading_keeps_the_results(self):
         run_id = self.ready()
         describe = self.engines.override["stage-describe"]
@@ -1548,6 +1571,29 @@ class ReopenTests(StoredResultsCase):
         self.start_coordinator()
         self.until(lambda: self.view(run_id)["result"])
         self.assertEqual(self.call("orch_diff", run_id=run_id, offset=0)["text"], DIFF)
+
+    def test_a_reload_that_keeps_failing_is_tried_less_and_less_often(self):
+        run_id = self.ready()
+        self.engines.override["stage-describe"] = lambda link, args: {"error": "engine"}
+        self.shut_down()
+        self.start_coordinator()
+        run = self.orchestrator.runs[run_id]
+
+        def pause(failed):
+            self.until(lambda: run.verify_failed == failed)
+            return round(run.verify_after - run.verify_tried)
+
+        self.assertEqual(pause(1), 30)
+        # Someone waiting for the results gets a try soon, though not at once.
+        for _ in range(3):
+            self.refused("results-loading", "orch_diff", run_id=run_id, offset=0)
+        self.assertEqual(pause(1), factory_orch._RELOAD_ASKED_SECONDS)
+        for failed, seconds in ((2, 60), (3, 120), (4, 240)):
+            run.verify_after = 0.0  # the time has come
+            self.assertEqual(pause(failed), seconds)
+        run.verify_failed, run.verify_after = 50, 0.0
+        self.assertEqual(pause(51), 3600)
+        self.assertEqual(self.view(run_id)["state"], "ready")
 
     def test_stored_results_of_another_head_are_not_accepted(self):
         run_id = self.ready()

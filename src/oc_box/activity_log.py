@@ -1257,6 +1257,7 @@ def read_events(
     workspace=None,
     strict_snapshot=False,
     preparation_only=False,
+    sliding=False,
 ) -> list[dict]:
     """Return the latest valid records oldest-first, without creating anything.
 
@@ -1268,6 +1269,9 @@ def read_events(
     partial read. The current write policy does not truncate earlier valid files:
     reads are capped at 16 files, 4 MiB/file, 16 MiB total and 10,000 records.
     Invalid filters and read failures return an empty list.
+
+    Factory failures are trimmed as ``newest`` does, unless ``sliding``: a
+    follower compares one window with the next, which may only drop its oldest.
     """
     return _read_events(
         root,
@@ -1276,7 +1280,23 @@ def read_events(
         workspace=workspace,
         strict_snapshot=strict_snapshot,
         ring="preparation" if preparation_only else "activity",
+        sliding=sliding,
     )
+
+
+def newest(records, limit):
+    """The last ``limit`` of ``records``, oldest first. Factory failures take at
+    most a quarter of them while there is other activity to show."""
+    others = sum(record.get("event") != FACTORY_EVENT for record in records)
+    room = max(limit - min(others, limit), limit // 4, 1)
+    surplus = len(records) - others - room
+    kept = []
+    for record in records:
+        if surplus > 0 and record.get("event") == FACTORY_EVENT:
+            surplus -= 1
+        else:
+            kept.append(record)
+    return kept[-limit:]
 
 
 def read_preparation_details(
@@ -1314,6 +1334,7 @@ def _read_events(
     strict_snapshot=False,
     ring="activity",
     policy=None,
+    sliding=False,
 ):
     if (
         type(limit) is not int
@@ -1392,5 +1413,6 @@ def _read_events(
         )
         if failures:
             merged = sorted([*found, *failures], key=lambda item: item["timestamp"])
-            return merged[-min(limit, _MAX_READ_EVENTS) :]
+            count = min(limit, _MAX_READ_EVENTS)
+            return merged[-count:] if sliding else newest(merged, count)
     return found
