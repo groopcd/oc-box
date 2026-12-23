@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
 import test from "node:test"
 
 import {
@@ -7,6 +8,9 @@ import {
   collapsedSummary,
   parseFeaturesEnv,
 } from "../src/oc_box/features_sidebar_state.mjs"
+
+const memorySource = await readFile(new URL("../src/oc_box/ui_state_memory.js", import.meta.url))
+const { sidebarOpenState } = await import("data:text/javascript;base64," + memorySource.toString("base64"))
 
 const basePayload = {
   v: 1,
@@ -168,4 +172,48 @@ test("buildFeatureRows handles attached client states (skipped, owner_only, next
     ],
   )
   assert.equal(collapsedSummary(rows), "1 active, 4 skipped")
+})
+
+function fakeStorage(saved = new Map()) {
+  return {
+    store(key, { initial }) {
+      if (!saved.has(key)) saved.set(key, { ...initial })
+      const value = saved.get(key)
+      return [value, async (mutate) => { mutate(value) }]
+    },
+  }
+}
+
+const fakeSignal = (value) => [() => value, (next) => { value = next(value) }]
+
+test("sidebarOpenState remembers each section across remounts", () => {
+  const storage = fakeStorage()
+  const noSignal = () => assert.fail("durable storage must be used")
+  const [open, toggle] = sidebarOpenState({ storage }, "features-view", noSignal)
+  assert.equal(open(), true)
+  toggle()
+  const [remounted, toggleRemounted] = sidebarOpenState({ storage }, "features-view", noSignal)
+  assert.equal(remounted(), false)
+  assert.equal(sidebarOpenState({ storage }, "history-sync-view", noSignal)[0](), true)
+  toggleRemounted()
+  assert.equal(open(), true)
+})
+
+test("sidebarOpenState keeps toggling without durable storage", () => {
+  for (const context of [{}, { storage: {} }]) {
+    const [open, toggle] = sidebarOpenState(context, "features-view", fakeSignal)
+    assert.equal(open(), true)
+    toggle()
+    assert.equal(open(), false)
+  }
+})
+
+test("sidebarOpenState tolerates a damaged value and a failed save", async () => {
+  const value = {}
+  const storage = { store: () => [value, async (mutate) => { mutate(value); throw new Error("synthetic") }] }
+  const [open, toggle] = sidebarOpenState({ storage }, "features-view", fakeSignal)
+  assert.equal(open(), true)
+  toggle()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(open(), false)
 })
