@@ -47,23 +47,22 @@ isolation, real-provider behavior, every distro/runtime/device combination or
 security certification. Each release must meet the applicable
 [publication gates](../CONTRIBUTING.md#release-gate-and-publication-checklist).
 
-## Factory orchestrator (unreleased)
+## Factory orchestrator (development channel)
 
-The orchestrator and its agent sandbox are in development source after
-`v2.1.172.dev0` and are not in any published release. See the
+The orchestrator and its agent sandbox are published in 2.1 development builds
+since `v2.1.338.dev0`, not in a stable release. See the
 [command reference](cli.md#factory) for requirements and limits, and the
 [testing record](testing.md#factory-orchestrator-and-agent-sandbox) for what was
 checked on which source.
 
-Known limits of the current source: providers and endpoint or key overrides that
-only a project's OpenCode configuration defines do not work in Factory, and a
-normal exit of the workspace ends the coordinator, with the plans, findings and
-check output it held.
+Known limits: providers and endpoint or key overrides that only a project's
+OpenCode configuration defines do not work in Factory, and a normal exit of the
+workspace ends the coordinator, with the plans, findings and check output it held.
 
 Not established: any real API-key provider, GitHub Copilot Enterprise, hosts
 other than openSUSE Tumbleweed, logout survival, and large real tasks. Real-model
 runs used a small synthetic project with local stand-ins for Podman and the
-workspace owner; the rootless Podman virtual machine used a fake Copilot.
+workspace owner; rootless Podman virtual machines used a fake Copilot.
 
 ## Historical observations retained from the project overview
 
