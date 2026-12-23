@@ -454,14 +454,25 @@ def _inside_repository_layouts(root_fd, entries, gone):
     return sorted(path for path in new if found.intersection(_parents(path)))
 
 
-def _attributes(descriptor):
+def _attribute_names(descriptor):
     try:
-        names = os.listxattr(descriptor)
+        return os.listxattr(descriptor)
     except OSError as error:
         if error.errno in (errno.ENOTSUP, errno.ENOSYS):
-            return {}
+            return []
         raise
-    return {name: os.getxattr(descriptor, name) for name in names}
+
+
+def _attributes(descriptor):
+    """The attributes apply carries over. Not ``security.*``: the kernel assigns
+    those labels, and a container may not set the one SELinux gave a file written
+    on the host.
+    """
+    return {
+        name: os.getxattr(descriptor, name)
+        for name in _attribute_names(descriptor)
+        if not name.startswith("security.")
+    }
 
 
 def _overflow_group():
@@ -490,9 +501,9 @@ def _keep_attributes(source, target):
     try:
         before = os.fstat(source)
         mode = stat.S_IMODE(before.st_mode)
+        if "security.capability" in _attribute_names(source):
+            raise ApplyError("attributes")  # not to be granted to new content
         wanted, present = _attributes(source), _attributes(target)
-        if "security.capability" in wanted:  # not to be granted to new content
-            raise ApplyError("attributes")
         # Shared groups often cannot be named here. Losing one changes nobody's
         # access only if the group had exactly what everyone else has.
         if not _set_group(target, before.st_gid) and (
@@ -500,8 +511,7 @@ def _keep_attributes(source, target):
         ):
             raise ApplyError("attributes")
         for name in present.keys() - wanted.keys():
-            if not name.startswith("security."):  # labels the kernel assigns
-                os.removexattr(target, name)
+            os.removexattr(target, name)
         for name, value in wanted.items():
             if present.get(name) != value:
                 os.setxattr(target, name, value)
@@ -633,8 +643,8 @@ def _plan(project, root_fd, git_fd, forbidden, base, entries, filemode):
             # default access rules or a shared group the way Git's checkout does.
             with _parent(root_fd, f"{nearest}/_" if nearest else "_") as (above, _):
                 if "system.posix_acl_default" in {
-                    *_attributes(above),
-                    *_attributes(git_fd),
+                    *_attribute_names(above),
+                    *_attribute_names(git_fd),
                 }:
                     problems.append(("attributes", path))
                 if os.fstat(above).st_mode & stat.S_ISGID:
@@ -947,6 +957,8 @@ def _stage(root_fd, git_fd, entries, plan, ops):
                             source = os.open(name, _READ, dir_fd=folder)
                         try:
                             _keep_attributes(source, handle.fileno())
+                        except ApplyError as error:
+                            raise ApplyError(error.code, [path]) from None
                         finally:
                             os.close(source)
                         # Keep the user's permissions; change only execution.

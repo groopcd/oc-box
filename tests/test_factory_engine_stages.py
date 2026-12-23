@@ -152,6 +152,32 @@ class CheckoutFixture(unittest.TestCase):
         self.assertEqual(snapshot(self.project), before)
         return raised.exception
 
+    def process(self, payload, signal_name, number):
+        """Apply in a child that signals itself at the given hard link."""
+        script = (
+            "import json, os, signal, sys\n"
+            f"sys.path.insert(0, {SOURCE!r})\n"
+            "from oc_box import factory_engine_stages as stages\n"
+            "real, seen = os.link, []\n"
+            "def link(*a, **k):\n"
+            "    seen.append(1)\n"
+            f"    if len(seen) == {number}:\n"
+            f"        os.kill(os.getpid(), signal.{signal_name})\n"
+            "    return real(*a, **k)\n"
+            "os.link = link\n"
+            "payload = json.load(sys.stdin)\n"
+            "try:\n"
+            f"    stages.apply({str(self.project)!r}, payload, stages.digest(payload))\n"
+            "except KeyboardInterrupt:\n"
+            "    print('interrupted')\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script],
+            input=json.dumps(payload).encode(),
+            capture_output=True,
+            timeout=120,
+        )
+
     def assert_no_leftovers(self):
         self.assertEqual(list((self.project / ".git").glob("oc-box-apply*")), [])
 
@@ -445,6 +471,97 @@ class ApplyTests(CheckoutFixture):
         self.assert_refused("request", lie)
 
 
+@contextlib.contextmanager
+def enforcing(*written_on_host):
+    """As on an SELinux host: a file written there carries a label that the
+    container may read but not set. Yields the refused attempts."""
+    real = {
+        name: getattr(os, name)
+        for name in ("listxattr", "getxattr", "setxattr", "removexattr")
+    }
+    hosts = {os.stat(path).st_ino for path in written_on_host}
+    refused = []
+
+    def listxattr(target, *args):
+        return sorted({*real["listxattr"](target, *args), "security.selinux"})
+
+    def getxattr(target, name, *args):
+        if name != "security.selinux":
+            return real["getxattr"](target, name, *args)
+        user = b"unconfined_u" if os.stat(target).st_ino in hosts else b"system_u"
+        return user + b":object_r:container_file_t:s0\0"
+
+    def guarded(call):
+        def change(target, name, *args):
+            if name.startswith("security."):
+                refused.append(name)
+                raise PermissionError(13, "Permission denied")
+            return real[call](target, name, *args)
+
+        return change
+
+    with unittest.mock.patch.multiple(
+        os,
+        listxattr=listxattr,
+        getxattr=getxattr,
+        setxattr=guarded("setxattr"),
+        removexattr=guarded("removexattr"),
+    ):
+        yield refused
+
+
+class SecurityLabelTests(CheckoutFixture):
+    def rewrite_as_an_editor_does(self, name):
+        path = self.project / name
+        shutil.copy(path, self.project / "x")
+        os.replace(self.project / "x", path)
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        return path
+
+    def test_a_file_rewritten_on_the_host_can_still_be_replaced(self):
+        path = self.rewrite_as_an_editor_does("app.py")
+        os.setxattr(path, "user.note", b"keep")
+        with enforcing(path) as refused:
+            self.assertNotEqual(
+                os.getxattr(path, "security.selinux"),
+                os.getxattr(self.project / "keep.txt", "security.selinux"),
+            )
+            self.assertEqual(self.apply(self.everything())["state"], "applied")
+        self.assertEqual(refused, [])
+        self.assertEqual(path.read_bytes(), b"value = 2\n")
+        self.assertEqual(os.getxattr(path, "user.note"), b"keep")
+
+    def test_every_other_attribute_is_still_kept_or_nothing_is_written(self):
+        path = self.rewrite_as_an_editor_does("app.py")
+        os.setxattr(path, "user.note", b"keep")
+        real = os.setxattr
+
+        def refuse(target, name, *args):
+            if name == "user.note":
+                raise PermissionError(13, "Permission denied")
+            return real(target, name, *args)
+
+        with enforcing(path), unittest.mock.patch.object(os, "setxattr", refuse):
+            self.assert_refused("attributes", self.everything(), ["app.py"])
+        self.assert_no_leftovers()
+
+    def test_putting_originals_back_touches_no_attributes(self):
+        path = self.rewrite_as_an_editor_does("app.py")
+        before = snapshot(self.project)
+        done = self.process(self.everything(), "SIGKILL", 4)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        forbidden = AssertionError("recovery must not write attributes")
+        with unittest.mock.patch.multiple(
+            os,
+            setxattr=unittest.mock.Mock(side_effect=forbidden),
+            removexattr=unittest.mock.Mock(side_effect=forbidden),
+        ):
+            self.assertEqual(stages.recover(str(self.project))["state"], "restored")
+        # The very same files, so their labels and access rules are untouched.
+        self.assertEqual(snapshot(self.project), before)
+        self.assertTrue(path.is_file())
+
+
 class InterruptionTests(CheckoutFixture):
     def fail_on(self, name, number, error):
         real = getattr(os, name)
@@ -537,32 +654,6 @@ class InterruptionTests(CheckoutFixture):
                 self.apply(self.everything())
         self.assertEqual(raised.exception.code, "moved")
         self.assertEqual(snapshot(self.project), before)
-
-    def process(self, payload, signal_name, number):
-        """Apply in a child that signals itself at the given hard link."""
-        script = (
-            "import json, os, signal, sys\n"
-            f"sys.path.insert(0, {SOURCE!r})\n"
-            "from oc_box import factory_engine_stages as stages\n"
-            "real, seen = os.link, []\n"
-            "def link(*a, **k):\n"
-            "    seen.append(1)\n"
-            f"    if len(seen) == {number}:\n"
-            f"        os.kill(os.getpid(), signal.{signal_name})\n"
-            "    return real(*a, **k)\n"
-            "os.link = link\n"
-            "payload = json.load(sys.stdin)\n"
-            "try:\n"
-            f"    stages.apply({str(self.project)!r}, payload, stages.digest(payload))\n"
-            "except KeyboardInterrupt:\n"
-            "    print('interrupted')\n"
-        )
-        return subprocess.run(
-            [sys.executable, "-I", "-B", "-c", script],
-            input=json.dumps(payload).encode(),
-            capture_output=True,
-            timeout=120,
-        )
 
     def test_an_interrupted_process_rolls_back(self):
         before = snapshot(self.project)
