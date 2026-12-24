@@ -808,7 +808,7 @@ def server(
                 )
             yield request
         finally:
-            forced = False
+            forced = survivors = False
             clean_control = not exact_history_source or child.poll() is None
             if child.stdin:
                 try:
@@ -852,6 +852,7 @@ def server(
                         pass
                     else:
                         clean_control = False
+                        survivors = True
             except (OSError, subprocess.SubprocessError):
                 if exact_history_source:
                     raise HistorySourceError("cleanup-failed") from None
@@ -862,7 +863,13 @@ def server(
             if exit_info is not None:
                 exit_info.update(code=child.returncode, forced=forced)
             if not clean_control:
-                raise HistorySourceError("cleanup-failed")
+                error = HistorySourceError("cleanup-failed")
+                error.native_exited = (
+                    not forced
+                    and not survivors
+                    and child.returncode not in (None, 0)
+                )
+                raise error
 
 
 def seed_database():
@@ -1002,6 +1009,7 @@ HISTORY_SOURCE_ERRORS = frozenset(
         "machine-state",
         "blob-schema",
         "blob-state",
+        "inbox-schema",
         "host-service-state",
         "deadline",
         "unsupported-version",
@@ -1026,6 +1034,43 @@ def history_source_2x(version):
 
 def history_source_supported(version):
     return version == "2.3.0" or history_source_2x(version)
+
+
+# Refusals about what a workspace's store holds: a copy with that removed is safe
+# to open. Everything else (system policy, an unsafe or foreign file, the wrong
+# binary) is not something a copy changes, and stays a refusal.
+HISTORY_COPY_CATEGORIES = frozenset(
+    (
+        "database-invalid",
+        "database-schema",
+        "schedule-schema",
+        "schedule-present",
+        "job-schema",
+        "job-metadata",
+        "job-kind",
+        "job-limit",
+        "legacy-jobs",
+        "jobs-present",
+        "queue-metadata",
+        "queued-work",
+        "execution-schema",
+        "execution-present",
+        "video-state",
+        "push-state",
+        "workspace-state",
+        "machine-schema",
+        "machine-state",
+        "inbox-schema",
+        "project-state",
+        "migration-state",
+        "space-schema",
+        "space-state",
+        "blob-schema",
+        "blob-state",
+        "host-service-state",
+        "deadline",
+    )
+)
 
 
 class HistorySourceError(ValueError):
@@ -1802,11 +1847,15 @@ def _valid_project(value):
 
 @contextlib.contextmanager
 def _unopenable_copy(category, published):
-    """A copy that native cannot open either reports why the original was refused."""
+    """A copy that native cannot open either reports why the original was refused.
+
+    Only when native gave up on it by itself and nothing was left running; any
+    other failure, including an unverified cleanup, is reported as it is.
+    """
     try:
         yield
-    except HistorySourceError:
-        if category and not published:
+    except HistorySourceError as error:
+        if category and not published and getattr(error, "native_exited", False):
             raise HistorySourceError(category) from None
         raise
 
@@ -1906,7 +1955,7 @@ def history_source_lease(binary, *, purge_read=False):
     def refused(category):
         # Plain sync reads a copy of a store that may not have a server started
         # on it. The sealed purge read only ever accepts the original.
-        if not exact or purge_read:
+        if not exact or purge_read or category not in HISTORY_COPY_CATEGORIES:
             raise HistorySourceError(category) from None
         return category
 
@@ -1938,8 +1987,13 @@ def history_source_lease(binary, *, purge_read=False):
             copied = refused("database-unsafe")
 
     def inspect(deadline, **options):
-        # A copy has had its pending work removed; the original is not reread.
         if copied:
+            # The copy has no pending work to reread, but system policy outranks
+            # the fence for it as much as for the original.
+            try:
+                guards["_check_system_config"]()
+            except guards["Refusal"] as error:
+                raise HistorySourceError(error.category) from None
             return None
         return history_source_database(
             guards, database, deadline=deadline, **options, **database_options
@@ -1951,6 +2005,9 @@ def history_source_lease(binary, *, purge_read=False):
         fallback, copied = None, refused(error.category)
     if exact and not purge_read and fallback not in (None, "database-missing"):
         fallback, copied = None, fallback
+    if copied and not os.path.lexists(database):
+        # There is nothing to copy; keep the ordinary path for a missing store.
+        fallback, copied = "database-missing", None
     if inspect_scope and fallback == "database-missing":
         raise FixedError(PURGE_HOME_SCOPE)
     if fallback and not exact:

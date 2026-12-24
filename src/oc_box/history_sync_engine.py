@@ -1798,6 +1798,11 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 "mirror that export and record the omitted count.",
                 flush=True,
             )
+        kept = (
+            f"{len(kept_hosts)} session(s) not updated: the host archive has linked "
+            "child sessions, and replacing it would delete them. Other sessions were "
+            "synchronized. Remove those child sessions on the host, then sync again."
+        )
         if pending:
             if pending_reasons:
                 report.pending_reasons = pending_reasons
@@ -1805,13 +1810,10 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 f"{len(pending)} session(s) not settled yet: "
                 + "; ".join(dict.fromkeys(pending))
                 + " Their last archives are retained and other sessions were synchronized."
+                + (" " + kept if kept_hosts else "")
             )
         if kept_hosts:
-            raise box.BoxError(
-                f"{len(kept_hosts)} session(s) not updated: the host archive has linked "
-                "child sessions, and replacing it would delete them. Other sessions were "
-                "synchronized. Remove those child sessions on the host, then sync again."
-            )
+            raise box.BoxError(kept)
         return bool(state.get("sessions"))
     finally:
         _record_timings()

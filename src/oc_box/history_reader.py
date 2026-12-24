@@ -2363,6 +2363,8 @@ _COPY_CLEARED_TABLES = (
     "session_inbox",
     "machine",
     "workspace",
+    "worktree",
+    "project_directory",
     "credential",
     "account_state",
     "account",
@@ -2396,11 +2398,20 @@ def copy_history_source(home, root, deadline):
             raise Refusal("deadline")
 
     try:
+        # A killed helper can leave an earlier copy. The workspace lock means
+        # none is in use.
+        for stale in Path(root).parent.glob("oc-box-history-*/copy"):
+            info = stale.parent.lstat()
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
+                shutil.rmtree(stale, ignore_errors=True)
         (target / "blobs").mkdir(mode=0o700, parents=True)
         blobs = []
         with contextlib.suppress(FileNotFoundError):
             with os.scandir(source / "blobs") as entries:
-                blobs = [e for e in entries if e.is_file(follow_symlinks=False)]
+                blobs = list(entries)
+        if not all(e.is_file(follow_symlinks=False) for e in blobs):
+            # Copying only part of the attachments would lose some silently.
+            raise Refusal("blob-state")
         needed = sum(e.stat(follow_symlinks=False).st_size for e in blobs)
         for path in (database, database.with_name(database.name + "-wal")):
             with contextlib.suppress(FileNotFoundError):
@@ -2420,6 +2431,7 @@ def copy_history_source(home, root, deadline):
             contextlib.closing(sqlite3.connect(copy)) as new,
         ):
             old.backup(new, pages=1024, progress=budget)
+            new.execute("PRAGMA secure_delete = ON")
             tables = {
                 row[0]
                 for row in new.execute(
@@ -2429,6 +2441,9 @@ def copy_history_source(home, root, deadline):
             for table in _COPY_CLEARED_TABLES:
                 if table in tables:
                     new.execute(f'DELETE FROM "{table}"')
+            projects = {row[1] for row in new.execute("PRAGMA table_info(project)")}
+            if "sandboxes" in projects:
+                new.execute("UPDATE project SET sandboxes = '[]'")
             if "kv" in tables:
                 for pattern in _COPY_CLEARED_KEYS:
                     new.execute("DELETE FROM kv WHERE key GLOB ?", (pattern,))

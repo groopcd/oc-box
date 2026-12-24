@@ -1165,11 +1165,15 @@ removed.  The same denying policy applies to it, and it is deleted
 afterward.  The workspace's own database is only read.  ‘sync’ says when
 it does this and why.  It needs free space for a copy of the database.
 If the space is missing, or native OpenCode cannot open the copy either,
-the command fails and reports the reason.  A missing database keeps the
-previous ordinary path.  Runtime-guarded workspaces do not use this
-source.  This does not bypass ordinary preparation for ‘sync’ without
-‘--persisted’.  The separate in-volume scratch and bound-overlap paths
-remain restricted to verified stock 2.4.0 and 2.4.1.
+the command fails and reports the reason.  Some refusals are not about
+what the database holds and are never answered with a copy: files in the
+workspace's ‘/etc/opencode’ (remove them and sync again), a database
+file with unsafe ownership or permissions, and an OpenCode runtime that
+does not match the workspace.  A missing database keeps the previous
+ordinary path.  Runtime-guarded workspaces do not use this source.  This
+does not bypass ordinary preparation for ‘sync’ without ‘--persisted’.
+The separate in-volume scratch and bound-overlap paths remain restricted
+to verified stock 2.4.0 and 2.4.1.
 
 This optimization does not apply to existing owners or post-stop
 recovery readers, and does not change their readiness/stop guarantees.
@@ -7753,20 +7757,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7090
 Node: Commands13267
-Node: Options246533
-Node: Lifecycle and persistence348722
-Node: Distribution images351376
-Node: Sessions and recovery357035
-Node: Devices and host permissions364005
-Node: Resource reports366362
-Node: Configuration and environment368724
-Node: Files382507
-Node: Exit status393505
-Node: Examples394913
-Node: Troubleshooting397081
-Node: Installation and manuals409752
-Node: Authors and license420543
-Node: See also421150
+Node: Options246809
+Node: Lifecycle and persistence348998
+Node: Distribution images351652
+Node: Sessions and recovery357311
+Node: Devices and host permissions364281
+Node: Resource reports366638
+Node: Configuration and environment369000
+Node: Files382783
+Node: Exit status393781
+Node: Examples395189
+Node: Troubleshooting397357
+Node: Installation and manuals410028
+Node: Authors and license420819
+Node: See also421426
 
 End Tag Table
 
