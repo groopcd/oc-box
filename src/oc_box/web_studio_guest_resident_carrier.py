@@ -30,6 +30,8 @@ _PREPARED_ARGV_LIMIT = 127 * 1024  # Leave room below Linux's 128 KiB per argume
 _PREPARED_SOURCE_LIMIT = 288 * 1024
 # The Reader is parsed locally; only its selected storage guards reach argv.
 _HISTORY_READER_SOURCE_LIMIT = 160 * 1024
+# Likewise parsed locally; elsewhere the whole file is one command-line argument.
+_V2_IO_SOURCE_LIMIT = 124 * 1024
 _PAYLOAD_SHA256 = "b455965b81297b018bbde123ec351083d69747f0f9db471d13621724a5e1fa69"
 _RESIDENT_MODULES = (
     "web_studio_guest_native_retirement",
@@ -382,7 +384,8 @@ def _source_payload(*, prepared=False, fixture=False):
             ),
             # Borrow the version constant, not the force-capable worker.
             "opencode_v2_io": _project(
-                read("opencode_v2_io"), ("GUEST_OWNER_VERSION",)
+                read("opencode_v2_io", source_limit=_V2_IO_SOURCE_LIMIT),
+                ("GUEST_OWNER_VERSION",),
             ),
         }
         if prepared:
@@ -396,7 +399,10 @@ def _source_payload(*, prepared=False, fixture=False):
                 "from urllib.request import Request, build_opener, ProxyHandler\n"
                 "from web_named_native_profile import named_native_info, named_native_json, named_native_port\n"
                 "FixedError = HistorySourceError = ValueError\n"
-                + _project(read("opencode_v2_io"), _HISTORY_NATIVE)
+                + _project(
+                    read("opencode_v2_io", source_limit=_V2_IO_SOURCE_LIMIT),
+                    _HISTORY_NATIVE,
+                )
             )
             sources["history_reader"] = (
                 "import contextlib, os, stat, time\n"

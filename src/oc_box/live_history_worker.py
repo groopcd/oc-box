@@ -227,7 +227,8 @@ def _session_inventory(client, directory, deadline):
 
 
 def _checked_export(
-    client, ident, deadline, *, want_wire=False, if_not_match=None, check_eof=None
+    client, ident, deadline, *, want_wire=False, if_not_match=None, check_eof=None,
+    idle=False,
 ):
     route = "/api/session/" + quote(ident, safe="") + "/message?limit=100"
     expected, ids, cursors = [], set(), set()
@@ -248,11 +249,12 @@ def _checked_export(
             if msg["id"] in ids:
                 raise FixedError(HISTORY_INCONSISTENT)
             kind = msg.get("type")
-            if kind in ("shell", "compaction") and msg.get("status") == "running":
+            running = kind in ("shell", "compaction") and msg.get("status") == "running"
+            if running and not idle:
                 raise FixedError(UNSETTLED, "running-shell" if kind == "shell" else "running-compaction")
             trailing = kind == "assistant" and msg.get("time", {}).get("completed") is None
             ids.add(msg["id"])
-            if trailing:
+            if running or trailing:
                 omitted += 1
             else:
                 expected.append(msg)
@@ -264,7 +266,7 @@ def _checked_export(
         if cursor in cursors:
             raise FixedError(HISTORY_CURSOR)
         cursors.add(cursor)
-    if trailing:
+    if trailing and not idle:
         raise FixedError(UNSETTLED, "assistant-tail")
     if check_eof is not None and check_eof():
         sys.exit(0)
@@ -2556,6 +2558,7 @@ def main():
                 if action in ("export", "export-wire"):
                     allowed.add("session")
                     allowed.add("if_not_match")
+                    allowed.add("idle")
                 if action == "export":
                     allowed.add("wire")
                 if action == "status":
@@ -2633,6 +2636,8 @@ def main():
                         or re.fullmatch(r"[0-9a-f]{64}", if_not_match) is None
                     ):
                         raise FixedError(WORKER)
+                    if "idle" in msg and type(msg["idle"]) is not bool:
+                        raise FixedError(WORKER)
                     body, export_sha256, interrupted = _checked_export(
                         client,
                         sid,
@@ -2640,6 +2645,7 @@ def main():
                         want_wire=want_wire,
                         if_not_match=if_not_match,
                         check_eof=stdin_eof,
+                        idle=msg.get("idle", False),
                     )
                     if body is None:
                         write_reply(

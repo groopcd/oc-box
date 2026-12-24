@@ -511,12 +511,12 @@ class SessionSyncTests(unittest.TestCase):
             "live": ("start", "History synced.", None),
             "live-omissions": (
                 "start",
-                "History synced. Native export omitted interrupted assistant messages.",
+                "History synced. Unfinished work from an interrupted run was left out; it stays in the workspace.",
                 None,
             ),
             "manual-omissions": (
                 "sync",
-                "History synced. Native export omitted interrupted assistant messages.",
+                "History synced. Unfinished work from an interrupted run was left out; it stays in the workspace.",
                 None,
             ),
             "empty": ("sync", "No history to sync.", None),
@@ -1183,36 +1183,52 @@ class SessionSyncTests(unittest.TestCase):
         self.assertEqual(annotation["version"], 1)
         self.assertEqual(annotation["sourceMetadata"], {"user": "original value"})
 
-    def test_host_child_links_refuse_replacement_and_keep_digest_pending(self):
-        ident = "ses_root"
-        source = {"info": self.session(ident), "messages": []}
+    def test_host_child_links_keep_that_archive_and_sync_the_others(self):
+        sources = {
+            ident: {"info": self.session(ident, updated), "messages": []}
+            for ident, updated in (("ses_root", 2), ("ses_other", 1))
+        }
+        archive = box.archive_session(sources["ses_root"], self.data)["info"]["id"]
         state = {
-            "sessions": [ident],
-            "last": ident,
-            "synced": {ident: "previous"},
-            "host_sessions": {ident: "ses_archive"},
+            "sessions": list(sources),
+            "last": "ses_root",
+            "synced": {"ses_root": "previous"},
+            "host_sessions": {"ses_root": archive},
         }
         box.atomic_json(box.session_file(self.path), state)
+
+        def native(*args, **kwargs):
+            children = any("parentID=" + archive in str(arg) for arg in args[0])
+            return self.result(
+                {"data": [{"id": "ses_host_child"}] if children else [], "cursor": {}}
+            )
+
         with (
-            patch.object(box, "list_container_sessions", return_value=[source["info"]]),
-            patch.object(box, "export_container_session", return_value=source),
             patch.object(
                 box,
-                "run",
-                return_value=self.result(
-                    {"data": [{"id": "ses_host_child"}], "cursor": {}}
-                ),
-            ) as run,
+                "list_container_sessions",
+                return_value=[source["info"] for source in sources.values()],
+            ),
+            patch.object(
+                box,
+                "export_container_session",
+                side_effect=lambda _data, ident: sources[ident],
+            ),
+            patch.object(box, "run", side_effect=native) as run,
+            patch.object(box, "verify_host_archive") as verify,
         ):
             with self.assertRaisesRegex(box.BoxError, "linked child sessions"):
                 box.sync_sessions(self.path, self.data)
         self.assertFalse(
-            any(
-                "delete" in call.args[0] or "import" in call.args[0]
-                for call in run.call_args_list
-            )
+            any("delete" in call.args[0] for call in run.call_args_list)
         )
-        self.assertEqual(box.session_state(self.path)["synced"], state["synced"])
+        self.assertEqual(
+            sum("import" in call.args[0] for call in run.call_args_list), 1
+        )
+        verify.assert_called_once()
+        synced = box.session_state(self.path)["synced"]
+        self.assertEqual(synced["ses_root"], "previous")
+        self.assertIn("ses_other", synced)
 
     def test_native_import_conflict_noop_is_not_marked_as_synced(self):
         source = {"info": self.session("ses_root"), "messages": []}
@@ -1753,6 +1769,67 @@ class SessionSyncTests(unittest.TestCase):
             v2.checked_export(bad, "ses_root")
         self.assertEqual(str(raised.exception), v2.ACTIVITY)
 
+    def test_idle_source_omits_and_counts_every_unsettled_entry(self):
+        done = self.user("msg_done")
+        tail = self.stale("msg_tail")
+        shell = {"id": "msg_shell", "type": "shell", "status": "running"}
+        compaction = {"id": "msg_compact", "type": "compaction", "status": "running"}
+        for name, messages, omitted in (
+            ("unfinished tail", [done, tail], 1),
+            ("only unfinished", [tail], 1),
+            ("running shell", [done, shell], 1),
+            ("running compaction", [done, compaction], 1),
+            ("all of them", [shell, done, compaction, tail], 3),
+        ):
+            with self.subTest(name=name):
+                kept = [message for message in messages if message is done]
+                request, calls = self.export_requests(messages, kept)
+                exported = v2.checked_export(request, "ses_root", idle=True)
+                self.assertEqual(exported["messages"], kept)
+                self.assertEqual(exported[v2.INTERRUPTED], {"assistant": omitted})
+                self.assertEqual(calls[-1], "/api/session/active")
+        # Work this source itself resumed, or a disagreeing export, still refuses.
+        request, _ = self.export_requests([done, tail], [done], {"ses_root": {}})
+        with self.assertRaises(v2.FixedError) as raised:
+            v2.checked_export(request, "ses_root", idle=True)
+        self.assertEqual(str(raised.exception), v2.UNSETTLED)
+        request, _ = self.export_requests([done, tail], [done, tail])
+        with self.assertRaises(v2.FixedError) as raised:
+            v2.checked_export(request, "ses_root", idle=True)
+        self.assertEqual(str(raised.exception), v2.CHANGED)
+
+    def test_left_running_workspace_is_stopped_before_it_counts_as_idle(self):
+        def state(running, paused=False):
+            return {
+                "State": {
+                    "Running": running,
+                    "Paused": paused,
+                    "Restarting": False,
+                    "Pid": 42 if running else 0,
+                    "Status": "running" if running else "exited",
+                }
+            }
+
+        for name, found, after, stops, idle in (
+            ("missing", None, None, 0, True),
+            ("already stopped", state(False), None, 0, True),
+            ("left running", state(True), state(False), 1, True),
+            ("would not stop", state(True), state(True), 1, False),
+            ("paused", state(False, paused=True), None, 0, False),
+        ):
+            with (
+                self.subTest(name=name),
+                patch.object(box, "inspect_owned", return_value=after),
+                patch.object(box, "stop_container") as stop,
+            ):
+                token = box._IDLE_HISTORY_SOURCE.set(False)
+                try:
+                    box._idle_sync_container({}, found)
+                    self.assertIs(box._IDLE_HISTORY_SOURCE.get(), idle)
+                finally:
+                    box._IDLE_HISTORY_SOURCE.reset(token)
+                self.assertEqual(stop.call_count, stops)
+
     def test_only_whitelisted_constant_messages_can_be_fixed_errors(self):
         import ast
 
@@ -2094,10 +2171,10 @@ class SessionSyncTests(unittest.TestCase):
             r"sessions=3, exported=2, unchanged=0, updated=2, pending=1, "
             r"elapsed=\d+\.\ds\.$",
         )
-        self.assertIn("1 session(s) contain interrupted", output.getvalue())
+        self.assertIn("1 session(s) contain unfinished work", output.getvalue())
         self.assertLess(
             output.getvalue().index(summaries[0]),
-            output.getvalue().index("1 session(s) contain interrupted"),
+            output.getvalue().index("1 session(s) contain unfinished work"),
         )
         self.assertNotIn("Session history synced", output.getvalue())
         annotation = box.read_json(archive("ses_last"))["info"]["metadata"][
@@ -2363,10 +2440,11 @@ class SessionSyncTests(unittest.TestCase):
             "initially-running",
         ):
             with self.subTest(case=case):
-                admitted = case != "initially-running"
-                target = ident if admitted else data["container"]
+                # A workspace left running is stopped first, then pinned the same way.
+                left_running = case == "initially-running"
+                target = ident
                 calls = []
-                original_running = not admitted
+                original_running = left_running
                 preparing = False
                 lost_inspection = False
 
@@ -2389,8 +2467,7 @@ class SessionSyncTests(unittest.TestCase):
                         return self.result([running if original_running else stopped])
                     if action[0] != "start":
                         self.assertTrue(original_running)
-                    if admitted:
-                        self.assertEqual(options["env"], box.maintenance_host_env())
+                    self.assertEqual(options["env"], box.maintenance_host_env())
                     if action[0] == "start":
                         self.assertEqual(action[-1], ident)
                         original_running = True
@@ -2409,20 +2486,19 @@ class SessionSyncTests(unittest.TestCase):
                     self.assertEqual(supplied["container"], target)
                     # A process-local override introduced during preparation
                     # cannot send a bound command to a substitute engine.
-                    if admitted:
-                        with patch.dict(
-                            os.environ,
-                            {
-                                "CONTAINER_HOST": "synthetic-other-engine",
-                                "XDG_RUNTIME_DIR": str(
-                                    self.root / "substitute-runtime"
-                                ),
-                            },
-                        ):
-                            command = box.exec_command(supplied, ["true"])
-                        self.assertNotIn("CONTAINER_HOST", command.environment)
-                        self.assertNotIn("XDG_RUNTIME_DIR", command.environment)
-                        self.assertIn(ident, command)
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "CONTAINER_HOST": "synthetic-other-engine",
+                            "XDG_RUNTIME_DIR": str(
+                                self.root / "substitute-runtime"
+                            ),
+                        },
+                    ):
+                        command = box.exec_command(supplied, ["true"])
+                    self.assertNotIn("CONTAINER_HOST", command.environment)
+                    self.assertNotIn("XDG_RUNTIME_DIR", command.environment)
+                    self.assertIn(ident, command)
                     if case == "preparation-failed":
                         raise box.BoxError("synthetic preparation failed")
 
@@ -2462,19 +2538,15 @@ class SessionSyncTests(unittest.TestCase):
                     sync.assert_not_called()
                 else:
                     expected = {**data, "container": target}
-                    source.assert_called_once_with(
-                        box,
-                        expected,
-                        **({"stopped_source": True} if admitted else {}),
-                    )
+                    source.assert_called_once_with(box, expected, stopped_source=True)
                     sync.assert_called_once_with(self.path, expected, announce=False)
-                if admitted:
-                    self.assertEqual(calls.count(("start", ident)), 1)
-                    self.assertEqual(calls.count(("stop", "--time", "10", ident)), 1)
-                    self.assertFalse(original_running)
-                    ordinary_stop.assert_not_called()
-                else:
-                    ordinary_stop.assert_called_once_with(data)
+                self.assertEqual(calls.count(("start", ident)), 1)
+                self.assertEqual(
+                    calls.count(("stop", "--time", "10", ident)),
+                    2 if left_running else 1,
+                )
+                self.assertFalse(original_running)
+                ordinary_stop.assert_not_called()
 
     def test_persisted_options_refuse_scope_changes_before_backend(self):
         for options in (
