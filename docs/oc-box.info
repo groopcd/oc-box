@@ -2577,9 +2577,11 @@ coordinator.
 
 If it ends while the ‘/factory’ menu waits for you to read or type, as
 one from before an upgrade can, what you choose next starts a new one.
-A clear, remove or discard you confirmed is still carried out.  Any
-other change is not sent; the menu says so, and you check the run and
-try again.
+A new goal you confirm starts there.  A clear, remove or discard is sent
+only if every run it names still shows the state and result you saw, so
+one whose results were on screen may need a second try.  No other change
+to a run is sent.  When nothing is sent, the menu says that Factory
+restarted; check the run and try again.
 
 If the window closed without a normal quit, a coordinator that still
 holds runs serves only the orchestrator.  In a new window the review and
@@ -7741,20 +7743,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7090
 Node: Commands13267
-Node: Options245608
-Node: Lifecycle and persistence347797
-Node: Distribution images350451
-Node: Sessions and recovery356110
-Node: Devices and host permissions363080
-Node: Resource reports365437
-Node: Configuration and environment367799
-Node: Files381582
-Node: Exit status392580
-Node: Examples393988
-Node: Troubleshooting396156
-Node: Installation and manuals408827
-Node: Authors and license419618
-Node: See also420225
+Node: Options245785
+Node: Lifecycle and persistence347974
+Node: Distribution images350628
+Node: Sessions and recovery356287
+Node: Devices and host permissions363257
+Node: Resource reports365614
+Node: Configuration and environment367976
+Node: Files381759
+Node: Exit status392757
+Node: Examples394165
+Node: Troubleshooting396333
+Node: Installation and manuals409004
+Node: Authors and license419795
+Node: See also420402
 
 End Tag Table
 

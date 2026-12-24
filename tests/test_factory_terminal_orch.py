@@ -940,6 +940,46 @@ class ExitedCoordinatorTests(OrchestratorCase, _MenuCase):
         self.assertEqual(self.states(), {})
         self.assertNotIn("not available", self.text)
 
+    def assert_nothing_sent(self):
+        self.assertIn(
+            "Factory restarted while you were deciding, so nothing was sent.",
+            self.text,
+        )
+
+    def ready_shown_as_failed(self):
+        """A run shown as failed whose coordinator could only ever save "ready"."""
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        with self.orchestrator.lock:
+            self.orchestrator.broken = True  # as after a state file it cannot write
+            run = self.orchestrator.runs[run_id]
+            run.state, run.reason = "failed", "checks"
+        return run_id
+
+    def test_a_discard_waits_when_the_new_coordinator_has_another_state(self):
+        run_id = self.ready_shown_as_failed()
+        self.menu("1", "x", self.exits_at(challenge), "", "")
+        self.assert_nothing_sent()
+        self.assertEqual(self.states(), {run_id: "ready"})
+
+    def test_a_clear_sends_nothing_when_one_run_has_another_state(self):
+        other = self.stopped_run()
+        self.engines.hold.clear()
+        kept = self.ready_shown_as_failed()
+        self.menu("c", self.exits_at(challenge), "")
+        self.assert_nothing_sent()
+        self.assertEqual(self.states(), {kept: "ready", other: "stopped"})
+
+    def test_a_removal_waits_when_the_result_on_screen_is_gone(self):
+        self.result_options = {"check": "failed"}
+        run_id = self.start()
+        self.in_state(run_id, "failed")
+        self.menu("1", "r", self.exits_at(challenge), "")
+        self.assert_nothing_sent()
+        self.assertEqual(self.states(), {run_id: "failed"})
+        self.menu("1", "r", challenge, "")  # as the new coordinator shows it
+        self.assertEqual(self.states(), {})
+
     def test_a_new_goal_typed_while_it_exits_still_starts(self):
         self.menu(
             "n", self.exits_at("Add a thing"), "1", "", "", "", "", "", challenge,

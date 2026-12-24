@@ -544,7 +544,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     shape must consider a newer client meeting an older coordinator. The terminal
     menu can wait longer than such a coordinator lasts: it then starts one after
     a choice, never from its own refresh, and sends a change confirmed against the
-    old generation only when that change just removes the runs it names.
+    old generation only when that change just removes runs still in the state,
+    and at the result head, that were shown: a coordinator that could not save
+    may be followed by one that loads older state.
   - Nothing resumes after a restart: `applying` becomes `uncertain`, other active
     runs `failed/interrupted`. A reopened result is marked `details_lost`; say so
     rather than show it as complete. Saved results not read yet are
