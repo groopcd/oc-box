@@ -366,7 +366,7 @@ The [final history result](#lifecycle\-output) distinguishes partial or unverifi
 .PP
 V2 exports are checked against the paginated projected transcript. While the workspace is still running, for example during an exit\-time or live sync, an unfinished tail assistant, running user shell/compaction, or changing transcript leaves that session pending, while other sessions can still synchronize. Once \fBsync\fR has verified that the workspace is stopped, such entries are omitted instead, and the omitted count is annotated on the archive. \fBoc\-box sync \-\-repair\-interrupted\fR remains available for finishing interrupted subagent runs.
 .PP
-In an inactive session, an unfinished assistant followed by settled messages is superseded: sync mirrors native's export and annotates the omitted count. The exception is refused while that session is active. See the Sessions and recovery section. History archives are not full backups of pending input, execution state, or persistent shell terminals; use encrypted workspace backup for full private state.
+In an inactive session, an unfinished assistant followed by settled messages is superseded: sync mirrors native's export and annotates the omitted count. The exception is refused while that session is active. See the Sessions and recovery section. Automatic recovery after an exit that went wrong reports unfinished work as pending; run \fBsync\fR yourself to copy what did finish. History archives are not full backups of pending input, execution state, or persistent shell terminals; use encrypted workspace backup for full private state.
 .PP
 .nf
 .fam C

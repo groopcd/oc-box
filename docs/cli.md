@@ -1033,6 +1033,8 @@ instead, and the omitted count is annotated on the archive. `oc-box sync
 In an inactive session, an unfinished assistant followed by settled messages is
 superseded: sync mirrors native's export and annotates the omitted count. The
 exception is refused while that session is active. See the Sessions and recovery section.
+Automatic recovery after an exit that went wrong reports unfinished work as
+pending; run `sync` yourself to copy what did finish.
 History archives are not full backups of pending input, execution state, or
 persistent shell terminals; use encrypted workspace backup for full private state.
 

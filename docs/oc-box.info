@@ -1208,9 +1208,11 @@ available for finishing interrupted subagent runs.
 In an inactive session, an unfinished assistant followed by settled
 messages is superseded: sync mirrors native's export and annotates the
 omitted count.  The exception is refused while that session is active.
-See the Sessions and recovery section.  History archives are not full
-backups of pending input, execution state, or persistent shell
-terminals; use encrypted workspace backup for full private state.
+See the Sessions and recovery section.  Automatic recovery after an exit
+that went wrong reports unfinished work as pending; run ‘sync’ yourself
+to copy what did finish.  History archives are not full backups of
+pending input, execution state, or persistent shell terminals; use
+encrypted workspace backup for full private state.
 
      oc-box sync --project ~/devel/demo
      oc-box sync --workspace WORKSPACE_ID
@@ -7757,20 +7759,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7090
 Node: Commands13267
-Node: Options246809
-Node: Lifecycle and persistence348998
-Node: Distribution images351652
-Node: Sessions and recovery357311
-Node: Devices and host permissions364281
-Node: Resource reports366638
-Node: Configuration and environment369000
-Node: Files382783
-Node: Exit status393781
-Node: Examples395189
-Node: Troubleshooting397357
-Node: Installation and manuals410028
-Node: Authors and license420819
-Node: See also421426
+Node: Options246944
+Node: Lifecycle and persistence349133
+Node: Distribution images351787
+Node: Sessions and recovery357446
+Node: Devices and host permissions364416
+Node: Resource reports366773
+Node: Configuration and environment369135
+Node: Files382918
+Node: Exit status393916
+Node: Examples395324
+Node: Troubleshooting397492
+Node: Installation and manuals410163
+Node: Authors and license420954
+Node: See also421561
 
 End Tag Table
 

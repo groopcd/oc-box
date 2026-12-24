@@ -2269,6 +2269,8 @@ def history_worker():
                 keys = {"id", "action"}
                 if action == "export":
                     keys.add("session")
+                    if message.get("idle") is True:
+                        keys.add("idle")
                 if set(message) != keys or action not in ("sessions", "export"):
                     raise FixedError(WORKER)
                 if action == "export" and (
@@ -2280,8 +2282,9 @@ def history_worker():
                 value = (
                     session_inventory(bounded_request, directory)
                     if action == "sessions"
-                    # This worker only ever serves a post-stop Reader.
-                    else checked_export(bounded_request, session, idle=True)
+                    else checked_export(
+                        bounded_request, session, idle="idle" in message
+                    )
                 )
                 body = json.dumps(value).encode("utf-8")
                 action_limit = min(

@@ -335,11 +335,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   refusals are never turned into a copy. The sealed purge read never uses one.
   Add a category only after showing that removing state from a copy makes it
   safe to open.
-- `sync` may omit unfinished replies, running shell commands and running
-  compactions only after it has verified that the workspace's processes were
-  gone (a left-running, unowned container is stopped first) or from a post-stop
-  Reader. Live and exit-time passes on a running service still hold them pending,
-  and purge and backups never omit them.
+- Only a `sync` the user ran may omit unfinished replies, running shell commands
+  and running compactions, and only once the workspace's processes are gone: a
+  verified stopped source (a left-running, unowned container is stopped first), or
+  the post-stop Reader of `sync --persisted`. Automatic recovery after a stop,
+  live and exit-time passes keep them pending, and purge and backups never omit
+  them.
 - Preserve original client nonzero results and
   interruption/unconfirmed-completion warnings; only raw client exit 0 plus
   complete verified archival, recovery cleanup, and final stop may return 0

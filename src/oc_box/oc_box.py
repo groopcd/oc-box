@@ -5132,9 +5132,16 @@ def run_v2_history(data, action, **settings):
         else None
     )
     reader = history_reader.current()
-    # A Reader only ever runs after the workspace stopped. Nothing left over in
-    # an idle source can still finish, so its export skips unfinished entries.
-    idle = action == "export" and (_IDLE_HISTORY_SOURCE.get() or reader is not None)
+    # Nothing left over in a stopped workspace can still finish, so a ``sync``
+    # the user ran skips unfinished entries. Automatic recovery, which also reads
+    # after a stop, keeps reporting them as pending.
+    idle = action == "export" and (
+        _IDLE_HISTORY_SOURCE.get() is True
+        or (
+            reader is not None
+            and getattr(history_recovery.REPORT.get(), "manual", False)
+        )
+    )
     idle_options = {"idle": True} if idle else {}
     worker = _LIVE_EXPORT_WORKER.get()
     recovery_worker = (
@@ -5186,7 +5193,7 @@ def run_v2_history(data, action, **settings):
         return result
     stream = history_reader.EXPORTS.get()
     if stream is not None:
-        result = stream.run(data, action, settings)
+        result = stream.run(data, action, {**settings, **idle_options})
         if result.returncode:
             failed(result, "OpenCode 2.x history export helper failed.")
         return result
