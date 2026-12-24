@@ -1395,6 +1395,27 @@ class RemovingRunsTests(OrchestratorCase):
         self.refused("not-stoppable", "orch_discard", run_id=applied)
         self.assertEqual(len(self.engines.called("remove")), removals)
 
+    def test_a_leftover_waiting_for_a_slot_does_not_hold_up_reloading(self):
+        failed = self.apply_run(self.ready(), "failed")
+        busy = [self.ready(), self.ready()]
+        ready = self.ready()
+        release, pending = self.held_removals()
+        for run_id in busy:
+            self.call("orch_discard", run_id=run_id)
+        self.until(lambda: len(pending) == factory_orch._REMOVALS)
+        runs = self.orchestrator.runs
+        with self.orchestrator.lock:
+            runs[failed].leftover = True  # as a restart leaves it
+        time.sleep(0.5)  # many ticks: it must not be picked
+        with self.orchestrator.lock:
+            runs[ready].verify = True  # its results are to be read again
+        self.until(lambda: self.engines.called("stage-describe"))
+        self.assertEqual(len(pending), factory_orch._REMOVALS)
+        self.assertTrue(runs[failed].leftover)  # it still waits its turn
+        release.set()
+        self.until(lambda: len(pending) == len(busy) + 1)
+        self.until(lambda: not runs[failed].removing)
+
     def test_only_a_few_removals_run_at_once(self):
         runs = [self.ready() for _ in range(4)]
         release, pending = self.held_removals()

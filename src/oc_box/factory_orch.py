@@ -2058,13 +2058,23 @@ class Orchestrator:
     def _remove_results(self, run, for_good=False):
         """Best effort: what is left stays private in the workspace.
         ``for_good``: the user removed the run."""
+        with self._removals:
+            self._remove(run, for_good)
+
+    def _remove_leftover(self, run):
+        """``_verify_next`` took its removal slot."""
+        try:
+            self._remove(run, False)
+        finally:
+            self._removals.release()
+
+    def _remove(self, run, for_good):
         link = None
         try:
-            with self._removals:
-                link, _ = self._engine(run.id, "tool")
-                # A discard that failed is tried again as one.
-                for_good = for_good or run.state == "discarded"
-                self._removed(run, link.call("remove", {"for_good": for_good}, 300))
+            link, _ = self._engine(run.id, "tool")
+            # A discard that failed is tried again as one.
+            for_good = for_good or run.state == "discarded"
+            self._removed(run, link.call("remove", {"for_good": for_good}, 300))
         except Exception:
             pass
         finally:
@@ -2283,11 +2293,13 @@ class Orchestrator:
                 work = self._verify_stored
             else:
                 run = next((r for r in self.runs.values() if r.leftover), None)
-                if run is None:
+                # Never one that would wait for a removal slot: this single
+                # thread also reloads results.
+                if run is None or not self._removals.acquire(blocking=False):
                     return None
                 run.leftover = False  # tried once; what stays is private
                 run.removing = True
-                work = self._remove_results
+                work = self._remove_leftover
         thread = threading.Thread(target=work, args=(run,), daemon=True)
         thread.start()
         return thread
