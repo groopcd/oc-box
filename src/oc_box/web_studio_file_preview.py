@@ -785,6 +785,7 @@ def _dispatch_host_open(
             "runtime-staging-overlaps-mount": "a container mounts the folder oc-box uses to stage files",
             "container-mount-exposes-staging": "a running container has the folder oc-box stages files in mounted",
             "overlay-upper-unverified": "an overlay upperdir used by a container cannot be checked",
+            "overlay-mount-unverified": "an overlay (:O) mount whose folders Podman does not report",
             "mount-could-be-redirected": "strict mount check: a container mounts a folder from inside a folder a container can write",
         }.get(reason)
         return {

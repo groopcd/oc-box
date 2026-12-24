@@ -439,24 +439,26 @@ class PreviewAdmissionTests(unittest.TestCase):
             ([f"{merge}:/o:lowerdir=/x,upperdir={managed},workdir=/w"], False, {}, []),
             # A chosen one that a container could redirect proves nothing.
             (
-                [f"{merge}:/o:O,upperdir={chosen},workdir=/w"],
+                [f"{merge}:/o:lowerdir=/x,upperdir={chosen},workdir=/w"],
                 False,
                 {},
                 ["overlay-upper-unverified"],
             ),
             (
-                [f"{merge}:/o:O,upperdirx={chosen},workdirx=/w"],
+                [f"{merge}:/o:lowerdir=/x,upperdirx={chosen},workdirx=/w"],
                 False,
                 {},
                 ["overlay-upper-unverified"],
             ),
             # Not every storage driver reports the upper folder in the mount table.
             (
-                [f"{merge}:/o:O,upperdir=/synthetic/spool,workdir=/w"],
+                [f"{merge}:/o:lowerdir=/x,upperdir=/synthetic/spool,workdir=/w"],
                 False,
                 {},
                 ["overlay-upper-unverified"],
             ),
+            # fuse-overlayfs reports only Podman's merge folder.
+            ([f"{merge}:/o:bind,slave"], False, {}, ["overlay-mount-unverified"]),
             ([], False, {"Pid": 0}, ["container-mounts-unverified"]),
             ([], OSError("gone"), {}, ["container-mounts-unverified"]),
         ):
@@ -465,6 +467,15 @@ class PreviewAdmissionTests(unittest.TestCase):
                 "State": {**self.info["State"], **state},
                 "HostConfig": {"Binds": binds},
             }
+            if binds:
+                # The overlay appears in the mounts as a bind of its merge folder.
+                info = {
+                    **info,
+                    "Mounts": [
+                        *self.info["Mounts"],
+                        {"Type": "bind", "Source": merge, "Destination": "/o"},
+                    ],
+                }
             replies = (ids, json.dumps([info]), json.dumps([self.volume]), ids)
             with (
                 self.subTest(expected=expected, binds=binds),
@@ -486,8 +497,13 @@ class PreviewAdmissionTests(unittest.TestCase):
                 ),
             ):
                 refusals = []
+                # A --podman-arg workspace may carry the extra overlay mount.
                 sources = file_preview.host_export_mounts(
-                    box, self.data, self.container_id, refusals=refusals
+                    box,
+                    {**self.data, "podman_args": ["--volume=synthetic"]},
+                    self.container_id,
+                    refusals=refusals,
+                    custom_args=True,
                 )
                 self.assertEqual(
                     (sources is None, refusals), (bool(expected), expected)
@@ -499,7 +515,7 @@ class PreviewAdmissionTests(unittest.TestCase):
             project = root / "project"
             outside = root / "outside"
             volume = root / "volume"
-            for folder in (project / "cache", outside / "data", volume):
+            for folder in (project / "cache", outside / "data" / "inner", volume):
                 folder.mkdir(parents=True)
             (root / "link-into-project").symlink_to(project / "cache")
             # A link a container can rewrite, reached through a harmless name.
@@ -514,8 +530,10 @@ class PreviewAdmissionTests(unittest.TestCase):
             ids = self.container_id + "\n" + other + "\n"
             running = {"Status": "running", "Running": True, "Pid": 7}
             stopped = {"Status": "exited", "Running": False, "Paused": False}
-            for source, lower, state, refused in (
+            for source, lower, state, refused, *upper in (
                 (outside / "data", None, running, False),
+                # Writable through a chosen upper folder.
+                (outside / "data" / "inner", outside, running, True, outside / "data"),
                 (project, None, running, False),
                 (project / "cache", None, running, True),
                 (root / "link-into-project", None, running, True),
@@ -525,7 +543,10 @@ class PreviewAdmissionTests(unittest.TestCase):
                 (outside / "data", outside / "data", running, False),
             ):
                 binds = (
-                    [f"{merge}:/o:lowerdir={lower},upperdir={merge[:-5]}upper"]
+                    [
+                        f"{merge}:/o:lowerdir={lower},upperdir="
+                        + str(upper[0] if upper else merge[:-5] + "upper")
+                    ]
                     if lower
                     else []
                 )
@@ -546,6 +567,9 @@ class PreviewAdmissionTests(unittest.TestCase):
                         ids,
                     )
                     with (
+                        patch.object(
+                            file_preview_host, "overlaps_staging", return_value=False
+                        ),
                         self.subTest(source=source.name, lower=lower, strict=strict),
                         patch.object(box, "workspace_paths", return_value=[]),
                         patch.object(

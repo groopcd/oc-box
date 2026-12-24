@@ -801,13 +801,16 @@ client or ‘oc-box web’ starts.
 
 **What is checked before every host open.** A staged copy must not be
 reachable from any container.  oc-box checks the configured mounts and
-also asks what each running container really has mounted, so a mount
-that was redirected after a restart is found.  Opening is refused if the
-staging folder is mounted, or if a container was given its own overlay
-‘upperdir’ inside a folder a container can write.  Access granted other
-than by a mount, such as ‘--privileged’, ‘--pid=host’, a control socket
-or a desktop settings folder, can still let a program in a workspace
-change what your desktop opens.
+also asks what each running container really has mounted, so a bind
+mount that was redirected after a restart is found.  Opening is refused
+if the staging folder is mounted, if a container was given its own
+overlay ‘upperdir’ inside a folder a container can write, or if a
+container has an overlay (‘:O’) mount whose folders Podman does not
+report, as happens with ‘fuse-overlayfs’.  By default, an overlay whose
+lower folder was redirected and then put back is not found.  Access
+granted other than by a mount, such as ‘--privileged’, ‘--pid=host’, a
+control socket or a desktop settings folder, can still let a program in
+a workspace change what your desktop opens.
 
 **The strict mount check** (‘--host-file-open-strict on’, off by
 default).  What a running container reports is its own view, and a
@@ -815,9 +818,11 @@ deliberately hostile container can narrow it (for example with ‘chroot’)
 to hide a redirected mount.  With the strict check, oc-box also refuses
 while any running container mounts a folder from inside a folder that a
 container can write, such as database data kept in a project or a
-project subfolder mounted a second time.  Turning it on applies to a
-running client at once; turning it off applies the next time the client
-or ‘oc-box web’ starts.
+project subfolder mounted a second time.  It also covers overlay lower
+folders.  It judges by the containers that exist at that moment, so it
+cannot account for one that redirected a folder and was then removed.
+Turning it on applies to a running client at once; turning it off
+applies the next time the client or ‘oc-box web’ starts.
 
 ‘--project’ and ‘--workspace’ are mutually exclusive.  With no change
 option this is read-only.  The independent settings accept ‘on’/‘off’
@@ -7788,20 +7793,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options247315
-Node: Lifecycle and persistence350494
-Node: Distribution images353148
-Node: Sessions and recovery358807
-Node: Devices and host permissions365777
-Node: Resource reports368134
-Node: Configuration and environment370496
-Node: Files384279
-Node: Exit status395277
-Node: Examples396685
-Node: Troubleshooting398853
-Node: Installation and manuals411524
-Node: Authors and license422315
-Node: See also422922
+Node: Options247703
+Node: Lifecycle and persistence350882
+Node: Distribution images353536
+Node: Sessions and recovery359195
+Node: Devices and host permissions366165
+Node: Resource reports368522
+Node: Configuration and environment370884
+Node: Files384667
+Node: Exit status395665
+Node: Examples397073
+Node: Troubleshooting399241
+Node: Installation and manuals411912
+Node: Authors and license422703
+Node: See also423310
 
 End Tag Table
 

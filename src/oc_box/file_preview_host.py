@@ -78,6 +78,7 @@ _OPEN_FAILURES = frozenset(
         "mount-recheck-unverified",
         "container-mount-exposes-staging",
         "overlay-upper-unverified",
+        "overlay-mount-unverified",
         "mount-could-be-redirected",
         "custom-args-off",
         "artifact-rejected",

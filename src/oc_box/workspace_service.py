@@ -1058,9 +1058,7 @@ def _custom_args_open_allowed(box, data):
     if not data.get("podman_args"):
         return False
     saved = _saved_choices(box, data)
-    return (
-        saved is not None and saved.get("host_file_open_podman_args", True) is True
-    )
+    return saved is not None and saved.get("host_file_open_podman_args", True) is True
 
 
 def _strict_mounts_required(box, data):
@@ -1328,6 +1326,7 @@ def client_command(
                                 in (
                                     "container-mount-exposes-staging",
                                     "overlay-upper-unverified",
+                                    "overlay-mount-unverified",
                                     "mount-could-be-redirected",
                                 )
                                 else "mount-recheck-unverified",

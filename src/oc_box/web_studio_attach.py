@@ -2624,6 +2624,7 @@ class AttachedStudioOwner:
         for reason in (
             "container-mount-exposes-staging",
             "overlay-upper-unverified",
+            "overlay-mount-unverified",
             "mount-could-be-redirected",
         ):
             if reason in refusals:

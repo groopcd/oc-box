@@ -295,18 +295,20 @@ Use this feature only with a workspace you trust to honor the click. See the
 
 Before each open, oc-box checks that no container can reach the staging folder:
 the mounts Podman reports for every container, and what each container that is
-not stopped says it has mounted, so a mount redirected across a restart is
+not stopped says it has mounted, so a bind mount redirected across a restart is
 found. Web Studio's **Open on host** applies the same checks. Workspaces created
 with `--podman-arg` are admitted with a caution unless
 `host_file_open_podman_args` is off.
 
-Two limits remain by default. A deliberately hostile container can narrow the
-view it reports (for example with `chroot`) and hide a redirected mount; turn on
-`host_file_open_strict` to also refuse any mount a container could have
-redirected, without relying on that view. And only mounts are checked: arguments
-or mounts that grant other access, such as `--privileged`, `--pid=host`, a
-control socket or a desktop settings folder, can still let a program in a
-workspace change what your desktop opens.
+Three limits remain by default. A deliberately hostile container can narrow the
+view it reports (for example with `chroot`) and hide a redirected mount. An
+overlay (`:O`) lower folder that was redirected and put back is not visible in
+that view either. Turn on `host_file_open_strict` to also refuse any mount that
+the existing containers could have redirected, without relying on the view; it
+cannot account for a container that redirected a folder and was then removed.
+And only mounts are checked: arguments or mounts that grant other access, such
+as `--privileged`, `--pid=host`, a control socket or a desktop settings folder,
+can still let a program in a workspace change what your desktop opens.
 
 ## Opt-in native TUI host clipboard
 

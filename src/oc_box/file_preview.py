@@ -327,6 +327,28 @@ def _chosen_overlay_folders(item, kind):
                 yield folder
 
 
+def _overlay_is_unreported(item):
+    """Whether an overlay mount's folders are missing, as with fuse-overlayfs.
+
+    Podman then reports only its own merge folder, so what lies under it cannot
+    be checked.
+    """
+    config = item.get("HostConfig")
+    reported = set()
+    for bind in (config.get("Binds") or []) if isinstance(config, dict) else []:
+        fields = bind.split(":")
+        if len(fields) >= 3 and any(
+            option.startswith("lowerdir") for option in fields[-1].split(",")
+        ):
+            reported.add(fields[0])
+    return any(
+        re.search(r"/userdata/overlay/[0-9]+/merge$", str(mount.get("Source")))
+        and mount.get("Source") not in reported
+        for mount in item.get("Mounts") or []
+        if isinstance(mount, dict)
+    )
+
+
 def host_export_mounts(
     box,
     data,
@@ -394,6 +416,7 @@ def host_export_mounts(
         running = []
         uppers = []
         in_use = []
+        unreported = False
         phase = "workspace-registry-unverified"
         registry = box.workspace_paths()
         if len(registry) > 512:
@@ -436,6 +459,9 @@ def host_export_mounts(
             mounts = item.get("Mounts")
             if not isinstance(mounts, list):
                 return refuse(phase)
+            unreported = unreported or (not inactive and _overlay_is_unreported(item))
+            # A container also writes through an upper folder it was given.
+            writable.update(_chosen_overlay_folders(item, "upperdir"))
             for mount in mounts:
                 source = mount.get("Source")
                 kind = mount.get("Type")
@@ -466,6 +492,8 @@ def host_export_mounts(
                 return refuse("container-mount-exposes-staging")
         # The kernel reports an upper folder as the text it was given, so one that
         # a container could redirect shows nothing about where writes go.
+        if unreported:
+            return refuse("overlay-mount-unverified")
         if any(
             file_preview_host.overlaps_staging(path)
             or _changeable_from_a_container(path, writable)
