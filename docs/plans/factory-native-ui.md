@@ -2,11 +2,10 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 23 December 2026: phase 1 (design and prototype) is done. Phase 2 (host
-channel) is built but **has not passed on a real host**, and phase 3 does not
-start until it has. Both are on `v2.1.338.dev0` with `fix/factory-first-run`
-(`83616c3`) merged. Nothing here is released. The channel is off by default, and the
-prototype screens still use fake data.
+Status, 24 December 2026: phase 1 (design and prototype) and phase 2 (host
+channel) are done, and phase 2 **passed on a real host**. Phase 3 has not
+started. The branch has `devel` `78ddd31` merged. Nothing here is released. The
+channel is off by default, and the prototype screens still use fake data.
 
 ## Decided
 
@@ -246,7 +245,7 @@ Effort is size of new code.
 
 | Phase | Milestone | Files | Effort | Done when |
 | --- | --- | --- | --- | --- |
-| 2 Channel (**built, host run pending**) | A request reaches the coordinator and returns | `factory_ui_gateway.py`, `factory_ui_channel.py`, `factory_ui_relay.py`; hooks in `workspace_service.py`, `oc_box.py` | M | Hostile-input tests; live round trip. **Not met:** the same from a host through real `podman exec` failed once, cause unknown |
+| 2 Channel (**done**) | A request reaches the coordinator and returns | `factory_ui_gateway.py`, `factory_ui_channel.py`, `factory_ui_relay.py`; hooks in `workspace_service.py`, `oc_box.py` | M | Hostile-input tests; live round trip; a real oc-box workspace on a host |
 | 3 Read screens | Run list, run, transcript, plan, diff, models on real data | new `factory_tui.tsx`, `factory_tui_rules.mjs`; `ui_state.py` packaging, `ui_state_tui.js` | M, ~700 | Node tests; captures on 2.6.6 and 2.6.7 |
 | 4 Actions | New goal with a model **per role**, agent count, plan-first or start at once; approve, answer, message, stop, pause, discard, delete and clear finished | as above | M, ~450 | Every screen rule has a test; a full run driven from the TUI with fake models |
 | 5 Apply | Host confirmation (decision 2) | new host module from the line menu's paging and apply code; hook in `terminal_ui.py` | S–M, ~250 | PTY tests: typed-ahead, pasted, forged and repeated requests apply nothing |
@@ -292,45 +291,59 @@ Code the menu carries that must **move, not be deleted**:
 
 ## Verified and not verified
 
-Phase 2 was run inside an oc-box container (SELinux labels `container_t`): the
-relay at its real path, the gateway, the real coordinator socket of the test
-fake, and a plugin in OpenCode 2.6.7. Reads and a discard went through, both
-forms of apply were refused, closing left no socket or process, and a Factory
-agent sandbox could not reach the socket. That run used a stand-in for the
-owner's readiness check, which hid a bug since fixed: with the real owner every
-change was refused. A test now uses the real `Owner`.
+All runs used disposable VMs with SELinux enforcing and rootless Podman, a fake
+model provider and synthetic data.
 
-**One host run failed.** In a disposable Fedora 45 VM (SELinux enforcing,
-rootless Podman 6.1.3), the launch hook started the relay through real
-`podman exec -i`, but its socket did not appear within 20 s. The cause is not
-determined: the test script did not check that the container was still running
-and kept no error output. One unconfirmed guess is that the rootless container
-had stopped with the user's last SSH session (no lingering). Until a host run
-passes, treat the channel as **not proven to work outside this container** and
-leave it off.
+### The first host run, explained
 
-Also not run: a workspace with devices, and the launch hook against a real
-oc-box workspace. The captures of the screens show fake data.
+On 23 December, in Fedora 45 (Podman 6.1.3), the socket never appeared. The
+cause was the **test setup, not the channel**: the user had no lingering, so
+when the SSH session that started the container closed, systemd stopped
+`user@1000.service` and with it the container (`died 143`, about 11 s after
+start, before the test ran). The journal of that boot shows it and has no
+SELinux denial. Replayed on purpose, the current channel gets
+`podman exec` exit 255, `can only create exec sessions on running containers`,
+and closes without hanging. With lingering on, the same setup works, including a
+window that closes, is killed (SIGKILL, SIGHUP) or loses its container.
 
-## The next host run
+### A real oc-box workspace
 
-It needs a disposable VM and is asked for before booting one. It runs the real
-launch hook against a container through `podman exec -i`, with the real `Owner`,
-and records:
+openSUSE Tumbleweed, Podman 6.2.1, OpenCode 2.6.7, at `0e65f0f`, installed with
+`install.py` and started with `OC_BOX_FACTORY_CHANNEL=1`, driven only from
+inside the container:
 
-- **The relay's own stderr.** The channel discards it, so the test script (not
-  the product) sends it to a file. The relay also exits silently on `OSError`,
-  so the script sends a copy without that handler, which lets the traceback
-  through.
-- **The exit status** of `podman exec`, which also separates an `OSError` (1), a
-  refused name or folder (2) and a failure of Podman itself (125 and above).
-- **Container state** before the channel opens, at a failure and afterwards:
-  `podman inspect` (status, exit code, out-of-memory, start and finish times) and
-  `podman events` for the container.
-- **Lingering:** whether the container still runs once the SSH session that set
-  it up has ended (the unconfirmed guess above), recorded before lingering is
-  enabled with `loginctl` for the rest of the run.
-- **SELinux denials** (`ausearch -m avc`) and the labels of `/run` and the socket.
+- The window's OpenCode received the socket name. Folder 0700, socket 0600,
+  both with the container's SELinux label.
+- `start`, then a whole run: models, start, plan approval, two permission
+  answers, diff. Delete while ready was refused; discard, then delete, worked; a
+  second discard was refused; an empty clear did nothing.
+- `apply` was refused (`confirm-unavailable`), as were `orch_apply`,
+  `orch_recover` and `orch_shutdown`.
+- Both agents ran a probe inside their sandbox: the socket path did not exist,
+  and `/proc/1/root` was refused.
+- With a second window keeping the container running, closing the owner window
+  left no relay process and no socket; so did killing it. The second window got
+  no channel. The coordinator exited.
+- With the variable unset: no channel variable, folder or relay, and the line
+  menu opened as before.
+- A workspace with `--device /dev/fuse`: the channel started Factory and listed
+  models.
+- No SELinux denial in the workspace runs. The Fedora runs had one, `pasta`
+  being refused an `ioctl` at container start, unrelated to the channel.
+
+### Key loss from a captured `exec` (review finding, released code)
+
+Typing 120 characters into a real window while the owner was attached to
+repeatedly: **102–106 arrived without the fix, 120 with it** (three rounds each,
+51 captured tab checks in each). A 2.6.7 window with a live tab report never
+runs that check, so the run forced the path releases 2.6.1–2.6.6 take.
+
+### Not verified
+
+- An enforcing host other than these two VMs, and hardware devices.
+- A socket file stays in the container's `/run` if the container stops under an
+  open window. It is never reused.
+- The native screens: the captures show fake data.
 
 ## Reproducing
 
