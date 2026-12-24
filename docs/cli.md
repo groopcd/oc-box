@@ -951,7 +951,9 @@ delete conversations. Other metadata is preserved; an existing value at this
 reserved key is retained under the annotation's `sourceMetadata` field. Native
 parent links, fork state, permissions, and revert controls are not reactivated.
 Replacing an archive refuses observed native host child links, because native
-deletion would recursively remove those conversations. Successful V2 imports are
+deletion would recursively remove those conversations. Only that archive is left
+as it was; the other sessions still synchronize, and the command reports how many
+were not updated. Successful V2 imports are
 re-exported to verify transcript and metadata before marking them synchronized.
 Treat generated host conversations as archive mirrors, not bidirectional working
 copies. Do not edit them or create native children while sync runs: the child
