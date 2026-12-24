@@ -208,6 +208,9 @@ def _report_history_result(box, report, *, recovered, error):
             next_step = (
                 "Free some disk space, then run 'oc-box sync' again."
                 if source_refusal == "copy-space"
+                else "Remove the files in the workspace's /etc/opencode, then run "
+                "'oc-box sync' again."
+                if source_refusal == "system-config"
                 else "Inspect the native state before retrying."
                 if inspect_source
                 else "For a compatible stopped workspace, use 'oc-box sync --persisted'."

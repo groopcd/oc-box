@@ -321,9 +321,25 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   recreates resources and never falls through to ordinary sync on refusal.
 - The ordinary quiet-source lease is separate. Its stock 2.4.0/2.4.1 admission
   requires positive pre-start stop evidence, the same immutable ordinary
-  resource, and verified native process/cleanup. Only positive pre-start
-  ineligibility with clean helper exit can keep the earlier standalone route.
-  Never reuse a destination writer or skip checked exports on timestamp matches.
+  resource, and verified native process/cleanup. A missing database keeps the
+  earlier standalone route. Never reuse a destination writer or skip checked
+  exports on timestamp matches.
+- A refusal about what the store holds (`HISTORY_COPY_CATEGORIES`: queued,
+  scheduled or background work, execution claims, a leftover service
+  registration, unrecognized layouts and the like) is answered with a private
+  in-container copy, never by starting a server on the original. The original is
+  opened read-only. Rows a server would act on or send from, stored credentials
+  and linked-folder lists are removed from the copy, which is discarded with the
+  lease. System policy outranks the fence, so it is checked before and while a
+  copy is open. System policy, an unsafe or missing file, identity and version
+  refusals are never turned into a copy. The sealed purge read never uses one.
+  Add a category only after showing that removing state from a copy makes it
+  safe to open.
+- `sync` may omit unfinished replies, running shell commands and running
+  compactions only after it has verified that the workspace's processes were
+  gone (a left-running, unowned container is stopped first) or from a post-stop
+  Reader. Live and exit-time passes on a running service still hold them pending,
+  and purge and backups never omit them.
 - Preserve original client nonzero results and
   interruption/unconfirmed-completion warnings; only raw client exit 0 plus
   complete verified archival, recovery cleanup, and final stop may return 0

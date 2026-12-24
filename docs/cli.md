@@ -994,7 +994,11 @@ claims and stored credentials removed. The same denying policy applies to it, an
 it is deleted afterward. The workspace's own database is only read. `sync` says
 when it does this and why. It needs free space for a copy of the database. If the
 space is missing, or native OpenCode cannot open the copy either, the command
-fails and reports the reason. A missing database keeps the previous ordinary
+fails and reports the reason. Some refusals are not about what the database
+holds and are never answered with a copy: files in the workspace's
+`/etc/opencode` (remove them and sync again), a database file with unsafe
+ownership or permissions, and an OpenCode runtime that does not match the
+workspace. A missing database keeps the previous ordinary
 path. Runtime-guarded workspaces do not use this source. This does not bypass
 ordinary preparation for `sync` without `--persisted`. The separate in-volume
 scratch and bound-overlap paths remain restricted to verified stock 2.4.0 and

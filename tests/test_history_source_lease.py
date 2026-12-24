@@ -4169,6 +4169,8 @@ class CopiedSourceTests(unittest.TestCase):
             "CREATE TABLE kv (key TEXT);"
             "INSERT INTO kv VALUES ('video:queued'),('video-leader'),('push:device:x'),"
             "('workspace.idle:x'),('job.background/x'),('kept:setting');"
+            "CREATE TABLE project (id TEXT, worktree TEXT, sandboxes TEXT);"
+            "INSERT INTO project VALUES ('p','/elsewhere','[\"/elsewhere/sandbox\"]');"
         )
         for table in history_reader._COPY_CLEARED_TABLES:
             rows += f"CREATE TABLE {table} (id TEXT); INSERT INTO {table} VALUES ('x');"
@@ -4190,8 +4192,13 @@ class CopiedSourceTests(unittest.TestCase):
         (blobs / "blob_old").write_bytes(b"attachment")
         os.utime(blobs / "blob_old", (1, 1))
         before = hashlib.sha256(self.database.read_bytes()).hexdigest()
+        stale = self.root.parent / "oc-box-history-left/copy"
+        stale.mkdir(parents=True)
+        (stale / "secret").write_text("left by a killed helper")
 
         data_home = self.copy()
+
+        self.assertFalse(stale.exists())
 
         copy = data_home / "opencode/oc-box-v2.db"
         for table in history_reader._COPY_CLEARED_TABLES:
@@ -4204,6 +4211,7 @@ class CopiedSourceTests(unittest.TestCase):
         self.assertEqual(
             self.rows(copy, "SELECT id FROM session_message"), [("msg_kept",)]
         )
+        self.assertEqual(self.rows(copy, "SELECT sandboxes FROM project"), [("[]",)])
         self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
         copied = data_home / "opencode/blobs/blob_old"
         self.assertEqual(copied.read_bytes(), b"attachment")
@@ -4222,10 +4230,88 @@ class CopiedSourceTests(unittest.TestCase):
         self.root = self.root / "late"
         with self.assertRaisesRegex(history_reader.Refusal, "deadline"):
             self.copy(deadline=time.monotonic() - 1)
+        (self.data / "blobs").mkdir()
+        (self.data / "blobs/blob_link").symlink_to(self.database)
+        self.root = self.root / "linked"
+        with self.assertRaisesRegex(history_reader.Refusal, "blob-state"):
+            self.copy()
+        (self.data / "blobs/blob_link").unlink()
         self.database.write_bytes(b"not a database" * 200)
         self.root = self.root / "damaged"
         with self.assertRaisesRegex(history_reader.Refusal, "database-invalid"):
             self.copy()
+
+
+    def test_system_policy_refuses_a_copy_even_after_an_earlier_refusal(self):
+        source = tempfile.TemporaryDirectory()
+        self.addCleanup(source.cleanup)
+        payload = {
+            "guards": "PINNED_GUARDS",
+            "version": "2.6.7",
+            "home": source.name,
+            "project": "/synthetic/project",
+        }
+
+        def refuse(category):
+            def check(*_args):
+                raise history_reader.Refusal(category)
+
+            return check
+
+        def guards(code, namespace):
+            # The registration check refuses before the store checks ever run.
+            namespace.update(
+                _check_24_host_service=refuse("host-service-state"),
+                _check_system_config=refuse("system-config"),
+                Refusal=history_reader.Refusal,
+            )
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                bridge,
+                "_history_source_payload",
+                return_value=json.dumps(payload).encode() + b"\n",
+            ),
+            patch.object(bridge, "exec", side_effect=guards, create=True),
+            patch.object(bridge, "require_control_pipe", return_value=17),
+            patch.object(bridge.os, "chdir"),
+            patch.object(bridge, "server") as native,
+        ):
+            with self.assertRaisesRegex(bridge.HistorySourceError, "^system-config$"):
+                bridge.history_source_lease("/synthetic/opencode")
+        native.assert_not_called()
+
+    def test_only_store_refusals_may_be_answered_with_a_copy(self):
+        for category in (
+            "system-config",
+            "database-unsafe",
+            "database-missing",
+            "unsupported-version",
+            "identity",
+            "cleanup-failed",
+            "activity",
+        ):
+            self.assertNotIn(category, bridge.HISTORY_COPY_CATEGORIES)
+        self.assertLessEqual(
+            bridge.HISTORY_COPY_CATEGORIES, bridge.HISTORY_SOURCE_ERRORS
+        )
+
+    def test_copy_failure_is_reported_only_when_native_gave_up_by_itself(self):
+        for name, native_exited, published, expected in (
+            ("native exited", True, [], "queued-work"),
+            ("left running", False, [], "cleanup-failed"),
+            ("after publishing", True, [True], "cleanup-failed"),
+        ):
+            error = bridge.HistorySourceError("cleanup-failed")
+            error.native_exited = native_exited
+            with (
+                self.subTest(name=name),
+                self.assertRaises(bridge.HistorySourceError) as raised,
+            ):
+                with bridge._unopenable_copy("queued-work", published):
+                    raise error
+            self.assertEqual(raised.exception.category, expected)
 
 
 class GuardedPurgeSourceTests(unittest.TestCase):
@@ -4242,12 +4328,9 @@ class GuardedPurgeSourceTests(unittest.TestCase):
         }
         seen = []
 
-        class Stop(Exception):
-            pass
-
         def guard(*args, **kwargs):
             seen.append((kwargs.get("project"), kwargs.get("config_project")))
-            raise Stop
+            raise bridge.HistorySourceError("system-config")
 
         def guards(code, namespace):
             namespace.update(
@@ -4269,7 +4352,7 @@ class GuardedPurgeSourceTests(unittest.TestCase):
             patch.object(bridge.signal, "signal"),
             patch.object(bridge.signal, "setitimer"),
         ):
-            with self.assertRaises(Stop):
+            with self.assertRaisesRegex(bridge.HistorySourceError, "^system-config$"):
                 bridge.history_source_lease(binary)
         self.assertEqual(
             seen, [("/synthetic/project", DATA["home"] + "/.config/opencode")]
