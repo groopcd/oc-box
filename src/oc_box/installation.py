@@ -139,6 +139,8 @@ CORE_RUNTIME_FILES = (
     "history_sync_status.mjs",
     "features_sidebar_tui.tsx",
     "features_sidebar_state.mjs",
+    "factory_tui.tsx",
+    "factory_tui_rules.mjs",
     "file_preview.py",
     "file_preview_io.py",
     "file_preview_tui.tsx",

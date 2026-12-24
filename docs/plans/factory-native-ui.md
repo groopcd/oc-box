@@ -2,10 +2,11 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 24 December 2026: phase 1 (design and prototype) and phase 2 (host
-channel) are done, and phase 2 **passed on a real host**. Phase 3 has not
-started. The branch has `devel` `78ddd31` merged. Nothing here is released. The
-channel is off by default, and the prototype screens still use fake data.
+Status, 24 December 2026: phase 1 (design and prototype), phase 2 (host channel,
+**passed on a real host**) and phase 3 (read screens on real data) are done. The
+branch has `devel` `78ddd31` merged. Nothing here is released. The channel is
+off by default; with it on, `/factory` shows screens that only read, and every
+change is still made in the line menu.
 
 ## Decided
 
@@ -47,11 +48,33 @@ Its scenario passed on OpenCode 2.6.7 and 2.6.6, at 80x24 and 160x50.
 
 ## Screens
 
+### Built: reading (phase 3)
+
+`factory_tui.tsx` draws; everything that needs no OpenCode is in
+`factory_tui_rules.mjs`. `/factory` asks the channel for the run list. Only an
+orchestrator that answers within 1.5 s gets the screens. Without the channel,
+with no coordinator or an older one, or where the plugin API cannot carry or
+load them, it opens the line menu as before. With the channel variable unset the
+screens are not even loaded.
+
+| Screen | Keys |
+| --- | --- |
+| Runs, grouped as in the menu | `↑↓`, `enter`, `o` models and variants |
+| Run: stages, agents, waiting questions, result summary | `p` plan, `r` results, `d` changes, `w` waiting, `t` transcript, `o` check output, `n` notes |
+| Reader for any of those, loaded page by page | `↑↓`, `space`, `b`, `home`, `end`; `r` reads it anew after it changed |
+
+`m` opens the line menu from any of them; `esc` goes back. Starting, answering,
+approving, stopping and applying are only in the menu until phase 4. The reader
+counts what was on screen as the rules below say; nothing depends on the count
+yet.
+
+### Planned: actions
+
 `runs` (grouped as today) → `run` (stages, agents with their latest line,
 pending question, result summary) → a reader for the plan, a permission request
 or the result and diff. `new goal` → model → variant → permissions → a "Start
-this run?" reader. Transcripts, check output, message, stop, pause and resume
-are not in the prototype; they use the same list and reader.
+this run?" reader. Message, stop, pause and resume are not in the prototype;
+they use the same list and reader.
 
 ## Screen safety rules
 
@@ -73,15 +96,17 @@ guard against a hostile process in the container (see Security).
    typed `yes`. A pasted character triggers no key.
 6. Chrome lines are one row and truncated, so they never push text out of view.
 
-The prototype implements these except paged replies and `hidden` requests. For
+The read screens implement rules 1, 3, 4 and 6; 2 and 5 concern actions. The
+prototype implements all of them except paged replies and `hidden` requests. For
 apply it still asks for the whole diff; phase 5 changes that to decision 2. Its
 capture scenario asserts them: an approval key pressed early does nothing, a
 jump to the end stays locked, a resize locks again, a plan revised while open
 locks, a pasted key answers nothing, and Enter alone neither discards nor
 applies.
 
-Known gap: an OpenCode toast can cover rows while they count; the plugin cannot
-detect one.
+A toast can cover rows, and a plugin cannot see one. oc-box's own resource
+warning records how long it is up, and no row counts in that time. Known gap:
+toasts from OpenCode or another plugin.
 
 ## The channel
 
@@ -246,7 +271,7 @@ Effort is size of new code.
 | Phase | Milestone | Files | Effort | Done when |
 | --- | --- | --- | --- | --- |
 | 2 Channel (**done**) | A request reaches the coordinator and returns | `factory_ui_gateway.py`, `factory_ui_channel.py`, `factory_ui_relay.py`; hooks in `workspace_service.py`, `oc_box.py` | M | Hostile-input tests; live round trip; a real oc-box workspace on a host |
-| 3 Read screens | Run list, run, transcript, plan, diff, models on real data | new `factory_tui.tsx`, `factory_tui_rules.mjs`; `ui_state.py` packaging, `ui_state_tui.js` | M, ~700 | Node tests; captures on 2.6.6 and 2.6.7 |
+| 3 Read screens (**done**) | Run list, run, transcript, plan, diff, models on real data | new `factory_tui.tsx`, `factory_tui_rules.mjs`; `ui_state.py` packaging, `ui_state_tui.js` | M, ~700 | Node tests; captures on 2.6.6 and 2.6.7 |
 | 4 Actions | New goal with a model **per role**, agent count, plan-first or start at once; approve, answer, message, stop, pause, discard, delete and clear finished | as above | M, ~450 | Every screen rule has a test; a full run driven from the TUI with fake models |
 | 5 Apply | Host confirmation (decision 2) | new host module from the line menu's paging and apply code; hook in `terminal_ui.py` | S–M, ~250 | PTY tests: typed-ahead, pasted, forged and repeated requests apply nothing |
 | 6 Release and removal | Audit, host checks, docs, channel on by default, line menu removed | `docs/cli.md`, invariants, tests | M | Security audit; rootless Podman acceptance in a VM; you decide to merge |
@@ -349,11 +374,17 @@ runs that check, so the run forced the path releases 2.6.1–2.6.6 take.
 
 ```bash
 uv run --no-project --with-editable . --with cryptography python -B -m unittest \
-  tests.test_factory_ui_channel tests.test_factory_terminal_launch
+  tests.test_factory_ui_channel tests.test_factory_terminal_launch \
+  tests.test_factory_screens
+uv run --no-project --with-editable . --with cryptography --with pyte --with pillow \
+  python3 -B tests/smoke_factory_screens.py --captures /tmp/factory-screens
 node --test tools/prototypes/factory_native/rules.test.mjs
 uv run --no-project --with pyte --with pillow python3 -B \
   tools/prototypes/factory_native/capture.py /tmp/factory-captures
 ```
 
-The captures need DejaVu Sans Mono. `OPENCODE_BIN` selects another OpenCode
-binary. OpenCode gets a private HOME and XDG folders and `--standalone`.
+`smoke_factory_screens.py` runs inside a workspace container: real coordinator,
+engine, sandboxed agents, gateway and relay, a fake model, and a stock TUI whose
+OpenCode `--opencode` selects. The PNG captures need DejaVu Sans Mono.
+`OPENCODE_BIN` selects another OpenCode for the prototype. OpenCode always gets
+a private HOME and XDG folders and `--standalone`.

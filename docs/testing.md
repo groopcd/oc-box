@@ -800,6 +800,8 @@ uv run --no-project --with-editable . --with cryptography \
 python3 -B tests/smoke_factory_sandbox.py --opencode /opt/oc-box/runtime/bin/opencode
 python3 -B tests/smoke_factory_copilot.py --opencode /opt/oc-box/runtime/bin/opencode
 python3 -B tests/smoke_factory_orch.py
+uv run --no-project --with-editable . --with cryptography --with pyte \
+  python3 -B tests/smoke_factory_screens.py
 uv run --no-project --with-editable . --with cryptography \
   python -B tests/smoke_factory_orch_copilot.py
 uv run --no-project --with playwright python -B tests/smoke_web_studio_orch_browser.py \

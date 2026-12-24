@@ -94,6 +94,8 @@ oc_box = [
   "history_sync_status.mjs",
   "features_sidebar_tui.tsx",
   "features_sidebar_state.mjs",
+  "factory_tui.tsx",
+  "factory_tui_rules.mjs",
   "file_preview_tui.tsx",
   "activity_timeline_tui.tsx",
   "activity_timeline_events.mjs",

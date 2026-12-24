@@ -7,7 +7,7 @@ export default Plugin.define({
   id: "oc-box.ui-state.tui",
   setup(context) {
     const stopReporter = setupReporter(context)
-    setupFactoryCommand(context)
+    const stopFactory = setupFactoryCommand(context)
     const runtimeState = {}
     const runtimeListeners = new Set()
     const setRuntime = (key, value) => {
@@ -61,7 +61,8 @@ export default Plugin.define({
       )
       : undefined
     if (!process.env.OC_BOX_FILE_PREVIEW_ROOTS) {
-      return stopActivity || stopInline || stopPressure || stopHistorySync || stopFeaturesSidebar ? async () => {
+      return stopActivity || stopInline || stopPressure || stopHistorySync || stopFeaturesSidebar || stopFactory ? async () => {
+        stopFactory?.()
         stopActivity?.()
         stopInline?.()
         stopPressure?.()
@@ -95,6 +96,7 @@ export default Plugin.define({
     })
     return async () => {
       stopped = true
+      stopFactory?.()
       stopPreview?.()
       stopActivity?.()
       stopInline?.()
@@ -131,6 +133,20 @@ function setupFactoryCommand(context) {
     }
   }
 
+  const openMenu = (id) => { process.stdout.write(`\x1b]778;oc-box-factory:v1:open:${id}\x07`) }
+  // The host names a channel only when the screens inside OpenCode are on. With
+  // none, or where they cannot load or reach Factory, /factory opens the menu.
+  const channel = process.env.OC_BOX_FACTORY_UI
+  let screens
+  let stopped = false
+  if (/^[0-9a-f]{32}$/.test(channel ?? "")) {
+    void import("./factory_tui.tsx").then(({ install }) => {
+      if (!stopped) screens = install(context, { name: channel, openMenu })
+    }).catch(() => {
+      // An OpenCode release that cannot load them keeps the menu.
+    })
+  }
+
   try {
     // OpenCode disposes the layer when the plugin is unloaded or reloaded.
     context.keymap.layer(() => ({
@@ -144,12 +160,23 @@ function setupFactoryCommand(context) {
         enabled: () => selectedSession() !== undefined,
         run: () => {
           const id = selectedSession()
-          if (id !== undefined) process.stdout.write(`\x1b]778;oc-box-factory:v1:open:${id}\x07`)
+          if (id === undefined) return
+          if (!screens) return openMenu(id)
+          return screens.open(id).then(
+            (shown) => { if (!shown) openMenu(id) },
+            () => { openMenu(id) },
+          )
         },
       }],
     }))
   } catch {
     // An incompatible command API must not disable the other add-ons.
+  }
+  if (channel !== undefined) {
+    return () => {
+      stopped = true
+      screens?.close()
+    }
   }
 }
 
