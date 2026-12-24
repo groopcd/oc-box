@@ -2344,7 +2344,7 @@ def run_browser_smoke(
                     expect(factory).not_to_be_checked()
                     expect(file_open).to_have_value(value)
                 expect(settings).to_contain_text(
-                    "such as --privileged, --pid=host, a control socket"
+                    "A deliberately hostile container can give a false answer"
                 )
 
                 # Eager + creates a real new ses... session immediately and switches to it;

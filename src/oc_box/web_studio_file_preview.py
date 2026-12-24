@@ -149,11 +149,16 @@ _TEXT_BASENAMES = frozenset(
 )
 
 _CUSTOM_ARGS_CAUTION = (
-    "Caution: this workspace was created with --podman-arg. oc-box only checks that no "
-    "mounted folder exposes the folder it stages this file in. Other arguments or "
-    "mounts, such as --privileged, --pid=host, a control socket or a desktop settings "
-    "folder, can still let a program in the workspace change what your desktop opens. "
-    "To turn this off, use Settings, Open on host with --podman-arg."
+    "Caution: this workspace was created with --podman-arg. A hostile container can "
+    "hide a mount from oc-box unless the strict mount check is on, and access such "
+    "as --privileged or --pid=host is not checked, so a program could change what "
+    "your desktop opens. Both switches are in Settings."
+)
+_CUSTOM_ARGS_STRICT_CAUTION = (
+    "Caution: this workspace was created with --podman-arg. Only mounts are checked, "
+    "so access such as --privileged, --pid=host, a control socket or a desktop "
+    "settings folder could still let a program change what your desktop opens. To "
+    "turn this off, use Settings, Open on host with --podman-arg."
 )
 
 _SENSITIVE_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".kube"})
@@ -434,6 +439,27 @@ def custom_args_allowed(owner):
     return started and custom_args_choice(owner)
 
 
+def strict_choice(owner):
+    """Whether the strict mount check is saved; an unreadable choice counts as yes."""
+    try:
+        saved = workspace_preferences.read(owner.owner.path, owner.data["id"])
+        return (
+            saved.get(
+                "host_file_open_strict",
+                workspace_preferences.DEFAULT_HOST_FILE_OPEN_STRICT,
+            )
+            is not False
+        )
+    except Exception:
+        return True
+
+
+def strict_required(owner):
+    # Turning it on applies at once; turning it off waits for the next Studio start.
+    started = getattr(owner, "host_open_strict_at_start", True) is not False
+    return started or strict_choice(owner)
+
+
 def _unavailable(reason):
     """A plain sentence for a fixed host-opener readiness code."""
     if reason == "desktop-session-unavailable":
@@ -584,9 +610,13 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
     host_enabled = _host_open_enabled(owner)
     blocked = host_open_blocker(owner) if host_enabled else ""
     host_enabled = host_enabled and not blocked
-    caution = (
-        _CUSTOM_ARGS_CAUTION if host_enabled and owner.data.get("podman_args") else ""
-    )
+    caution = ""
+    if host_enabled and owner.data.get("podman_args"):
+        caution = (
+            _CUSTOM_ARGS_STRICT_CAUTION
+            if strict_required(owner)
+            else _CUSTOM_ARGS_CAUTION
+        )
 
     def with_note(reply):
         # A blocker explains a missing button; a caution accompanies a shown one.
@@ -755,6 +785,7 @@ def _dispatch_host_open(
             "runtime-staging-overlaps-mount": "a container mounts the folder oc-box uses to stage files",
             "container-mount-exposes-staging": "a running container has the folder oc-box stages files in mounted",
             "overlay-upper-unverified": "an overlay upperdir used by a container cannot be checked",
+            "mount-could-be-redirected": "strict mount check: a container mounts a folder from inside a folder a container can write",
         }.get(reason)
         return {
             "ok": False,

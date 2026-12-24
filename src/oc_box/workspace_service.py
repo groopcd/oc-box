@@ -1044,16 +1044,28 @@ def _device_engine_scope(data, container, environment):
         _DEVICE_LEASE.reset(token)
 
 
+def _saved_choices(box, data):
+    """The workspace's saved preferences, or None when they cannot be read."""
+    try:
+        path = box.state_root() / "workspaces" / data["id"] / "workspace.json"
+        return box.workspace_ui_preferences(path, data)
+    except Exception:
+        return None
+
+
 def _custom_args_open_allowed(box, data):
     """Whether this --podman-arg workspace still allows host file opening."""
     if not data.get("podman_args"):
         return False
-    try:
-        path = box.state_root() / "workspaces" / data["id"] / "workspace.json"
-        saved = box.workspace_ui_preferences(path, data)
-    except Exception:
-        return False
-    return saved.get("host_file_open_podman_args", True) is True
+    saved = _saved_choices(box, data)
+    return (
+        saved is not None and saved.get("host_file_open_podman_args", True) is True
+    )
+
+
+def _strict_mounts_required(box, data):
+    saved = _saved_choices(box, data)
+    return saved is None or saved.get("host_file_open_strict", False) is not False
 
 
 def client_command(
@@ -1243,6 +1255,7 @@ def client_command(
                 preview.report_unavailable(reason)
             engine_options = {"engine_env": pinned} if pinned is not None else {}
             custom_args = _custom_args_open_allowed(box, data)
+            strict = _strict_mounts_required(box, data)
             verified = (
                 preview.client_binding(
                     box, data, connection, custom_args=custom_args, **engine_options
@@ -1266,6 +1279,7 @@ def client_command(
                         container,
                         refusals=refusals,
                         custom_args=custom_args,
+                        strict=strict,
                         **engine_options,
                     )
                     reason = (
@@ -1289,6 +1303,8 @@ def client_command(
                                 "custom-args-off", reason="custom-args-off"
                             )
                         refusals = []
+                        # Turning strictness on applies to this client at once.
+                        required = strict or _strict_mounts_required(box, data)
                         with (
                             safeguard.reviewed_engine_scope(reviewed)
                             if reviewed is not None
@@ -1300,6 +1316,7 @@ def client_command(
                                 container,
                                 refusals=refusals,
                                 custom_args=custom_args,
+                                strict=required,
                                 **engine_options,
                             )
                         if sources is None:
@@ -1311,6 +1328,7 @@ def client_command(
                                 in (
                                     "container-mount-exposes-staging",
                                     "overlay-upper-unverified",
+                                    "mount-could-be-redirected",
                                 )
                                 else "mount-recheck-unverified",
                             )
@@ -1322,9 +1340,16 @@ def client_command(
                     preview.report_unavailable(reason)
                 elif custom_args:
                     startup_output.line(
-                        "oc-box: Caution: this workspace uses --podman-arg. Host opening only "
-                        "checks mounts, so a program in it may still change what your desktop "
-                        "opens. Turn off: oc-box preferences --host-file-open-podman-args off",
+                        "oc-box: Caution: this workspace uses --podman-arg. "
+                        + (
+                            "Only mounts are checked, so a program in it may still "
+                            "change what your desktop opens."
+                            if strict
+                            else "A hostile program in a container could change what "
+                            "your desktop opens. Stricter: oc-box preferences "
+                            "--host-file-open-strict on."
+                        )
+                        + " Turn off: oc-box preferences --host-file-open-podman-args off",
                         flush=True,
                     )
         if features_sidebar is not None:

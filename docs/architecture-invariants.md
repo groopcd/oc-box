@@ -990,6 +990,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   reported as text, so also refuse a chosen `upperdir` (not Podman's managed one)
   that a container can redirect. Do not judge the mount table's overlay entries
   for that: a mounted home folder brings Podman's own overlays with it.
+  The mount table is the container's own view and can be narrowed, so
+  `host_file_open_strict` (off by default) also refuses any source of a running
+  container that a container could redirect. Restrictive choices apply to a live
+  client at once; permissive ones wait for its next start.
   Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.

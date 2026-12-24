@@ -38,6 +38,7 @@ DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR = True
 DEFAULT_FEATURES_SIDEBAR = True
 DEFAULT_FACTORY = True
 DEFAULT_HOST_FILE_OPEN_PODMAN_ARGS = True
+DEFAULT_HOST_FILE_OPEN_STRICT = False
 DEFAULT_STARTUP_LOGO = "graphics"
 STARTUP_LOGOS = ("ascii", "graphics")
 WEB_THEMES = ("navy", "slate", "contrast")
@@ -75,11 +76,18 @@ INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
 INVALID_FEATURES_SIDEBAR = "Features sidebar preference must be a boolean."
 INVALID_FACTORY = "Factory menu preference must be a boolean."
 PODMAN_ARGS_OPEN_WARNING = (
-    "Affects only workspaces created with --podman-arg. oc-box only checks that no "
-    "mounted folder exposes the folder it stages files in. Other arguments or mounts, "
-    "such as --privileged, --pid=host, a control socket or a desktop settings folder, "
-    "can still let a program in such a workspace change what your desktop opens. Turn "
-    "this off for the strict behaviour."
+    "Affects only workspaces created with --podman-arg. oc-box checks container "
+    "mounts, but a deliberately hostile container can hide one unless the strict "
+    "mount check is on, and other access such as --privileged, --pid=host, a control "
+    "socket or a desktop settings folder is not checked. A program in such a "
+    "workspace could then change what your desktop opens. Turn this off to refuse "
+    "these workspaces."
+)
+STRICT_OPEN_WARNING = (
+    "Off: oc-box asks each running container what it has mounted. A deliberately "
+    "hostile container can give a false answer and then change what your desktop "
+    "opens. On: oc-box also refuses while any container mounts a folder from inside "
+    "a folder a container can write, for example database data kept inside a project."
 )
 INVALID_ADDON = "A known add-on and a boolean setting are required."
 INVALID_STARTUP_LOGO = "Startup logo preference must be ascii or graphics."
@@ -194,6 +202,16 @@ PREFERENCES = (
         note=PODMAN_ARGS_OPEN_WARNING,
         warning=PODMAN_ARGS_OPEN_WARNING,
         applies=lambda data: bool(data.get("podman_args")),
+    ),
+    Preference(
+        "host_file_open_strict",
+        "Strict host-open mount check",
+        DEFAULT_HOST_FILE_OPEN_STRICT,
+        help="save whether host file opening also refuses while any container has a mount that a container could have redirected (default: off)",
+        invalid="Strict host-open mount check preference must be a boolean.",
+        control_label="Strict mount check for host opening",
+        note=STRICT_OPEN_WARNING,
+        warning=STRICT_OPEN_WARNING,
     ),
     Preference(
         "image_preview",

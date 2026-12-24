@@ -2,8 +2,10 @@
 
 import json
 import os
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -491,6 +493,84 @@ class PreviewAdmissionTests(unittest.TestCase):
                     (sources is None, refusals), (bool(expected), expected)
                 )
 
+    def test_strict_check_refuses_any_mount_a_container_could_redirect(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            project = root / "project"
+            outside = root / "outside"
+            volume = root / "volume"
+            for folder in (project / "cache", outside / "data", volume):
+                folder.mkdir(parents=True)
+            (root / "link-into-project").symlink_to(project / "cache")
+            # A link a container can rewrite, reached through a harmless name.
+            (project / "cache" / "hop").symlink_to(outside / "data")
+            data = {**self.data, "project": str(project)}
+            own = [
+                {**self.info["Mounts"][0], "Source": str(project), "RW": True},
+                {**self.info["Mounts"][1], "Source": str(volume)},
+            ]
+            merge = "/synthetic/storage/overlay/1/merge"
+            other = "e" * 64
+            ids = self.container_id + "\n" + other + "\n"
+            running = {"Status": "running", "Running": True, "Pid": 7}
+            stopped = {"Status": "exited", "Running": False, "Paused": False}
+            for source, lower, state, refused in (
+                (outside / "data", None, running, False),
+                (project, None, running, False),
+                (project / "cache", None, running, True),
+                (root / "link-into-project", None, running, True),
+                (project / "cache" / "hop", None, running, True),
+                (project / "cache", None, stopped, False),
+                (outside / "data", project / "cache", running, True),
+                (outside / "data", outside / "data", running, False),
+            ):
+                binds = (
+                    [f"{merge}:/o:lowerdir={lower},upperdir={merge[:-5]}upper"]
+                    if lower
+                    else []
+                )
+                entries = [
+                    {**self.info, "Mounts": own},
+                    {
+                        "Id": other,
+                        "State": state,
+                        "HostConfig": {"Binds": binds},
+                        "Mounts": [{"Type": "bind", "Source": str(source)}],
+                    },
+                ]
+                for strict in (False, True):
+                    replies = (
+                        ids,
+                        json.dumps(entries),
+                        json.dumps([{**self.volume, "Mountpoint": str(volume)}]),
+                        ids,
+                    )
+                    with (
+                        self.subTest(source=source.name, lower=lower, strict=strict),
+                        patch.object(box, "workspace_paths", return_value=[]),
+                        patch.object(
+                            box,
+                            "podman",
+                            side_effect=[
+                                SimpleNamespace(returncode=0, stdout=reply)
+                                for reply in replies
+                            ],
+                        ),
+                    ):
+                        refusals = []
+                        sources = file_preview.host_export_mounts(
+                            box,
+                            data,
+                            self.container_id,
+                            refusals=refusals,
+                            strict=strict,
+                        )
+                        expected = (
+                            ["mount-could-be-redirected"] if strict and refused else []
+                        )
+                        self.assertEqual(refusals, expected)
+                        self.assertEqual(sources is None, bool(expected))
+
     def test_refuses_unowned_or_bind_backed_volume_before_stat(self):
         for field, value in (
             ("Driver", "external"),
@@ -587,7 +667,7 @@ class PreviewAdmissionTests(unittest.TestCase):
     def test_reports_desktop_and_engine_refusals_without_swallowing_native_tui(self):
         verified = (self.container_id, {"roots": [self.project, self.data["home"]]})
 
-        def missing_inventory(*_args, refusals, custom_args):
+        def missing_inventory(*_args, refusals, **_options):
             refusals.append("container-mount-layout-unsupported")
 
         for desktop_reason, expected in (
@@ -643,6 +723,15 @@ class PreviewAdmissionTests(unittest.TestCase):
             self.assertIn("uses --podman-arg", notice.call_args.args[0])
             command.preview_host_open("txt", b"synthetic")
             opened.assert_called_once()
+            self.assertFalse(inventory.call_args.kwargs["strict"])
+            self.assertIn("--host-file-open-strict", notice.call_args.args[0])
+
+            # Turning strictness on reaches this already-running client.
+            choice["host_file_open_strict"] = True
+            command.preview_host_open("txt", b"synthetic")
+            self.assertTrue(inventory.call_args.kwargs["strict"])
+            opened.reset_mock()
+            opened("txt")
 
             choice["host_file_open_podman_args"] = False
             with self.assertRaises(file_preview_host.PreviewError) as refused:

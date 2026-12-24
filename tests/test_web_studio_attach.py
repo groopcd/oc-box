@@ -304,6 +304,36 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             self.assertFalse(reply["hostOpenAllowed"])
             self.assertNotIn("hostOpenNote", reply)
 
+    def test_strict_mount_check_on_applies_at_once_and_off_waits_for_restart(self):
+        def save(strict):
+            workspace_preferences.set_preferences(
+                self.path, self.data["id"], host_file_open_strict=strict
+            )
+
+        def inventory(owner):
+            with (
+                patch.object(
+                    file_preview, "client_binding", return_value=(self.cid, {})
+                ),
+                patch.object(
+                    file_preview, "host_export_mounts", return_value=("/synthetic",)
+                ) as exports,
+            ):
+                owner.host_mount_sources()
+            return exports.call_args.kwargs["strict"]
+
+        owner = self._make_owner()
+        self.assertFalse(inventory(owner))
+        save(True)
+        self.assertTrue(inventory(owner))
+        owner = self._make_owner()
+        save(False)
+        self.assertTrue(inventory(owner))
+        self.assertFalse(inventory(self._make_owner()))
+        # An unreadable choice must not weaken the check.
+        self.path.with_name(workspace_preferences.FILE_NAME).write_text("{}")
+        self.assertTrue(web_studio_file_preview.strict_choice(owner))
+
     def test_owner_pins_identity_and_tracks_control_socket_liveness(self):
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.addCleanup(left.close)

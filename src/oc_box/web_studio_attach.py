@@ -526,6 +526,7 @@ class AttachedStudioOwner:
         self.host_open_custom_args_at_start = (
             web_studio_file_preview.custom_args_choice(self)
         )
+        self.host_open_strict_at_start = web_studio_file_preview.strict_choice(self)
 
     @property
     def identity(self):
@@ -2595,6 +2596,7 @@ class AttachedStudioOwner:
         container = self.identity.container_id
         verify()
         custom_args = web_studio_file_preview.custom_args_allowed(self)
+        strict = web_studio_file_preview.strict_required(self)
         with history_recovery.budget(self._read_timeout(deadline, 10)):
             # The same checks as the terminal opener: verified project and home
             # mounts, then every host path mounted into any local container.
@@ -2616,9 +2618,14 @@ class AttachedStudioOwner:
                 refusals=refusals,
                 engine_env=self._engine_env,
                 custom_args=custom_args,
+                strict=strict,
             )
         verify()
-        for reason in ("container-mount-exposes-staging", "overlay-upper-unverified"):
+        for reason in (
+            "container-mount-exposes-staging",
+            "overlay-upper-unverified",
+            "mount-could-be-redirected",
+        ):
             if reason in refusals:
                 raise file_preview_host.PreviewError(
                     "A container mount is unsafe.", reason=reason

@@ -20,7 +20,7 @@ oc-box factory ACTION [--project PATH | --workspace ID] [ACTION-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box purge --workspace ID --discard-guarded
 oc-box purge --cleanup
@@ -662,6 +662,7 @@ oc-box preferences --project ~/devel/demo --host-clipboard-symlinks off
 oc-box preferences --project ~/devel/demo --host-clipboard off
 oc-box preferences --project ~/devel/demo --host-file-open on
 oc-box preferences --project ~/devel/demo --host-file-open-podman-args off
+oc-box preferences --project ~/devel/demo --host-file-open-strict on
 oc-box preferences --project ~/devel/demo --image-preview on
 oc-box preferences --project ~/devel/demo --live-history-sync off
 oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
@@ -692,18 +693,22 @@ opening there, with a caution. For the strict behaviour, save
 Turning it back on applies the next time the client or `oc-box web` starts.
 
 **What is checked before every host open.** A staged copy must not be reachable
-from any container. oc-box checks the configured mounts and also reads what each
+from any container. oc-box checks the configured mounts and also asks what each
 running container really has mounted, so a mount that was redirected after a
-restart is still found. Opening is refused if the staging folder is mounted, or
-if a container was given its own overlay `upperdir` inside a folder a container
-can write, which cannot be checked. Access granted
-other than by a mount, such as `--privileged`, `--pid=host`, a control socket or
-a desktop settings folder, can still let a program in such a workspace change
-what your desktop opens.
+restart is found. Opening is refused if the staging folder is mounted, or if a
+container was given its own overlay `upperdir` inside a folder a container can
+write. Access granted other than by a mount, such as `--privileged`,
+`--pid=host`, a control socket or a desktop settings folder, can still let a
+program in a workspace change what your desktop opens.
 
-When host file opening is enabled but cannot work, for example without a desktop
-session where `oc-box web` runs, the file preview says why instead of offering
-the button.
+**The strict mount check** (`--host-file-open-strict on`, off by default). What a
+running container reports is its own view, and a deliberately hostile container
+can narrow it (for example with `chroot`) to hide a redirected mount. With the
+strict check, oc-box also refuses while any running container mounts a folder
+from inside a folder that a container can write, such as database data kept in a
+project or a project subfolder mounted a second time. Turning it on applies to a
+running client at once; turning it off applies the next time the client or
+`oc-box web` starts.
 
 `--project` and `--workspace` are mutually exclusive. With no change option this
 is read-only. The independent settings accept `on`/`off` except `--startup-logo`:
@@ -715,6 +720,7 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--host-clipboard-symlinks` | `on`: follow ordinary links for clipboard file imports |
 | `--host-file-open` | Follow the verified installation policy for host file opening |
 | `--host-file-open-podman-args` | `on`: offer host file opening in workspaces created with `--podman-arg` |
+| `--host-file-open-strict` | `off`: do not refuse mounts only because a container could have redirected them |
 | `--image-preview` | `off`: no launcher image-preview override; keep native settings |
 | `--live-history-sync` | `on`: run paced background history sync during owning V2 launches |
 | `--live-history-sync-sidebar` | `on`: show live history sync status in the right sidebar when live sync is enabled |
@@ -4788,6 +4794,13 @@ terminal offer host file opening in a workspace created with `--podman-arg`,
 when host file opening is enabled for it. The default is `on`. oc-box cannot fully check what
 custom Podman arguments give a workspace, so `off` keeps the strict behaviour.
 See [preferences](#preferences) for the risk and when a change takes effect.
+
+### --host-file-open-strict
+
+With `on|off` under [`preferences`](#preferences): whether host file opening also
+refuses while any container has a mount that a container could have redirected.
+The default is `off`. See [preferences](#preferences) for what this protects
+against and what it refuses.
 
 ### Experimental Ctrl-click host file opening
 

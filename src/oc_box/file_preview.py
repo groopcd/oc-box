@@ -309,8 +309,8 @@ def _changeable_from_a_container(path, writable):
     return False
 
 
-def _chosen_upper_folders(item):
-    """Overlay upper folders that a container's options name themselves.
+def _chosen_overlay_folders(item, kind):
+    """``upperdir`` or ``lowerdir`` folders that a container's options name.
 
     Podman keeps its own upper folder beside the mount source; anything else was
     chosen by whoever created the container. It matches the option by prefix.
@@ -323,14 +323,26 @@ def _chosen_upper_folders(item):
         managed = os.path.join(os.path.dirname(fields[0]), "upper")
         for option in fields[-1].split(","):
             name, separator, folder = option.partition("=")
-            if separator and name.startswith("upperdir") and folder != managed:
+            if separator and name.startswith(kind) and folder != managed:
                 yield folder
 
 
 def host_export_mounts(
-    box, data, container, *, refusals=None, engine_env=None, custom_args=False
+    box,
+    data,
+    container,
+    *,
+    refusals=None,
+    engine_env=None,
+    custom_args=False,
+    strict=False,
 ):
-    """Inspect the active local engine for host mounts that could see the spool."""
+    """Inspect the active local engine for host mounts that could see the spool.
+
+    A running container's mount table is read from inside its view, which a
+    hostile container can narrow. ``strict`` therefore also refuses any mount a
+    container could have redirected, whatever the container reports.
+    """
     custom = custom_args and bool(data.get("podman_args"))
 
     def refuse(reason):
@@ -381,6 +393,7 @@ def host_export_mounts(
         writable = set()
         running = []
         uppers = []
+        in_use = []
         phase = "workspace-registry-unverified"
         registry = box.workspace_paths()
         if len(registry) > 512:
@@ -418,7 +431,8 @@ def host_export_mounts(
             )
             if not inactive:
                 running.append(state.get("Pid") if isinstance(state, dict) else None)
-                uppers.extend(_chosen_upper_folders(item))
+                uppers.extend(_chosen_overlay_folders(item, "upperdir"))
+                in_use.extend(_chosen_overlay_folders(item, "lowerdir"))
             mounts = item.get("Mounts")
             if not isinstance(mounts, list):
                 return refuse(phase)
@@ -438,6 +452,8 @@ def host_export_mounts(
                     if volumes.setdefault(name, source) != source:
                         return refuse(phase)
                 (inactive_sources if inactive else sources).add(source)
+                if not inactive:
+                    in_use.append(source)
                 if mount.get("RW") is not False:
                     writable.add(source)
         if remaining or len(sources | inactive_sources) > 512 or len(volumes) > 128:
@@ -456,6 +472,10 @@ def host_export_mounts(
             for path in uppers
         ):
             return refuse("overlay-upper-unverified")
+        if strict and any(
+            _changeable_from_a_container(path, writable) for path in in_use
+        ):
+            return refuse("mount-could-be-redirected")
         if volumes:
             phase = "volume-inspect-unverified"
             result = query("volume", "inspect", *sorted(volumes))

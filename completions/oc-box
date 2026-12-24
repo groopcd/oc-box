@@ -76,7 +76,7 @@ _oc_box()
                 --path)
                     [[ $command == factory && $action == propose-edit ]] && skip=1
                     continue ;;
-                --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--host-file-open-podman-args|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--factory|--startup-logo)
+                --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--host-file-open-podman-args|--host-file-open-strict|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--factory|--startup-logo)
                     [[ $command == preferences ]] && skip=1
                     continue ;;
                 --status) command=status; continue ;;
@@ -131,7 +131,7 @@ _oc_box()
                             _oc_box_words 'all debug info warn error'; return 0 ;;
                     esac
                 fi ;;
-            --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--host-file-open-podman-args|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--factory)
+            --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--host-file-open-podman-args|--host-file-open-strict|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--factory)
                 if [[ $command == preferences ]]; then
                     _oc_box_words 'on off'; return 0
                 fi ;;
@@ -209,7 +209,7 @@ _oc_box()
         logs) options="$help $selectors --level --verbose --limit -f --follow --tail --details --json --table --journald --log-dir --path" ;;
         purge) options="$help $selectors --delete-sessions --all -y --yes --discard-guarded --cleanup" ;;
         credentials) options="$help $selectors --credential-mode --env-secret --vault-secret --clear-credentials" ;;
-        preferences) options="$help $selectors --factory --host-drop --host-clipboard --host-clipboard-symlinks --host-file-open --host-file-open-podman-args --image-preview --live-history-sync --live-history-sync-sidebar --features-sidebar --startup-logo --json --table" ;;
+        preferences) options="$help $selectors --factory --host-drop --host-clipboard --host-clipboard-symlinks --host-file-open --host-file-open-podman-args --host-file-open-strict --image-preview --live-history-sync --live-history-sync-sidebar --features-sidebar --startup-logo --json --table" ;;
         upgrade) options="$help --check --force --rollback --prune --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update" ;;
         doctor) options="$help --json --table --feature" ;;
         backup) options="$help $selectors --output --portable --host --opencode-auth-export --recipient --min-passphrase-length" ;;
