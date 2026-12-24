@@ -414,7 +414,6 @@ class NativeReview:
             attempted = True
             options = {
                 "env": command.environment,
-                **getattr(command, "engine_spawn_options", {}),
             }
             if output_limit is None:
                 reply = subprocess.run(

@@ -672,22 +672,14 @@ ineligible.  Containers changed outside oc-box (for example with ‘podman
 update --ulimit’) are not supported migration sources; those changes are
 not always detectable.
 
-For an eligible stopped stable OpenCode 2.x workspace that positively
-lacks a container init, a foreground owning ‘oc-box start’ can also
-offer preparation for Web Studio.  The single ‘Convert now? [y/N]’
-review identifies the existing container, explains what is retained, and
-approves the same safeguard's snapshot-and-replacement transaction.  ‘N’
-or Enter continues the normal start without recording a preference, so
-the next eligible start can ask again.  There is no offer for attached
-clients, non-interactive starts, an already enrolled runtime floor, or
-an unverified local init or store.
+If a container has no init, ‘oc-box reset’ rebuilds the container with
+one.  The rebuild keeps the project and private home and discards
+changes to the container OS.
 
-The Studio replacement briefly starts the staged container, verifies
-access to the original project and private home, and proves it stops on
-one ‘TERM’ without escalation before retiring the parked original.  It
-does not open a browser.  The legacy rebuild option cannot adopt an
-incomplete Studio conversion; preserve the resources if the outcome is
-uncertain.
+A release that offered a Web Studio conversion during ‘oc-box start’ may
+have left it unconfirmed.  oc-box then refuses to start, reset or purge
+that workspace, and neither replacement flag adopts it.  Keep the
+existing containers and private volume and inspect them from the host.
 
 If Podman confirms that the OS snapshot failed before the name switch
 and oc-box can still verify the original resources, you may separately
@@ -7809,20 +7801,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options248761
-Node: Lifecycle and persistence351940
-Node: Distribution images354594
-Node: Sessions and recovery360253
-Node: Devices and host permissions367223
-Node: Resource reports369580
-Node: Configuration and environment371942
-Node: Files385725
-Node: Exit status396723
-Node: Examples398131
-Node: Troubleshooting400299
-Node: Installation and manuals412970
-Node: Authors and license423761
-Node: See also424368
+Node: Options248240
+Node: Lifecycle and persistence351419
+Node: Distribution images354073
+Node: Sessions and recovery359732
+Node: Devices and host permissions366702
+Node: Resource reports369059
+Node: Configuration and environment371421
+Node: Files385204
+Node: Exit status396202
+Node: Examples397610
+Node: Troubleshooting399778
+Node: Installation and manuals412449
+Node: Authors and license423240
+Node: See also423847
 
 End Tag Table
 

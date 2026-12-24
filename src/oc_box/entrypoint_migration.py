@@ -1,19 +1,14 @@
 """Replace a stopped legacy container without replacing or initializing its home."""
 
-from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
-import math
 import os
-from pathlib import Path
 import re
 import secrets
 import stat
 import subprocess
 import sys
-from time import monotonic
-from typing import Callable
 
 if __package__:
     from . import (
@@ -37,6 +32,8 @@ HOME_IDENTITY = "converted_home_filesystem_identity"
 RETIRE = "entrypoint_retirement"
 _LABEL = "io.oc-box.entrypoint-conversion"
 _MANAGED = "io.oc-box.managed"
+# Earlier releases could start this conversion from 'oc-box start'. Nothing creates
+# these records now, but an interrupted one must still be refused.
 _GRACEFUL = "studio-graceful-init"
 _HEX = re.compile(r"[0-9a-f]{64}")
 _NONCE = re.compile(r"[0-9a-f]{32}")
@@ -104,67 +101,6 @@ OFFER_REBUILD = (
 
 class Unverified(ValueError):
     pass
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class GracefulInit:
-    """Trusted post-review capability on a single pinned local engine.
-
-    run(*argv, check=..., timeout=...) dispatches on that engine. qualify
-    returns this object only while the approved init helper, engine and store
-    still match. prove(pending, deadline=...) owns admission and the one
-    bounded passive start, mount and TERM-only checks on the same engine; it
-    must observe the running generation via pending.recheck. The witness
-    neither changes names nor touches the original, registration or history.
-    The optional owning_engine is the host-only binding for guarded startup
-    after this reviewed conversion, not part of its durable records.
-    """
-
-    init_path: str
-    run: Callable[..., subprocess.CompletedProcess]
-    qualify: Callable[..., "GracefulInit | None"]
-    prove: Callable[..., "GracefulInitProof | None"]
-    owning_engine: object = None
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class PendingGracefulInit:
-    """Exact parked original and staging candidate; no launch authority by name.
-
-    recheck(phase, *, deadline) returns the same candidate's State after
-    rechecking both objects and stop intent. Use it under existing admission
-    for dispatch, before the one start and before sending TERM to this ID.
-    """
-
-    path: Path
-    stop_token: str
-    workspace_id: str
-    source_id: str
-    parked_name: str
-    candidate_id: str
-    stage_name: str
-    mounts: tuple[str, str, str, str]
-    recheck: Callable[..., dict]
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class GracefulInitProof:
-    pending: PendingGracefulInit
-    started_at: str
-    finished_at: str
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class GracefulReview:
-    """A read-only selection for the single owning-start question."""
-
-    workspace_id: str
-    project: str
-    container_id: str
-    _attempt: "Conversion"
-    _registration: str
-    _source: tuple
-    _stop: str | None
 
 
 def _require(condition):
@@ -471,44 +407,13 @@ def consent(box, args, data):
 class Conversion:
     """One local, locked swap; only a validated durable intent can be resumed."""
 
-    def __init__(
-        self, box, path, data, stop_token, *, env=None, graceful=None, deadline=None
-    ):
+    def __init__(self, box, path, data, stop_token, *, env=None):
         self.box, self.path, self.data, self.stop_token = box, path, data, stop_token
         self.env = env
         self.name = data["container"]
         self.home = data["home_volume"]
-        self.graceful = graceful
-        self.deadline = deadline
-        self._graceful_proof = None
-        self._graceful_owner = None
-        self._graceful_armed = False
-        self._reviewed_source = None
-        self._review_consumed = False
-        self._accepted_stop = None
-
-    def _remaining(self):
-        _require(type(self.deadline) in (float, int))
-        left = self.deadline - monotonic()
-        _require(math.isfinite(left) and left > 0)
-        return left
 
     def _run(self, *args, check=True, timeout=15, env=None):
-        if self.graceful is not None:
-            _require(env is None and type(self.graceful) is GracefulInit)
-            result = self.graceful.run(
-                "--remote=false",
-                *args,
-                check=check,
-                timeout=min(timeout, self._remaining()),
-            )
-            _require(
-                type(result) is subprocess.CompletedProcess
-                and type(result.returncode) is int
-                and (not check or result.returncode == 0)
-            )
-            self._remaining()
-            return result
         selected = self.env if env is None else env
         return self.box.podman(
             "--remote=false",
@@ -571,19 +476,15 @@ class Conversion:
         )
         _require(sorted(result.stdout.split()) == sorted(expected))
 
-    def _container(self, selector, *, legacy, missing=False, candidate_state="fresh"):
+    def _container(self, selector, *, legacy, missing=False):
         item = self._object("container", selector, missing=missing)
         if item is None:
             return None
-        if not legacy and candidate_state == "running":
-            _require(self.graceful is not None and running_replacement(item))
-        else:
-            state = (
-                ("exited", "stopped")
-                if legacy or candidate_state == "stopped"
-                else ("created", "configured")
+        _require(
+            _stopped(
+                item, ("exited", "stopped") if legacy else ("created", "configured")
             )
-            _require(_stopped(item, state))
+        )
         _require(_hash(item["Id"]))
         config, host = item["Config"], item["HostConfig"]
         saved = guarded_devices.paths(self.data)
@@ -619,21 +520,6 @@ class Conversion:
             if legacy
             else history_recovery.passive_workspace_mounts
         )
-        if self.graceful is not None:
-            _require(host.get("Init", False) is (not legacy))
-            entrypoint, cmd = config.get("Entrypoint"), config.get("Cmd")
-            if legacy and (
-                entrypoint in ("/bin/sh", ["/bin/sh"])
-                and cmd == ["-c", history_recovery.PASSIVE_COMMAND]
-            ):
-                check = history_recovery.passive_workspace_mounts
-            if not legacy:
-                argv = _create_argv(item)
-                _require(
-                    argv is not None
-                    and argv.count("--init-path") == 1
-                    and ("--init-path", self.graceful.init_path) in zip(argv, argv[1:])
-                )
         mounts = check(self.box, self.data, item)
         nodes = (
             guarded_devices.verify(
@@ -675,14 +561,7 @@ class Conversion:
         # overrides can ask a rootless OCI runtime to raise its own hard limit.
         # Leave inheritance to Podman. The saved cgroup limits still match,
         # and a pending transaction from the old profile stays unadoptable.
-        options = [
-            "inherit-process-limits",
-            *(
-                host.get(key)
-                for key in _OPTIONS
-                if self.graceful is None or key != "Init"
-            ),
-        ]
+        options = ["inherit-process-limits", *(host.get(key) for key in _OPTIONS)]
         options.append(sorted(item.get("EffectiveCaps") or ()))
         if saved:
             # Keep the existing device-free transaction profile byte-for-byte.
@@ -707,36 +586,14 @@ class Conversion:
             raise self.box.BoxError(
                 "Stop was requested during legacy container replacement; no new startup was admitted. "
                 + (
-                    (GRACEFUL_PENDING if self.graceful is not None else PENDING)
+                    PENDING
                     if FIELD in self.data or graceful_pending(self.data)
                     else "The original container was not replaced."
                 )
             )
-        if self.graceful is not None:
-            if __package__:
-                from . import runtime_safeguard, workspace_service
-            else:
-                import runtime_safeguard
-                import workspace_service
-            _require(
-                self._graceful_owner is workspace_service.LIFECYCLE_LOCK.get()
-                and workspace_service._original_lifecycle_context()
-            )
-            _require(runtime_safeguard.load(self.box, self.path) is None)
-            self._remaining()
-
-    def _qualified(self):
-        _require(
-            self.graceful.qualify(self.graceful, deadline=self.deadline)
-            is self.graceful
-        )
-        self._remaining()
 
     def _mutate(self, *args, timeout=15, env=None):
-        wait = 15 if self.graceful is None else min(15, self._remaining())
-        with workspace_control.admission(self.path, timeout=wait):
-            if self.graceful is not None:
-                self._qualified()
+        with workspace_control.admission(self.path, timeout=15):
             self._unchanged()
             return self._run(*args, timeout=timeout, env=env)
 
@@ -804,8 +661,6 @@ class Conversion:
     def _begin(self, source_id):
         _require(_hash(source_id))
         source = self._source(source_id)
-        if self._reviewed_source is not None:
-            _require(self.graceful is not None and source == self._reviewed_source)
         ident, base, volume, profile, devices, _, _ = source
         record = dict(
             token=secrets.token_hex(16),
@@ -817,18 +672,9 @@ class Conversion:
             candidate=None,
             mode="snapshot",
             **({"device_binding": devices} if devices is not None else {}),
-            **({"target": _GRACEFUL} if self.graceful is not None else {}),
         )
-        if self.graceful is None:
-            self._unchanged()
-            return self._persist(**record)
-        self._qualified()
-        with workspace_control.retirement_gate(
-            self.path, timeout=min(2, self._remaining())
-        ):
-            self._unchanged()
-            self._graceful_armed = True  # A failed publication may already be visible.
-            return self._persist(**record)
+        self._unchanged()
+        return self._persist(**record)
 
     def _snapshot(self, record, tag, *, rebuild):
         existing = self._object("image", tag, missing=True)
@@ -862,7 +708,6 @@ class Conversion:
             if committed.returncode:
                 self._unchanged()
                 self._observe(record)
-                _require(self.graceful is None)  # No OS-discard fallback for Studio.
                 if (
                     committed.returncode > 0
                     and self._object("image", tag, missing=True) is None
@@ -881,14 +726,12 @@ class Conversion:
         prefix = "oc-box-entrypoint-" + record["token"]
         return prefix + "-new", prefix + "-old", "localhost/" + prefix
 
-    def _observe(self, record, *, candidate_state="fresh"):
+    def _observe(self, record):
         self._project()
         stage, retired, _ = self._names(record)
         source = self._container(record["source"], legacy=True, missing=True)
         lookup = record["candidate"] or stage
-        candidate = self._container(
-            lookup, legacy=False, missing=True, candidate_state=candidate_state
-        )
+        candidate = self._container(lookup, legacy=False, missing=True)
         ids = []
         if source:
             item, mounts, profile, devices = source
@@ -945,116 +788,9 @@ class Conversion:
         self._users(*ids)
         return source, candidate
 
-    def _graceful_eligible(self, *, rebuild, review_only=False):
-        if __package__:
-            from . import runtime_safeguard, workspace_service
-        else:
-            import runtime_safeguard
-            import workspace_service
-
-        held = workspace_service.LIFECYCLE_LOCK.get()
-        _require(
-            type(self.graceful) is GracefulInit
-            and not rebuild
-            and self.env is None
-            and os.environ.get("OC_BOX_CONTAINER") != "1"
-            and held is not None
-            and held[0] == self.path
-            and workspace_service._original_lifecycle_context()
-            and not in_progress(self.data)
-            and RECEIPT not in self.data
-            and self.data.get("ready") is True
-            and not self.data.get("restore_incomplete")
-            and runtime_safeguard.release_key(self.data.get("opencode_version"))
-            is not None
-            and not self.data.get("devices")
-            and not self.data.get("podman_args")
-        )
-        self._graceful_owner = held
-        path = self.graceful.init_path
-        _require(
-            type(path) is str
-            and 1 < len(path) <= 4096
-            and path.startswith("/")
-            and os.path.normpath(path) == path
-            and not path.startswith("//")
-            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
-        )
-        if not review_only:
-            self._unchanged()
-        self._qualified()
-
-    def _graceful_stop_matches(self, item, proof):
-        state = item["State"]
-        _require(
-            _stopped(item, ("exited", "stopped"))
-            and state.get("StartedAt") == proof.started_at
-            and state.get("FinishedAt") == proof.finished_at
-            and state.get("OOMKilled") is False
-            and type(state.get("ExitCode")) is int
-            and state["ExitCode"] in (0, 143)
-        )
-
-    def _prove_graceful(self, record, candidate):
-        stage, parked, _ = self._names(record)
-        initial = candidate[0]["State"].get("StartedAt")
-        generation = None
-        active = True
-
-        def recheck(phase, *, deadline):
-            nonlocal generation
-            _require(
-                active
-                and deadline == self.deadline
-                and (phase == "running" or (phase == "fresh" and generation is None))
-            )
-            self._unchanged()
-            self._qualified()
-            source, current = self._observe(record, candidate_state=phase)
-            _require(source[0]["Name"] == parked and current[0]["Name"] == stage)
-            state = current[0]["State"]
-            if phase == "running":
-                started = state.get("StartedAt")
-                _generation(started)
-                _require(started != initial and generation in (None, started))
-                generation = started
-            self._unchanged()
-            return state
-
-        pending = PendingGracefulInit(
-            self.path,
-            self.stop_token,
-            self.data["id"],
-            record["source"],
-            parked,
-            record["candidate"],
-            stage,
-            candidate[1],
-            recheck,
-        )
-        recheck("fresh", deadline=self.deadline)
-        try:
-            proof = self.graceful.prove(pending, deadline=self.deadline)
-        finally:
-            active = False
-        _require(
-            type(proof) is GracefulInitProof
-            and proof.pending is pending
-            and generation is not None
-            and proof.started_at == generation
-            and _generation(proof.started_at) <= _generation(proof.finished_at)
-        )
-        self._unchanged()
-        source, candidate = self._observe(record, candidate_state="stopped")
-        _require(source[0]["Name"] == parked and candidate[0]["Name"] == stage)
-        self._graceful_stop_matches(candidate[0], proof)
-        self._graceful_proof = proof
-
     def perform(self, source_id, *, rebuild=False):
         _require(RETIRE not in self.data)
         _require(not graceful_pending(self.data))
-        if self.graceful is not None:
-            self._graceful_eligible(rebuild=rebuild)
         info = json.loads(self._run("info", "--format=json").stdout)
         _require(
             info["host"]["serviceIsRemote"] is False
@@ -1096,15 +832,6 @@ class Conversion:
                     self.data["project"],
                     conversion=record["token"],
                 )
-                if self.graceful is not None:
-                    _require(args.count("--init") == 1)
-                    init = args.index("--init") + 1
-                    args = (
-                        *args[:init],
-                        "--init-path",
-                        self.graceful.init_path,
-                        *args[init:],
-                    )
                 created = self._mutate(*args, env=env)
             source, candidate = self._observe(record)
             _require(candidate and candidate[0]["Id"] == created.stdout.strip())
@@ -1115,16 +842,10 @@ class Conversion:
             self._mutate("rename", record["source"], retired)
             source, candidate = self._observe(record)
             _require(source and source[0]["Name"] == retired)
-        candidate_state = "fresh"
-        if self.graceful is not None:
-            self._prove_graceful(record, candidate)
-            candidate_state = "stopped"
         if candidate[0]["Name"] == stage:
             self._mutate("rename", record["candidate"], self.name)
-            source, candidate = self._observe(record, candidate_state=candidate_state)
+            source, candidate = self._observe(record)
             _require(candidate[0]["Name"] == self.name)
-            if self.graceful is not None:
-                self._graceful_stop_matches(candidate[0], self._graceful_proof)
         _require(source and source[0]["Name"] == retired)
         self._unchanged()
         completed = dict(self.data)
@@ -1139,14 +860,6 @@ class Conversion:
         self.box.atomic_json(self.path, completed, durable=True)
         self.data.clear()
         self.data.update(completed)
-        if self.graceful is not None:
-            with workspace_control.admission(
-                self.path, timeout=min(15, self._remaining())
-            ):
-                self._retire(
-                    record["candidate"], after_start=False, proof=self._graceful_proof
-                )
-            return
         startup_output.line(
             "oc-box: Legacy replacement staged. The original stays stopped until the replacement passes its startup checks."
             + (
@@ -1182,7 +895,7 @@ class Conversion:
         )
         return state
 
-    def _verify_retirement(self, candidate_id, *, after_start=False, proof=None):
+    def _verify_retirement(self, candidate_id, *, after_start=False):
         self._project()
         info = json.loads(self._run("info", "--format=json").stdout)
         _require(
@@ -1191,16 +904,7 @@ class Conversion:
         )
         state = self._validated_retirement(self.data)
         record = state["intent"]
-        if record.get("target") == _GRACEFUL:
-            _require(
-                type(proof) is GracefulInitProof
-                and self._graceful_proof is proof
-                and proof.pending.candidate_id == candidate_id
-                and not after_start
-            )
-            self._qualified()
-        else:
-            _require(proof is None)
+        _require(record.get("target") != _GRACEFUL)
         _require(candidate_id == record["candidate"])
         stage, parked, _ = self._names(record)
         canonical = self._object("container", self.name)
@@ -1231,13 +935,7 @@ class Conversion:
             and no_copy_binding(self.data, canonical)
             and self._volume(mounts[2]) == record["volume"]
         )
-        if proof is not None:
-            self._graceful_stop_matches(canonical, proof)
-            checked, _, profile, _ = self._container(
-                candidate_id, legacy=False, candidate_state="stopped"
-            )
-            _require(checked == canonical and profile == record["profile"])
-        elif after_start:
+        if after_start:
             _require(running_replacement(canonical))
         else:
             _require(
@@ -1267,10 +965,8 @@ class Conversion:
         """Caller holds both locks and has checked the boot and mount access."""
         self._retire(candidate_id, after_start=True)
 
-    def _retire(self, candidate_id, *, after_start, proof=None):
-        state, present = self._verify_retirement(
-            candidate_id, after_start=after_start, proof=proof
-        )
+    def _retire(self, candidate_id, *, after_start):
+        state, present = self._verify_retirement(candidate_id, after_start=after_start)
         # Re-establish durability even if a previous fsync failed after rename.
         self._unchanged()
         updated = {**self.data, RETIRE: {**state, "authorized": True}}
@@ -1281,9 +977,7 @@ class Conversion:
             # Use only the independently verified parked original's full ID.
             # Never remove the private volume, and never force-stop an object.
             self._run("container", "rm", state["intent"]["source"])
-        _, present = self._verify_retirement(
-            candidate_id, after_start=after_start, proof=proof
-        )
+        _, present = self._verify_retirement(candidate_id, after_start=after_start)
         _require(not present)
         self._unchanged()
         completed = dict(self.data)
@@ -1292,12 +986,7 @@ class Conversion:
         self.data.clear()
         self.data.update(completed)
         startup_output.line(
-            (
-                "oc-box: Web Studio replacement boot, mount and TERM-only stop "
-                "checks passed; old container retired."
-                if proof is not None
-                else "oc-box: Legacy replacement boot and mount checks passed; old container retired."
-            ),
+            "oc-box: Legacy replacement boot and mount checks passed; old container retired.",
             flush=True,
         )
 
@@ -1387,57 +1076,6 @@ def stop_staged(box, data, *, env=None, guarded_candidate=None):
         ) from None
 
 
-def _registration(data):
-    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-def review_graceful(box, path, data, graceful, *, deadline):
-    """Prepare a stopped-source review without publishing control or intent."""
-    try:
-        stopped = workspace_control.observe(path)
-        attempt = Conversion(
-            box, path, data, stopped, graceful=graceful, deadline=deadline
-        )
-        attempt._graceful_eligible(rebuild=False, review_only=True)
-        info = json.loads(attempt._run("info", "--format=json").stdout)
-        _require(
-            info["host"]["serviceIsRemote"] is False
-            and info["host"]["security"]["rootless"] is True
-        )
-        source = attempt._source()
-        attempt._qualified()
-        _require(workspace_control.observe(path) == stopped)
-        return GracefulReview(
-            data["id"],
-            data["project"],
-            source[0],
-            attempt,
-            _registration(data),
-            source,
-            stopped,
-        )
-    except (box.BoxError, OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None  # No effect dispatched; preserve ordinary owning start.
-
-
-def accept_graceful(review):
-    """Bind the accepted optional review's exact stop baseline to conversion."""
-    _require(type(review) is GracefulReview)
-    attempt = review._attempt
-    _require(
-        type(attempt) is Conversion
-        and not attempt._review_consumed
-        and attempt._accepted_stop is None
-        and _registration(attempt.data) == review._registration
-    )
-    attempt._qualified()
-    _require(attempt._source(review.container_id) == review._source)
-    attempt._qualified()
-    token = workspace_control.capture_reviewed(attempt.path, review._stop)
-    attempt._accepted_stop = token
-    return token
-
-
 def convert(
     box,
     path,
@@ -1447,71 +1085,24 @@ def convert(
     *,
     rebuild=False,
     env=None,
-    graceful=None,
-    deadline=None,
-    review=None,
 ):
     if graceful_pending(data):
         raise box.BoxError(GRACEFUL_PENDING)
-    attempt = None
-
-    def graceful_error():
-        return box.BoxError(
-            GRACEFUL_PENDING
-            if attempt is not None and attempt._graceful_armed
-            else REFUSED
-        )
-
     try:
         if guarded_devices.paths(data):
             env = env if env is not None else engine_environment(box)
             if "CONTAINERS_CONF_OVERRIDE" in env:
                 raise guarded_devices.DeviceError("override")
-        attempt = Conversion(
-            box, path, data, token, env=env, graceful=graceful, deadline=deadline
-        )
-        if review is not None:
-            _require(
-                type(review) is GracefulReview
-                and type(review._attempt) is Conversion
-                and not review._attempt._review_consumed
-                and review._attempt.box is box
-                and review._attempt.path == path
-                and review._attempt.data is data
-                and review._attempt.graceful is graceful
-                and review._attempt.deadline == deadline
-                and review._attempt._accepted_stop is not None
-                and review._attempt._accepted_stop == token
-                and review.container_id == source_id
-                and _registration(data) == review._registration
-            )
-            review._attempt._qualified()
-            review._attempt._review_consumed = True
-            attempt._reviewed_source = review._source
+        attempt = Conversion(box, path, data, token, env=env)
         attempt.perform(source_id, rebuild=rebuild)
     except guarded_devices.DeviceError as exc:
         detail = f" {PENDING}" if FIELD in data else ""
         raise box.BoxError(f"{exc}{detail}") from None
     except box.BoxError as exc:
-        if graceful is not None:
-            raise graceful_error() from None
         if str(exc).startswith(
             ("Stop was requested", OFFER_REBUILD, "Container OS rebuild")
         ):
             raise
         raise box.BoxError(PENDING if FIELD in data else REFUSED) from None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
-        if graceful is not None:
-            raise graceful_error() from None
         raise box.BoxError(PENDING if FIELD in data else REFUSED) from None
-    except KeyboardInterrupt:
-        if graceful is not None and attempt is not None and attempt._graceful_armed:
-            try:
-                startup_output.line(GRACEFUL_PENDING, file=sys.stderr, flush=True)
-            except OSError:
-                pass
-        raise
-    except Exception:
-        if graceful is None:
-            raise
-        raise graceful_error() from None

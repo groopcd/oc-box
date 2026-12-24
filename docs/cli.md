@@ -573,20 +573,14 @@ booted. An explicit Podman `--ulimit` on the source makes it ineligible.
 Containers changed outside oc-box (for example with `podman update --ulimit`)
 are not supported migration sources; those changes are not always detectable.
 
-For an eligible stopped stable OpenCode 2.x workspace that positively lacks a
-container init, a foreground owning `oc-box start` can also offer preparation
-for Web Studio. The single `Convert now? [y/N]` review identifies the existing
-container, explains what is retained, and approves the same safeguard's
-snapshot-and-replacement transaction. `N` or Enter continues the normal start
-without recording a preference, so the next eligible start can ask again.
-There is no offer for attached clients, non-interactive starts, an already
-enrolled runtime floor, or an unverified local init or store.
+If a container has no init, `oc-box reset` rebuilds the container with one.
+The rebuild keeps the project and private home and discards changes to the
+container OS.
 
-The Studio replacement briefly starts the staged container, verifies access
-to the original project and private home, and proves it stops on one `TERM`
-without escalation before retiring the parked original. It does not open a
-browser. The legacy rebuild option cannot adopt an incomplete Studio
-conversion; preserve the resources if the outcome is uncertain.
+A release that offered a Web Studio conversion during `oc-box start` may have
+left it unconfirmed. oc-box then refuses to start, reset or purge that
+workspace, and neither replacement flag adopts it. Keep the existing containers
+and private volume and inspect them from the host.
 
 If Podman confirms that the OS snapshot failed before the name switch and
 oc-box can still verify the original resources, you may separately approve

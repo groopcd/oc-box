@@ -64,7 +64,6 @@ if __package__:
         startup_output,
         sync_config,
         vault,
-        web_studio_compat,
         workspace_control,
         workspace_identity,
         workspace_reset,
@@ -93,7 +92,6 @@ else:
     import startup_output
     import sync_config
     import vault
-    import web_studio_compat
     import workspace_control
     import workspace_identity
     import workspace_reset
@@ -556,7 +554,6 @@ def run_tui(command, *, file_drops=None):
     return relay(
         command,
         env=getattr(command, "environment", None),
-        **getattr(command, "engine_spawn_options", {}),
         **({"file_drops": file_drops} if file_drops is not None else {}),
         **preview_options,
         **({"factory_open": factory_open} if callable(factory_open) else {}),
@@ -1555,10 +1552,6 @@ def run(
         )
         guarded = runtime_safeguard.current()
         guarded = runtime_safeguard.current()
-        reviewed_engine = runtime_safeguard.reviewed_engine()
-        command_engine = getattr(argv, "reviewed_engine", None)
-        if command_engine is not None and command_engine is not reviewed_engine:
-            raise BoxError("Guarded Podman command lost its reviewed engine.")
         if action_deadline is not None:
             if history_recovery.FENCE.get() is None or guarded is not None:
                 raise history_recovery.RecoveryError("invalid-command-scope")
@@ -1571,26 +1564,7 @@ def run(
             raise BoxError(
                 "Ambient Podman is not available during guarded purge history."
             )
-        if reviewed_engine is not None and (
-            command[:1] == ["podman"] or command_engine is not None
-        ):
-            box = sys.modules[__name__]
-            if kwargs.get("cwd") not in (None, "/") or "executable" in kwargs:
-                raise BoxError("Conflicting reviewed Podman engine selection.")
-            if isinstance(argv, ContainerCommand):
-                if command_engine is None:
-                    raise BoxError("Guarded Podman command lost its reviewed engine.")
-                kwargs.update(argv.engine_spawn_options)
-                environment = kwargs.get("env") or {}
-                if any(
-                    environment.get(key) != value
-                    for key, value in reviewed_engine.environment
-                ):
-                    raise BoxError("Guarded Podman command lost its local environment.")
-            else:
-                command = reviewed_engine.command(box, command)
-                kwargs.update(cwd="/", env=dict(reviewed_engine.environment))
-        elif (
+        if (
             guarded
             and guarded.engine_env is not None
             and command
@@ -3516,18 +3490,9 @@ class ContainerCommand(list):
     """Keep forwarded values out of argv/process listings and error messages."""
 
     def __init__(self, arguments, environment, *, stdin_prefix=b""):
-        self.reviewed_engine = runtime_safeguard.reviewed_engine()
-        if self.reviewed_engine is not None:
-            if arguments[:2] != ["podman", "--remote=false"] or any(
-                environment.get(key) != value
-                for key, value in self.reviewed_engine.environment
-            ):
-                raise BoxError("Guarded Podman command lost its reviewed engine.")
-            arguments = self.reviewed_engine.command(sys.modules[__name__], arguments)
         super().__init__(arguments)
         if (
-            self.reviewed_engine is None
-            and os.geteuid() != 0
+            os.geteuid() != 0
             and not any(arg.startswith("--root=") for arg in arguments[1:])
             and isinstance(environment, dict)
             and environment.get("CONTAINERS_STORAGE_CONF")
@@ -3544,20 +3509,6 @@ class ContainerCommand(list):
                 environment.pop("CONTAINERS_STORAGE_CONF", None)
         self.environment = environment
         self.stdin_prefix = bytes(stdin_prefix) if stdin_prefix else b""
-
-    @property
-    def engine_spawn_options(self):
-        if self.reviewed_engine is None:
-            return {}
-        if self.reviewed_engine is not runtime_safeguard.reviewed_engine():
-            raise BoxError("Guarded Podman command lost its reviewed engine.")
-        prefix = self.reviewed_engine.prefix(sys.modules[__name__])
-        if tuple(self[: len(prefix)]) != prefix or any(
-            self.environment.get(key) != value
-            for key, value in self.reviewed_engine.environment
-        ):
-            raise BoxError("Guarded Podman command lost its reviewed engine.")
-        return {"cwd": "/"}
 
 
 def maintenance_host_env():
@@ -3677,7 +3628,6 @@ def maintenance_terminal(path, data):
             command,
             env=command.environment,
             show_loading=False,
-            **getattr(command, "engine_spawn_options", {}),
         )
     finally:
         if not was_running:
@@ -4825,7 +4775,6 @@ def prepare_runtime(
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "timeout": 60,
-            **getattr(copy_command, "engine_spawn_options", {}),
         }
         proc = (
             history_recovery.run_admitted(
@@ -7399,7 +7348,6 @@ def _default_factory_menu(path, data, args, version, owner):
             or _inside_container()
             or not _factory_foreground()
             or not native_tabs.supports_web_tabs(version)
-            or runtime_safeguard.studio_supervised() is True
             or not workspace_ui_preferences(path, data).get("factory", True)
             or not owner.factory_menu_ready()
         ):
@@ -10440,9 +10388,6 @@ def _main_command(args, argv):
 
 
 def _workspace_command(args, argv, routing, *, owning_start_option):
-    supervised = runtime_safeguard.studio_supervised() is True
-    if getattr(args, "factory", False) and supervised:
-        raise BoxError(_FACTORY_OWNER_REQUIRED)
     selection = None
     reset_selection = None
     backend_checked = False
@@ -10505,19 +10450,6 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 raise BoxError(
                     "No oc-box workspace registered here. Use 'oc-box list' or '--workspace ID'."
                 )
-    if supervised and (
-        args.command != "start"
-        or selection is None
-        or not selection[1]
-        or is_standalone(selection[1])
-        or selection[1].get("ready") is not True
-        or not web_studio_compat.is_supported_studio_version(
-            selection[1].get("opencode_version")
-        )
-    ):
-        raise BoxError(
-            "Studio conversion supervision requires an eligible owning start."
-        )
     if args.command in ("start", "reset"):
         startup_output.configure(lambda: _startup_logo_choice(args))
     if args.command == "reset":
@@ -10593,7 +10525,6 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         configure_host_clipboard(args)
     if (
         args.command == "start"
-        and not supervised
         and invalid_registration is None
         and os.environ.get("OC_BOX_CONTAINER") != "1"
     ):
@@ -10946,15 +10877,10 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                     command,
                     env=command.environment,
                     show_loading=False,
-                    **getattr(command, "engine_spawn_options", {}),
                 )
         if args.command in ("start", "reset") and workspace_service.controller_running(
             sys.modules[__name__], data
         ):
-            if supervised:
-                raise BoxError(
-                    "Studio conversion supervision requires an eligible owning start."
-                )
             recheck_route()
             if getattr(args, "factory", False):
                 raise BoxError(
@@ -11303,32 +11229,6 @@ def _locked_workspace_command(
             and args.command in ("start", "reset", "sync", "web", "terminal", "purge")
         )
     )
-    studio_options = {}
-    if (
-        not guard
-        and not is_standalone(data)
-        and args.command == "start"
-        and data.get("ready") is True
-        and studio_installed()
-        and web_studio_compat.is_supported_studio_version(data.get("opencode_version"))
-    ):
-        if __package__:
-            from . import studio_init_offer
-        else:
-            import studio_init_offer
-
-        review = launch_context.enter_context(
-            studio_init_offer.owning_review(sys.modules[__name__], path, data, args)
-        )
-        if review is not None:
-            studio_review, studio_engine = review
-            studio_options = {
-                "studio_review": studio_review,
-                "engine_env": studio_engine,
-            }
-            guard = True
-    if runtime_safeguard.studio_supervised() is True and not studio_options:
-        raise BoxError("Studio conversion supervision requires an accepted review.")
     credentials_open = False
 
     def open_credentials():
@@ -11350,7 +11250,6 @@ def _locked_workspace_command(
                 args,
                 record,
                 prepare_replacement=open_credentials,
-                **studio_options,
             )
         )
     if is_standalone(data) and reset is not None and reset.mode == "recreate":

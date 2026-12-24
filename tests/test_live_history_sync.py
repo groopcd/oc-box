@@ -484,6 +484,31 @@ class LiveExportWorkerTests(unittest.TestCase):
             timer.cancel()
             worker.close()
 
+    def test_supplied_gate_guards_the_spawn_and_every_write_to_the_child(self):
+        self.srv.add_session("ses_a")
+        entries, refusing = [], threading.Event()
+
+        class Refused(Exception):
+            pass
+
+        @contextlib.contextmanager
+        def gate():
+            if refusing.is_set():
+                raise Refused
+            entries.append(True)
+            yield
+
+        with self._worker(gate=gate) as worker:
+            self.assertEqual(len(entries), 2)  # the spawn and the handshake
+            worker.export("ses_a")
+            self.assertEqual(len(entries), 3)
+            served = len(self.srv.request_log)
+            self.assertGreater(served, 0)
+            refusing.set()
+            with self.assertRaises(Refused):
+                worker.export("ses_a")
+        self.assertEqual(len(self.srv.request_log), served)
+
     def test_context_manager_attaches_cleanup_failed_to_body_exception(self):
         rogue_script = (
             "import json, sys\n"

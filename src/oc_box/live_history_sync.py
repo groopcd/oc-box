@@ -432,7 +432,6 @@ class LiveExportWorker:
         status_dir=None,
         db_path=None,
         gate=contextlib.nullcontext,
-        spawn_options=None,
     ):
         self._endpoint = _validate_endpoint(endpoint)
         self._directory = _validate_directory(directory)
@@ -481,13 +480,8 @@ class LiveExportWorker:
         self._startup_timeout = float(startup_timeout)
         if not callable(gate):
             raise LiveWorkerError("binding")
-        if spawn_options is not None and (
-            not isinstance(spawn_options, dict) or not set(spawn_options) <= {"cwd"}
-        ):
-            raise LiveWorkerError("binding")
         self._abort_event = abort_event
         self._gate = gate
-        self._spawn_options = dict(spawn_options) if spawn_options is not None else {}
         self._version = (
             version
             if version is not None
@@ -645,7 +639,6 @@ class LiveExportWorker:
                     stderr=subprocess.DEVNULL,
                     bufsize=0,
                     start_new_session=True,
-                    **self._spawn_options,
                 )
             if hasattr(os, "pidfd_open") and hasattr(os, "P_PIDFD"):
                 self._pidfd = os.pidfd_open(self._child.pid)

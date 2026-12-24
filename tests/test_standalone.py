@@ -737,25 +737,12 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
         self,
     ):
         import http.client
-        from oc_box import studio_init_offer
 
         with tempfile.TemporaryDirectory() as tmp:
             root, project, path, data = self._make_workspace(tmp, standalone=True)
             data["ready"] = True
 
-            # 1. studio_init_offer must skip standalone workspaces without probing host opencode.
-            args_start = box.parser().parse_args(["start"])
-            with (
-                patch.object(
-                    box,
-                    "detect_opencode_release",
-                    side_effect=AssertionError("host opencode probed"),
-                ),
-                studio_init_offer.owning_review(box, path, data, args_start) as offered,
-            ):
-                self.assertIsNone(offered)
-
-            # 2. container_env omits LEMONADE_BASE_URL, host API keys, and invalid host pass_env in none mode.
+            # 1. container_env omits LEMONADE_BASE_URL, host API keys, and invalid host pass_env in none mode.
             bad_xdg = Path(tmp) / "bad-xdg"
             (bad_xdg / "oc-box").mkdir(parents=True)
             (bad_xdg / "oc-box/config.json").write_text(
@@ -777,7 +764,7 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
             self.assertNotIn("OPENAI_API_KEY", cenv)
             self.assertEqual(cenv["COLORTERM"], "truecolor")
 
-            # 3. _sync_standalone_config refuses symlinked intermediate plugins/ dir and symlinked package.json.
+            # 2. _sync_standalone_config refuses symlinked intermediate plugins/ dir and symlinked package.json.
             home_sym = Path(tmp) / "home-sym"
             cfg_sym = home_sym / ".config/opencode"
             cfg_sym.mkdir(parents=True)
@@ -800,7 +787,7 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sync_config.sync_config(str(home_pkg), arc, "2.5.1", standalone=True)
 
-            # 4. resolve_standalone_opencode_version catches HTTPException and rejects redirects/non-200.
+            # 3. resolve_standalone_opencode_version catches HTTPException and rejects redirects/non-200.
             with patch.object(
                 box.urllib.request,
                 "build_opener",
@@ -811,11 +798,11 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
                 with self.assertRaises(box.BoxError):
                     box.resolve_standalone_opencode_version()
 
-            # 5. _launch_persisted_sync fails closed on standalone workspaces.
+            # 4. _launch_persisted_sync fails closed on standalone workspaces.
             with self.assertRaisesRegex(box.BoxError, "Standalone"):
                 box._launch_persisted_sync(path, data, "2.5.1")
 
-            # 6. apply_opencode_version refuses paused containers (Running=False, Paused=True).
+            # 5. apply_opencode_version refuses paused containers (Running=False, Paused=True).
             req = workspace_reset.Request(
                 "opencode-version", {"opencode_version": "2.4.1"}
             )
@@ -829,7 +816,7 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(box.BoxError, "stopped"):
                     workspace_reset.apply_opencode_version(box, path, data, req)
 
-            # 7. oc-box list still emits marker-missing repair warning for standalone workspaces.
+            # 6. oc-box list still emits marker-missing repair warning for standalone workspaces.
             (project / box.MARKER).unlink()
             stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
             with (

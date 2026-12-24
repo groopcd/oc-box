@@ -1,5 +1,4 @@
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import gzip
 import hashlib
@@ -7,23 +6,16 @@ import io
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import activity_log, native_preflight as preflight
 from oc_box import oc_box as box
-from oc_box import (
-    opencode_v2_io,
-    runtime_safeguard,
-    studio_approval as wire,
-    sync_config,
-)
+from oc_box import opencode_v2_io, sync_config
 
 
 VERSION = "2.4.1"
@@ -530,273 +522,6 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(self.scratch.exists())
         self.assertFalse(self.engine.objects)
 
-    def test_ordinary_and_standalone_checks_do_not_open_the_approval_wire(self):
-        with patch.object(wire, "Approval") as connect:
-            for check in (preflight.check, preflight.check_release):
-                with self.subTest(check=check.__name__):
-                    self.scratch.mkdir(exist_ok=True)
-                    self.assertEqual(check(box, VERSION), PROOF)
-        connect.assert_not_called()
-
-    def test_studio_approval_requires_more_than_an_unexpired_deadline(self):
-        with self.assertRaisesRegex(preflight.Refusal, "^studio-stage-admission$"):
-            preflight._check_studio_approval(
-                box, VERSION, deadline_ns=wire.monotonic_ns() + wire.SECOND
-            )
-        self.assertFalse(self.engine.calls)
-
-    @contextlib.contextmanager
-    def studio(
-        self,
-        *,
-        admission=b"T",
-        receipts=(b"K", b"G"),
-        stage_clean=True,
-        finish=b"F",
-        extra_env=(),
-    ):
-        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        with sender, receiver, open(sys.executable, "rb") as elf:
-            sender.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-            try:
-                (peerfd,) = wire._FD.unpack(
-                    sender.getsockopt(
-                        socket.SOL_SOCKET, wire._SO_PEERPIDFD, wire._FD.size
-                    )
-                )
-            except OSError:
-                self.skipTest("Linux socket peer pidfd unavailable")
-            os.close(peerfd)
-            pid = os.getpid()
-            pidfd = os.pidfd_open(pid)
-            self.addCleanup(os.close, pidfd)
-            creds = (pid, os.getuid(), os.getgid())
-            boot = bytes(range(16))
-            limit = wire.monotonic_ns() + 5 * wire.SECOND
-            store = []
-            for name in ("graph", "runtime", "volumes"):
-                path = self.scratch.parent / name
-                path.mkdir(exist_ok=True)
-                row = path.lstat()
-                store.append((path, row.st_dev, row.st_ino))
-            engine = runtime_safeguard.ReviewedEngine(
-                (("HOME", "/example/home"), *extra_env),
-                lambda: (f"/proc/{pid}/fd/{elf.fileno()}", "--remote=false"),
-                tuple(store),
-            )
-            source = ("c" * 64, "e" * 64, None, None, None, "start", "finish")
-            attempt = SimpleNamespace(
-                deadline=(limit + 60 * wire.SECOND) / wire.SECOND,
-                _accepted_stop="accepted",
-                _review_consumed=False,
-                graceful=SimpleNamespace(owning_engine=engine),
-            )
-            review = SimpleNamespace(
-                workspace_id="d" * 32,
-                project="/example/project",
-                container_id=source[0],
-                _source=source,
-                _attempt=attempt,
-            )
-            expected_review = wire.review_digest(
-                review.workspace_id,
-                review.project,
-                source[0],
-                source[1],
-                *source[-2:],
-                wire.file_stamp(os.fstat(elf.fileno())),
-                store,
-                None,
-            )
-            observations = []
-
-            def serve():
-                peer = wire.Wire(receiver, peer=creds, pidfd=pidfd, ready_sender=True)
-                peer.server_start(boot, limit)
-                request = peer.receive(1 + wire._REVIEW.size, limit)
-                self.assertEqual(
-                    request,
-                    b"B"
-                    + wire._REVIEW.pack(
-                        boot,
-                        expected_review,
-                        int(attempt.deadline * wire.SECOND),
-                    ),
-                )
-                self.assertFalse(self.engine.calls)
-                peer.send(b"S" + wire._REVIEW.pack(boot, expected_review, limit), limit)
-                request = peer.receive(1 + wire._STAGE.size, limit)
-                planned = wire.StageRequest.unpack(request[1:])
-                self.assertEqual(request[:1], b"A")
-                self.assertEqual(planned.cutoff, limit)
-                self.assertNotIn(
-                    "start", [args[0] for _, _, args, _ in self.engine.calls]
-                )
-                ((prefix, env, create, _),) = [
-                    call for call in self.engine.calls if call[2][0] == "create"
-                ]
-                self.assertEqual(prefix, engine.prefix(box))
-                self.assertNotIn(wire.FD_ENV, env)
-                self.assertNotIn("GH_TOKEN", env)
-                self.assertEqual(
-                    planned.digest,
-                    wire.stage_digest(
-                        preflight.STAGE_IMAGES["x86_64"],
-                        IMAGE,
-                        preflight._engine_command(prefix, env, create),
-                        preflight._engine_command(
-                            prefix, env, ("start", "--attach", "c" * 64)
-                        ),
-                    ),
-                )
-                self.assertIn(f"{preflight._LABEL}={planned.token}", create)
-                peer.send(admission + request[1:], limit)
-                observations.append("admission")
-                if stage_clean:
-                    self.assertEqual(
-                        peer.receive(len(request), limit), b"R" + request[1:]
-                    )
-                    commands = [args for _, _, args, _ in self.engine.calls]
-                    name = f"oc-box-native-preflight-{planned.token}-stage"
-                    self.assertEqual(
-                        commands[-3:],
-                        [
-                            ("rm", "c" * 64),
-                            ("container", "exists", "c" * 64),
-                            ("container", "exists", name),
-                        ],
-                    )
-                    observations.append("removal")
-                    for kind in receipts:
-                        peer.send(kind + request[1:], limit)
-                    if receipts == (b"K", b"G"):
-                        self.assertEqual(
-                            peer.receive(len(request), limit), b"Q" + request[1:]
-                        )
-                        peer.send(b"q" + request[1:], limit)
-                        probe = b"P" + request[1:] + bytes.fromhex("d" * 64)
-                        self.assertEqual(peer.receive(len(probe), limit), probe)
-                        self.assertFalse(self.engine.objects or self.scratch.exists())
-                        observations.append("probe-cleanup")
-                        peer.send(finish + probe[1:], limit)
-                    elif receipts == (b"K", b"G", b"G"):
-                        # Depending on kernel scheduling the extra frame
-                        # either precedes Q or is rejected in place of q.
-                        with contextlib.suppress(wire.Unverified, ConnectionResetError):
-                            self.assertEqual(
-                                peer.receive(len(request), limit), b"Q" + request[1:]
-                            )
-                    receiver.shutdown(socket.SHUT_WR)
-                peer.receive(0, limit)
-
-            fd = os.dup(sender.fileno())
-            sender.close()
-            with (
-                patch.dict(os.environ, {wire.FD_ENV: str(fd)}),
-                patch.object(wire, "root_peer", return_value=creds),
-                patch.object(wire, "boot_identity", return_value=boot),
-                ThreadPoolExecutor(max_workers=1) as worker,
-            ):
-                future = worker.submit(serve)
-
-                def check():
-                    return preflight._check_studio_approval(
-                        box,
-                        VERSION,
-                        deadline_ns=int(attempt.deadline * wire.SECOND),
-                        review=review,
-                        engine=engine,
-                        still_accepted=lambda: None,
-                    )
-
-                yield check, observations, engine.prefix(box)
-                future.result(timeout=6)
-
-    def test_studio_admits_before_attach_and_uses_original_engine_through_probe(self):
-        with self.studio() as (check, observed, prefix):
-            self.assertEqual(check(), PROOF)
-        self.assertEqual(observed, ["admission", "removal", "probe-cleanup"])
-        self.assertTrue(all(command[0] == prefix for command in self.engine.calls))
-        create = [args for _, _, args, _ in self.engine.calls if args[0] == "create"]
-        self.assertEqual(len(create), 2)
-        self.assertIn("--network=none", create[1])
-        self.assertFalse(self.engine.objects or self.scratch.exists())
-
-    def test_studio_preserves_reviewed_containers_conf_via_override(self):
-        reviewed_conf = "/example/store/containers.conf"
-        with self.studio(extra_env=(("CONTAINERS_CONF", reviewed_conf),)) as (
-            check,
-            observed,
-            _,
-        ):
-            self.assertEqual(check(), PROOF)
-        self.assertEqual(observed, ["admission", "removal", "probe-cleanup"])
-        for _, env, _, _ in self.engine.calls:
-            self.assertEqual(env["CONTAINERS_CONF"], reviewed_conf)
-            self.assertEqual(
-                env["CONTAINERS_CONF_OVERRIDE"],
-                str(self.scratch / "home/.config/containers/containers.conf"),
-            )
-
-    def test_studio_wrong_admission_never_attaches(self):
-        with self.studio(admission=b"X", stage_clean=False) as (check, observed, _):
-            with self.assertRaisesRegex(preflight.Refusal, "^studio-stage-admission$"):
-                check()
-        self.assertEqual(observed, ["admission"])
-        self.assertNotIn("start", [args[0] for _, _, args, _ in self.engine.calls])
-        self.assertFalse(self.engine.objects or self.scratch.exists())
-
-    def test_studio_missing_or_extra_revocation_frames_never_create_probe(self):
-        for receipts in ((), (b"K",), (b"G",), (b"K", b"G", b"G")):
-            with self.subTest(receipts=receipts):
-                self.scratch.mkdir(exist_ok=True)
-                self.engine.calls.clear()
-                with self.studio(receipts=receipts) as (check, observed, _):
-                    with self.assertRaisesRegex(
-                        preflight.Refusal, "^studio-stage-revocation$"
-                    ):
-                        check()
-                self.assertEqual(observed, ["admission", "removal"])
-                self.assertEqual(
-                    [args[0] for _, _, args, _ in self.engine.calls].count("create"), 1
-                )
-                self.assertFalse(self.engine.objects or self.scratch.exists())
-
-    def test_studio_never_requests_receipt_without_successful_exact_removal(self):
-        for setting, value, category, timed_out, retain in (
-            ("timeout_phase", "stage", "stage", True, False),
-            ("disappear_after_exit", True, "studio-stage-revocation", False, False),
-            ("refuse_remove", True, "cleanup", False, True),
-            ("reuse_removed_name", True, "cleanup", False, True),
-        ):
-            with self.subTest(setting=setting):
-                self.engine.calls.clear()
-                self.engine.objects.clear()
-                scratch = self.scratch.with_name(setting)
-                scratch.mkdir()
-                with (
-                    patch.object(
-                        preflight.tempfile, "mkdtemp", return_value=str(scratch)
-                    ),
-                    patch.object(self.engine, setting, value),
-                    self.studio(stage_clean=False) as (check, observed, _),
-                ):
-                    with self.assertRaises(preflight.Refusal) as caught:
-                        check()
-                self.assertEqual(observed, ["admission"])
-                self.assertEqual(caught.exception.category, category)
-                self.assertEqual(caught.exception._timed_out, timed_out)
-                self.assertEqual(scratch.exists(), retain)
-                self.assertEqual(
-                    [args[0] for _, _, args, _ in self.engine.calls].count("create"), 1
-                )
-
-    def test_studio_cannot_return_probe_proof_without_final_deny_ack(self):
-        with self.studio(finish=b"X") as (check, observed, _):
-            with self.assertRaisesRegex(preflight.Refusal, "^studio-stage-revocation$"):
-                check()
-        self.assertEqual(observed, ["admission", "removal", "probe-cleanup"])
-
     def test_details_use_schema_and_leave_probe_protocol_unchanged(self):
         with self.details() as (reports, unavailable):
             self.assertEqual(preflight.check(box, VERSION), PROOF)
@@ -964,6 +689,20 @@ class PreflightTests(unittest.TestCase):
 
     def test_removal_failure_keeps_scratch_and_never_promotes_stage_result(self):
         self.engine.refuse_remove = True
+        self.assertIsNone(self.refused("cleanup").proof)
+        self.assertTrue(self.scratch.exists())
+        self.assertEqual(
+            len([cmd for _, _, cmd, _ in self.engine.calls if cmd[0] == "create"]), 1
+        )
+
+    def test_cleanup_accepts_a_container_already_verified_absent(self):
+        self.engine.disappear_after_exit = True
+        self.assertEqual(preflight.check(box, VERSION), PROOF)
+        self.assertFalse(self.engine.objects)
+        self.assertFalse(self.scratch.exists())
+
+    def test_name_reused_after_removal_keeps_scratch_and_refuses(self):
+        self.engine.reuse_removed_name = True
         self.assertIsNone(self.refused("cleanup").proof)
         self.assertTrue(self.scratch.exists())
         self.assertEqual(

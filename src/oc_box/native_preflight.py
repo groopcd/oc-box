@@ -10,7 +10,6 @@ import secrets
 import select
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -19,11 +18,9 @@ import time
 import zlib
 
 if __package__:
-    from . import lifecycle_output, studio_approval, web_studio_compat
+    from . import lifecycle_output
 else:
     import lifecycle_output
-    import studio_approval
-    import web_studio_compat
 
 
 VERSION = re.compile(r"2\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})")
@@ -38,8 +35,6 @@ REFUSAL_CATEGORIES = frozenset(
         "stage",
         "sdk",
         "artifact",
-        "studio-stage-admission",
-        "studio-stage-revocation",
         "probe",
         "build-plugin",
         "cleanup",
@@ -103,8 +98,6 @@ LOG_REASONS = {
     "stage": "transport",
     "sdk": "verification",
     "artifact": "verification",
-    "studio-stage-admission": "scope-unavailable",
-    "studio-stage-revocation": "cleanup-unverified",
     "probe": "startup-failed",
     "cleanup": "cleanup-unverified",
 }
@@ -958,32 +951,6 @@ if __name__ == "__main__":
 # Keep the owning stage's embedded source unchanged.
 _STAGE = _STAGE_PACKAGES + _STAGE_MATERIALIZE + _STAGE_SDK
 
-# The supervised fixture still fetches, verifies and publishes the genuine
-# staged bytes. Its PID 1 then waits for the supervisor to withdraw the grant
-# while the attach, workload namespace and pasta are still alive. No network
-# destination or credentials are added here.
-_STUDIO_STAGE = _STAGE.replace(
-    "print(fetch(sys.argv[1]), flush=True)",
-    """proof = fetch(sys.argv[1])
-        ready = Path("/scratch/.studio-stage-ready")
-        release = Path("/scratch/.studio-stage-release")
-        with ready.open("xb") as marker:
-            marker.write(b"ready\\n")
-        deadline = time.monotonic() + """
-    + str(_STAGE_SECONDS)
-    + """
-        while not release.exists():
-            if time.monotonic() >= deadline:
-                raise ValueError()
-            time.sleep(0.02)
-        fd = os.open(release, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as marker:
-            if not stat.S_ISREG(os.fstat(fd).st_mode) or marker.read(11) != b"withdrawn\\n":
-                raise ValueError()
-        print(proof, flush=True)""",
-    1,
-)
-
 # Only the standalone check uses this stage. Both stages source the exact
 # wrapper and platform package through the same scriptless official npm path.
 # The offline probe launches one command, so only bind the primary metadata.
@@ -1155,9 +1122,7 @@ def _engine_command(podman, env, args):
     )
 
 
-def _invoke(
-    podman, env, args, *, limit=_CONTROL_OUTPUT, timeout=_CONTROL_SECONDS, approval=None
-):
+def _invoke(podman, env, args, *, limit=_CONTROL_OUTPUT, timeout=_CONTROL_SECONDS):
     """Bound the *only* output pipe, and reap our specific local engine client."""
     deadline = time.monotonic() + timeout
     child = subprocess.Popen(
@@ -1170,23 +1135,15 @@ def _invoke(
         start_new_session=True,
     )
     data = bytearray()
-    watched = [child.stdout]
-    if approval is not None:
-        watched.extend((approval.endpoint, approval.pidfd))
     try:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _CommandTimeout()
-            ready = select.select(watched, [], [], remaining)[0]
-            if not ready:
+            if not select.select([child.stdout], [], [], remaining)[0]:
                 raise _CommandTimeout()
-            if ready != [child.stdout]:
-                raise Refusal("studio-stage-revocation")
             chunk = os.read(child.stdout.fileno(), min(4096, limit + 1 - len(data)))
             if not chunk:
-                if approval is not None:
-                    approval.idle()
                 code = child.wait(timeout=max(0, deadline - time.monotonic()))
                 return code, bytes(data)
             data.extend(chunk)
@@ -1281,42 +1238,15 @@ def _one_line(output, pattern, category):
 
 
 class _Scratch:
-    def __init__(
-        self,
-        root,
-        podman,
-        env,
-        image,
-        *,
-        studio=None,
-        reference=None,
-        still_accepted=None,
-    ):
+    def __init__(self, root, podman, env, image):
         self.podman, self.env, self.image = podman, env, image
-        self.studio, self.reference = studio, reference
-        self.still_accepted = still_accepted
         self.artifacts = root / "artifacts"
         self.artifacts.mkdir(mode=0o700)
         self.token = secrets.token_hex(16)
         self.retain = False
 
     def call(self, *args, category, **kwargs):
-        podman = self.podman
-        if self.studio is not None:
-            podman = self.podman()
-            if category != "cleanup":
-                try:
-                    left = (
-                        self.studio.before_attach()
-                        if category == "stage"
-                        else studio_approval.Wire.remaining(self.studio.cutoff)
-                    )
-                except studio_approval.Unverified:
-                    raise Refusal("studio-stage-admission") from None
-                kwargs["timeout"] = min(kwargs.get("timeout", _CONTROL_SECONDS), left)
-                if args[:2] == ("start", "--attach"):
-                    kwargs["approval"] = self.studio.wire
-        return _checked(podman, self.env, args, category=category, **kwargs)
+        return _checked(self.podman, self.env, args, category=category, **kwargs)
 
     def exists(self, selector):
         code, output = self.call("container", "exists", selector, category="cleanup")
@@ -1526,41 +1456,21 @@ class _Scratch:
                 ident, name, phase, ident
             )
             self.validate_layout(offline, state, mounts, ports, network_mode)
-            if self.studio is not None and not offline:
-                try:
-                    self.still_accepted()
-                    prefix = self.podman()
-                    digest = studio_approval.stage_digest(
-                        self.reference,
-                        self.image,
-                        _engine_command(prefix, self.env, create),
-                        _engine_command(prefix, self.env, ("start", "--attach", ident)),
-                    )
-                    self.studio.admit_stage(self.token, ident, digest, seconds)
-                    self.still_accepted()
-                except (OSError, ValueError):
-                    raise Refusal("studio-stage-admission") from None
             proof = self.attached(
                 phase, name, ident, seconds, details, detailed_stage, expected
             )
         except _Unreaped:
             self.retain = True
-            if self.studio is not None:
-                self.studio.cancel()
             raise Refusal("cleanup") from None
-        except BaseException:
-            if self.studio is not None:
-                self.studio.cancel()
-            raise
         finally:
             try:
                 with details.step("cleanup", phase + "-container-cleanup"):
-                    removed_id = self.clean(name, phase, ident)
+                    self.clean(name, phase, ident)
             except (Refusal, KeyboardInterrupt, _Unreaped):
                 # Do not remove a scratch directory a container may still use.
                 self.retain = True
                 raise Refusal("cleanup") from None
-        return proof, ident, removed_id
+        return proof
 
     def validate_layout(self, offline, state, mounts, ports, network):
         if (
@@ -1638,34 +1548,15 @@ def _scripts(box, version, stage=_STAGE):
     return common + stage, common + bridge + _PROBE, settings
 
 
-def _backend(root, reference, *, studio=None, engine=None, still_accepted=None):
-    if studio is None:
-        env = _private_env(root)
-        podman = shutil.which("podman", path=env["PATH"])
-        if podman is None:
-            raise Refusal("backend")
-        template = "{{.Host.Security.Rootless}}"
-        wanted = b"true\n"
-        prefix = podman
-    else:
-        podman, reviewed, store = engine
-        env = _private_env(root, reviewed)
-        if "CONTAINERS_STORAGE_CONF" in reviewed:
-            env["CONTAINERS_STORAGE_CONF"] = reviewed["CONTAINERS_STORAGE_CONF"]
-        if "CONTAINERS_CONF" in reviewed:
-            env["CONTAINERS_CONF_OVERRIDE"] = env["CONTAINERS_CONF"]
-            env["CONTAINERS_CONF"] = reviewed["CONTAINERS_CONF"]
-        prefix = podman()
-        template = (
-            "{{.Host.Security.Rootless}}\n{{.Host.ServiceIsRemote}}\n"
-            "{{.Store.GraphDriverName}}\n{{.Store.GraphRoot}}\n"
-            "{{.Store.RunRoot}}\n{{.Store.VolumePath}}"
-        )
-        wanted = b"true\nfalse\noverlay\n" + b"".join(
-            os.fsencode(row[0]) + b"\n" for row in store
-        )
+def _backend(root, reference):
+    env = _private_env(root)
+    podman = shutil.which("podman", path=env["PATH"])
+    if podman is None:
+        raise Refusal("backend")
+    template = "{{.Host.Security.Rootless}}"
+    wanted = b"true\n"
     code, output = _checked(
-        prefix,
+        podman,
         env,
         ("info", "--format", template),
         category="backend",
@@ -1674,7 +1565,7 @@ def _backend(root, reference, *, studio=None, engine=None, still_accepted=None):
         raise Refusal("backend")
     template = "{{.ID}}\n{{.Digest}}\n{{.Os}}\n{{.Architecture}}"
     code, output = _checked(
-        podman() if studio is not None else podman,
+        podman,
         env,
         ("image", "inspect", "--format", template, reference),
         category="stage-image",
@@ -1685,15 +1576,7 @@ def _backend(root, reference, *, studio=None, engine=None, still_accepted=None):
     if code or len(lines) != 4 or lines[1:] != [digest, b"linux", arch]:
         raise Refusal("stage-image")
     image = _one_line(lines[0].removeprefix(b"sha256:") + b"\n", SHA256, "stage-image")
-    return _Scratch(
-        root,
-        podman,
-        env,
-        image,
-        studio=studio,
-        reference=reference,
-        still_accepted=still_accepted,
-    )
+    return _Scratch(root, podman, env, image)
 
 
 def check(box, version):
@@ -1706,113 +1589,7 @@ def check_release(box, version):
     return _check(box, version, _PRIMARY_STAGE)
 
 
-def _studio_engine(files, box, engine):
-    reviewed = dict(engine.environment)
-    if "HOME" not in reviewed or reviewed.keys() & {
-        "CONTAINER_HOST",
-        "CONTAINER_CONNECTION",
-        "CONTAINERS_CONF_OVERRIDE",
-        "CONTAINERS_CONF_MODULES",
-        "CONTAINERS_STORAGE_CONF_OVERRIDE",
-        "STORAGE_DRIVER",
-        "STORAGE_OPTS",
-    }:
-        raise studio_approval.Unverified()
-    prefix = engine.prefix(box)
-    elf = studio_approval.file_stamp(os.stat(prefix[0]))
-    storage = None
-    if "CONTAINERS_STORAGE_CONF" in reviewed:
-        path = Path(reviewed["CONTAINERS_STORAGE_CONF"])
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        files.callback(os.close, fd)
-        row = os.fstat(fd)
-        studio_approval.require(
-            path.is_absolute()
-            and path.resolve(strict=True) == path
-            and stat.S_ISREG(row.st_mode)
-            and row.st_uid == os.getuid()
-            and not row.st_mode & 0o7022
-            and row.st_nlink == 1
-            and 0 < row.st_size <= 65536
-        )
-        storage = (str(path), studio_approval.file_stamp(row))
-
-    def recheck():
-        try:
-            studio_approval.require(
-                engine.prefix(box) == prefix
-                and studio_approval.file_stamp(os.stat(prefix[0])) == elf
-            )
-            if storage is not None:
-                studio_approval.require(
-                    path.resolve(strict=True) == path
-                    and studio_approval.file_stamp(os.fstat(fd)) == storage[1]
-                    and studio_approval.file_stamp(path.lstat()) == storage[1]
-                )
-            return prefix
-        except (OSError, ValueError, box.BoxError):
-            raise Refusal("studio-stage-admission") from None
-
-    recheck()
-    return recheck, reviewed, engine.store, elf, storage
-
-
-def _check_studio_approval(
-    box, version, *, deadline_ns, review=None, engine=None, still_accepted=None
-):
-    """Use the one accepted review and authenticated fixture channel, or refuse."""
-    if not web_studio_compat.is_supported_studio_version(version):
-        raise Refusal("unsupported-version")
-    with contextlib.ExitStack() as files:
-        try:
-            studio_approval.require(
-                type(deadline_ns) is int
-                and review is not None
-                and engine is not None
-                and callable(still_accepted)
-                and review._attempt._accepted_stop is not None
-                and not review._attempt._review_consumed
-                and review._attempt.graceful.owning_engine is engine
-                and deadline_ns
-                == int(review._attempt.deadline * studio_approval.SECOND)
-            )
-            studio_approval.Wire.remaining(deadline_ns)
-            descriptor = os.environ.get(studio_approval.FD_ENV)
-            studio_approval.require(descriptor is not None)
-            recheck, reviewed, store, elf, storage = _studio_engine(files, box, engine)
-            digest = studio_approval.review_digest(
-                review.workspace_id,
-                review.project,
-                review.container_id,
-                review._source[1],
-                *review._source[-2:],
-                elf,
-                store,
-                storage,
-            )
-            studio = studio_approval.Approval(files, descriptor, digest, deadline_ns)
-        except (
-            OSError,
-            ValueError,
-            box.BoxError,
-            AttributeError,
-            TypeError,
-            LookupError,
-        ):
-            raise Refusal("studio-stage-admission") from None
-        return _check(
-            box,
-            version,
-            _STUDIO_STAGE,
-            studio=studio,
-            engine=(recheck, reviewed, store),
-            still_accepted=still_accepted,
-        )
-
-
-def _check(
-    box, version, stage_source, *, studio=None, engine=None, still_accepted=None
-):
+def _check(box, version, stage_source):
     """Return one SHA-256 after exact-artifact startup, activation and cleanup."""
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise Refusal("unsupported-version")
@@ -1830,7 +1607,6 @@ def _check(
     details = _Details()
     scratch = None
     retain = False
-    probe_result = None
     with _termination():
         try:
             root = Path(
@@ -1840,26 +1616,12 @@ def _check(
             raise Refusal("backend") from None
         try:
             with _logged_phase("stage", version):
-                scratch = _backend(
-                    root,
-                    reference,
-                    studio=studio,
-                    engine=engine,
-                    still_accepted=still_accepted,
-                )
+                scratch = _backend(root, reference)
                 stage, probe, settings = _scripts(box, version, stage_source)
-                proof, _, removed_id = scratch.run(
-                    "stage", stage, (version,), _STAGE_SECONDS, details
-                )
+                proof = scratch.run("stage", stage, (version,), _STAGE_SECONDS, details)
             try:
                 with _logged_phase("probe", version):
-                    if studio is not None:
-                        try:
-                            studio.revoke(removed_id)
-                            studio.wire.idle()
-                        except (OSError, ValueError):
-                            raise Refusal("studio-stage-revocation") from None
-                    _, probe_id, probe_removed = scratch.run(
+                    scratch.run(
                         "probe",
                         probe,
                         (version, proof, settings),
@@ -1867,8 +1629,6 @@ def _check(
                         details,
                         expected=proof,
                     )
-                    if studio is not None:
-                        probe_result = (probe_id, probe_removed)
             except Refusal as error:
                 if error.category in CONFIRMED_REFUSALS:
                     raise Refusal(
@@ -1893,9 +1653,4 @@ def _check(
                             raise OSError()
                     except (OSError, KeyboardInterrupt):
                         raise Refusal("cleanup") from None
-        if studio is not None:
-            try:
-                studio.complete(probe_result[0], removed=probe_result[1])
-            except (OSError, ValueError):
-                raise Refusal("studio-stage-revocation") from None
         return proof

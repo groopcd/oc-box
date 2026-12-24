@@ -1146,7 +1146,6 @@ def client_command(
     if type(image_preview) is not bool:
         raise box.BoxError("Invalid private workspace image-preview setting.")
     active_engine = getattr(guarded, "engine_env", None)
-    reviewed = getattr(guarded, "owning_engine", None)
     if active_engine is None:
         active_engine = _borrowed_device_engine(data, guarded_container)
     if engine_env is not None and (
@@ -1317,20 +1316,15 @@ def client_command(
                         refusals = []
                         # Turning strictness on applies to this client at once.
                         required = strict or _strict_mounts_required(box, data)
-                        with (
-                            safeguard.reviewed_engine_scope(reviewed)
-                            if reviewed is not None
-                            else contextlib.nullcontext()
-                        ):
-                            sources = preview.host_export_mounts(
-                                box,
-                                data,
-                                container,
-                                refusals=refusals,
-                                custom_args=custom_args,
-                                strict=required,
-                                **engine_options,
-                            )
+                        sources = preview.host_export_mounts(
+                            box,
+                            data,
+                            container,
+                            refusals=refusals,
+                            custom_args=custom_args,
+                            strict=required,
+                            **engine_options,
+                        )
                         if sources is None:
                             raise file_preview_host.PreviewError(
                                 "host-mounts-unverified",
@@ -2683,7 +2677,6 @@ class Owner:
         self._guest_proof = None
         self._retained_studio = None
         self._engine_env = None
-        self._reviewed_engine = None
         self._live_worker_token = None
 
     def __enter__(self):
@@ -2703,9 +2696,8 @@ class Owner:
         guarded = safeguard.current() if safeguard else None
         pinned = getattr(guarded, "engine_env", None)
         # Request threads do not inherit Admission. Keep only the verified
-        # Podman environment and optional reviewed binding, never in a reply.
+        # Podman environment, never in a reply.
         self._engine_env = pinned.copy() if pinned is not None else None
-        self._reviewed_engine = getattr(guarded, "owning_engine", None)
         if named and guarded:
             # These startup envelopes were verified separately. Do not waive
             # either exact readiness check to let one masquerade as the other.
@@ -2832,7 +2824,6 @@ class Owner:
                     stdout=subprocess.PIPE,
                     stderr=self.error_file,
                     start_new_session=True,
-                    **getattr(command, "engine_spawn_options", {}),
                 )
             assert self.child.stdout is not None
             output = bytearray()
@@ -3050,12 +3041,7 @@ class Owner:
             engine_options = (
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
             )
-            with (
-                history_recovery.budget(4),
-                self.box.runtime_safeguard.reviewed_engine_scope(self._reviewed_engine)
-                if self._reviewed_engine is not None
-                else contextlib.nullcontext(),
-            ):
+            with history_recovery.budget(4):
                 live = False
                 if not may_reselect:
                     report = ui_state.read_snapshot(

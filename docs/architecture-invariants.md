@@ -777,7 +777,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   recovery Reader lease, its helper commands, and the owner's request and
   host-open workers; a thread does not inherit admission context. Never publish
   engine selectors in socket replies or forward provider secrets to the Reader,
-  tab probes, or mount rechecks.
+  tab probes, or mount rechecks. Records targeting the removed
+  `studio-graceful-init` conversion stay refused (`graceful_pending`); never
+  adopt, retire or clear them.
 - **`guarded_devices.py`**: Narrow owning admission for previously registered
   direct accelerator/render character nodes and the exact `/dev/kvm:rw` binding.
   Keep workspace devices out of isolated native preflight. Require local
@@ -1055,10 +1057,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **Studio has one path**: `oc-box web` attaches to a running workspace or runs
   as its foreground owner (`web_studio_attach.py`). The installed Studio path,
   with its own guest owner and replacement runtime, was removed; do not add
-  another owner type. The `oc-box start` conversion offer still uses
-  `web_studio_guest_passive_stop.py`, the pinned engine helper in
-  `web_studio_guest_resident_producer.py` and the host terminal in
-  `web_manager_foreground.py`.
+  another owner type. `oc-box start` makes no Web Studio conversion offer; live
+  Studio borrows the host terminal through `studio_init_offer.terminal()`.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
   owner lease. Default live Studio confirms the native pairing without mounting
   or serving Original OpenCode. Restricted Studio keeps the reviewed native
