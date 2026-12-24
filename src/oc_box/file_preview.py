@@ -267,6 +267,47 @@ def client_binding(
     return binding
 
 
+def _changeable_from_a_container(path, writable):
+    """Whether any step on the way to ``path`` lies in a folder a container writes.
+
+    Podman resolves a bind source again at each container start, so such a path
+    can be redirected and then restored, hiding what is really mounted.
+    """
+    folders = set()
+    for source in writable:
+        try:
+            info = os.stat(source)
+        except OSError:
+            continue
+        folders.add((info.st_dev, info.st_ino))
+    current, parts, links = "/", path.split("/")[1:], 0
+    while parts:
+        try:
+            info = os.stat(current)
+        except OSError:
+            return True
+        if (info.st_dev, info.st_ino) in folders:
+            return True
+        name = parts.pop(0)
+        if name in ("", "."):
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        step = os.path.join(current, name)
+        if not os.path.islink(step):
+            current = step
+            continue
+        links += 1
+        if links > 40:
+            return True
+        target = os.readlink(step)
+        if target.startswith("/"):
+            current = "/"
+        parts = target.split("/") + parts
+    return False
+
+
 def host_export_mounts(
     box, data, container, *, refusals=None, engine_env=None, custom_args=False
 ):
@@ -318,6 +359,13 @@ def host_export_mounts(
         sources = {data["project"]}
         inactive_sources = set()
         volumes = {}
+        writable = set()
+        extra = []
+        standard = (
+            box.container_project(data),
+            data.get("home"),
+            runtime_slot.SLOT_ROOT,
+        )
         phase = "workspace-registry-unverified"
         registry = box.workspace_paths()
         if len(registry) > 512:
@@ -372,8 +420,18 @@ def host_export_mounts(
                     if volumes.setdefault(name, source) != source:
                         return refuse(phase)
                 (inactive_sources if inactive else sources).add(source)
+                if mount.get("RW") is not False:
+                    writable.add(source)
+                if ident == container and mount.get("Destination") not in standard:
+                    extra.append(source)
         if remaining or len(sources | inactive_sources) > 512 or len(volumes) > 128:
             return refuse(phase)
+        # Overlay upper folders are not listed as mounts, so they are refused too.
+        if custom and (
+            any("upperdir=" in str(option) for option in data["podman_args"])
+            or any(_changeable_from_a_container(path, writable) for path in extra)
+        ):
+            return refuse("custom-mount-changeable")
         if volumes:
             phase = "volume-inspect-unverified"
             result = query("volume", "inspect", *sorted(volumes))

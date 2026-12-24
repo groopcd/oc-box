@@ -75,6 +75,7 @@ class PreviewError(ValueError):
 _OPEN_FAILURES = frozenset(
     (
         "mount-recheck-unverified",
+        "custom-mount-changeable",
         "artifact-rejected",
         "desktop-session-unavailable",
         "desktop-tools-unavailable",

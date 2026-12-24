@@ -149,10 +149,11 @@ _TEXT_BASENAMES = frozenset(
 )
 
 _CUSTOM_ARGS_CAUTION = (
-    "Caution: this workspace was created with --podman-arg. oc-box checks the folders "
-    "Podman reports, but custom arguments can give access it cannot see, so a program "
-    "in the workspace could swap this file before your desktop opens it. To turn this "
-    "off, use Settings, Open on host with --podman-arg."
+    "Caution: this workspace was created with --podman-arg. oc-box only checks that no "
+    "mounted folder exposes the folder it stages this file in. Other arguments or "
+    "mounts, such as --privileged, --pid=host, a control socket or a desktop settings "
+    "folder, can still let a program in the workspace change what your desktop opens. "
+    "To turn this off, use Settings, Open on host with --podman-arg."
 )
 
 _SENSITIVE_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".kube"})
@@ -752,6 +753,7 @@ def _dispatch_host_open(
         explanation = {
             "mount-recheck-unverified": "oc-box could not verify which folders the containers can reach",
             "runtime-staging-overlaps-mount": "a container mounts the folder oc-box uses to stage files",
+            "custom-mount-changeable": "a --podman-arg mount comes from inside a folder a workspace can change, or uses an overlay upperdir",
         }.get(reason)
         return {
             "ok": False,

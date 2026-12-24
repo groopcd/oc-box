@@ -687,10 +687,13 @@ runs `oc-box web`.
 
 **Workspaces created with `--podman-arg`.** oc-box cannot fully check what custom
 Podman arguments give a workspace. Studio still offers **Open on host** there,
-with a caution, after checking that no folder Podman reports as mounted exposes
-the folder used to stage the file. Arguments such as `--privileged` or
-`--pid=host` can grant access that this check cannot see, and a program in such
-a workspace could then swap the file just before your desktop opens it. For the
+with a caution. It only checks that no mounted folder exposes the folder used to
+stage the file. Other arguments or mounts, such as `--privileged`, `--pid=host`,
+a control socket or a desktop settings folder, can still let a program in such a
+workspace change what your desktop opens. Opening is refused when a
+`--podman-arg` mount comes from inside a folder a workspace can write (for
+example a subfolder of the project mounted again elsewhere), because it could be
+redirected unnoticed, and when an argument sets an overlay `upperdir`. For the
 strict behaviour, save `--host-file-open-podman-args off`; it applies at once.
 Turning it back on applies the next time `oc-box web` starts. This switch does
 not change the terminal's Ctrl-click opening, which still refuses these

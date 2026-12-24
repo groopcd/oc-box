@@ -75,11 +75,11 @@ INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
 INVALID_FEATURES_SIDEBAR = "Features sidebar preference must be a boolean."
 INVALID_FACTORY = "Factory menu preference must be a boolean."
 PODMAN_ARGS_OPEN_WARNING = (
-    "Affects only workspaces created with --podman-arg. oc-box still checks every "
-    "folder Podman reports as mounted, but custom arguments such as --privileged "
-    "or --pid=host can give a workspace access it cannot see. A program in such a "
-    "workspace could swap a file just before your desktop opens it. Turn this off "
-    "for the strict behaviour."
+    "Affects only workspaces created with --podman-arg. oc-box only checks that no "
+    "mounted folder exposes the folder it stages files in. Other arguments or mounts, "
+    "such as --privileged, --pid=host, a control socket or a desktop settings folder, "
+    "can still let a program in such a workspace change what your desktop opens. Turn "
+    "this off for the strict behaviour."
 )
 INVALID_ADDON = "A known add-on and a boolean setting are required."
 INVALID_STARTUP_LOGO = "Startup logo preference must be ascii or graphics."

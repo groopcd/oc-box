@@ -2,8 +2,10 @@
 
 import json
 import os
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -348,6 +350,10 @@ class PreviewAdmissionTests(unittest.TestCase):
             with (
                 self.subTest(podman_args="podman_args" in data, opted=custom_args),
                 patch.object(box, "workspace_paths", return_value=[]),
+                # These paths are synthetic; redirection has its own test.
+                patch.object(
+                    file_preview, "_changeable_from_a_container", return_value=False
+                ),
                 patch.object(
                     box,
                     "podman",
@@ -362,6 +368,63 @@ class PreviewAdmissionTests(unittest.TestCase):
                     ),
                     expected,
                 )
+
+    def test_custom_args_refuse_mounts_a_container_could_redirect(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            project = root / "project"
+            outside = root / "outside"
+            for folder in (project / "cache", outside / "data"):
+                folder.mkdir(parents=True)
+            (root / "link-into-project").symlink_to(project / "cache")
+            # A link a container can rewrite, reached through a harmless name.
+            (project / "cache" / "hop").symlink_to(outside / "data")
+            data = {
+                **self.data,
+                "project": str(project),
+                "podman_args": ["--volume=synthetic"],
+            }
+            base = [
+                {**self.info["Mounts"][0], "Source": str(project), "RW": True},
+                self.info["Mounts"][1],
+            ]
+            volume = json.dumps([self.volume])
+            ids = self.container_id + "\n"
+            for source, options, refused in (
+                (outside / "data", [], False),
+                (project, [], False),
+                (project / "cache", [], True),
+                (root / "link-into-project", [], True),
+                (project / "cache" / "hop", [], True),
+                (outside / "data", ["--volume=/a:/b:O,upperdir=/u,workdir=/w"], True),
+            ):
+                extra = {"Type": "bind", "Source": str(source), "Destination": "/data"}
+                info = {**self.info, "Mounts": [*base, extra]}
+                replies = (ids, json.dumps([info]), volume, ids)
+                with (
+                    self.subTest(source=source.name, options=options),
+                    patch.object(box, "workspace_paths", return_value=[]),
+                    patch.object(
+                        box,
+                        "podman",
+                        side_effect=[
+                            SimpleNamespace(returncode=0, stdout=reply)
+                            for reply in replies
+                        ],
+                    ),
+                ):
+                    refusals = []
+                    sources = file_preview.host_export_mounts(
+                        box,
+                        {**data, "podman_args": [*data["podman_args"], *options]},
+                        self.container_id,
+                        refusals=refusals,
+                        custom_args=True,
+                    )
+                    self.assertEqual(sources is None, refused, refusals)
+                    self.assertEqual(
+                        refusals, ["custom-mount-changeable"] if refused else []
+                    )
 
     def test_refuses_unowned_or_bind_backed_volume_before_stat(self):
         for field, value in (

@@ -2577,9 +2577,10 @@ class AttachedStudioOwner:
     def host_mount_sources(self, *, deadline=None, check=None):
         """Host paths containers can reach, or None when host open is unverified."""
         if __package__:
-            from . import file_preview, history_recovery
+            from . import file_preview, file_preview_host, history_recovery
         else:
             import file_preview
+            import file_preview_host
             import history_recovery
 
         def verify():
@@ -2607,14 +2608,20 @@ class AttachedStudioOwner:
             )
             if binding is None or binding[0] != container:
                 return None
+            refusals = []
             sources = file_preview.host_export_mounts(
                 box,
                 self.pinned_data(),
                 container,
+                refusals=refusals,
                 engine_env=self._engine_env,
                 custom_args=custom_args,
             )
         verify()
+        if "custom-mount-changeable" in refusals:
+            raise file_preview_host.PreviewError(
+                "A custom mount could be redirected.", reason="custom-mount-changeable"
+            )
         return sources
 
     def live_file_preview(self, payload, *, deadline=None, check=None):

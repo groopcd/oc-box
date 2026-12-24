@@ -1380,7 +1380,9 @@ def run_browser_smoke(
                 ).to_have_count(0)
                 expect(verify).to_be_hidden()
                 expect(implementation_start).to_be_disabled()
-                factory_panel.get_by_role("button", name="I checked the run list").click()
+                factory_panel.get_by_role(
+                    "button", name="I checked the run list"
+                ).click()
                 expect(implementation_start).to_be_enabled()
                 expect(goal).to_have_value("PRIVATE_LOST_IMPLEMENTATION_GOAL")
                 expect(
@@ -2341,7 +2343,9 @@ def run_browser_smoke(
                     )
                     expect(factory).not_to_be_checked()
                     expect(file_open).to_have_value(value)
-                expect(settings).to_contain_text("custom arguments such as --privileged")
+                expect(settings).to_contain_text(
+                    "such as --privileged, --pid=host, a control socket"
+                )
 
                 # Eager + creates a real new ses... session immediately and switches to it;
                 # closing that active tab via × sends close_tab and returns cleanly!
