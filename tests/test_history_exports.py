@@ -364,7 +364,9 @@ class HistoryExportsTests(unittest.TestCase):
         self.assertNotIn(
             "Session history synced to your normal host", output.getvalue()
         )
-        self.assertEqual(len(self.server.calls), 3 * 7)
+        # A post-stop Reader skips unfinished entries. This fake native export
+        # still returns one, so that disagreement keeps the neighbour pending.
+        self.assertEqual(len(self.server.calls), 3 * 8)
 
     def test_stop_admission_is_rechecked_before_next_request_without_replay(self):
         self.server.sessions = {"ses_one": self.export("ses_one")}

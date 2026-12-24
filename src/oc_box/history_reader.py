@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
 import sqlite3
 import stat
@@ -95,6 +96,8 @@ GUARD_CATEGORIES = frozenset(
         "database-unsafe",
         "database-invalid",
         "database-schema",
+        "copy-space",
+        "copy-failed",
         "schedule-schema",
         "schedule-present",
         "job-schema",
@@ -2349,6 +2352,123 @@ def _remote_environment(home, *, version=None):
             version=version,
         )
         yield root, env
+
+
+# Rows a starting server would act on, and secrets that reading history needs
+# none of. Removed from a copy only, never from the workspace's own store.
+_COPY_CLEARED_TABLES = (
+    "schedule",
+    "automation",
+    "job",
+    "session_inbox",
+    "machine",
+    "workspace",
+    "worktree",
+    "project_directory",
+    "credential",
+    "account_state",
+    "account",
+    "control_account",
+    "env_secret",
+)
+_COPY_CLEARED_KEYS = (
+    "video-leader",
+    "video:*",
+    "push:*",
+    "workspace.idle:*",
+    "job.background/*",
+)
+_COPY_SPARE = 64 * 1024 * 1024
+
+
+def copy_history_source(home, root, deadline):
+    """Copy a history store that must not have a server started on it.
+
+    The original is only read. Whatever a server does with the copy is thrown
+    away with ``root``, and the work it could carry out is removed first.
+    Returns the data home that holds the copy.
+    """
+    source = Path(home) / ".local/share/opencode"
+    database = source / "oc-box-v2.db"
+    data_home = Path(root) / "copy"
+    target = data_home / "opencode"
+
+    def budget(*_progress):
+        if time.monotonic() >= deadline:
+            raise Refusal("deadline")
+
+    try:
+        # A killed helper can leave an earlier copy. The workspace lock means
+        # none is in use.
+        for stale in Path(root).parent.glob("oc-box-history-*/copy"):
+            info = stale.parent.lstat()
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
+                shutil.rmtree(stale, ignore_errors=True)
+        (target / "blobs").mkdir(mode=0o700, parents=True)
+        blobs = []
+        with contextlib.suppress(FileNotFoundError):
+            with os.scandir(source / "blobs") as entries:
+                blobs = list(entries)
+        if not all(e.is_file(follow_symlinks=False) for e in blobs):
+            # Copying only part of the attachments would lose some silently.
+            raise Refusal("blob-state")
+        needed = sum(e.stat(follow_symlinks=False).st_size for e in blobs)
+        for path in (database, database.with_name(database.name + "-wal")):
+            with contextlib.suppress(FileNotFoundError):
+                needed += path.stat().st_size
+        if shutil.disk_usage(root).free < needed + _COPY_SPARE:
+            raise Refusal("copy-space")
+        for entry in blobs:
+            budget()
+            # A new file time keeps native's age-based sweep away from the copy.
+            shutil.copyfile(entry.path, target / "blobs" / entry.name)
+        copy = target / database.name
+        os.close(os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        with (
+            contextlib.closing(
+                sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+            ) as old,
+            contextlib.closing(sqlite3.connect(copy)) as new,
+        ):
+            old.backup(new, pages=1024, progress=budget)
+            new.execute("PRAGMA secure_delete = ON")
+            tables = {
+                row[0]
+                for row in new.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            for table in _COPY_CLEARED_TABLES:
+                if table in tables:
+                    new.execute(f'DELETE FROM "{table}"')
+            projects = {row[1] for row in new.execute("PRAGMA table_info(project)")}
+            if "sandboxes" in projects:
+                new.execute("UPDATE project SET sandboxes = '[]'")
+            if "kv" in tables:
+                for pattern in _COPY_CLEARED_KEYS:
+                    new.execute("DELETE FROM kv WHERE key GLOB ?", (pattern,))
+            columns = {row[1] for row in new.execute("PRAGMA table_info(session_v2)")}
+            if {"time_busy", "time_idle"} <= columns:
+                # Native hides an older idle time while a session is busy.
+                new.execute(
+                    "UPDATE session_v2 SET time_idle = NULL WHERE time_busy IS NOT NULL "
+                    "AND (time_idle IS NULL OR time_busy > time_idle)"
+                )
+            claims = [
+                f"{name} = NULL"
+                for name in ("time_suspended", "time_compacting", "time_busy")
+                if name in columns
+            ]
+            if "resume_attempts" in columns:
+                claims.append("resume_attempts = 0")
+            if claims:
+                new.execute("UPDATE session_v2 SET " + ", ".join(claims))
+            new.commit()
+    except sqlite3.Error:
+        raise Refusal("database-invalid") from None
+    except OSError:
+        raise Refusal("copy-failed") from None
+    return data_home
 
 
 @contextlib.contextmanager
