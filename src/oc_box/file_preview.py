@@ -490,10 +490,10 @@ def host_export_mounts(
                 return refuse(phase)
             if file_preview_host.staging_exposure(pid):
                 return refuse("container-mount-exposes-staging")
-        # The kernel reports an upper folder as the text it was given, so one that
-        # a container could redirect shows nothing about where writes go.
         if unreported:
             return refuse("overlay-mount-unverified")
+        # The kernel reports an upper folder as the text it was given, so one that
+        # a container could redirect shows nothing about where writes go.
         if any(
             file_preview_host.overlaps_staging(path)
             or _changeable_from_a_container(path, writable)

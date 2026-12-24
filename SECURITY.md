@@ -310,6 +310,9 @@ And only mounts are checked: arguments or mounts that grant other access, such
 as `--privileged`, `--pid=host`, a control socket or a desktop settings folder,
 can still let a program in a workspace change what your desktop opens.
 
+The checks run when a file is opened. Staged copies are kept for about a day, so
+a container that redirects a mount afterwards could reach earlier copies.
+
 ## Opt-in native TUI host clipboard
 
 `--host-clipboard` separately enables a host clipboard reader for this and future
