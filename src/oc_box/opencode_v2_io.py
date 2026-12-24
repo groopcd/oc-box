@@ -592,7 +592,7 @@ def verified_web_sessions(request, members, *, directory=None):
     return verified
 
 
-def checked_export(request, ident, *, export_request=None):
+def checked_export(request, ident, *, export_request=None, idle=False):
     """Native export filters unsettled messages; never accept that as full history.
 
     A running shell/compaction, or an unfinished assistant with nothing settled
@@ -600,6 +600,10 @@ def checked_export(request, ident, *, export_request=None):
     the session has already moved past (a settled message follows it and the
     session is idle) will never settle: native keeps it out of its export, so the
     archive mirrors that export and the omitted count is reported separately.
+
+    ``idle`` means the caller verified that the workspace's processes were gone
+    before this source was opened. Nothing can finish any unsettled entry then,
+    so all of them are left out and counted in the same way.
     """
     route = "/api/session/" + quote(ident, safe="") + "/message?limit=100"
     expected, identities, cursors = [], set(), set()
@@ -622,7 +626,10 @@ def checked_export(request, ident, *, export_request=None):
             if message["id"] in identities:
                 raise FixedError(HISTORY_INCONSISTENT)
             kind = message.get("type")
-            if kind in ("shell", "compaction") and message.get("status") == "running":
+            running = (
+                kind in ("shell", "compaction") and message.get("status") == "running"
+            )
+            if running and not idle:
                 raise UnsettledExport(
                     "running-shell" if kind == "shell" else "running-compaction"
                 )
@@ -630,7 +637,7 @@ def checked_export(request, ident, *, export_request=None):
                 kind == "assistant" and message.get("time", {}).get("completed") is None
             )
             identities.add(message["id"])
-            if trailing_unfinished:
+            if running or trailing_unfinished:
                 omitted += 1
             else:
                 expected.append(message)
@@ -642,7 +649,7 @@ def checked_export(request, ident, *, export_request=None):
         if cursor in cursors:
             raise FixedError(HISTORY_CURSOR)
         cursors.add(cursor)
-    if trailing_unfinished:
+    if trailing_unfinished and not idle:
         raise UnsettledExport("assistant-tail")
     response = (request if export_request is None else export_request)(
         "GET", "/api/experimental/session/" + quote(ident, safe="") + "/export"
@@ -663,7 +670,7 @@ def checked_export(request, ident, *, export_request=None):
     return exported
 
 
-def _quiet_export_wire(request, ident):
+def _quiet_export_wire(request, ident, *, idle=False):
     """Keep the native JSON only if it represents exactly the checked result."""
     wire, native_value = b"", None
 
@@ -674,7 +681,7 @@ def _quiet_export_wire(request, ident):
             wire, native_value = raw, response["data"]
         return response
 
-    checked = checked_export(request, ident, export_request=read_export)
+    checked = checked_export(request, ident, export_request=read_export, idle=idle)
     if wire and checked is native_value:
         return wire
     # An interrupted-count annotation changes the object; do not emit the
@@ -2175,7 +2182,8 @@ def history_worker():
                 value = (
                     session_inventory(bounded_request, directory)
                     if action == "sessions"
-                    else checked_export(bounded_request, session)
+                    # This worker only ever serves a post-stop Reader.
+                    else checked_export(bounded_request, session, idle=True)
                 )
                 body = json.dumps(value).encode("utf-8")
                 action_limit = min(
@@ -2333,16 +2341,17 @@ def main(argv):
         ) as request:
             if endpoint is not None and not quiet:
                 request = partial(live_history_request, request)
+            idle = settings.get("idle") is True
             if checked_wire:
                 sys.stdout.buffer.write(
-                    _quiet_export_wire(request, settings["session"])
+                    _quiet_export_wire(request, settings["session"], idle=idle)
                 )
                 sys.stdout.buffer.flush()
                 return
             value = (
                 session_inventory(request, settings["directory"])
                 if action == "sessions"
-                else checked_export(request, settings["session"])
+                else checked_export(request, settings["session"], idle=idle)
             )
             print(json.dumps(value, separators=(",", ":")), flush=True)
     elif action in ("web-sessions", "open-tab-sessions"):

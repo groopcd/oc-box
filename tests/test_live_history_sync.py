@@ -386,6 +386,28 @@ class LiveExportWorkerTests(unittest.TestCase):
                 json.loads(wire)["data"][opencode_v2_io.INTERRUPTED], {"assistant": 1}
             )
 
+    def test_idle_export_omits_unsettled_entries(self):
+        kept = {"id": "msg_u1", "type": "user", "text": "hi", "time": {"created": 1}}
+        self.srv.add_session(
+            "ses_cut",
+            messages=[
+                kept,
+                {"id": "msg_s1", "type": "shell", "status": "running"},
+                {"id": "msg_t1", "type": "assistant", "time": {"created": 2}},
+            ],
+            export_messages=[kept],
+        )
+        with self._worker() as worker:
+            refused = worker.run("export", session="ses_cut")
+            self.assertEqual(refused.returncode, 2)
+            result = worker.run("export", session="ses_cut", idle=True)
+            self.assertEqual(result.returncode, 0)
+            exported = json.loads(result.stdout)
+            self.assertEqual(exported["messages"], [kept])
+            self.assertEqual(exported[opencode_v2_io.INTERRUPTED], {"assistant": 2})
+            with self.assertRaises(lhs.LiveWorkerError):
+                worker.run("sessions", idle=True)
+
     def test_transport_loss_sets_audited_disconnect_and_refuses_reuse(self):
         self.srv.add_session("ses_drop")
         self.srv.drop_on_path = "/export"

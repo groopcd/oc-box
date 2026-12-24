@@ -178,6 +178,9 @@ class HistoryWaitTimeout(BoxError):
 
 _TTY_PROGRESS = ContextVar("oc_box_tty_progress", default=())
 _QUIET_SYNC_BINDING = ContextVar("oc_box_quiet_sync_binding", default=None)
+# None outside ``sync``; True once sync has proved that the workspace it is
+# reading was stopped, so that nothing left unfinished in it can still finish.
+_IDLE_HISTORY_SOURCE = ContextVar("oc_box_idle_history_source", default=None)
 _QUIT_EXPORT_CONNECTION = ContextVar("oc_box_quit_export_connection", default=None)
 _QUIT_FORCE_FULL_SESSIONS = ContextVar("oc_box_quit_force_full_sessions", default=None)
 _QUIT_FORCE_REIMPORT_SESSIONS = ContextVar(
@@ -2897,6 +2900,8 @@ def start_container(path, data):
             **({"env": local_env, "local_only": True} if verified_standalone else {}),
         )
     _, reset_container = _RESET_CONTAINER.get()
+    if binding is None and _IDLE_HISTORY_SOURCE.get() is False:
+        info = _idle_sync_container(data, info)
     if info is None:
         if reset_container is not None:
             raise BoxError(_RESET_CONTAINER_MISSING)
@@ -5160,6 +5165,10 @@ def run_v2_history(data, action, **settings):
         else None
     )
     reader = history_reader.current()
+    # A Reader only ever runs after the workspace stopped. Nothing left over in
+    # an idle source can still finish, so its export skips unfinished entries.
+    idle = action == "export" and (_IDLE_HISTORY_SOURCE.get() or reader is not None)
+    idle_options = {"idle": True} if idle else {}
     worker = _LIVE_EXPORT_WORKER.get()
     recovery_worker = (
         worker is not None
@@ -5182,6 +5191,7 @@ def run_v2_history(data, action, **settings):
                 "session": settings.get("session"),
                 "wire": action == "export",
                 "timeout": min(180.0, rem),
+                **idle_options,
             }
             if action == "export" and settings.get("if_not_match") is not None:
                 run_kwargs["if_not_match"] = settings["if_not_match"]
@@ -5254,6 +5264,7 @@ def run_v2_history(data, action, **settings):
                 "session": settings.get("session"),
                 "wire": checked_wire or (quiet and action == "export"),
                 "timeout": 180,
+                **idle_options,
             }
             if action == "export" and settings.get("if_not_match") is not None:
                 run_kwargs["if_not_match"] = settings["if_not_match"]
@@ -5314,6 +5325,7 @@ def run_v2_history(data, action, **settings):
                     "directory": container_project(data),
                     "endpoint": endpoint,
                     **settings,
+                    **idle_options,
                     **({"checked_export_wire": True} if checked_wire else {}),
                 }
             ),
@@ -6683,12 +6695,36 @@ def _capture_quiet_sync_binding(data):
     info = _inspect_sync_container(
         data, data["container"], resolve_name=True, engine_env=engine_env
     )
+    if history_recovery.verified_container_state(info, running=True):
+        # Left over from an earlier run; see _idle_sync_container.
+        _stop_quiet_sync_source({**data, "container": info["Id"]})
+        info = _inspect_sync_container(data, info["Id"], engine_env=engine_env)
     if not history_recovery.verified_container_state(info, running=False):
         return None
     mounts = _quiet_sync_mounts(data, info)
     if mounts is None:
         return None
     return _QuietSyncBinding(info["Id"], mounts, engine_env)
+
+
+def _idle_sync_container(data, info):
+    """Make sure the workspace ``sync`` found holds nothing that can still write.
+
+    No other oc-box owns it, so a running container is left over from an earlier
+    run. Sync stops it when it finishes anyway; stopping it first means that
+    unfinished work is known to be over instead of being refused.
+    """
+    if history_recovery.verified_container_state(info, running=True):
+        stop_container(data)
+        info = inspect_owned(data)
+    state = info.get("State") if isinstance(info, dict) else None
+    if info is None or (
+        isinstance(state, dict)
+        and state.get("Running") is False
+        and not state.get("Paused")
+    ):
+        _IDLE_HISTORY_SOURCE.set(True)
+    return info
 
 
 def _verify_quiet_sync_source(data, binding):
@@ -6835,6 +6871,12 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
     report = history_recovery.Report(manual=args.command == "sync")
     report_token = history_recovery.REPORT.set(report)
     binding_token = _QUIET_SYNC_BINDING.set(quiet_binding)
+    idle_token = _IDLE_HISTORY_SOURCE.set(
+        # A bound source was verified stopped when it was captured.
+        (quiet_binding is not None)
+        if args.command == "sync" and opencode_compat.major(version) == 2
+        else None
+    )
     standalone_container_token = None
     try:
         with loading_stage(f"Starting {data['distro']} container", stage="container"):
@@ -6843,6 +6885,9 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                 if guarded
                 else start_container(path, manual_source or data)
             )
+            if guarded and _IDLE_HISTORY_SOURCE.get() is False:
+                # A guarded start refuses a workspace that is not stopped.
+                _IDLE_HISTORY_SOURCE.set(True)
         if (
             not guarded
             and standalone
@@ -7248,6 +7293,7 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                     )
         finally:
             _QUIET_SYNC_BINDING.reset(binding_token)
+            _IDLE_HISTORY_SOURCE.reset(idle_token)
             try:
                 if report.attempted:
                     _report_history_result(report, recovered=recovered, error=error)
