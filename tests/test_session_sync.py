@@ -1183,36 +1183,52 @@ class SessionSyncTests(unittest.TestCase):
         self.assertEqual(annotation["version"], 1)
         self.assertEqual(annotation["sourceMetadata"], {"user": "original value"})
 
-    def test_host_child_links_refuse_replacement_and_keep_digest_pending(self):
-        ident = "ses_root"
-        source = {"info": self.session(ident), "messages": []}
+    def test_host_child_links_keep_that_archive_and_sync_the_others(self):
+        sources = {
+            ident: {"info": self.session(ident, updated), "messages": []}
+            for ident, updated in (("ses_root", 2), ("ses_other", 1))
+        }
+        archive = box.archive_session(sources["ses_root"], self.data)["info"]["id"]
         state = {
-            "sessions": [ident],
-            "last": ident,
-            "synced": {ident: "previous"},
-            "host_sessions": {ident: "ses_archive"},
+            "sessions": list(sources),
+            "last": "ses_root",
+            "synced": {"ses_root": "previous"},
+            "host_sessions": {"ses_root": archive},
         }
         box.atomic_json(box.session_file(self.path), state)
+
+        def native(*args, **kwargs):
+            children = any("parentID=" + archive in str(arg) for arg in args[0])
+            return self.result(
+                {"data": [{"id": "ses_host_child"}] if children else [], "cursor": {}}
+            )
+
         with (
-            patch.object(box, "list_container_sessions", return_value=[source["info"]]),
-            patch.object(box, "export_container_session", return_value=source),
             patch.object(
                 box,
-                "run",
-                return_value=self.result(
-                    {"data": [{"id": "ses_host_child"}], "cursor": {}}
-                ),
-            ) as run,
+                "list_container_sessions",
+                return_value=[source["info"] for source in sources.values()],
+            ),
+            patch.object(
+                box,
+                "export_container_session",
+                side_effect=lambda _data, ident: sources[ident],
+            ),
+            patch.object(box, "run", side_effect=native) as run,
+            patch.object(box, "verify_host_archive") as verify,
         ):
             with self.assertRaisesRegex(box.BoxError, "linked child sessions"):
                 box.sync_sessions(self.path, self.data)
         self.assertFalse(
-            any(
-                "delete" in call.args[0] or "import" in call.args[0]
-                for call in run.call_args_list
-            )
+            any("delete" in call.args[0] for call in run.call_args_list)
         )
-        self.assertEqual(box.session_state(self.path)["synced"], state["synced"])
+        self.assertEqual(
+            sum("import" in call.args[0] for call in run.call_args_list), 1
+        )
+        verify.assert_called_once()
+        synced = box.session_state(self.path)["synced"]
+        self.assertEqual(synced["ses_root"], "previous")
+        self.assertIn("ses_other", synced)
 
     def test_native_import_conflict_noop_is_not_marked_as_synced(self):
         source = {"info": self.session("ses_root"), "messages": []}

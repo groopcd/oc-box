@@ -1116,12 +1116,14 @@ this reserved key is retained under the annotation's ‘sourceMetadata’
 field.  Native parent links, fork state, permissions, and revert
 controls are not reactivated.  Replacing an archive refuses observed
 native host child links, because native deletion would recursively
-remove those conversations.  Successful V2 imports are re-exported to
-verify transcript and metadata before marking them synchronized.  Treat
-generated host conversations as archive mirrors, not bidirectional
-working copies.  Do not edit them or create native children while sync
-runs: the child preflight and replacement are not an atomic transaction
-with unrelated host clients.
+remove those conversations.  Only that archive is left as it was; the
+other sessions still synchronize, and the command reports how many were
+not updated.  Successful V2 imports are re-exported to verify transcript
+and metadata before marking them synchronized.  Treat generated host
+conversations as archive mirrors, not bidirectional working copies.  Do
+not edit them or create native children while sync runs: the child
+preflight and replacement are not an atomic transaction with unrelated
+host clients.
 
 An active oc-box launcher holds a workspace lock, so exit it before
 ordinary ‘sync’.  Use this after an OpenCode crash, missed exit-time
@@ -7751,20 +7753,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7090
 Node: Commands13267
-Node: Options246406
-Node: Lifecycle and persistence348595
-Node: Distribution images351249
-Node: Sessions and recovery356908
-Node: Devices and host permissions363878
-Node: Resource reports366235
-Node: Configuration and environment368597
-Node: Files382380
-Node: Exit status393378
-Node: Examples394786
-Node: Troubleshooting396954
-Node: Installation and manuals409625
-Node: Authors and license420416
-Node: See also421023
+Node: Options246533
+Node: Lifecycle and persistence348722
+Node: Distribution images351376
+Node: Sessions and recovery357035
+Node: Devices and host permissions364005
+Node: Resource reports366362
+Node: Configuration and environment368724
+Node: Files382507
+Node: Exit status393505
+Node: Examples394913
+Node: Troubleshooting397081
+Node: Installation and manuals409752
+Node: Authors and license420543
+Node: See also421150
 
 End Tag Table
 

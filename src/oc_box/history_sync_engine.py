@@ -210,6 +210,7 @@ def _archive_host_session_direct(
                     "Host archive has linked child sessions; refusing recursive replacement. "
                     "Container history and host conversations are retained."
                 )
+                error.history_host_children = True
             elif exc.category == "conflict":
                 error = box.BoxError(
                     "Host archive verification failed; history sync remains pending."
@@ -1127,6 +1128,7 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
         archives = path.parent / "history"
         archives.mkdir(exist_ok=True, mode=0o700)
         pending = []
+        kept_hosts = []
 
         @contextlib.contextmanager
         def publish_archive():
@@ -1612,21 +1614,36 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                     )
                 counts["unchanged"] += 1
                 continue
-            _archive_to_host(
-                box,
-                path,
-                data,
-                archived,
-                target,
-                ident,
-                state,
-                report,
-                replace=ident in state.get("host_sessions", {})
-                or ident in force_reimport,
-                audited=audited,
-                guarded_purge=guarded_purge,
-                recovery_fenced=recovery_fenced,
-            )
+            try:
+                _archive_to_host(
+                    box,
+                    path,
+                    data,
+                    archived,
+                    target,
+                    ident,
+                    state,
+                    report,
+                    replace=ident in state.get("host_sessions", {})
+                    or ident in force_reimport,
+                    audited=audited,
+                    guarded_purge=guarded_purge,
+                    recovery_fenced=recovery_fenced,
+                )
+            except box.BoxError as exc:
+                # This refusal comes before anything on the host changes, so it
+                # need not stop the other sessions. A purge needs every one.
+                if (
+                    not getattr(exc, "history_host_children", False)
+                    or audited
+                    or guarded_purge is not None
+                ):
+                    raise
+                if isinstance(state.get("db_hashes"), dict):
+                    state["db_hashes"].pop(ident, None)
+                    digests_seeded = True
+                kept_hosts.append(ident)
+                continue
             if report is not None:
                 report.phase = "verified checkpoint write"
             state["synced"][ident] = digest
@@ -1689,6 +1706,7 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
             not audited
             and guarded_purge is None
             and not pending
+            and not kept_hosts
             and db_snapshot is not None
             and box._valid_sha256(db_snapshot.get("disk_state_sha256"))
             and state.get("sessions")
@@ -1787,6 +1805,12 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 f"{len(pending)} session(s) not settled yet: "
                 + "; ".join(dict.fromkeys(pending))
                 + " Their last archives are retained and other sessions were synchronized."
+            )
+        if kept_hosts:
+            raise box.BoxError(
+                f"{len(kept_hosts)} session(s) not updated: the host archive has linked "
+                "child sessions, and replacing it would delete them. Other sessions were "
+                "synchronized. Remove those child sessions on the host, then sync again."
             )
         return bool(state.get("sessions"))
     finally:

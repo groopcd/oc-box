@@ -6146,10 +6146,12 @@ def guard_host_archive_children(path, data, ident):
     ):
         raise BoxError("Invalid host archive child inventory; no archive was replaced.")
     if response["data"]:
-        raise BoxError(
+        error = BoxError(
             "Host archive has linked child sessions; refusing recursive replacement. "
             "Container history and host conversations are retained."
         )
+        error.history_host_children = True
+        raise error
 
 
 _DEFAULT_GUARD_HOST_ARCHIVE_CHILDREN = guard_host_archive_children
