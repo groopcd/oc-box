@@ -1,11 +1,19 @@
 // The Factory screens inside OpenCode: everything that needs no OpenCode, so it
-// runs under `node --test`. It reads only, over the channel to the host.
+// runs under `node --test`. What they read and change goes over the channel to
+// the host, which refuses what it does not offer.
 
+import { randomUUID } from "node:crypto"
 import { connect } from "node:net"
 
 export const DIRECTORY = "/run/oc-box-factory-ui" // as factory_ui_relay.py
 export const REPLY_LIMIT = 600 * 1024
 export const DWELL_MS = 150 // how long rows must stay up before they count
+export const ARM_MS = 1000 // after the last row, before a key may allow anything
+export const WRITE_TIMEOUT = 60000 // starting Factory takes a while
+export const GOAL_BYTES = 4000
+export const ANSWER_BYTES = 1000
+export const MESSAGE_BYTES = 2000
+export const TRANSCRIPT_SHOWN = 512 * 1024 // characters kept of one agent's entries
 
 export const channelName = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value)
 
@@ -50,15 +58,16 @@ export function createChannel(name, { directory = DIRECTORY, timeout = 10000 } =
       chunks.push(chunk)
       if (chunk.includes(10)) done(parseReply(Buffer.concat(chunks), id))
     })
-    socket.write(`${JSON.stringify({ v: 1, id, action, payload, generation: null })}\n`)
+    const generation = options.generation ?? null
+    socket.write(`${JSON.stringify({ v: 1, id, action, payload, generation })}\n`)
   })
 }
 
-// The screens are offered only where an orchestrator coordinator answers: not
-// without the channel, with an older coordinator, or with none running.
+// The screens are offered where an orchestrator answers, or none runs yet and
+// they can start it: not without the channel or with an older coordinator.
 export async function answers(ask) {
   const reply = await ask("orch_snapshot", {}, { timeout: 1500 })
-  return reply.ok && Array.isArray(reply.data.runs)
+  return reply.ok ? Array.isArray(reply.data.runs) : reply.error === "unavailable"
 }
 
 export function capable(context) {
@@ -67,6 +76,9 @@ export function capable(context) {
     typeof context.ui.router.current === "function" &&
     typeof context.ui.dialog?.select === "function" &&
     typeof context.ui.dialog.set === "function" &&
+    typeof context.ui.dialog.prompt === "function" &&
+    // Without it nothing could tell whether text to approve is covered.
+    typeof context.renderer?.hitTest === "function" &&
     typeof context.keymap?.layer === "function" &&
     typeof context.keymap.mode?.current === "function"
 }
@@ -84,6 +96,77 @@ export const ERROR_TEXT = {
 }
 
 export const errorText = (code) => ERROR_TEXT[code] ?? "Factory could not answer."
+
+// ---- changes --------------------------------------------------------------------
+
+export const UNCONFIRMED_TEXT = "Not confirmed: check the run before trying again. Nothing was retried."
+
+// What a refusal says, as the line menu does. Nothing was changed.
+export const REFUSED_TEXT = {
+  unavailable: "Factory is not available for this workspace.",
+  invalid: "Invalid Factory request.",
+  "request-conflict": "This Factory start request key already belongs to different inputs.",
+  "receipt-expired": "This Factory start receipt is no longer available. Check the run list before starting another run.",
+  "receipt-capacity": "This Factory coordinator has reached its start receipt limit. Check the run list before starting another run.",
+  "orch-limit": "Factory has as many unfinished or unrecovered runs as it allows. Finish, stop, recover or discard one first.",
+  "orch-project-model": "The project's config defines or changes the chosen model's endpoint or key, so Factory will not use it. Choose a model from your own setup.",
+  "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
+  "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
+  "orch-outdated": "The running Factory coordinator is from an older release. Run 'oc-box factory shutdown' or 'oc-box stop', then try again.",
+  "owner-required": "Open the workspace with 'oc-box start' first.",
+  "workspace-stopped": "The workspace container is not running.",
+  "not-found": "No matching Factory run was found in this workspace.",
+  "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
+  "request-gone": "That question no longer waits for an answer.",
+  "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
+  "agent-finished": "That agent has already finished.",
+  "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
+  "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
+  "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
+  "results-loading": "The run's saved results are still loading. Try again in a moment.",
+  storage: "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
+}
+
+export function refusedText(code) {
+  if (code === "rate-limited") return "Too many changes at once. Nothing was changed."
+  return REFUSED_TEXT[code] ?? "Factory refused that. Nothing was changed."
+}
+
+// One change, sent once. Never repeated, whatever becomes of it.
+export async function write(ask, action, payload, generation) {
+  const reply = await ask(action, payload, { generation, timeout: WRITE_TIMEOUT })
+  if (reply.ok) return { ok: true, data: reply.data }
+  // No reply, or one that cannot be trusted: the change may have been made.
+  const uncertain = reply.error === "channel" || reply.error === "unverified"
+  return { ok: false, uncertain, text: uncertain ? UNCONFIRMED_TEXT : refusedText(reply.error) }
+}
+
+// The snapshot, starting Factory where none runs. Only ever called for a key that
+// says it starts it.
+export async function ensureFactory(ask) {
+  const reply = await ask("orch_snapshot")
+  if (reply.ok || reply.error !== "unavailable") return reply
+  const started = await ask("start", {}, { timeout: WRITE_TIMEOUT })
+  return started.ok ? ask("orch_snapshot") : started
+}
+
+export async function startRun(ask, inputs, id = randomUUID().replaceAll("-", "")) {
+  const snapshot = await ensureFactory(ask)
+  if (!snapshot.ok) return { ok: false, text: refusedText(snapshot.error) } // the run was not sent
+  const { generation } = snapshot.data
+  return write(ask, "orch_start", { request_key: `${generation}.${id}`, ...inputs }, generation)
+}
+
+const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u
+
+// As factory_orch_protocol.normalize, so that what is shown is what is sent.
+export function normalize(value) {
+  const tidy = String(value ?? "").replaceAll("\r\n", "\n").replaceAll("\r", "\n").replaceAll("\t", "    ")
+  return [...tidy].filter((char) => char === "\n" || !UNPRINTABLE.test(char)).join("")
+}
+
+export const textProblem = (text, limit) =>
+  (!text.trim() ? "empty" : Buffer.byteLength(text) > limit ? "long" : "")
 
 // ---- untrusted text -------------------------------------------------------------
 
@@ -127,7 +210,8 @@ function kindOf(line, diff) {
   return "text"
 }
 
-// Every row fits `width` cells, so the screen never clips or re-wraps one.
+// Every row fits `width` cells, so the screen never clips or re-wraps one. Text
+// breaks between words and a diff anywhere, as in the line menu.
 export function wrapRows(text, width, { diff = false } = {}) {
   const rows = []
   const limit = Math.max(8, width)
@@ -139,19 +223,48 @@ export function wrapRows(text, width, { diff = false } = {}) {
     }
     let row = ""
     let used = 0
-    for (const char of line) {
-      if (used + cells(char) > limit) {
-        rows.push({ text: row, kind })
-        row = "\u21b3 "
-        used = 3
+    let start = 0 // cells the row begins with
+    const next = () => {
+      rows.push({ text: row, kind })
+      row = "\u21b3 "
+      used = start = 3
+    }
+    for (const piece of diff ? [line] : line.split(/( +)/)) {
+      // A word that fits a row of its own is not split.
+      if (!diff && used > start && piece[0] !== " ") {
+        const size = [...piece].reduce((sum, char) => sum + cells(char), 0)
+        if (used + size > limit && 3 + size <= limit) next()
       }
-      row += char
-      used += cells(char)
+      for (const char of piece) {
+        if (used + cells(char) > limit) next()
+        row += char
+        used += cells(char)
+      }
     }
     rows.push({ text: row, kind })
   }
   return rows
 }
+
+// The rows of a text that only grows: what was wrapped is kept. A diff can be
+// 8 MiB, and it arrives in pages.
+export function createWrapper() {
+  let done = { key: "", text: "", rows: [] }
+  return (text, width, { diff = false, epoch = 0 } = {}) => {
+    const key = `${width}:${diff}:${epoch}`
+    const grown = key === done.key && done.text !== "" && text.startsWith(done.text) &&
+      (text.length === done.text.length || text[done.text.length] === "\n")
+    if (!grown) {
+      done = { key, text, rows: text ? wrapRows(text, width, { diff }) : [] }
+    } else if (text.length > done.text.length) {
+      const added = wrapRows(text.slice(done.text.length + 1), width, { diff })
+      done = { key, text, rows: done.rows.concat(added) }
+    }
+    return done.rows
+  }
+}
+
+export const clampTop = (top, total, height) => Math.max(0, Math.min(top, total - height))
 
 // Rows 0..high-1 have been on screen. A jump past unseen rows adds nothing.
 export function cover(high, top, height, total) {
@@ -159,20 +272,56 @@ export function cover(high, top, height, total) {
   return Math.min(total, Math.max(high, top + height))
 }
 
-// Whether an oc-box notice, which the screen cannot see, may still be over it.
-export const noticeUp = (now) => now < (globalThis[Symbol.for("oc-box.toast-until")] ?? 0)
-
 // What was read of one text. A resize wraps it anew, so it starts over; rows
-// count only after they stayed up uncovered.
-export function track(seen, { top, width, height, total, now, covered }) {
-  const layout = `${width}x${height}`
+// count only after they stayed up with nothing drawn over them. `doneAt` is when
+// the last row of the whole text counted.
+export function track(seen, { top, width, height, total, epoch = 0, now, more, covered }) {
+  const layout = `${width}x${height}:${epoch}`
   if (seen?.layout !== layout) return { layout, high: 0, top, total, since: now }
   // Rows that have only now arrived must stay up like any others.
-  if (top !== seen.top || total !== seen.total || covered) return { ...seen, top, total, since: now }
+  if (top !== seen.top || total !== seen.total) {
+    const doneAt = total === seen.total ? seen.doneAt : undefined
+    return { layout, high: seen.high, top, total, since: now, doneAt }
+  }
   if (now - seen.since < DWELL_MS) return seen
   const high = cover(seen.high, top, height, total)
-  return high === seen.high ? seen : { ...seen, high }
+  if (high !== seen.high && covered()) return { ...seen, since: now, blocked: true }
+  const done = !more && total > 0 && high >= total
+  if (high === seen.high && done === (seen.doneAt !== undefined)) return seen
+  return { layout, high, top, total, since: seen.since, doneAt: done ? seen.doneAt ?? now : undefined }
 }
+
+// After the screen was out of sight, rows must stay up and the delay runs again.
+export const rearm = (seen, now) =>
+  seen && { ...seen, since: now, doneAt: seen.doneAt === undefined ? undefined : now }
+
+// Whether anything is drawn over `box`: a dialog, a toast, another add-on. The
+// renderer says what is on top at each cell. Unknown counts as covered.
+export function covered(renderer, box) {
+  if (typeof renderer?.hitTest !== "function" || !box) return true
+  const own = new Set()
+  const walk = (node) => {
+    own.add(node.num)
+    for (const child of node.getChildren?.() ?? []) walk(child)
+  }
+  walk(box)
+  for (let y = box.y; y < box.y + box.height; y++) {
+    for (let x = box.x; x < box.x + box.width; x++) {
+      if (!own.has(renderer.hitTest(x, y))) return true
+    }
+  }
+  return false
+}
+
+// "open" only once all of an unchanged text was read, and a moment has passed.
+export function gate(seen, now, stale) {
+  if (stale) return "stale"
+  if (seen?.doneAt === undefined) return "unread"
+  return now - seen.doneAt >= ARM_MS ? "open" : "arming"
+}
+
+// `anytime` is for the answer that allows nothing.
+export const allows = (action, state) => (action.anytime ? state !== "stale" : state === "open")
 
 // A text that arrives in pages. Until the last one, a line still being received
 // is held back, so rows already shown never change.
@@ -185,10 +334,12 @@ export function joinPages(pages, more) {
 export function createDocument(fetch) {
   const pages = []
   let next = 0
+  let shown = ""
   let loading
   return {
-    text: () => joinPages(pages, next !== null),
+    text: () => shown,
     more: () => next !== null,
+    epoch: () => 0,
     load() {
       if (next === null) return Promise.resolve()
       loading ??= fetch(next).then((reply) => {
@@ -196,6 +347,7 @@ export function createDocument(fetch) {
         if (!reply.ok) return reply.error
         pages.push(reply.text)
         next = reply.next
+        shown = joinPages(pages, next !== null)
       })
       return loading
     },
@@ -203,20 +355,40 @@ export function createDocument(fetch) {
 }
 
 // An agent's entries so far; `load` asks for the ones after the last one seen.
-export function createTranscript(ask, runID, agentID) {
-  const entries = []
+// Past `limit` the oldest are dropped, and `epoch` says that rows have moved.
+export function createTranscript(ask, runID, agentID, { limit = TRANSCRIPT_SHOWN } = {}) {
+  let blocks = []
+  let size = 0
+  let shown = ""
+  let epoch = 0
+  let next = 0
   let more = true
   let loading
+  const add = (entries) => {
+    const added = entries.map((entry) => transcriptText([entry]))
+    blocks.push(...added)
+    size += added.reduce((sum, block) => sum + block.length + 2, 0)
+    next = entries.at(-1).seq + 1
+    if (size <= limit) {
+      shown = [...(shown ? [shown] : []), ...added].join("\n\n")
+      return
+    }
+    // Down to three quarters, so that it is not done again at once.
+    let drop = 0
+    while (drop < blocks.length - 1 && size > limit * 0.75) size -= blocks[drop++].length + 2
+    blocks = blocks.slice(drop)
+    shown = ["(earlier entries are left out)", ...blocks].join("\n\n")
+    epoch += 1
+  }
   return {
-    text: () => transcriptText(entries),
+    text: () => shown,
     more: () => more,
+    epoch: () => epoch,
     load() {
-      loading ??= ask("orch_transcript", {
-        run_id: runID, agent_id: agentID, offset: entries.length ? entries.at(-1).seq + 1 : 0,
-      }).then((reply) => {
+      loading ??= ask("orch_transcript", { run_id: runID, agent_id: agentID, offset: next }).then((reply) => {
         loading = undefined
         if (!reply.ok) return reply.error
-        entries.push(...reply.data.entries)
+        if (reply.data.entries.length) add(reply.data.entries)
         more = reply.data.next !== null
       })
       return loading
@@ -344,7 +516,7 @@ export function runRows(snapshot) {
 export function stateText(run) {
   let text
   if (run.recoverable) text = "An apply to your checkout did not finish cleanly. Recover it in the menu (m)."
-  else if (run.state === "awaiting_plan") text = "Read the plan (p). Approve it in the menu (m); agents have not started."
+  else if (run.state === "awaiting_plan") text = "Read the plan (p), then approve it there. Agents have not started."
   else if (run.state === "ready" && !run.result) text = "The saved results are still loading."
   else if (run.state === "ready") text = "Ready to review. Your checkout is unchanged until you apply."
   else if (run.state === "applying") text = "Applying to your checkout. Wait for the outcome."
@@ -371,6 +543,17 @@ const asks = (run, request) => {
   return [`${who} asks to ${verb}`, request.resources.map(exact).join("\n")]
 }
 
+// One block for each, numbered when there is more than one: a resource of
+// several lines cannot pass for several, nor the other way round.
+const blocks = (items) => items.flatMap((item, index) => [
+  ...(items.length > 1 ? [`${index + 1} of ${items.length}:`] : []),
+  quote(exact(item)),
+])
+
+const wantedShort = (request, wanted) => (request.kind === "network" || request.resources.length < 2
+  ? wanted.replaceAll("\n", " ")
+  : `${name(request.resources[0])} (and ${request.resources.length - 1} more)`)
+
 // What stands in the way of applying, as `[severe, text]`.
 export function blockerNotes(run) {
   const notes = run.result.apply.blockers.map((blocker) => {
@@ -392,10 +575,10 @@ export function runLines(run) {
   for (const warning of run.warnings) add(`! ${word(WARNING_TEXT, warning)}`, "warn")
   if (run.requests.length) {
     add("")
-    add("Waiting for you (w reads it, the menu answers)", "warn")
+    add("Waiting for you (w reads and answers)", "warn")
     for (const request of run.requests) {
       const [heading, wanted] = asks(run, request)
-      add(`  ${heading}: ${wanted.replaceAll("\n", " ")}`, "warn")
+      add(`  ${heading}: ${wantedShort(request, wanted)}`, "warn")
     }
   }
   if (run.agents.length) {
@@ -473,26 +656,98 @@ export function resultText(run) {
   return lines.join("\n")
 }
 
-export function questionsText(run) {
-  const lines = []
-  for (const request of run.requests) {
-    const [heading, wanted] = asks(run, request)
-    lines.push(`${heading}:`, quote(wanted))
-    const network = request.kind === "network"
-    if (request.message && !(network && request.message === NETWORK_WARNING)) lines.push(quote(request.message))
-    if (!request.held) lines.push("It was refused for now. Allowing lets it retry.")
-    if (network) {
-      lines.push(NETWORK_WARNING, "Once: this agent until it finishes. For this run: every builder.")
-    } else if (![HIDDEN_NOTICE, HIDDEN_PATTERNS_NOTICE].includes(request.message) &&
-        (request.patterns.length || request.resources.length)) {
-      lines.push("For this run would also allow:",
-        ...(request.patterns.length ? request.patterns : request.resources).map((item) => quote(exact(item))))
-    }
-    lines.push("")
+// The answers a request can take, as factory_orch_protocol.request_answers.
+export function answersFor(request) {
+  const message = request.kind === "permission" ? request.message : ""
+  if (message === HIDDEN_NOTICE) return ["deny"]
+  return message === HIDDEN_PATTERNS_NOTICE ? ["once", "deny"] : ["once", "run", "deny"]
+}
+
+export function questionTitle(run, request) {
+  const [heading, wanted] = asks(run, request)
+  return `${heading}: ${wantedShort(request, wanted)}`
+}
+
+export function questionText(run, request) {
+  const [heading, wanted] = asks(run, request)
+  const allowed = answersFor(request)
+  const limited = allowed.length < 3
+  const network = request.kind === "network"
+  const lines = limited ? [`! ${one(request.message)}`] : []
+  lines.push(`${heading}:`, ...(network ? [quote(wanted)] : blocks(request.resources)))
+  if (request.message && !limited && !(network && request.message === NETWORK_WARNING)) {
+    lines.push("Sent with the request:", quote(request.message))
   }
-  lines.push("Answer in the menu (m).")
+  if (!request.held) lines.push("It was refused for now. Allowing lets it retry.")
+  if (network) {
+    lines.push(NETWORK_WARNING, "Once: this agent until it finishes. For this run: every builder.")
+  } else if (allowed.includes("run")) {
+    lines.push("For this run would also allow:",
+      ...blocks(request.patterns.length ? request.patterns : request.resources))
+  }
   return lines.join("\n")
 }
+
+export function startText(inputs) {
+  return [
+    "Goal:",
+    quote(inputs.goal),
+    `Planner: ${name(inputs.planner_model)}`,
+    `Builders: ${name(inputs.builder_model)}`,
+    `Reviewers: ${name(inputs.reviewer_model)}`,
+    `Up to ${inputs.max_agents} agents · permissions: ${word(PERMISSIONS, inputs.permissions)} · ` +
+      (inputs.approval === "start"
+        ? "agents start without asking you to approve the plan"
+        : "you approve the plan first"),
+    "Agents work on copies of your committed files. The goal and code go to these providers.",
+  ].join("\n")
+}
+
+export function clearText(runs) {
+  return [
+    ...runs.map((run) => `  ${runTitle(run)} · ${name(run.state)}`),
+    "They are removed from the list for good, with old Factory program folders nothing uses. " +
+      "Your checkout is not changed.",
+  ].join("\n")
+}
+
+// ---- what is offered, as the coordinator and the line menu decide it ------------
+
+export const ACTIVE_STATES = ["planning", "awaiting_plan", "preparing", "building", "combining", "verifying", "applying"]
+export const stoppable = (run) =>
+  !FINISHED_STATES.includes(run.state) && run.state !== "ready" && run.state !== "applying"
+// The agents that can still be messaged or stopped.
+export const builders = (run) => (ACTIVE_STATES.includes(run.state)
+  ? run.agents.filter((agent) => agent.role === "builder" &&
+    !["done", "failed", "stopped", "finishing"].includes(agent.state))
+  : [])
+export const approvable = (run) => run.state === "awaiting_plan" && Boolean(run.plan)
+export const discardable = (run) =>
+  ["ready", "failed", "stopped", "uncertain"].includes(run.state) && !run.recoverable
+export const removable = (run) =>
+  ["applied", "discarded", "failed", "stopped"].includes(run.state) && !run.recoverable
+
+// Every list starts on the entry that changes nothing, or changes the least.
+export const confirmOptions = (keep, act, description) =>
+  [{ title: keep, value: "keep" }, { title: act, value: "act", description }]
+
+export const stopOptions = (run) => [
+  { title: "Nothing, keep it running", value: "keep" },
+  { title: "The whole run", value: "run", description: "Ends its agents and removes its results" },
+  ...builders(run).map((agent) => ({
+    title: `Only the ${name(agent.name)} agent`, value: `agent:${agent.id}`, description: "Its task is skipped",
+  })),
+]
+
+export const APPROVAL_OPTIONS = [
+  { title: "Approve the plan first", value: "ask" },
+  { title: "Start right away", value: "start", description: "Agents start without showing you the plan" },
+]
+export const PERMISSION_OPTIONS = [
+  { title: "Ask each time", value: "ask" },
+  { title: "Auto", value: "auto", description: "Network still asks" },
+]
+export const AGENT_OPTIONS = [1, 2, 3, 4].map((count) => ({ title: String(count), value: count }))
 
 export const notesText = (notes) => notes.map((note) =>
   `${name(note.from)} → ${name(note.to)} · ${name(note.kind)} · ${name(note.delivery)}\n${quote(note.text)}`)
@@ -509,7 +764,7 @@ export function headerText(snapshot) {
 export const unavailableText = (snapshot) =>
   snapshot.unavailable === null ? "" : SANDBOX_TEXT[snapshot.unavailable] ?? SANDBOX_TEXT.setup
 
-// The list's models, each with its variants; a long list leaves variants out.
+// The list's models, each with its usable variants; a long list leaves them out.
 export function modelList(models) {
   return models.filter((item) => !item.model.includes("#")).map((item) => ({
     model: name(item.model),
@@ -521,7 +776,7 @@ export function modelList(models) {
 }
 
 export const variantsOf = (models, model) => models
-  .filter((item) => item.model.startsWith(`${model}#`))
+  .filter((item) => item.supported !== false && item.model.startsWith(`${model}#`))
   .map((item) => item.model.slice(model.length + 1))
 
 export const checksWithOutput = (run) => (run.result && !run.result.details_lost
@@ -529,12 +784,18 @@ export const checksWithOutput = (run) => (run.result && !run.result.details_lost
     .sort((a, b) => (a.state === "passed") - (b.state === "passed"))
   : [])
 
-// What a text read earlier was built from: when it differs, the text is old.
-export const revisionKey = {
-  plan: (run) => String(run.plan?.revision),
-  result: (run) => String(run.result?.head),
-  diff: (run) => String(run.result?.head),
-  output: (run) => String(run.result?.head),
-  questions: (run) => run.requests.map((request) => request.id).join(),
-  notes: (run) => String(run.notes.at(-1)?.seq ?? 0),
+// What a text read earlier was built from, of an `orch_run` reply: once it
+// differs, the text is old and nothing may be answered from it.
+export const binding = {
+  // A plan that waits is bound to its coordinator too: the approval names both.
+  plan: ({ run, generation }) =>
+    JSON.stringify([run.plan?.revision, run.state === "awaiting_plan" && generation]),
+  result: ({ run }) => String(run.result?.head),
+  diff: ({ run }) => String(run.result?.head),
+  output: ({ run }) => String(run.result?.head),
+  notes: ({ run }) => String(run.notes.at(-1)?.seq ?? 0),
+  question: ({ run, generation }, id) => {
+    const request = run.requests.find((item) => item.id === id)
+    return request ? JSON.stringify([generation, { ...request, created_at: 0 }]) : ""
+  },
 }

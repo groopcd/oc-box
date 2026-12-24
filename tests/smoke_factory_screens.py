@@ -289,7 +289,8 @@ class Terminal:
         package.mkdir(parents=True)
         for name, content in ui_state.package_sources(ROOT / "src/oc_box").items():
             (package / name).write_bytes(content)
-        self.fake_pressure(package / "resource_pressure_tui.js")
+        self.quiet_pressure(package / "resource_pressure_tui.js")
+        self.notice_plugin(config / "plugins/smoke-notice")
         provider = {
             "package": "aisdk:@ai-sdk/openai-compatible",
             "settings": {"baseURL": f"http://127.0.0.1:{model_port}/v1", "apiKey": "k"},
@@ -335,23 +336,39 @@ class Terminal:
         )
         os.close(slave)
 
-    def fake_pressure(self, addon):
-        """The warning comes when the smoke asks, not from this machine's load."""
-        rows = {n: {"level": "healthy"} for n in ("tasks", "cpu", "memory", "swap")}
-        rows["cpu"] = {"level": "warning"}
-        data = json.dumps({"generation": "0" * 32, "resources": rows})
-        flag = json.dumps(str(self.root / "notice"))
+    def quiet_pressure(self, addon):
+        """No resource warning from this machine's load in the middle of a check."""
         source = addon.read_text()
-        for old, new in (
-            ("import { constants, ", "import { constants, existsSync, "),
-            (
-                "read = readStatus) {",
-                f"read = () => existsSync({flag}) ? {data} : null) {{",
-            ),
-        ):
-            assert source.count(old) == 1, old
-            source = source.replace(old, new)
-        addon.write_text(source)
+        assert source.count("read = readStatus) {") == 1
+        addon.write_text(source.replace("read = readStatus) {", "read = () => null) {"))
+
+    def notice_plugin(self, folder):
+        """Another add-on's toast, raised when the smoke asks for one."""
+        folder.mkdir(parents=True)
+        manifest = {
+            "name": "smoke-notice",
+            "type": "module",
+            "exports": {"./tui": "./tui.js"},
+        }
+        (folder / "package.json").write_text(json.dumps(manifest))
+        (folder / "tui.js").write_text(
+            'import { existsSync } from "node:fs"\n'
+            'import { Plugin } from "@opencode/plugin/tui"\n'
+            "export default Plugin.define({\n"
+            '  id: "smoke-notice",\n'
+            "  setup(context) {\n"
+            "    let up = false\n"
+            "    const timer = setInterval(() => {\n"
+            f"      const wanted = existsSync({json.dumps(str(self.root / 'notice'))})\n"
+            "      if (wanted && !up) context.ui.toast.show({\n"
+            '        title: "Elsewhere", message: "From another add-on.", duration: 4000,\n'
+            "      })\n"
+            "      up = wanted\n"
+            "    }, 200)\n"
+            "    return () => clearInterval(timer)\n"
+            "  },\n"
+            "})\n"
+        )
 
     def pump(self, seconds):
         deadline = time.monotonic() + seconds
@@ -488,8 +505,20 @@ def read_ready(term, size):
         "3 flagged" in term.text() or "2 flagged" in term.text(),
         term.text(),
     )
-    term.press("p", settle=1)
+    # The menu is asked for 100 ms after the page is, before its rows counted.
+    term.press("p", "m", settle=1.5)
     term.wait("Plan ·")
+    check(
+        f"{size}: a page seen only as the line menu came up is not read",
+        "The line menu was opened" in term.text() and "All of it" not in term.text(),
+        term.text(),
+    )
+    term.press("down", settle=1)
+    check(
+        f"{size}: it counts once a key shows the screen is back",
+        "All of it has been on screen." in term.text(),
+        term.text(),
+    )
     term.capture("03-plan")
     term.press("esc", settle=0.5)
     term.press("r", settle=1)
@@ -515,18 +544,21 @@ def read_ready(term, size):
         term.text(),
     )
     (term.root / "notice").touch()
-    term.wait("none count under the notice", 10)
+    term.wait("From another add-on.", 10)
     term.press("pagedown", settle=0.5)
     term.capture("07-diff-under-a-notice")
     check(
-        f"{size}: rows shown under a notice are not counted",
-        seen(term) and seen(term)[0] == first[0],
+        f"{size}: rows shown under another add-on's toast are not counted",
+        seen(term)
+        and seen(term)[0] == first[0]
+        and "something covers the text" in term.text(),
         (first, term.text()),
     )
     deadline = time.monotonic() + 15
-    while "none count" in term.text() and time.monotonic() < deadline:
+    while "From another add-on." in term.text() and time.monotonic() < deadline:
         term.pump(0.5)
     term.pump(0.5)
+    (term.root / "notice").unlink()
     check(
         f"{size}: once it is gone, the rows on screen count",
         seen(term) and seen(term)[0] > first[0],
@@ -582,12 +614,25 @@ def read_ready(term, size):
         seen(term) is not None and "All of it" not in term.text(),
         term.text(),
     )
-    term.screen.resize(rows, columns)
-    fcntl.ioctl(
-        term.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0)
+
+    def resize(width, height):
+        term.screen.resize(height, width)
+        fcntl.ioctl(
+            term.master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0)
+        )
+        os.killpg(term.process.pid, signal.SIGWINCH)
+        term.pump(1.5)
+
+    resize(columns, rows)
+    term.press("end", settle=1)
+    resize(columns + 20, rows + 8)
+    body = term.text().split("\n")[1:-2]
+    check(
+        f"{size}: a larger window at the end of a text shows no blank rows",
+        len(body) == rows + 5 and all(body[-8:]),
+        term.text(),
     )
-    os.killpg(term.process.pid, signal.SIGWINCH)
-    term.pump(1.5)
+    resize(columns, rows)
     term.press("esc", settle=0.5)
     term.press("n", settle=1)
     term.wait("Notes ·")
@@ -597,23 +642,33 @@ def read_ready(term, size):
 
 
 def read_asking(term, size, box, run_id):
-    """A run that waits for the user: questions, staleness and a transcript."""
+    """A run that waits for the user: a question, staleness and a transcript."""
     open_run(term, TITLES[ASKING])
     term.capture("11-run-asking")
     term.press("w", settle=1)
-    term.wait("Waiting for you ·")
-    term.capture("12-waiting")
+    term.wait("Which question?")
+    term.capture("12-which-question")
     run = show(box, run_id)
     asked = next(r for r in run["requests"] if r["kind"] == "permission")
+    # The permission is listed first or second; the network question says so.
+    listed = [r["kind"] for r in run["requests"]]
+    term.press(*["down"] * listed.index("permission"), "enter", settle=1.5)
+    term.wait("Waiting for you ·")
     check(
-        f"{size}: both kinds of question are shown",
-        "asks to run" in term.text() and "index.example.test" in term.text(),
+        f"{size}: one question is read at a time",
+        "asks to run" in term.text() and "index.example.test" not in term.text(),
         term.text(),
     )
     status, _ = cli(box, "answer", run_id, asked["id"], "once")
     check(f"{size}: a question is answered elsewhere", status == 0, status)
     term.wait("This has changed since you opened it.", 15)
     term.capture("13-waiting-changed")
+    term.press("r", settle=1.5)
+    check(
+        f"{size}: r leaves a question that is gone",
+        "Waiting for you ·" not in term.text() and "esc runs" in term.text(),
+        term.text(),
+    )
     until(
         lambda: any(
             r["kind"] == "permission" and r["id"] != asked["id"]
@@ -621,16 +676,6 @@ def read_asking(term, size, box, run_id):
         ),
         60,
     )
-    term.pump(1.5)
-    term.press("r", settle=1.5)
-    check(
-        f"{size}: r reads the new questions",
-        "Waiting for you ·" in term.text()
-        and "This has changed" not in term.text()
-        and asked["resources"][0] not in term.text(),
-        term.text(),
-    )
-    term.press("esc", settle=0.5)
     term.press("t", settle=1)
     term.wait("Whose transcript?")
     term.capture("14-transcript-pick")
@@ -687,19 +732,19 @@ def walk(term, size, box, runs):
     term.wait("Factory models", 90)
     term.capture("20-models")
     term.press("enter", settle=1.5)
-    term.wait("Variants of")
+    term.wait("Variant of")
     term.capture("21-variants")
     term.press("esc", settle=1)
     term.wait("agent slots")
     check(
         f"{size}: reading sent nothing to the host menu",
-        not term.frames(),
+        len(term.frames()) == 1,  # the one m above
         term.frames(),
     )
     term.press("m", settle=1)
     check(
         f"{size}: m asks the host for the line menu",
-        len(term.frames()) == 1,
+        len(term.frames()) == 2,
         term.frames(),
     )
     term.press("esc", settle=1)
@@ -708,6 +753,23 @@ def walk(term, size, box, runs):
         "agent slots" not in term.text() and "Done." in term.text(),
         term.text(),
     )
+
+
+def offline(make, channel):
+    """With no coordinator the screens open and say so; nothing is started."""
+    term = make((80, 24), channel)
+    try:
+        term.start_session()
+        term.factory()
+        term.wait("Factory is not running here.")
+        term.capture("00-not-running")
+        check(
+            "no coordinator: the screens open and start nothing",
+            not term.frames() and "n new goal (starts Factory)" in term.text(),
+            (term.frames(), term.text()),
+        )
+    finally:
+        term.close()
 
 
 def falls_back(label, make, channel):
@@ -838,7 +900,7 @@ def main(argv=None):
             real.WORKSPACE,
             state_root=box.state_root(),
             ready=lambda: True,
-            start=lambda: None,
+            start=lambda: factory_orch_daemon.ensure(box, *box.find_workspace()),
         )
         name = secrets.token_hex(16)
         relay = factory_ui_channel.Channel(
@@ -846,7 +908,7 @@ def main(argv=None):
         )
         falls_back("channel off", make, None)
         falls_back("no relay", make, secrets.token_hex(16))
-        falls_back("no coordinator", make, name)
+        offline(make, name)
         runs = make_runs(box, reviewer)
         for size in SIZES:
             label = "x".join(map(str, size))

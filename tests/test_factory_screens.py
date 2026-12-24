@@ -2,16 +2,19 @@
 the line menu says."""
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
 import unicodedata
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from oc_box import factory_client, factory_sandbox, factory_terminal_orch, factory_text
+from oc_box import factory_client, factory_orch, factory_sandbox, factory_terminal_orch
 from oc_box import factory_orch_protocol as protocol
-from oc_box import factory_ui_relay, installation, ui_state
+from oc_box import factory_text, factory_ui_gateway, factory_ui_relay, installation
+from oc_box import ui_state
 
 try:
     from fake_orchestrator import FakeOrchestrator, SCENARIOS, WORKSPACE
@@ -68,6 +71,43 @@ def lines(text):
     return [line.rstrip() for line in text.split("\n") if line.strip()]
 
 
+def requests():
+    """A run with every shape a request takes."""
+    base = {
+        "id": "q1",
+        "agent_id": "t1",
+        "kind": "permission",
+        "action": "shell",
+        "resources": ["rm -rf build"],
+        "patterns": ["rm *"],
+        "host": "",
+        "message": "",
+        "held": True,
+    }
+    network = {
+        **base,
+        "kind": "network",
+        "action": "network",
+        "resources": [],
+        "patterns": [],
+        "host": "index.example.test",
+        "message": protocol.NETWORK_WARNING,
+    }
+    shapes = [
+        base,
+        {**base, "resources": ["echo a\nrm b", "ls"], "message": "Tidy the folder."},
+        {**base, "action": "write", "resources": ["notes.txt"], "patterns": []},
+        {**base, "message": protocol.HIDDEN_NOTICE},
+        {**base, "message": protocol.HIDDEN_PATTERNS_NOTICE},
+        network,
+        {**network, "held": False},
+    ]
+    return {
+        "agents": [{"id": "t1", "name": "Cache", "role": "builder"}],
+        "requests": shapes,
+    }
+
+
 @unittest.skipUnless(NODE, "node required")
 class ScreenRuleTests(unittest.TestCase):
     def test_node_tests(self):
@@ -84,7 +124,8 @@ class ScreenRuleTests(unittest.TestCase):
         names = (
             "REASON_TEXT WARNING_TEXT BLOCKER_TEXT NEEDS_TEXT FLAG_WORDS DECISIONS "
             "SANDBOX_TEXT STAGE_NAMES GROUPS FINISHED_STATES DETAILS_LOST_TEXT "
-            "NETWORK_WARNING HIDDEN_NOTICE HIDDEN_PATTERNS_NOTICE DIRECTORY"
+            "NETWORK_WARNING HIDDEN_NOTICE HIDDEN_PATTERNS_NOTICE DIRECTORY "
+            "ACTIVE_STATES GOAL_BYTES ANSWER_BYTES MESSAGE_BYTES"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("
@@ -103,40 +144,158 @@ class ScreenRuleTests(unittest.TestCase):
             STAGE_NAMES=factory_terminal_orch.STAGE_NAMES,
             GROUPS=factory_terminal_orch._GROUPS,
             DIRECTORY=factory_ui_relay.DIRECTORY,
+            ACTIVE_STATES=factory_orch._ACTIVE,
         )
         self.assertEqual(set(expected), set(names))
         self.assertEqual(got, json.loads(json.dumps(expected)))
 
     def test_the_reading_screens_show_every_line_the_menu_shows(self):
-        views = runs()
+        views = [*runs(), requests()]
         screens = node(
             "console.log(JSON.stringify(input.map((run) => ({"
             "plan: run.plan && rules.planText(run.plan),"
             "result: run.result && rules.resultText(run),"
-            "questions: run.requests.length ? rules.questionsText(run) : null,"
+            "questions: run.requests.map((item) => rules.questionText(run, item)),"
             "}))))",
             views,
         )
-        compared = {"plan": 0, "result": 0, "questions": 0}
+        compared = {"plan": 0, "result": 0, "question": 0}
         for run, screen in zip(views, screens):
-            menu = {
-                "plan": run["plan"] and factory_terminal_orch._plan_text(run),
-                "result": run["result"] and factory_terminal_orch._result_text(run),
-                "questions": "".join(
-                    factory_terminal_orch._question_text(run, request)
-                    for request in run["requests"]
-                ),
-            }
-            for kind, text in menu.items():
-                if not text:
-                    continue
+            menu = []
+            if run.get("plan"):
+                plan = factory_terminal_orch._plan_text(run)
+                menu.append(("plan", plan, screen["plan"]))
+            if run.get("result"):
+                result = factory_terminal_orch._result_text(run)
+                menu.append(("result", result, screen["result"]))
+            for request, shown in zip(run["requests"], screen["questions"]):
+                asked = factory_terminal_orch._question_text(run, request)
+                menu.append(("question", asked, shown))
+            for kind, text, shown in menu:
                 compared[kind] += 1
-                with self.subTest(run=run["id"], state=run["state"], kind=kind):
-                    shown = lines(screen[kind])
-                    self.assertEqual(
-                        [line for line in lines(text) if line not in shown], []
-                    )
+                with self.subTest(run=run.get("id"), kind=kind, menu=text[:80]):
+                    missing = [x for x in lines(text) if x not in lines(shown)]
+                    # The menu says the network warning twice, the screen once.
+                    if f"  | {protocol.NETWORK_WARNING}" in missing:
+                        self.assertIn(protocol.NETWORK_WARNING, lines(shown))
+                        missing.remove(f"  | {protocol.NETWORK_WARNING}")
+                    self.assertEqual(missing, [])
+                    if kind == "question":  # and adds only labels
+                        added = [x for x in lines(shown) if x not in lines(text)]
+                        self.assertEqual(
+                            [
+                                x
+                                for x in added
+                                if not re.fullmatch(
+                                    r"\d+ of \d+:|Sent with the request:", x
+                                )
+                            ],
+                            [],
+                        )
         self.assertTrue(all(compared.values()), compared)
+
+    def test_actions_are_offered_as_the_menu_and_the_coordinator_decide(self):
+        states = protocol.RUN_STATES
+        runs_ = [
+            {
+                "state": state,
+                "recoverable": recoverable,
+                "plan": {"revision": 1},
+                "agents": [{"id": "t1", "role": role, "state": agent}],
+            }
+            for state in states
+            for recoverable in (False, True)
+            for role in protocol.ROLES
+            for agent in protocol.AGENT_STATES
+        ]
+        got = node(
+            "console.log(JSON.stringify(input.map((run) => [rules.stoppable(run), "
+            "rules.discardable(run), rules.removable(run), rules.approvable(run), "
+            "rules.builders(run).length === 1])))",
+            runs_,
+        )
+        stoppable = factory_orch.Orchestrator._unstoppable
+        builder = factory_orch.Orchestrator._builder
+
+        for run, offered in zip(runs_, got):
+            view = SimpleNamespace(**run)
+            agent = SimpleNamespace(**run["agents"][0])
+            fake = SimpleNamespace(
+                _find=lambda run_id, view=view: view,
+                _agent=lambda run, agent_id, agent=agent: agent,
+            )
+            expected = []
+            for call, args in ((stoppable, ("F-1",)), (builder, (view, "t1", "x"))):
+                try:
+                    call(fake, *args)
+                    expected.append(True)
+                except factory_client.FactoryError:
+                    expected.append(False)
+            with self.subTest(run=run):
+                self.assertEqual(
+                    offered,
+                    [
+                        expected[0],
+                        factory_terminal_orch._discardable(run),
+                        protocol.removable(run),
+                        run["state"] == "awaiting_plan",
+                        expected[1],
+                    ],
+                )
+                self.assertEqual(expected[0], factory_terminal_orch._active(run))
+
+    def test_answers_and_typed_text_are_the_coordinators(self):
+        shapes = requests()["requests"]
+        self.assertEqual(
+            node("console.log(JSON.stringify(input.map(rules.answersFor)))", shapes),
+            [list(protocol.request_answers(item)) for item in shapes],
+        )
+        characters = [
+            chr(code)
+            for code in range(0x110000)
+            if unicodedata.category(chr(code)) not in ("Cn", "Cs")
+        ]
+        typed = ["a\r\nb\rc\td", "".join(characters[:400]), *characters]
+        got = node("console.log(JSON.stringify(input.map(rules.normalize)))", typed)
+        self.assertEqual(
+            [hex(ord(t[0])) for t, g in zip(typed, got) if g != protocol.normalize(t)],
+            [],
+        )
+
+    def test_refusals_say_what_the_line_menu_says(self):
+        refused = node("console.log(JSON.stringify(rules.REFUSED_TEXT))")
+        self.assertEqual(
+            refused, {code: factory_client.ERRORS[code] for code in refused}
+        )
+        source = (PACKAGE / "factory_orch.py").read_text()
+        raised = set(re.findall(r'FactoryError\("([a-z-]+)"\)', source))
+        # Codes of reads, and of apply and recover, which stay in the line menu.
+        other = {"ack-required", "head-mismatch", "not-appliable", "output-lost"}
+        self.assertEqual(raised - other - set(refused), set())
+
+    def test_the_screens_send_only_what_the_channel_offers(self):
+        source = (PACKAGE / "factory_tui.tsx").read_text() + RULES.read_text()
+        sent = set(re.findall(r'"(orch_[a-z_]+)"', source))
+        self.assertEqual(sent, {*factory_ui_gateway.READS, *factory_ui_gateway.WRITES})
+        inputs = {
+            "goal": "Add a greeting.\nWith a test.",
+            "approval": "ask",
+            "permissions": "auto",
+            "max_agents": 2,
+            "planner_model": "fake/m#high",
+            "builder_model": "fake/m",
+            "reviewer_model": "groq/openai/gpt-oss-20b",
+        }
+        payload = node(
+            "const sent = []\n"
+            "await rules.startRun(async (action, payload) => { sent.push(payload); "
+            "return { ok: true, data: { generation: 'f'.repeat(32) } } }, input)\n"
+            "console.log(JSON.stringify(sent[1]))",
+            inputs,
+        )
+        # The gateway adds the last two; a payload of its own may not.
+        full = {**payload, "base": "HEAD", "source": "terminal"}
+        self.assertTrue(protocol.valid_request("orch_start", full), payload)
 
     def test_what_python_writes_out_is_written_out_here_too(self):
         hidden = [
