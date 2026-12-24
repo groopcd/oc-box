@@ -315,6 +315,54 @@ class PreviewAdmissionTests(unittest.TestCase):
                 self.assertIsNone(file_preview.client_binding(box, data, connection))
         engine.assert_not_called()
 
+    def test_custom_args_admit_extra_mounts_only_for_podman_args_workspaces(self):
+        extra = {"Type": "bind", "Source": "/synthetic/extra", "Destination": "/data"}
+        info = {**self.info, "Mounts": [*self.info["Mounts"], extra]}
+        custom = {**self.data, "podman_args": ["--volume=/synthetic/extra:/data"]}
+        self.assertIsNone(file_preview.verify_roots(box, custom, info))
+        self.assertIsNotNone(
+            file_preview.verify_roots(box, custom, info, extra_mounts=True)
+        )
+        # The registered project and home checks are not relaxed.
+        swapped = [{**self.info["Mounts"][0], "Source": "/synthetic/other"}]
+        self.assertIsNone(
+            file_preview.verify_roots(
+                box,
+                custom,
+                {**info, "Mounts": [*swapped, self.info["Mounts"][1], extra]},
+                extra_mounts=True,
+            )
+        )
+
+        ids = self.container_id + "\n"
+        replies = (ids, json.dumps([info]), json.dumps([self.volume]), ids)
+        for data, custom_args, expected in (
+            (custom, False, None),
+            (self.data, True, None),
+            (
+                custom,
+                True,
+                ("/synthetic/extra", "/synthetic/project", "/synthetic/volume"),
+            ),
+        ):
+            with (
+                self.subTest(podman_args="podman_args" in data, opted=custom_args),
+                patch.object(box, "workspace_paths", return_value=[]),
+                patch.object(
+                    box,
+                    "podman",
+                    side_effect=[
+                        SimpleNamespace(returncode=0, stdout=reply) for reply in replies
+                    ],
+                ),
+            ):
+                self.assertEqual(
+                    file_preview.host_export_mounts(
+                        box, data, self.container_id, custom_args=custom_args
+                    ),
+                    expected,
+                )
+
     def test_refuses_unowned_or_bind_backed_volume_before_stat(self):
         for field, value in (
             ("Driver", "external"),

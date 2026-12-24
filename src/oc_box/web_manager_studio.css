@@ -4399,6 +4399,14 @@ details.studio-orch-card {
   background: rgba(120, 224, 230, 0.07);
 }
 
+.studio-fp-note {
+  margin: 0;
+  padding: 7px 14px;
+  font: 500 12px/1.4 var(--workspace-sans);
+  color: var(--workspace-warn);
+  border-bottom: 1px solid var(--workspace-line);
+}
+
 .studio-fp-body {
   flex: 1 1 auto;
   min-height: 180px;

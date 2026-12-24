@@ -980,6 +980,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   at once. A terminal client's launch flags do not apply to Studio. It stages a
   file only after the same project/home mount verification and all-container
   mount inventory as the terminal opener; refuse when either is unverified.
+  The one difference: unless `host_file_open_podman_args` is off, Studio admits
+  `--podman-arg` workspaces and their extra mounts (still inventoried and checked
+  against the staging folder) and shows a caution. Only Studio may pass
+  `custom_args`, because it reads files from the host project, never through
+  container paths.
   Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.

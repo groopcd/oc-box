@@ -73,8 +73,12 @@ def _root(path):
     )
 
 
-def verify_roots(box, data, info):
-    """Only the registered project bind and named workspace home are trusted."""
+def verify_roots(box, data, info, *, extra_mounts=False):
+    """Only the registered project bind and named workspace home are trusted.
+
+    ``extra_mounts`` tolerates mounts at other destinations. The project, home
+    and slot checks stay the same.
+    """
     project, home = box.container_project(data), data.get("home")
     slot_root = runtime_slot.SLOT_ROOT
     if (
@@ -113,6 +117,8 @@ def verify_roots(box, data, info):
         if not isinstance(mount, dict):
             return None
         dest = mount.get("Destination")
+        if extra_mounts and dest not in allowed:
+            continue
         # Leave custom data mounts entirely out of this experiment. Kernel
         # mount IDs also guard runtime-generated mounts not in inspect.
         if dest not in allowed or dest in by_destination:
@@ -185,21 +191,32 @@ def _volume_source(box, data, volume, source):
     return (project, home) if project and home else None
 
 
-def client_binding(box, data, connection, *, engine_env=None, notify=True):
-    """Verify the project and private home mounts for an existing owner."""
+def client_binding(
+    box, data, connection, *, engine_env=None, notify=True, custom_args=False
+):
+    """Verify the project and private home mounts for an existing owner.
+
+    ``custom_args`` admits a workspace created with --podman-arg. Only callers
+    that never read through container paths may set it.
+    """
     binding = None
     release = data.get("opencode_version")
+    custom = custom_args and bool(data.get("podman_args"))
     if (
         supports(release)
         and connection.get("version", release) == release
         and connection.get("workspace") == data.get("id")
         and data.get("ready") is True
-        and not data.get("podman_args")
+        and (custom or not data.get("podman_args"))
         and not data.get("restore_incomplete")
     ):
         try:
             info = _inspect(box, "container", data["container"], engine_env=engine_env)
-            verified = verify_roots(box, data, info) if info is not None else None
+            verified = (
+                verify_roots(box, data, info, extra_mounts=custom)
+                if info is not None
+                else None
+            )
             if verified is not None:
                 container, roots, source = verified
                 volume = _inspect(
@@ -250,8 +267,11 @@ def client_binding(box, data, connection, *, engine_env=None, notify=True):
     return binding
 
 
-def host_export_mounts(box, data, container, *, refusals=None, engine_env=None):
+def host_export_mounts(
+    box, data, container, *, refusals=None, engine_env=None, custom_args=False
+):
     """Inspect the active local engine for host mounts that could see the spool."""
+    custom = custom_args and bool(data.get("podman_args"))
 
     def refuse(reason):
         if refusals is not None:
@@ -316,7 +336,10 @@ def host_export_mounts(box, data, container, *, refusals=None, engine_env=None):
             if ident not in remaining:
                 return refuse(phase)
             remaining.remove(ident)
-            if ident == container and verify_roots(box, data, item) is None:
+            if (
+                ident == container
+                and verify_roots(box, data, item, extra_mounts=custom) is None
+            ):
                 return refuse("workspace-mounts-changed")
             state = item.get("State")
             # Only positively known inactive states get the absent-source

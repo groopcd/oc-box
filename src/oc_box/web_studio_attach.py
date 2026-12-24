@@ -523,6 +523,9 @@ class AttachedStudioOwner:
         )
         # Like a terminal client, Studio fixes host opening when it starts.
         self.host_file_open_at_start = web_studio_file_preview.host_open_choice(self)
+        self.host_open_custom_args_at_start = (
+            web_studio_file_preview.custom_args_choice(self)
+        )
 
     @property
     def identity(self):
@@ -1546,7 +1549,7 @@ class AttachedStudioOwner:
                 is True,
             }
             for field in fields
-            if field["kind"] == "switch"
+            if field["kind"] == "switch" and field.get("applies", True)
         ]
 
     def live_settings_read(self):
@@ -2590,6 +2593,7 @@ class AttachedStudioOwner:
         box = self.owner.box
         container = self.identity.container_id
         verify()
+        custom_args = web_studio_file_preview.custom_args_allowed(self)
         with history_recovery.budget(self._read_timeout(deadline, 10)):
             # The same checks as the terminal opener: verified project and home
             # mounts, then every host path mounted into any local container.
@@ -2599,6 +2603,7 @@ class AttachedStudioOwner:
                 self._connection,
                 engine_env=self._engine_env,
                 notify=False,
+                custom_args=custom_args,
             )
             if binding is None or binding[0] != container:
                 return None
@@ -2607,6 +2612,7 @@ class AttachedStudioOwner:
                 self.pinned_data(),
                 container,
                 engine_env=self._engine_env,
+                custom_args=custom_args,
             )
         verify()
         return sources

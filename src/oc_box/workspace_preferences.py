@@ -37,6 +37,7 @@ DEFAULT_LIVE_HISTORY_SYNC = True
 DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR = True
 DEFAULT_FEATURES_SIDEBAR = True
 DEFAULT_FACTORY = True
+DEFAULT_HOST_FILE_OPEN_PODMAN_ARGS = True
 DEFAULT_STARTUP_LOGO = "graphics"
 STARTUP_LOGOS = ("ascii", "graphics")
 WEB_THEMES = ("navy", "slate", "contrast")
@@ -73,6 +74,13 @@ INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
 )
 INVALID_FEATURES_SIDEBAR = "Features sidebar preference must be a boolean."
 INVALID_FACTORY = "Factory menu preference must be a boolean."
+PODMAN_ARGS_OPEN_WARNING = (
+    "Affects only workspaces created with --podman-arg. oc-box still checks every "
+    "folder Podman reports as mounted, but custom arguments such as --privileged "
+    "or --pid=host can give a workspace access it cannot see. A program in such a "
+    "workspace could swap a file just before your desktop opens it. Turn this off "
+    "for the strict behaviour."
+)
 INVALID_ADDON = "A known add-on and a boolean setting are required."
 INVALID_STARTUP_LOGO = "Startup logo preference must be ascii or graphics."
 INVALID_WEB = "Web Studio preferences are invalid or out of bounds."
@@ -114,6 +122,8 @@ class Preference:
     note: str = ""  # printed after the command line saves the choice
     invalid: str = ""
     control_label: str = ""  # Studio and TUI wording, when more is needed
+    warning: str = ""  # shown under the control in Studio and the TUI
+    applies: object = None  # data -> bool; feature lists skip it when false
     short_label: str = ""
     saved_label: str = ""
     json_always: bool = False
@@ -173,6 +183,17 @@ PREFERENCES = (
         inherit="installation policy",
         policy=lambda box, data: box.effective_host_file_open(None, data),
         invalid=INVALID_HOST_FILE_OPEN,
+    ),
+    Preference(
+        "host_file_open_podman_args",
+        "Open on host with --podman-arg",
+        DEFAULT_HOST_FILE_OPEN_PODMAN_ARGS,
+        help="save whether Web Studio offers Open on host in workspaces created with --podman-arg, whose access oc-box cannot fully check (default: on)",
+        invalid="Open on host with --podman-arg preference must be a boolean.",
+        control_label="Studio: Open on host with --podman-arg",
+        note=PODMAN_ARGS_OPEN_WARNING,
+        warning=PODMAN_ARGS_OPEN_WARNING,
+        applies=lambda data: bool(data.get("podman_args")),
     ),
     Preference(
         "image_preview",
@@ -1088,6 +1109,10 @@ def controls(saved, *, box=None, data=None):
             "kind": item.kind,
             "value": source.get(item.name, item.default),
         }
+        if item.warning:
+            field["warning"] = item.warning
+        if item.applies and data is not None:
+            field["applies"] = bool(item.applies(data))
         if item.kind == "choice":
             field["choices"] = [list(choice) for choice in item.choices]
         elif item.kind == "number":

@@ -283,6 +283,11 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             ws_data.update(ready=True, opencode_version=version, container_project=str(proj))
             box.atomic_json(ws_path, ws_data)
             wc.capture(ws_path)
+            # Host opening is on but there is no desktop, so previews say why.
+            from oc_box import workspace_preferences as _preferences
+            _preferences.set_preferences(ws_path, ws_data["id"], host_file_open=True)
+            os.environ.pop("DISPLAY", None)
+            os.environ.pop("WAYLAND_DISPLAY", None)
             import oc_box.activity_log as _al
             _al.record_event(
                 "history.pass",
@@ -2208,6 +2213,13 @@ def run_browser_smoke(
                     }""",
                     timeout=15_000,
                 )
+                preview_modal = page.locator("#studio-file-preview-modal")
+                expect(preview_modal.locator(".studio-fp-note")).to_contain_text(
+                    "needs a desktop session"
+                )
+                expect(
+                    preview_modal.get_by_role("button", name="Open on Host")
+                ).to_have_count(0)
                 page.locator("#studio-file-preview-modal .studio-fp-close").click()
                 page.wait_for_function(
                     """() => document.getElementById("studio-file-preview-modal")?.hidden === true""",
@@ -2329,6 +2341,7 @@ def run_browser_smoke(
                     )
                     expect(factory).not_to_be_checked()
                     expect(file_open).to_have_value(value)
+                expect(settings).to_contain_text("custom arguments such as --privileged")
 
                 # Eager + creates a real new ses... session immediately and switches to it;
                 # closing that active tab via × sends close_tab and returns cleanly!

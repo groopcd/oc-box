@@ -648,7 +648,17 @@ class WebStudioFilePreviewTests(unittest.TestCase):
             os.symlink(str(outside), str(proj / "escape.txt"))
 
             fake = _make_fake_owner(lambda *_a: {})
-            fake.data = {"project": str(proj), "container_project": str(proj)}
+            fake.data = {
+                "project": str(proj),
+                "container_project": str(proj),
+                "ready": True,
+                "opencode_version": "2.6.4",
+            }
+            desktop = patch.object(
+                file_preview_host, "readiness_reason", return_value=None
+            )
+            desktop.start()
+            self.addCleanup(desktop.stop)
 
             with patch.object(wfp, "_host_open_enabled", return_value=False):
                 # 1. Valid formats inside workspace (relative and absolute)

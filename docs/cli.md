@@ -20,7 +20,7 @@ oc-box factory ACTION [--project PATH | --workspace ID] [ACTION-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box purge --workspace ID --discard-guarded
 oc-box purge --cleanup
@@ -661,6 +661,7 @@ oc-box preferences --project ~/devel/demo --host-clipboard on
 oc-box preferences --project ~/devel/demo --host-clipboard-symlinks off
 oc-box preferences --project ~/devel/demo --host-clipboard off
 oc-box preferences --project ~/devel/demo --host-file-open on
+oc-box preferences --project ~/devel/demo --host-file-open-podman-args off
 oc-box preferences --project ~/devel/demo --image-preview on
 oc-box preferences --project ~/devel/demo --live-history-sync off
 oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
@@ -684,6 +685,21 @@ it was already allowed when this one started. A terminal client's
 `--no-host-file-open` does not apply to Studio. Files open on the machine that
 runs `oc-box web`.
 
+**Workspaces created with `--podman-arg`.** oc-box cannot fully check what custom
+Podman arguments give a workspace. Studio still offers **Open on host** there,
+with a caution, after checking that no folder Podman reports as mounted exposes
+the folder used to stage the file. Arguments such as `--privileged` or
+`--pid=host` can grant access that this check cannot see, and a program in such
+a workspace could then swap the file just before your desktop opens it. For the
+strict behaviour, save `--host-file-open-podman-args off`; it applies at once.
+Turning it back on applies the next time `oc-box web` starts. This switch does
+not change the terminal's Ctrl-click opening, which still refuses these
+workspaces.
+
+When host file opening is enabled but cannot work, for example without a desktop
+session where `oc-box web` runs, the file preview says why instead of offering
+the button.
+
 `--project` and `--workspace` are mutually exclusive. With no change option this
 is read-only. The independent settings accept `on`/`off` except `--startup-logo`:
 
@@ -693,6 +709,7 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--host-clipboard` | `off`: no clipboard shortcut |
 | `--host-clipboard-symlinks` | `on`: follow ordinary links for clipboard file imports |
 | `--host-file-open` | Follow the verified installation policy for host file opening |
+| `--host-file-open-podman-args` | `on`: offer Studio **Open on host** in workspaces created with `--podman-arg` |
 | `--image-preview` | `off`: no launcher image-preview override; keep native settings |
 | `--live-history-sync` | `on`: run paced background history sync during owning V2 launches |
 | `--live-history-sync-sidebar` | `on`: show live history sync status in the right sidebar when live sync is enabled |
@@ -4757,6 +4774,14 @@ clients are not decorated.
 From a source checkout, `python3 tools/demo_startup_logo.py ascii` and
 `python3 tools/demo_startup_logo.py graphics` preview the badge with synthetic
 output, without launching a workspace or saving preferences.
+
+### --host-file-open-podman-args
+
+With `on|off` under [`preferences`](#preferences): whether Web Studio offers
+**Open on host** in a workspace created with `--podman-arg`, when host file
+opening is enabled for it. The default is `on`. oc-box cannot fully check what
+custom Podman arguments give a workspace, so `off` keeps the strict behaviour.
+See [preferences](#preferences) for the risk and when a change takes effect.
 
 ### Experimental Ctrl-click host file opening
 

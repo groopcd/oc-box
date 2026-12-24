@@ -894,8 +894,12 @@ export function mountLiveStudioPanels({
 
     // Card 2: every `oc-box preferences` and `oc-box addon` entry the host describes.
     const prefCard = makeCard("Workspace preferences (future client launches)");
-    const prefControls = (Array.isArray(data.preference_fields) ? data.preference_fields : []).map(makePreference);
-    prefCard.append(...prefControls.map(control => control.row));
+    const prefFields = Array.isArray(data.preference_fields) ? data.preference_fields : [];
+    const prefControls = prefFields.map(makePreference);
+    prefControls.forEach((control, i) => {
+      prefCard.append(control.row);
+      if (prefFields[i].warning) prefCard.append(_liveEl(document, "p", "studio-settings-note", prefFields[i].warning));
+    });
     let prefSaved = prefControls.map(control => control.read());
     const prefSave = document.createElement("button");
     prefSave.type = "button"; prefSave.className = "studio-apply-btn"; prefSave.textContent = "Save workspace preferences";
@@ -4873,7 +4877,14 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
 
   const body = document.createElement("div");
   body.className = "studio-fp-body";
-  dialog.append(head, statusBar, body);
+  const hostNote = document.createElement("p");
+  hostNote.className = "studio-fp-note";
+  hostNote.hidden = true;
+  const showHostNote = note => {
+    hostNote.textContent = typeof note === "string" ? note : "";
+    hostNote.hidden = !hostNote.textContent;
+  };
+  dialog.append(head, statusBar, hostNote, body);
   modal.append(dialog);
   mainEl.append(modal);
 
@@ -4890,6 +4901,7 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
     modal.hidden = true;
     statusBar.hidden = true;
     statusBar.textContent = "";
+    showHostNote("");
     actions.replaceChildren();
     body.replaceChildren();
   }
@@ -4970,6 +4982,7 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
     titleEl.textContent = line ? `${path}:${line}` : path;
     metaEl.textContent = "Loading…";
     setStatus("");
+    showHostNote("");
     actions.replaceChildren();
     body.replaceChildren(_liveEl(document, "p", "studio-fp-loading", "Loading workspace file…"));
     modal.hidden = false;
@@ -5032,6 +5045,7 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
       openTab.textContent = "Open in tab";
       actionBtns.push(openTab);
     }
+    showHostNote(res.hostOpenNote);
     if (res.hostOpenAllowed === true) {
       actionBtns.push(makeBtn("Open on Host", async btn => {
         btn.disabled = true;
