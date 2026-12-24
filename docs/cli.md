@@ -695,7 +695,8 @@ Turning it back on applies the next time the client or `oc-box web` starts.
 from any container. oc-box checks the configured mounts and also reads what each
 running container really has mounted, so a mount that was redirected after a
 restart is still found. Opening is refused if the staging folder is mounted, or
-if a container uses an overlay `upperdir` that cannot be checked. Access granted
+if a container was given its own overlay `upperdir` inside a folder a container
+can write, which cannot be checked. Access granted
 other than by a mount, such as `--privileged`, `--pid=host`, a control socket or
 a desktop settings folder, can still let a program in such a workspace change
 what your desktop opens.

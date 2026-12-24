@@ -309,6 +309,24 @@ def _changeable_from_a_container(path, writable):
     return False
 
 
+def _chosen_upper_folders(item):
+    """Overlay upper folders that a container's options name themselves.
+
+    Podman keeps its own upper folder beside the mount source; anything else was
+    chosen by whoever created the container. It matches the option by prefix.
+    """
+    config = item.get("HostConfig")
+    for bind in (config.get("Binds") or []) if isinstance(config, dict) else []:
+        fields = bind.split(":")
+        if len(fields) < 3:
+            continue
+        managed = os.path.join(os.path.dirname(fields[0]), "upper")
+        for option in fields[-1].split(","):
+            name, separator, folder = option.partition("=")
+            if separator and name.startswith("upperdir") and folder != managed:
+                yield folder
+
+
 def host_export_mounts(
     box, data, container, *, refusals=None, engine_env=None, custom_args=False
 ):
@@ -362,6 +380,7 @@ def host_export_mounts(
         volumes = {}
         writable = set()
         running = []
+        uppers = []
         phase = "workspace-registry-unverified"
         registry = box.workspace_paths()
         if len(registry) > 512:
@@ -399,6 +418,7 @@ def host_export_mounts(
             )
             if not inactive:
                 running.append(state.get("Pid") if isinstance(state, dict) else None)
+                uppers.extend(_chosen_upper_folders(item))
             mounts = item.get("Mounts")
             if not isinstance(mounts, list):
                 return refuse(phase)
@@ -426,15 +446,11 @@ def host_export_mounts(
         for pid in running:
             if type(pid) is not int or pid <= 0:
                 return refuse(phase)
-            exposed, uppers = file_preview_host.staging_exposure(pid)
-            if exposed:
+            if file_preview_host.staging_exposure(pid):
                 return refuse("container-mount-exposes-staging")
-            if any(_changeable_from_a_container(path, writable) for path in uppers):
-                return refuse("overlay-upper-unverified")
-        # Not every storage driver reports the upper folder, so refuse a custom one.
-        if custom and any(
-            re.search(r"[:,]upperdir", str(option)) for option in data["podman_args"]
-        ):
+        # The kernel reports an upper folder as the text it was given, so one that
+        # a container could redirect shows nothing about where writes go.
+        if any(_changeable_from_a_container(path, writable) for path in uppers):
             return refuse("overlay-upper-unverified")
         if volumes:
             phase = "volume-inspect-unverified"

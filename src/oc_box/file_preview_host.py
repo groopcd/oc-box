@@ -495,12 +495,11 @@ def _inside(path, folder):
 
 
 def staging_exposure(pid):
-    """Whether a process has the staging folder mounted, and its overlay uppers.
+    """Whether a process has the staging folder mounted.
 
     This reads the kernel's mount table, so it sees what was mounted even if the
-    configured source path has since been redirected. The second value lists the
-    upper and work folders of overlays other than the root filesystem. Raises if
-    either mount table cannot be read.
+    configured source path has since been redirected. An overlay that writes into
+    the folder counts too. Raises if either mount table cannot be read.
     """
     spool = os.path.join(_storage_root(), _storage_name(os.geteuid()))
     # Where the folder lives inside its own device; the last, longest mount wins.
@@ -513,20 +512,19 @@ def staging_exposure(pid):
         key=lambda entry: len(entry[2]),
     )[-1]
     target = os.path.normpath(os.path.join(root, os.path.relpath(spool, point)))
-    exposed, uppers = False, []
-    for other, source, where, kind, options in _mount_table(pid):
+    for other, source, _, kind, options in _mount_table(pid):
         if other == device and (_inside(target, source) or _inside(source, target)):
-            exposed = True
+            return True
         if kind != "overlay":
             continue
         for option in options.split(","):
             name, _, folder = option.partition("=")
-            if name in ("upperdir", "workdir") and folder.startswith("/"):
-                folder = os.path.normpath(folder)
-                exposed = exposed or _inside(spool, folder) or _inside(folder, spool)
-                if where != "/":
-                    uppers.append(folder)
-    return exposed, uppers
+            if name not in ("upperdir", "workdir") or not folder.startswith("/"):
+                continue
+            for path in (os.path.normpath(folder), os.path.realpath(folder)):
+                if _inside(spool, path) or _inside(path, spool):
+                    return True
+    return False
 
 
 def _spool_not_mounted(parent, root, name, uid, host_mounts):

@@ -987,8 +987,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `host_export_mounts` must also read `/proc/<pid>/mountinfo` of every
   container that is not positively stopped and refuse one whose mounts cover the
   staging folder; an unreadable table refuses. Overlay upper folders are
-  reported as text: refuse one a container can redirect, and custom `upperdir`
-  arguments.
+  reported as text, so also refuse a chosen `upperdir` (not Podman's managed one)
+  that a container can redirect. Do not judge the mount table's overlay entries
+  for that: a mounted home folder brings Podman's own overlays with it.
   Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.

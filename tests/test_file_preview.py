@@ -44,7 +44,7 @@ class LiveMountTests(unittest.TestCase):
         ):
             with self.subTest(device=device, source=source):
                 entry = (device, source, "/anywhere", "tmpfs", "rw")
-                self.assertEqual(self.exposure(entry), (exposed, []))
+                self.assertIs(self.exposure(entry), exposed)
 
     def test_runtime_folder_inside_a_larger_filesystem(self):
         host = [
@@ -53,17 +53,17 @@ class LiveMountTests(unittest.TestCase):
         ]
         for source, exposed in (("/srv", True), ("/home", False)):
             entry = ("8:1", source, "/data", "ext4", "rw")
-            self.assertIs(self.exposure(entry, host=host)[0], exposed)
+            self.assertIs(self.exposure(entry, host=host), exposed)
 
-    def test_overlay_upper_folders(self):
-        inside = "upperdir=/run/user/1000/oc-box-open-v2-1000,workdir=/w"
-        entry = ("0:60", "/", "/data", "overlay", "rw," + inside)
-        self.assertTrue(self.exposure(entry)[0])
-        volume = ("0:61", "/", "/data", "overlay", "rw,upperdir=/u,workdir=/w")
-        self.assertEqual(self.exposure(volume), (False, ["/u", "/w"]))
-        # The root filesystem's own folders are Podman's, not an argument.
-        root = ("0:62", "/", "/", "overlay", "rw,upperdir=/u,workdir=/w")
-        self.assertEqual(self.exposure(root), (False, []))
+    def test_overlay_writing_into_the_staging_folder_is_exposure(self):
+        for folder, exposed in (
+            ("/run/user/1000/oc-box-open-v2-1000", True),
+            ("/run/user/1000", True),
+            ("/synthetic/upper", False),
+        ):
+            options = f"rw,upperdir={folder},workdir=/synthetic/work"
+            entry = ("0:60", "/", "/data", "overlay", options)
+            self.assertIs(self.exposure(entry), exposed, folder)
 
     def test_this_process_mount_table_is_readable(self):
         points = [entry[2] for entry in file_preview_host._mount_table()]
@@ -117,9 +117,7 @@ class PreviewAdmissionTests(unittest.TestCase):
             "Labels": {box.LABEL: self.data["id"]},
         }
 
-        live = patch.object(
-            file_preview_host, "staging_exposure", return_value=(False, [])
-        )
+        live = patch.object(file_preview_host, "staging_exposure", return_value=False)
         self.exposure = live.start()
         self.addCleanup(live.stop)
 
@@ -425,29 +423,40 @@ class PreviewAdmissionTests(unittest.TestCase):
 
     def test_running_containers_are_judged_by_what_is_really_mounted(self):
         ids = self.container_id + "\n"
-        custom = {**self.data, "podman_args": ["--volume=/a:/b:O,upperdirx=/u"]}
-        for data, exposure, state, expected in (
-            (self.data, (False, []), {}, []),
-            (self.data, (True, []), {}, ["container-mount-exposes-staging"]),
-            # An upper folder that a container could redirect proves nothing.
+        merge = "/synthetic/storage/userdata/overlay/1/merge"
+        managed = "/synthetic/storage/userdata/overlay/1/upper"
+        chosen = self.data["project"] + "/upper"
+        for binds, exposure, state, expected in (
+            ([], False, {}, []),
+            ([], True, {}, ["container-mount-exposes-staging"]),
+            # Podman's own upper folder is beside the mount source.
+            ([f"{merge}:/o:lowerdir=/x,upperdir={managed},workdir=/w"], False, {}, []),
+            # A chosen one that a container could redirect proves nothing.
             (
-                self.data,
-                (False, [self.data["project"] + "/upper"]),
+                [f"{merge}:/o:O,upperdir={chosen},workdir=/w"],
+                False,
                 {},
                 ["overlay-upper-unverified"],
             ),
-            (custom, (False, []), {}, ["overlay-upper-unverified"]),
-            (self.data, (False, []), {"Pid": 0}, ["container-mounts-unverified"]),
-            (self.data, OSError("gone"), {}, ["container-mounts-unverified"]),
+            (
+                [f"{merge}:/o:O,upperdirx={chosen},workdirx=/w"],
+                False,
+                {},
+                ["overlay-upper-unverified"],
+            ),
+            ([], False, {"Pid": 0}, ["container-mounts-unverified"]),
+            ([], OSError("gone"), {}, ["container-mounts-unverified"]),
         ):
-            info = {**self.info, "State": {**self.info["State"], **state}}
+            info = {
+                **self.info,
+                "State": {**self.info["State"], **state},
+                "HostConfig": {"Binds": binds},
+            }
             replies = (ids, json.dumps([info]), json.dumps([self.volume]), ids)
             with (
-                self.subTest(expected=expected, exposure=str(exposure)),
+                self.subTest(expected=expected, binds=binds),
                 patch.object(
-                    file_preview_host,
-                    "staging_exposure",
-                    side_effect=[exposure],
+                    file_preview_host, "staging_exposure", side_effect=[exposure]
                 ),
                 patch.object(box, "workspace_paths", return_value=[]),
                 patch.object(
@@ -460,11 +469,7 @@ class PreviewAdmissionTests(unittest.TestCase):
             ):
                 refusals = []
                 sources = file_preview.host_export_mounts(
-                    box,
-                    data,
-                    self.container_id,
-                    refusals=refusals,
-                    custom_args=True,
+                    box, self.data, self.container_id, refusals=refusals
                 )
                 self.assertEqual(
                     (sources is None, refusals), (bool(expected), expected)
