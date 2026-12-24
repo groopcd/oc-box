@@ -81,13 +81,7 @@ class SessionProposals:
         self._document, self._grant = document, grant
         self._key = _mac(read_key, b"key")
         self._tree_key = _tree_mac(read_key, b"key")
-        attached = owners._is_attached(document._owner)
-        self._source = (
-            document._owner._reviewed_gateway
-            if attached
-            else document._owner._producer._reviewed_gateway
-        )
-        self._delete_enabled = attached
+        self._source = document._owner._reviewed_gateway
         self._catalog = self._review = self._tree = None
         self._lock = Lock()
 
@@ -168,10 +162,10 @@ class SessionProposals:
             ):
                 return
             target, operation = catalog.rows[word[1]], _ACTIONS[word[0]]
-            if operation is Operation.SESSION_DELETE_TREE:
-                if not self._delete_enabled:
-                    return
-            elif (operation is Operation.SESSION_ARCHIVE) is target.archived:
+            if (
+                operation is not Operation.SESSION_DELETE_TREE
+                and (operation is Operation.SESSION_ARCHIVE) is target.archived
+            ):
                 return
             catalog.spent = True
             review = _Review(

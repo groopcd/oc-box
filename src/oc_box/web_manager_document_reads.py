@@ -541,8 +541,7 @@ class _DocumentReads:
                         if proposals is not None and choices:
                             result["archiveReview"] = result["view"]
                             result["treeReview"] = result["view"]
-                            if getattr(proposals, "_delete_enabled", False):
-                                result["deleteReview"] = result["view"]
+                            result["deleteReview"] = result["view"]
                     else:
                         result = catalog
                 else:

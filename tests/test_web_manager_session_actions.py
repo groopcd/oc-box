@@ -1065,7 +1065,7 @@ class SessionPanelProposalTests(unittest.TestCase):
         )
         source = object()
         document = SimpleNamespace(
-            _owner=SimpleNamespace(_producer=SimpleNamespace(_reviewed_gateway=source)),
+            _owner=SimpleNamespace(_reviewed_gateway=source),
             _coordinator=coord,
             _snapshot=object(),
             _closed=Event(),
