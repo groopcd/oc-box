@@ -691,10 +691,12 @@ with a caution. It only checks that no mounted folder exposes the folder used to
 stage the file. Other arguments or mounts, such as `--privileged`, `--pid=host`,
 a control socket or a desktop settings folder, can still let a program in such a
 workspace change what your desktop opens. Opening is refused when a
-`--podman-arg` mount comes from inside a folder a workspace can write (for
-example a subfolder of the project mounted again elsewhere), because it could be
-redirected unnoticed, and when an argument sets an overlay `upperdir`. For the
-strict behaviour, save `--host-file-open-podman-args off`; it applies at once.
+`--podman-arg` mount comes from inside a folder any container can write, because
+it could be redirected unnoticed: for example a subfolder of the project mounted
+again elsewhere, or a folder mounted together with its writable parent (mounting
+the parent `:ro` avoids that). It is also refused when an argument sets an
+overlay `upperdir`, or when automatic restarts are combined with a writable mount
+above the project. For the strict behaviour, save `--host-file-open-podman-args off`; it applies at once.
 Turning it back on applies the next time `oc-box web` starts. This switch does
 not change the terminal's Ctrl-click opening, which still refuses these
 workspaces.

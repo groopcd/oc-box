@@ -397,6 +397,12 @@ class PreviewAdmissionTests(unittest.TestCase):
                 (root / "link-into-project", [], True),
                 (project / "cache" / "hop", [], True),
                 (outside / "data", ["--volume=/a:/b:O,upperdir=/u,workdir=/w"], True),
+                (outside / "data", ["--volume=/a:/b:O,upperdirx=/u,workdirx=/w"], True),
+                # A writable parent of the project matters only with auto-restart.
+                (root, [], False),
+                (root, ["--restart=always"], True),
+                (root, ["--health-on-failure", "restart"], True),
+                (outside / "data", ["--restart=always"], False),
             ):
                 extra = {"Type": "bind", "Source": str(source), "Destination": "/data"}
                 info = {**self.info, "Mounts": [*base, extra]}

@@ -983,8 +983,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   The one difference: unless `host_file_open_podman_args` is off, Studio admits
   `--podman-arg` workspaces and their extra mounts (still inventoried and checked
   against the staging folder) and shows a caution. An extra mount whose source
-  path passes through any container-writable mount, and any overlay `upperdir`
-  argument, is refused: Podman re-resolves bind sources at each start, so the
+  path passes through any container-writable mount, any overlay `upperdir`
+  argument, and a redirectable project path combined with `--restart` or
+  `--health-on-failure`, are refused: Podman re-resolves bind sources at each start, so the
   click-time path does not prove what is mounted. Only Studio may pass
   `custom_args`, because it reads files from the host project, never through
   container paths.

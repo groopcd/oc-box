@@ -798,14 +798,16 @@ folder exposes the folder used to stage the file.  Other arguments or
 mounts, such as ‘--privileged’, ‘--pid=host’, a control socket or a
 desktop settings folder, can still let a program in such a workspace
 change what your desktop opens.  Opening is refused when a
-‘--podman-arg’ mount comes from inside a folder a workspace can write
-(for example a subfolder of the project mounted again elsewhere),
-because it could be redirected unnoticed, and when an argument sets an
-overlay ‘upperdir’.  For the strict behaviour, save
-‘--host-file-open-podman-args off’; it applies at once.  Turning it back
-on applies the next time ‘oc-box web’ starts.  This switch does not
-change the terminal's Ctrl-click opening, which still refuses these
-workspaces.
+‘--podman-arg’ mount comes from inside a folder any container can write,
+because it could be redirected unnoticed: for example a subfolder of the
+project mounted again elsewhere, or a folder mounted together with its
+writable parent (mounting the parent ‘:ro’ avoids that).  It is also
+refused when an argument sets an overlay ‘upperdir’, or when automatic
+restarts are combined with a writable mount above the project.  For the
+strict behaviour, save ‘--host-file-open-podman-args off’; it applies at
+once.  Turning it back on applies the next time ‘oc-box web’ starts.
+This switch does not change the terminal's Ctrl-click opening, which
+still refuses these workspaces.
 
 When host file opening is enabled but cannot work, for example without a
 desktop session where ‘oc-box web’ runs, the file preview says why
@@ -7767,20 +7769,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7128
 Node: Commands13305
-Node: Options246658
-Node: Lifecycle and persistence349328
-Node: Distribution images351982
-Node: Sessions and recovery357641
-Node: Devices and host permissions364611
-Node: Resource reports366968
-Node: Configuration and environment369330
-Node: Files383113
-Node: Exit status394111
-Node: Examples395519
-Node: Troubleshooting397687
-Node: Installation and manuals410358
-Node: Authors and license421149
-Node: See also421756
+Node: Options246854
+Node: Lifecycle and persistence349524
+Node: Distribution images352178
+Node: Sessions and recovery357837
+Node: Devices and host permissions364807
+Node: Resource reports367164
+Node: Configuration and environment369526
+Node: Files383309
+Node: Exit status394307
+Node: Examples395715
+Node: Troubleshooting397883
+Node: Installation and manuals410554
+Node: Authors and license421345
+Node: See also421952
 
 End Tag Table
 
