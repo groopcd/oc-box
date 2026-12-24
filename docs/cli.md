@@ -4836,8 +4836,8 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
   This is not a test of the original page's appearance or behavior.
 
 Other formats, special files, filesystem links, unsafe paths, changing files
-and unexpected mounts are refused. Custom Podman arguments disable the
-experiment. Use direct Konsole, Yakuake, or Windows Terminal on WSL 2 with mouse
+and unexpected mounts are refused. Workspaces created with `--podman-arg`
+follow [`--host-file-open-podman-args`](#--host-file-open-podman-args). Use direct Konsole, Yakuake, or Windows Terminal on WSL 2 with mouse
 reporting enabled.
 Kitty is not supported by this experiment: its optional terminal remote control
 can inject raw input. The host must have trusted `/usr/bin/xdg-open` and

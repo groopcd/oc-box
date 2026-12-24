@@ -450,7 +450,11 @@ def host_export_mounts(
                 return refuse("container-mount-exposes-staging")
         # The kernel reports an upper folder as the text it was given, so one that
         # a container could redirect shows nothing about where writes go.
-        if any(_changeable_from_a_container(path, writable) for path in uppers):
+        if any(
+            file_preview_host.overlaps_staging(path)
+            or _changeable_from_a_container(path, writable)
+            for path in uppers
+        ):
             return refuse("overlay-upper-unverified")
         if volumes:
             phase = "volume-inspect-unverified"

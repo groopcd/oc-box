@@ -494,14 +494,29 @@ def _inside(path, folder):
     return os.path.commonpath((folder, path)) == folder
 
 
+def _staging_folder():
+    return os.path.join(_storage_root(), _storage_name(os.geteuid()))
+
+
+def overlaps_staging(path):
+    """Whether a configured path contains the staging folder or lies inside it."""
+    spool = _staging_folder()
+    if not os.path.isabs(path):
+        return True
+    return any(
+        _inside(spool, form) or _inside(form, spool)
+        for form in (os.path.normpath(path), os.path.realpath(path))
+    )
+
+
 def staging_exposure(pid):
     """Whether a process has the staging folder mounted.
 
     This reads the kernel's mount table, so it sees what was mounted even if the
-    configured source path has since been redirected. An overlay that writes into
-    the folder counts too. Raises if either mount table cannot be read.
+    configured source path has since been redirected. An overlay built on the
+    folder counts too. Raises if either mount table cannot be read.
     """
-    spool = os.path.join(_storage_root(), _storage_name(os.geteuid()))
+    spool = _staging_folder()
     # Where the folder lives inside its own device; the last, longest mount wins.
     device, root, point = sorted(
         (
@@ -518,12 +533,14 @@ def staging_exposure(pid):
         if kind != "overlay":
             continue
         for option in options.split(","):
-            name, _, folder = option.partition("=")
-            if name not in ("upperdir", "workdir") or not folder.startswith("/"):
+            name, _, value = option.partition("=")
+            if name.rstrip("+") not in ("lowerdir", "upperdir", "workdir"):
                 continue
-            for path in (os.path.normpath(folder), os.path.realpath(folder)):
-                if _inside(spool, path) or _inside(path, spool):
-                    return True
+            if any(
+                folder.startswith("/") and overlaps_staging(folder)
+                for folder in value.split(":")
+            ):
+                return True
     return False
 
 

@@ -61,9 +61,13 @@ class LiveMountTests(unittest.TestCase):
             ("/run/user/1000", True),
             ("/synthetic/upper", False),
         ):
-            options = f"rw,upperdir={folder},workdir=/synthetic/work"
-            entry = ("0:60", "/", "/data", "overlay", options)
-            self.assertIs(self.exposure(entry), exposed, folder)
+            for options in (
+                f"rw,upperdir={folder},workdir=/synthetic/work",
+                f"rw,lowerdir=/synthetic/base:{folder}",
+                f"rw,lowerdir+={folder}",
+            ):
+                entry = ("0:60", "/", "/data", "overlay", options)
+                self.assertIs(self.exposure(entry), exposed, options)
 
     def test_this_process_mount_table_is_readable(self):
         points = [entry[2] for entry in file_preview_host._mount_table()]
@@ -444,6 +448,13 @@ class PreviewAdmissionTests(unittest.TestCase):
                 {},
                 ["overlay-upper-unverified"],
             ),
+            # Not every storage driver reports the upper folder in the mount table.
+            (
+                [f"{merge}:/o:O,upperdir=/synthetic/spool,workdir=/w"],
+                False,
+                {},
+                ["overlay-upper-unverified"],
+            ),
             ([], False, {"Pid": 0}, ["container-mounts-unverified"]),
             ([], OSError("gone"), {}, ["container-mounts-unverified"]),
         ):
@@ -457,6 +468,11 @@ class PreviewAdmissionTests(unittest.TestCase):
                 self.subTest(expected=expected, binds=binds),
                 patch.object(
                     file_preview_host, "staging_exposure", side_effect=[exposure]
+                ),
+                patch.object(
+                    file_preview_host,
+                    "overlaps_staging",
+                    side_effect=lambda path: path == "/synthetic/spool",
                 ),
                 patch.object(box, "workspace_paths", return_value=[]),
                 patch.object(
