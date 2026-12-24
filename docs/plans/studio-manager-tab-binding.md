@@ -1,5 +1,8 @@
 # Same-tab Studio manager binding: offline Phase 1 probe
 
+> **Removed:** the installed Studio path was deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
 `tests/test_web_manager_tab_binding.py` is a test-only state machine. It
 models a manager-first use of one link in an existing tab, then one exact
 native redemption in that tab's iframe. It opens no sockets, drives no

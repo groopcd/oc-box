@@ -3,7 +3,7 @@
 import base64
 from contextlib import ExitStack, contextmanager
 from contextvars import Context
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import hmac
 import json
@@ -36,7 +36,6 @@ from oc_box import web_native_pair as native
 from oc_box import workspace_control
 from oc_box import workspace_preferences as preferences
 from oc_box.web_guest_worker_drain import DrainReview
-from oc_box.web_studio_guest_prepared_profile import NativeSendReview
 from test_web_manager_ingress import wire
 from test_web_manager_possession import form
 from guest_owner_fixture import GuestOwnerFixture, _PID
@@ -62,6 +61,15 @@ _EVENT_REPLY = (
         for part in (_CONNECTED[:17], _CONNECTED[17:])
     )
 )
+
+
+# The send review lane has no producer since the resident path was removed; these
+# stand-ins keep its remaining checks covered.
+@dataclass(frozen=True)
+class NativeSendReview:
+    root: str
+    provider_id: str
+    model_id: str
 
 
 class NativeCacheHeaderTests(unittest.TestCase):
@@ -206,12 +214,9 @@ class ReviewedNativeTurnStatusTests(unittest.TestCase):
                 review = transport._native_send_review = object()
                 transport._native_turn_verified = False
                 owner = transport._owner = SimpleNamespace(native_send_review=review)
-                scope = transport._resident_lease = (
-                    pair_transport.bindings._ResidentLease(
-                        transport,
-                        owner,
-                        SimpleNamespace(endpoint="http://127.0.0.1:49876"),
-                    )
+                scope = transport._resident_lease = SimpleNamespace(
+                    owner=owner,
+                    identity=SimpleNamespace(endpoint="http://127.0.0.1:49876"),
                 )
                 profile = SimpleNamespace(
                     session="ses_reviewed",
@@ -693,9 +698,7 @@ class ReviewedWorkspaceEnqueueTests(unittest.TestCase):
             owner=SimpleNamespace(path=Path("/synthetic/workspace")),
         )
         identity = SimpleNamespace(version="2.4.1")
-        scope = transport._resident_lease = pair_transport.bindings._ResidentLease(
-            transport, owner, identity
-        )
+        transport._resident_lease = SimpleNamespace(owner=owner, identity=identity)
         transport._resident_ready = identity
         transport._listening = SimpleNamespace(_scope=identity)
         transport._workspace_only = workspace_only

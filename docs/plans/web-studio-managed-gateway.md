@@ -1,5 +1,8 @@
 # Private managed Gateway: original owner and opt-in Studio routes
 
+> **Removed:** the installed Studio path was deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
 `web_studio_guest_gateway._ManagedGateway` is an explicit internal composition.
 It is **not** called by `oc-box web`, the owning launcher, `stop`, or
 `Owner.shutdown`. There is no installed flag, config, first-party route,

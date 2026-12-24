@@ -3,12 +3,10 @@
 from contextlib import ExitStack, nullcontext
 import os
 from pathlib import Path
-import signal
 import stat
 import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -45,19 +43,19 @@ class PassiveInitTests(unittest.TestCase):
                 "writable package directory",
                 {libexec: writable_directory, nested: helper},
                 None,
-                passive.host.CustodyError,
+                passive.CustodyError,
             ),
             (
                 "unexpected directory",
                 {bin_alias: directory, libexec: helper},
                 None,
-                passive.host.CustodyError,
+                passive.CustodyError,
             ),
             (
                 "different installed helpers",
                 {bin_alias: separate_helper, libexec: directory, nested: helper},
                 None,
-                passive.host.CustodyError,
+                passive.CustodyError,
             ),
         ):
 
@@ -86,41 +84,6 @@ class PassiveInitTests(unittest.TestCase):
                 else:
                     with self.assertRaises(error):
                         passive._system_catatonit()
-
-    def test_interrupt_during_term_dispatch_preserves_the_original_child_handle(self):
-        pass_ = object.__new__(passive._Pass)
-        prefix = ("/pinned/podman", "--remote=false")
-        target = "a" * 64
-        pass_.run = SimpleNamespace(
-            _stop_authority=lambda *_, **__: nullcontext(nullcontext)
-        )
-        pass_.ticket = object()
-        pass_.producer = SimpleNamespace(_engine=lambda: prefix)
-        pass_.check = Mock()
-        pass_.attempted = False
-        pass_.child = None
-        plan = SimpleNamespace(
-            target=SimpleNamespace(container_id=target), engine_environment=()
-        )
-        child = Mock()
-        handler = signal.getsignal(signal.SIGINT)
-
-        def spawn(*_, **__):
-            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
-            return child
-
-        with patch.object(passive.subprocess, "Popen", side_effect=spawn) as popen:
-            with self.assertRaises(KeyboardInterrupt):
-                pass_.request(prefix, plan, Mock(), Mock(), monotonic() + 2)
-        self.assertIs(signal.getsignal(signal.SIGINT), handler)
-        self.assertTrue(pass_.attempted)
-        self.assertIs(pass_.child, child)
-        self.assertEqual(popen.call_count, 1)
-        self.assertEqual(
-            popen.call_args.args,
-            ((*prefix, "container", "kill", "--signal=TERM", target),),
-        )
-        child.wait.assert_not_called()
 
     def test_catatonit_requires_one_term_chld_subscription_and_no_pending_term(self):
         mask = f"{passive._TERM_CHLD:016x}".encode()
@@ -153,10 +116,10 @@ class PassiveInitTests(unittest.TestCase):
                     self.assertFalse(
                         passive._catatonit_mask(changed_status, changed_mask)
                     )
-            with self.assertRaises(passive.host.CustodyError):
+            with self.assertRaises(passive.CustodyError):
                 passive._catatonit_mask(status, fdinfo + fdinfo)
             (fds / "5").symlink_to("anon_inode:[signalfd]")
-            with self.assertRaises(passive.host.CustodyError):
+            with self.assertRaises(passive.CustodyError):
                 passive._catatonit_signalfd(directory)
 
     def test_exact_staged_generation_and_mounts_are_required_before_pid_custody(self):
@@ -217,12 +180,12 @@ class PassiveInitTests(unittest.TestCase):
             pin.assert_called_once_with(stack, 42, approved_init=approved)
             pin.reset_mock()
             mounts.return_value = (*signature[:-1], "/different-home")
-            with self.assertRaises(passive.host.CustodyError):
+            with self.assertRaises(passive.CustodyError):
                 hold()
             pin.assert_not_called()
             mounts.return_value = signature
             observed["State"]["StartedAt"] = "2026-03-04T05:06:08Z"
-            with self.assertRaises(passive.host.CustodyError):
+            with self.assertRaises(passive.CustodyError):
                 hold()
             pin.assert_not_called()
 
@@ -283,10 +246,10 @@ class PassiveInitTests(unittest.TestCase):
                     current.assert_called_once_with(init)
                     current.reset_mock()
                     record["State"]["Pid"] += 1
-                    with self.assertRaises(passive.host.CustodyError):
+                    with self.assertRaises(passive.CustodyError):
                         recheck()
                     record["State"]["Pid"] = child.pid
-                    with self.assertRaises(passive.host.CustodyError):
+                    with self.assertRaises(passive.CustodyError):
                         recheck(
                             passive.CatatonitInit(approved.identity, approved.digest)
                         )
@@ -296,7 +259,7 @@ class PassiveInitTests(unittest.TestCase):
         # Once the owning resources close, a reused descriptor number is not
         # an init pin, even if its process and executable could still match.
         with patch.object(init, "_poller") as poller:
-            with self.assertRaises(passive.host.CustodyError):
+            with self.assertRaises(passive.CustodyError):
                 init.current()
             poller.poll.assert_not_called()
 

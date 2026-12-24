@@ -19,7 +19,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-from threading import current_thread, main_thread
 
 if __package__:
     from . import (
@@ -947,27 +946,6 @@ def handoff(runtime, request, *, on_result=None):
     if notice is not None and on_result is not None:
         on_result(notice)
     return code
-
-
-def _require_foreground():
-    if current_thread() is not main_thread():
-        fail("host-terminal-required")
-    try:
-        group = os.getpgrp()
-        if not all(
-            os.tcgetpgrp(stream.fileno()) == group
-            for stream in (sys.stdin, sys.stdout, sys.stderr)
-        ):
-            fail("host-terminal-required")
-        fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
-        try:
-            if os.tcgetpgrp(fd) == group:
-                return
-        finally:
-            os.close(fd)
-    except (OSError, ValueError):
-        pass
-    fail("host-terminal-required")
 
 
 def _session_summary(value):

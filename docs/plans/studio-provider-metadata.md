@@ -1,5 +1,8 @@
 # Studio: unserved provider/model metadata comparison
 
+> **Removed:** the installed Studio path was deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
 The [stock 2.4.1 composer](studio-manager-stock-composer.md) projects scoped
 `/api/provider` and `/api/model` replies. The selected-root detail has an
 explicit model reference when the session has selected one. The unserved

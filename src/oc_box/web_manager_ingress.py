@@ -1968,7 +1968,6 @@ def bind_ingress(
     _manager_settings=False,
     _manager_page=None,
     _stock_session=False,
-    _resident=None,
     _terminal_broker=None,
     _tls=None,
     _read_only_chat=False,
@@ -2031,7 +2030,6 @@ def bind_ingress(
         manager=route(manager),
         native=route(native),
         capacity=capacity,
-        **({"_resident": _resident} if _resident is not None else {}),
         **({"_tls": _tls} if _tls is not None else {}),
     )
     return coordinator

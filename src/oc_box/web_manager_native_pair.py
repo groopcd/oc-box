@@ -9,7 +9,7 @@ import re
 import secrets
 import ssl
 from threading import Event, current_thread
-from time import monotonic, sleep
+from time import monotonic
 
 if __package__:
     from . import web_guest_duplex_exec as duplex, web_manager_owner as owners
@@ -24,16 +24,12 @@ if __package__:
     )
     from . import web_native_pair as native, web_studio_guest_owner as guest
     from . import web_studio_compat as compat
-    from . import web_studio_guest_binding as bindings
     from . import workspace_control
     from . import (
         web_studio_conversation as conversation,
         web_studio_send as studio_send,
     )
     from .web_studio_guest_send import _Peer as ChatPeer
-    from .web_studio_guest_prepared_carrier import Custody, _FixtureStartup
-    from .web_studio_guest_prepared_profile import NativeSendReview
-    from .web_studio_guest_resident_producer import HeldResidentOwner
 else:
     import web_guest_duplex_exec as duplex
     import web_manager_owner as owners
@@ -46,15 +42,11 @@ else:
     import web_manager_stock_session as session_view
     import web_native_pair as native
     import web_studio_compat as compat
-    import web_studio_guest_binding as bindings
     import web_studio_guest_owner as guest
     import workspace_control
     import web_studio_conversation as conversation
     import web_studio_send as studio_send
     from web_studio_guest_send import _Peer as ChatPeer
-    from web_studio_guest_prepared_carrier import Custody, _FixtureStartup
-    from web_studio_guest_prepared_profile import NativeSendReview
-    from web_studio_guest_resident_producer import HeldResidentOwner
 
 
 _REPLY_LIMIT = native._MAX_HEAD + 4 + native._MAX_BODY
@@ -106,21 +98,6 @@ _CATALOG_VARY = "accept-encoding, authorization, x-opencode-directory, origin"
 _STOCK_MODEL_NOOP = (
     b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
 )
-
-
-def _resident_send_review(owner, root):
-    # The resident supplies the review from its original custody. The stock
-    # text wire admits a narrower identifier grammar than the prepared scope.
-    if type(owner) is HeldResidentOwner:
-        review = getattr(owner, "native_send_review", None)
-        if (
-            type(review) is NativeSendReview
-            and review.root == root
-            and send._choice(review.provider_id)
-            and send._choice(review.model_id)
-        ):
-            return review
-    return None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -215,11 +192,7 @@ def _wire(site, method, path, *, auth=None, cookie=None, accept=None, keep_alive
 
 
 def _auth(owner):
-    value = (
-        owner.ready.password
-        if type(owner) is HeldResidentOwner
-        else owner._connection["password"]
-    )
+    value = owner._connection["password"]
     if type(value) is not str or guest._TOKEN.fullmatch(value) is None:
         native._refuse()
     return value, "Basic " + base64.b64encode(("opencode:" + value).encode()).decode(
@@ -589,115 +562,6 @@ def _reviewed_catalogs(get, profile, review):
     return True
 
 
-def _verify_pre_pair_root(peer, site, profile, auth, *, left, checked, review=None):
-    """Only these GETs can precede mint on the original authenticated socket."""
-    location_path = "/api/location"
-
-    def step():
-        peer.advance(milliseconds=min(25, int(left() * 1000)))
-
-    def get(path, limit):
-        pending = None
-
-        def recv(size):
-            nonlocal pending
-            while pending is None:
-                left()
-                if (frame := peer.receive()) is not None:
-                    pending = memoryview(frame)
-                elif peer.ended:
-                    return b""
-                else:
-                    step()
-            part = bytes(pending[:size])
-            pending = pending[len(part) :] or None
-            if pending is None:
-                peer.consumed()
-            return part
-
-        checked()
-        if not peer.send(_wire(site, "GET", path, auth=auth, keep_alive=True)):
-            native._refuse()
-        # Reuse only the bounded HTTP framing reader, not Send preflight or
-        # authorization. Do not pipe bytes from one reply into another request.
-        body = studio_send._read_reply(recv, closing=False, limit=limit, raw=True)
-        if pending is not None:
-            native._refuse()
-        while peer._queued_data is not None or peer._rx_credit is not None:
-            step()
-        left()
-        peer.advance(milliseconds=0)
-        if (
-            peer.ended
-            or peer.receive() is not None
-            or peer._header is not None
-            or peer._input
-        ):
-            native._refuse()
-        return native.named_native_json(body)
-
-    def location():
-        value = get(location_path, ingress.STOCK_STARTUP_READS[b"/api/location"])
-        if (
-            type(value) is not dict
-            or value.keys() != {"directory", "project"}
-            or value["directory"] != profile.directory
-            or type(project := value["project"]) is not dict
-            or project.keys() != {"id", "directory", "canonical"}
-            or type(ident := project["id"]) is not str
-            or ident == "global"
-            or _PROJECT_ID.fullmatch(ident) is None
-            or project["directory"] != profile.directory
-            or project["canonical"] != profile.directory
-        ):
-            native._refuse()
-        return ident
-
-    # The unqueried location is the held resident's native default. Do not
-    # retry it with a directory override or treat a stored session as a location.
-    project = location()
-
-    def detail():
-        value = get(
-            profile.detail.decode("ascii"), profile.reads[profile.detail].max_body
-        )
-        if type(value) is not dict or value.keys() != {"data"}:
-            native._refuse()
-        row = value["data"]
-        session_view._session_row(row, profile, project=project)
-        if "subpath" in row:
-            native._refuse()
-        return row
-
-    row = detail()
-    ready = False
-    if review is not None and _reviewed_model_matches(row, review):
-        # Only repeat known empty, bounded stock reads on this same
-        # authenticated stream. Transport errors are never a warm-up.
-        for attempt in range(60):
-            if attempt:
-                if left() <= 0.5:
-                    break
-                sleep(0.2)
-            ready = _reviewed_catalogs(get, profile, review)
-            if ready is not False:
-                break
-        if ready is True and detail() != row:
-            ready = False
-    if location() != project:
-        native._refuse()
-    return project, row, ready is True
-
-
-def _provider_endpoint():
-    # The unserved review adapter itself names this original transport type.
-    if __package__:
-        from . import web_studio_provider_endpoint as endpoint
-    else:
-        import web_studio_provider_endpoint as endpoint
-    return endpoint
-
-
 class OriginalPairTransport:
     """Keep this exact handle, even if bind fails with uncertain mint cleanup.
 
@@ -707,19 +571,11 @@ class OriginalPairTransport:
     """
 
     def __init__(self, owner, allocation, pair):
-        resident = type(owner) is HeldResidentOwner
         attached = owners._is_attached(owner)
         if (
-            (
-                not attached
-                and type(owner) not in (guest.GuestOwnerProof, HeldResidentOwner)
-            )
+            (not attached and type(owner) is not guest.GuestOwnerProof)
             or not owners._foreground(owner)
-            or (
-                not owner._control_withheld()
-                if resident
-                else owner.owner._guest_proof is not owner
-            )
+            or owner.owner._guest_proof is not owner
             or type(allocation) is not ports.DualReservations
             or allocation._foreground is not current_thread()
             or type(pair) is not ports._PrelistenPair
@@ -743,7 +599,6 @@ class OriginalPairTransport:
         self._stock_mount = False
         self._stock_events = False
         self._selected = self._selected_project = None
-        self._send_choice = None
         self._native_send_review = self._native_turn = None
         self._native_send_ready = None
         self._workspace_only = False
@@ -772,43 +627,6 @@ class OriginalPairTransport:
         # A failed mint can still leave this exact activated pair and its
         # registry in need of retirement.
         self._coordinator = coordinator
-
-    def _prepare_resident(self, *, deadline):
-        """One reviewed handoff; prove the real native service before listen."""
-        owner = self._owner
-        if not (
-            owner._control_withheld()
-            and owner._reserve_gateway(self)
-            and owner._review_gateway_arm(self, deadline=deadline) is owner.run
-        ):
-            native._refuse()
-        lease = self._resident_lease = bindings._ResidentLease(
-            self, owner, owner.identity
-        )
-
-        def cheap():
-            return (
-                owners._foreground(owner)
-                and self._allocation.current(self._pair) is self._pair
-            )
-
-        def current(limit):
-            return cheap() and lease.current(limit) is lease.identity and cheap()
-
-        # start() positively proves the kernel peer and authenticates a fresh
-        # GET /api/info on this exact connection. Then independently observe
-        # that a request without a credential on that connection is refused.
-        raw = self._exchange(
-            lease,
-            _wire(self._pair.native, "GET", "/api/info"),
-            deadline,
-            cheap,
-            current,
-        )
-        self._required_auth(raw)
-        if not current(deadline):
-            native._refuse()
-        self._resident_ready = lease.identity
 
     def _relay_scope(self, identity):
         lease = self._resident_lease
@@ -875,7 +693,7 @@ class OriginalPairTransport:
         ``stock_composer`` enables its projected catalogs and two checked setters.
         ``read_only_chat`` requires the host-reviewed document for transcripts,
         the deferred stock mount, and its projected catalogs, without setters.
-        ``send_only_chat`` requires writable native custody for the exact root.
+        ``send_only_chat`` requires an attached owner.
         Its stock model request can acknowledge an already-selected no-op only.
         ``workspace_only`` combines that lane with separate manager proposals.
         No option starts the listeners.
@@ -885,11 +703,6 @@ class OriginalPairTransport:
         subkey. The foreground must still arm the broker after read approval.
         """
         attached = owners._is_attached(self._owner)
-        review = (
-            _resident_send_review(self._owner, stock_session)
-            if send_only_chat is True and not attached
-            else None
-        )
         if (
             self._binding
             or not owners._foreground(self._owner)
@@ -951,7 +764,7 @@ class OriginalPairTransport:
             or (
                 send_only_chat
                 and (
-                    (review is None and not attached)
+                    not attached
                     or not compat.is_supported_studio_version(
                         self._owner.identity.version
                     )
@@ -961,8 +774,7 @@ class OriginalPairTransport:
                     or not stock_send
                     or not manager_workspace_reads
                     or stock_composer
-                    or (not attached and manager_settings is not workspace_only)
-                    or (attached and manager_settings)
+                    or manager_settings
                 )
             )
             or (
@@ -979,7 +791,7 @@ class OriginalPairTransport:
             or (
                 chat
                 and not (
-                    (type(self._owner) is HeldResidentOwner or attached)
+                    attached
                     and manager_page
                     and (stock_mount or auto_panels)
                     and stock_session is not None
@@ -1025,14 +837,7 @@ class OriginalPairTransport:
         self._before_mount_enabled = before_mount
         self._stock_mount = stock_mount
         self._stock_events = stock_events
-        self._native_send_review = review
         self._workspace_only = workspace_only
-        if type(self._owner) is HeldResidentOwner:
-            try:
-                self._prepare_resident(deadline=monotonic() + 5)
-            except BaseException:
-                self._allocation.close()
-                raise
         if stock_session is not None:
             self._selected = session_view.selected_session(
                 self._pair.native.origin,
@@ -1085,11 +890,6 @@ class OriginalPairTransport:
             **({"_live_operations": True} if attached and manager_settings else {}),
             **({"_tls": tls} if tls is not None else {}),
             **({"_tls_bounce": True} if tls_bounce else {}),
-            **(
-                {"_resident": self._resident_lease}
-                if self._resident_lease is not None
-                else {}
-            ),
         )
         return self._state
 
@@ -1117,33 +917,27 @@ class OriginalPairTransport:
         def current(limit):
             return (
                 cheap()
-                and (
-                    self._owner.current(deadline=limit)
-                    if self._resident_lease is None
-                    else scope.current(limit)
-                )
-                is scope.identity
+                and self._owner.current(deadline=limit) is scope.identity
                 and cheap()
             )
 
         if not current(deadline):
             native._refuse()
         _, auth = _auth(self._owner)
-        if self._resident_lease is None:
-            raw = self._exchange(
-                scope, _wire(site, "GET", "/api/info"), deadline, cheap, current
-            )
-            self._required_auth(raw)
-            raw = self._exchange(
-                scope,
-                _wire(site, "GET", "/api/info", auth=auth),
-                deadline,
-                cheap,
-                current,
-            )
-            _identity(raw, scope)
-        if self._selected is not None and self._resident_lease is None:
-            # Keep the older foreground path on its existing detail contract.
+        raw = self._exchange(
+            scope, _wire(site, "GET", "/api/info"), deadline, cheap, current
+        )
+        self._required_auth(raw)
+        raw = self._exchange(
+            scope,
+            _wire(site, "GET", "/api/info", auth=auth),
+            deadline,
+            cheap,
+            current,
+        )
+        _identity(raw, scope)
+        if self._selected is not None:
+
             def detail(path, *, max_body):
                 return self._exchange(
                     scope,
@@ -1155,19 +949,12 @@ class OriginalPairTransport:
                 )
 
             self._selected_project = _checked_selected(detail, site, self._selected)
-        # A selected resident must also verify the canonical location on the
-        # reserved POST's own authenticated native connection, before the POST.
         raw = self._exchange(
             scope,
             _wire(site, "POST", "/api/pair", auth=auth),
             deadline,
             cheap,
             current,
-            **(
-                {"admit_effect": True, "pre_pair_selection": self._selected is not None}
-                if self._resident_lease is not None
-                else {}
-            ),
         )
         value = native._json_reply(native._reply(raw))
         if (
@@ -1207,7 +994,7 @@ class OriginalPairTransport:
         def checked(limit):
             return monotonic() < limit and cheap() and current() is True and cheap()
 
-        def exchange_one(request, *, effect=False):
+        def exchange_one(request):
             return self._exchange(
                 scope,
                 request,
@@ -1216,11 +1003,6 @@ class OriginalPairTransport:
                 checked,
                 workers=workers,
                 use=use,
-                **(
-                    {"admit_effect": True}
-                    if effect and self._resident_lease is not None
-                    else {}
-                ),
             )
 
         raw = exchange_one(
@@ -1234,7 +1016,6 @@ class OriginalPairTransport:
                     else "text/html"
                 ),
             ),
-            effect=True,
         )
         password, auth = _auth(self._owner)
         if any(
@@ -1423,7 +1204,7 @@ class OriginalPairTransport:
 
         scope = self._relay_scope(self._listening._scope)
 
-        def fetch(path, *, max_body=native._MAX_BODY, accept=None, inspect=True):
+        def fetch(path, *, max_body=native._MAX_BODY, accept=None):
             return self._exchange(
                 scope,
                 _wire(
@@ -1439,7 +1220,6 @@ class OriginalPairTransport:
                 workers=coordinator._workers,
                 use=use,
                 reply_limit=native._MAX_HEAD + 4 + max_body,
-                inspect=inspect,
             )
 
         def checked_output(raw, *, assets_linked=False, session_project=None):
@@ -1463,7 +1243,6 @@ class OriginalPairTransport:
                 path.decode("ascii"),
                 max_body=size + _STOCK_ASSET_CHUNK_OVERHEAD,
                 accept=_ASSET_MIME[compat.stock_asset_suffix(path)][0],
-                inspect=False,
             )
             try:
                 _checked_stock_reply(
@@ -1480,14 +1259,11 @@ class OriginalPairTransport:
                 raise
             return checked_output(raw)
 
-        def read_fetch(path, *, max_body=native._MAX_BODY, accept=None):
-            return fetch(path, max_body=max_body, accept=accept, inspect=False)
-
         if startup_read:
             path = attempt.path
             if path != b"/api/info":
-                _identity(read_fetch("/api/info"), scope)
-            raw = read_fetch(
+                _identity(fetch("/api/info"), scope)
+            raw = fetch(
                 path.decode("ascii"), max_body=ingress.STOCK_STARTUP_READS[path]
             )
             _checked_stock_reply(raw, site, html=False, request_path=path)
@@ -1498,10 +1274,10 @@ class OriginalPairTransport:
             rule = profile.reads[path]
 
             check_root = rule.kind in {"active", "children", "messages", "inbox"}
-            _identity(read_fetch("/api/info"), scope)
+            _identity(fetch("/api/info"), scope)
             if check_root:
-                _checked_selected(read_fetch, site, profile, attempt.project)
-            raw = read_fetch(path.decode("ascii"), max_body=rule.max_body)
+                _checked_selected(fetch, site, profile, attempt.project)
+            raw = fetch(path.decode("ascii"), max_body=rule.max_body)
             _checked_stock_reply(
                 raw, site, html=False, request_path=path, session_limit=rule.max_body
             )
@@ -1510,14 +1286,14 @@ class OriginalPairTransport:
             else:
                 session_view.check_read(raw, profile, path, attempt.project)
             if check_root:
-                _checked_selected(read_fetch, site, profile, attempt.project)
+                _checked_selected(fetch, site, profile, attempt.project)
             return checked_output(raw)
         raw = fetch("/api/info")
         _identity(raw, scope)
         if type(attempt) is possession._BeforeMountAttempt and attempt.chat:
             profile = state._selected_session
             if (
-                (self._resident_lease is None and self._attached_scope is None)
+                self._attached_scope is None
                 or profile is None
                 or profile is not self._selected
                 or self._selected_project is None
@@ -1581,103 +1357,7 @@ class OriginalPairTransport:
                 and gate.dispatched is None
             )
 
-    def _observe_send_choice(
-        self, scope, attempt, cookie, *, use, deadline, cheap, current
-    ):
-        """One counted private metadata read batch, never a provider request."""
-        endpoint = _provider_endpoint()
-        choice = self._send_choice
-        if (
-            type(choice) is not endpoint._SendChoice
-            or scope is not self._resident_lease
-            or type(attempt)
-            not in (possession._ChatAttempt, possession._StockSendAttempt)
-        ):
-            native._refuse()
-        deadline = min(deadline, monotonic() + endpoint._WINDOW)
-        stock = type(attempt) is possession._StockSendAttempt
-        target = attempt if stock else attempt.admission.proof
-        profile, project = target.profile, target.project
-        if stock:
-            # Compare the exact bytes that stock would forward, not a mutable
-            # metadata dict or a preferred/default model from the browser.
-            if send.parse(attempt.prompt.raw).model != {
-                "providerID": choice.selected.provider_id,
-                "modelID": choice.selected.model_id,
-            }:
-                native._refuse()
-        site = self._pair.native
-        workers = self._state.coordinator._workers
-
-        def checked(limit):
-            return (
-                monotonic() < limit
-                and cheap()
-                and self._choice_send_slot(attempt)
-                and current(limit)
-                and self._choice_send_slot(attempt)
-                and cheap()
-            )
-
-        def get(path, limit):
-            raw = self._exchange(
-                scope,
-                _wire(
-                    site,
-                    "GET",
-                    path.decode("ascii"),
-                    **_upstream_cred(self, cookie),
-                ),
-                deadline,
-                cheap,
-                checked,
-                workers=workers,
-                use=use,
-                reply_limit=native._MAX_HEAD + 4 + limit,
-            )
-            _checked_stock_reply(
-                raw, site, html=False, request_path=path, session_limit=limit
-            )
-            return raw
-
-        def check():
-            if not checked(deadline) or self._send_choice is not choice:
-                native._refuse()
-            endpoint._check_send_choice(
-                choice, scope, profile, project, deadline=deadline
-            )
-            if not checked(deadline) or self._send_choice is not choice:
-                native._refuse()
-
-        def root():
-            limit = profile.reads[profile.detail].max_body
-            _, _, body = native._reply(get(profile.detail, limit), max_body=limit)
-            detail = native.named_native_json(body)
-            if type(detail) is not dict or detail.keys() != {"data"}:
-                native._refuse()
-            if (
-                endpoint._detail_revision(detail["data"], choice.selected)
-                != choice.revision
-            ):
-                native._refuse()
-
-        check()
-        _identity(get(b"/api/info", native._MAX_BODY), scope)
-        root()
-        providers, models = (
-            composer.catalog(
-                get(composer.target(profile, kind), composer.LIMITS[kind]),
-                profile,
-                kind,
-            )
-            for kind in ("provider", "model")
-        )
-        endpoint.metadata._check_catalogs(providers, models, choice.selected)
-        root()
-        check()
-        return choice
-
-    def _check_send_lane(self, scope, attempt, cookie, **worker):
+    def _check_send_lane(self, scope, attempt):
         if self._native_send_review is not None:
             if (
                 scope is not self._resident_lease
@@ -1687,9 +1367,8 @@ class OriginalPairTransport:
             ):
                 native._refuse()
             return
-        # Preserve the prior providerless stock seam and the positively
-        # retained, disposable fixture. Its policy is not reusable here.
-        if (
+        # Preserve the prior providerless stock seam.
+        if not (
             type(scope) is _Scope
             and self._resident_lease is None
             and scope.owner is self._owner
@@ -1698,19 +1377,7 @@ class OriginalPairTransport:
                 or owners._is_attached(scope.owner)
             )
         ):
-            return
-        if (
-            type(scope) is bindings._ResidentLease
-            and scope is self._resident_lease
-            and type(custody := scope.owner.custody) is Custody
-            and type(custody._fixture) is _FixtureStartup
-        ):
-            return
-        self._observe_send_choice(scope, attempt, cookie, **worker)
-        # Exact native selection is necessary but does not prove effective
-        # endpoint, egress containment or credential custody. No non-fixture
-        # writer can pass this boundary, even with a matching choice.
-        native._refuse()
+            native._refuse()
 
     def _begin_native_turn(self, scope, attempt, workers, use):
         stock = type(attempt) is possession._StockSendAttempt
@@ -1803,16 +1470,9 @@ class OriginalPairTransport:
         if activity is None:
             native._refuse()
 
-        def running():
-            return (
-                monotonic() < deadline
-                and not counted.cancelled.is_set()
-                and workers.current(use)
-            )
-
         try:
             tunnel = counted.process.start(
-                turn.scope, deadline=deadline, current=checked, running=running
+                turn.scope, deadline=deadline, current=checked
             )
             peer = ChatPeer(
                 tunnel,
@@ -2137,7 +1797,7 @@ class OriginalPairTransport:
         proof = attempt.admission.proof
         if (
             (
-                type(scope) is not bindings._ResidentLease
+                scope is not self._resident_lease
                 and not (type(scope) is _Scope and owners._is_attached(scope.owner))
             )
             or registration is None
@@ -2152,15 +1812,7 @@ class OriginalPairTransport:
         turn = None
         if attempt.text is not None:
             try:
-                self._check_send_lane(
-                    scope,
-                    attempt,
-                    proof.cookie,
-                    use=use,
-                    deadline=deadline,
-                    cheap=lambda: coordinator._worker_current(self._pair.manager, use),
-                    current=lambda _: current(),
-                )
+                self._check_send_lane(scope, attempt)
                 if self._native_send_review is not None:
                     turn = self._begin_native_turn(scope, attempt, workers, use)
             except Exception:
@@ -2408,7 +2060,6 @@ class OriginalPairTransport:
                 scope,
                 deadline=deadline,
                 current=lambda _: cheap() and current(),
-                running=cheap,
             )
             peer = ChatPeer(
                 tunnel,
@@ -2712,9 +2363,7 @@ class OriginalPairTransport:
             return running()
 
         try:
-            tunnel = counted.process.start(
-                scope, deadline=deadline, current=current, running=running
-            )
+            tunnel = counted.process.start(scope, deadline=deadline, current=current)
             tunnel.open()
             response = events._Response(site.origin, after_connected=observe)
 
@@ -2847,15 +2496,7 @@ class OriginalPairTransport:
             )
 
         try:
-            self._check_send_lane(
-                scope,
-                attempt,
-                cookie,
-                use=use,
-                deadline=deadline,
-                cheap=cheap,
-                current=checked,
-            )
+            self._check_send_lane(scope, attempt)
             if self._native_send_review is not None:
                 model = {
                     "id": self._native_send_review.model_id,
@@ -3104,7 +2745,6 @@ class OriginalPairTransport:
                 dispatched=dispatched,
                 admit_effect=dispatched is not None
                 and self._resident_lease is not None,
-                inspect=dispatched is not None,
             )
 
         def get(path, limit=native._MAX_BODY):
@@ -3229,7 +2869,6 @@ class OriginalPairTransport:
                 workers=workers,
                 use=use,
                 reply_limit=native._MAX_HEAD + 4 + max_body,
-                inspect=False,
             )
 
         _identity(preflight("/api/info"), scope)
@@ -3250,12 +2889,6 @@ class OriginalPairTransport:
                 scope,
                 deadline=setup_deadline,
                 current=streaming_current,
-                inspect=False,
-                **(
-                    {"running": lambda: streaming_alive(setup_deadline)}
-                    if self._resident_lease is not None
-                    else {}
-                ),
             )
             events.pump(
                 peer,
@@ -3308,8 +2941,6 @@ class OriginalPairTransport:
         reply_limit=_REPLY_LIMIT,
         dispatched=None,
         admit_effect=False,
-        pre_pair_selection=False,
-        inspect=True,
     ):
         counted = _Counted()
         if workers is None:
@@ -3327,70 +2958,12 @@ class OriginalPairTransport:
                 native._refuse()
             return result
 
-        project = choice = ready_review = None
         try:
-            resident = self._resident_lease
-            peer = counted.process.start(
-                scope,
-                deadline=deadline,
-                current=current,
-                inspect=inspect,
-                **({"running": left} if resident is not None else {}),
-            )
+            peer = counted.process.start(scope, deadline=deadline, current=current)
             left()
             peer.open()
             while not peer.ready:
                 peer.advance(milliseconds=min(25, int(left() * 1000)))
-
-            if pre_pair_selection:
-                if (
-                    resident is None
-                    or scope is not resident
-                    or not compat.is_supported_studio_version(scope.identity.version)
-                    or peer._native_identity is not scope.identity
-                    or workers is not None
-                    or self._state is not None
-                    or self._selected is None
-                    or not admit_effect
-                ):
-                    native._refuse()
-                site = self._pair.native
-                _, auth = _auth(self._owner)
-                if request != _wire(site, "POST", "/api/pair", auth=auth):
-                    native._refuse()
-
-                def checked():
-                    left()
-                    if not current(deadline):
-                        native._refuse()
-                    left()
-
-                review = self._native_send_review
-                project, row, ready = _verify_pre_pair_root(
-                    peer,
-                    site,
-                    self._selected,
-                    auth,
-                    left=left,
-                    checked=checked,
-                    review=review,
-                )
-                if ready:
-                    ready_review = review
-                custody = scope.owner.custody
-                approved = (
-                    custody._held._provider_review if type(custody) is Custody else None
-                )
-                if approved is not None:
-                    endpoint = _provider_endpoint()
-                    choice = endpoint._bind_send_choice(
-                        approved,
-                        scope,
-                        self._selected,
-                        project,
-                        row,
-                        deadline=min(deadline, monotonic() + endpoint._WINDOW),
-                    )
 
             def send():
                 if not current(deadline):
@@ -3401,7 +2974,7 @@ class OriginalPairTransport:
                     native._refuse()
 
             if admit_effect:
-                if scope is not resident or resident is None:
+                if scope is not self._resident_lease or scope is None:
                     native._refuse()
                 with workspace_control.admission(
                     self._owner.owner.path, timeout=min(2.0, left())
@@ -3440,8 +3013,4 @@ class OriginalPairTransport:
                 native._refuse()
         if not current(deadline):
             native._refuse()
-        if project is not None:
-            self._selected_project = project
-            self._send_choice = choice
-            self._native_send_ready = ready_review
         return bytes(reply)

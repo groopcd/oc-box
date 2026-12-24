@@ -7,15 +7,11 @@ from time import monotonic
 if __package__:
     from . import web_manager_acceptors as acceptors
     from . import web_manager_reservations as ports
-    from . import web_studio_guest_binding as bindings
     from . import web_studio_guest_owner as guest
-    from .web_studio_guest_resident_producer import HeldResidentOwner
 else:
     import web_manager_acceptors as acceptors
     import web_manager_reservations as ports
-    import web_studio_guest_binding as bindings
     import web_studio_guest_owner as guest
-    from web_studio_guest_resident_producer import HeldResidentOwner
 
 
 _OBSERVE_SECONDS = 15.0
@@ -30,23 +26,20 @@ def _is_attached(owner):
 
 
 def _foreground(owner):
-    if type(owner) is HeldResidentOwner:
-        return owner._in_original_scope()
     return current_thread() is owner._foreground and owner._in_original_scope()
 
 
 class _OwnerObserver:
     """Only observe this held owner; never acquire, recreate or release it."""
 
-    def __init__(self, owner, identity, pair, resident=None):
+    def __init__(self, owner, identity, pair):
         self._owner, self._identity, self._pair = owner, identity, pair
         self._foreground = current_thread()
-        self._resident = resident
         self.listening = None
         self._observe_lock = Lock()
         self._lost = Event()
 
-    def _read(self, deadline, *, activate=False):
+    def _read(self, deadline):
         acquired = verified = False
         try:
             if self._lost.is_set() or not monotonic() < deadline:
@@ -64,12 +57,7 @@ class _OwnerObserver:
                     current_thread() is not self._foreground
                     or self._owner._in_original_scope()
                 )
-                and (
-                    self._owner.current(deadline=deadline)
-                    if self._resident is None
-                    else self._resident.current(deadline, inspect=activate)
-                )
-                is self._identity
+                and self._owner.current(deadline=deadline) is self._identity
                 and not self._lost.is_set()
                 and monotonic() < deadline
             ):
@@ -83,7 +71,7 @@ class _OwnerObserver:
 
     def at_activation(self, pair, *, deadline):
         if pair is self._pair and _foreground(self._owner):
-            return self._read(deadline, activate=True)
+            return self._read(deadline)
         return None
 
     def __call__(self, listening, *, deadline):
@@ -92,9 +80,7 @@ class _OwnerObserver:
         return None
 
 
-def bind_owner(
-    owner, allocation, pair, *, native, manager, capacity=64, _resident=None, _tls=None
-):
+def bind_owner(owner, allocation, pair, *, native, manager, capacity=64, _tls=None):
     """Spend the real owner's single claim and return unstarted acceptors.
 
     Only the original foreground with the live lifecycle scope can bind.
@@ -103,30 +89,11 @@ def bind_owner(
     before the normal foreground owner can unwind. If never starting the
     coordinator, close the original allocation explicitly.
     """
-    if type(owner) is HeldResidentOwner:
-        if __package__:
-            from .web_manager_native_pair import OriginalPairTransport
-        else:
-            from web_manager_native_pair import OriginalPairTransport
-        if not (
-            type(_resident) is bindings._ResidentLease
-            and _resident.owner is owner
-            and _resident.identity is owner.identity
-            and type(holder := _resident.gateway) is OriginalPairTransport
-            and holder._resident_lease is _resident
-            and holder._owner is owner
-            and holder._allocation is allocation
-            and holder._pair is pair
-            and holder._resident_ready is owner.identity
-            and owner._control_withheld()
-        ):
-            raise guest.GuestOwnerError()
-    elif _is_attached(owner):
-        if _resident is not None or owner.owner._guest_proof is not owner:
+    if _is_attached(owner):
+        if owner.owner._guest_proof is not owner:
             raise guest.GuestOwnerError()
     elif (
-        _resident is not None
-        or type(owner) is not guest.GuestOwnerProof
+        type(owner) is not guest.GuestOwnerProof
         or owner.owner._guest_proof is not owner
     ):
         raise guest.GuestOwnerError()
@@ -140,19 +107,15 @@ def bind_owner(
         raise guest.GuestOwnerError()
     try:
         deadline = monotonic() + _OBSERVE_SECONDS
-        identity = (
-            owner.current(deadline=deadline)
-            if _resident is None
-            else _resident.current(deadline)
-        )
+        identity = owner.current(deadline=deadline)
         if (
             type(identity) is not guest.GuestOwnerIdentity
             or not _foreground(owner)
             or allocation.current(pair) is not pair
-            or (_resident is None and not owner.claim_gateway(identity))
+            or not owner.claim_gateway(identity)
         ):
             raise guest.GuestOwnerError()
-        probe = _OwnerObserver(owner, identity, pair, _resident)
+        probe = _OwnerObserver(owner, identity, pair)
         probe.listening = allocation.activate(
             pair, expected_scope=identity, recheck=probe.at_activation
         )

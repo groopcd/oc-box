@@ -1,14 +1,13 @@
-"""One non-escalating stop of the already-reaped original Studio runtime.
+"""Qualify and prove the passive init that the conversion offer installs.
 
 The admitted profile is an actual Podman init with an observable unblocked
 TERM handler. Bare sleep as PID 1 and synchronous signal-wait init profiles
 are not presumed equivalent; they need their own positive contract. A failed
-or timed-out TERM attempt does not authorize escalation, even after archival.
+or timed-out TERM attempt does not authorize escalation.
 """
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from enum import Enum
 import hashlib
 import errno
 import os
@@ -18,32 +17,23 @@ import select
 import signal
 import stat
 import subprocess
-from threading import current_thread, main_thread
 from time import monotonic, sleep
 
 if __package__:
-    from . import studio_registry, workspace_control, workspace_service
+    from . import workspace_control, workspace_service
     from . import web_named_protocol as engine
     from . import web_studio_guest_durable_fence as fence
-    from . import web_studio_guest_host_history as history
-    from . import web_studio_guest_native_host as host
-    from . import web_studio_guest_prepared_carrier as prepared
-    from . import web_studio_guest_resident_producer as producer
+    from . import web_studio_guest_native_retirement as retirement
     from .history_recovery import passive_workspace_mounts
 else:
-    import studio_registry
     import workspace_control
     import workspace_service
     import web_named_protocol as engine
     import web_studio_guest_durable_fence as fence
-    import web_studio_guest_host_history as history
-    import web_studio_guest_native_host as host
-    import web_studio_guest_prepared_carrier as prepared
-    import web_studio_guest_resident_producer as producer
+    import web_studio_guest_native_retirement as retirement
     from history_recovery import passive_workspace_mounts
 
 
-_CLAIM = "_studio_passive_stop_pass"
 _INIT = b"/run/podman-init\0--\0/bin/sh\0-c\0exec /bin/sleep infinity\0"
 _TERM = 1 << (signal.SIGTERM - 1)
 _TERM_CHLD = _TERM | (1 << (signal.SIGCHLD - 1))
@@ -56,15 +46,16 @@ _SYSTEM_CATATONIT = (
     "/usr/lib/podman/catatonit",
     _CATATONIT_LIBEXEC,
 )
-_ARCHIVE = re.compile(r"ses_[0-9a-f]{12}_[A-Za-z0-9_-]{1,128}")
-_require = host._require
 
 
-class Result(Enum):
-    REFUSED = "refused"
-    RETAIN_UNCONFIRMED = "retain-unconfirmed"
-    INTERRUPTED = "interrupted"
-    RELEASE_AUTHORIZED = "release-authorized"
+class CustodyError(ValueError):
+    def __init__(self):
+        super().__init__("The original resident guest exec could not be verified.")
+
+
+def _require(ok):
+    if not ok:
+        raise CustodyError()
 
 
 def _read_proc(directory, name):
@@ -249,7 +240,7 @@ def _probe_catatonit(fd, approved, deadline):
                         )
                         and _probe_child(process.pid, directory)
                     )
-                except (OSError, host.CustodyError):
+                except (OSError, CustodyError):
                     ready = False  # A just-execed child may not have set up signals.
                 if ready:
                     break
@@ -377,7 +368,7 @@ class _Init:
     def wait(self, *, current, deadline):
         while True:
             current(deadline)
-            events = host.retirement._poll(self._poller, deadline)
+            events = retirement._poll(self._poller, deadline)
             if events:
                 _require(
                     events.get(self._pidfd)
@@ -595,410 +586,3 @@ def prove_staged_init(
                 migration.running_replacement(observed) and state["Pid"] == init._pid
             )
             sleep(min(0.05, fence._remaining(until)))
-
-
-def require_graceful_init(held, *, deadline, approved_init=None, held_init=None):
-    """Verify that this exact original runtime can be admitted to final stop."""
-    _require(approved_init is None or type(approved_init) is CatatonitInit)
-    owner = held._owner
-    plan = held.runtime(deadline)
-    prefix = owner._engine()
-    with ExitStack() as stack:
-        init = hold_running_init(
-            stack,
-            owner._box,
-            owner._proof.data,
-            container_id=plan.target.container_id,
-            started_at=plan.target.started_at,
-            expected_mounts=held._mounts[0],
-            prefix=prefix,
-            env=dict(plan.engine_environment),
-            deadline=deadline,
-            approved_init=approved_init,
-            held_init=held_init,
-        )
-        _require(held.runtime(deadline) is plan and owner._engine() == prefix)
-        init.current()
-        fence._remaining(deadline)
-        held._approved_init = approved_init
-
-
-class _PreservedHistory:
-    """Read back only the sealed checkpoint and this pass's archived files."""
-
-    def __init__(self, stack, path, receipt, deadline):
-        self._path = path
-        self._directory = directory = stack.enter_context(
-            workspace_control._workspace_directory(path)
-        )
-        raw, self._checkpoint = history._saved(
-            directory, history._CHECKPOINT, history._STATE_LIMIT
-        )
-        _require(raw is not None and history._digest(raw) == receipt.checkpoint_digest)
-        checkpoint = history.named_native_json(raw)
-        sessions = checkpoint["sessions"]
-        _require(
-            type(sessions) is list
-            and len(sessions)
-            == receipt.count
-            <= prepared.prepared_wire.HISTORY_REQUESTS
-            and len(set(sessions)) == len(sessions)
-        )
-        self._files = {}
-        self._history = None
-        if sessions:
-            self._history = stack.enter_context(
-                studio_registry._directory(directory, "history", private=0o700)
-            )
-        total = 0
-        for source in sessions:
-            fence._remaining(deadline)
-            ident = checkpoint["host_sessions"][source]
-            _require(engine._match(_ARCHIVE, ident))
-            name = ident + ".json"
-            _require(name not in self._files)
-            raw, stamp = history._saved(self._history, name, history._OUTPUT - total)
-            _require(
-                raw is not None and history._digest(raw) == checkpoint["synced"][source]
-            )
-            total += len(raw)
-            self._files[name] = stamp
-        self.check(deadline)
-
-    def check(self, deadline):
-        with workspace_control._workspace_directory(self._path) as directory:
-            _require(os.path.samestat(os.fstat(directory), os.fstat(self._directory)))
-            _require(
-                history._current_file(directory, history._CHECKPOINT)
-                == self._checkpoint
-            )
-            if self._history is not None:
-                with studio_registry._directory(
-                    directory, "history", private=0o700
-                ) as current:
-                    _require(
-                        os.path.samestat(os.fstat(current), os.fstat(self._history))
-                    )
-                    for name, stamp in self._files.items():
-                        fence._remaining(deadline)
-                        _require(history._current_file(current, name) == stamp)
-        fence._remaining(deadline)
-
-
-class _Pass:
-    def __init__(
-        self, foreground, ticket, receipt, restore_target=None, verify_ready=None
-    ):
-        self.foreground, self.ticket, self.receipt = foreground, ticket, receipt
-        self.owner = foreground.owner
-        self.custody, self.run = self.owner.custody, self.owner.run
-        self.producer = self.owner._producer
-        self.restore_target = restore_target
-        self._verify_ready = verify_ready
-        self._restore_finished_at = None
-        if restore_target is not None:
-            fence._validate_restore_target(
-                restore_target, self.run._baseline, self._verify_restore_stopped
-            )
-            target = self.producer._plan.target
-            _require(
-                type(receipt) is prepared.WorkspaceHistoryReceipt
-                and foreground._workspace_only
-                and restore_target.workspace_id == target.workspace_id
-                and restore_target.container_id == target.container_id
-            )
-        self.terminal_pending = (
-            receipt.source._terminal_pending
-            if type(receipt) is prepared.WorkspaceHistoryReceipt
-            and type(receipt.source) is prepared.CheckedHistory
-            else None
-        )
-        self.terminal = (
-            foreground.terminal_prepared if self.terminal_pending is not None else None
-        )
-        self.terminal_stopped = None
-        self.child = None  # Keep a timed-out/uncertain Podman CLI; no kill or retry.
-        self.attempted = False
-
-    def _check_custody(self, deadline):
-        _require(
-            self.foreground.owner is self.owner
-            and self.foreground._resident_shutdown_current(self.terminal_pending)
-            and (
-                self.terminal_pending is None
-                or (
-                    self.terminal is not None
-                    and self.foreground.terminal_prepared is self.terminal
-                )
-            )
-            and self.owner._same_custody()
-            and self.custody._result is host.Result.RECEIPT_RECORDED
-            and self.custody.exit_code == 0
-            and self.custody._check_history_handoff(
-                self.receipt, foreground=self.foreground, deadline=deadline
-            )
-            is self.foreground._history
-        )
-
-    def check(self, deadline):
-        self._check_custody(deadline)
-        self.run.check_retirement_record(self.ticket, deadline=deadline)
-
-    def _verify_restore_history(self, digest, deadline):
-        self.check(deadline)
-        _require(digest == self.receipt.digest)
-        self.custody._check_workspace_store(deadline)
-        return self.restore_target
-
-    def _verify_restore_stopped(self, deadline):
-        self._check_custody(deadline)
-        _require(
-            self.terminal_stopped is self.terminal_pending
-            and self._restore_finished_at is not None
-            and self.custody._inspect_original_stopped(deadline)
-            == self._restore_finished_at
-        )
-        signature, original_home = self.custody._held._mounts
-        plan = self.producer._plan
-        prefix = self.producer._engine()
-        _require(
-            engine._prepared_home(
-                self.producer._box,
-                self.producer._proof.data,
-                signature[2],
-                env=dict(plan.engine_environment),
-                deadline=deadline,
-                engine=prefix,
-                stopped=True,
-            )
-            == original_home
-            and self.producer._engine() == prefix
-        )
-        self.custody._check_workspace_store(deadline)
-        self._check_custody(deadline)
-        return self.restore_target
-
-    def inspect(self, prefix, plan, deadline):
-        _require(self.producer._engine() == prefix)
-        info = engine._inspect_one(
-            self.producer._box,
-            "container",
-            plan.target.container_id,
-            env=dict(plan.engine_environment),
-            deadline=deadline,
-            engine=prefix,
-        )
-        _require(
-            info.get("Id") == plan.target.container_id
-            and info["State"].get("StartedAt") == plan.target.started_at
-        )
-        return info["State"]
-
-    def request(self, prefix, plan, init, preserve, deadline):
-        interrupted = False
-
-        def defer(*_):
-            nonlocal interrupted
-            interrupted = True
-
-        with (
-            self.run._stop_authority(self.ticket, deadline=deadline) as commit,
-            commit(),
-        ):
-            self.check(deadline)
-            preserve(deadline)
-            init.current()
-            _require(self.producer._engine() == prefix)
-            previous = signal.signal(signal.SIGINT, defer)
-            try:
-                fence._remaining(deadline)
-                if interrupted:
-                    raise KeyboardInterrupt
-                self.attempted = True
-                # The engine's stop command may escalate after its timeout.
-                # This operation sends exactly TERM to the admitted init.
-                self.child = subprocess.Popen(
-                    (
-                        *prefix,
-                        "container",
-                        "kill",
-                        "--signal=TERM",
-                        plan.target.container_id,
-                    ),
-                    env=dict(plan.engine_environment),
-                    cwd="/",
-                    start_new_session=True,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except Exception:
-                if interrupted:
-                    raise KeyboardInterrupt from None
-                raise
-            finally:
-                signal.signal(signal.SIGINT, previous)
-            if interrupted:
-                raise KeyboardInterrupt
-        _require(self.child.wait(timeout=fence._remaining(deadline)) == 0)
-        self.child = None
-
-    def execute(self, deadline):
-        self.check(deadline)
-        plan = self.producer._plan
-        prefix = self.producer._engine()
-        if self.restore_target is not None:
-            _require(self._verify_ready(deadline) is self.restore_target)
-        with ExitStack() as stack:
-            if type(self.receipt) is prepared.WorkspaceHistoryReceipt:
-                preserve = self.custody._check_workspace_store
-                history_fields = {
-                    "workspace_history": self.receipt.digest,
-                    "check_workspace_store": preserve,
-                }
-            else:
-                preserve = _PreservedHistory(
-                    stack, self.producer._path, self.receipt, deadline
-                ).check
-                history_fields = {"checkpoint": self.receipt.checkpoint_digest}
-            _require(self.custody._held.runtime(deadline) is plan)
-            init = hold_running_init(
-                stack,
-                self.producer._box,
-                self.producer._proof.data,
-                container_id=plan.target.container_id,
-                started_at=plan.target.started_at,
-                expected_mounts=self.custody._held._mounts[0],
-                prefix=prefix,
-                env=dict(plan.engine_environment),
-                deadline=deadline,
-                approved_init=self.custody._held._approved_init,
-            )
-            self.request(prefix, plan, init, preserve, deadline)
-            init.wait(current=self.check, deadline=deadline)
-
-            # The init pidfd exits before the monitor necessarily records the
-            # stop. Only exact same-generation running observations can wait.
-            while True:
-                self.check(deadline)
-                state = self.inspect(prefix, plan, deadline)
-                if state.get("Status") in ("exited", "stopped"):
-                    break
-                _require(
-                    state.get("Status") == "running"
-                    and state.get("Running") is True
-                    and state.get("Pid") == init._pid
-                )
-                sleep(min(0.05, fence._remaining(deadline)))
-
-            def verify_stopped(ticket, pending, *, deadline):
-                _require(ticket is self.ticket and pending is self.terminal_pending)
-                self.check(deadline)
-                preserve(deadline)
-                return self.custody._verify_stopped_passive(
-                    ticket,
-                    history_receipt=self.receipt,
-                    foreground=self.foreground,
-                    deadline=deadline,
-                )
-
-            def verify(until):
-                pending = self.terminal_pending
-                if pending is None:
-                    return verify_stopped(self.ticket, None, deadline=until)
-                target = self.terminal.verify_original_stop(
-                    pending,
-                    owner=self.owner,
-                    coordinator=self.foreground.state.coordinator,
-                    ticket=self.ticket,
-                    verify_stopped=verify_stopped,
-                    deadline=until,
-                )
-                _require(target is plan.target)
-                self.terminal_stopped = pending
-                return target
-
-            def guard(until):
-                self.check(until)
-                preserve(until)
-                _require(self.terminal_stopped is self.terminal_pending)
-
-            if self.restore_target is not None:
-                self._restore_finished_at = state.get("FinishedAt")
-                return self.run._finalize_stop_for_restore(
-                    self.ticket,
-                    self.restore_target,
-                    workspace_history=self.receipt.digest,
-                    verify=verify,
-                    verify_history=self._verify_restore_history,
-                    verify_stopped=self._verify_restore_stopped,
-                    deadline=deadline,
-                )
-            _require(
-                self.run._finalize_stop(
-                    self.ticket,
-                    verify=verify,
-                    guard=guard,
-                    deadline=deadline,
-                    **history_fields,
-                )
-                is plan.target
-                and self.terminal_stopped is self.terminal_pending
-            )
-        return Result.RELEASE_AUTHORIZED
-
-
-def stop_and_release(foreground, ticket, *, history_receipt, deadline):
-    """Internal one-shot consumer; only success permits the caller to release.
-
-    All failures retain original custody. No external same-user engine action
-    is serialized by these locks; the immutable-ID TERM is the only effect
-    and exact started-at and stopped state are independently checked again.
-    """
-    return _stop(foreground, ticket, history_receipt, None, None, deadline)
-
-
-def stop_for_restore(
-    foreground, ticket, *, history_receipt, target, verify_ready, deadline
-):
-    """Keep the original lock and transfer a positively prepared restore intent.
-
-    The fixed caller's pre-stop check must return this exact target only while
-    the admitted writer and original mount plan remain available. No mount
-    acquisition, launch, or native import is attempted by that check.
-    """
-    if type(target) is not fence.StoppedRestore or not callable(verify_ready):
-        return Result.REFUSED
-    return _stop(foreground, ticket, history_receipt, target, verify_ready, deadline)
-
-
-def _stop(foreground, ticket, history_receipt, restore_target, verify_ready, deadline):
-    if __package__:
-        from .web_manager_foreground import _ForegroundLaunch
-    else:
-        from web_manager_foreground import _ForegroundLaunch
-
-    attempt = None
-    try:
-        _require(
-            current_thread() is main_thread()
-            and type(foreground) is _ForegroundLaunch
-            and type(foreground.owner) is producer.HeldResidentOwner
-            and type(foreground.owner.custody) is prepared.Custody
-            and type(deadline) in (int, float)
-        )
-        fence._remaining(deadline)
-        attempt = _Pass(
-            foreground, ticket, history_receipt, restore_target, verify_ready
-        )
-        attempt.check(deadline)
-        _require(attempt.custody.__dict__.setdefault(_CLAIM, attempt) is attempt)
-        return attempt.execute(deadline)
-    except KeyboardInterrupt:
-        return Result.INTERRUPTED
-    except Exception:
-        return (
-            Result.RETAIN_UNCONFIRMED
-            if attempt is not None and attempt.attempted
-            else Result.REFUSED
-        )

@@ -13,7 +13,6 @@ if __package__:
     from . import web_manager_reads as reads, web_manager_reservations as ports
     from .web_manager_access import Capability
     from .web_studio_guest_owner import GuestOwnerIdentity
-    from .web_studio_guest_resident_producer import HeldResidentOwner
     from . import web_manager_resident_sessions as resident_sessions
     from .web_manager_session_proposals import SessionProposals
 else:
@@ -23,7 +22,6 @@ else:
     import web_manager_reservations as ports
     from web_manager_access import Capability
     from web_studio_guest_owner import GuestOwnerIdentity
-    from web_studio_guest_resident_producer import HeldResidentOwner
     import web_manager_resident_sessions as resident_sessions
     from web_manager_session_proposals import SessionProposals
 
@@ -271,10 +269,7 @@ class _DocumentReads:
     def arm_session_actions(self, grant):
         """A reviewed foreground may accept proposals, never preapprove an effect."""
         if (
-            (
-                type(self._owner) is not HeldResidentOwner
-                and not owners._is_attached(self._owner)
-            )
+            not owners._is_attached(self._owner)
             or not self._browser_page
             or not owners._foreground(self._owner)
         ):
@@ -294,34 +289,6 @@ class _DocumentReads:
         proposals = self._session_proposals
         if proposals is not None:
             proposals.dispatch(request)
-
-    def expect_workspace_review(self):
-        """Do not spend the one approval reply before later host reviews."""
-        if (
-            type(self._owner) is not HeldResidentOwner
-            or not self._browser_page
-            or not owners._foreground(self._owner)
-        ):
-            return False
-        with self._lock:
-            if self._closed.is_set() or self._launch is not None:
-                return False
-            self._workspace_review_pending = True
-            return True
-
-    def finish_workspace_review(self, grant):
-        """Release approval once the resident's later host reviews are decided."""
-        if not owners._foreground(self._owner):
-            return False
-        with self._lock:
-            if (
-                not self._workspace_review_pending
-                or not self._live()
-                or grant is not self._grant
-            ):
-                return False
-            self._workspace_review_pending = False
-            return True
 
     def expect_attached_review(self):
         """Hold approval until all live Studio brokers are armed."""
@@ -358,7 +325,7 @@ class _DocumentReads:
             return
         approval = request.operation in ingress._APPROVAL_OPERATIONS
         resident_catalog = (
-            (type(self._owner) is HeldResidentOwner or owners._is_attached(self._owner))
+            owners._is_attached(self._owner)
             and query is not None
             and query.kind is reads.ReadKind.SESSIONS
             and self._builtin

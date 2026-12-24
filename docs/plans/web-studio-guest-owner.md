@@ -1,5 +1,8 @@
 # Original owning guest proof (unserved)
 
+> **Removed:** the installed Studio path was deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
 An internal opt-in on `workspace_service.Owner` exercises the producer side of
 one-use Studio's original workspace proof. There is no launcher or browser
 caller. Legacy `lease`, named-only `named-lease`, native pairing and legacy

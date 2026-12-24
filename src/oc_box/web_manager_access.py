@@ -8,7 +8,7 @@ approval. These records are not a listener, bearer, cookie or owner proof.
 import re
 from dataclasses import dataclass
 from enum import Enum
-from threading import Lock, current_thread
+from threading import Lock
 from time import monotonic
 
 if __package__:
@@ -80,95 +80,6 @@ class ManagerScope:
             and _origin(_MANAGER_ORIGIN, self.manager_origin)
         ):
             raise ManagerAccessError()
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class ResidentTerminalScope:
-    """A distinct scope derived from the exact activated resident pair.
-
-    Never accepted by legacy ManagerJoin, settings, or other manager
-    capabilities. Origin strings cannot construct it.
-    """
-
-    owner: object
-    coordinator: object
-    identity: object
-    _listening: object
-
-    def __init__(self, owner, coordinator, *, deadline):
-        if __package__:
-            from .web_manager_acceptors import PairedAcceptors
-            from .web_studio_guest_owner import GuestOwnerIdentity
-            from .web_studio_guest_resident_producer import HeldResidentOwner
-        else:
-            from web_manager_acceptors import PairedAcceptors
-            from web_studio_guest_owner import GuestOwnerIdentity
-            from web_studio_guest_resident_producer import HeldResidentOwner
-
-        if (
-            type(owner) is not HeldResidentOwner
-            or type(coordinator) is not PairedAcceptors
-            or type(deadline) not in (int, float)
-            or not monotonic() < deadline < float("inf")
-            or current_thread() is not coordinator._foreground
-            or coordinator._allocation._foreground is not coordinator._foreground
-            or not owner._control_withheld()
-        ):
-            raise ManagerAccessError()
-        identity = owner.identity
-        if (
-            type(identity) is not GuestOwnerIdentity
-            or not _id(identity.workspace_id, 32)
-            or not _id(identity.generation, 32)
-            or not _id(identity.container_id, 64)
-        ):
-            raise ManagerAccessError()
-        object.__setattr__(self, "owner", owner)
-        object.__setattr__(self, "coordinator", coordinator)
-        object.__setattr__(self, "identity", identity)
-        object.__setattr__(self, "_listening", coordinator._listening)
-        if (
-            not self._pair_current()
-            or not coordinator._scope_current(deadline=deadline)
-            or not owner._control_withheld()
-            or not self._pair_current()
-            or monotonic() >= deadline
-        ):
-            raise ManagerAccessError()
-
-    def _pair_current(self):
-        coordinator = self.coordinator
-        listening = self._listening
-        return (
-            coordinator._listening is listening
-            and listening._scope is self.identity is self.owner.identity
-            and coordinator._native.site is listening.prelisten.native
-            and coordinator._manager.site is listening.prelisten.manager
-            and coordinator._site_current(coordinator._native)
-            and coordinator._site_current(coordinator._manager)
-            and coordinator._owns()
-            and coordinator._live()
-        )
-
-    @property
-    def workspace_id(self):
-        return self.identity.workspace_id
-
-    @property
-    def owner_generation(self):
-        return self.identity.generation
-
-    @property
-    def container_id(self):
-        return self.identity.container_id
-
-    @property
-    def native_origin(self):
-        return self._listening.prelisten.native.origin
-
-    @property
-    def manager_origin(self):
-        return self._listening.prelisten.manager.origin
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -249,13 +160,13 @@ class AttachedTerminalScope:
 
 
 _TERMINAL_ONLY = frozenset({Capability.TERMINAL_CONTROL})
-_SCOPE_TYPES = (ManagerScope, ResidentTerminalScope, AttachedTerminalScope)
-_TERMINAL_ONLY_SCOPES = (ResidentTerminalScope, AttachedTerminalScope)
+_SCOPE_TYPES = (ManagerScope, AttachedTerminalScope)
+_TERMINAL_ONLY_SCOPES = (AttachedTerminalScope,)
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class ManagerGrant:
-    scope: ManagerScope | ResidentTerminalScope | AttachedTerminalScope
+    scope: ManagerScope | AttachedTerminalScope
     browser: BrowserSession | GuestGrant
     capabilities: frozenset[Capability]
     expires_at: float

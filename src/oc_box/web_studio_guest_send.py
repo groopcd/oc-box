@@ -1,25 +1,18 @@
-"""One bounded cookie-authenticated Send over the original guest relay."""
+"""Bounded HTTP exchanges over one already owned guest relay."""
 
 import re
-from time import monotonic
 
 if __package__:
     from . import (
-        web_guest_duplex_exec,
         web_guest_duplex_worker,
         web_named_native_profile,
         web_studio_guest,
-        web_studio_guest_binding,
-        web_studio_guest_selection,
         web_studio_send,
     )
 else:
-    import web_guest_duplex_exec
     import web_guest_duplex_worker
     import web_named_native_profile
     import web_studio_guest
-    import web_studio_guest_binding
-    import web_studio_guest_selection
     import web_studio_send
 
 
@@ -184,115 +177,3 @@ class _Peer:
             if info["pid"] != ident.native_pid:
                 _refuse()
         return response
-
-
-def send(
-    binding,
-    workers,
-    worker_use,
-    admission,
-    use,
-    grant,
-    selections,
-    *,
-    session_id,
-    generation,
-    text,
-    cookie,
-):
-    """Internal, unserved Send seam; return (fixed outcome, exact relay proof).
-
-    The route owner must have validated its exact request's origin and schema
-    and registered cancellation for the provided use. This function consumes
-    native authentication on that use with the *same* request's Cookie; there
-    is no privileged native password, Basic auth or named browser fallback.
-    The second result concerns the new tunnel only. The caller still accounts
-    for the cookie-verification helper and the browser exchange independently.
-    """
-    refused = web_studio_send.SendResult.REFUSED
-    unconfirmed = web_studio_send.SendResult.UNCONFIRMED
-    if (
-        not web_studio_guest_binding._accepts_worker_registry(binding, workers)
-        or type(admission) is not web_studio_guest.GuestAdmission
-        or type(selections) is not web_studio_guest_selection.GuestSelections
-        or admission._binding is not binding.native.binding
-        or selections._admission is not admission
-        or type(use) is not web_studio_guest.GuestUse
-        or type(grant) is not web_studio_guest.GuestGrant
-    ):
-        return refused, True
-    relay = peer = None
-    verified = False
-    retired = True
-    try:
-        body = web_studio_send._native_body(text)
-        if not admission.authorize_native(use, grant, cookie=cookie):
-            return refused, True
-        view = selections.snapshot(use, session_id=session_id, generation=generation)
-        deadline = min(use.deadline, monotonic() + 6.0)
-        ident = binding.identity
-        owner = binding.owner
-        scope = web_studio_send.SendScope(
-            ident.workspace_id,
-            ident.generation,
-            ident.container_id,
-            ident.endpoint,
-            owner.owner.box.container_project(owner.data),
-            ident.version,
-            view.session_id,
-            view.generation,
-            grant,
-        )
-
-        def check():
-            if (
-                not workers.current(worker_use)
-                or use.cancelled
-                or monotonic() >= deadline
-            ):
-                _refuse()
-
-        def current():
-            check()
-            if selections.observe(use, view) is not view:
-                _refuse()
-            check()
-
-        current()
-        relay = web_guest_duplex_exec.GuestDuplexExec(binding, workers, worker_use)
-        tunnel = relay.start(deadline=deadline)
-        peer = _Peer(
-            tunnel,
-            binding.native.binding,
-            cookie,
-            deadline,
-            check=check,
-            current=current,
-            identity=ident,
-        )
-        peer.open()
-        route = web_studio_send._preflight(peer.query, scope)
-        web_studio_send._acknowledged(
-            peer.query(route, body=body), view.session_id, text
-        )
-        current()
-        verified = True
-    except Exception:
-        # Never reflect private request bytes or transport failures.
-        pass
-    finally:
-        if relay is not None:
-            try:
-                retired = relay.retire() is True
-            except Exception:
-                retired = False
-    if verified and retired:
-        try:
-            current()
-        except Exception:
-            pass
-        else:
-            return web_studio_send.SendResult.QUEUED, True
-    return (
-        unconfirmed if peer is not None and peer.post_attempted else refused
-    ), retired

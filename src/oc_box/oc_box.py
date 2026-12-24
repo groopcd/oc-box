@@ -9047,49 +9047,6 @@ def _has_launcher_logging_flag(arguments):
     return False
 
 
-def _review_web_studio(web):
-    # An ID lookup alone does not check the project marker or VFS identity.
-    # Bind both selectors to the original registration, never a new workspace.
-    requested = web.workspace
-    if requested is not None and not re.fullmatch(r"[a-f0-9]{32}", requested):
-        raise ValueError
-    original = find_workspace(workspace_id=requested) if requested is not None else None
-    project = validate_project(
-        original[1]["project"] if original is not None else web.project or Path.cwd()
-    )
-
-    def select_project():
-        if not stat.S_ISREG((project / MARKER).lstat().st_mode):
-            raise ValueError
-        return find_workspace(project)
-
-    selected = select_project()
-    if original is not None and original != selected:
-        raise ValueError
-    path, data = original if original is not None else selected
-    if (
-        path is None
-        or type(data) is not dict
-        or type(data.get("version")) is not int
-        or data["version"] != 2
-        or data.get("id") != path.parent.name
-    ):
-        raise ValueError
-    reviewed_stop = workspace_control.observe(path)
-    if reviewed_stop is None:
-        # A partial control directory also reports missing-control; do not
-        # pass it on as reviewed absence. The owner rechecks under its gate.
-        try:
-            path.with_name(workspace_control._DIRECTORY).lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            raise ValueError
-    if select_project() != (path, data):
-        raise ValueError
-    return path, data, reviewed_stop
-
-
 _STUDIO_MISSING_ERROR = (
     "Optional Studio (web interface) is not installed in this oc-box release. "
     "Run 'oc-box upgrade --studio' (or reinstall with 'install.py --with-studio') "
@@ -9105,57 +9062,6 @@ def studio_installed(package=None):
     else:
         from installation import studio_installed as _studio_installed
     return _studio_installed(root)
-
-
-def _web_studio(web):
-    if not studio_installed():
-        raise BoxError(_STUDIO_MISSING_ERROR)
-    if __package__:
-        from . import studio_init_offer, web_studio_installed, web_studio_guest_owner
-        from .web_manager_stock_session import valid_session
-    else:
-        import studio_init_offer
-        import web_studio_installed
-        import web_studio_guest_owner
-        from web_manager_stock_session import valid_session
-
-    if not valid_session(web.session):
-        raise BoxError("--session must be a valid native root session ID.")
-    step = web_studio_installed.Step
-    if (
-        threading.current_thread() is not threading.main_thread()
-        or not web_studio_guest_owner._regular_host()
-    ):
-        raise BoxError(step.FOREGROUND_REQUIRED.value)
-    try:
-        with studio_init_offer.terminal() as foreground:
-            if foreground is None:
-                raise BoxError(step.FOREGROUND_REQUIRED.value)
-            try:
-                path, data, reviewed_stop = _review_web_studio(web)
-            except (
-                BoxError,
-                OSError,
-                ValueError,
-                TypeError,
-                LookupError,
-                RuntimeError,
-            ):
-                raise BoxError(step.SCOPE_UNVERIFIED.value) from None
-            foreground.check()
-    except (OSError, ValueError):
-        raise BoxError(step.FOREGROUND_REQUIRED.value) from None
-    result = web_studio_installed.run_workspace(
-        sys.modules[__name__],
-        path,
-        data,
-        web.session,
-        reviewed_stop=reviewed_stop,
-        read_only=web.read_only,
-        send_only=web.send_only,
-    )
-    print(f"oc-box: {result.diagnostic}", file=sys.stderr)
-    return result.exit_code
 
 
 def main(argv=None):

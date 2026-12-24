@@ -1,32 +1,21 @@
 """Original owner generation and guest-only private readiness tests."""
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from dataclasses import replace
 import fcntl
-import hashlib
-import json
 import os
-import select
-import shutil
-import socket
+import struct
 import subprocess
-import sys
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
-from oc_box import history_recovery, oc_box as box
+from oc_box import oc_box as box
 from oc_box import opencode_v2_io as worker
 from oc_box import web_guest_duplex_exec as exec_bridge
-from oc_box import web_guest_worker_drain as worker_drain
-from oc_box import web_studio_guest_binding as binding
-from oc_box import web_studio_guest_durable_fence as fence
-from oc_box import web_studio_guest_native_entry as entry
-from oc_box import web_studio_guest_native_host as native_host
 from oc_box import web_studio_guest_owner as guest
-from oc_box import web_studio_guest_resident_carrier as resident_carrier
-from oc_box import web_studio_guest_resident_producer as resident
 from oc_box import workspace_control, workspace_service as service
 
 from guest_owner_fixture import (
@@ -37,83 +26,6 @@ from guest_owner_fixture import (
     wire,
 )
 from smoke_web_named_native import _CONTAINER
-
-
-# Change only local fixture inputs and the native HTTP oracle. The loader
-# still calls the same supervisor and executes the sealed ELF itself.
-_SUPERVISOR_FIXTURE = """
-import json
-
-root, sha256, release_fd, report_fd = sys.argv[1:]
-supervisor._PREFIX = root + '/runtime'
-supervisor.NATIVE = supervisor._PREFIX + '/bin/opencode'
-supervisor._PARENT = root
-supervisor._SYSTEM = root + '/etc'
-supervisor._SHA256 = sha256
-
-original_enter = supervisor._Profile.enter
-def enter(profile):
-    original_enter(profile)
-    with open(root + '/fixture.py', 'rb') as fixture, open('serve', 'xb') as script:
-        script.write(fixture.read())
-    # Replace the source after the verified snapshot but before Popen.
-    # A path reopen or following the npm alias can no longer run anything.
-    os.unlink(supervisor._PREFIX + '/' + supervisor._NPM)
-supervisor._Profile.enter = enter
-
-class FixtureSupervisor(supervisor._Supervisor):
-    def __init__(self, authority):
-        super().__init__(authority)
-        global resident
-        resident = self
-
-    def _hold(self):
-        child = self.child
-        peek = os.WEXITED | os.WNOHANG | os.WNOWAIT
-        live = child and not child.stdin.closed and os.waitid(os.P_PID, child.pid, peek) is None
-        os.write(int(report_fd), b'H' if live and self.entry else b'F')
-        os.read(int(release_fd), 1)
-        if child is not None:
-            child.stdin.close()  # Test-only disposal after the hold assertion.
-            child.wait(timeout=2)
-            child.stdout.close()
-        raise SystemExit(4)
-supervisor._Supervisor = FixtureSupervisor
-
-def exchange(port, authority, deadline, route, *, auth):
-    if auth is None:
-        return 401, {}, b''
-    info = {
-        'version': '2.4.1', 'pid': resident.child.pid,
-        'urls': ['http://127.0.0.1:22001'],
-        'hostname': 'synthetic', 'paths': {'tmp': '/synthetic'},
-        'capabilities': {'persistentPty': True},
-    }
-    data = info if route == '/api/info' else {'status': 'completed'}
-    body = json.dumps(data).encode()
-    return 200, {'content-type': ['application/json'], 'content-length': [str(len(body))]}, body
-sys.modules['web_native_pair']._exchange = exchange
-"""
-
-_SUPERVISOR_CHILD = """
-import os
-import sys
-
-assert sys.argv == ['serve', '--stdio', '--port', '0']
-assert os.readlink('/proc/self/exe') == '/memfd:oc-box-resident-native (deleted)'
-assert 'FIXTURE_AMBIENT_SECRET' not in os.environ and 'PATH' not in os.environ
-assert len(os.environ['OPENCODE_PASSWORD']) == 43
-assert os.getcwd() == os.environ['PWD']
-root = os.path.dirname(os.getcwd())
-for name, path in {
-    'HOME': 'home', 'XDG_CONFIG_HOME': 'config', 'XDG_DATA_HOME': 'data',
-    'XDG_CACHE_HOME': 'cache', 'XDG_STATE_HOME': 'state', 'TMPDIR': 'tmp',
-}.items():
-    assert os.environ[name] == root + '/' + path
-    assert os.stat(os.environ[name]).st_mode & 0o777 == 0o700
-os.write(1, b'{"url":"http://127.0.0.1:22001"}\\n')
-raise SystemExit(0 if not os.read(0, 1) else 9)
-"""
 
 
 class GuestWorkerTests(unittest.TestCase):
@@ -212,350 +124,8 @@ class GuestWorkerTests(unittest.TestCase):
                 guest._ready_frame(bad)
 
 
-class ResidentOwnerProducerTests(GuestOwnerFixture, unittest.TestCase):
-    def supervisor_fixture(self, stack):
-        proof = self.prospective_owner(stack)
-        producer = resident.ResidentOwnerProducer(proof)
-        candidate = resident_carrier.prepare(producer, deadline=monotonic() + 3)
-        source, suffix, end = candidate.argv[-1].rpartition(
-            "raise SystemExit(supervisor.run(held, deadline=monotonic() + 30))\n"
-        )
-        self.assertTrue(suffix and not end)
-        root = self.path.parent / "supervisor-fixture"
-        root.mkdir(mode=0o700)
-        (root / "etc").mkdir()
-        runtime = root / "runtime"
-        executable = "lib/node_modules/@opencode/cli/bin/opencode.exe"
-        binary = runtime / executable
-        binary.parent.mkdir(parents=True)
-        shutil.copyfile(sys.executable, binary)
-        binary.chmod(0o700)
-        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-        (runtime / "bin").mkdir()
-        (runtime / "bin/opencode").symlink_to("../" + executable)
-        (root / "fixture.py").write_text(_SUPERVISOR_CHILD)
-
-        def pipes():
-            reader, writer = os.pipe()
-            return (
-                stack.enter_context(os.fdopen(reader, "rb", buffering=0)),
-                stack.enter_context(os.fdopen(writer, "wb", buffering=0)),
-            )
-
-        release_read, release = pipes()
-        report, report_write = pipes()
-
-        def spawn(plan, deadline, register):
-            self.assertEqual(candidate.engine_environment, plan.engine_environment)
-            self.assertIs(
-                fence.lookup(self.path, self.data["id"]).phase, fence.Phase.ARMED
-            )
-            child = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-I",
-                    "-S",
-                    "-B",
-                    "-c",
-                    source + _SUPERVISOR_FIXTURE + suffix,
-                    str(root),
-                    digest,
-                    str(release_read.fileno()),
-                    str(report_write.fileno()),
-                ],
-                env={"FIXTURE_AMBIENT_SECRET": "not-forwarded"},
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
-                pass_fds=(release_read.fileno(), report_write.fileno()),
-            )
-
-            def cleanup_fixture():
-                release.close()
-                child.stdin.close()
-                try:
-                    child.wait(timeout=6)
-                finally:
-                    child.stdout.close()
-
-            stack.callback(cleanup_fixture)
-            release_read.close()
-            report_write.close()
-            for name in ("wait", "poll"):
-                stack.enter_context(
-                    patch.object(child, name, side_effect=AssertionError(name))
-                )
-            register(child)
-
-        carrier = resident.ResidentCarrier(
-            lambda plan, _: plan, spawn, authority_wire=True
-        )
-        adopted = producer.start(carrier, deadline=monotonic() + 4)
-        if producer._custody is not None:
-            stack.callback(os.close, producer._custody.pidfd)
-        self.assertIsNotNone(adopted)
-        self.assertIs(adopted.ready.identity, adopted.run._identity)
-        self.assertIsNone(self.owner.child)
-        return adopted, producer.retained_exec, report, proof
-
-    def test_supervisor_executes_sealed_bytes_with_private_profile_and_retires(self):
-        with contextlib.ExitStack() as stack:
-            adopted, child, _, proof = self.supervisor_fixture(stack)
-            ticket = adopted.run.begin_retirement(deadline=monotonic() + 3)
-            checked = []
-
-            def permit(identity, deadline):
-                self.assertIs(adopted.ready.identity, identity)
-                self.assertLess(monotonic(), deadline)
-                self.assertIs(
-                    fence.lookup(self.path, self.data["id"]).phase, fence.Phase.RETIRING
-                )
-                checked.append(identity)
-                return ticket
-
-            self.assertIs(
-                adopted.custody.retire(
-                    ticket, deadline=monotonic() + 3, authorize=permit
-                ),
-                native_host.Result.RECEIPT_RECORDED,
-            )
-            self.assertGreater(len(checked), 2)
-            self.assertEqual(child.returncode, 0)
-            self.assertIs(
-                fence.lookup(self.path, self.data["id"]).phase, fence.Phase.RECEIPT
-            )
-            self.assertTrue(
-                all(
-                    call.args[-1] == _CONTAINER
-                    and call.kwargs["env"] == proof._engine_env
-                    for call in self.podman.call_args_list[1:]
-                )
-            )
-
-    def test_supervisor_holds_live_native_when_retirement_authority_is_lost(self):
-        with contextlib.ExitStack() as stack:
-            adopted, child, report, _ = self.supervisor_fixture(stack)
-            ticket = adopted.run.begin_retirement(deadline=monotonic() + 3)
-            permit = Mock(side_effect=(ticket, None))
-            self.assertIs(
-                adopted.custody.retire(
-                    ticket, deadline=monotonic() + 3, authorize=permit
-                ),
-                native_host.Result.RETAIN_ORIGINAL,
-            )
-            self.assertEqual(permit.call_count, 2)
-            self.assertTrue(select.select([report], [], [], 13)[0])
-            self.assertEqual(report.read(1), b"H")
-            self.assertIsNone(
-                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            )
-            self.assertFalse(child.stdin.closed or child.stdout.closed)
-            self.assertIs(
-                fence.lookup(self.path, self.data["id"]).phase, fence.Phase.RETIRING
-            )
-            self.assertIs(
-                adopted.custody.retire(
-                    ticket, deadline=monotonic() + 3, authorize=permit
-                ),
-                native_host.Result.RETAIN_ORIGINAL,
-            )
-            self.assertEqual(permit.call_count, 2)
-
-    def test_fixed_resident_loader_uses_original_envelope_but_requires_authority(self):
-        with contextlib.ExitStack() as stack:
-            proof = self.prospective_owner(stack)
-            producer = resident.ResidentOwnerProducer(proof)
-            plan = resident_carrier.prepare(producer, deadline=monotonic() + 3)
-            self.assertEqual(dict(plan.engine_environment), proof._engine_env)
-            self.assertEqual(
-                plan.argv[:-1],
-                (
-                    "podman",
-                    "exec",
-                    "-i",
-                    "--workdir",
-                    box.container_project(self.data),
-                    _CONTAINER,
-                    "/usr/bin/env",
-                    "-i",
-                    "PATH=/usr/bin:/bin",
-                    "/usr/bin/python3",
-                    "-I",
-                    "-S",
-                    "-B",
-                    "-c",
-                ),
-            )
-            self.assertNotIn("guest-proof-lease", plan.argv[-1])
-            self.assertNotIn(str(box.APP), plan.argv[-1])
-            self.assertNotIn(proof._engine_env["XDG_RUNTIME_DIR"], plan.argv[-1])
-            # Run only the isolated Python suffix, never Podman or a native
-            # worker. Status 3 proves the fixed modules loaded but did not
-            # acquire independent startup/retirement authority.
-            result = subprocess.run(
-                [sys.executable, *plan.argv[-5:]],
-                env={},
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=5,
-            )
-            self.assertEqual(result.returncode, 3)
-            self.assertEqual((result.stdout, result.stderr), (b"", b""))
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                probe = pool.submit(
-                    resident_carrier.prepare, producer, deadline=monotonic() + 3
-                )
-                with self.assertRaises(guest.GuestOwnerError):
-                    probe.result(timeout=3)
-            self.assertIsNone(producer.start(plan, deadline=monotonic() + 3))
-            self.assertIs(
-                fence.lookup(self.path, self.data["id"]).status, fence.Status.ABSENT
-            )
-            self.assertIsNone(producer.retained_exec)
-
-    def prospective_owner(self, stack):
-        inspect = self.podman.side_effect
-
-        def passive(*args, **kwargs):
-            result = inspect(*args, **kwargs)
-            output = kwargs["stdout"]
-            output.seek(0)
-            (row,) = json.load(output)
-            row["Config"].update(
-                Entrypoint=[history_recovery.PASSIVE_ENTRYPOINT],
-                Cmd=["-c", history_recovery.PASSIVE_COMMAND],
-                Env=["PATH=" + history_recovery.history_reader.PATH],
-            )
-            row["HostConfig"]["PidMode"] = "private"
-            row["Mounts"][1]["Source"] = "/synthetic-private-home"
-            output.seek(0)
-            output.truncate()
-            output.write(json.dumps([row]).encode())
-            return result
-
-        stack.enter_context(patch.object(self.podman, "side_effect", passive))
-        stack.enter_context(box.workspace_lock(self.path))
-        proof = guest.GuestOwnerProof(self.owner, self.token)
-        stack.enter_context(
-            patch.object(proof, "current", side_effect=AssertionError("legacy poll"))
-        )
-        return proof
-
-    def capture_exec(self, stack, plan, register):
-        self.assertIs(fence.lookup(self.path, self.data["id"]).phase, fence.Phase.ARMED)
-        row = frame() | {"protocol": entry.READY_PROTOCOL, "seal": plan.seal.hex()}
-        child = subprocess.Popen(
-            [
-                sys.executable,
-                "-I",
-                "-S",
-                "-B",
-                "-c",
-                "import os,sys\n"
-                f"os.write(1, {wire(row)!r})\n"
-                "raise SystemExit(0 if not sys.stdin.buffer.read() else 9)\n",
-            ],
-            env={},
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        )
-
-        def dispose_fixture():
-            child.stdin.close()
-            try:
-                self.assertEqual(child.wait(timeout=3), 0)
-            finally:
-                child.stdout.close()
-
-        stack.callback(dispose_fixture)
-        for operation in ("poll", "wait"):
-            stack.enter_context(
-                patch.object(
-                    child, operation, side_effect=AssertionError("legacy reap")
-                )
-            )
-        register(child)
-        return child
-
-    def test_resident_producer_arms_passive_original_before_one_spawn_and_ready(self):
-        with contextlib.ExitStack() as stack:
-            proof = self.prospective_owner(stack)
-            producer = resident.ResidentOwnerProducer(proof)
-
-            def spawn(plan, deadline, register):
-                self.assertEqual(plan.target.container_id, _CONTAINER)
-                self.assertEqual(plan.target.started_at, proof._run[1])
-                self.assertEqual(dict(plan.engine_environment), proof._engine_env)
-                self.assertEqual(plan.workdir, box.container_project(self.data))
-                self.assertEqual(plan.native_binary, box.CONTAINER_OPENCODE)
-                self.capture_exec(stack, plan, register)
-
-            launch = Mock(side_effect=spawn)
-            carrier = resident.ResidentCarrier(lambda plan, _: plan, launch)
-            adopted = producer.start(carrier, deadline=monotonic() + 3)
-            self.assertIsNotNone(adopted)
-            stack.callback(os.close, adopted.custody.pidfd)
-            child = producer.retained_exec
-            self.assertIs(adopted.run._identity, adopted.ready.identity)
-            self.assertEqual(adopted.ready.identity.native_pid, _PID)
-            self.assertIs(self.owner._guest_proof, proof)
-            self.assertIsNone(self.owner.child)
-            self.assertFalse(self.owner.ready or child.stdin.closed)
-            self.assertIsNone(
-                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            )
-            self.assertIsNone(producer.start(carrier, deadline=monotonic() + 3))
-            launch.assert_called_once()
-            self.assertTrue(
-                all(
-                    call.args[-1] == _CONTAINER
-                    for call in self.podman.call_args_list[1:]
-                )
-            )
-
-    def test_missing_carrier_then_unconfirmed_spawn_never_falls_back_or_discards_exec(
-        self,
-    ):
-        with contextlib.ExitStack() as stack:
-            proof = self.prospective_owner(stack)
-            unavailable = resident.ResidentOwnerProducer(proof)
-            self.assertIsNone(unavailable.start(None, deadline=monotonic() + 3))
-            self.assertIs(
-                fence.lookup(self.path, self.data["id"]).status, fence.Status.ABSENT
-            )
-            self.assertIsNone(self.owner._guest_proof)
-
-            def lose_confirmation(plan, deadline, register):
-                self.capture_exec(stack, plan, register)
-                raise OSError("synthetic unconfirmed spawn")
-
-            producer = resident.ResidentOwnerProducer(proof)
-            spawn = Mock(side_effect=lose_confirmation)
-            carrier = resident.ResidentCarrier(lambda plan, _: plan, spawn)
-            self.assertIsNone(producer.start(carrier, deadline=monotonic() + 3))
-            child = producer.retained_exec
-            self.assertIsNotNone(child)
-            self.assertIsNone(self.owner.child)
-            self.assertFalse(child.stdin.closed or child.stdout.closed)
-            self.assertIsNone(
-                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            )
-            self.assertIs(
-                fence.lookup(self.path, self.data["id"]).phase, fence.Phase.ARMED
-            )
-            with self.assertRaises(guest.GuestOwnerError):
-                proof.retire_worker(child)
-            with self.assertRaises(guest.GuestOwnerError):
-                proof.worker_arguments("unused", box.CONTAINER_OPENCODE)
-            self.assertIsNone(producer.start(carrier, deadline=monotonic() + 3))
-            spawn.assert_called_once()
-
-
 class GuestOwnerTests(GuestOwnerFixture, unittest.TestCase):
-    def test_registered_guest_tunnel_binds_one_providerless_exec_and_retires_it(self):
+    def test_guest_tunnel_binds_one_providerless_exec_and_retires_it(self):
         for scenario in (
             "clean",
             "stop-intent",
@@ -571,15 +141,7 @@ class GuestOwnerTests(GuestOwnerFixture, unittest.TestCase):
                     patch.dict(os.environ, {"OPENCODE_PASSWORD": "no-forward-secret"})
                 )
                 proof = self.seal(stack)
-                gateway = service.Gateway(
-                    box, proof.pinned_data(), self.owner.connection
-                )
-                reservation = stack.enter_context(gateway._listener_preflight())
-                original = binding.bind_unserved(gateway, reservation, proof)
-                registry = worker_drain.AcceptedWorkers()
-                left, right = socket.socketpair()
-                stack.enter_context(right)
-                outcome = Future()
+                relayed = SimpleNamespace(identity=proof.current(), owner=proof)
                 child = Mock()
                 tunnel = Mock()
                 tunnel.close.return_value = scenario != "retirement-uncertain"
@@ -621,26 +183,6 @@ class GuestOwnerTests(GuestOwnerFixture, unittest.TestCase):
                         raise OSError("private synthetic detail")
                     return child
 
-                def run(use):
-                    try:
-                        relay = exec_bridge.GuestDuplexExec(original, registry, use)
-                        if scenario == "stop-intent":
-                            workspace_control.request_stop(self.path)
-                        if scenario in ("stop-intent", "startup-uncertain"):
-                            with self.assertRaisesRegex(
-                                exec_bridge.GuestExecError, "^The original Studio"
-                            ):
-                                relay.start(deadline=monotonic() + 5)
-                        else:
-                            self.assertIs(relay.start(deadline=monotonic() + 5), tunnel)
-                        with self.assertRaises(exec_bridge.GuestExecError):
-                            relay.start(deadline=monotonic() + 5)
-                        retired = relay.retire()
-                        self.assertIs(relay.retire(), retired)
-                        outcome.set_result(retired)
-                    except BaseException as error:
-                        outcome.set_exception(error)
-
                 with (
                     patch.object(
                         exec_bridge.subprocess, "Popen", side_effect=popen
@@ -651,12 +193,29 @@ class GuestOwnerTests(GuestOwnerFixture, unittest.TestCase):
                         return_value=tunnel,
                     ) as supervise,
                 ):
-                    if not registry.dispatch(left, run):
-                        left.close()
-                        self.fail("Could not register the synthetic browser socket.")
-                    retired = outcome.result(timeout=10)
+                    relay = exec_bridge._DuplexProcess()
+
+                    def start():
+                        return relay.start(
+                            relayed,
+                            deadline=monotonic() + 5,
+                            current=lambda _: proof.current() is relayed.identity,
+                        )
+
+                    if scenario == "stop-intent":
+                        workspace_control.request_stop(self.path)
+                    if scenario in ("stop-intent", "startup-uncertain"):
+                        with self.assertRaisesRegex(
+                            exec_bridge.GuestExecError, "^The original Studio"
+                        ):
+                            start()
+                    else:
+                        self.assertIs(start(), tunnel)
+                    with self.assertRaises(exec_bridge.GuestExecError):
+                        start()
+                    retired = relay.retire()
+                    self.assertIs(relay.retire(), retired)
                     self.assertEqual(retired, scenario in ("clean", "stop-intent"))
-                    self.assertEqual(registry.close(timeout=3), retired)
                     self.assertEqual(spawn.call_count, int(scenario != "stop-intent"))
                     if scenario in ("clean", "retirement-uncertain"):
                         supervise.assert_called_once_with(child)
@@ -732,6 +291,53 @@ class GuestOwnerTests(GuestOwnerFixture, unittest.TestCase):
                     fcntl.flock(service.LIFECYCLE_LOCK.get()[1], fcntl.LOCK_UN)
                 self.assertIsNone(proof.current())
 
+    def test_guest_owner_entry_withholds_both_ordinary_credential_carriers(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(self.owner.box.workspace_lock(self.path))
+            rx, tx = os.pipe()
+            stack.callback(os.close, tx)
+            output = stack.enter_context(os.fdopen(rx, "rb"))
+            os.write(tx, wire())
+            child = Mock(stdout=output)
+            child.poll.return_value = None
+            command = self.owner.box.ContainerCommand(["unused"], {})
+            with (
+                patch.object(
+                    guest.GuestOwnerProof, "worker_command", return_value=command
+                ),
+                patch.object(service.subprocess, "Popen", return_value=child),
+                patch.object(
+                    service.socket,
+                    "socket",
+                    side_effect=AssertionError("no controller"),
+                ),
+            ):
+                self.assertIs(self.owner.__enter__(), self.owner)
+            stack.callback(self.owner.errors.__exit__, None, None, None)
+            self.owner.publish(None)
+            proof = self.owner._guest_proof
+            self.assertIsNone(service.live_connection())
+            self.assertTrue(self.owner._guest_control_withheld(proof))
+            for action in ("info", "attach"):
+                with self.subTest(action=action):
+                    stream = MagicMock()
+                    stream.getsockopt.return_value = struct.pack(
+                        "3i", os.getpid(), os.getuid(), os.getgid()
+                    )
+                    with patch.object(
+                        service,
+                        "read_control",
+                        return_value={"action": action, "workspace": self.data["id"]},
+                    ) as read:
+                        self.owner.handle(stream)
+                    read.assert_not_called()
+                    stream.sendall.assert_not_called()
+                    stream.__exit__.assert_called_once()
+            with self.assertRaisesRegex(self.owner.box.BoxError, "original work fence"):
+                self.owner.wait_clients()
+            self.assertFalse(self.owner.closing)
+            self.assertIs(proof.current(), proof._identity)
+
     def test_guest_mode_never_unlinks_even_a_stale_controller(self):
         self.owner.address.write_text("synthetic-stale")
         with (
@@ -742,64 +348,17 @@ class GuestOwnerTests(GuestOwnerFixture, unittest.TestCase):
         self.assertEqual(self.owner.address.read_text(), "synthetic-stale")
         self.podman.assert_not_called()
 
-    def test_unserved_binding_rejects_copies_foreign_reservations_and_reuse(self):
-        with contextlib.ExitStack() as stack:
-            proof = self.seal(stack)
-            connection = self.owner.connection
-            actual = service.Gateway(box, proof.pinned_data(), connection)
-            copied = service.Gateway(box, proof.pinned_data(), dict(connection))
-            listener = stack.enter_context(actual._listener_preflight())
-            foreign = stack.enter_context(copied._listener_preflight())
-            for gateway, reservation, owner in (
-                (actual, foreign, proof),
-                (copied, foreign, proof),
-                (actual, listener, SimpleNamespace(connection=connection)),
-            ):
-                with self.assertRaises(binding.GuestBindingError):
-                    binding.bind_unserved(gateway, reservation, owner)
-            joined = binding.bind_unserved(actual, listener, proof)
-            with self.assertRaises(binding.GuestBindingError):
-                binding.bind_unserved(actual, listener, proof)
-            self.assertIs(joined.current(), joined.native.binding)
-            self.assertEqual(
-                joined.native.binding.origin,
-                f"http://127.0.0.1:{actual.listener.getsockname()[1]}",
-            )
-            with self.assertRaises(service._GatewayListenerError):
-                actual._start_listener(listener)
-            actual.connection = dict(connection)
-            self.assertIsNone(joined.current())
-            actual.connection = connection
-            self.assertIsNone(joined.current())
-        self.assertIsNone(joined.current())
-
     def test_only_one_gateway_can_claim_the_original_owner_even_after_loss(self):
         with contextlib.ExitStack() as stack:
             proof = self.seal(stack)
-            candidates = [
-                service.Gateway(box, proof.pinned_data(), self.owner.connection)
-                for _ in range(3)
-            ]
-            listeners = [
-                stack.enter_context(gateway._listener_preflight())
-                for gateway in candidates
-            ]
-
-            def bind(index):
-                try:
-                    return binding.bind_unserved(
-                        candidates[index], listeners[index], proof
-                    )
-                except binding.GuestBindingError:
-                    return None
-
+            identity = proof.current()
+            self.assertFalse(proof.claim_gateway(None))
+            self.assertFalse(proof.claim_gateway(replace(identity)))
             with ThreadPoolExecutor(2) as threads:
-                joined = [result for result in threads.map(bind, (0, 1)) if result]
-            self.assertEqual(len(joined), 1)
-            joined[0].gateway.closed.set()
-            self.assertIsNone(joined[0].current())
-            self.assertIsNotNone(proof.current())
-            self.assertIsNone(bind(2))
+                claimed = list(threads.map(proof.claim_gateway, (identity,) * 2))
+            self.assertEqual(sorted(claimed), [False, True])
+            proof.retire()
+            self.assertFalse(proof.claim_gateway(identity))
 
     def test_host_retirement_refuses_missing_nonzero_and_unverified_worker_exit(self):
         for verdict in (

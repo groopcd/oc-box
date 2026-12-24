@@ -1,6 +1,5 @@
 """Original-owner evidence for an owning 2.4.1 Studio guest."""
 
-from copy import deepcopy
 from dataclasses import dataclass
 import os
 import re
@@ -12,25 +11,19 @@ from threading import current_thread
 from time import monotonic
 
 if __package__:
-    from . import entrypoint_migration as migration
     from . import (
         opencode_v2_io,
-        runtime_safeguard,
         web_named_native_profile,
         web_named_protocol,
         web_named_stop_fence as stop_fence,
         workspace_control,
         workspace_service,
     )
-    from . import web_studio_guest_resident_supervisor as resident
 else:
-    import entrypoint_migration as migration
     import opencode_v2_io
-    import runtime_safeguard
     import web_named_native_profile
     import web_named_protocol
     import web_named_stop_fence as stop_fence
-    import web_studio_guest_resident_supervisor as resident
     import workspace_control
     import workspace_service
 
@@ -38,14 +31,6 @@ else:
 class GuestOwnerError(ValueError):
     def __init__(self):
         super().__init__("Studio guest original workspace owner could not be verified.")
-
-
-class GuestRuntimeFloorError(ValueError):
-    def __init__(self):
-        super().__init__(
-            "Studio could not verify the enrolled OpenCode 2.4.1 runtime and "
-            "converted workspace. Keep the existing runtime safeguard."
-        )
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -61,39 +46,6 @@ class GuestOwnerIdentity:
 
 _VERSION = opencode_v2_io.GUEST_OWNER_VERSION
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
-
-
-def guarded_resident_record(box, path, data):
-    """Pre-start refusal only; the record itself cannot admit a spawn."""
-    record = runtime_safeguard.load(box, path)
-    if record is None:
-        if migration.durable_registry(data):
-            raise GuestRuntimeFloorError()
-        return None
-    workspace = data.get("id")
-    receipt = data.get(migration.RECEIPT)
-    if not (
-        not migration.in_progress(data)
-        and web_named_protocol._match(web_named_protocol._HEX32, workspace)
-        and data.get("container") == "oc-box-" + workspace
-        and record.volume == data.get("home_volume") == "oc-box-home-" + workspace
-        and not data.get("devices")
-        and not data.get("podman_args")
-        and not data.get("restore_incomplete")
-        and data.get("ready") is True
-        and data.get("distro") != "alpine"
-        and web_named_native_profile.is_studio_version(data.get("opencode_version"))
-        and data.get("opencode_version") == record.version
-        and record.ready is True
-        and (
-            data.get("opencode_version") != "2.4.1" or record.digest == resident._SHA256
-        )
-        and box.CONTAINER_OPENCODE == resident.NATIVE
-        and migration.replacement_matches(data, {"Id": record.container})
-        and receipt["bootstrap"] is False
-    ):
-        raise GuestRuntimeFloorError()
-    return record
 
 
 def _regular_host():
@@ -175,26 +127,13 @@ class GuestOwnerProof:
 
     Prepared before spawning the private worker and sealed once from that
     worker's private pipe. No gateway, lease grant, or shutdown authority.
-    An installed prepared handoff must carry the still-held engine pin from
-    passive startup and the exact inspected running ID and generation. It
-    cannot be sealed or turned into the legacy worker command.
     """
 
-    def __init__(
-        self,
-        owner,
-        stop_token,
-        *,
-        engine=None,
-        engine_env=None,
-        running=None,
-        deadline=None,
-    ):
+    def __init__(self, owner, stop_token):
         if type(owner) is not workspace_service.Owner:
             raise GuestOwnerError()
         held = workspace_service.LIFECYCLE_LOCK.get()
-        # Nested conversion evidence must not change in place with owner.data.
-        data = deepcopy(owner.data) if engine is not None else dict(owner.data)
+        data = dict(owner.data)
         if (
             not _regular_host()
             or owner.child is not None
@@ -231,44 +170,11 @@ class GuestOwnerProof:
         self._foreground_studio = None
         self._resident_claimed = False
         self._generation = secrets.token_hex(16)
-        self._engine = engine
-        self._floor = None
-        if engine is None:
-            if engine_env is not None or running is not None or deadline is not None:
-                raise GuestOwnerError()
-            self._engine_env = owner.box.maintenance_host_env()
-        else:
-            if __package__:
-                from .web_studio_guest_resident_producer import _EnginePin
-            else:
-                from web_studio_guest_resident_producer import _EnginePin
-
-            if (
-                type(engine) is not _EnginePin
-                or type(engine_env) is not dict
-                or tuple(sorted(engine_env.items())) != engine.environment
-                or type(running) is not tuple
-                or len(running) != 2
-                or not web_named_protocol._match(web_named_protocol._HEX64, running[0])
-                or not web_named_protocol._match(
-                    web_named_protocol._STARTED, running[1]
-                )
-                or type(deadline) not in (int, float)
-                or not workspace_service._original_lifecycle_context()
-            ):
-                raise GuestOwnerError()
-            self._engine_env = engine_env.copy()
-            self._floor = guarded_resident_record(owner.box, owner.path, data)
-            if self._floor is not None and self._floor.container != running[0]:
-                raise GuestOwnerError()
+        self._engine_env = owner.box.maintenance_host_env()
         self._check_local()
-        if engine is None:
-            self._run = web_named_protocol._running_instance(
-                owner.box, data, data["container"], env=self._engine_env
-            )
-        else:
-            self._run = running
-            self._check_run(deadline=deadline)
+        self._run = web_named_protocol._running_instance(
+            owner.box, data, data["container"], env=self._engine_env
+        )
         self._check_local()
 
     def _check_local(self):
@@ -281,21 +187,11 @@ class GuestOwnerProof:
         ):
             raise GuestOwnerError()
         box = self.owner.box
-        expected_env = (
-            box.maintenance_host_env()
-            if self._engine is None
-            else migration.engine_environment(box)
-        )
-        if expected_env != self._engine_env:
+        if box.maintenance_host_env() != self._engine_env:
             raise GuestOwnerError()
         workspace_service._validate_workspace_identity(box, path, self.data)
         selected, current = box.find_workspace(None, self.data["id"])
         if selected != path or current != self.data or self.owner.data != self.data:
-            raise GuestOwnerError()
-        if self._engine is not None and (
-            runtime_safeguard.current() is not None
-            or guarded_resident_record(box, path, current) != self._floor
-        ):
             raise GuestOwnerError()
 
     def pinned_data(self):
@@ -319,7 +215,7 @@ class GuestOwnerProof:
         )
 
     def worker_arguments(self, source, binary):
-        if self._resident_claimed or self._engine is not None:
+        if self._resident_claimed:
             raise GuestOwnerError()
         return [
             "/usr/bin/python3",
@@ -350,26 +246,22 @@ class GuestOwnerProof:
 
     def _check_run(self, *, deadline=None):
         self._check_local()
-        engine = self._engine() if self._engine is not None else None
-        if web_named_protocol._running_instance(
-            self.owner.box,
-            self.data,
-            self._run[0],
-            env=self._engine_env,
-            deadline=deadline,
-            **(
-                {"engine": engine, "require_passive": True}
-                if engine is not None
-                else {}
-            ),
-        ) != self._run or (self._engine is not None and self._engine() != engine):
+        if (
+            web_named_protocol._running_instance(
+                self.owner.box,
+                self.data,
+                self._run[0],
+                env=self._engine_env,
+                deadline=deadline,
+            )
+            != self._run
+        ):
             raise GuestOwnerError()
         self._check_local()
 
     def before_spawn(self):
         if (
             self._resident_claimed
-            or self._engine is not None
             or self._child is not None
             or self.owner.child is not None
         ):
@@ -397,7 +289,6 @@ class GuestOwnerProof:
         child = self.owner.child
         if (
             self._resident_claimed
-            or self._engine is not None
             or self._identity is not None
             or child is None
             or child.poll() is not None

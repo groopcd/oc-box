@@ -31,12 +31,8 @@ SRC = APP / "src/oc_box"
 # strictly inside a Studio-only code path or guarded by studio_installed().
 _ALLOWED_LAZY_CORE_TO_STUDIO = {
     ("oc_box", "studio_init_offer"),
-    ("oc_box", "web_manager_stock_session"),
     ("oc_box", "web_ssh"),
-    ("oc_box", "web_studio_installed"),
-    ("session_backups", "web_studio_guest_prepared_wire"),
     ("web_named_transport", "web_named_studio_ui"),
-    ("web_studio_guest_owner", "web_studio_guest_resident_producer"),
     ("workspace_service", "web_studio_attach"),
 }
 
@@ -72,7 +68,6 @@ class StudioBoundaryTests(unittest.TestCase):
         for name in (
             "web_studio_attach.py",
             "web_studio_commands.py",
-            "web_studio_installed.py",
             "web_ssh.py",
             "web_manager_bootstrap.mjs",
             "web_manager_slash.mjs",
@@ -201,7 +196,6 @@ class OptionalFeatureMatrixTests(unittest.TestCase):
                         )
                         for name in (
                             "web_studio_attach.py",
-                            "web_studio_installed.py",
                             "web_ssh.py",
                             "web_manager_bootstrap.mjs",
                         ):

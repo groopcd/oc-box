@@ -3,18 +3,15 @@
 from time import monotonic
 
 if __package__:
-    from .web_manager_document_reads import ReadGrant
     from .web_manager_operations import State, Status
     from .web_manager_settings import LocalSettingsReview
     from .workspace_preferences import BOOLEAN_FIELDS
 else:
-    from web_manager_document_reads import ReadGrant
     from web_manager_operations import State, Status
     from web_manager_settings import LocalSettingsReview
     from workspace_preferences import BOOLEAN_FIELDS
 
 
-_ARM_SECONDS = 60
 _SLICE = 0.1
 _RESULTS = {
     State.COMPLETED: "Workspace preferences saved and verified for future clients.",
@@ -24,36 +21,6 @@ _RESULTS = {
     State.FAILED: "Settings did not complete. Check the saved choices on the host.",
     State.UNCERTAIN: "The Settings save could not be verified. No retry; check on the host.",
 }
-
-
-def arm(terminal, state, grant, *, identity, held):
-    """Make a second local decision; the read grant is only the exact context."""
-    if type(grant) is not ReadGrant or grant.scope.service is not identity:
-        return None
-    deadline = min(grant.expires_at, monotonic() + _ARM_SECONDS)
-
-    def cancelled():
-        return (
-            not held()
-            or monotonic() >= deadline
-            or not state._reads._grant_is_current(grant)
-        )
-
-    if cancelled() or not state._reads._observe_grant(grant, deadline=deadline):
-        return None
-    terminal.discard_typeahead()
-    terminal.write(
-        f"\nSeparate Studio Settings review for workspace {identity.workspace_id}\n"
-        "Subject: original manager document (not the native iframe).\n"
-        "Allow it to propose the five future-client preference switches only.\n"
-        "Each proposed save still requires its own separate approval here.\n"
-        "Type ENABLE SETTINGS and press Enter to allow proposals: ",
-        deadline=deadline,
-    )
-    answer = terminal.line(deadline=deadline, cancelled=cancelled)
-    if answer not in (b"ENABLE SETTINGS\n", b"ENABLE SETTINGS\r\n") or cancelled():
-        return None
-    return state.arm_manager_settings(grant)
 
 
 def _changes(review):

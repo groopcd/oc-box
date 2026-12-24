@@ -8,7 +8,7 @@ from unittest.mock import Mock
 from oc_box import web_manager_foreground_settings as settings_driver
 from oc_box import web_manager_operations as operations
 from oc_box.web_manager_access import Capability
-from oc_box.web_manager_document_reads import ReadScope
+from oc_box.web_manager_document_reads import ReadGrant, ReadScope
 
 
 _SAVED = (
@@ -23,7 +23,7 @@ _SAVED = (
 class ForegroundSettingsTests(unittest.TestCase):
     def test_exact_save_review_is_served_between_short_waits(self):
         identity = SimpleNamespace(workspace_id="a" * 32)
-        grant = settings_driver.ReadGrant(
+        grant = ReadGrant(
             ReadScope(identity, "http://native.localhost", "http://manager.localhost"),
             frozenset({Capability.STATUS}),
             monotonic() + 30,

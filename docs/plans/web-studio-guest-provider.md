@@ -1,5 +1,8 @@
 # Studio guest chat: disposable in-container provider
 
+> **Removed:** the installed Studio path was deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
 `tests/studio_fixture_provider.py` shares the synthetic request and response
 contract with the local browser smoke. Its executable mode is a standalone
 stdlib-only fixture for a future external managed-chat run. It is not a

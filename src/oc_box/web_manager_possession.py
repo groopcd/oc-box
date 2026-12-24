@@ -2150,7 +2150,6 @@ def bind_possession(
     _manager_page=False,
     _manager_settings=False,
     _retain_coordinator=None,
-    _resident=None,
     _chat=None,
     _read_only_chat=False,
     _send_only_chat=False,
@@ -2259,7 +2258,7 @@ def bind_possession(
             _chat is not None
             and not (
                 callable(_chat)
-                and (_resident is not None or attached)
+                and attached
                 and _manager_page
                 and (_stock_mount or _auto_panels)
                 and _stock_session is not None
@@ -2400,7 +2399,6 @@ def bind_possession(
             if _manager_terminal
             else {}
         ),
-        **({"_resident": _resident} if _resident is not None else {}),
         **({"_tls": _tls} if _tls is not None else {}),
     )
     try:

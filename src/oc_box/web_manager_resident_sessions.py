@@ -1,4 +1,4 @@
-"""Host-only selection and reviewed archive effects on the original resident."""
+"""Host-only selection and reviewed archive effects on the paired Studio owner."""
 
 import base64
 from contextlib import contextmanager
@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
-import os
 from threading import Event, Lock, current_thread
 from time import monotonic
 from weakref import WeakKeyDictionary
@@ -14,28 +13,20 @@ from weakref import WeakKeyDictionary
 if __package__:
     from . import tui_sessions, web_guest_duplex_exec as duplex, web_history
     from . import web_manager_owner as owners
-    from . import (
-        web_studio_guest_binding as bindings,
-        web_studio_guest_gateway as gateways,
-    )
     from . import web_native_pair, web_studio_compat, web_studio_send, workspace_control
     from .web_manager_operations import Operation, Outcome
     from .web_studio_guest_owner import GuestOwnerIdentity
-    from .web_studio_guest_resident_producer import HeldResidentOwner
 else:
     import tui_sessions
     import web_guest_duplex_exec as duplex
     import web_history
     import web_manager_owner as owners
     import web_studio_compat
-    import web_studio_guest_binding as bindings
-    import web_studio_guest_gateway as gateways
     import web_native_pair
     import web_studio_send
     import workspace_control
     from web_manager_operations import Operation, Outcome
     from web_studio_guest_owner import GuestOwnerIdentity
-    from web_studio_guest_resident_producer import HeldResidentOwner
 
 
 _REVIEW_SECONDS = 45
@@ -142,58 +133,31 @@ def _paired_type():
 
 
 def _is_paired_binding(binding):
-    return type(binding) is bindings._ResidentLease or (
-        binding is not None and owners._is_attached(getattr(binding, "owner", None))
-    )
+    return binding is not None and owners._is_attached(getattr(binding, "owner", None))
 
 
 def _source_binding(source):
-    if type(source) is gateways._ManagedGateway:
-        return source.binding
-    if type(source) is _paired_type():
+    if type(source) is _paired_type() and owners._is_attached(source._owner):
         coord = source._coordinator
-        if owners._is_attached(source._owner):
-            scope = source._attached_scope
-            if (
-                scope is not None
-                and scope.owner is source._owner
-                and scope.identity is source._owner.identity
-                and web_studio_compat.is_supported_studio_version(
-                    scope.identity.version
-                )
-                and coord is not None
-                and coord._listening is source._listening
-                and coord._listening._scope is scope.identity
-                and coord._listening.prelisten is source._pair
-                and coord._started
-                and coord._owns()
-                and coord._live()
-            ):
-                return scope
-            return None
-        lease = source._resident_lease
+        scope = source._attached_scope
         if (
-            type(lease) is bindings._ResidentLease
-            and lease.gateway is source
-            and lease.owner is source._owner
-            and lease.identity is source._resident_ready
-            and lease.identity is lease.owner.identity
-            and web_studio_compat.is_supported_studio_version(lease.identity.version)
+            scope is not None
+            and scope.owner is source._owner
+            and scope.identity is source._owner.identity
+            and web_studio_compat.is_supported_studio_version(scope.identity.version)
             and coord is not None
             and coord._listening is source._listening
-            and coord._listening._scope is lease.identity
+            and coord._listening._scope is scope.identity
             and coord._listening.prelisten is source._pair
             and coord._started
             and coord._owns()
             and coord._live()
         ):
-            return lease
+            return scope
     return None
 
 
 def _foreground(source):
-    if type(source) is gateways._ManagedGateway:
-        return current_thread() is source._foreground
     return (
         type(source) is _paired_type()
         and current_thread() is source._allocation._foreground
@@ -201,32 +165,7 @@ def _foreground(source):
 
 
 def _failed(source):
-    if type(source) is gateways._ManagedGateway:
-        return source._failed.is_set()
     return not source.mint_retired
-
-
-def _held(gateway, binding):
-    owner = gateway._owner
-    lease = gateway._resident_lease
-    return (
-        os.environ.get("OC_BOX_CONTAINER") != "1"
-        and current_thread() is gateway._foreground
-        and type(owner) is HeldResidentOwner
-        and type(lease) is bindings._ResidentLease
-        and type(binding) is bindings._ManagedBinding
-        and binding is gateway.binding
-        and binding.accepts_registry(gateway._workers)
-        and lease is binding._resident
-        and lease.gateway is gateway
-        and lease.owner is binding.owner is owner
-        and lease.identity
-        is binding.identity
-        is gateway._resident_ready
-        is owner.identity
-        and web_studio_compat.is_supported_studio_version(binding.identity.version)
-        and owner._control_withheld()
-    )
 
 
 def _revision(row):
@@ -473,68 +412,6 @@ class _SessionPeer:
 
 
 @contextmanager
-def _borrow(gateway, binding, session_id, *, deadline, live, use=None):
-    if _is_paired_binding(binding):
-        with _borrow_paired(
-            gateway, binding, session_id, deadline=deadline, live=live, use=use
-        ) as borrowed:
-            yield borrowed
-        return
-    deadline = min(deadline, monotonic() + _PROBE_SECONDS)
-    owner = binding.owner
-    identity = binding.identity
-    directory = web_history._directory(owner.custody._scope.workdir)
-
-    def running():
-        return live() and gateway.binding is binding and monotonic() < deadline
-
-    def current(until):
-        return (
-            running()
-            and _held(gateway, binding)
-            and binding.current(deadline=until) is binding.native.binding
-            and running()
-        )
-
-    if not current(deadline):
-        raise _TargetError()
-    process = duplex._DuplexProcess()
-    with gateway._relays_lock:
-        if not running():
-            raise _TargetError()
-        gateway._relays.add(process)  # Count before any possible spawn.
-    retired = False
-    try:
-        tunnel = process.start(
-            binding, deadline=deadline, current=current, running=running
-        )
-        peer = _SessionPeer(
-            tunnel,
-            identity,
-            directory,
-            session_id,
-            owner.ready.password,
-            running,
-            deadline,
-        )
-        yield peer, current
-    finally:
-        try:
-            retired = process.retire() is True
-        finally:
-            if retired:
-                with gateway._relays_lock:
-                    gateway._relays.remove(process)
-            else:
-                gateway._failed.set()
-                gateway._fence()  # Preserve the exact ambiguous borrow for drain.
-        if not retired:
-            raise _TargetError()
-    if not current(deadline):
-        raise _TargetError()
-
-
-@contextmanager
 def _borrow_paired(
     source, lease, session_id, *, deadline, live, use, observe_reviewed_send=False
 ):
@@ -575,12 +452,7 @@ def _borrow_paired(
             and _source_binding(source) is lease
             and live()
             and (
-                _foreground(source)
-                and (
-                    owner._in_original_scope()
-                    if owners._is_attached(owner)
-                    else owner._control_withheld()
-                )
+                _foreground(source) and owner._in_original_scope()
                 if use is None
                 else coord._worker_current(source._pair.manager, use)
             )
@@ -603,18 +475,11 @@ def _borrow_paired(
             raise _TargetError()
     retired = False
     try:
-        tunnel = counted.process.start(
-            lease, deadline=deadline, current=current, running=running
-        )
-        if owners._is_attached(owner):
-            duplex._observe_native(tunnel, lease, running, deadline)
-            if not current(deadline):
-                raise _TargetError()
-        directory = web_history._directory(
-            owner.workdir
-            if owners._is_attached(owner)
-            else owner.custody._scope.workdir
-        )
+        tunnel = counted.process.start(lease, deadline=deadline, current=current)
+        duplex._observe_native(tunnel, lease, running, deadline)
+        if not current(deadline):
+            raise _TargetError()
+        directory = web_history._directory(owner.workdir)
         yield (
             _SessionPeer(
                 tunnel,
@@ -654,11 +519,7 @@ def paired_catalog(
     The non-page legacy composition deliberately requests its original recent
     shape; this is never a fallback for an incomplete browser catalog.
     """
-    source = (
-        owner._reviewed_gateway
-        if owners._is_attached(owner)
-        else owner._producer._reviewed_gateway
-    )
+    source = owner._reviewed_gateway
     lease = _source_binding(source)
     if (
         not _is_paired_binding(lease)
@@ -699,7 +560,7 @@ def paired_catalog(
                 *evidence,
                 hidden=peer._hidden,
                 retain=choice,
-                bounded=owners._is_attached(owner),
+                bounded=True,
             )
             result = _PairedCatalog(identity, peer.directory, project, entries)
         elif (
@@ -715,7 +576,9 @@ def paired_catalog(
 
 
 def _probe(gateway, binding, session_id, *, deadline, live):
-    with _borrow(gateway, binding, session_id, deadline=deadline, live=live) as (
+    with _borrow_paired(
+        gateway, binding, session_id, deadline=deadline, live=live, use=None
+    ) as (
         peer,
         _,
     ):
@@ -805,15 +668,9 @@ def review_target(
     try:
         if (
             binding is None
-            or (
-                _is_paired_binding(binding)
-                and (
-                    type(choice) is not _CatalogChoice
-                    or choice.identity is not binding.identity
-                    or choice.session_id != session_id
-                )
-            )
-            or (not _is_paired_binding(binding) and not _held(gateway, binding))
+            or type(choice) is not _CatalogChoice
+            or choice.identity is not binding.identity
+            or choice.session_id != session_id
         ):
             return None
         directory, snapshot = _probe(
@@ -823,7 +680,7 @@ def review_target(
             deadline=expires,
             live=lambda: _source_binding(gateway) is binding and selected(),
         )
-        if choice is not None and (
+        if (
             snapshot.project != choice.project
             or snapshot.catalog_revision != choice.revision
             or snapshot.archived is not choice.archived
@@ -904,8 +761,13 @@ def review_archive(retained, operation, *, confirm_local, deadline):
 
         path = binding.owner.owner.path
         baseline = binding.owner.stop_token
-        with _borrow(
-            gateway, binding, target.session_id, deadline=expires, live=retained._live
+        with _borrow_paired(
+            gateway,
+            binding,
+            target.session_id,
+            deadline=expires,
+            live=retained._live,
+            use=None,
         ) as (peer, current):
             if peer.directory != target.directory or peer.snapshot() != expected:
                 return outcome

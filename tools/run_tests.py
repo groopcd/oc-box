@@ -34,7 +34,6 @@ _FAIL_LINE_RE = re.compile(
 # modules evenly across shards. Unlisted modules fall back to AST estimation.
 _KNOWN_MODULE_WEIGHTS = {
     "test_tui_selection": 100.0,
-    "test_web_studio_guest_prepared_profile": 98.0,
     "test_tui_orch_sizes": 96.0,
     "test_updater": 93.0,
     "test_tui_settings": 92.0,
@@ -64,7 +63,6 @@ _KNOWN_MODULE_WEIGHTS = {
     "test_exit_job_cancel": 34.0,
     "test_tui_backup_integration": 32.0,
     "test_run_tests": 31.0,
-    "test_web_studio_guest_terminal_oci_load": 30.0,
     "test_vault": 30.0,
     "test_tui_live_limit_ui": 29.0,
     "test_tui_operation_io": 28.0,

@@ -1052,6 +1052,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   owner's remembered session. Fallback selection uses the same active-root and
   directory checks as pairing. The initial rail read can run alongside the
   transcript; rail refreshes do not change the confirmed session or its draft.
+- **Studio has one path**: `oc-box web` attaches to a running workspace or runs
+  as its foreground owner (`web_studio_attach.py`). The installed Studio path,
+  with its own guest owner and replacement runtime, was removed; do not add
+  another owner type. The `oc-box start` conversion offer still uses
+  `web_studio_guest_passive_stop.py`, the pinned engine helper in
+  `web_studio_guest_resident_producer.py` and the host terminal in
+  `web_manager_foreground.py`.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
   owner lease. Default live Studio confirms the native pairing without mounting
   or serving Original OpenCode. Restricted Studio keeps the reviewed native
