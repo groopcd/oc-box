@@ -176,7 +176,8 @@ does not exist, and reaching it through `/proc/1/root` is refused.
 - Read runs, plans, transcripts and diffs of this workspace, including runs
   started from the host.
 - Start runs with any goal and model. This spends money and **keeps the
-  workspace running after you close the window**, until the runs end.
+  workspace running after you close the window**, until the runs end; see below
+  for runs that never end by themselves.
 - **Approve plans and answer permission and network questions**, including
   giving a sandboxed agent network access for the rest of a run (decision 1).
 - Message, stop, pause and discard runs, losing paid, unapplied work.
@@ -195,6 +196,18 @@ files of Factory's agents and results.
 
 What is new: driving a **host** process, and a **new parser on the host**. With
 the line menu, a container program cannot approve or answer anything.
+
+### Released coordinator behaviour the channel inherits
+
+Neither is changed here; both are in `v2.1.428.dev0`.
+
+- **The 12-run limit already removes history.** Starting a run when 12 are
+  kept drops the oldest finished one (never a recoverable one). So repeated
+  starts push older runs off the list without `orch_delete`.
+- **A closing window waits for plan-awaiting and paused runs.** Unfinished,
+  not-ready runs hold the owner's lease, and neither of these ends by itself. A
+  program in the container can therefore keep the closing window waiting until
+  you approve, stop or discard such a run.
 
 ### Mitigations
 
