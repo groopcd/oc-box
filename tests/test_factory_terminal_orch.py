@@ -16,9 +16,13 @@ from oc_box import factory_terminal as legacy
 try:
     from fake_orchestrator import FakeOrchestrator, WORKSPACE
     from saved_runs_support import FAILED, READY, save_runs
+    from test_factory_orch import OrchestratorCase
+    from test_factory_orch import WORKSPACE as SERVED
 except ImportError:
     from tests.fake_orchestrator import FakeOrchestrator, WORKSPACE
     from tests.saved_runs_support import FAILED, READY, save_runs
+    from tests.test_factory_orch import OrchestratorCase
+    from tests.test_factory_orch import WORKSPACE as SERVED
 
 
 def challenge(prompt):
@@ -39,6 +43,8 @@ CLEAR = "<clear>"
 
 class _MenuCase(unittest.TestCase):
     """Run the menu against the fake with scripted answers."""
+
+    workspace = WORKSPACE
 
     @contextmanager
     def fake(self, scenario="mockup"):
@@ -73,7 +79,7 @@ class _MenuCase(unittest.TestCase):
         outcome = factory_terminal_orch.menu(
             self.box,
             Path("workspace.json"),
-            {"id": WORKSPACE},
+            {"id": self.workspace},
             show=self.shown.append,
             ask=ask,
             checked=checked,
@@ -871,6 +877,96 @@ class DiscardTests(_MenuCase):
             self.menu("1", "x", too_late, "", "")
             self.assertEqual(fake.calls, [])
             self.assertIn("The run changed. Nothing was discarded.", self.text)
+
+
+class ExitedCoordinatorTests(OrchestratorCase, _MenuCase):
+    """The coordinator the menu read is gone by the time the user has answered.
+
+    One from before an upgrade has no window, so it exits a minute after it was
+    last asked, and nothing asks while a list is read or a code is typed.
+    """
+
+    workspace = SERVED
+
+    def setUp(self):
+        super().setUp()
+        self.box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+        self.starts = 0
+
+        def ensure(box, path, data):
+            state_root = box.state_root()
+            if not factory_orch_daemon.running(SERVED, state_root=state_root):
+                self.starts += 1
+                self.start_coordinator()
+
+        patcher = patch.object(factory_orch_daemon, "ensure", ensure)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def exits_at(self, reply):
+        """Answer ``reply`` after the coordinator has gone."""
+
+        def answer(prompt):
+            self.shut_down()
+            return reply(prompt) if callable(reply) else reply
+
+        return answer
+
+    def stopped_run(self):
+        run_id = self.building()
+        self.call("orch_stop", run_id=run_id)
+        self.in_state(run_id, "stopped")
+        return run_id
+
+    def states(self):
+        return {r["id"]: r["state"] for r in self.call("orch_snapshot")["runs"]}
+
+    def test_clearing_works_on_the_first_try(self):
+        self.stopped_run()
+        self.menu("c", self.exits_at(challenge), "")
+        self.assertIn("Finished runs removed.", self.text)
+        self.assertNotIn("not available", self.text)
+        self.assertEqual(self.states(), {})
+        self.assertEqual(self.starts, 1)
+
+    def test_removing_and_discarding_work_on_the_first_try(self):
+        run_id = self.stopped_run()
+        self.menu("1", "x", self.exits_at(challenge), "", "")
+        self.assertEqual(self.states(), {run_id: "discarded"})
+        self.menu("1", "r", self.exits_at(challenge), "")
+        self.assertIn("Removed from the list.", self.text)
+        self.assertEqual(self.states(), {})
+        self.assertNotIn("not available", self.text)
+
+    def test_a_new_goal_typed_while_it_exits_still_starts(self):
+        self.menu(
+            "n", self.exits_at("Add a thing"), "1", "", "", "", "", "", challenge,
+            "", "",
+        )  # fmt: skip
+        self.assertNotIn("not available", self.text)
+        self.assertEqual(len(self.states()), 1)
+
+    def test_reading_on_after_it_exits_stays_in_the_menu(self):
+        self.stopped_run()
+        self.menu("1", "p", self.exits_at(""), "", "")
+        self.assertNotIn("not available", self.text)
+        self.assertEqual(self.starts, 1)
+
+    def test_another_change_is_not_sent_and_says_so(self):
+        run_id = self.building()
+        self.menu("1", "s", self.exits_at("yes"), "", "")
+        self.assertIn(
+            "Factory restarted while you were deciding, so nothing was sent.",
+            self.text,
+        )
+        # The restart ended the run; no stop reached the new coordinator.
+        self.assertEqual(self.states(), {run_id: "failed"})
+
+    def test_the_screen_refreshing_itself_starts_nothing(self):
+        self.menu(Idle(lambda: self.shut_down()), "")
+        self.assertEqual(self.starts, 0)
 
 
 class OwnerRoutingTests(unittest.TestCase):

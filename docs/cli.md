@@ -2315,6 +2315,11 @@ starting, `reset` or `backup`. It exits:
 So read the plan, findings and check output you care about before you quit
 OpenCode. The changes are kept, but those details end with the coordinator.
 
+If it ends while the `/factory` menu waits for you to read or type, as one from
+before an upgrade can, what you choose next starts a new one. A clear, remove or
+discard you confirmed is still carried out. Any other change is not sent; the
+menu says so, and you check the run and try again.
+
 If the window closed without a normal quit, a coordinator that still holds runs
 serves only the orchestrator. In a new window the review and implementation
 workflows, `factory serve` and `factory bridge` are unavailable until it ends.

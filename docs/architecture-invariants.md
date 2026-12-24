@@ -541,7 +541,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     normal quit stops the container, so it ends the coordinator too.
   - A coordinator outlives an upgrade and keeps running its release, holding
     that release's use lock. Views are validated by exact keys: a change of
-    shape must consider a newer client meeting an older coordinator.
+    shape must consider a newer client meeting an older coordinator. The terminal
+    menu can wait longer than such a coordinator lasts: it then starts one after
+    a choice, never from its own refresh, and sends a change confirmed against the
+    old generation only when that change just removes the runs it names.
   - Nothing resumes after a restart: `applying` becomes `uncertain`, other active
     runs `failed/interrupted`. A reopened result is marked `details_lost`; say so
     rather than show it as complete. Saved results not read yet are

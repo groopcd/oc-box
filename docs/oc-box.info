@@ -2575,6 +2575,12 @@ So read the plan, findings and check output you care about before you
 quit OpenCode.  The changes are kept, but those details end with the
 coordinator.
 
+If it ends while the ‘/factory’ menu waits for you to read or type, as
+one from before an upgrade can, what you choose next starts a new one.
+A clear, remove or discard you confirmed is still carried out.  Any
+other change is not sent; the menu says so, and you check the run and
+try again.
+
 If the window closed without a normal quit, a coordinator that still
 holds runs serves only the orchestrator.  In a new window the review and
 implementation workflows, ‘factory serve’ and ‘factory bridge’ are
@@ -7734,20 +7740,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7090
 Node: Commands13267
-Node: Options245251
-Node: Lifecycle and persistence347440
-Node: Distribution images350094
-Node: Sessions and recovery355753
-Node: Devices and host permissions362723
-Node: Resource reports365080
-Node: Configuration and environment367442
-Node: Files381225
-Node: Exit status392223
-Node: Examples393631
-Node: Troubleshooting395799
-Node: Installation and manuals408470
-Node: Authors and license419261
-Node: See also419868
+Node: Options245547
+Node: Lifecycle and persistence347736
+Node: Distribution images350390
+Node: Sessions and recovery356049
+Node: Devices and host permissions363019
+Node: Resource reports365376
+Node: Configuration and environment367738
+Node: Files381521
+Node: Exit status392519
+Node: Examples393927
+Node: Troubleshooting396095
+Node: Installation and manuals408766
+Node: Authors and license419557
+Node: See also420164
 
 End Tag Table
 

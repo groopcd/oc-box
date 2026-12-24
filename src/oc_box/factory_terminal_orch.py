@@ -64,6 +64,9 @@ _PERMISSIONS = {"ask": "ask each time", "auto": "auto (network still asks)"}
 # A read refused while saved results load is asked again this often, half a second
 # apart.
 _LOAD_TRIES = 20
+# Changes that only remove the runs they name, each checked again by whichever
+# coordinator gets it.
+_REMOVALS = ("orch_clear", "orch_delete", "orch_discard")
 _DECISIONS = {
     "pending": "pending",
     "approve": "approves",
@@ -276,6 +279,7 @@ class _Menu:
         self.pick_models, self.size, self.clear = pick_models, size, clear
         self.notes = []  # outcomes for the top of the next screen
         self.goal = ""  # kept for another try within this menu only
+        self.idle = False  # reading for the screen itself, not for a choice
 
     def fitted(self, text):
         """Escaped and wrapped, so untrusted text cannot pose as a menu row."""
@@ -312,10 +316,13 @@ class _Menu:
 
         def idle():
             nonlocal drawn, state
+            self.idle = True
             try:
                 text, prompt, latest = screen()
             except factory_client.FactoryError:
                 return  # the screen stays; the next choice says what is wrong
+            finally:
+                self.idle = False
             state = latest
             if (self.size(), text, prompt) != drawn:
                 drawn = (self.size(), text, prompt)
@@ -334,6 +341,12 @@ class _Menu:
                     self.data["id"], action, payload, state_root=self.box.state_root()
                 )
             except factory_client.FactoryError as error:
+                # A coordinator whose window has closed, as after an upgrade,
+                # exits a minute after it was last asked, which reading a screen
+                # or typing can outlast.
+                if error.code == "unavailable" and attempt == 1 and not self.idle:
+                    factory_orch_daemon.ensure(self.box, self.path, self.data)
+                    continue
                 # Refused before anything was read: ask again shortly.
                 if error.code != "results-loading" or attempt == _LOAD_TRIES:
                     raise
@@ -344,6 +357,15 @@ class _Menu:
         if not self.checked():
             raise factory_client.FactoryError("unavailable")
         factory_orch_daemon.ensure(self.box, self.path, self.data)
+        try:
+            current = self.read("orch_snapshot")["generation"]
+        except factory_client.FactoryError:
+            raise factory_client.FactoryError("unavailable") from None  # not sent
+        if current != generation:
+            # The coordinator that was on screen has exited, so this went to none.
+            if action not in _REMOVALS:
+                raise factory_client.FactoryError("orch-restarted")
+            generation = current
         return factory_client.orch(
             self.data["id"],
             action,

@@ -887,6 +887,8 @@ Once its window is closed, when no run is unfinished any more and no command or 
 
 So read the plan, findings and check output you care about before you quit OpenCode. The changes are kept, but those details end with the coordinator.
 
+If it ends while the @code{/factory} menu waits for you to read or type, as one from before an upgrade can, what you choose next starts a new one. A clear, remove or discard you confirmed is still carried out. Any other change is not sent; the menu says so, and you check the run and try again.
+
 If the window closed without a normal quit, a coordinator that still holds runs serves only the orchestrator. In a new window the review and implementation workflows, @code{factory serve} and @code{factory bridge} are unavailable until it ends. @code{oc-box factory status} says so, lists the runs it holds and how to finish them, and starts nothing: recover any unfinished apply, apply or discard each ready run, let the others finish or end one with @code{stop-run}, or end everything with @code{oc-box stop}.
 
 Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, apply or discard the waiting runs and run @code{oc-box factory shutdown}, or run @code{oc-box stop}.
