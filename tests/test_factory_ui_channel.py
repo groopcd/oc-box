@@ -500,6 +500,8 @@ class RelayTests(unittest.TestCase):
         def stop():
             if process.poll() is None:
                 process.kill()
+            if process.stdin.closed:  # Python 3.10 would flush it again
+                process.stdin = None
             process.communicate()
 
         self.addCleanup(stop)
