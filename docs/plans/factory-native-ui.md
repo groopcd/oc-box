@@ -181,8 +181,8 @@ does not exist, and reaching it through `/proc/1/root` is refused.
   giving a sandboxed agent network access for the rest of a run (decision 1).
 - Message, stop, pause and discard runs, losing paid, unapplied work.
 - **Remove finished runs from the list, hiding what it did there**, including a
-  run it started itself. Each `orch_clear`, even one that removes nothing, also
-  has the host start an engine to tidy up (at most once a second).
+  run it started itself. An `orch_clear` that removes nothing can have the host
+  start a tidying engine only once per coordinator.
 - Ask the host to show its apply confirmation at a moment you did not choose.
   It cannot confirm it.
 - Disable the channel for this window, or **lie to you**: change the plugin's

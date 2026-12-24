@@ -2411,10 +2411,10 @@ stopped run from the list, and ‘clear-finished --confirm’ removes all of
 those at once.  Without ‘--confirm’ they only say what would go.  A run
 that is unfinished, waits to be applied or still needs recovery is never
 removed: discard a waiting one first.  Neither command changes your
-checkout.  When it removes a run, ‘clear-finished’ also removes the
-program folders that earlier releases left in the workspace home (and
-under ‘/root’, where ‘v2.1.338.dev0’ kept them), where no process can
-still be using them.
+checkout.  ‘clear-finished’ also removes the program folders that
+earlier releases left in the workspace home (and under ‘/root’, where
+‘v2.1.338.dev0’ kept them), where no process can still be using them.
+With no finished run to remove, a running coordinator does that once.
 
 A builder that fails, reaches a limit, or reports a blocker without
 changing anything fails the whole run.  A plan or review that cannot be
@@ -7735,20 +7735,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7090
 Node: Commands13267
-Node: Options245274
-Node: Lifecycle and persistence347463
-Node: Distribution images350117
-Node: Sessions and recovery355776
-Node: Devices and host permissions362746
-Node: Resource reports365103
-Node: Configuration and environment367465
-Node: Files381248
-Node: Exit status392246
-Node: Examples393654
-Node: Troubleshooting395822
-Node: Installation and manuals408493
-Node: Authors and license419284
-Node: See also419891
+Node: Options245321
+Node: Lifecycle and persistence347510
+Node: Distribution images350164
+Node: Sessions and recovery355823
+Node: Devices and host permissions362793
+Node: Resource reports365150
+Node: Configuration and environment367512
+Node: Files381295
+Node: Exit status392293
+Node: Examples393701
+Node: Troubleshooting395869
+Node: Installation and manuals408540
+Node: Authors and license419331
+Node: See also419938
 
 End Tag Table
 

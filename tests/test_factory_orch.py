@@ -1313,14 +1313,32 @@ class RemovingRunsTests(OrchestratorCase):
         self.start_coordinator()
         self.assertEqual(self.listed(), {ready, doubtful, unnamed})
 
-    def test_clearing_with_nothing_to_remove_starts_no_engine(self):
+    def test_clearing_with_nothing_to_remove_prunes_old_programs_once(self):
         ready = self.ready()
+        output = self.command("clear-finished", confirm=True)
+        self.assertIn("No finished run to remove.", output)
+        self.assertIn("Removed 0 finished runs.", output)
+        self.until(lambda: self.engines.called("prune"))
         writers = len(self.orchestrator._writers)
         for named in ([], ["F-" + "0" * 16], [ready]):
             reply = self.call("orch_clear", run_ids=named)
             self.assertEqual(reply, {"ok": True, "removed": 0})
         self.assertEqual(len(self.orchestrator._writers), writers)
-        self.assertEqual(self.engines.called("prune"), [])
+        self.assertEqual(len(self.engines.called("prune")), 1)
+        self.shut_down()
+        self.start_coordinator()  # another one, which may once more
+        self.call("orch_clear", run_ids=[])
+        self.until(lambda: len(self.engines.called("prune")) == 2)
+
+    def test_after_a_clear_that_removed_runs_an_empty_one_starts_nothing(self):
+        self.call("orch_clear", run_ids=[self.discarded()])
+        self.until(lambda: self.engines.called("prune"))
+        writers = len(self.orchestrator._writers)
+        self.call("orch_clear", run_ids=[])
+        self.assertEqual(len(self.orchestrator._writers), writers)
+        # A run removed later prunes again, as before.
+        self.call("orch_clear", run_ids=[self.discarded()])
+        self.until(lambda: len(self.engines.called("prune")) == 2)
 
     def held_removals(self, outcome=True):
         """Removals that hang, as with an engine the container has stopped."""

@@ -396,6 +396,7 @@ class Orchestrator:
         self._catalog_loading = False
         self._drivers, self._writers, self._closers = [], [], []
         self._removals = threading.BoundedSemaphore(_REMOVALS)
+        self._pruned = False  # old program folders were asked to go
         self._links = set()
         self._noted = collections.deque()  # (when, step and cause) journalled
         self._noting = threading.Lock()
@@ -2011,11 +2012,14 @@ class Orchestrator:
 
     def _orch_clear(self, run_ids):
         """Remove those of ``run_ids`` that are still removable, and then the old
-        engine program folders. With none to remove, no engine starts."""
+        engine program folders. With none to remove, those folders are pruned
+        only if this coordinator has not tried yet: each try starts an engine."""
         with self.lock:
             runs = [self.runs.get(run_id) for run_id in run_ids]
             runs = [run for run in runs if run is not None and _removable(run)]
-            self._forget(runs, programs=True)
+            programs = bool(runs) or not self._pruned
+            self._pruned = True
+            self._forget(runs, programs=programs)
         return {"ok": True, "removed": len(runs)}
 
     def _forget(self, runs, *, programs=False):
@@ -2025,7 +2029,7 @@ class Orchestrator:
         if self.broken:
             raise FactoryError("storage")
         # Every one, as only an engine knows what an earlier release still keeps.
-        if runs:
+        if runs or programs:
             self._writer(self._tidy, runs, programs)
 
     def _tidy(self, runs, programs):
