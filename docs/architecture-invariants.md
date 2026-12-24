@@ -379,7 +379,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     hostile: one bounded request at a time, the next only after the last reply
     is written; anything but the exact envelope closes the channel for good.
   - Offer only actions listed in the gateway, never paths or commands.
-    `orch_recover` and `orch_shutdown` stay out. The host sets `base` and
+    `orch_recover` and `orch_shutdown` stay out. `orch_delete` and
+    `orch_clear` are offered by decision; the coordinator alone keeps
+    unfinished, waiting and recoverable runs. The host sets `base` and
     `source`. Replies carry data or a fixed code, never error text.
   - The host listens on nothing and gives the relay no credential. A channel
     that cannot start never stops a launch.

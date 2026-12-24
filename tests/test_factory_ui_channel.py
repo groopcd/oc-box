@@ -24,8 +24,10 @@ from oc_box import oc_box as box
 from oc_box import workspace_service
 
 try:
+    import test_factory_orch as coordinator_tests
     from fake_orchestrator import FakeOrchestrator, WORKSPACE
 except ImportError:
+    from tests import test_factory_orch as coordinator_tests
     from tests.fake_orchestrator import FakeOrchestrator, WORKSPACE
 
 
@@ -64,6 +66,8 @@ PAYLOADS = {
     "orch_pause": {"run_id": RUN},
     "orch_resume": {"run_id": RUN},
     "orch_discard": {"run_id": RUN},
+    "orch_delete": {"run_id": RUN},
+    "orch_clear": {"run_ids": [RUN]},
 }
 
 
@@ -255,6 +259,22 @@ class ActionTests(_GatewayCase):
             "a message too long": written("orch_message", text="x" * 2001),
             "an unknown agent": written("orch_stop_agent", agent_id="root"),
             "a negative offset": line("orch_diff", {"run_id": RUN, "offset": -1}),
+            "a path to delete": written("orch_delete", run_id="/etc/passwd"),
+            "a delete of a list": written("orch_delete", run_id=[RUN]),
+            "a forced delete": written("orch_delete", force=True),
+            "a clear of everything": written("orch_clear", all=True),
+            "a clear of one text": written("orch_clear", run_ids=RUN),
+            "a clear of nested lists": written("orch_clear", run_ids=[[RUN]]),
+            "a clear of objects": written("orch_clear", run_ids=[{"run_id": RUN}]),
+            "a clear of numbers": written("orch_clear", run_ids=[1]),
+            "a clear of a path": written("orch_clear", run_ids=[RUN, "../x"]),
+            "a clear of nothing named": written("orch_clear", run_ids=None),
+            "a clear naming one run twice": written("orch_clear", run_ids=[RUN, RUN]),
+            "a clear of too many runs": written(
+                "orch_clear", run_ids=[f"F-{n:016x}" for n in range(13)]
+            ),
+            "a delete without a generation": line("orch_delete"),
+            "a clear without a generation": line("orch_clear"),
             "a missing field": line("orch_approve", {"run_id": RUN}, GENERATION),
             "a write without a generation": line("orch_stop"),
         }.items():
@@ -317,6 +337,8 @@ class LimitTests(_GatewayCase):
         for request, allowed, per_second in (
             (line(), 40, 20),
             (written("orch_stop"), 5, 1),
+            (written("orch_delete"), 5, 1),
+            (written("orch_clear"), 5, 1),
             (line("start", {}), 2, 0.1),
         ):
             with self.subTest(request=request[:60]):
@@ -714,6 +736,51 @@ class EndToEndTests(unittest.TestCase):
                 wait_for(lambda: channel.closed and not path.exists())
             finally:
                 channel.close()
+
+
+class RemovalTests(coordinator_tests.OrchestratorCase):
+    """Delete and clear through the gateway into the real coordinator, which is
+    what keeps an unfinished, waiting or recoverable run."""
+
+    ready = coordinator_tests.RemovingRunsTests.ready
+    apply_run = coordinator_tests.RemovingRunsTests.apply_run
+    discarded = coordinator_tests.RemovingRunsTests.discarded
+    listed = coordinator_tests.RemovingRunsTests.listed
+
+    def ask(self, action, payload, generation=None):
+        gateway = gateway_module.Gateway(
+            coordinator_tests.WORKSPACE,
+            state_root=self.root / "state",
+            ready=lambda: True,
+            start=Mock(),
+        )
+        request = line(action, payload, generation or self.book.generation)
+        return json.loads(gateway.answer(request))
+
+    def test_only_finished_runs_can_be_removed_from_the_channel(self):
+        ready = self.ready()
+        recoverable = self.apply_run(self.ready(), "uncertain", "uncertain")
+        applied = self.apply_run(self.ready(), "applied")
+        failed = self.apply_run(self.ready(), "failed")
+        discarded = self.discarded()
+        planned = self.start(approval="ask")
+        self.in_state(planned, "awaiting_plan")
+        working = self.building()
+        self.assertTrue(self.view(recoverable)["recoverable"])
+        kept = {ready, recoverable, planned, working}
+        for run_id in kept:
+            reply = self.ask("orch_delete", {"run_id": run_id})
+            self.assertEqual(reply["error"], "not-removable", run_id)
+        self.assertEqual(self.listed(), kept | {applied, failed, discarded})
+        stale = self.ask("orch_delete", {"run_id": applied}, "0" * 32)
+        self.assertFalse(stale["ok"])
+        self.assertIn(applied, self.listed())
+
+        self.assertTrue(self.ask("orch_delete", {"run_id": applied})["ok"])
+        named = sorted(kept | {failed, discarded})
+        cleared = self.ask("orch_clear", {"run_ids": named})
+        self.assertEqual(cleared["data"], {"ok": True, "removed": 2})
+        self.assertEqual(self.listed(), kept)
 
 
 class RealOwnerTests(unittest.TestCase):

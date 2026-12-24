@@ -124,6 +124,7 @@ One request per connection, one JSON line each way:
 | --- | --- |
 | `orch_snapshot`, `orch_run`, `orch_models`, `orch_diff`, `orch_output`, `orch_transcript` | Read |
 | `orch_start`, `orch_approve`, `orch_answer`, `orch_message`, `orch_stop_agent`, `orch_stop`, `orch_pause`, `orch_resume`, `orch_discard` | Change; need `generation` |
+| `orch_delete`, `orch_clear` | Change; need `generation`. Remove **finished** runs from the list: the coordinator keeps unfinished, waiting and recoverable ones |
 | `start` | Start the coordinator; takes nothing |
 | `apply` `{run_id, head}` | Ask the host to show its confirmation. Refused (`confirm-unavailable`) until phase 5 |
 
@@ -179,6 +180,9 @@ does not exist, and reaching it through `/proc/1/root` is refused.
 - **Approve plans and answer permission and network questions**, including
   giving a sandboxed agent network access for the rest of a run (decision 1).
 - Message, stop, pause and discard runs, losing paid, unapplied work.
+- **Remove finished runs from the list, hiding what it did there**, including a
+  run it started itself. Each `orch_clear`, even one that removes nothing, also
+  has the host start an engine to tidy up (at most once a second).
 - Ask the host to show its apply confirmation at a moment you did not choose.
   It cannot confirm it.
 - Disable the channel for this window, or **lie to you**: change the plugin's
@@ -231,7 +235,7 @@ Effort is size of new code.
 | --- | --- | --- | --- | --- |
 | 2 Channel (**built, host run pending**) | A request reaches the coordinator and returns | `factory_ui_gateway.py`, `factory_ui_channel.py`, `factory_ui_relay.py`; hooks in `workspace_service.py`, `oc_box.py` | M | Hostile-input tests; live round trip. **Not met:** the same from a host through real `podman exec` failed once, cause unknown |
 | 3 Read screens | Run list, run, transcript, plan, diff, models on real data | new `factory_tui.tsx`, `factory_tui_rules.mjs`; `ui_state.py` packaging, `ui_state_tui.js` | M, ~700 | Node tests; captures on 2.6.6 and 2.6.7 |
-| 4 Actions | New goal with a model **per role**, agent count, plan-first or start at once; approve, answer, message, stop, pause, discard | as above | M, ~450 | Every screen rule has a test; a full run driven from the TUI with fake models |
+| 4 Actions | New goal with a model **per role**, agent count, plan-first or start at once; approve, answer, message, stop, pause, discard, delete and clear finished | as above | M, ~450 | Every screen rule has a test; a full run driven from the TUI with fake models |
 | 5 Apply | Host confirmation (decision 2) | new host module from the line menu's paging and apply code; hook in `terminal_ui.py` | S–M, ~250 | PTY tests: typed-ahead, pasted, forged and repeated requests apply nothing |
 | 6 Release and removal | Audit, host checks, docs, channel on by default, line menu removed | `docs/cli.md`, invariants, tests | M | Security audit; rootless Podman acceptance in a VM; you decide to merge |
 
