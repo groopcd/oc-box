@@ -975,6 +975,8 @@ HISTORY_SOURCE_ERRORS = frozenset(
         "database-unsafe",
         "database-invalid",
         "database-schema",
+        "copy-space",
+        "copy-failed",
         "schedule-schema",
         "schedule-present",
         "system-config",
@@ -1797,6 +1799,17 @@ def _valid_project(value):
     )
 
 
+@contextlib.contextmanager
+def _unopenable_copy(category, published):
+    """A copy that native cannot open either reports why the original was refused."""
+    try:
+        yield
+    except HistorySourceError:
+        if category and not published:
+            raise HistorySourceError(category) from None
+        raise
+
+
 def history_source_lease(binary, *, purge_read=False):
     """Container-only optional quiet source; never a recovery Reader or owner.
 
@@ -1888,6 +1901,15 @@ def history_source_lease(binary, *, purge_read=False):
     database_options = {}
     if inspect_scope:
         _purge_home_scope(settings["home"], startup_deadline, **scope_options)
+
+    def refused(category):
+        # Plain sync reads a copy of a store that may not have a server started
+        # on it. The sealed purge read only ever accepts the original.
+        if not exact or purge_read:
+            raise HistorySourceError(category) from None
+        return category
+
+    copied = None
     if exact:
         # A stale or active native registration is not permission to start a
         # second service on the source. Never discover it or read credentials.
@@ -1910,12 +1932,24 @@ def history_source_lease(binary, *, purge_read=False):
             if purge_read:
                 database_options["purge_inventory"] = capture_inventory
         except guards["Refusal"] as error:
-            raise HistorySourceError(error.category) from None
+            copied = refused(error.category)
         except OSError:
-            raise HistorySourceError("database-unsafe") from None
-    fallback = history_source_database(
-        guards, database, deadline=startup_deadline, preflight=exact, **database_options
-    )
+            copied = refused("database-unsafe")
+
+    def inspect(deadline, **options):
+        # A copy has had its pending work removed; the original is not reread.
+        if copied:
+            return None
+        return history_source_database(
+            guards, database, deadline=deadline, **options, **database_options
+        )
+
+    try:
+        fallback = inspect(startup_deadline, preflight=exact)
+    except HistorySourceError as error:
+        fallback, copied = None, refused(error.category)
+    if exact and not purge_read and fallback not in (None, "database-missing"):
+        fallback, copied = None, fallback
     if inspect_scope and fallback == "database-missing":
         raise FixedError(PURGE_HOME_SCOPE)
     if fallback and not exact:
@@ -1936,6 +1970,16 @@ def history_source_lease(binary, *, purge_read=False):
             probe_data,
         ),
     ):
+        if copied:
+            try:
+                env["XDG_DATA_HOME"] = str(
+                    guards["copy_history_source"](
+                        settings["home"], root, time.monotonic() + 90
+                    )
+                )
+            except guards["Refusal"] as error:
+                raise HistorySourceError(error.category) from None
+            startup_deadline = time.monotonic() + 45
         os.chdir(root)
         os.environ.clear()
         os.environ.update(env)
@@ -1973,13 +2017,7 @@ def history_source_lease(binary, *, purge_read=False):
                     raise HistorySourceError("identity")
             except OSError:
                 raise HistorySourceError("identity") from None
-            revalidated = history_source_database(
-                guards,
-                database,
-                deadline=startup_deadline,
-                preflight=True,
-                **database_options,
-            )
+            revalidated = inspect(startup_deadline, preflight=True)
             if revalidated != fallback:
                 raise HistorySourceError("activity")
             if fallback:
@@ -1987,15 +2025,18 @@ def history_source_lease(binary, *, purge_read=False):
                     raise HistorySourceError(fallback)
                 write_control_record(descriptor, {"fallback": fallback})
                 return
-        exit_info = {}
+        exit_info, published = {}, []
         _deadline_timeout(startup_deadline)
         recheck_binary()
-        with server(
-            binary,
-            exit_info=exit_info,
-            startup_deadline=startup_deadline,
-            **({"exact_history_source": True} if exact else {}),
-        ) as request:
+        with (
+            _unopenable_copy(copied, published),
+            server(
+                binary,
+                exit_info=exit_info,
+                startup_deadline=startup_deadline,
+                **({"exact_history_source": True} if exact else {}),
+            ) as request,
+        ):
             if exact:
                 _history_source_24_identity(
                     request, release, binary, executable, startup_deadline
@@ -2005,9 +2046,7 @@ def history_source_lease(binary, *, purge_read=False):
             )
             # Check once more before publishing; startup must not introduce
             # durable work. A post-start refusal is fatal, never a fallback.
-            if history_source_database(
-                guards, database, deadline=startup_deadline, **database_options
-            ):
+            if inspect(startup_deadline):
                 raise HistorySourceError("activity")
             _deadline_timeout(startup_deadline)
             if purge_read:
@@ -2031,7 +2070,14 @@ def history_source_lease(binary, *, purge_read=False):
                     )
                 )
             else:
-                write_control_record(descriptor, {"endpoint": request.endpoint})
+                write_control_record(
+                    descriptor,
+                    {
+                        "endpoint": request.endpoint,
+                        **({"copied": copied} if copied else {}),
+                    },
+                )
+                published.append(True)
                 lease_deadline = time.monotonic() + 600
                 while request.alive():
                     if time.monotonic() >= lease_deadline:
@@ -2055,16 +2101,12 @@ def history_source_lease(binary, *, purge_read=False):
             history_source_quiet(
                 request, deadline=final_deadline, **({"exact": True} if exact else {})
             )
-            if history_source_database(
-                guards, database, deadline=final_deadline, **database_options
-            ):
+            if inspect(final_deadline):
                 raise HistorySourceError("activity")
         if exit_info != {"code": 0, "forced": False}:
             raise HistorySourceError("cleanup-failed")
         if exact:
-            history_source_database(
-                guards, database, deadline=final_deadline, **database_options
-            )
+            inspect(final_deadline)
         if inspect_scope:
             _purge_home_scope(settings["home"], time.monotonic() + 15, **scope_options)
         if purge_read:

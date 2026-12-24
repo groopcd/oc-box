@@ -3250,6 +3250,8 @@ sys.exit(int(status))
             ({"fallback": "queued-work"}, "", 2, "cleanup-failed"),
             ({"fallback": "schedule-present"}, "", 0, "startup-response"),
             ({"fallback": "push-state"}, "", 0, "startup-response"),
+            ({"endpoint": ENDPOINT, "copied": "queue-metadata"}, "", 0, None),
+            ({"endpoint": ENDPOINT, "copied": "private"}, "", 0, "startup-response"),
         ):
             with self.subTest(expected=expected):
                 command = self.box.ContainerCommand(
@@ -4148,6 +4150,84 @@ class RemoteTests(unittest.TestCase):
                 native.assert_not_called()
 
 
+class CopiedSourceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name) / "home"
+        self.root = Path(temporary.name) / "root"
+        self.data = self.home / ".local/share/opencode"
+        self.data.mkdir(parents=True)
+        self.root.mkdir()
+        self.database = self.data / "oc-box-v2.db"
+        rows = (
+            "CREATE TABLE session_v2 (id TEXT, time_suspended INTEGER,"
+            " time_compacting INTEGER, time_busy INTEGER, resume_attempts INTEGER);"
+            "INSERT INTO session_v2 VALUES ('ses_a',1,2,3,4);"
+            "CREATE TABLE session_message (id TEXT);"
+            "INSERT INTO session_message VALUES ('msg_kept');"
+            "CREATE TABLE kv (key TEXT);"
+            "INSERT INTO kv VALUES ('video:queued'),('video-leader'),('push:device:x'),"
+            "('workspace.idle:x'),('job.background/x'),('kept:setting');"
+        )
+        for table in history_reader._COPY_CLEARED_TABLES:
+            rows += f"CREATE TABLE {table} (id TEXT); INSERT INTO {table} VALUES ('x');"
+        with contextlib.closing(sqlite3.connect(self.database)) as store:
+            store.executescript(rows)
+
+    def copy(self, deadline=None):
+        return history_reader.copy_history_source(
+            str(self.home), self.root, deadline or time.monotonic() + 30
+        )
+
+    def rows(self, database, query):
+        with contextlib.closing(sqlite3.connect(database)) as store:
+            return [row for row in store.execute(query)]
+
+    def test_copy_keeps_history_and_drops_anything_a_server_would_act_on(self):
+        blobs = self.data / "blobs"
+        blobs.mkdir()
+        (blobs / "blob_old").write_bytes(b"attachment")
+        os.utime(blobs / "blob_old", (1, 1))
+        before = hashlib.sha256(self.database.read_bytes()).hexdigest()
+
+        data_home = self.copy()
+
+        copy = data_home / "opencode/oc-box-v2.db"
+        for table in history_reader._COPY_CLEARED_TABLES:
+            self.assertEqual(self.rows(copy, f"SELECT * FROM {table}"), [], table)
+        self.assertEqual(self.rows(copy, "SELECT key FROM kv"), [("kept:setting",)])
+        self.assertEqual(
+            self.rows(copy, "SELECT * FROM session_v2"),
+            [("ses_a", None, None, None, 0)],
+        )
+        self.assertEqual(
+            self.rows(copy, "SELECT id FROM session_message"), [("msg_kept",)]
+        )
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        copied = data_home / "opencode/blobs/blob_old"
+        self.assertEqual(copied.read_bytes(), b"attachment")
+        self.assertGreater(copied.stat().st_mtime, 1)
+        self.assertEqual(
+            hashlib.sha256(self.database.read_bytes()).hexdigest(), before
+        )
+
+    def test_copy_refuses_without_space_time_or_a_readable_store(self):
+        full = SimpleNamespace(free=0)
+        with (
+            patch.object(history_reader.shutil, "disk_usage", return_value=full),
+            self.assertRaisesRegex(history_reader.Refusal, "copy-space"),
+        ):
+            self.copy()
+        self.root = self.root / "late"
+        with self.assertRaisesRegex(history_reader.Refusal, "deadline"):
+            self.copy(deadline=time.monotonic() - 1)
+        self.database.write_bytes(b"not a database" * 200)
+        self.root = self.root / "damaged"
+        with self.assertRaisesRegex(history_reader.Refusal, "database-invalid"):
+            self.copy()
+
+
 class GuardedPurgeSourceTests(unittest.TestCase):
     def test_a_plain_history_read_admits_the_workspace_config_project(self):
         source = tempfile.TemporaryDirectory()
@@ -4162,9 +4242,12 @@ class GuardedPurgeSourceTests(unittest.TestCase):
         }
         seen = []
 
+        class Stop(Exception):
+            pass
+
         def guard(*args, **kwargs):
             seen.append((kwargs.get("project"), kwargs.get("config_project")))
-            raise bridge.HistorySourceError("system-config")
+            raise Stop
 
         def guards(code, namespace):
             namespace.update(
@@ -4186,7 +4269,7 @@ class GuardedPurgeSourceTests(unittest.TestCase):
             patch.object(bridge.signal, "signal"),
             patch.object(bridge.signal, "setitimer"),
         ):
-            with self.assertRaisesRegex(bridge.HistorySourceError, "^system-config$"):
+            with self.assertRaises(Stop):
                 bridge.history_source_lease(binary)
         self.assertEqual(
             seen, [("/synthetic/project", DATA["home"] + "/.config/opencode")]
