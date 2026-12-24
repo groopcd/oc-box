@@ -715,6 +715,7 @@ class LiveExportWorker:
         directory=_UNSET,
         timeout=None,
         if_unchanged_disk_state=None,
+        idle=False,
     ):
         """Send one framed action and return a ``CompletedProcess``-compatible result.
 
@@ -756,7 +757,9 @@ class LiveExportWorker:
                 or _SHA256_HEX_RE.fullmatch(if_unchanged_disk_state) is None
             ):
                 raise LiveWorkerError("binding")
-        if type(wire) is not bool:
+        if type(wire) is not bool or type(idle) is not bool:
+            raise LiveWorkerError("binding")
+        if idle and action not in ("export", "export-wire"):
             raise LiveWorkerError("binding")
 
         eff_timeout = self._action_timeout if timeout is None else float(timeout)
@@ -784,6 +787,8 @@ class LiveExportWorker:
             packet["wire"] = True
         if if_not_match is not None:
             packet["if_not_match"] = if_not_match
+        if idle:
+            packet["idle"] = True
         if directory is not _UNSET:
             packet["directory"] = directory
         if if_unchanged_disk_state is not None:

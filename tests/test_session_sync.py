@@ -1753,6 +1753,67 @@ class SessionSyncTests(unittest.TestCase):
             v2.checked_export(bad, "ses_root")
         self.assertEqual(str(raised.exception), v2.ACTIVITY)
 
+    def test_idle_source_omits_and_counts_every_unsettled_entry(self):
+        done = self.user("msg_done")
+        tail = self.stale("msg_tail")
+        shell = {"id": "msg_shell", "type": "shell", "status": "running"}
+        compaction = {"id": "msg_compact", "type": "compaction", "status": "running"}
+        for name, messages, omitted in (
+            ("unfinished tail", [done, tail], 1),
+            ("only unfinished", [tail], 1),
+            ("running shell", [done, shell], 1),
+            ("running compaction", [done, compaction], 1),
+            ("all of them", [shell, done, compaction, tail], 3),
+        ):
+            with self.subTest(name=name):
+                kept = [message for message in messages if message is done]
+                request, calls = self.export_requests(messages, kept)
+                exported = v2.checked_export(request, "ses_root", idle=True)
+                self.assertEqual(exported["messages"], kept)
+                self.assertEqual(exported[v2.INTERRUPTED], {"assistant": omitted})
+                self.assertEqual(calls[-1], "/api/session/active")
+        # Work this source itself resumed, or a disagreeing export, still refuses.
+        request, _ = self.export_requests([done, tail], [done], {"ses_root": {}})
+        with self.assertRaises(v2.FixedError) as raised:
+            v2.checked_export(request, "ses_root", idle=True)
+        self.assertEqual(str(raised.exception), v2.UNSETTLED)
+        request, _ = self.export_requests([done, tail], [done, tail])
+        with self.assertRaises(v2.FixedError) as raised:
+            v2.checked_export(request, "ses_root", idle=True)
+        self.assertEqual(str(raised.exception), v2.CHANGED)
+
+    def test_left_running_workspace_is_stopped_before_it_counts_as_idle(self):
+        def state(running, paused=False):
+            return {
+                "State": {
+                    "Running": running,
+                    "Paused": paused,
+                    "Restarting": False,
+                    "Pid": 42 if running else 0,
+                    "Status": "running" if running else "exited",
+                }
+            }
+
+        for name, found, after, stops, idle in (
+            ("missing", None, None, 0, True),
+            ("already stopped", state(False), None, 0, True),
+            ("left running", state(True), state(False), 1, True),
+            ("would not stop", state(True), state(True), 1, False),
+            ("paused", state(False, paused=True), None, 0, False),
+        ):
+            with (
+                self.subTest(name=name),
+                patch.object(box, "inspect_owned", return_value=after),
+                patch.object(box, "stop_container") as stop,
+            ):
+                token = box._IDLE_HISTORY_SOURCE.set(False)
+                try:
+                    box._idle_sync_container({}, found)
+                    self.assertIs(box._IDLE_HISTORY_SOURCE.get(), idle)
+                finally:
+                    box._IDLE_HISTORY_SOURCE.reset(token)
+                self.assertEqual(stop.call_count, stops)
+
     def test_only_whitelisted_constant_messages_can_be_fixed_errors(self):
         import ast
 
@@ -2363,10 +2424,11 @@ class SessionSyncTests(unittest.TestCase):
             "initially-running",
         ):
             with self.subTest(case=case):
-                admitted = case != "initially-running"
-                target = ident if admitted else data["container"]
+                # A workspace left running is stopped first, then pinned the same way.
+                left_running = case == "initially-running"
+                target = ident
                 calls = []
-                original_running = not admitted
+                original_running = left_running
                 preparing = False
                 lost_inspection = False
 
@@ -2389,8 +2451,7 @@ class SessionSyncTests(unittest.TestCase):
                         return self.result([running if original_running else stopped])
                     if action[0] != "start":
                         self.assertTrue(original_running)
-                    if admitted:
-                        self.assertEqual(options["env"], box.maintenance_host_env())
+                    self.assertEqual(options["env"], box.maintenance_host_env())
                     if action[0] == "start":
                         self.assertEqual(action[-1], ident)
                         original_running = True
@@ -2409,20 +2470,19 @@ class SessionSyncTests(unittest.TestCase):
                     self.assertEqual(supplied["container"], target)
                     # A process-local override introduced during preparation
                     # cannot send a bound command to a substitute engine.
-                    if admitted:
-                        with patch.dict(
-                            os.environ,
-                            {
-                                "CONTAINER_HOST": "synthetic-other-engine",
-                                "XDG_RUNTIME_DIR": str(
-                                    self.root / "substitute-runtime"
-                                ),
-                            },
-                        ):
-                            command = box.exec_command(supplied, ["true"])
-                        self.assertNotIn("CONTAINER_HOST", command.environment)
-                        self.assertNotIn("XDG_RUNTIME_DIR", command.environment)
-                        self.assertIn(ident, command)
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "CONTAINER_HOST": "synthetic-other-engine",
+                            "XDG_RUNTIME_DIR": str(
+                                self.root / "substitute-runtime"
+                            ),
+                        },
+                    ):
+                        command = box.exec_command(supplied, ["true"])
+                    self.assertNotIn("CONTAINER_HOST", command.environment)
+                    self.assertNotIn("XDG_RUNTIME_DIR", command.environment)
+                    self.assertIn(ident, command)
                     if case == "preparation-failed":
                         raise box.BoxError("synthetic preparation failed")
 
@@ -2462,19 +2522,15 @@ class SessionSyncTests(unittest.TestCase):
                     sync.assert_not_called()
                 else:
                     expected = {**data, "container": target}
-                    source.assert_called_once_with(
-                        box,
-                        expected,
-                        **({"stopped_source": True} if admitted else {}),
-                    )
+                    source.assert_called_once_with(box, expected, stopped_source=True)
                     sync.assert_called_once_with(self.path, expected, announce=False)
-                if admitted:
-                    self.assertEqual(calls.count(("start", ident)), 1)
-                    self.assertEqual(calls.count(("stop", "--time", "10", ident)), 1)
-                    self.assertFalse(original_running)
-                    ordinary_stop.assert_not_called()
-                else:
-                    ordinary_stop.assert_called_once_with(data)
+                self.assertEqual(calls.count(("start", ident)), 1)
+                self.assertEqual(
+                    calls.count(("stop", "--time", "10", ident)),
+                    2 if left_running else 1,
+                )
+                self.assertFalse(original_running)
+                ordinary_stop.assert_not_called()
 
     def test_persisted_options_refuse_scope_changes_before_backend(self):
         for options in (
