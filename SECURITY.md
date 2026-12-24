@@ -293,6 +293,16 @@ one-use transfer. The result is a private copy, not a share or a write-back.
 Use this feature only with a workspace you trust to honor the click. See the
 [format, mount and lifetime limits](docs/cli.md#experimental-ctrl-click-host-file-opening).
 
+Before each open, oc-box checks that no container can reach the staging folder.
+It reads the mounts Podman reports for every container, and the mount table of
+every container that is not stopped, so a mount redirected across a restart is
+still found. Web Studio's **Open on host** applies the same checks. Workspaces
+created with `--podman-arg` are admitted with a caution unless
+`host_file_open_podman_args` is off. These checks cover mounts only: arguments
+or mounts that grant other access, such as `--privileged`, `--pid=host`, a
+control socket or a desktop settings folder, can still let a program in a
+workspace change what your desktop opens.
+
 ## Opt-in native TUI host clipboard
 
 `--host-clipboard` separately enables a host clipboard reader for this and future
