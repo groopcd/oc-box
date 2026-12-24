@@ -4,6 +4,7 @@ import contextlib
 import hmac
 import os
 import secrets
+import threading
 from time import monotonic
 import unicodedata
 
@@ -53,6 +54,9 @@ class OwnerMenu:
     def __init__(self, box, path, data, owner):
         self.box, self.path, self.data, self.owner = box, path, data, owner
         self._started = False  # by this window; another one keeps its own lifecycle
+        # The channel to the screens inside OpenCode starts from its own thread.
+        self._starting = threading.Lock()
+        self._closed = False
 
     def start(self):
         """Check the owner; nothing runs until the menu needs it."""
@@ -60,6 +64,7 @@ class OwnerMenu:
             raise self.box.BoxError(
                 "Factory requires the ready private workspace owner."
             )
+        self._closed = False
 
     def _ensure(self):
         """Start a coordinator when none answers; this window then releases it.
@@ -67,11 +72,14 @@ class OwnerMenu:
         Only an orchestrator action can tell: an earlier window's coordinator
         refuses the legacy ones while its runs keep it serving.
         """
-        if not factory_orch_daemon.running(
-            self.data["id"], state_root=self.box.state_root()
-        ):
-            factory_orch_daemon.ensure(self.box, self.path, self.data)
-            self._started = True
+        with self._starting:
+            if self._closed:  # a coordinator started now would not be asked to exit
+                raise factory_client.FactoryError("unavailable")
+            if not factory_orch_daemon.running(
+                self.data["id"], state_root=self.box.state_root()
+            ):
+                factory_orch_daemon.ensure(self.box, self.path, self.data)
+                self._started = True
 
     def open(self, session, terminal, *, deadline, cancelled):
         # Opening the menu starts nothing; choosing something in it may.
@@ -88,7 +96,10 @@ class OwnerMenu:
         )
 
     def close(self):
-        started, self._started = self._started, None
+        # Waits for a start in progress, so that coordinator is asked to exit too.
+        with self._starting:
+            self._closed = True
+            started, self._started = self._started, None
         if started is None:
             return  # already closed
         workspace_id, state_root = self.data["id"], self.box.state_root()

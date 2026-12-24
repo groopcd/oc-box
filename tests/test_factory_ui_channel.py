@@ -17,7 +17,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from oc_box import factory_client, factory_ui_channel, factory_ui_relay
+from oc_box import factory_client, factory_orch_daemon, factory_terminal
+from oc_box import factory_ui_channel, factory_ui_relay
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_ui_gateway as gateway_module
 from oc_box import oc_box as box
@@ -838,6 +839,48 @@ class RealOwnerTests(unittest.TestCase):
                 "unavailable",
             )
             self.assertEqual([action for action, _ in fake.calls], ["orch_discard"])
+
+
+class MenuCloseTests(unittest.TestCase):
+    """A coordinator start still running at close, as the channel may ask for."""
+
+    def test_close_waits_for_a_start_and_asks_that_coordinator_to_exit(self):
+        starting, release, asked = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def ensure(*_):
+            starting.set()
+            release.wait(30)
+
+        def orch(workspace_id, action, payload=None, **options):
+            asked.append(action)
+            return {"runs": [], "generation": GENERATION}
+
+        state = SimpleNamespace(state_root=lambda: Path("/fixture"), BoxError=OSError)
+        menu = factory_terminal.OwnerMenu(
+            state, Path("/fixture"), {"id": WORKSPACE}, None
+        )
+        with (
+            patch.object(factory_orch_daemon, "running", return_value=False),
+            patch.object(factory_orch_daemon, "ensure", side_effect=ensure) as ensured,
+            patch.object(factory_client, "orch", orch),
+            patch.object(factory_client, "snapshot", return_value={"runs": []}),
+        ):
+            start = threading.Thread(target=menu._ensure)
+            start.start()
+            self.assertTrue(starting.wait(10))
+            close = threading.Thread(target=menu.close)
+            close.start()
+            time.sleep(0.2)
+            self.assertEqual(asked, [])  # it does not give up on the start
+            release.set()
+            close.join(10)
+            start.join(10)
+            self.assertEqual(asked, ["orch_snapshot", "orch_shutdown"])
+            # Nothing starts one for a window that has closed.
+            with self.assertRaises(factory_client.FactoryError):
+                menu._ensure()
+            ensured.assert_called_once()
 
 
 class OwnerHookTests(unittest.TestCase):
