@@ -358,7 +358,7 @@ def _orchestrator_commands(command, run_command):
     delete.add_argument("--confirm", action="store_true", help="remove it")
     clear = command(
         "clear-finished",
-        "Remove every applied, discarded, failed and stopped run from the list, and old Factory program folders.",
+        "Remove every applied, discarded, failed and stopped run from the list; old Factory program folders go with them.",
     )
     clear.add_argument("--confirm", action="store_true", help="remove them")
     command("shutdown", "Stop the Factory coordinator when no run is unfinished.")
@@ -716,6 +716,7 @@ def _orchestrate(box, client, path, data, args):
             print("  ".join(filter(None, named)))
         if not rows:
             print("No finished run to remove.")
+            return
         if not args.confirm:
             raise box.BoxError(
                 "Add --confirm to remove these runs from the list, and old Factory "
