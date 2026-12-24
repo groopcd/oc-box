@@ -1319,9 +1319,8 @@ command is needed for web access; closing the browser tab alone does not close
 Studio or terminate the owner.
 
 The retired single-origin `/auth/oc-box-sessions` iframe wrapper and `--studio`,
-`--attachments`, and `--workspace-layout` flags have been removed. Browser-side
-Studio UI external acceptance currently covers Brave (`studio-workspace-only-v2-brave`);
-the automated browser tests run in both Chromium and Firefox.
+`--attachments`, and `--workspace-layout` flags have been removed. The automated
+Studio browser tests run in both Chromium and Firefox.
 
 When the OpenCode 2.x UI of `oc-box start`, `reset` or `web` ends while
 conversation turns, background commands or subagents are still running, the

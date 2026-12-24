@@ -31,8 +31,8 @@ media. Leave `run_linkedin` unselected in `publish.yml` and keep
 the user explicitly asks for a post.
 
 Use this skill when pushing maintainer releases, tagging `devel` or `master`,
-running `.github/workflows/publish.yml` or `tools/studio_release.py`, or
-verifying published GitHub/PyPI artifacts. Read
+running `.github/workflows/publish.yml`, or verifying published GitHub/PyPI
+artifacts. Read
 `CONTRIBUTING.md#release-gate-and-publication-checklist` and
 `docs/update-channels.md` alongside this checklist.
 
@@ -119,14 +119,9 @@ verifying published GitHub/PyPI artifacts. Read
   - Run required source, package, native, and distro checks on the exact clean
     candidate. Do not add a merge or evidence commit between validation and
     tagging.
-  - For Studio-marked candidates (`.github/studio-release-policy`), follow the
-    exact-byte approval procedure in
-    `CONTRIBUTING.md#studio-exact-byte-publication` using
-    `tools/studio_release.py` and the `STUDIO_RELEASE_APPROVAL` Actions
-    variable.
 - **Draft-first immutable upload (mandatory):**
   - GitHub Immutable Releases are enabled on `groopcd/oc-box` and required by
-    `tools/studio_release.py` and `.github/workflows/publish.yml`.
+    `.github/workflows/publish.yml`.
   - Always create the GitHub release as a **draft** first.
   - Upload **all** release assets (`wheel`, `sdist`, `SHA256SUMS`,
     `validated-identity.json`, and any other attachments) to the draft before

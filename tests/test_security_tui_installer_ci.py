@@ -935,9 +935,7 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
         status_cond = _job_condition(status_job)
         for route, expected in (
             ("preflight", False),
-            ("hold", False),
             ("legacy", True),
-            ("studio", True),
         ):
             with self.subTest(job="publication_status", route=route):
                 self.assertEqual(
@@ -954,12 +952,9 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
         relay_cond = _job_condition(relay_job)
         for route, status_result, expected in (
             ("preflight", "skipped", True),
-            ("hold", "skipped", True),
             ("legacy", "success", True),
-            ("studio", "success", True),
             ("legacy", "skipped", False),
             ("legacy", "failure", False),
-            ("studio", "skipped", False),
             ("preflight", "failure", False),
         ):
             with self.subTest(job="candidate", route=route, status=status_result):
@@ -980,7 +975,7 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
 
         # Downstream validation jobs must explicitly override GitHub Actions'
         # implicit transitive success() check (publication_status is skipped on
-        # preflight) while still failing closed on candidate failure/hold/published.
+        # preflight) while still failing closed on candidate failure/published.
         for job_name in ("source", "distros", "codeql", "build"):
             cond = _job_condition(_job_block(publish_text, job_name))
             self.assertIn("always()", cond)
@@ -989,7 +984,6 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
             for cand_res, route, already, expected in (
                 ("success", "preflight", "", True),
                 ("success", "legacy", "false", True),
-                ("success", "hold", "", False),
                 ("success", "legacy", "true", False),
                 ("failure", "preflight", "", False),
                 ("skipped", "preflight", "", False),
