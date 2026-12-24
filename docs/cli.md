@@ -2329,8 +2329,9 @@ let the others finish or end one with `stop-run`, or end everything with
 `oc-box stop`.
 
 Upgrading does not restart a running coordinator, which keeps running the old
-code until it ends. Before relying on the new version, apply or discard the
-waiting runs and run `oc-box factory shutdown`, or run `oc-box stop`.
+code until it ends. Before relying on the new version, run `oc-box stop`: it
+interrupts working runs, and runs waiting to be applied carry over. With no run
+unfinished, `oc-box factory shutdown` is enough.
 
 Once the coordinator has ended, `runs` lists the saved runs, by ID, without
 starting anything. With the workspace open, `show RUN_ID` starts a coordinator

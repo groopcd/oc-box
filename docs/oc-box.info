@@ -2590,9 +2590,10 @@ unfinished apply, apply or discard each ready run, let the others finish
 or end one with ‘stop-run’, or end everything with ‘oc-box stop’.
 
 Upgrading does not restart a running coordinator, which keeps running
-the old code until it ends.  Before relying on the new version, apply or
-discard the waiting runs and run ‘oc-box factory shutdown’, or run
-‘oc-box stop’.
+the old code until it ends.  Before relying on the new version, run
+‘oc-box stop’: it interrupts working runs, and runs waiting to be
+applied carry over.  With no run unfinished, ‘oc-box factory shutdown’
+is enough.
 
 Once the coordinator has ended, ‘runs’ lists the saved runs, by ID,
 without starting anything.  With the workspace open, ‘show RUN_ID’
@@ -7740,20 +7741,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7090
 Node: Commands13267
-Node: Options245547
-Node: Lifecycle and persistence347736
-Node: Distribution images350390
-Node: Sessions and recovery356049
-Node: Devices and host permissions363019
-Node: Resource reports365376
-Node: Configuration and environment367738
-Node: Files381521
-Node: Exit status392519
-Node: Examples393927
-Node: Troubleshooting396095
-Node: Installation and manuals408766
-Node: Authors and license419557
-Node: See also420164
+Node: Options245608
+Node: Lifecycle and persistence347797
+Node: Distribution images350451
+Node: Sessions and recovery356110
+Node: Devices and host permissions363080
+Node: Resource reports365437
+Node: Configuration and environment367799
+Node: Files381582
+Node: Exit status392580
+Node: Examples393988
+Node: Troubleshooting396156
+Node: Installation and manuals408827
+Node: Authors and license419618
+Node: See also420225
 
 End Tag Table
 

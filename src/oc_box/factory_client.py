@@ -76,7 +76,7 @@ ERRORS = {
     "agent-finished": "That agent has already finished.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
     "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
-    "orch-outdated": "The running Factory coordinator is from an older release. Run 'oc-box factory shutdown' or 'oc-box stop', then try again.",
+    "orch-outdated": "The running Factory coordinator is from an older release. Run 'oc-box stop' (it interrupts working runs; runs waiting to be applied carry over), open the workspace again and retry. With no run unfinished, 'oc-box factory shutdown' is enough.",
     "orch-restarted": "Factory restarted while you were deciding, so nothing was sent. Check the run and try again.",
     "shutdown-active": "A Factory run is still working or waiting for you. Let it finish or stop it first.",
     "shutdown-ready": "A run's changes still wait for you. Apply, recover or discard it first.",

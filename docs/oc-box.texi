@@ -891,7 +891,7 @@ If it ends while the @code{/factory} menu waits for you to read or type, as one 
 
 If the window closed without a normal quit, a coordinator that still holds runs serves only the orchestrator. In a new window the review and implementation workflows, @code{factory serve} and @code{factory bridge} are unavailable until it ends. @code{oc-box factory status} says so, lists the runs it holds and how to finish them, and starts nothing: recover any unfinished apply, apply or discard each ready run, let the others finish or end one with @code{stop-run}, or end everything with @code{oc-box stop}.
 
-Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, apply or discard the waiting runs and run @code{oc-box factory shutdown}, or run @code{oc-box stop}.
+Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, run @code{oc-box stop}: it interrupts working runs, and runs waiting to be applied carry over. With no run unfinished, @code{oc-box factory shutdown} is enough.
 
 Once the coordinator has ended, @code{runs} lists the saved runs, by ID, without starting anything. With the workspace open, @code{show RUN_ID} starts a coordinator again, which first rereads the saved changes. You can still read the diff and apply. The file list, flagged files and the verdicts of checks and reviews are kept; the plan, notes, check commands and output and review findings are not, and the result says so. Runs that were working are marked interrupted, and nothing resumes by itself.
 
