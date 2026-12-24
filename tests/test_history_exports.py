@@ -48,10 +48,13 @@ class Handler(BaseHTTPRequestHandler):
                 "data": [s["info"] for s in self.server.sessions.values()],
                 "cursor": {},
             }
+        elif route.path == "/api/session/active":
+            value = {"data": {}}
         elif route.path.endswith("/message"):
             messages = (
                 self.server.projected_prefix
                 + self.server.sessions[pieces[3]]["messages"]
+                + self.server.projected_suffix
             )
             offset = 100 if parse_qs(route.query).get("cursor") else 0
             value = {
@@ -111,7 +114,7 @@ class HistoryExportsTests(unittest.TestCase):
             "Basic " + base64.b64encode(b"opencode:synthetic-worker-password").decode()
         )
         self.server.calls, self.server.sessions, self.server.redirects = [], {}, {}
-        self.server.projected_prefix = []
+        self.server.projected_prefix, self.server.projected_suffix = [], []
         self.lease = reader.Reader(box, self.data, remaining=lambda: self.remaining)
         self.lease.connection = self.connection
         self.lease.child = SimpleNamespace(poll=lambda: None)
@@ -364,9 +367,30 @@ class HistoryExportsTests(unittest.TestCase):
         self.assertNotIn(
             "Session history synced to your normal host", output.getvalue()
         )
-        # A post-stop Reader skips unfinished entries. This fake native export
-        # still returns one, so that disagreement keeps the neighbour pending.
-        self.assertEqual(len(self.server.calls), 3 * 8)
+        self.assertEqual(len(self.server.calls), 3 * 7)
+
+    def test_only_a_sync_the_user_ran_skips_unfinished_entries_after_a_stop(self):
+        self.server.sessions = {"ses_one": self.export("ses_one")}
+        self.server.projected_suffix = [
+            {"id": "msg_cut", "type": "assistant", "time": {"created": 2}}
+        ]
+        for manual in (None, False, True):
+            report = (
+                None if manual is None else history_recovery.Report(manual=manual)
+            )
+            token = history_recovery.REPORT.set(report)
+            try:
+                with self.subTest(manual=manual), reader.export_pass(box, self.data):
+                    if manual:
+                        result = box.export_container_session(self.data, "ses_one")
+                        self.assertEqual(
+                            result[opencode_v2_io.INTERRUPTED], {"assistant": 1}
+                        )
+                    else:
+                        with self.assertRaises(box.HistoryPending):
+                            box.export_container_session(self.data, "ses_one")
+            finally:
+                history_recovery.REPORT.reset(token)
 
     def test_stop_admission_is_rechecked_before_next_request_without_replay(self):
         self.server.sessions = {"ses_one": self.export("ses_one")}
