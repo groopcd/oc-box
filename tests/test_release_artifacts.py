@@ -603,6 +603,39 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                         output.read_text(), f"commit={commit}\nroute={expected}\n"
                     )
 
+        marker = self.root / ".github/studio-release-policy"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text("studio-workspace-only-v2-brave\n")
+        self.git("add", "-f", str(marker))
+        self.git("commit", "-qm", "restore the retired marker")
+        self.git("tag", "-f", tag)
+        for event, publish, release_tag in (
+            ("release", True, tag),
+            ("workflow_dispatch", True, tag),
+            ("workflow_dispatch", False, ""),
+        ):
+            with self.subTest(marked=event, publish=publish):
+                output.write_text("")
+                run = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=self.root,
+                    env={
+                        **self.env,
+                        "EVENT": event,
+                        "EVENT_SHA": self.git("rev-parse", "HEAD"),
+                        "EVENT_REF": "refs/heads/master",
+                        "RELEASE_TAG": release_tag,
+                        "PUBLISH_REQUESTED": str(publish).lower(),
+                        "GITHUB_OUTPUT": str(output),
+                        "GITHUB_STEP_SUMMARY": str(self.work / "summary"),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual(output.read_text(), "")
+
     def test_draft_release_accepts_empty_or_digest_verified_assets_and_refuses_missing_digests(
         self,
     ):
