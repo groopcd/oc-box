@@ -1059,6 +1059,16 @@ runtime/configuration, discovers saved sessions, exports them, and
 imports separate namespaced archive copies into the host database.  It
 stops the container afterward, even if it had been running.
 
+On OpenCode 2.x, ‘sync’ copies everything that finished, even when the
+workspace was cut off by ‘oc-box stop’, a crash or a host restart.  No
+other ‘oc-box’ can be using the workspace at that point, so a container
+still left running is stopped before it is read rather than after.  A
+reply, tool call, ‘!’ command or compaction that was still in progress
+can then never finish: it is left out of the host copy, counted in the
+result, and stays in the workspace.  Messages still waiting to be sent
+are not part of the conversation and also stay there.  Once you continue
+the conversation, the next sync updates the host copy.
+
 When recreating a missing container for a registered workspace, ‘sync’
 can save and apply ‘--cpus’, ‘--memory’, and ‘--pids-limit’ overrides.
 It refuses explicit limit changes if an owned container already exists,
@@ -1081,9 +1091,9 @@ launch, or starts an owner.  Matching supported native versions, the
 verified passive entrypoint, standard mounts and clear stop/transition
 state are required; a legacy PATH-relative entrypoint cannot be
 restarted by this mode.  A refusal does not fall back to ordinary
-‘sync’.  This mode does not finish earlier interrupted work or accept an
-incomplete native export.  Use encrypted workspace backup to preserve
-pending private state.
+‘sync’.  This mode does not finish earlier interrupted work.  It leaves
+unfinished entries out in the same way as ordinary ‘sync’.  Use
+encrypted workspace backup to preserve pending private state.
 
 On V2, discovery reads every native API page at the workspace's internal
 project directory, including archived conversations, forks, and linked
@@ -1142,15 +1152,22 @@ journal structure, ‘space’ epoch and ‘blob_v2’ safety, audited
 absence of persisted push, workspace, video, machine, scheduler, job,
 inbox, or active execution state).  Every active non-global project's
 canonical checkout must be the existing verified project bind, so native
-startup cannot sweep an unrelated checkout.  Positively identified
-pre-start ineligibility can keep the previous ordinary path after clean
-helper exit; an unverified store, schema/capability refusal, native
-startup or cleanup failure cannot.  Runtime-guarded workspaces do not
-use this optimization.  This does not bypass ordinary preparation for
-‘sync’ without ‘--persisted’.  Schema, project, migration, space, blob,
-push-state, or workspace-state refusals require inspection before
-retrying.  The separate in-volume scratch and bound-overlap paths remain
-restricted to verified stock 2.4.0 and 2.4.1.
+startup cannot sweep an unrelated checkout.
+
+A store that does not pass those checks, for example because it holds
+queued or scheduled work, is read from a private copy instead.  A native
+server is never started on it.  The copy is made inside the container,
+with queued, scheduled and background work, push, video, remote
+workspace and machine records, execution claims and stored credentials
+removed.  The same denying policy applies to it, and it is deleted
+afterward.  The workspace's own database is only read.  ‘sync’ says when
+it does this and why.  It needs free space for a copy of the database.
+If the space is missing, or native OpenCode cannot open the copy either,
+the command fails and reports the reason.  A missing database keeps the
+previous ordinary path.  Runtime-guarded workspaces do not use this
+source.  This does not bypass ordinary preparation for ‘sync’ without
+‘--persisted’.  The separate in-volume scratch and bound-overlap paths
+remain restricted to verified stock 2.4.0 and 2.4.1.
 
 This optimization does not apply to existing owners or post-stop
 recovery readers, and does not change their readiness/stop guarantees.
@@ -1173,14 +1190,14 @@ pending counts separately.  To inspect previously recorded aggregate
 results without starting another pass, use ‘oc-box logs --project
 ~/devel/demo --level debug --limit 40’.
 
-V2 exports are checked against the paginated projected transcript.  An
-unfinished tail assistant, running user shell/compaction, or changing
-transcript leaves that session pending, while other sessions can still
-synchronize.  On a supported ordinary pass, recognized
-unfinished-assistant-tail reasons can prompt a suggestion to review
-‘oc-box sync --repair-interrupted’ after cleanup is verified.  The
-suggestion does not establish that the workspace or session qualifies
-for repair.
+V2 exports are checked against the paginated projected transcript.
+While the workspace is still running, for example during an exit-time or
+live sync, an unfinished tail assistant, running user shell/compaction,
+or changing transcript leaves that session pending, while other sessions
+can still synchronize.  Once ‘sync’ has verified that the workspace is
+stopped, such entries are omitted instead, and the omitted count is
+annotated on the archive.  ‘oc-box sync --repair-interrupted’ remains
+available for finishing interrupted subagent runs.
 
 In an inactive session, an unfinished assistant followed by settled
 messages is superseded: sync mirrors native's export and annotates the
@@ -7734,20 +7751,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7090
 Node: Commands13267
-Node: Options245251
-Node: Lifecycle and persistence347440
-Node: Distribution images350094
-Node: Sessions and recovery355753
-Node: Devices and host permissions362723
-Node: Resource reports365080
-Node: Configuration and environment367442
-Node: Files381225
-Node: Exit status392223
-Node: Examples393631
-Node: Troubleshooting395799
-Node: Installation and manuals408470
-Node: Authors and license419261
-Node: See also419868
+Node: Options246406
+Node: Lifecycle and persistence348595
+Node: Distribution images351249
+Node: Sessions and recovery356908
+Node: Devices and host permissions363878
+Node: Resource reports366235
+Node: Configuration and environment368597
+Node: Files382380
+Node: Exit status393378
+Node: Examples394786
+Node: Troubleshooting396954
+Node: Installation and manuals409625
+Node: Authors and license420416
+Node: See also421023
 
 End Tag Table
 

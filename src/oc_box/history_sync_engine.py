@@ -1775,9 +1775,9 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
             )
         if counts["interrupted"] and not lifecycle_output.concise():
             startup_output.line(
-                f"oc-box: {counts['interrupted']} session(s) contain interrupted unfinished assistant "
-                "messages that native OpenCode omits from its export; their archives mirror "
-                "that export and record the omitted count.",
+                f"oc-box: {counts['interrupted']} session(s) contain unfinished work from an "
+                "interrupted run that native OpenCode omits from its export; their archives "
+                "mirror that export and record the omitted count.",
                 flush=True,
             )
         if pending:

@@ -354,6 +354,21 @@ def run(binary, release):
                     "Unfinished native history did not remain a fixed pending export refusal.",
                 )
                 result = quiet_action(
+                    pending_data,
+                    "export",
+                    {"endpoint": endpoint, "session": pending_id, "idle": True},
+                )
+                exported = json.loads(result.stdout or "{}").get("data", {})
+                require(
+                    result.returncode == 0
+                    and exported.get(bridge.INTERRUPTED) == {"assistant": 1}
+                    and all(
+                        item["id"] != "msg_quiet_unfinished"
+                        for item in exported["messages"]
+                    ),
+                    "An idle source did not export the finished part of the history.",
+                )
+                result = quiet_action(
                     pending_data, "export", {"endpoint": endpoint, "session": IDS[0]}
                 )
                 require(
@@ -418,8 +433,44 @@ def run(binary, release):
                     "CREATE TABLE future_daemon (id TEXT PRIMARY KEY)",
                 ),
             )
-            clean_fallbacks = 0
-            refusals = 0
+            def check_copy(category, refused_data):
+                with (
+                    patch.object(
+                        workspace_service.HistorySource, "command", local_command
+                    ),
+                    workspace_service.history_source(
+                        local_box, refused_data, stopped_source=True
+                    ) as connection,
+                ):
+                    require(
+                        connection is not None
+                        and workspace_service.quiet_history_source().copied == category,
+                        f"A {category} store was not read from a private copy.",
+                    )
+                    endpoint = {key: connection[key] for key in ("url", "password")}
+                    result = quiet_action(
+                        refused_data,
+                        "export",
+                        {"endpoint": endpoint, "session": IDS[0]},
+                    )
+                    require(result.returncode == 0, f"A {category} copy was not read.")
+                    got = box.archive_session(json.loads(result.stdout)["data"], data)
+                    want = expected[IDS[0]]
+                    if category == "queued-work":
+                        # Queuing a follow-up moves only the session's updated time.
+                        got, want = (
+                            {
+                                **item,
+                                "info": {
+                                    **item["info"],
+                                    "time": {**item["info"]["time"], "updated": None},
+                                },
+                            }
+                            for item in (got, want)
+                        )
+                    require(got == want, f"The copy of a {category} store lost history.")
+
+            copied_reads = clean_fallbacks = 0
             for index, (category, statement) in enumerate(statements):
                 refused = root / f"refused-{index}"
                 shutil.copytree(home, refused)
@@ -447,36 +498,23 @@ def run(binary, release):
                 refused_before = checksum(database)
                 log = database.parent / "log/opencode.log"
                 log_before = checksum(log)
+                refused_data = {**data, "home": str(refused)}
                 try:
-                    with (
-                        patch.object(
-                            workspace_service.HistorySource, "command", local_command
-                        ),
-                        workspace_service.history_source(
-                            local_box,
-                            {**data, "home": str(refused)},
-                            stopped_source=True,
-                        ) as connection,
-                    ):
-                        require(
-                            category in bridge.HISTORY_SOURCE_24_FALLBACKS
-                            and connection is None
-                            and workspace_service.live_connection() is None,
-                            "A rejected store reached native admission or unexpected fallback.",
-                        )
-                        clean_fallbacks += 1
+                    check_copy(category, refused_data)
+                    copied_reads += 1
                 except local_box.BoxError as error:
+                    # Native cannot open this store at all, even as a copy.
                     require(
-                        category not in bridge.HISTORY_SOURCE_24_FALLBACKS
+                        category == "migration-state"
                         and error.history_source_category == category,
-                        "Unexpected fixed refusal category.",
+                        f"Unexpected refusal of a {category} store.",
                     )
-                    refusals += 1
                 require(
                     checksum(database) == refused_before
                     and checksum(log) == log_before,
-                    "A refused source changed the store or started native logging.",
+                    "Reading a copy changed the store or started native logging.",
                 )
+
             missing = root / "missing"
             missing.mkdir()
             with (
@@ -532,7 +570,7 @@ def run(binary, release):
             "archives_equal": len(IDS),
             "native_starts": 1,
             "standalone_starts": len(IDS) + 1,
-            "guard_refusals": refusals,
+            "copied_reads": copied_reads,
             "clean_preflight_fallbacks": clean_fallbacks,
             "lease_seconds": round(lease_seconds, 3),
             "standalone_seconds": round(standalone_seconds, 3),

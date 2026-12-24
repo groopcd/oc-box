@@ -511,12 +511,12 @@ class SessionSyncTests(unittest.TestCase):
             "live": ("start", "History synced.", None),
             "live-omissions": (
                 "start",
-                "History synced. Native export omitted interrupted assistant messages.",
+                "History synced. Unfinished work from an interrupted run was left out; it stays in the workspace.",
                 None,
             ),
             "manual-omissions": (
                 "sync",
-                "History synced. Native export omitted interrupted assistant messages.",
+                "History synced. Unfinished work from an interrupted run was left out; it stays in the workspace.",
                 None,
             ),
             "empty": ("sync", "No history to sync.", None),
@@ -2155,10 +2155,10 @@ class SessionSyncTests(unittest.TestCase):
             r"sessions=3, exported=2, unchanged=0, updated=2, pending=1, "
             r"elapsed=\d+\.\ds\.$",
         )
-        self.assertIn("1 session(s) contain interrupted", output.getvalue())
+        self.assertIn("1 session(s) contain unfinished work", output.getvalue())
         self.assertLess(
             output.getvalue().index(summaries[0]),
-            output.getvalue().index("1 session(s) contain interrupted"),
+            output.getvalue().index("1 session(s) contain unfinished work"),
         )
         self.assertNotIn("Session history synced", output.getvalue())
         annotation = box.read_json(archive("ses_last"))["info"]["metadata"][
