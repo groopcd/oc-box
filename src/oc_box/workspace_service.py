@@ -1044,6 +1044,18 @@ def _device_engine_scope(data, container, environment):
         _DEVICE_LEASE.reset(token)
 
 
+def _custom_args_open_allowed(box, data):
+    """Whether this --podman-arg workspace still allows host file opening."""
+    if not data.get("podman_args"):
+        return False
+    try:
+        path = box.state_root() / "workspaces" / data["id"] / "workspace.json"
+        saved = box.workspace_ui_preferences(path, data)
+    except Exception:
+        return False
+    return saved.get("host_file_open_podman_args", True) is True
+
+
 def client_command(
     box,
     data,
@@ -1230,8 +1242,11 @@ def client_command(
             if reason is not None:
                 preview.report_unavailable(reason)
             engine_options = {"engine_env": pinned} if pinned is not None else {}
+            custom_args = _custom_args_open_allowed(box, data)
             verified = (
-                preview.client_binding(box, data, connection, **engine_options)
+                preview.client_binding(
+                    box, data, connection, custom_args=custom_args, **engine_options
+                )
                 if reason is None
                 else None
             )
@@ -1246,7 +1261,12 @@ def client_command(
                 if reason is None:
                     refusals = []
                     sources = preview.host_export_mounts(
-                        box, data, container, refusals=refusals, **engine_options
+                        box,
+                        data,
+                        container,
+                        refusals=refusals,
+                        custom_args=custom_args,
+                        **engine_options,
                     )
                     reason = (
                         (refusals[0] if refusals else "mount-inventory-unverified")
@@ -1261,18 +1281,38 @@ def client_command(
                         names[preview.ALT_CLICK] = "1"
 
                     def preview_host_open(kind, candidate):
+                        # Turning the choice off applies to this client at once.
+                        if data.get("podman_args") and not _custom_args_open_allowed(
+                            box, data
+                        ):
+                            raise file_preview_host.PreviewError(
+                                "custom-args-off", reason="custom-args-off"
+                            )
+                        refusals = []
                         with (
                             safeguard.reviewed_engine_scope(reviewed)
                             if reviewed is not None
                             else contextlib.nullcontext()
                         ):
                             sources = preview.host_export_mounts(
-                                box, data, container, **engine_options
+                                box,
+                                data,
+                                container,
+                                refusals=refusals,
+                                custom_args=custom_args,
+                                **engine_options,
                             )
                         if sources is None:
                             raise file_preview_host.PreviewError(
                                 "host-mounts-unverified",
-                                reason="mount-recheck-unverified",
+                                reason=refusals[0]
+                                if refusals
+                                and refusals[0]
+                                in (
+                                    "container-mount-exposes-staging",
+                                    "overlay-upper-unverified",
+                                )
+                                else "mount-recheck-unverified",
                             )
                         file_preview_host.open_artifact(
                             kind, candidate, host_mounts=sources
@@ -1280,6 +1320,13 @@ def client_command(
 
                 if preview_host_open is None:
                     preview.report_unavailable(reason)
+                elif custom_args:
+                    startup_output.line(
+                        "oc-box: Caution: this workspace uses --podman-arg. Host opening only "
+                        "checks mounts, so a program in it may still change what your desktop "
+                        "opens. Turn off: oc-box preferences --host-file-open-podman-args off",
+                        flush=True,
+                    )
         if features_sidebar is not None:
             try:
                 if not isinstance(features_sidebar, dict) or not isinstance(

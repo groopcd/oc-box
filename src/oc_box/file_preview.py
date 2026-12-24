@@ -10,9 +10,10 @@ import sys
 import unicodedata
 
 if __package__:
-    from . import runtime_slot, startup_output
+    from . import file_preview_host, runtime_slot, startup_output
     from .file_preview_host import InactiveMountSource
 else:
+    import file_preview_host
     import runtime_slot
     import startup_output
     from file_preview_host import InactiveMountSource
@@ -270,8 +271,8 @@ def client_binding(
 def _changeable_from_a_container(path, writable):
     """Whether any step on the way to ``path`` lies in a folder a container writes.
 
-    Podman resolves a bind source again at each container start, so such a path
-    can be redirected and then restored, hiding what is really mounted.
+    The kernel reports an overlay's upper folder as the text it was given, so a
+    path a container can redirect does not show what is really in use.
     """
     folders = set()
     for source in writable:
@@ -360,12 +361,7 @@ def host_export_mounts(
         inactive_sources = set()
         volumes = {}
         writable = set()
-        extra = []
-        standard = (
-            box.container_project(data),
-            data.get("home"),
-            runtime_slot.SLOT_ROOT,
-        )
+        running = []
         phase = "workspace-registry-unverified"
         registry = box.workspace_paths()
         if len(registry) > 512:
@@ -401,6 +397,8 @@ def host_export_mounts(
                 and state.get("Paused") is False
                 and state.get("Restarting", False) is False
             )
+            if not inactive:
+                running.append(state.get("Pid") if isinstance(state, dict) else None)
             mounts = item.get("Mounts")
             if not isinstance(mounts, list):
                 return refuse(phase)
@@ -422,25 +420,22 @@ def host_export_mounts(
                 (inactive_sources if inactive else sources).add(source)
                 if mount.get("RW") is not False:
                     writable.add(source)
-                if ident == container and mount.get("Destination") not in standard:
-                    extra.append(source)
         if remaining or len(sources | inactive_sources) > 512 or len(volumes) > 128:
             return refuse(phase)
-        if custom:
-            options = [str(option) for option in data["podman_args"]]
-            # An automatic restart mounts the project again without oc-box
-            # checking it, so then its own path must not be redirectable either.
-            if any(
-                option.startswith(("--restart", "--health-on-failure"))
-                for option in options
-            ):
-                extra.append(data["project"])
-            # Overlay upper folders are not listed as mounts. Podman matches the
-            # option name by prefix.
-            if any(re.search(r"[:,]upperdir", option) for option in options) or any(
-                _changeable_from_a_container(path, writable) for path in extra
-            ):
-                return refuse("custom-mount-changeable")
+        phase = "container-mounts-unverified"
+        for pid in running:
+            if type(pid) is not int or pid <= 0:
+                return refuse(phase)
+            exposed, uppers = file_preview_host.staging_exposure(pid)
+            if exposed:
+                return refuse("container-mount-exposes-staging")
+            if any(_changeable_from_a_container(path, writable) for path in uppers):
+                return refuse("overlay-upper-unverified")
+        # Not every storage driver reports the upper folder, so refuse a custom one.
+        if custom and any(
+            re.search(r"[:,]upperdir", str(option)) for option in data["podman_args"]
+        ):
+            return refuse("overlay-upper-unverified")
         if volumes:
             phase = "volume-inspect-unverified"
             result = query("volume", "inspect", *sorted(volumes))

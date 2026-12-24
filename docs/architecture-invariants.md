@@ -980,15 +980,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   at once. A terminal client's launch flags do not apply to Studio. It stages a
   file only after the same project/home mount verification and all-container
   mount inventory as the terminal opener; refuse when either is unverified.
-  The one difference: unless `host_file_open_podman_args` is off, Studio admits
-  `--podman-arg` workspaces and their extra mounts (still inventoried and checked
-  against the staging folder) and shows a caution. An extra mount whose source
-  path passes through any container-writable mount, any overlay `upperdir`
-  argument, and a redirectable project path combined with `--restart` or
-  `--health-on-failure`, are refused: Podman re-resolves bind sources at each start, so the
-  click-time path does not prove what is mounted. Only Studio may pass
-  `custom_args`, because it reads files from the host project, never through
-  container paths.
+  Unless `host_file_open_podman_args` is off, both openers admit `--podman-arg`
+  workspaces and their extra mounts, with a caution; the terminal's in-container
+  reader still refuses to cross into them. Configured mount sources do not prove
+  what is mounted (Podman re-resolves bind sources at each start), so
+  `host_export_mounts` must also read `/proc/<pid>/mountinfo` of every
+  container that is not positively stopped and refuse one whose mounts cover the
+  staging folder; an unreadable table refuses. Overlay upper folders are
+  reported as text: refuse one a container can redirect, and custom `upperdir`
+  arguments.
   Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.

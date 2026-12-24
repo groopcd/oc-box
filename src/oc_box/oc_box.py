@@ -1034,12 +1034,6 @@ def validate_host_file_open(args, version=None, data=None):
             "--host-file-open requires an interactive stable native OpenCode 2.x "
             f"TUI in direct Konsole, Yakuake, or Windows Terminal on WSL 2 ({reason})."
         )
-    if getattr(args, "podman_arg", None) or (
-        data
-        and data.get("podman_args")
-        and not getattr(args, "clear_podman_args", False)
-    ):
-        raise BoxError("--host-file-open cannot be used with custom Podman arguments.")
 
 
 def configure_host_clipboard(args, version=None):
@@ -9680,10 +9674,6 @@ def _reset_request(path, data, args):
             raise BoxError(
                 "Live history sync sidebar options require --live-history-sync or a saved enabled preference."
             )
-    if args.host_file_open is True and request.settings.get(
-        "podman_args", data.get("podman_args")
-    ):
-        raise BoxError("--host-file-open cannot be used with custom Podman arguments.")
     return request, intent
 
 

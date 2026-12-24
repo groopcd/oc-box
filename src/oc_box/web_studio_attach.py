@@ -2618,10 +2618,11 @@ class AttachedStudioOwner:
                 custom_args=custom_args,
             )
         verify()
-        if "custom-mount-changeable" in refusals:
-            raise file_preview_host.PreviewError(
-                "A custom mount could be redirected.", reason="custom-mount-changeable"
-            )
+        for reason in ("container-mount-exposes-staging", "overlay-upper-unverified"):
+            if reason in refusals:
+                raise file_preview_host.PreviewError(
+                    "A container mount is unsafe.", reason=reason
+                )
         return sources
 
     def live_file_preview(self, payload, *, deadline=None, check=None):

@@ -753,7 +753,8 @@ def _dispatch_host_open(
         explanation = {
             "mount-recheck-unverified": "oc-box could not verify which folders the containers can reach",
             "runtime-staging-overlaps-mount": "a container mounts the folder oc-box uses to stage files",
-            "custom-mount-changeable": "a --podman-arg mount comes from inside a folder a container can change, or uses an overlay upperdir",
+            "container-mount-exposes-staging": "a running container has the folder oc-box stages files in mounted",
+            "overlay-upper-unverified": "an overlay upperdir used by a container cannot be checked",
         }.get(reason)
         return {
             "ok": False,
