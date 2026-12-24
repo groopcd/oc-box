@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from oc_box import native_tabs as tabs
+from oc_box import oc_box as box
 
 
 class NativeTabsTests(unittest.TestCase):
@@ -438,6 +439,62 @@ class NativeTabsTests(unittest.TestCase):
         box.run.assert_not_called()
         with self.assertRaises(TypeError):
             tabs.inspect(box, data)
+
+
+class CapturedExecInputTests(unittest.TestCase):
+    """A captured ``podman exec -i`` must not read what the user is typing."""
+
+    def remaining_after(self, arguments, command=None, **options):
+        """Run a stdin-reading fake podman while keys wait on this stdin."""
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "podman"
+            fake.write_text("#!/bin/sh\nexec cat >/dev/null\n")
+            fake.chmod(0o755)
+            reader, writer = os.pipe()
+            os.write(writer, b"typed keys")
+            os.close(writer)
+            original = os.dup(0)
+            try:
+                os.dup2(reader, 0)
+                with patch.dict(os.environ, {"PATH": directory + ":/usr/bin:/bin"}):
+                    if command is None:
+                        command = ["podman", *arguments]
+                    else:  # keeps its own environment, which must find the fake
+                        command.environment["PATH"] = os.environ["PATH"]
+                    box.run(command, timeout=30, **options)
+                return os.read(0, 100)
+            finally:
+                os.dup2(original, 0)
+                os.close(original)
+                os.close(reader)
+
+    def test_typed_keys_stay_unread(self):
+        for arguments in (
+            ("exec", "-i", "container", "true"),
+            ("--remote=false", "exec", "--interactive", "container", "true"),
+        ):
+            with self.subTest(arguments=arguments):
+                left = self.remaining_after(arguments, capture=True)
+                self.assertEqual(left, b"typed keys")
+
+    def test_given_input_and_uncaptured_commands_are_left_alone(self):
+        arguments = ("exec", "-i", "container", "true")
+        # Given input is what the command reads; an uncaptured one is the user's.
+        self.assertEqual(
+            self.remaining_after(arguments, capture=True, input=""), b"typed keys"
+        )
+        self.assertEqual(self.remaining_after(arguments), b"")
+
+    def test_a_command_with_its_own_stdin_prefix_still_runs(self):
+        command = box.ContainerCommand(
+            ["podman", "exec", "-i", "container", "true"],
+            {"PATH": "/usr/bin:/bin"},
+            stdin_prefix=b"private",
+        )
+        self.assertEqual(
+            self.remaining_after(command[1:], capture=True, command=command),
+            b"typed keys",
+        )
 
 
 if __name__ == "__main__":

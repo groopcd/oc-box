@@ -1660,6 +1660,15 @@ def run(
             else:
                 kwargs["input"] = bytes(stdin_prefix) + (existing_input or b"")
         if capture:
+            # `podman exec -i` reads its stdin, so a captured call given no
+            # input would take what the user is typing into the window.
+            if (
+                "input" not in kwargs
+                and "stdin" not in kwargs
+                and "exec" in command
+                and ("-i" in command or "--interactive" in command)
+            ):
+                kwargs["stdin"] = subprocess.DEVNULL
             # Mainline OpenCode can truncate large exports when stdout is a
             # pipe. Use regular files for captured CLI output instead.
             with (
@@ -4240,7 +4249,6 @@ def config_archive(
         gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0) as compressed,
         tarfile.open(fileobj=compressed, mode="w") as archive,
     ):
-
         added = set()
 
         def add_bytes(name, content, mode=0o600):
