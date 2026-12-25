@@ -83,6 +83,11 @@ on, rerun the original release event instead of dispatching from a different
 commit. These gates apply to candidates containing this policy, not to historical
 tags.
 
+An existing PyPI publication only bypasses rebuilding if both files match the
+immutable GitHub release's wheel and sdist by size and SHA-256. For historical
+releases lacking either attachment, compare the packages against independent
+release evidence manually; the automatic verifier cannot confirm them.
+
 Scheduled CodeQL analysis treats the branch snapshot as data; a separate
 read-only job parses the SARIF using the event checkout. The Python audit
 reads the snapshotted manifest without running the other branch's scripts.

@@ -1861,6 +1861,7 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
         self.release = self.publication()
         self.release["immutable"] = True
         self.paths = self.write_archives()
+        self.release["assets"] = [self.asset(path) for path in self.paths]
         self.version = self.identity["distribution_version"]
         self.endpoint = f"https://pypi.org/pypi/oc-box/{self.version}/json"
         self.release_path = self.work / "release.json"
@@ -1963,46 +1964,50 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
         )
         return observed
 
-    def test_exact_published_pair_matches_present_github_assets(self):
+    def test_exact_published_pair_matches_both_github_assets(self):
         metadata = self.metadata()
-        for assets in ([], self.paths[:1], self.paths):
-            with self.subTest(attached_count=len(assets)):
-                self.release["assets"] = [self.asset(path) for path in assets]
-                routes = self.routes(metadata)
-                with patch.dict(
-                    os.environ,
-                    {
-                        "HTTPS_PROXY": "http://synthetic-user:secret@proxy.invalid",
-                        "PERSONAL_GITHUB_TOKEN": "synthetic-token",
-                        "GH_TOKEN": "synthetic-token",
-                    },
-                ):
-                    observed = self.run_cli(routes, expected="true")
-                self.assertEqual(
-                    [request.full_url for _, request, _ in observed], list(routes)
+        routes = self.routes(metadata)
+        with patch.dict(
+            os.environ,
+            {
+                "HTTPS_PROXY": "http://synthetic-user:secret@proxy.invalid",
+                "PERSONAL_GITHUB_TOKEN": "synthetic-token",
+                "GH_TOKEN": "synthetic-token",
+            },
+        ):
+            observed = self.run_cli(routes, expected="true")
+        self.assertEqual([request.full_url for _, request, _ in observed], list(routes))
+        for opener, request, timeout in observed:
+            self.assertEqual(timeout, 20)
+            self.assertEqual(request.get_method(), "GET")
+            self.assertIn("no-cache", request.get_header("Cache-control"))
+            self.assertEqual(request.get_header("Accept-encoding"), "identity")
+            self.assertIsNone(request.get_header("Authorization"))
+            self.assertIsNone(request.get_header("Proxy-authorization"))
+            self.assertTrue(
+                any(
+                    isinstance(handler, published.NoRedirect)
+                    for handler in opener.handlers
                 )
-                for opener, request, timeout in observed:
-                    self.assertEqual(timeout, 20)
-                    self.assertEqual(request.get_method(), "GET")
-                    self.assertIn("no-cache", request.get_header("Cache-control"))
-                    self.assertEqual(request.get_header("Accept-encoding"), "identity")
-                    self.assertIsNone(request.get_header("Authorization"))
-                    self.assertIsNone(request.get_header("Proxy-authorization"))
-                    self.assertTrue(
-                        any(
-                            isinstance(handler, published.NoRedirect)
-                            for handler in opener.handlers
-                        )
-                    )
-                    for handler in opener.handlers:
-                        if isinstance(handler, ProxyHandler):
-                            self.assertEqual(handler.proxies, {})
-                        self.assertNotIsInstance(
-                            handler,
-                            (AbstractBasicAuthHandler, AbstractDigestAuthHandler),
-                        )
+            )
+            for handler in opener.handlers:
+                if isinstance(handler, ProxyHandler):
+                    self.assertEqual(handler.proxies, {})
+                self.assertNotIsInstance(
+                    handler, (AbstractBasicAuthHandler, AbstractDigestAuthHandler)
+                )
+
+    def test_missing_github_assets_refuse_even_when_pypi_has_both_files(self):
+        for assets in ([], self.paths[:1], self.paths[1:]):
+            with self.subTest(attached=[path.name for path in assets]):
+                self.release["assets"] = [self.asset(path) for path in assets]
+                observed = self.run_cli(self.routes(self.metadata()), expected=None)
+                self.assertEqual(
+                    [request.full_url for _, request, _ in observed], [self.endpoint]
+                )
 
     def test_only_direct_exact_version_404_reports_absence(self):
+        self.release["assets"] = []
         observed = self.run_cli(
             {self.endpoint: self.error(self.endpoint, 404)}, expected="false"
         )
@@ -2126,13 +2131,16 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
                 routes[url] = response
                 self.assertEqual(len(self.run_cli(routes, expected=None)), 2)
 
-        self.release["assets"] = [
-            self.asset(self.paths[0], digest="sha256:" + "0" * 64)
-        ]
-        self.assertEqual(len(self.run_cli(self.routes(metadata), expected=None)), 3)
-        self.release["assets"] = []
-        # Even canonical files agreeing with PyPI's hashes must bind to the tag.
+        for index, path in enumerate(self.paths):
+            with self.subTest(mismatched=path.name):
+                self.release["assets"] = [self.asset(asset) for asset in self.paths]
+                self.release["assets"][index]["digest"] = "sha256:" + "0" * 64
+                self.assertEqual(
+                    len(self.run_cli(self.routes(metadata), expected=None)), 3
+                )
+        # Even when both services agree on the hashes, the files must bind to the tag.
         self.write_archives(change=self.mutate_json("wheel", "commit", "0" * 40))
+        self.release["assets"] = [self.asset(path) for path in self.paths]
         self.assertEqual(
             len(self.run_cli(self.routes(self.metadata()), expected=None)), 3
         )
