@@ -82,31 +82,3 @@ for label, seconds in (("unlimited", 600), ("Studio limit 10s", 10)):
     except Exception:
         traceback.print_exc()
     print(f"{label}: total {time.monotonic() - start:.2f}s")
-
-print("--- containers")
-box.podman = original
-listing = box.podman(
-    "ps", "--all", "--quiet", "--no-trunc", capture=True, check=False, private=True
-)
-for ident in listing.stdout.splitlines():
-    result = box.podman(
-        "container", "inspect", ident, capture=True, check=False, private=True
-    )
-    item = json.loads(result.stdout)[0]
-    state = item["State"]
-    print("container", state.get("Status"), "pid", state.get("Pid"))
-    for mount in item.get("Mounts", []):
-        print(
-            "  mount",
-            mount.get("Type"),
-            mount.get("Destination"),
-            "<-",
-            mount.get("Source"),
-            "rw" if mount.get("RW") else "ro",
-        )
-    exposure = getattr(file_preview_host, "staging_exposure", None)
-    if exposure and state.get("Pid"):
-        try:
-            print("  staging exposed:", exposure(state["Pid"]))
-        except Exception:
-            traceback.print_exc()
