@@ -308,10 +308,10 @@ jobs:
           sudo apt-get -c "$apt_config" update
           sudo apt-get -c "$apt_config" install -y --no-install-recommends age
           python -m venv "$RUNNER_TEMP/oc-box-build"
-          python tools/release_python_deps.py --verify-lock tools/release-build-requirements.lock
+          python tools/release_python_deps.py --verify-lock tools/release-build-requirements.txt
           "$RUNNER_TEMP/oc-box-build/bin/python" -m pip install \
             --require-hashes --only-binary=:all: --no-deps \
-            --upgrade -r tools/release-build-requirements.lock
+            --upgrade -r tools/release-build-requirements.txt
       - name: Gate the resolved Python release dependencies
         env:
           CANDIDATE: ${{ needs.candidate.outputs.commit }}
@@ -360,7 +360,7 @@ jobs:
           fi
       - name: Run release, packaging, and security regressions in locked build venv
         # Full 426+ module regression coverage under the identical hash-pinned
-        # tools/release-build-requirements.lock venv (Python 3.13) and Python
+        # tools/release-build-requirements.txt venv (Python 3.13) and Python
         # 3.10 runs across 4 parallel shards in the required `source` gate.
         run: >-
           "$RUNNER_TEMP/oc-box-build/bin/python" -B tools/run_tests.py -s tests

@@ -112,7 +112,7 @@ jobs:
         run: |
           policy=$(mktemp -d "$RUNNER_TEMP/linkedin-policy.XXXXXXXX")
           git archive "$GITHUB_WORKFLOW_SHA" -- tools/check_release_artwork.sh \
-            tools/release-artwork-requirements.lock tools/audit_release_python.sh \
+            tools/release-artwork-requirements.txt tools/audit_release_python.sh \
             tools/release-audit-requirements.txt tools/check_security_scan.py | tar -x -C "$policy"
           bash "$policy/tools/check_release_artwork.sh" "$RUNNER_TEMP/linkedin-tools"
       - name: Generate preview without posting
@@ -167,7 +167,7 @@ jobs:
         run: |
           policy=$(mktemp -d "$RUNNER_TEMP/linkedin-policy.XXXXXXXX")
           git archive "$GITHUB_WORKFLOW_SHA" -- tools/check_release_artwork.sh \
-            tools/release-artwork-requirements.lock tools/audit_release_python.sh \
+            tools/release-artwork-requirements.txt tools/audit_release_python.sh \
             tools/release-audit-requirements.txt tools/check_security_scan.py | tar -x -C "$policy"
           bash "$policy/tools/check_release_artwork.sh" "$RUNNER_TEMP/linkedin-tools"
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -276,8 +276,8 @@ jobs:
       - name: Install hash-locked card renderer
         shell: bash
         run: |
-          lock="$RUNNER_TEMP/release-artwork-requirements.lock"
-          git show "$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.lock" > "$lock"
+          lock="$RUNNER_TEMP/release-artwork-requirements.txt"
+          git show "$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.txt" > "$lock"
           python -I -m venv "$RUNNER_TEMP/linkedin-tools"
           "$RUNNER_TEMP/linkedin-tools/bin/python" -I -m pip --isolated install \
             --require-hashes --only-binary=:all: --no-deps -r "$lock"
