@@ -308,7 +308,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   unique message/part IDs and parts that belong to their message and session,
   and refuse a 2.x-shaped export from a 1.x workspace. A 1.x host imports
   `part.messageID` as given, so it could otherwise add text to an existing host
-  message.
+  message. Archive remapping accepts only native `ses_`/`msg_`/`prt_` forms,
+  which keeps distinct source IDs distinct in the host database.
 - **Container output is bounded:** every session export or listing read from a
   container is captured with the history worker's payload limits
   (`run(..., output_limit=...)`) and refused past them with a fixed message.
