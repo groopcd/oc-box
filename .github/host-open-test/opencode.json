@@ -1,0 +1,20 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "update": "disable",
+  "model": "fixture/gpt-smoke",
+  "providers": {
+    "fixture": {
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": {
+        "baseURL": "http://host.containers.internal:4999/v1",
+        "apiKey": "synthetic-not-a-credential"
+      },
+      "models": {
+        "gpt-smoke": {
+          "name": "Synthetic host-open test",
+          "limit": { "context": 32000, "output": 2000 }
+        }
+      }
+    }
+  }
+}

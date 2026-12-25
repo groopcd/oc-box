@@ -1,46 +1,77 @@
-name: WSL2 host-open probe (test branch only)
+name: WSL2 host-open test (test branch only)
 
 on:
   push:
     branches: [test/host-open-desktop-wsl2]
-    paths: [.github/workflows/wsl2-host-open-probe.yml]
+    paths:
+      - .github/workflows/wsl2-host-open-probe.yml
+      - .github/host-open-test/**
 
 permissions:
   contents: read
 
+concurrency:
+  group: wsl2-host-open-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  probe:
+  host-open:
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
+    env:
+      WSL_DISTRO: OcBoxWsl2
     steps:
-      - name: Windows side
-        run: |
-          wsl.exe --version
-          "windows-terminal: $([bool](Get-Command wt.exe -ErrorAction SilentlyContinue))"
-          "session: $((Get-Process -Id $PID).SessionId) interactive: $([Environment]::UserInteractive)"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Import SHA-256-verified Ubuntu 26.04.1 rootfs
+      - name: Provision Ubuntu 26.04 in WSL2 with rootless Podman and Linux viewers
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $tarball = Join-Path $env:RUNNER_TEMP 'ubuntu.tar.gz'
           Invoke-WebRequest -Uri 'https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-amd64.tar.gz' -OutFile $tarball
           $sha = (Get-FileHash -Path $tarball -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($sha -ne 'a496a960472ce474a59590b8987d3a1135d3cbef1991f3b1abe8cacfea8bf85a') { throw "rootfs mismatch: $sha" }
-          wsl.exe --import probe (Join-Path $env:RUNNER_TEMP 'distro') $tarball --version 2
+          wsl.exe --import $env:WSL_DISTRO (Join-Path $env:RUNNER_TEMP 'distro') $tarball --version 2
 
-      - name: WSLg as seen from the distro
+          $script = Join-Path $env:RUNNER_TEMP 'bootstrap.sh'
+          $text = (Get-Content -Path 'tools/wsl2_ci_bootstrap.sh' -Raw) -replace "`r`n", "`n"
+          [System.IO.File]::WriteAllText($script, $text, [System.Text.UTF8Encoding]::new($false))
+          $inWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($script -replace '\\', '/')).Trim()
+          wsl.exe -d $env:WSL_DISTRO -u root -- install -m 0755 $inWsl /usr/local/bin/wsl2_ci_bootstrap.sh
+          wsl.exe -d $env:WSL_DISTRO -u root -- /usr/local/bin/wsl2_ci_bootstrap.sh provision-root
+          wsl.exe -d $env:WSL_DISTRO -u root -- bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xdg-utils shared-mime-info mousepad ristretto netsurf-gtk tesseract-ocr tesseract-ocr-eng fonts-dejavu-core adwaita-icon-theme librsvg2-common >/dev/null'
+          wsl.exe --terminate $env:WSL_DISTRO
+          wsl.exe -d $env:WSL_DISTRO -u root -- /usr/local/bin/wsl2_ci_bootstrap.sh enable-linger
+          wsl.exe -d $env:WSL_DISTRO -u tester -- /usr/local/bin/wsl2_ci_bootstrap.sh probe-podman /tmp/probe.json
+
+      - name: Install the candidate and create both test workspaces
         run: |
-          wsl.exe -d probe -u root -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd systemd-sysv dbus-user-session x11-apps x11-utils xdg-utils >/dev/null && useradd -m -s /bin/bash tester && printf "[boot]\nsystemd=true\n[user]\ndefault=tester\n" > /etc/wsl.conf'
-          wsl.exe --terminate probe
-          wsl.exe -d probe -u root -- bash -c 'loginctl enable-linger tester; sleep 5'
-          wsl.exe -d probe -u tester -- bash -c 'echo "kernel=$(uname -r)"; env | grep -E "^(DISPLAY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|WSL2_GUI_APPS_ENABLED|WT_SESSION)=" ; echo "--- wslg"; ls -la /mnt/wslg 2>&1 | head -20; echo "--- perms"; stat -c "%a %U %F %n" /mnt/wslg/runtime-dir /run/user/1000 "$XDG_RUNTIME_DIR" 2>&1; ls -la "$XDG_RUNTIME_DIR" /tmp/.X11-unix 2>&1 | head -30'
-          wsl.exe -d probe -u tester -- bash -c 'xclock -title ocbox-probe >/tmp/xclock.log 2>&1 & sleep 8; echo "--- windows"; xwininfo -root -tree 2>&1 | grep -iE "probe|error|unable" | head; echo "--- xclock"; cat /tmp/xclock.log | head; kill %1 2>/dev/null; true'
-          wsl.exe -d probe -u root -- bash -c 'echo "--- wslg logs"; tail -n 25 /mnt/wslg/weston.log 2>&1 | cut -c1-200'
-          exit 0
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bundle = Join-Path $env:RUNNER_TEMP 'oc-box.bundle'
+          git bundle create $bundle --all HEAD
+          $inWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($bundle -replace '\\', '/')).Trim()
+          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash -c "git clone -q $inWsl src/oc-box && git -C src/oc-box checkout -q $env:GITHUB_SHA && git -C src/oc-box log -1 --format=testing_%h"
+          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash src/oc-box/.github/host-open-test/setup.sh /home/tester/src/oc-box
 
-      - name: Remove distro
+      - name: Alt-click in Windows Terminal and "Open on Host" in Edge
+        run: |
+          python -m pip install --quiet playwright pillow
+          $env:REPORT_DIR = Join-Path $env:RUNNER_TEMP 'report'
+          New-Item -ItemType Directory -Path $env:REPORT_DIR -Force | Out-Null
+          python .github/host-open-test/windows_driver.py
+
+      - name: Upload screenshots and results
         if: always()
-        run: wsl.exe --unregister probe
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: host-open-evidence
+          path: ${{ runner.temp }}/report
+          if-no-files-found: ignore
+          retention-days: 7
