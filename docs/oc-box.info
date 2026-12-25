@@ -2420,9 +2420,11 @@ Package registries are not open to working agents either, unless you
 allow them like any other host.  Dependencies are installed before a
 builder or a check copy starts working, from the public Python and npm
 registries, by fixed rules for files in the project's top folder:
-‘uv.lock’ uses ‘uv sync --frozen’, otherwise ‘requirements.txt’ is
-installed into a virtual environment, and ‘package-lock.json’ uses ‘npm
-ci --ignore-scripts’.  Private registries and other package managers are
+‘uv.lock’ uses ‘uv sync --frozen --all-extras’, so checks can import
+optional extras, and ‘uv sync --frozen’ if that fails (for example when
+extras conflict).  Otherwise ‘requirements.txt’ is installed into a
+virtual environment.  ‘package-lock.json’ uses ‘npm ci
+--ignore-scripts’.  Private registries and other package managers are
 not set up.  If installation fails, the run continues with a warning.
 
 Builders can send short notes through the coordinator: a finding, a
@@ -7857,20 +7859,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options249849
-Node: Lifecycle and persistence352359
-Node: Distribution images355013
-Node: Sessions and recovery360672
-Node: Devices and host permissions367642
-Node: Resource reports369999
-Node: Configuration and environment372361
-Node: Files388465
-Node: Exit status399463
-Node: Examples400871
-Node: Troubleshooting403039
-Node: Installation and manuals415710
-Node: Authors and license426501
-Node: See also427108
+Node: Options249975
+Node: Lifecycle and persistence352485
+Node: Distribution images355139
+Node: Sessions and recovery360798
+Node: Devices and host permissions367768
+Node: Resource reports370125
+Node: Configuration and environment372487
+Node: Files388591
+Node: Exit status399589
+Node: Examples400997
+Node: Troubleshooting403165
+Node: Installation and manuals415836
+Node: Authors and license426627
+Node: See also427234
 
 End Tag Table
 

@@ -205,7 +205,10 @@ def prepare_commands(files):
     """
     commands = []
     if "uv.lock" in files:
-        commands.append(["uv", "sync", "--frozen"])
+        # One command: every listed command must succeed, and extras that
+        # conflict with each other must still leave the plain install.
+        sync = "uv sync --frozen"
+        commands.append(["sh", "-c", f"{sync} --all-extras || {sync}"])
     elif "requirements.txt" in files:
         commands.append(["uv", "venv", "{venv}"])
         commands.append(

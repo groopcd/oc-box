@@ -9,6 +9,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -504,7 +505,9 @@ class RunTests(OrchestratorCase):
         run = self.in_state(run_id, "awaiting_plan")
         self.assertEqual(run["base"], BASE)
         self.assertEqual(run["title"], "Do the thing")
-        self.assertEqual(run["plan"]["prepare"], [["uv", "sync", "--frozen"]])
+        self.assertEqual(
+            run["plan"]["prepare"], factory_orch.prepare_commands(["uv.lock"])
+        )
         self.assertEqual(self.engines.called("open", "t1"), [])
         planner = self.engines.called("open", "planner")[0]
         self.assertEqual(planner["rules"], factory_orch.session_rules("read-only"))
@@ -2289,6 +2292,37 @@ class WindowClosedTests(StoredResultsCase):
                     [(row["id"], row["state"]) for row in rows], [(run_id, "ready")]
                 )
                 self.window = True
+
+
+class PrepareCommandTests(unittest.TestCase):
+    def test_uv_installs_all_extras_and_falls_back_when_that_fails(self):
+        [argv] = factory_orch.prepare_commands(["uv.lock", "requirements.txt"])
+        full, plain = "sync --frozen --all-extras", "sync --frozen"
+        self.assertEqual(argv, ["sh", "-c", f"uv {full} || uv {plain}"])
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root, "calls")
+            uv = Path(root, "uv")
+            uv.write_text(
+                '#!/bin/sh\necho "$*" >>"$CALLS"\n'
+                'case "$*" in *--all-extras) exit "$FULL";; esac\nexit "$PLAIN"\n'
+            )
+            uv.chmod(0o755)
+            for full_status, plain_status, calls, status in (
+                (0, 0, [full], 0),
+                (2, 0, [full, plain], 0),
+                (2, 1, [full, plain], 1),
+            ):
+                with self.subTest(full=full_status, plain=plain_status):
+                    log.write_text("")
+                    env = {
+                        "PATH": f"{root}{os.pathsep}{os.defpath}",
+                        "CALLS": str(log),
+                        "FULL": str(full_status),
+                        "PLAIN": str(plain_status),
+                    }
+                    done = subprocess.run(argv, env=env, check=False)
+                    self.assertEqual(done.returncode, status)
+                    self.assertEqual(log.read_text().splitlines(), calls)
 
 
 class CommandLineTests(unittest.TestCase):

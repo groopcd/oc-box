@@ -2177,11 +2177,12 @@ anything the agent can read, including your code.
 Package registries are not open to working agents either, unless you allow them
 like any other host. Dependencies are installed before a builder or a check copy
 starts working, from the public Python and npm registries, by fixed rules for
-files in the project's top folder: `uv.lock` uses `uv sync --frozen`, otherwise
-`requirements.txt` is installed into a virtual environment, and
-`package-lock.json` uses `npm ci --ignore-scripts`. Private registries and other
-package managers are not set up. If installation fails, the run continues with a
-warning.
+files in the project's top folder: `uv.lock` uses
+`uv sync --frozen --all-extras`, so checks can import optional extras, and
+`uv sync --frozen` if that fails (for example when extras conflict). Otherwise
+`requirements.txt` is installed into a virtual environment. `package-lock.json`
+uses `npm ci --ignore-scripts`. Private registries and other package managers are
+not set up. If installation fails, the run continues with a warning.
 
 Builders can send short notes through the coordinator: a finding, a changed
 interface, a blocker or a question, to one task, all builders or the coordinator.
