@@ -154,6 +154,8 @@ class PathRuleTests(Fixture):
             "firefox": self.project / "firefox",
             "getenforce": self.project / "getenforce",
             "uv": self.project / "uv",
+            "kde-open5": self.project / "kde-open5",
+            "kreadconfig6": self.project / "kreadconfig6",
         }
         for name, target in cases.items():
             with self.subTest(tool=name):
