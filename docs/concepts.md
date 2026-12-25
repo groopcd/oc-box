@@ -107,7 +107,7 @@ current entry on a new owner and replaces automatic ambient token/API-key and
 `OPENCODE_AUTH_CONTENT` overrides. Standalone workspaces default to `none`, which
 delivers no vault entries. In host-linked workspaces, native saved/OAuth
 refresh/copy is independent: vault env entries do not replace structured OAuth
-records. Explicit env policies and V2 without a vault retain their documented
+records. A restored workspace gets no saved login while its mode is `none`. Explicit env policies and V2 without a vault retain their documented
 fallback behavior.
 
 Delivered credentials are readable by the agent/tools. Copied auth/config may

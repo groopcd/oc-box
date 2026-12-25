@@ -5038,8 +5038,9 @@ def prepare_runtime(
             if credentials.effective_policy(data)["mode"] == "env"
             else None
         )
+        withheld = credentials.withholds_logins(data)
         auth_content = None
-        if not v2:
+        if not v2 and not withheld:
             auth_content = ambient_auth or (
                 auth.read_text() if auth.is_file() else None
             )
@@ -5057,7 +5058,7 @@ def prepare_runtime(
                 timeout=30,
             )
         mcp_auth = auth.with_name("mcp-auth.json")
-        if not v2 and mcp_auth.is_file():
+        if not v2 and not withheld and mcp_auth.is_file():
             target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/mcp-auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
             with _exec_workdir("/"):
                 mcp_auth_cmd = exec_command(
@@ -5072,17 +5073,19 @@ def prepare_runtime(
         if v2:
             # Credential values move through supported export/import commands and
             # private in-memory capture/stdin, never argv or a host plaintext file.
-            exported = run(
-                host_command(data, "auth", "export"),
-                env=private_host_env(path, data),
-                cwd=path.parent / "controller",
-                capture=True,
-                private=True,
-                timeout=120,
-            )
-            entries = json.loads(exported.stdout)
-            if not isinstance(entries, list):
-                raise BoxError("Invalid OpenCode 2.x credential export.")
+            entries = []
+            if not withheld:
+                exported = run(
+                    host_command(data, "auth", "export"),
+                    env=private_host_env(path, data),
+                    cwd=path.parent / "controller",
+                    capture=True,
+                    private=True,
+                    timeout=120,
+                )
+                entries = json.loads(exported.stdout)
+                if not isinstance(entries, list):
+                    raise BoxError("Invalid OpenCode 2.x credential export.")
             # Native saved/OAuth credentials remain independent of env forwarding.
             if ambient_auth:
                 overrides = opencode_compat.legacy_credentials(ambient_auth)
@@ -8994,6 +8997,10 @@ def credentials_command(args):
     print("Credential forwarding mode: " + selected["mode"])
     print("Selected environment names: " + (", ".join(selected["env"]) or "none"))
     print("Selected vault names: " + (", ".join(selected["vault"]) or "none"))
+    if credentials.withholds_logins(data):
+        print(
+            "Restored workspace: saved OpenCode logins are not copied while the mode is none."
+        )
     if selected["mode"] == "env":
         print(
             "Default env-file workflow: automatic token/key and configured pass_env forwarding remains enabled."
