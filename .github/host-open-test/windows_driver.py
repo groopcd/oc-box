@@ -32,6 +32,12 @@ results = []
 
 user32 = ctypes.windll.user32
 user32.SetProcessDPIAware()
+user32.PostMessageW.argtypes = (
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+)
 
 
 def note(*parts):
@@ -152,12 +158,65 @@ def terminal_windows():
     return handles
 
 
-def focus_terminal():
-    for handle in terminal_windows():
-        user32.ShowWindow(handle, 3)
-        tap(0x12)
-        user32.SetForegroundWindow(handle)
+def open_terminal(project):
+    """Open our own window: the runner's console may itself be a terminal window."""
+    before = set(terminal_windows())
+    note("terminal windows before:", len(before))
+    subprocess.Popen(
+        [
+            "wt.exe",
+            "-w",
+            "new",
+            "--maximized",
+            "new-tab",
+            "wsl.exe",
+            "-d",
+            DISTRO,
+            "-u",
+            "tester",
+            "-e",
+            "bash",
+            f"{TOOLS}/tui.sh",
+            project,
+        ]
+    )
+    for _ in range(60):
+        time.sleep(1)
+        added = [handle for handle in terminal_windows() if handle not in before]
+        if added:
+            return added[0]
+    return None
+
+
+def focus(handle):
+    user32.ShowWindow(handle, 3)
+    tap(0x12)
+    user32.SetForegroundWindow(handle)
     time.sleep(1.5)
+
+
+def close_terminal(handle):
+    user32.PostMessageW(handle, 0x0010, 0, 0)
+    time.sleep(8)
+
+
+def diagnose(tag):
+    image = shot(f"{tag}-diagnose")
+    note(tag, "screen reads:", screen_text(image)[:1500])
+    note(tag, "tui env:", shell("cat ~/tui-env.txt 2>&1"))
+    note(
+        tag,
+        "containers:",
+        shell(
+            "XDG_RUNTIME_DIR=/run/user/$(id -u) "
+            "podman ps -a --format '{{.Names}} {{.Status}}' 2>&1"
+        ),
+    )
+    note(
+        tag,
+        "processes:",
+        shell("ps -eo args | grep -E '[o]c-box|[o]pencode' | cut -c1-160 | head -12"),
+    )
 
 
 def holders():
@@ -181,34 +240,24 @@ def observe(record, viewer, name):
     record["screen_mentions_opened"] = "OPENED" in text.upper()
 
 
-def terminal_cases(tag, project):
-    subprocess.Popen(
-        [
-            "wt.exe",
-            "--maximized",
-            "new-tab",
-            "wsl.exe",
-            "-d",
-            DISTRO,
-            "-u",
-            "tester",
-            "-e",
-            "bash",
-            f"{TOOLS}/tui.sh",
-            project,
-        ]
-    )
-    time.sleep(10)
-    focus_terminal()
+def terminal_cases(tag, window):
+    if not window:
+        results.append({"workspace": tag, "path": "terminal", "error": "no-window"})
+        diagnose(tag)
+        return False
+    time.sleep(8)
+    focus(window)
     if not wait_for("Synthetic", 240, f"{tag}-tui-start"):
         note(tag, "TUI did not show its composer")
+        diagnose(tag)
         results.append({"workspace": tag, "path": "terminal", "error": "tui-not-ready"})
         return False
     time.sleep(3)
-    focus_terminal()
+    focus(window)
     type_text("show files")
     tap(0x0D)
     if not wait_for("OPENTEXT", 120, f"{tag}-tui-reply"):
+        diagnose(tag)
         results.append({"workspace": tag, "path": "terminal", "error": "no-reply"})
         return False
     note(tag, "tui env:", shell("cat ~/tui-env.txt"))
@@ -216,7 +265,7 @@ def terminal_cases(tag, project):
         record = {"workspace": tag, "path": "terminal", "file": name}
         results.append(record)
         close_viewers()
-        focus_terminal()
+        focus(window)
         point = locate(shot(f"{tag}-tui-before-{label}"), label)
         if not point:
             record["error"] = "link-not-found-on-screen"
@@ -226,7 +275,7 @@ def terminal_cases(tag, project):
         observe(record, viewer, f"{tag}-tui-after-{label}")
         note(json.dumps(record))
     close_viewers()
-    focus_terminal()
+    focus(window)
     shot(f"{tag}-tui-end")
     return True
 
@@ -347,18 +396,18 @@ def main():
     shot("desktop-start")
     try:
         for tag, project in WORKSPACES:
+            window = None
             try:
-                if terminal_cases(tag, project):
+                window = open_terminal(project)
+                if terminal_cases(tag, window):
                     studio_cases(tag, project)
             except Exception:
                 traceback.print_exc()
                 results.append({"workspace": tag, "error": "driver-exception"})
                 shot(f"{tag}-driver-exception")
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "WindowsTerminal.exe"], check=False
-            )
+            if window:
+                close_terminal(window)
             close_viewers()
-            time.sleep(5)
     finally:
         model.terminate()
         (OUT / "results.json").write_text(json.dumps(results, indent=2))
