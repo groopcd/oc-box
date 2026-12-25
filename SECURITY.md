@@ -535,6 +535,8 @@ container planted under a familiar name.
   `PYTHONPYCACHEPREFIX` or `__PYVENV_LAUNCHER__`.
 - `TMPDIR`, `TEMP` and `TMP` are dropped when relative or inside a project, so
   downloads and other temporary work stay out of container-writable folders.
+- oc-box and OpenCode configuration is never read through an empty or relative
+  `XDG_CONFIG_HOME`, which would resolve inside the current project.
 - `install.sh` applies the same rules with the current folder's project and the
   registered ones.
 

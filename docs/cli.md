@@ -6219,7 +6219,9 @@ registry when looking up existing workspace IDs; changing it does not migrate
 old resources automatically.
 
 `XDG_CONFIG_HOME` selects the source global OpenCode/oc-box configuration;
-default `~/.config`. `XDG_DATA_HOME` selects the normal host OpenCode data root;
+default `~/.config`. Only an absolute value is used. An empty or relative one
+would name files in the current project, so `~/.config` is read instead (log
+settings refuse a relative value). `XDG_DATA_HOME` selects the normal host OpenCode data root;
 default `~/.local/share`. The installer itself uses fixed `~/.local` paths.
 Container XDG paths use the private home, not host XDG directories.
 

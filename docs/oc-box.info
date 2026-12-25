@@ -6867,10 +6867,12 @@ Otherwise it is ‘$XDG_STATE_HOME/oc-box’, defaulting to
 workspace IDs; changing it does not migrate old resources automatically.
 
 ‘XDG_CONFIG_HOME’ selects the source global OpenCode/oc-box
-configuration; default ‘~/.config’.  ‘XDG_DATA_HOME’ selects the normal
-host OpenCode data root; default ‘~/.local/share’.  The installer itself
-uses fixed ‘~/.local’ paths.  Container XDG paths use the private home,
-not host XDG directories.
+configuration; default ‘~/.config’.  Only an absolute value is used.  An
+empty or relative one would name files in the current project, so
+‘~/.config’ is read instead (log settings refuse a relative value).
+‘XDG_DATA_HOME’ selects the normal host OpenCode data root; default
+‘~/.local/share’.  The installer itself uses fixed ‘~/.local’ paths.
+Container XDG paths use the private home, not host XDG directories.
 
 Without an explicit workspace policy, normal V2 owning launches use all
 current host vault entries.  A present vault replaces ambient automatic
@@ -7864,13 +7866,13 @@ Node: Sessions and recovery360672
 Node: Devices and host permissions367642
 Node: Resource reports369999
 Node: Configuration and environment372361
-Node: Files388465
-Node: Exit status399463
-Node: Examples400871
-Node: Troubleshooting403039
-Node: Installation and manuals415710
-Node: Authors and license426501
-Node: See also427108
+Node: Files388638
+Node: Exit status399636
+Node: Examples401044
+Node: Troubleshooting403212
+Node: Installation and manuals415883
+Node: Authors and license426674
+Node: See also427281
 
 End Tag Table
 

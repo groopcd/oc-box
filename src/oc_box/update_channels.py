@@ -385,7 +385,9 @@ def _release_inventory():
 
 
 def config_path():
-    base = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    # An empty or relative setting would read a file from the current project.
+    raw = os.environ.get("XDG_CONFIG_HOME", "")
+    base = Path(raw) if os.path.isabs(raw) else Path.home() / ".config"
     return base / "oc-box/config.json"
 
 

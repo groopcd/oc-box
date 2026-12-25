@@ -243,6 +243,7 @@ class ChannelBootstrapTests(unittest.TestCase):
     def run_bootstrap(
         self, *args, xdg=True, cwd=None, first=None, tmpdir=None, state=None
     ):
+        """xdg is True for the fixture's folder, False for unset, or a value."""
         self.api_spec.write_text(json.dumps(self.discovery))
         env = {
             **os.environ,
@@ -255,10 +256,10 @@ class ChannelBootstrapTests(unittest.TestCase):
             env["PATH"] = first + ":" + env["PATH"]
         if state:
             env["OC_BOX_STATE_HOME"] = str(state)
-        if xdg:
-            env["XDG_CONFIG_HOME"] = str(self.config)
-        else:
+        if xdg is False:
             env.pop("XDG_CONFIG_HOME", None)
+        else:
+            env["XDG_CONFIG_HOME"] = str(self.config) if xdg is True else xdg
         result = subprocess.run(
             ["sh", str(APP / "install.sh"), *args],
             check=False,
@@ -454,6 +455,21 @@ class ChannelBootstrapTests(unittest.TestCase):
         self.assertEqual(
             json.loads(self.installed.read_text())["commit"], self.stable_commit
         )
+
+    def test_an_empty_or_relative_config_home_never_reads_the_current_folder(self):
+        project = self.root / "project"
+        for base in (project, project / "relative"):
+            (base / "oc-box").mkdir(parents=True)
+            (base / "oc-box/config.json").write_text('{"update_channel":"devel"}')
+        for setting in ("", ".", "relative"):
+            with self.subTest(setting=setting):
+                result = self.run_bootstrap(xdg=setting, cwd=project)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                installed = json.loads(self.installed.read_text())
+                self.assertEqual(installed["argv"][0], "--stable")
+                self.assertEqual(
+                    installed["env"]["XDG_CONFIG_HOME"], str(self.home / ".config")
+                )
 
     def test_invalid_saved_channel_preferences_refuse_before_discovery(self):
         target = self.config / "oc-box/config.json"

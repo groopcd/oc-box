@@ -278,6 +278,30 @@ class UpdateTests(unittest.TestCase):
             self.assertIsNone(updater.automatic_upgrade(self.root))
             self.assertFalse((self.home / ".local").exists())
 
+    def test_auto_update_ignores_config_reached_through_a_relative_setting(self):
+        project = self.root / "project"
+        for base in (project, project / "relative"):
+            (base / "oc-box").mkdir(parents=True)
+            (base / "oc-box/config.json").write_text('{"auto_update":true}')
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        with (
+            patch.object(updater.os, "geteuid", return_value=os.getuid()),
+            patch.object(updater, "_regular_user", return_value=True),
+            patch.object(installation.shutil, "which", return_value=None),
+            patch.object(updater, "_github_upgrade") as upgrade,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            release = installation.install(APP, self.home)
+            os.chdir(project)
+            for setting in ("", ".", "relative"):
+                with (
+                    self.subTest(setting=setting),
+                    patch.dict(os.environ, {"XDG_CONFIG_HOME": setting}),
+                ):
+                    self.assertIsNone(updater.automatic_upgrade(release))
+        upgrade.assert_not_called()
+
     def test_auto_check_lock_does_not_block_another_launcher(self):
         import fcntl
 

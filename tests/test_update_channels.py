@@ -154,6 +154,18 @@ class ChannelTests(unittest.TestCase):
                     channels.selected_channel()
                 self.assertEqual(target.read_text(), content)
 
+    def test_an_empty_or_relative_config_home_uses_the_users_folder(self):
+        home = Path("/home/example")
+        with patch.object(Path, "home", return_value=home):
+            for setting in ("", ".", "relative"):
+                with (
+                    self.subTest(setting=setting),
+                    patch.dict(os.environ, {"XDG_CONFIG_HOME": setting}),
+                ):
+                    self.assertEqual(
+                        channels.config_path(), home / ".config/oc-box/config.json"
+                    )
+
     def test_anonymous_http_refuses_arbitrary_endpoints(self):
         for url in (
             None,

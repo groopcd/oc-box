@@ -1190,7 +1190,8 @@ def automatic_upgrade(root, *, launch_args=None):
         or (root / ".git").exists()
     ):
         return None
-    base = Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
+    raw = os.environ.get("XDG_CONFIG_HOME", "")
+    base = Path(raw) if os.path.isabs(raw) else home / ".config"
     try:
         settings = json.loads((base / "oc-box/config.json").read_text())
     except (OSError, ValueError):

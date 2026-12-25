@@ -1866,6 +1866,11 @@ def _xdg_absolute_dir(env_name):
     return candidate if candidate.is_absolute() else None
 
 
+def _config_home():
+    """An empty or relative setting would read files from the current project."""
+    return _xdg_absolute_dir("XDG_CONFIG_HOME") or Path.home() / ".config"
+
+
 def _protected_host_roots():
     home = Path.home()
     roots = [
@@ -3466,10 +3471,7 @@ def container_env(data):
                 )
             ) and "\0" not in value:
                 forwarded[key] = value
-        settings = (
-            Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-            / "oc-box/config.json"
-        )
+        settings = _config_home() / "oc-box/config.json"
         if not global_vault and settings.is_file():
             extra = read_json(settings).get("pass_env", [])
             for key in extra:
@@ -3861,10 +3863,7 @@ def rewrite_config(value, key=None):
 
 def image_preview_cli_config():
     """Freeze the unchanged CLI base for seeding, never a persistent opt-in."""
-    source = (
-        Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-        / "opencode"
-    )
+    source = _config_home() / "opencode"
     refusal = (
         "--image-preview requires a regular, user-owned cli.json and config "
         "directory without symlinks or group/world write access."
@@ -4091,10 +4090,7 @@ def config_archive(
     """Snapshot user config as bytes. Extracted only inside the container."""
     is_isolated = is_standalone(data) if standalone is None else bool(standalone)
     include_host = (not is_isolated) or bool(seed_host_config)
-    source = (
-        Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-        / "opencode"
-    )
+    source = _config_home() / "opencode"
     source_resolved = source.resolve() if include_host and source.is_dir() else None
     release = data.get("opencode_version", "1.0.0")
     v2 = opencode_compat.major(release) == 2

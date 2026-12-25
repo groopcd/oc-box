@@ -263,6 +263,45 @@ class WorkspaceTests(unittest.TestCase):
         ):
             self.assertNotIn(key, env)
 
+    def test_an_empty_or_relative_config_home_never_reads_the_project(self):
+        home = self.root / "home"
+        chosen = home / ".config"
+        (chosen / "oc-box").mkdir(parents=True)
+        (chosen / "oc-box/config.json").write_text('{"pass_env":["CHOSEN"]}')
+        (chosen / "opencode").mkdir()
+        (chosen / "opencode/opencode.json").write_text('{"model":"chosen/model"}')
+        # The same names a container can create in its project folder.
+        for base in (self.project, self.project / "relative"):
+            (base / "oc-box").mkdir(parents=True)
+            (base / "oc-box/config.json").write_text('{"pass_env":["PLANTED"]}')
+            (base / "opencode").mkdir()
+            (base / "opencode/opencode.json").write_text('{"model":"planted/model"}')
+        data = {**self.data, "credentials": {"mode": "env", "env": [], "vault": []}}
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(self.project)
+        for setting in ("", ".", "relative"):
+            with (
+                self.subTest(setting=setting),
+                patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(home),
+                        "XDG_CONFIG_HOME": setting,
+                        "CHOSEN": "chosen-value",
+                        "PLANTED": "host-value",
+                    },
+                ),
+            ):
+                env = box.container_env(data)
+                self.assertEqual(env.get("CHOSEN"), "chosen-value")
+                self.assertNotIn("PLANTED", env)
+                with tarfile.open(
+                    fileobj=io.BytesIO(box.config_archive(data)), mode="r:gz"
+                ) as archive:
+                    copied = json.load(archive.extractfile("opencode.json"))
+                self.assertEqual(copied["model"], "chosen/model")
+
     def test_container_binds_only_project_and_private_named_home(self):
         calls = []
 
