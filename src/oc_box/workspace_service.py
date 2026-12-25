@@ -3690,7 +3690,6 @@ class _GatewayListenerProof:
         self._lock = threading.Lock()
         self._probe_only = probe_only
         self._managed = managed
-        self._managed_binding = None
         self._listening = False
         self._retired = False
 
@@ -3740,13 +3739,6 @@ class _GatewayListenerProof:
                 return None
             host, port = self._address
             return f"http://{host}:{port}"
-
-    def is_unserved_probe(self, gateway):
-        return (
-            gateway is self._gateway
-            and self._probe_only
-            and self.origin(gateway, listening=False) is not None
-        )
 
     def _close_original(self):
         with self._lock:

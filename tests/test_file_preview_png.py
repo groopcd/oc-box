@@ -226,7 +226,6 @@ class NormalizationTests(unittest.TestCase):
                     image(raw, width=width, height=height)
                 )
                 self.assertEqual(inspect_canonical(canonical), ((width, height), raw))
-                self.assertEqual(png.canonical_raster(canonical), raster)
                 self.assertEqual(len(raster), out_height)
                 self.assertTrue(all(len(row) == out_width * 6 for row in raster))
                 self.assertEqual(
@@ -239,13 +238,10 @@ class NormalizationTests(unittest.TestCase):
                     f"{height - 1 - (height - 1) // (2 * out_height):02x}00",
                 )
 
-    def test_host_raster_derives_alpha_and_row_order_without_reencoding(self):
+    def test_raster_composites_alpha_and_keeps_row_order(self):
         raw = bytes.fromhex("00ff000000ff000080000000ffff00ff00ff")
-        data, _ = png.normalize(image(raw, width=2, height=2))
-        with patch.object(png.zlib, "compressobj", side_effect=AssertionError):
-            self.assertEqual(
-                png.canonical_raster(data), ["202020901010", "0000ff00ff00"]
-            )
+        _, raster = png.normalize(image(raw, width=2, height=2))
+        self.assertEqual(raster, ["202020901010", "0000ff00ff00"])
 
 
 class RefusalTests(unittest.TestCase):
@@ -420,7 +416,6 @@ class RefusalTests(unittest.TestCase):
         uncompressed = chunk(b"IDAT", zlib.compress(RGBA_ROW, level=0))
         valid = SIGNATURE + header() + uncompressed + chunk(b"IEND")
         self.assertIsNone(png.validate_canonical(valid))
-        self.assertEqual(png.canonical_raster(valid), ["123456"])
         for source in (
             image(b"\0\x12\x34\x56", color=2),
             image(RGBA_ROW, before=chunk(b"tEXt", b"Comment\0synthetic")),
@@ -429,12 +424,8 @@ class RefusalTests(unittest.TestCase):
             SIGNATURE + header() + uncompressed + chunk(b"IDAT") + chunk(b"IEND"),
         ):
             png.normalize(source)  # All are otherwise accepted PNG inputs.
-            for check in (png.validate_canonical, png.canonical_raster):
-                with (
-                    self.subTest(check=check.__name__),
-                    self.assertRaises(png.InvalidPNG),
-                ):
-                    check(source)
+            with self.assertRaises(png.InvalidPNG):
+                png.validate_canonical(source)
 
 
 if __name__ == "__main__":
