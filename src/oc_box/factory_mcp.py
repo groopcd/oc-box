@@ -525,7 +525,6 @@ def bridge(box, path, data, session, *, base=None, head=None):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
-                **command.engine_spawn_options,
             )
 
             def ready():

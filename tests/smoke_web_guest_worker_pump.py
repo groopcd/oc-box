@@ -6,6 +6,7 @@ oc-box Gateway, browser routes, Podman, VM, real credentials, or inference.
 """
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -17,15 +18,37 @@ from threading import Event
 from time import monotonic
 from unittest.mock import patch
 
-from smoke_session_sync_v2 import FixtureFailure, private_environment, require
-from smoke_web_studio_guest_native import _pin
+from smoke_session_sync_v2 import (
+    FixtureFailure,
+    bounded,
+    private_environment,
+    require,
+)
 
-from oc_box import opencode_v2_io, web_guest_duplex_host, web_guest_duplex_worker
+from oc_box import opencode_compat, opencode_v2_io
+from oc_box import web_guest_duplex_host, web_guest_duplex_worker
 from oc_box import web_guest_worker_drain, web_native_pair as pair, web_sessions
 
 
 _LIMIT = 16500
+_SHA256 = "ec93043f18f8a6b4d8e71ec9260e292ba6f91b66b142782135d40f0b58b0c152"
 _WORKER = Path(web_guest_duplex_worker.__file__).resolve()
+
+
+def _pin(binary, env, project):
+    digest = sha256()
+    with open(binary, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    require(
+        digest.hexdigest() == _SHA256,
+        "The fixture requires the pinned Linux x64 binary.",
+    )
+    require(
+        opencode_compat.version(bounded([binary, "--version"], env, project, timeout=8))
+        == "2.4.1",
+        "The supplied native version did not match the pinned build.",
+    )
 
 
 def _exchange(fixture, workers, authority, target, *, cookie=None, pairing=False):

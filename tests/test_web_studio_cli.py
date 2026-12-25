@@ -11,11 +11,7 @@ from unittest.mock import Mock, patch
 
 from oc_box import (
     oc_box as box,
-    studio_init_offer,
     web_studio_attach,
-    web_studio_guest_owner,
-    web_studio_installed as studio,
-    workspace_control,
     workspace_service as service,
 )
 
@@ -108,7 +104,7 @@ class DefaultWebStudioCliTests(unittest.TestCase):
                 return_value=contextlib.nullcontext(fake_attached),
             ) as attach_ctl,
             patch.object(
-                web_studio_attach, "run_live_studio", return_value=(0, None)
+                web_studio_attach, "run_live_studio", return_value=0
             ) as run_live,
             patch.object(box, "workspace_lock", side_effect=AssertionError("lock")),
             patch.object(
@@ -161,83 +157,6 @@ class DefaultWebStudioCliTests(unittest.TestCase):
             box._validate_web_release(args, "1.19.5")
         box._validate_web_release(args, "2.4.1")
         box._validate_web_release(args, "2.5.1")
-
-
-class RetainedStoppedStudioReviewTests(unittest.TestCase):
-    """Preserve direct `_web_studio` scope and stop-control fences."""
-
-    def setUp(self):
-        stack = contextlib.ExitStack()
-        self.addCleanup(stack.close)
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        stack.enter_context(
-            patch.dict(
-                os.environ,
-                {"OC_BOX_STATE_HOME": str(root / "state"), "OC_BOX_CONTAINER": ""},
-            )
-        )
-        self.project = root / "project"
-        self.project.mkdir()
-        self.path, self.data = box.create_workspace(self.project, "tumbleweed")
-        self.data.update(ready=True, opencode_version="2.4.1")
-        box.atomic_json(self.path, self.data)
-        self.host = stack.enter_context(
-            patch.object(web_studio_guest_owner, "_regular_host", return_value=True)
-        )
-        self.foreground = Mock()
-        self.terminal = stack.enter_context(
-            patch.object(
-                studio_init_offer,
-                "terminal",
-                side_effect=lambda: contextlib.nullcontext(self.foreground),
-            )
-        )
-        self.run = stack.enter_context(
-            patch.object(
-                studio,
-                "run_workspace",
-                return_value=studio.Result(studio.Step.INIT_UNVERIFIED),
-            )
-        )
-
-    def test_direct_web_studio_review_passes_exact_stop_token_and_modes(self):
-        baseline = workspace_control.request_stop(self.path)
-        for option in ("--read-only", "--send-only"):
-            with self.subTest(option=option):
-                web = service.parse_web_args(
-                    [option, "--workspace", self.data["id"], "--session", "ses_fixture"]
-                )
-                stderr = io.StringIO()
-                with contextlib.redirect_stderr(stderr):
-                    rc = box._web_studio(web)
-                self.assertEqual(rc, 1)
-                self.assertIn(studio.Step.INIT_UNVERIFIED.value, stderr.getvalue())
-                self.run.assert_called_once_with(
-                    box,
-                    self.path,
-                    self.data,
-                    "ses_fixture",
-                    reviewed_stop=baseline,
-                    read_only=option == "--read-only",
-                    send_only=option == "--send-only",
-                )
-                self.run.reset_mock()
-
-    def test_direct_web_studio_refuses_unregistered_or_non_host_foreground(self):
-        unregistered = self.project / "unregistered"
-        unregistered.mkdir()
-        web = service.parse_web_args(
-            ["--project", str(unregistered), "--session", "ses_fixture"]
-        )
-        with self.assertRaises(box.BoxError):
-            box._web_studio(web)
-        self.host.return_value = False
-        web2 = service.parse_web_args(
-            ["--workspace", self.data["id"], "--session", "ses_fixture"]
-        )
-        with self.assertRaises(box.BoxError):
-            box._web_studio(web2)
-        self.run.assert_not_called()
 
 
 if __name__ == "__main__":

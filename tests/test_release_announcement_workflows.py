@@ -303,49 +303,6 @@ class AnnouncementWorkflowTests(unittest.TestCase):
         self.assertFalse(evaluate(gh_release_cond, preflight))
         self.assertFalse(evaluate(publish_cond, preflight))
 
-        # Studio route never runs github_release, requires workflow_dispatch + publish + non-draft.
-        studio_ok = route_context(
-            **{
-                "needs.candidate.outputs.route": "studio",
-                "needs.candidate.outputs.release_draft": "false",
-                "needs.github_release.result": "skipped",
-            }
-        )
-        self.assertFalse(evaluate(gh_release_cond, studio_ok))
-        self.assertTrue(evaluate(publish_cond, studio_ok))
-        self.assertFalse(
-            evaluate(
-                publish_cond,
-                route_context(
-                    **{
-                        "needs.candidate.outputs.route": "studio",
-                        "github.event_name": "release",
-                        "inputs.publish": False,
-                        "needs.candidate.outputs.release_draft": "false",
-                        "needs.github_release.result": "skipped",
-                    }
-                ),
-            )
-        )
-        self.assertFalse(
-            evaluate(
-                publish_cond,
-                route_context(
-                    **{
-                        "needs.candidate.outputs.route": "studio",
-                        "needs.candidate.outputs.release_draft": "true",
-                        "needs.github_release.result": "skipped",
-                    }
-                ),
-            )
-        )
-        self.assertFalse(
-            evaluate(
-                gh_release_cond,
-                route_context(**{"needs.candidate.outputs.route": "studio"}),
-            )
-        )
-
         # Cancelled workflow or any failed/skipped upstream gate blocks publish.
         self.assertFalse(evaluate(publish_cond, route_context(**{"cancelled()": True})))
         for upstream in (
@@ -537,18 +494,6 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                         "inputs.release_tag": tag,
                         "inputs.run_linkedin": True,
                         "needs.build.outputs.publish_validated": validated,
-                    }
-                )
-                self.assertFalse(evaluate(condition(self.hook), context))
-
-    def test_studio_routes_do_not_preview_or_announce(self):
-        for route in ("studio", "hold"):
-            for tag in ("v1.6.99", "v1.7.250.dev0"):
-                context = self.context(
-                    **{
-                        "needs.candidate.outputs.route": route,
-                        "inputs.release_tag": tag,
-                        "inputs.run_linkedin": True,
                     }
                 )
                 self.assertFalse(evaluate(condition(self.hook), context))
@@ -801,36 +746,6 @@ class SelectedDevelToolFenceTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_marked_release_refused_before_preview_or_announcement_dependencies(self):
-        self.selected_tool(self.current_tool)
-        marker = self.root / ".github/studio-release-policy"
-        marker.parent.mkdir()
-        marker.write_text("studio-v1\n")
-        for marked in (False, True):
-            if marked:
-                self.git("add", ".github/studio-release-policy")
-                self.git("commit", "-m", "Select Studio publication")
-            for job_name in ("inspect", "artwork", "announcement"):
-                source = job(
-                    APP.joinpath(".github/workflows/linkedin.yml").read_text(), job_name
-                )
-                guard = source.split("name: Refuse marked Studio releases\n", 1)[1]
-                script = textwrap.dedent(
-                    guard.split("run: |\n", 1)[1].split("\n      - ", 1)[0]
-                )
-                self.assertNotIn(
-                    "BUFFER_API_KEY",
-                    source.split("name: Refuse marked Studio releases", 1)[0],
-                )
-                result = subprocess.run(
-                    ["bash", "-e", "-c", script],
-                    cwd=self.root,
-                    env=self.env,
-                    capture_output=True,
-                    timeout=10,
-                )
-                self.assertEqual(result.returncode == 0, not marked)
-
     def test_current_policy_tool_passes_read_only_canonical_byte_check(self):
         self.selected_tool(self.current_tool)
         self.assertEqual(self.run_script(self.preflight).returncode, 0)
@@ -906,9 +821,7 @@ class SelectedDevelToolFenceTests(unittest.TestCase):
         before = source.index("name: Validate tag and approval before selecting source")
         checkout = source.index("uses: actions/checkout@")
         verify = source.index("name: Verify selected devel tool approval fence")
-        dependencies = source.index(
-            "name: Install hash-locked card renderer"
-        )
+        dependencies = source.index("name: Install hash-locked card renderer")
         secret = source.index("BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}")
         execution = source.index('args=("$ACTION")')
         self.assertLess(before, checkout)

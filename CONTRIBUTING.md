@@ -471,42 +471,6 @@ The channel-aware bootstrap/updater selects immutable published releases and
 verifies their tag/source/version/branch, not arbitrary moving HEAD. See
 [update channels](docs/update-channels.md) for user-facing behavior.
 
-#### Studio exact-byte publication
-
-The tracked `.github/studio-release-policy` marks the candidate before it is
-frozen. A marked release's `published` event cannot upload to PyPI. Use one
-explicit `publish=true` dispatch with the matching release tag from the channel
-branch still at that exact commit. The Studio lane does not trigger a social
-preview or announcement. Keep separate editorial workflows out of this release.
-
-After independent acceptance and runner review, use the same frozen source,
-build-only identity and exact package pair to generate the closed approval:
-
-```sh
-python3 -B tools/studio_release.py /path/to/distributions \
-  --identity /path/to/build-identity.json approve \
-  --studio-result /path/to/private/result.json \
-  --expect-studio-result-sha256 "$REVIEWED_RESULT_SHA256" \
-  --expect-studio-runner-commit "$REVIEWED_RUNNER_COMMIT"
-```
-
-Only the release owner should set the resulting nonsensitive JSON as the
-**repository** Actions variable `STUDIO_RELEASE_APPROVAL`. The workflow uses
-the approval snapshot for its run; the owner reviews it before approving the
-protected `pypi` deployment. Do not copy the report, observations or private
-paths to GitHub. Missing approval or a mismatch blocks Studio publication.
-A matching approval does not itself establish that acceptance or the
-environment protections were reviewed.
-
-Attach the approved wheel and sdist to the matching draft **before** publishing
-it as an immutable GitHub release. GitHub must report `immutable: true` both
-before staging and immediately before upload. Enable and confirm that contract
-before publishing the draft; the workflow has no mutable-release fallback.
-The host workflow downloads and hashes the two assets before installing
-anything from them for package checks, reruns the release gates, and transfers
-those bytes to the existing Trusted Publisher. After the one successful upload,
-compare anonymous GitHub and PyPI downloads against both approved digests.
-
 #### Approved experimental development publication
 
 The owner approved a channel-integrated successor of the separately tested

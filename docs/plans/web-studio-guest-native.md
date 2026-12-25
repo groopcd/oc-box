@@ -1,5 +1,8 @@
 # Managed Studio guest native-cookie verifier (unserved)
 
+> **Removed:** the installed Studio path was deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
 `web_studio_guest_native` implements the cookie-only native verification seam
 of [Studio guest admission](web-studio-guest.md). It serves no HTTP route,
 mints no native cookie or link, and does not change the ordinary HTTP gateway,

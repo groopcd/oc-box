@@ -37,6 +37,7 @@ _BASENAME = re.compile(r"artifact-[0-9a-f]{32}\.(?:png|txt|md|html)")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _RETENTION_SECONDS = 24 * 60 * 60
+_MOUNTINFO_BYTES = 4 * 1024 * 1024
 _MAX_FILES = 128
 _MAX_STORAGE_BYTES = 64 * 1024 * 1024
 _OPENER = "/usr/bin/xdg-open"
@@ -75,6 +76,11 @@ class PreviewError(ValueError):
 _OPEN_FAILURES = frozenset(
     (
         "mount-recheck-unverified",
+        "container-mount-exposes-staging",
+        "overlay-upper-unverified",
+        "overlay-mount-unverified",
+        "mount-could-be-redirected",
+        "custom-args-off",
         "artifact-rejected",
         "desktop-session-unavailable",
         "desktop-tools-unavailable",
@@ -462,6 +468,82 @@ def _resolve_mount_source(path, *, missing_ok):
                 existing,
                 suffix,
             )
+
+
+def _mount_table(pid="self"):
+    """One process's mounts as (device, path in device, mount point, type, options)."""
+    with open(f"/proc/{pid}/mountinfo", "rb") as stream:
+        raw = stream.read(_MOUNTINFO_BYTES + 1)
+    if not raw or len(raw) > _MOUNTINFO_BYTES:
+        raise ValueError("Unreadable mount table")
+
+    def plain(field):
+        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field)
+
+    entries = []
+    for line in os.fsdecode(raw).splitlines():
+        head, separator, tail = line.partition(" - ")
+        fields, rest = head.split(" "), tail.split(" ")
+        if not separator or len(fields) < 6 or len(rest) < 3:
+            raise ValueError("Unreadable mount table")
+        entries.append(
+            (fields[2], plain(fields[3]), plain(fields[4]), rest[0], plain(rest[2]))
+        )
+    return entries
+
+
+def _inside(path, folder):
+    return os.path.commonpath((folder, path)) == folder
+
+
+def _staging_folder():
+    return os.path.join(_storage_root(), _storage_name(os.geteuid()))
+
+
+def overlaps_staging(path):
+    """Whether a configured path contains the staging folder or lies inside it."""
+    spool = _staging_folder()
+    if not os.path.isabs(path):
+        return True
+    return any(
+        _inside(spool, form) or _inside(form, spool)
+        for form in (os.path.normpath(path), os.path.realpath(path))
+    )
+
+
+def staging_exposure(pid):
+    """Whether a process has the staging folder mounted.
+
+    This reads the kernel's mount table, so it sees what was mounted even if the
+    configured source path has since been redirected. An overlay built on the
+    folder counts too. Raises if either mount table cannot be read.
+    """
+    spool = _staging_folder()
+    # Where the folder lives inside its own device; the last, longest mount wins.
+    device, root, point = sorted(
+        (
+            (device, root, point)
+            for device, root, point, _, _ in _mount_table()
+            if _inside(spool, point)
+        ),
+        key=lambda entry: len(entry[2]),
+    )[-1]
+    target = os.path.normpath(os.path.join(root, os.path.relpath(spool, point)))
+    for other, source, _, kind, options in _mount_table(pid):
+        if other == device and (_inside(target, source) or _inside(source, target)):
+            return True
+        if kind != "overlay":
+            continue
+        for option in options.split(","):
+            name, _, value = option.partition("=")
+            if name.rstrip("+") not in ("lowerdir", "upperdir", "workdir"):
+                continue
+            if any(
+                folder.startswith("/") and overlaps_staging(folder)
+                for folder in value.split(":")
+            ):
+                return True
+    return False
 
 
 def _spool_not_mounted(parent, root, name, uid, host_mounts):

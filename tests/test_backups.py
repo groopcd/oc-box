@@ -1117,140 +1117,52 @@ class WorkspaceBackupTests(unittest.TestCase):
             any(command[0] in ("start", "exec") for command in self.operations)
         )
 
-    def test_scoped_backup_captures_only_the_original_home_and_reviewed_registry(self):
-        scope = backups._StudioWorkspaceScope(
-            self.data["id"], "a" * 64, "2026-01-01T00:00:00Z"
-        )
-        info = self.info()
-        info["Id"] = scope.container
-        info["State"].update(
-            Paused=False,
-            Restarting=False,
-            Pid=0,
-            Status="exited",
-            StartedAt=scope.started_at,
-        )
-        info["Mounts"][1]["Name"] = self.data["home_volume"]
-        # A registry walk would refuse on this FIFO even without reading the
-        # seeded host associations. Studio must never present the tree to tar.
-        os.mkfifo(self.path.parent / "controller/host-archive-uncapturable")
-        (self.path.parent / "archive-checkpoint.json").write_text("HOST-ONLY-SENTINEL")
-        args = argparse.Namespace(
-            project=None,
-            workspace=scope.workspace,
-            output=self.archive,
-            portable=False,
-            recipient=[self.recipient],
-            host=False,
-        )
-        review = dict(
-            reviewed_workspace=lambda: (self.path, self.data),
-            reviewed_stopped=scope.stopped,
-            studio_scope=scope,
-            interaction=Mock(),
-        )
+    def test_archive_made_by_studio_restores_with_the_ordinary_command(self):
+        # Studio's workspace backup, since removed, wrote a registry component
+        # holding only the identity and recorded that it had no session hints.
+        record = json.dumps(
+            {"id": self.data["id"], "project": str(self.project)}, sort_keys=True
+        ).encode()
+        registry = io.BytesIO()
+        with tarfile.open(fileobj=registry, mode="w") as archive:
+            entry = tarfile.TarInfo("workspace.json")
+            entry.mode, entry.size = 0o600, len(record)
+            archive.addfile(entry, io.BytesIO(record))
+        hints = {"host_hints": "not-captured"}
+        encrypt_stream = crypto.encrypt_stream
+
+        def studio_components(command, recipient, destination, **kwargs):
+            if Path(destination).name == "registry.age":
+                return crypto.encrypt_bytes(registry.getvalue(), recipient, destination)
+            return encrypt_stream(command, recipient, destination, **kwargs)
+
         self.data["opencode_version"] = "2.4.1"
         box.atomic_json(self.path, self.data)
         native_db = ".local/share/opencode/oc-box-v2.db"
         (self.home / native_db).write_bytes(b"synthetic-original-native-history")
         with (
-            patch.object(box, "session_state", side_effect=AssertionError),
-            patch.object(self, "info", return_value=info),
-            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(box, "session_state", return_value=hints),
+            patch.object(crypto, "encrypt_stream", side_effect=studio_components),
         ):
-            info["Mounts"][1]["Name"] = "another-volume"
-            with self.assertRaisesRegex(crypto.BackupError, "home mount"):
-                backups.make_backup(box, args, **review)
-            self.assertFalse(self.archive.exists())
-            info["Mounts"][1]["Name"] = self.data["home_volume"]
-            backups.make_backup(box, args, **review)
-        (commit,) = (command for command in self.operations if command[0] == "commit")
-        self.assertEqual(commit[:3], ("commit", "--quiet", scope.container))
-        self.assertFalse(self.image_tags)
-        self.assertFalse(
-            any(command[0] in ("stop", "start", "exec") for command in self.operations)
-        )
-        with crypto.opened(self.archive, [self.identity]) as (
-            manifest,
-            encrypted,
-            private,
-        ):
+            self.backup()
+        with crypto.opened(self.archive, [self.identity]) as (manifest, _, _):
             backups.validate_manifest(box, manifest)
-            self.assertEqual(manifest["format_version"], 1)
-            self.assertEqual(manifest["kind"], "full")
-            self.assertEqual(manifest["sessions"], {"host_hints": "not-captured"})
+            self.assertEqual(manifest["sessions"], hints)
             self.assertNotIn("session_count", backups.dashboard_summary(manifest))
             self.assertEqual(
-                backups._workspace_info_table(manifest, [])["sessions"],
-                manifest["sessions"],
+                backups._workspace_info_table(manifest, [])["sessions"], hints
             )
-            component = crypto.decrypt_bytes(encrypted / "registry.age", private)
-            with tarfile.open(fileobj=io.BytesIO(component)) as archive:
-                self.assertEqual(archive.getnames(), ["workspace.json"])
-                self.assertEqual(
-                    json.load(archive.extractfile("workspace.json")),
-                    {"id": self.data["id"], "project": str(self.project)},
-                )
 
-        # The scoped form is readable by the unchanged legacy restore path.
-        _, legacy = self.restore(self.root / "legacy-reader")
-        self.assertEqual(
-            (self.volumes[legacy["home_volume"]] / native_db).read_bytes(),
-            (self.home / native_db).read_bytes(),
-        )
-        _, studio = self._restore_scoped(self.root / "studio-reader", scope)
-        self.assertEqual(
-            (self.volumes[studio["home_volume"]] / native_db).read_bytes(),
-            (self.home / native_db).read_bytes(),
-        )
+        path, data = self.restore(self.root / "restored")
 
-    def _restore_scoped(self, destination, scope):
-        args = argparse.Namespace(
-            project=destination, file=self.archive, identity=[self.identity]
-        )
-        interaction = Mock()
-        interaction.review.return_value = True
-        with (
-            patch.object(box, "session_file", side_effect=AssertionError),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            backups.restore_backup(
-                box,
-                args,
-                studio_scope=scope,
-                interaction=interaction,
-                reviewed_restore=True,
-            )
-        path, data = box.find_workspace(destination)
-        self.assertFalse((path.parent / "sessions.json").exists())
-        self.assertFalse((path.parent / "recovered-registry").exists())
-        self.assertNotIn("session_count", interaction.review.call_args.args[0])
-        self.assertEqual(interaction.inspection.call_args.args[0]["status"], "stopped")
-        return path, data
-
-    def test_studio_restore_reads_legacy_registry_without_installing_host_evidence(
-        self,
-    ):
-        scope = backups._StudioWorkspaceScope(
-            self.data["id"], "a" * 64, "2026-01-01T00:00:00Z"
-        )
-        (self.path.parent / "controller/checkpoint").write_text("OLD-HOST-CHECKPOINT")
-        self.backup(portable=True)
-        with crypto.opened(self.archive, [self.identity]) as (manifest, _, _):
-            self.assertEqual(manifest["sessions"], self.sessions)
-        original = self.archive.read_bytes()
-        _, studio = self._restore_scoped(self.root / "scoped-legacy", scope)
-        self.assertEqual(self.archive.read_bytes(), original)
-        db = ".local/share/opencode/opencode.db"
         self.assertEqual(
-            (self.volumes[studio["home_volume"]] / db).read_bytes(),
-            (self.home / db).read_bytes(),
+            (self.volumes[data["home_volume"]] / native_db).read_bytes(),
+            b"synthetic-original-native-history",
         )
-        path, _ = self.restore(self.root / "ordinary-legacy")
-        self.assertEqual(box.session_state(path)["last"], self.sessions["last"])
+        self.assertEqual(box.session_state(path), {"sessions": [], "last": None})
         self.assertEqual(
-            (path.parent / "recovered-registry/controller/checkpoint").read_text(),
-            "OLD-HOST-CHECKPOINT",
+            [item.name for item in (path.parent / "recovered-registry").iterdir()],
+            ["workspace.json"],
         )
 
     def test_portable_restore_uses_distro_image_and_requires_baseline_setup(self):

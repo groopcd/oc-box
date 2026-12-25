@@ -81,13 +81,7 @@ class SessionProposals:
         self._document, self._grant = document, grant
         self._key = _mac(read_key, b"key")
         self._tree_key = _tree_mac(read_key, b"key")
-        attached = owners._is_attached(document._owner)
-        self._source = (
-            document._owner._reviewed_gateway
-            if attached
-            else document._owner._producer._reviewed_gateway
-        )
-        self._delete_enabled = attached
+        self._source = document._owner._reviewed_gateway
         self._catalog = self._review = self._tree = None
         self._lock = Lock()
 
@@ -119,34 +113,6 @@ class SessionProposals:
                 self._catalog = _Catalog(
                     nonce, rows, min(self._grant.expires_at, monotonic() + 40)
                 )
-
-    def take_backup_choice(self, nonce, index):
-        with self._lock:
-            catalog = self._catalog
-            if (
-                not self._live()
-                or catalog is None
-                or catalog.spent
-                or monotonic() >= catalog.expires
-                or self._tree is not None
-                or (self._review is not None and self._review.result == b"p")
-                or not hmac.compare_digest(nonce, catalog.nonce)
-                or not 0 <= index < len(catalog.rows)
-            ):
-                return None
-            catalog.spent = True
-            return catalog, catalog.rows[index]
-
-    def backup_choice_current(self, selection):
-        with self._lock:
-            return (
-                selection is not None
-                and self._catalog is selection[0]
-                and self._catalog.spent
-                and any(row is selection[1] for row in self._catalog.rows)
-                and self._live()
-                and monotonic() < self._catalog.expires
-            )
 
     def dispatch(self, request):
         document, exchange = self._document, request._exchange
@@ -196,10 +162,10 @@ class SessionProposals:
             ):
                 return
             target, operation = catalog.rows[word[1]], _ACTIONS[word[0]]
-            if operation is Operation.SESSION_DELETE_TREE:
-                if not self._delete_enabled:
-                    return
-            elif (operation is Operation.SESSION_ARCHIVE) is target.archived:
+            if (
+                operation is not Operation.SESSION_DELETE_TREE
+                and (operation is Operation.SESSION_ARCHIVE) is target.archived
+            ):
                 return
             catalog.spent = True
             review = _Review(

@@ -25,7 +25,6 @@ if __package__:
         web_named_protocol,
         web_named_headers,
     )
-    from .web_studio_guest_resident_producer import HeldResidentOwner
 else:
     import history_recovery
     import status_report
@@ -36,7 +35,6 @@ else:
     import web_manager_owner as owners
     import web_named_protocol
     import web_named_headers
-    from web_studio_guest_resident_producer import HeldResidentOwner
 
 
 class ReadKind(Enum):
@@ -165,20 +163,12 @@ _OWNER_CPU_SAMPLERS = WeakKeyDictionary()
 
 def _owner_cpu_sampler(owner):
     """Return a per-owner ContainerCpuSampler for live interval CPU deltas."""
-    # HeldResidentOwner is slotted without __weakref__ (Python 3.10+ compat),
-    # while its 1:1 ResidentOwnerProducer is weakrefable and identity-bound.
-    key = (
-        owner._producer
-        if type(owner) is HeldResidentOwner
-        and getattr(owner, "_producer", None) is not None
-        else owner
-    )
     try:
         with _OWNER_CPU_SAMPLERS_LOCK:
-            sampler = _OWNER_CPU_SAMPLERS.get(key)
+            sampler = _OWNER_CPU_SAMPLERS.get(owner)
             if sampler is None:
                 sampler = status_report.ContainerCpuSampler(max_entries=4)
-                _OWNER_CPU_SAMPLERS[key] = sampler
+                _OWNER_CPU_SAMPLERS[owner] = sampler
             return sampler
     except TypeError:
         return status_report.ContainerCpuSampler(max_entries=4)
@@ -290,32 +280,17 @@ def _pinned_directory(path):
         os.close(fd)
 
 
-def _owner_engine_env(owner):
-    if type(owner) is HeldResidentOwner:
-        if not owner._same_custody():
-            raise web_manager_data.ManagerDataError()
-        return owner._producer._proof._engine_env
-    return owner._engine_env
-
-
 def original_workspace_read(owner, identity, query, *, deadline, current):
     """Use only the original owner/registration and the closed document query."""
-    resident = type(owner) is HeldResidentOwner
 
     def require_current():
-        current_identity = owner.identity if resident else owner._identity
-        if (
-            current_identity is not identity
-            or (resident and not owner._same_custody())
-            or monotonic() >= deadline
-            or not current()
-        ):
+        if owner._identity is not identity or monotonic() >= deadline or not current():
             raise web_manager_data.ManagerDataError()
 
     if type(query) is not ReadQuery or query.session_step is not None:
         raise web_manager_data.ManagerDataError()
     require_current()
-    engine_env = _owner_engine_env(owner)
+    engine_env = owner._engine_env
     scope = web_manager_data.WorkspaceScope(
         identity.workspace_id, identity.container_id
     )
@@ -375,7 +350,7 @@ def _original_report(
     owner, identity, collector, query, *, deadline, require_current, engine_env=None
 ):
     if engine_env is None:
-        engine_env = _owner_engine_env(owner)
+        engine_env = owner._engine_env
     box, scope, record = collector._box, collector._scope, collector._record
     status = query.kind is ReadKind.STATUS
     measure = query.kind is ReadKind.MEASURE

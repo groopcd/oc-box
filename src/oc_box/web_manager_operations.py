@@ -8,7 +8,6 @@ are suitable for an authenticated browser adapter. Local review and confirmation
 must remain on an independent host UI, not callable through browser requests.
 """
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 import re
@@ -30,12 +29,6 @@ class Operation(str, Enum):
     SESSION_UNARCHIVE = "session-unarchive"
     SESSION_DELETE_TREE = "session-delete-tree"
     WORKSPACE_PURGE = "workspace-purge"
-    WORKSPACE_BACKUP = "workspace-backup"
-    WORKSPACE_INSPECT = "workspace-inspect"
-    WORKSPACE_RESTORE = "workspace-restore"
-    SESSION_BACKUP = "session-backup"
-    SESSION_INSPECT = "session-inspect"
-    SESSION_RESTORE = "session-restore"
 
 
 class State(str, Enum):
@@ -105,17 +98,6 @@ class RevalidatedPlan:
     payload: object
 
 
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class LocalResult:
-    """Read-only handle for one displayed operation; never a browser bearer."""
-
-    _coordinator: object
-    _entry: object
-
-    def status(self):
-        return self._coordinator._local_status(self)
-
-
 @dataclass
 class _Entry:
     operation: Operation
@@ -123,9 +105,6 @@ class _Entry:
     state: State = State.WAITING
     stage: Stage | None = None
     review: LocalReview | None = None
-    local_result: LocalResult | None = None
-    handoff_pending: bool = False
-    handoff_payload: object = None
 
 
 _PENDING = (State.WAITING, State.REVIEWING)
@@ -252,24 +231,12 @@ class OperationCoordinator:
             return self._status(entry)
 
     def revoke(self) -> None:
-        """Invalidate browser receipts and unused reviews, not local results."""
+        """Invalidate browser receipts and unused reviews."""
         with self._lock:
             self._revoked = True
             if self._active is not None and self._active.state in _PENDING:
                 self._finish(self._active, State.CANCELLED, monotonic())
             self._entries.clear()
-
-    def _local_status(self, result):
-        with self._lock:
-            now = monotonic()
-            entry = result._entry
-            if (
-                result._coordinator is not self
-                or entry.local_result is not result
-                or (entry.state is not State.RUNNING and entry.deadline <= now)
-            ):
-                return None
-            return self._status(entry)
 
     def review(self, scope: Scope, receipt: str) -> LocalReview | None:
         """Host-only: construct one exact plan for local display."""
@@ -339,81 +306,6 @@ class OperationCoordinator:
             self._finish(entry, State.REFUSED, now)
         self._active = None
         return self._status(entry)
-
-    def begin_local_handoff(self, review, *, revalidate, admission=None):
-        """Host-only: consume exact approval and fence the browser before draining.
-
-        The foreground must hold on to the returned read handle and claim the
-        continuation once, after checking the actual retirement evidence. The
-        coordinator itself has no lifecycle authority. No executor runs here.
-        An optional admission context guards only the final transition. It must
-        be bounded and must not enter this coordinator while its lock is held.
-        """
-        with self._lock:
-            entry = self._claim(review)
-        if entry is None:
-            return None
-        retained = False
-        try:
-            verified = _call_adapter(revalidate, review.plan)
-            with self._lock:
-                if not self._approved(entry, review, verified):
-                    return None
-                guard = nullcontext(True) if admission is None else admission()
-                with guard as admitted:
-                    if admitted is not True or (
-                        admission is not None
-                        and not self._approved(entry, review, verified)
-                    ):
-                        return None
-                    result = LocalResult(self, entry)
-                    entry.local_result = result
-                    entry.handoff_pending = True
-                    entry.handoff_payload = verified.payload
-                    entry.state = State.RUNNING
-                    entry.stage = Stage.CLEANUP
-                    self._revoked = True
-                    self._entries.clear()
-                    retained = True
-                    return result
-        finally:
-            if not retained:
-                with self._lock:
-                    self._settle(entry, Outcome.UNCERTAIN)
-        return None
-
-    def finish_local_handoff(self, result, *, drained):
-        """Host-only, one call. An unverified drain never calls the executor."""
-        with self._lock:
-            entry = self._active
-            if (
-                type(result) is not LocalResult
-                or entry is None
-                or entry.state is not State.RUNNING
-                or entry.local_result is not result
-                or not entry.handoff_pending
-            ):
-                return None
-            entry.handoff_pending = False
-            payload = entry.handoff_payload
-            entry.handoff_payload = None
-            entry.stage = Stage.PREPARING
-        outcome = Outcome.UNCERTAIN
-        try:
-            if drained is True:
-                reported = _call_adapter(
-                    self._execute,
-                    self._scope,
-                    entry.operation,
-                    payload,
-                    lambda stage: self._progress(entry, stage),
-                )
-                if type(reported) is Outcome:
-                    outcome = reported
-        finally:
-            with self._lock:
-                status = self._settle(entry, outcome)
-        return status
 
     def confirm_and_dispatch(self, review: LocalReview, *, revalidate) -> Status | None:
         """Host-only: consume this exact review after the user's local approval.

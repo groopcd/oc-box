@@ -62,7 +62,7 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
      oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
      oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
      oc-box attach --broker --session ID [--project PATH | --workspace ID]
-     oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
+     oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
      oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
      oc-box purge --workspace ID --discard-guarded
      oc-box purge --cleanup
@@ -672,22 +672,14 @@ ineligible.  Containers changed outside oc-box (for example with ‘podman
 update --ulimit’) are not supported migration sources; those changes are
 not always detectable.
 
-For an eligible stopped stable OpenCode 2.x workspace that positively
-lacks a container init, a foreground owning ‘oc-box start’ can also
-offer preparation for Web Studio.  The single ‘Convert now? [y/N]’
-review identifies the existing container, explains what is retained, and
-approves the same safeguard's snapshot-and-replacement transaction.  ‘N’
-or Enter continues the normal start without recording a preference, so
-the next eligible start can ask again.  There is no offer for attached
-clients, non-interactive starts, an already enrolled runtime floor, or
-an unverified local init or store.
+If a container has no init, ‘oc-box reset’ rebuilds the container with
+one.  The rebuild keeps the project and private home and discards
+changes to the container OS.
 
-The Studio replacement briefly starts the staged container, verifies
-access to the original project and private home, and proves it stops on
-one ‘TERM’ without escalation before retiring the parked original.  It
-does not open a browser.  The legacy rebuild option cannot adopt an
-incomplete Studio conversion; preserve the resources if the outcome is
-uncertain.
+A release that offered a Web Studio conversion during ‘oc-box start’ may
+have left it unconfirmed.  oc-box then refuses to start, reset or purge
+that workspace, and neither replacement flag adopts it.  Keep the
+existing containers and private volume and inspect them from the host.
 
 If Podman confirms that the OS snapshot failed before the name switch
 and oc-box can still verify the original resources, you may separately
@@ -768,6 +760,8 @@ refreshing native configuration or unlocking credentials:
      oc-box preferences --project ~/devel/demo --host-clipboard-symlinks off
      oc-box preferences --project ~/devel/demo --host-clipboard off
      oc-box preferences --project ~/devel/demo --host-file-open on
+     oc-box preferences --project ~/devel/demo --host-file-open-podman-args off
+     oc-box preferences --project ~/devel/demo --host-file-open-strict on
      oc-box preferences --project ~/devel/demo --image-preview on
      oc-box preferences --project ~/devel/demo --live-history-sync off
      oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
@@ -790,6 +784,38 @@ Turning it off applies at once.  Turning it on applies the next time
 started.  A terminal client's ‘--no-host-file-open’ does not apply to
 Studio.  Files open on the machine that runs ‘oc-box web’.
 
+**Workspaces created with ‘--podman-arg’.** oc-box cannot fully check
+what custom Podman arguments give a workspace.  Studio and the terminal
+still offer host file opening there, with a caution.  For the strict
+behaviour, save ‘--host-file-open-podman-args off’; it applies at once
+to a running client.  Turning it back on applies the next time the
+client or ‘oc-box web’ starts.
+
+**What is checked before every host open.** A staged copy must not be
+reachable from any container.  oc-box checks the configured mounts and
+also asks what each running container really has mounted, so a bind
+mount that was redirected after a restart is found.  Opening is refused
+if the staging folder is mounted, if a container was given its own
+overlay ‘upperdir’ inside a folder a container can write, or if a
+container has an overlay (‘:O’) mount whose folders Podman does not
+report, as happens with ‘fuse-overlayfs’.  By default, an overlay whose
+lower folder was redirected and then put back is not found.  Access
+granted other than by a mount, such as ‘--privileged’, ‘--pid=host’, a
+control socket or a desktop settings folder, can still let a program in
+a workspace change what your desktop opens.
+
+**The strict mount check** (‘--host-file-open-strict on’, off by
+default).  What a running container reports is its own view, and a
+deliberately hostile container can narrow it (for example with ‘chroot’)
+to hide a redirected mount.  With the strict check, oc-box also refuses
+while any running container mounts a folder from inside a folder that a
+container can write, such as database data kept in a project or a
+project subfolder mounted a second time.  It also covers overlay lower
+folders.  It judges by the containers that exist at that moment, so it
+cannot account for one that redirected a folder and was then removed.
+Turning it on applies to a running client at once; turning it off
+applies the next time the client or ‘oc-box web’ starts.
+
 ‘--project’ and ‘--workspace’ are mutually exclusive.  With no change
 option this is read-only.  The independent settings accept ‘on’/‘off’
 except ‘--startup-logo’:
@@ -799,15 +825,19 @@ except ‘--startup-logo’:
 | ‘--host-clipboard’ | ‘off’: no clipboard shortcut | |
 ‘--host-clipboard-symlinks’ | ‘on’: follow ordinary links for clipboard
 file imports | | ‘--host-file-open’ | Follow the verified installation
-policy for host file opening | | ‘--image-preview’ | ‘off’: no launcher
-image-preview override; keep native settings | | ‘--live-history-sync’ |
-‘on’: run paced background history sync during owning V2 launches | |
-‘--live-history-sync-sidebar’ | ‘on’: show live history sync status in
-the right sidebar when live sync is enabled | | ‘--features-sidebar’ |
-‘on’: show active oc-box features in the right sidebar on native V2 TUI
-clients | | ‘--factory’ | ‘on’: offer the ‘/factory’ menu on launches
-that start the workspace | | ‘--startup-logo ascii\|graphics’ |
-‘graphics’: cube PNG where supported; otherwise ‘[/]’ |
+policy for host file opening | | ‘--host-file-open-podman-args’ | ‘on’:
+offer host file opening in workspaces created with ‘--podman-arg’ | |
+‘--host-file-open-strict’ | ‘off’: do not refuse mounts only because a
+container could have redirected them | | ‘--image-preview’ | ‘off’: no
+launcher image-preview override; keep native settings | |
+‘--live-history-sync’ | ‘on’: run paced background history sync during
+owning V2 launches | | ‘--live-history-sync-sidebar’ | ‘on’: show live
+history sync status in the right sidebar when live sync is enabled | |
+‘--features-sidebar’ | ‘on’: show active oc-box features in the right
+sidebar on native V2 TUI clients | | ‘--factory’ | ‘on’: offer the
+‘/factory’ menu on launches that start the workspace | | ‘--startup-logo
+ascii\|graphics’ | ‘graphics’: cube PNG where supported; otherwise ‘[/]’
+|
 
 The symlink preference can be saved independently, even while clipboard
 importing is off; it takes effect on a later enabled client.  The strict
@@ -1363,29 +1393,20 @@ message (PNG, JPEG, GIF or WebP images, PDF, or text files), at most 20
 MiB each and 25 MiB in total.  Attachments need the default full mode,
 not ‘--read-only’ or ‘--send-only’.  - **Status**, **Sessions**
 (paginated workspace catalog, favorites, archive, unarchive, tree
-inspection, session-tree delete with host-TTY confirmation, and
-‘.ocsession’ backup), **Logs** (private activity and preparation rings),
-and **Storage** (with explicit measurement).  - **Terminals**
-(persistent native session shell PTY with resize, pop-out, docking,
-detach, and reconnect).  - **Settings** (saves of Studio display choices
-and future-client workspace preferences in ‘ui-preferences.json’, host
-logging settings and automatic resource ceilings).  - **Backup/Restore**
-(live read-only ‘.ocbox’/‘.ocsession’ inspection, live ‘.ocsession’
-backup/restore, and new-directory workspace restore).  - **Factory** (a
-view next to Chat, with a session open; not with ‘--ssh’ or
-‘--ssh-host’): orchestrator runs and the review workflows.  See
-[factory](#factory).
+inspection, and session-tree delete with host-TTY confirmation),
+**Logs** (private activity and preparation rings), and **Storage** (with
+explicit measurement).  - **Terminals** (persistent native session shell
+PTY with resize, pop-out, docking, detach, and reconnect).  -
+**Settings** (saves of Studio display choices and future-client
+workspace preferences in ‘ui-preferences.json’, host logging settings
+and automatic resource ceilings).  - **Factory** (a view next to Chat,
+with a session open; not with ‘--ssh’ or ‘--ssh-host’): orchestrator
+runs and the review workflows.  See [factory](#factory).
 
-Stopped-only mutations remain strictly enforced: **Workspace backup**
-(‘full’/‘portable’) and **Workspace purge** never stop or mutate an
-externally owned running workspace.  When attached to a running owner,
-workspace backup and purge refuse and direct you to stop the owner
-first.  When ‘oc-box web’ owns the launch, an approved workspace backup
-disconnects Studio, waits for attached clients, syncs host history,
-stops the container, and runs ‘oc-box backup’ on the positively verified
-stopped workspace.  Destructive confirmations, archive host paths, and
-encryption passphrases stay on the host controlling terminal and never
-cross browser DOM or HTTP/WebSocket payloads.
+Studio does not back up, restore, or remove workspaces; use ‘oc-box
+backup’, ‘oc-box restore’, and ‘oc-box purge’ on the host.  Destructive
+confirmations stay on the host controlling terminal and never cross
+browser DOM or HTTP/WebSocket payloads.
 
 Optional restriction flags ‘--read-only’ and ‘--send-only’ (mutually
 exclusive) limit Studio to read-only browsing or text-Send-only access
@@ -1416,8 +1437,8 @@ Podman or OpenCode needed):
 
 Local ‘oc-box’ opens one multiplexed SSH session, forwards both exact
 remote loopback ports to local ‘127.0.0.1’, and opens Studio locally
-once both tunnels are active.  Remote vault unlocks, backup passphrases,
-and confirmations remain on that interactive SSH terminal.
+once both tunnels are active.  Remote vault unlocks and confirmations
+remain on that interactive SSH terminal.
 
 From inside an existing SSH session on the remote host:
 
@@ -1452,9 +1473,8 @@ the owner.
 
 The retired single-origin ‘/auth/oc-box-sessions’ iframe wrapper and
 ‘--studio’, ‘--attachments’, and ‘--workspace-layout’ flags have been
-removed.  Browser-side Studio UI external acceptance currently covers
-Brave (‘studio-workspace-only-v2-brave’); the automated browser tests
-run in both Chromium and Firefox.
+removed.  The automated Studio browser tests run in both Chromium and
+Firefox.
 
 When the OpenCode 2.x UI of ‘oc-box start’, ‘reset’ or ‘web’ ends while
 conversation turns, background commands or subagents are still running,
@@ -5239,9 +5259,10 @@ Request host file opening for this native ‘start’ (including the
 implicit command) or ‘reset’ TUI client.  Applies to an owning client or
 an additional ‘start’ client; it does not change a running owner's
 settings.  A positive request requires interactive, stable native
-OpenCode 2.x under direct Konsole, Yakuake, or Windows Terminal on WSL 2
-and is incompatible with custom Podman arguments.  If actual mount or
-desktop admission later fails, host opening stays off.
+OpenCode 2.x under direct Konsole, Yakuake, or Windows Terminal on WSL
+2.  In a workspace created with ‘--podman-arg’ it also follows
+[‘--host-file-open-podman-args’](#-host-file-open-podman-args).  If
+actual mount or desktop admission later fails, host opening stays off.
 
 5.68 -no-host-file-open
 =======================
@@ -5270,7 +5291,26 @@ checkout, ‘python3 tools/demo_startup_logo.py ascii’ and ‘python3
 tools/demo_startup_logo.py graphics’ preview the badge with synthetic
 output, without launching a workspace or saving preferences.
 
-5.70 Experimental Ctrl-click host file opening
+5.70 -host-file-open-podman-args
+================================
+
+With ‘on|off’ under [‘preferences’](#preferences): whether Studio and
+the terminal offer host file opening in a workspace created with
+‘--podman-arg’, when host file opening is enabled for it.  The default
+is ‘on’.  oc-box cannot fully check what custom Podman arguments give a
+workspace, so ‘off’ keeps the strict behaviour.  See
+[preferences](#preferences) for the risk and when a change takes effect.
+
+5.71 -host-file-open-strict
+===========================
+
+With ‘on|off’ under [‘preferences’](#preferences): whether host file
+opening also refuses while any container has a mount that a container
+could have redirected.  The default is ‘off’.  See
+[preferences](#preferences) for what this protects against and what it
+refuses.
+
+5.72 Experimental Ctrl-click host file opening
 ==============================================
 
 With no saved workspace choice, the current development-channel GitHub
@@ -5317,21 +5357,22 @@ remote resources do not carry over.  This is not a test of the original
 page's appearance or behavior.
 
 Other formats, special files, filesystem links, unsafe paths, changing
-files and unexpected mounts are refused.  Custom Podman arguments
-disable the experiment.  Use direct Konsole, Yakuake, or Windows
-Terminal on WSL 2 with mouse reporting enabled.  Kitty is not supported
-by this experiment: its optional terminal remote control can inject raw
-input.  The host must have trusted ‘/usr/bin/xdg-open’ and
-‘/usr/bin/xdg-mime’, a desktop session (WSLg on Windows), and a private
-‘XDG_RUNTIME_DIR’.  Incomplete mount inspection disables host opening.
-The check covers the current local Podman store and registered projects;
-it is not a census of other engines or atomic with container starts.  If
-a stopped container references a missing mount source, oc-box checks the
-path and its nearest existing parent for overlap.  Missing active
-sources, dangling links, and inaccessible sources still block host
-opening.  Do not mount workspace data onto the host runtime or staging
-directory; this check does not prove isolation for arbitrary host bind
-layouts.
+files and unexpected mounts are refused.  Workspaces created with
+‘--podman-arg’ follow
+[‘--host-file-open-podman-args’](#-host-file-open-podman-args).  Use
+direct Konsole, Yakuake, or Windows Terminal on WSL 2 with mouse
+reporting enabled.  Kitty is not supported by this experiment: its
+optional terminal remote control can inject raw input.  The host must
+have trusted ‘/usr/bin/xdg-open’ and ‘/usr/bin/xdg-mime’, a desktop
+session (WSLg on Windows), and a private ‘XDG_RUNTIME_DIR’.  Incomplete
+mount inspection disables host opening.  The check covers the current
+local Podman store and registered projects; it is not a census of other
+engines or atomic with container starts.  If a stopped container
+references a missing mount source, oc-box checks the path and its
+nearest existing parent for overlap.  Missing active sources, dangling
+links, and inaccessible sources still block host opening.  Do not mount
+workspace data onto the host runtime or staging directory; this check
+does not prove isolation for arbitrary host bind layouts.
 
 The host relay grants at most one bounded transfer per matched modified
 click.  OpenCode chooses the link target; opt in only for a workspace
@@ -5362,7 +5403,7 @@ handlers at their normal settings; this feature does not use them.  It
 is not available in web, V1, plain host OpenCode, or the
 maintenance/session terminals.
 
-5.71 -host-drop
+5.73 -host-drop
 ===============
 
 Experimental and **enabled by default per workspace** for supported
@@ -5484,7 +5525,7 @@ guarantee, nor a new live-host acceptance result.  See ‘SECURITY.md’ and
      oc-box --project ~/devel/demo --no-host-drop
      oc-box preferences --project ~/devel/demo --host-drop off
 
-5.72 -no-host-drop
+5.74 -no-host-drop
 ==================
 
 Save host importing disabled for future workspace TUI clients and open
@@ -5493,7 +5534,7 @@ neither flag live-toggles existing clients.  To change only the
 preference without opening a TUI, use ‘oc-box preferences --host-drop
 off’.
 
-5.73 -host-clipboard
+5.75 -host-clipboard
 ====================
 
 Experimental, **off by default, with a saved per-workspace host
@@ -5679,7 +5720,7 @@ See the short [host test guide](host-clipboard-testing.md).  Focused
 mocked tests are not acceptance of KDE/Wayland/X11 behavior or native
 image composition.
 
-5.74 -no-host-clipboard
+5.76 -no-host-clipboard
 =======================
 
 Save clipboard importing disabled for future workspace TUI clients and
@@ -5689,7 +5730,7 @@ changes the independent host-drop preference.  A saved strict symlink
 choice is retained.  To change only policy, use ‘oc-box preferences
 --host-clipboard off’.
 
-5.75 -host-clipboard-symlinks
+5.77 -host-clipboard-symlinks
 =============================
 
 Save ordinary symlink following for clipboard file imports for this and
@@ -5699,7 +5740,7 @@ effective enabled clipboard preference: a saved enable is enough, or
 combine with ‘--host-clipboard’.  Accepted only on ‘start’ or ‘reset’,
 and mutually exclusive with ‘--no-host-clipboard-symlinks’.
 
-5.76 -no-host-clipboard-symlinks
+5.78 -no-host-clipboard-symlinks
 ================================
 
 Save strict no-symlink clipboard sources for this and future workspace
@@ -5718,7 +5759,7 @@ while clipboard importing is off.
      oc-box --project ~/devel/demo
      oc-box preferences --project ~/devel/demo --host-clipboard-symlinks on
 
-5.77 -credential-mode none|env|selected|vault
+5.79 -credential-mode none|env|selected|vault
 =============================================
 
 With ‘credentials’, save an explicit forwarding mode for that workspace.
@@ -5740,14 +5781,14 @@ existing selection:
      oc-box credentials --project ~/devel/demo --credential-mode none --clear-credentials
      oc-box credentials --project ~/devel/demo --credential-mode vault --clear-credentials
 
-5.78 -send-only
+5.80 -send-only
 ===============
 
 Web only.  Open Studio with text Send enabled while keeping composer
 setters, terminals, and manager write panels disabled.  Mutually
 exclusive with ‘--read-only’.
 
-5.79 -runtime-guard
+5.81 -runtime-guard
 ===================
 
 Enroll an existing stopped standard OpenCode 2.x workspace on an owning
@@ -5758,7 +5799,7 @@ admission; there is no switch to delete the version fence.  This option
 is not a request for rollback, and does not apply to attach-only clients
 or ‘reset’.
 
-5.80 -runtime-slots
+5.82 -runtime-slots
 ===================
 
 Owning ‘start’ only.  Create or launch a read-only ‘digest-slot’ (schema
@@ -5782,7 +5823,7 @@ existing standard workspaces without a slot volume.
 
      oc-box start --project ~/devel/demo --runtime-slots
 
-5.81 -convert-legacy-container
+5.83 -convert-legacy-container
 ==============================
 
 Owning ‘start’ only.  Explicitly approve the one-time stopped legacy
@@ -5791,7 +5832,7 @@ interrupted replacement.  Preserve the existing project, private home
 and installed OS. Normal guarded runtime checks still apply.  The flag
 is not an environment or workspace preference.
 
-5.82 -rebuild-legacy-container
+5.84 -rebuild-legacy-container
 ==============================
 
 Owning ‘start’ only.  After a confirmed OS snapshot failure, approve
@@ -5800,7 +5841,7 @@ conversation volume.  This discards changes to the old writable OS layer
 and reinstalls baseline tools.  It is mutually exclusive with
 ‘--convert-legacy-container’.
 
-5.83 -no-vault
+5.85 -no-vault
 ==============
 
 V2-only, for one **owning** start (including ‘--import-session’), reset,
@@ -5819,7 +5860,7 @@ processes.
      oc-box reset --project ~/devel/demo --no-vault
      oc-box web --project ~/devel/demo --no-vault --no-open
 
-5.84 -live-history-sync
+5.86 -live-history-sync
 =======================
 
 V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
@@ -5848,7 +5889,7 @@ backup/restore.
      oc-box start --project ~/devel/demo --live-history-sync
      oc-box web --project ~/devel/demo --live-history-sync --no-open
 
-5.85 -no-live-history-sync
+5.87 -no-live-history-sync
 ==========================
 
 V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
@@ -5868,7 +5909,7 @@ launching a workspace, use ‘oc-box preferences --live-history-sync off’.
      oc-box reset --project ~/devel/demo --no-live-history-sync
      oc-box web --project ~/devel/demo --no-live-history-sync --no-open
 
-5.86 -live-history-sync-sidebar
+5.88 -live-history-sync-sidebar
 ===============================
 
 V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
@@ -5893,7 +5934,7 @@ or informational commands reject both startup flags.
      oc-box preferences --project ~/devel/demo --live-history-sync-sidebar on
      oc-box start --project ~/devel/demo --live-history-sync-sidebar
 
-5.87 -no-live-history-sync-sidebar
+5.89 -no-live-history-sync-sidebar
 ==================================
 
 V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
@@ -5910,7 +5951,7 @@ preferences --live-history-sync-sidebar off’.
      oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
      oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 
-5.88 -factory
+5.90 -factory
 =============
 
 Offer the Factory menu in the OpenCode terminal: use ‘/factory’ or
@@ -5947,14 +5988,14 @@ it just after your own key press, interrupting what you type; the menu
 runs on the host, reads only what you type at it and starts nothing by
 itself.  If it does not open on a very slow machine, try again.
 
-5.89 -no-factory
+5.91 -no-factory
 ================
 
 Start without the ‘/factory’ menu this time, whatever the saved choice.
 Only ‘start’ accepts it.  Use ‘oc-box preferences --factory off’ to save
 the choice.
 
-5.90 -features-sidebar
+5.92 -features-sidebar
 ======================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -5973,7 +6014,7 @@ startup flags.
      oc-box preferences --project ~/devel/demo --features-sidebar on
      oc-box start --project ~/devel/demo --features-sidebar
 
-5.91 -no-features-sidebar
+5.93 -no-features-sidebar
 =========================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -5987,7 +6028,7 @@ launching a workspace, use ‘oc-box preferences --features-sidebar off’.
      oc-box start --project ~/devel/demo --no-features-sidebar
      oc-box reset --project ~/devel/demo --no-features-sidebar
 
-5.92 -env-secret NAME
+5.94 -env-secret NAME
 =====================
 
 With ‘credentials’, append an uppercase environment credential name to
@@ -6000,7 +6041,7 @@ per-name selections are refused in vault mode; choose an explicit
 env/selected mode to use them.  Example: ‘oc-box credentials
 --credential-mode selected --env-secret PERSONAL_GITHUB_TOKEN’.
 
-5.93 -vault-secret NAME
+5.95 -vault-secret NAME
 =======================
 
 With ‘credentials’, select an existing encrypted vault entry name to
@@ -6012,7 +6053,7 @@ selected with -env-secret.  Example: ‘oc-box credentials
 --credential-mode selected --vault-secret BRAVE_API_KEY’.  Vault mode
 instead uses every current entry and refuses nonempty per-name lists.
 
-5.94 -clear-credentials
+5.96 -clear-credentials
 =======================
 
 With ‘credentials’, clear both saved env-name and vault-name lists
@@ -6024,7 +6065,7 @@ workflow without deleting encrypted vault entries.  Use
 ‘--credential-mode vault --clear-credentials’ to replace selections with
 dynamic global V2 use.  Clearing alone does not change the mode.
 
-5.95 -output FILE
+5.97 -output FILE
 =================
 
 Backup-only.  Required new encrypted backup output pathname.  Its parent
@@ -6034,7 +6075,7 @@ destination created during capture.  Example: ‘oc-box backup --project
 ~/devel/demo --output /backup/demo.ocbox’.  The archive suffix is
 conventional; the versioned format is checked on restore.
 
-5.96 -portable
+5.98 -portable
 ==============
 
 Backup-only.  Omit the container OS image while retaining project,
@@ -6045,7 +6086,7 @@ packages and native-cache compatibility are the user's responsibility.
 Example: ‘oc-box backup --project ~/devel/demo --portable --output
 /backup/demo.ocbox’.
 
-5.97 -recipient AGE_KEY
+5.99 -recipient AGE_KEY
 =======================
 
 Backup-only, repeatable (up to 16).  Encrypt the backup key envelope to
@@ -6056,8 +6097,8 @@ recipients are not secret; private identities must be stored
 independently of the archive and project.  Example: ‘oc-box backup
 --recipient age1PUBLIC_KEY --output /backup/demo.ocbox’.
 
-5.98 -host
-==========
+5.100 -host
+===========
 
 For ‘backup’, include the [host migration
 component](#include-host-settings-for-migration).  Without a workspace
@@ -6067,14 +6108,14 @@ vault; omit ‘--project’ for a host-only restore from either type of
 host-containing archive.  A host-only archive cannot be used with
 ‘--project’.
 
-5.99 -opencode-auth-export FILE
-===============================
+5.101 -opencode-auth-export FILE
+================================
 
 For ‘backup --host’, include a native V2 credential export from a
 private file, or use ‘-’ for a binary stdin stream.  The export is
 encrypted separately and is never printed by ‘oc-box backup-info’.
 
-5.100 -include-opencode
+5.102 -include-opencode
 =======================
 
 For ‘restore --host’, additionally install the native OpenCode profile
@@ -6082,7 +6123,7 @@ and saved credentials when present.  Requires separate typed
 confirmation and fresh destination paths.  It does not activate or start
 OpenCode.
 
-5.101 -identity FILE
+5.103 -identity FILE
 ====================
 
 Restore/backup-info only, repeatable.  Read a native age X25519 private
@@ -6093,7 +6134,7 @@ backups instead use age's terminal prompt.  No identity text or
 passphrase is accepted through argv/environment.  Example: ‘oc-box
 backup-info /backup/demo.ocbox --identity ~/.config/backup-age-key.txt’.
 
-5.102 -persisted
+5.104 -persisted
 ================
 
 With ‘sync’ only, attempt a guarded snapshot from an existing, verified
@@ -6103,7 +6144,7 @@ are not admitted.  This option does not fall back to ordinary ‘sync’ if
 the snapshot is refused.  It cannot declare earlier unfinished work
 complete.
 
-5.103 -repair-interrupted
+5.105 -repair-interrupted
 =========================
 
 With ‘sync’ only, review eligible interrupted subagent sessions through
@@ -6119,7 +6160,7 @@ PATH’ or ‘--workspace ID’ may accompany the option; it cannot be
 combined with ‘--persisted’ or other sync options.  See [Guided repair
 of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
-5.104 -plan
+5.106 -plan
 ===========
 
 With ‘reset’ only, preview the action for the registered workspace and
@@ -6127,7 +6168,7 @@ the requested options, including ‘--recreate’ if supplied.  The preview
 validates the registration and options without inspecting Podman,
 unlocking credentials, or writing state.
 
-5.105 -recreate
+5.107 -recreate
 ===============
 
 With ‘reset’ only, explicitly rebuild the container OS and launch
@@ -6136,7 +6177,7 @@ additional Podman create options, or to apply fixed limits as part of a
 rebuild.  The project, private home, and session history are retained;
 OS-layer changes are discarded.
 
-5.106 -cpus NUMBER
+5.108 -cpus NUMBER
 ==================
 
 Set the CPU quota in core units; fractions such as ‘2.5’ are accepted by
@@ -6148,7 +6189,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --cpus 8
 
-5.107 -memory SIZE
+5.109 -memory SIZE
 ==================
 
 Set the memory limit using Podman size syntax, such as ‘512m’, ‘8g’, or
@@ -6162,7 +6203,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --memory 16g
 
-5.108 -pids-limit NUMBER
+5.110 -pids-limit NUMBER
 ========================
 
 Set the container's task limit (threads included); default ‘2048’.
@@ -6172,7 +6213,7 @@ new value when recreating a missing container for a registered
 workspace.  Example: ‘oc-box reset --project ~/devel/demo --pids-limit
 4096’.
 
-5.109 -swap SIZE
+5.111 -swap SIZE
 ================
 
 Reset-only.  Set the swap allowance independently of RAM. Use a
@@ -6181,7 +6222,7 @@ workspace needs a finite RAM limit, and the host must already support
 swap accounting.  Use ‘--auto-swap-max SIZE|off’ to control automatic
 increases separately.
 
-5.110 -auto-pids-max N|off
+5.112 -auto-pids-max N|off
 ==========================
 
 With ‘reset’ only, save a host-side ceiling for automatic task
@@ -6190,21 +6231,21 @@ threads), or ‘off’ to disable automatic task increases.  Automatic
 ceilings can be saved together, separately from other reset changes,
 without starting a client or changing the container.
 
-5.111 -auto-cpus-max N|off
+5.113 -auto-cpus-max N|off
 ==========================
 
 With ‘reset’ only, save a host-side ceiling for automatic CPU quota
 increases.  Use a positive number of cores up to 1024, with up to three
 decimal places, or ‘off’ to disable automatic CPU increases.
 
-5.112 -auto-memory-max SIZE|off
+5.114 -auto-memory-max SIZE|off
 ===============================
 
 With ‘reset’ only, save a host-side ceiling for automatic RAM increases.
 Use a positive binary size such as ‘16g’ that resolves to whole bytes,
 up to 1 PiB, or ‘off’ to disable automatic RAM increases.
 
-5.113 -auto-swap-max SIZE|off
+5.115 -auto-swap-max SIZE|off
 =============================
 
 With ‘reset’ only, save a host-side ceiling for automatic swap increases
@@ -6212,7 +6253,7 @@ independently of RAM. Use a positive binary size such as ‘4g’ that
 resolves to whole bytes, up to 1 PiB, or ‘off’ to disable automatic swap
 increases.
 
-5.114 -device MAPPING
+5.116 -device MAPPING
 =====================
 
 Add a persistent Podman mapping, repeatable.  Supports
@@ -6226,7 +6267,7 @@ does not install an NPU/GPU SDK.
      oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
      oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 
-5.115 -podman-arg=-OPTION[=VALUE]
+5.117 -podman-arg=-OPTION[=VALUE]
 =================================
 
 Append one literal long-option token to the Podman create command before
@@ -6262,7 +6303,7 @@ options extend the default boundary as requested by the host operator.
 Podman and the host's rootless permissions determine which settings are
 available.
 
-5.116 -clear-devices
+5.118 -clear-devices
 ====================
 
 Clear all saved ‘--device’ mappings before adding any new ones on this
@@ -6273,7 +6314,7 @@ does not remove a device passed as a raw Podman option; use
      oc-box reset --project ~/devel/demo --recreate --clear-devices
      oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 
-5.117 -clear-podman-args
+5.119 -clear-podman-args
 ========================
 
 Clear saved additional Podman options before appending replacements.
@@ -6283,7 +6324,7 @@ dedicated device list unchanged.
      oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
        --podman-arg=--shm-size=2g
 
-5.118 -delete-sessions
+5.120 -delete-sessions
 ======================
 
 Purge-only.  Delete recorded host archive session copies as well as
@@ -6294,7 +6335,7 @@ workspaces, which have no host archives, and for runtime-guarded
 workspaces.  Example: ‘oc-box purge --workspace WORKSPACE_ID
 --delete-sessions’.
 
-5.119 -all
+5.121 -all
 ==========
 
 Purge-only.  Remove environment resources, recorded host session
@@ -6303,14 +6344,14 @@ untracked files.  The directory identity and marker must still match.
 Refused for runtime-guarded workspaces.  Example: ‘oc-box purge
 --project ~/devel/disposable --all’.
 
-5.120 -y, -yes
+5.122 -y, -yes
 ==============
 
 Skip purge's ID-prefix confirmation.  Purge-only; it does not answer
 OpenCode questions or bypass permissions on other commands.  Example:
 ‘oc-box purge --workspace WORKSPACE_ID --all --yes’.
 
-5.121 -discard-guarded
+5.123 -discard-guarded
 ======================
 
 Purge-only.  With ‘--workspace WORKSPACE_ID’ and no other options,
@@ -6321,7 +6362,7 @@ may contain unsynced conversations; the project, host archives,
 registration and original fence are preserved.  See [purge](#purge) for
 the supported host profile and refusal conditions.
 
-5.122 -cleanup
+5.124 -cleanup
 ==============
 
 Purge-only.  Review all registered workspaces with missing project
@@ -7758,22 +7799,22 @@ Tag Table:
 Node: Top210
 Node: Name769
 Node: Synopsis930
-Node: Description7090
-Node: Commands13267
-Node: Options247014
-Node: Lifecycle and persistence349203
-Node: Distribution images351857
-Node: Sessions and recovery357516
-Node: Devices and host permissions364486
-Node: Resource reports366843
-Node: Configuration and environment369205
-Node: Files382988
-Node: Exit status393986
-Node: Examples395394
-Node: Troubleshooting397562
-Node: Installation and manuals410233
-Node: Authors and license421024
-Node: See also421631
+Node: Description7161
+Node: Commands13338
+Node: Options248211
+Node: Lifecycle and persistence351390
+Node: Distribution images354044
+Node: Sessions and recovery359703
+Node: Devices and host permissions366673
+Node: Resource reports369030
+Node: Configuration and environment371392
+Node: Files385175
+Node: Exit status396173
+Node: Examples397581
+Node: Troubleshooting399749
+Node: Installation and manuals412420
+Node: Authors and license423211
+Node: See also423818
 
 End Tag Table
 

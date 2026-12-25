@@ -8,9 +8,7 @@ stopped or new workspace).
 
 Preserves Studio's dual-origin loopback isolation, one-use fragment invite,
 non-extractable HMAC-SHA256 subkeys, commit-and-reveal iframe pairing, and
-host-side authority for destructive/secret operations, while keeping
-stopped-only mutations (`WORKSPACE_BACKUP` while attached, `WORKSPACE_PURGE`)
-honestly refused.
+host-side authority for destructive/secret operations.
 """
 
 from contextlib import ExitStack, contextmanager
@@ -45,12 +43,10 @@ if __package__:
         ui_state,
         web_guest_worker_drain as workers,
         web_manager_access as access,
-        web_manager_archive_receiver as archive_receiver,
         web_manager_document_reads as document_reads,
         web_manager_foreground as foreground,
         web_manager_foreground_settings as settings_driver,
         web_manager_native_pair as pairing,
-        web_manager_operations as operations,
         web_manager_owner as owners,
         web_manager_possession as possession,
         web_manager_reservations as ports,
@@ -60,8 +56,6 @@ if __package__:
         web_manager_terminal_browser as terminal_wire,
         web_manager_terminal_frames as terminal_frames,
         web_manager_terminal_stream as terminal_stream,
-        web_manager_workspace_actions as workspace_actions,
-        web_manager_workspace_proposals as workspace_proposals,
         web_named_protocol,
         web_studio_commands,
         web_studio_file_preview,
@@ -72,7 +66,6 @@ if __package__:
         workspace_service,
     )
     from .web_manager_access import Capability
-    from .web_manager_operations import Operation, State, Status
     from .web_manager_stock_session import is_active_root, valid_session
 else:
     import native_tabs
@@ -85,12 +78,10 @@ else:
     import ui_state
     import web_guest_worker_drain as workers
     import web_manager_access as access
-    import web_manager_archive_receiver as archive_receiver
     import web_manager_document_reads as document_reads
     import web_manager_foreground as foreground
     import web_manager_foreground_settings as settings_driver
     import web_manager_native_pair as pairing
-    import web_manager_operations as operations
     import web_manager_owner as owners
     import web_manager_possession as possession
     import web_manager_reservations as ports
@@ -100,8 +91,6 @@ else:
     import web_manager_terminal_browser as terminal_wire
     import web_manager_terminal_frames as terminal_frames
     import web_manager_terminal_stream as terminal_stream
-    import web_manager_workspace_actions as workspace_actions
-    import web_manager_workspace_proposals as workspace_proposals
     import web_named_protocol
     import web_studio_commands
     import web_studio_file_preview
@@ -111,7 +100,6 @@ else:
     import workspace_preferences
     import workspace_service
     from web_manager_access import Capability
-    from web_manager_operations import Operation, State, Status
     from web_manager_stock_session import is_active_root, valid_session
 
 
@@ -523,6 +511,10 @@ class AttachedStudioOwner:
         )
         # Like a terminal client, Studio fixes host opening when it starts.
         self.host_file_open_at_start = web_studio_file_preview.host_open_choice(self)
+        self.host_open_custom_args_at_start = (
+            web_studio_file_preview.custom_args_choice(self)
+        )
+        self.host_open_strict_at_start = web_studio_file_preview.strict_choice(self)
 
     @property
     def identity(self):
@@ -1546,7 +1538,7 @@ class AttachedStudioOwner:
                 is True,
             }
             for field in fields
-            if field["kind"] == "switch"
+            if field["kind"] == "switch" and field.get("applies", True)
         ]
 
     def live_settings_read(self):
@@ -2574,9 +2566,10 @@ class AttachedStudioOwner:
     def host_mount_sources(self, *, deadline=None, check=None):
         """Host paths containers can reach, or None when host open is unverified."""
         if __package__:
-            from . import file_preview, history_recovery
+            from . import file_preview, file_preview_host, history_recovery
         else:
             import file_preview
+            import file_preview_host
             import history_recovery
 
         def verify():
@@ -2590,6 +2583,8 @@ class AttachedStudioOwner:
         box = self.owner.box
         container = self.identity.container_id
         verify()
+        custom_args = web_studio_file_preview.custom_args_allowed(self)
+        strict = web_studio_file_preview.strict_required(self)
         with history_recovery.budget(self._read_timeout(deadline, 10)):
             # The same checks as the terminal opener: verified project and home
             # mounts, then every host path mounted into any local container.
@@ -2599,16 +2594,31 @@ class AttachedStudioOwner:
                 self._connection,
                 engine_env=self._engine_env,
                 notify=False,
+                custom_args=custom_args,
             )
             if binding is None or binding[0] != container:
                 return None
+            refusals = []
             sources = file_preview.host_export_mounts(
                 box,
                 self.pinned_data(),
                 container,
+                refusals=refusals,
                 engine_env=self._engine_env,
+                custom_args=custom_args,
+                strict=strict,
             )
         verify()
+        for reason in (
+            "container-mount-exposes-staging",
+            "overlay-upper-unverified",
+            "overlay-mount-unverified",
+            "mount-could-be-redirected",
+        ):
+            if reason in refusals:
+                raise file_preview_host.PreviewError(
+                    "A container mount is unsafe.", reason=reason
+                )
         return sources
 
     def live_file_preview(self, payload, *, deadline=None, check=None):
@@ -3111,7 +3121,7 @@ def run_live_studio(
 ):
     """Serve Studio directly against a live attached or owned V2 workspace.
 
-    Returns ``(exit_code, pending_owned_backup)``.
+    Returns the exit code.
     """
     if current_thread() is not main_thread():
         raise AttachedStudioError("Studio must run on the main thread.")
@@ -3366,11 +3376,11 @@ def run_live_studio(
                             cancelled=lambda: not live_pre_enroll() or enroll_ready(),
                         )
                         if ended is not None:
-                            return 0, None
+                            return 0
                     else:
                         sleep(_SLICE)
                 else:
-                    return 0, None
+                    return 0
 
                 # Auto-approve read capabilities immediately in default live mode;
                 # keep explicit review for --read-only / --send-only when interactive.
@@ -3402,7 +3412,7 @@ def run_live_studio(
                     grant_seconds=LIVE_GRANT_SECONDS,
                 )
                 if grant is None:
-                    return 0, None
+                    return 0
 
                 settings_broker = None
                 session_actions = None
@@ -3425,11 +3435,11 @@ def run_live_studio(
                     settings_broker=settings_broker,
                     session_actions=session_actions,
                 )
-                return 0, None
+                return 0
             except (EOFError, OSError, TimeoutError, termios.error):
-                return 0, None
+                return 0
         except KeyboardInterrupt:
-            return 0, None
+            return 0
         finally:
             if terminal_broker is not None:
                 try:

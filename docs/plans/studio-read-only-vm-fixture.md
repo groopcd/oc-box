@@ -1,5 +1,8 @@
 # Installed Studio read-only VM fixture
 
+> **Removed:** the installed Studio path and its acceptance harness were deleted.
+> This page is kept as a design record; the files and commands it names are gone.
+
 This is a focused observation of the normal installed
 `oc-box web --studio --read-only --session …` path. It has a separate runner,
 report and exit from the full external acceptance batch. Its result is

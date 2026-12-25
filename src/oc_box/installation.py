@@ -31,7 +31,6 @@ CORE_RUNTIME_FILES = (
     "runtime_safeguard.py",
     "runtime_slot.py",
     "entrypoint_migration.py",
-    "studio_approval.py",
     "guarded_discard.py",
     "guarded_purge.py",
     "purge_projection.py",
@@ -67,12 +66,8 @@ CORE_RUNTIME_FILES = (
     "factory_ui_relay.py",
     "web_ssl.py",
     "web_studio_guest_durable_fence.py",
-    "web_studio_guest_native_control.py",
-    "web_studio_guest_native_retirement.py",
-    "web_studio_guest_native_startup.py",
     "web_studio_compat.py",
     "web_studio_guest_owner.py",
-    "web_studio_guest_resident_supervisor.py",
     "web_named_stop_fence.py",
     "studio_registry.py",
     "web_tls.py",
@@ -100,12 +95,6 @@ CORE_RUNTIME_FILES = (
     "oc-box-mark.png",
     "workspace_control.py",
     "process_identity.py",
-    "history_overlap_domains.py",
-    "history_overlap_engine.py",
-    "history_overlap_engine_config.py",
-    "history_overlap_io.py",
-    "history_overlap_order.py",
-    "history_overlap_remote.py",
     "history_overlap_writer.py",
     "host_archive_service.py",
     "live_history_sync.py",
@@ -230,10 +219,6 @@ CORE_RUNTIME_FILES = (
 )
 STUDIO_RUNTIME_FILES = (
     "studio_init_offer.py",
-    "studio_session_provenance.py",
-    "studio_stopped_projection.py",
-    "studio_stopped_restore.py",
-    "studio_stopped_writer.py",
     "web_sessions.py",
     "web_sessions.js",
     "web_sessions.css",
@@ -249,10 +234,6 @@ STUDIO_RUNTIME_FILES = (
     "web_manager_settings.py",
     "web_manager_settings_proposals.py",
     "web_manager_settings_panel.mjs",
-    "web_manager_backup_review.py",
-    "web_manager_workspace_actions.py",
-    "web_manager_archive_receiver.py",
-    "web_manager_workspace_proposals.py",
     "web_manager_session_actions.py",
     "web_manager_resident_sessions.py",
     "web_manager_tree_preflight.py",
@@ -262,7 +243,6 @@ STUDIO_RUNTIME_FILES = (
     "web_manager_owner.py",
     "web_manager_foreground.py",
     "web_manager_foreground_settings.py",
-    "web_manager_retained.py",
     "web_manager_ingress.py",
     "web_manager_page.py",
     "web_manager_possession.py",
@@ -280,7 +260,6 @@ STUDIO_RUNTIME_FILES = (
     "web_manager_slash.mjs",
     "web_manager_studio.css",
     "web_manager_frame_bootstrap.mjs",
-    "web_manager_operation_panels.mjs",
     "web_manager_orch.py",
     "web_manager_orch_panels.mjs",
     "web_manager_terminal.py",
@@ -289,8 +268,6 @@ STUDIO_RUNTIME_FILES = (
     "web_manager_terminal_commands.py",
     "web_manager_terminal_stream.py",
     "web_manager_terminal_browser.py",
-    "web_manager_resident_terminal.py",
-    "web_manager_terminal_selection.py",
     "web_manager_terminal_panel.mjs",
     "web_manager_terminal_handoff.mjs",
     "web_manager_terminal_window.mjs",
@@ -311,54 +288,7 @@ STUDIO_RUNTIME_FILES = (
     "web_guest_worker_drain.py",
     "web_studio_guest.py",
     "web_studio_attach_exchange.py",
-    "web_studio_guest_binding.py",
-    "web_studio_guest_cookie_duplex.py",
-    "web_studio_guest_gateway.py",
-    "web_studio_guest_http.py",
-    "web_studio_guest_ingress.py",
-    "web_studio_guest_native.py",
-    "web_studio_guest_live_history.py",
-    "web_studio_guest_restore_delta.py",
-    "web_studio_guest_restore_apply.py",
-    "web_studio_guest_host_history.py",
-    "web_studio_guest_passive_stop.py",
-    "web_studio_installed.py",
-    "web_studio_host_static_config.py",
-    "web_studio_provider_metadata.py",
-    "web_studio_provider_endpoint.py",
     "web_studio_provider_https.py",
-    "web_studio_guest_startup_inputs.py",
-    "web_studio_guest_static_config.py",
-    "web_studio_guest_native_entry.py",
-    "web_studio_guest_native_host.py",
-    "web_studio_guest_owner_coordinator.py",
-    "web_studio_guest_resident_producer.py",
-    "web_studio_guest_resident_carrier.py",
-    "web_studio_guest_resident_authority.py",
-    "web_studio_guest_prepared_profile.py",
-    "web_studio_guest_prepared_supervisor.py",
-    "web_studio_guest_prepared_terminal.py",
-    "web_studio_guest_prepared_wire.py",
-    "web_studio_guest_prepared_work.py",
-    "web_studio_guest_root_preflight.py",
-    "web_studio_guest_prepared_carrier.py",
-    "web_studio_guest_terminal_attachment.py",
-    "web_studio_guest_terminal_authority.py",
-    "web_studio_guest_terminal_carrier.py",
-    "web_studio_guest_terminal_exit.py",
-    "web_studio_guest_terminal_loan.py",
-    "web_studio_guest_terminal_oci.py",
-    "web_studio_guest_terminal_oci_load.py",
-    "web_studio_guest_crun_trace.py",
-    "web_studio_guest_terminal_issuer.py",
-    "web_studio_guest_terminal_peer.py",
-    "web_studio_guest_terminal_sibling.py",
-    "studio_terminal_first_exec.py",
-    "studio_terminal_shell_view.py",
-    "studio_terminal_placement.py",
-    "studio_terminal_size.py",
-    "web_studio_guest_read.py",
-    "web_studio_guest_selection.py",
     "web_studio_guest_send.py",
     "web_named_studio_client.mjs",
     "web_named_foreground.py",
@@ -398,7 +328,6 @@ PROGRAM_FILES = RUNTIME_FILES + RESOURCE_FILES
 
 STUDIO_ENTRY_FILES = (
     "web_studio_attach.py",
-    "web_studio_installed.py",
     "web_ssh.py",
 )
 
@@ -1109,6 +1038,21 @@ def _inspect_rollback_candidate(
         present_links.add(name)
     if not {"oc_box.py", "build-info.json", "docs", "completions"} <= present_links:
         return None
+    # An earlier release may ship files this installer no longer lists. Its
+    # other regular files are hidden bookkeeping and feature markers.
+    try:
+        for name in os.listdir(cand_fd):
+            if name.startswith(".") or name.endswith("-support.json"):
+                continue
+            entry_info = os.lstat(name, dir_fd=cand_fd)
+            if (
+                stat.S_ISREG(entry_info.st_mode)
+                and entry_info.st_uid == uid
+                and entry_info.st_dev == root_dev
+            ):
+                present_links.add(name)
+    except OSError:
+        return None
 
     assets = {}
     for folder, filename in (
@@ -1340,6 +1284,17 @@ def rollback_release(home, *, active_release, check=False):
                             os.unlink(name, dir_fd=target_fd)
                     except OSError:
                         pass
+            # Activating a newer release removed the links for files it no longer
+            # ships. Recreate the chosen release's, only where nothing exists.
+            for name in sorted(
+                present_links.difference(
+                    PROGRAM_FILES, ("build-info.json", "docs", "completions")
+                )
+            ):
+                try:
+                    os.symlink("current/" + name, name, dir_fd=target_fd)
+                except FileExistsError:
+                    pass
             # Reconcile saved feature preferences with the rolled-back release so
             # subsequent upgrades/reinstalls do not re-apply aborted changes.
             features_meta = _read_verified_file(
@@ -1564,6 +1519,8 @@ def install(
             # never lazy-loads modules from a half-updated or newer directory.
             wrapper = host_file_open_policy.launcher_bytes(release)
             current = target / "current"
+            # Read before activation; this includes what earlier releases linked.
+            present = sorted(entry.name for entry in target.iterdir())
             outputs[current] = _activate_link(
                 target / ".current-next",
                 current,
@@ -1574,7 +1531,10 @@ def install(
             # Preserve documented/legacy installed paths as pointers into the
             # current release, including build metadata and manual sources.
             selected_links = {*selected_files, "build-info.json", "docs", "completions"}
-            for name in (*PROGRAM_FILES, "build-info.json", "docs", "completions"):
+            # A name this release no longer ships is left dangling unless visited.
+            for name in dict.fromkeys(
+                (*PROGRAM_FILES, "build-info.json", "docs", "completions", *present)
+            ):
                 destination = target / name
                 if name in selected_links:
                     if destination.is_dir() and not destination.is_symlink():

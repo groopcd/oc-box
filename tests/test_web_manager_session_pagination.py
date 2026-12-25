@@ -14,8 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from oc_box import web_manager_document_reads as document
 from oc_box import web_manager_ingress as ingress
 from oc_box import web_manager_resident_sessions as native
-from oc_box.web_studio_guest_binding import _ResidentLease
-from oc_box.web_studio_guest_resident_producer import HeldResidentOwner
+from oc_box import web_studio_attach as attach
 
 
 _PROJECT = "/fixture/project"
@@ -64,16 +63,11 @@ class PairedSessionPaginationTests(unittest.TestCase):
             _live=lambda: True,
         )
         source = SimpleNamespace(_coordinator=self.coord)
-        owner = HeldResidentOwner(
-            ready=SimpleNamespace(identity=identity),
-            run=None,
-            custody=None,
-            _producer=SimpleNamespace(
-                _proof=SimpleNamespace(data={"project": _PROJECT}),
-                _reviewed_gateway=source,
-            ),
-        )
-        lease = _ResidentLease(source, owner, identity)
+        owner = attach.AttachedStudioOwner.__new__(attach.AttachedStudioOwner)
+        owner._identity = identity
+        owner._reviewed_gateway = source
+        owner.data = {"project": _PROJECT}
+        lease = SimpleNamespace(owner=owner, identity=identity)
         self.identity = identity
         self.native_reads = []
         self.drift = None
@@ -327,8 +321,9 @@ class PairedSessionPaginationTests(unittest.TestCase):
         self.assertIsNotNone(newer)
         self.assertIsNone(self.proof(b"sessions/newer", newer, original))
         self.assertEqual(self.native_reads, before)
-        self.assertTrue(self.reader._closed.is_set())
-        self.assertIsNone(self.broker._catalog)
+        # A live attached tab keeps its grant and its last published page.
+        self.assertFalse(self.reader._closed.is_set())
+        self.assertEqual(self.broker._catalog.nonce, older)
 
     def test_project_drift_during_step_drops_catalog_without_native_list_retry(self):
         self.read(b"approval")
@@ -338,7 +333,7 @@ class PairedSessionPaginationTests(unittest.TestCase):
         self.assertIsNone(self.read(b"sessions/older", original)[1])
         self.assertEqual(self.native_reads[before:], [b"/api/info", b"/api/location"])
         self.assertIsNone(self.reader._session_view)
-        self.assertIsNone(self.dispatch(b"sessions"))
+        self.assertIsNone(self.broker._catalog)
 
     def test_expired_grant_releases_no_page_and_does_not_read_native(self):
         self.read(b"approval")

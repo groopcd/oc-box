@@ -1059,151 +1059,37 @@ test("Paired Sessions Favorites stay local across signed page steps and a refuse
   }
 });
 
-test("Session backup keeps only the proved receiver across manager navigation and read revocation", { timeout: 5000 }, async () => {
-  for (const proveBeforeLoss of [true, false]) {
-    const clock = followClock();
-    const f = fixture({ attach: false, window: clock.window });
-    const sibling = "d".repeat(32);
-    const origin = `http://manager.${sibling}.localhost:40127`;
-    const archiveOrigin = `ws://result.${sibling}.localhost:40128`;
-    const actionsMount = f.document.createElement("div");
-    actionsMount.dataset = { archiveResult: archiveOrigin };
-    actionsMount.hidden = true;
-    f.app.append(actionsMount);
-    for (const mount of [f.mount, actionsMount]) {
-      mount.parentNode = f.app;
-      mount.isConnected = true;
-    }
-
-    const slot = Buffer.alloc(32, 4), seed = Buffer.alloc(32, 17);
-    const catalog = Buffer.alloc(32, 21), challenge = Buffer.alloc(32, 22);
-    const mac = (key, domain, ...parts) => {
-      const signature = createHmac("sha256", key).update(domain);
-      for (const part of parts) signature.update(part);
-      return signature.digest();
-    };
-    const enrollmentKey = await webcrypto.subtle.importKey("raw", seed,
+test("Only the live marker on the read mount keeps the reader after a failed read", { timeout: 3000 }, async () => {
+  for (const live of [true, false]) {
+    const f = fixture({ attach: false });
+    const origin = `http://manager.${"c".repeat(32)}.localhost:40125`;
+    f.mount.isConnected = true;
+    f.mount.parentNode = f.app;
+    if (live) f.mount.dataset = { liveOperations: "true" };
+    const enrollmentKey = await webcrypto.subtle.importKey("raw", Buffer.alloc(32, 0x67),
       { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const readKey = mac(seed, "oc-box/studio-manager/read-key/v1\0", slot);
-    const operationDomain = "oc-box/studio-manager/workspace-operation-";
-    const sessionKey = mac(readKey, `${operationDomain}session-backup-key/v1\0`);
-    const selection = deferred(), requestButton = deferred(), readLoss = deferred();
-    const opened = deferred(), sent = deferred(), completed = deferred();
-    const requests = [];
-    let resultKey, connections = 0;
-    f.document.textChanged = (node, text) => {
-      if (text === "Select for backup") selection.resolve(node);
-      if (text === "Request: Back up sessions") requestButton.resolve(node);
-      if (text === "Workspace snapshot could not be verified.") readLoss.resolve();
-      if (/The host verified completion/.test(text)) completed.resolve(node);
-    };
-    class Socket extends EventTarget {
-      static OPEN = 1;
-      constructor(url, protocol) {
-        super();
-        assert.equal(++connections, 1);
-        assert.equal(url, `${archiveOrigin}/oc-box/studio/archive-result`);
-        assert.equal(protocol, "oc-box.archive-result.v1");
-        this.protocol = protocol;
-        this.readyState = Socket.OPEN;
-        this.sends = 0;
-        opened.resolve(this);
-      }
-      send(data) {
-        assert.equal(++this.sends, 1);
-        assert.deepEqual(Buffer.from(data),
-          mac(resultKey, "oc-box/studio-manager/archive-receiver-prove/v1\0", challenge));
-        sent.resolve();
-      }
-      emit(bytes) {
-        this.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(bytes).buffer }));
-      }
-      close() { this.readyState = 3; }
-    }
-    const window = Object.assign(clock.window, {
-      document: f.document, isSecureContext: true,
+    let requests = 0;
+    const window = Object.assign(new EventTarget(), {
+      document: f.document,
       location: { origin, href: `${origin}/studio` },
-      crypto: webcrypto, CryptoKey: enrollmentKey.constructor, atob, btoa, WebSocket: Socket,
-      fetch(url, { body, credentials }) {
-        assert.equal(credentials, "omit");
-        requests.push(url);
-        if (url === `${origin}/oc-box/studio/session-backup/propose`) {
-          const fields = new URLSearchParams(body);
-          const ticket = Buffer.from(fields.get("ticket"), "base64url");
-          const word = Buffer.from(fields.get("word"), "base64url");
-          assert.deepEqual(Buffer.from(fields.get("catalog"), "base64url"), catalog);
-          assert.deepEqual(word, Buffer.concat([Buffer.from("s"), Buffer.alloc(31)]));
-          assert.deepEqual(Buffer.from(fields.get("proof"), "base64url"),
-            mac(sessionKey, `${operationDomain}propose/v1\0`, ticket, catalog, word));
-          resultKey = mac(sessionKey, `${operationDomain}archive-receiver-key/v1\0`, ticket, catalog, word);
-          return { status: 204, url, type: "basic", redirected: false,
-            headers: new Headers({ "Cache-Control": "no-store" }) };
-        }
-        const [stage, token] = url.slice(`${origin}/oc-box/studio/read/`.length).split("/");
-        assert.ok(url.startsWith(`${origin}/oc-box/studio/read/`));
-        if (token === "status") throw new Error("Synthetic read scope loss");
-        assert.ok(token === "approval" || token === "sessions");
-        const nonce = token === "sessions" ? catalog : Buffer.alloc(32, 20);
-        const word = nonce.toString("base64url");
-        if (stage === "challenge") return reply(url, word, "text/plain");
-        assert.equal(stage, "confirm");
-        assert.equal(body, `challenge=${word}&proof=${
-          mac(readKey, `oc-box/studio-manager/read-proof/v1\0${token}\0`, nonce).toString("base64url")}`);
-        const raw = token === "approval" ? { capabilities: ["sessions", "status"] } : {
-          sessions: [{ id: "ses_fixture", title: "Fixture", child: false, archived: false, parent: null }],
-          page: 0, total: 1, view: word, sessionBackupReview: word,
-        };
-        return reply(url, JSON.stringify(raw), "application/json");
-      },
+      isSecureContext: true,
+      navigator: {},
+      crypto: webcrypto, CryptoKey: enrollmentKey.constructor, atob, btoa,
+      setTimeout, clearTimeout, performance,
+      async fetch() { requests++; throw new TypeError("synthetic"); },
     });
     window.top = window;
-    const view = await prepareManagerWorkspaceApproval(f.mount, {
-      enrollmentKey, slot: slot.toString("base64url"), actionsMount,
+    f.document.defaultView = window;
+    const view = await mountApprovedManagerWorkspaceReads(f.mount, {
+      enrollmentKey, slot: Buffer.alloc(32, 0x45).toString("base64url"), capabilities: ["sessions"],
     });
     try {
-      assert.deepEqual(await view.checkApproval(), ["status", "sessions"]);
       view.show("sessions");
-      f.click("Refresh sessions");
-      const choose = await selection.promise;
-      choose.emit("click");
-      const request = await requestButton.promise;
-      const resultMount = f.app.children.at(-1);
-      assert.ok(resultMount.contains(request));
-      const check = resultMount.tree.find(node => node.localName === "button" && node.textContent === "Check status");
-      assert.ok(check);
-      request.emit("click");
-      const socket = await opened.promise;
-      if (proveBeforeLoss) {
-        socket.emit(challenge);
-        await sent.promise;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        f.click("Refresh sessions");
+        await setImmediate();
       }
-
-      view.show("status");
-      f.click("Refresh status");
-      await readLoss.promise;
-      const requestCount = requests.length;
-      choose.emit("click");
-      request.emit("click");
-      check.emit("click");
-      if (proveBeforeLoss) {
-        assert.equal(socket.readyState, Socket.OPEN);
-        socket.emit(Buffer.concat([Buffer.from("s"), mac(resultKey,
-          "oc-box/studio-manager/archive-receiver-result/v1\0", challenge, "s")]));
-        assert.ok(resultMount.contains(await completed.promise));
-      } else {
-        socket.emit(challenge); // A challenge after retirement cannot acquire proof.
-        assert.match(resultMount.textContent, /delivery was not confirmed/);
-      }
-      await setImmediate();
-      assert.equal(socket.readyState, 3);
-      assert.equal(socket.sends, proveBeforeLoss ? 1 : 0);
-      assert.equal(connections, 1);
-      assert.equal(requests.length, requestCount);
-      assert.equal(requests.filter(url => url.includes("/session-backup/")).length, 1);
-      assert.equal(resultMount.id, "studio-session-backup-result");
-      assert.ok(f.app.contains(resultMount));
-      window.dispatchEvent(new Event("pagehide"));
-      assert.ok(!f.app.contains(resultMount));
+      assert.equal(requests, live ? 2 : 1);
     } finally { view.destroy(); }
   }
 });

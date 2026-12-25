@@ -15,7 +15,7 @@ from oc_box import web_manager_stock_session as stock_session
 from oc_box import web_native_pair as native
 from oc_box import workspace_control
 from oc_box.web_guest_worker_drain import DrainReview
-from test_web_studio_guest_owner import GuestOwnerFixture
+from guest_owner_fixture import GuestOwnerFixture
 
 
 _VALUE = bytes(range(32))
@@ -40,6 +40,63 @@ def wire(site, method, path, *, origin=None, body=b"", headers=()):
     return (
         b"\r\n".join([b" ".join((method, path, b"HTTP/1.1")), *fields, b"", b""]) + body
     )
+
+
+class AbsentRouteTests(unittest.TestCase):
+    """Studio offers no session merge, session restore or raw import route."""
+
+    ABSENT = (
+        b"/oc-box/studio/session-restore/propose",
+        b"/oc-box/studio/session-restore/status",
+        b"/oc-box/studio/session-merge/propose",
+        b"/oc-box/studio/session-merge/status",
+        b"/api/experimental/session/import",
+    )
+
+    def parse(self, role, path, fields):
+        site = SimpleNamespace(role=role, authority="a" * 32 + ".localhost:13456")
+        site.origin = "http://" + site.authority
+        body = b"x" * ingress._form_size(fields)
+        request = wire(site, b"POST", path, origin=site.origin, body=body)
+        return ingress._head(
+            request.partition(b"\r\n\r\n")[0],
+            site,
+            manager_reads=True,
+            manager_settings=True,
+            chat=True,
+            live_attach_chat=True,
+            session_ready=True,
+            terminal_enabled=True,
+        )
+
+    def test_session_merge_restore_and_import_are_not_routed(self):
+        operation, _, fields, _ = ingress._SESSION_ACTION_RULES[
+            b"POST " + ingress.SESSION_ACTION_PROPOSE_PATH + b" HTTP/1.1"
+        ]
+        # The same request shape reaches a route that Studio does offer.
+        self.assertIs(
+            self.parse(
+                ports.Role.MANAGER, ingress.SESSION_ACTION_PROPOSE_PATH, fields
+            )[0],
+            operation,
+        )
+        for path in self.ABSENT:
+            for role in (ports.Role.MANAGER, ports.Role.NATIVE):
+                with self.subTest(path=path, role=role):
+                    with self.assertRaises(ingress.IngressError):
+                        self.parse(role, path, fields)
+            with self.subTest(path=path, tables=True):
+                start = b"POST " + path + b" HTTP/1.1"
+                for table in (
+                    ingress._READ_RULES,
+                    ingress._SETTINGS_RULES,
+                    ingress._SESSION_ACTION_RULES,
+                ):
+                    self.assertNotIn(start, table)
+                self.assertNotIn(
+                    (b"POST", path),
+                    [rule[1:3] for rule in ingress._RULES + ingress._PAGE_RULES],
+                )
 
 
 class IngressTests(GuestOwnerFixture, unittest.TestCase):
@@ -173,7 +230,7 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
         )
         self.assertIn(b"Studio browser: reviewed workspace.", workspace_page.html)
         self.assertIn(b'data-send-only="true"', workspace_page.html)
-        self.assertIn(b'id="studio-workspace-actions"', workspace_page.html)
+        self.assertNotIn(b'id="studio-workspace-actions"', workspace_page.html)
         self.assertIsNotNone(workspace_page.settings_panel)
         self.assertIsNotNone(workspace_page.chat_composer)
         self.assertIsNone(workspace_page.terminal_assets)
@@ -187,18 +244,13 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             settings=True,
             workspace_only=True,
             terminal=True,
-            archive_result="ws://result." + "a" * 32 + ".localhost:13458",
         )
         self.assertIn(b'id="studio-terminal" hidden', terminal_page.html)
         self.assertEqual(
             tuple(terminal_page.terminal_assets), ingress.page.TERMINAL_PATHS
         )
         self.assertIn(
-            b"connect-src 'self' ws://result."
-            + b"a" * 32
-            + b".localhost:13458 ws://"
-            + manager.authority.encode()
-            + b";",
+            b"connect-src 'self' ws://" + manager.authority.encode() + b";",
             terminal_page.html,
         )
         self.assertNotIn(b"ws://", terminal_page.frame_policy)
@@ -366,11 +418,6 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
                 ingress.SESSION_ACTION_PROPOSE_PATH,
                 b"catalog=" + _WORD + b"&word=" + _WORD + b"&proof=" + _WORD,
                 ingress.Operation.SESSION_ACTION_PROPOSE,
-            ),
-            (
-                ingress.WORKSPACE_ACTION_PROPOSE_PATH,
-                b"ticket=" + _WORD + b"&word=" + _WORD + b"&proof=" + _WORD,
-                ingress.Operation.WORKSPACE_ACTION_PROPOSE,
             ),
         ):
             with self.subTest(path=path):

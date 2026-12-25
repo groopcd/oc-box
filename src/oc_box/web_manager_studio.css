@@ -1318,12 +1318,10 @@ label[for="studio-chat-draft"] {
   box-shadow: inset 0 -2px 0 var(--workspace-accent);
 }
 
-/* Manager panels (Status, Sessions, Logs, Storage, Backup/Restore, Terminals, Settings) */
+/* Manager panels (Status, Sessions, Logs, Storage, Terminals, Settings) */
 #studio-status,
 #studio-settings,
-#studio-terminal,
-#studio-workspace-actions,
-#studio-session-backup-result {
+#studio-terminal {
   min-width: 0;
   max-width: 100%;
 }
@@ -3075,7 +3073,7 @@ details.studio-orch-card {
   main[data-studio-rail="true"]:has(#studio-factory:not([hidden])) > :is(#studio-sessions-rail,
     #studio-chat-choice, #studio-inspector-head, #studio-approved-panels, #studio-approval-check,
     #studio-live-status, #studio-live-settings, #studio-status, #studio-settings, #studio-terminal,
-    #studio-workspace-actions, #studio-session-backup-result, #studio-session-sidebar) {
+    #studio-session-sidebar) {
     display: none !important;
   }
 }
@@ -3826,27 +3824,6 @@ details.studio-orch-card {
     overflow: auto;
   }
 
-  #studio-workspace-actions {
-    grid-column: 2;
-    grid-row: 4;
-    align-self: start;
-    max-height: 40dvh;
-    overflow: auto;
-  }
-
-  main:has(#studio-status[hidden]) #studio-workspace-actions {
-    grid-row: 3;
-    max-height: 100%;
-  }
-
-  #studio-session-backup-result {
-    grid-column: 2;
-    grid-row: 5;
-    align-self: start;
-    max-height: 36dvh;
-    overflow: auto;
-  }
-
   /* When mode banner <p> is present (read-only / send-only / reviewed), shift rows down cleanly */
   main:has(> p:not([id])) > p:not([id]) {
     grid-column: 1 / -1;
@@ -3871,14 +3848,6 @@ details.studio-orch-card {
   main:has(> p:not([id])) #studio-settings,
   main:has(> p:not([id])) #studio-terminal {
     grid-row: 4;
-  }
-
-  main:has(> p:not([id])) #studio-workspace-actions {
-    grid-row: 5;
-  }
-
-  main:has(> p:not([id])) #studio-session-backup-result {
-    grid-row: 6;
   }
 
   /* Live 3-pane Studio shell: Sessions | Divider | Chat/Original | Divider | Workspace Inspector */
@@ -3985,23 +3954,6 @@ details.studio-orch-card {
     grid-row: 5;
   }
 
-  main[data-studio-rail="true"] #studio-workspace-actions {
-    grid-column: 5;
-    grid-row: 6;
-  }
-
-  main[data-studio-rail="true"]:has(#studio-status[hidden]) #studio-workspace-actions {
-    grid-row: 5;
-    align-self: start;
-    max-height: 100%;
-  }
-
-  main[data-studio-rail="true"] #studio-session-backup-result {
-    grid-column: 5;
-    grid-row: 7;
-  }
-
-  /* Right-pane Session Sidebar mode: replaces Inspector cleanly on right column */
   main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-inspector-head,
   main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-approved-panels,
   main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-approval-check,
@@ -4009,9 +3961,7 @@ details.studio-orch-card {
   main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-live-settings,
   main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-status,
   main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-settings,
-  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-terminal,
-  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-workspace-actions,
-  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-session-backup-result {
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-terminal {
     display: none !important;
   }
 
@@ -4038,9 +3988,7 @@ details.studio-orch-card {
   main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-live-settings,
   main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-status,
   main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-settings,
-  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-terminal,
-  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-workspace-actions,
-  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-session-backup-result {
+  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-terminal {
     display: none !important;
   }
 
@@ -4072,9 +4020,7 @@ details.studio-orch-card {
   main[data-studio-rail="true"][data-rail-hidden="true"] #studio-live-settings,
   main[data-studio-rail="true"][data-rail-hidden="true"] #studio-status,
   main[data-studio-rail="true"][data-rail-hidden="true"] #studio-settings,
-  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-terminal,
-  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-workspace-actions,
-  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-session-backup-result {
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-terminal {
     grid-column: 3;
   }
 
@@ -4099,8 +4045,8 @@ details.studio-orch-card {
 
   main[data-studio-rail="true"]:has(#studio-factory:not([hidden])) > :is(#studio-divider-right,
     #studio-inspector-head, #studio-approved-panels, #studio-approval-check, #studio-live-status,
-    #studio-live-settings, #studio-status, #studio-settings, #studio-terminal, #studio-workspace-actions,
-    #studio-session-backup-result, #studio-session-sidebar[data-dock="right"]) {
+    #studio-live-settings, #studio-status, #studio-settings, #studio-terminal,
+    #studio-session-sidebar[data-dock="right"]) {
     display: none !important;
   }
 
@@ -4126,9 +4072,7 @@ details.studio-orch-card {
   main[data-studio-rail="true"][data-layout="manager"] #studio-live-settings,
   main[data-studio-rail="true"][data-layout="manager"] #studio-status,
   main[data-studio-rail="true"][data-layout="manager"] #studio-settings,
-  main[data-studio-rail="true"][data-layout="manager"] #studio-terminal,
-  main[data-studio-rail="true"][data-layout="manager"] #studio-workspace-actions,
-  main[data-studio-rail="true"][data-layout="manager"] #studio-session-backup-result {
+  main[data-studio-rail="true"][data-layout="manager"] #studio-terminal {
     grid-column: 1;
   }
 }
@@ -4397,6 +4341,14 @@ details.studio-orch-card {
   color: var(--workspace-accent);
   border-bottom: 1px solid var(--workspace-line);
   background: rgba(120, 224, 230, 0.07);
+}
+
+.studio-fp-note {
+  margin: 0;
+  padding: 7px 14px;
+  font: 500 12px/1.4 var(--workspace-sans);
+  color: var(--workspace-warn);
+  border-bottom: 1px solid var(--workspace-line);
 }
 
 .studio-fp-body {

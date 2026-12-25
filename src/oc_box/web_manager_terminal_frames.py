@@ -29,11 +29,7 @@ class TerminalFramesError(ValueError):
 class TerminalTarget:
     """One host-selected existing session in the original ManagerScope."""
 
-    scope: (
-        manager.ManagerScope
-        | manager.ResidentTerminalScope
-        | manager.AttachedTerminalScope
-    )
+    scope: manager.ManagerScope | manager.AttachedTerminalScope
     session_id: str
 
 

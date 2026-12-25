@@ -8,8 +8,6 @@ publisher must subsequently attach these exact workflow outputs.
 
 Missing GitHub digests require a bounded anonymous canonical asset download;
 unknown digest algorithms fail closed. No URL from the API payload is used.
-The explicit Studio check also requires the exact pair from a reviewed frozen
-acceptance report, and requires both assets for publication validation.
 """
 
 import argparse
@@ -44,8 +42,6 @@ MAX_RELEASE_JSON = 4 * 1024 * 1024
 CHUNK = 64 * 1024
 IDENTITY_NAME = "validated-identity.json"
 CHECKSUM_NAME = "SHA256SUMS"
-_SHA256 = re.compile(r"[0-9a-f]{64}")
-_COMMIT = re.compile(r"[0-9a-f]{40}")
 VALIDATION_ERRORS = (
     OSError,
     ValueError,
@@ -91,77 +87,6 @@ def bounded_file(path, limit):
     if len(data) > limit:
         refuse("Input exceeds its size bound")
     return data
-
-
-def read_reviewed_studio_result(
-    path, expected_digest, expected_runner, *, profile=None
-):
-    """Bind the operator-reviewed private result, without copying its evidence."""
-    if __package__:
-        from . import check_studio_manager_browser_acceptance as oracle
-        from . import studio_external_acceptance_contract as contract
-    else:
-        import check_studio_manager_browser_acceptance as oracle
-        import studio_external_acceptance_contract as contract
-
-    if not _SHA256.fullmatch(expected_digest) or not _COMMIT.fullmatch(expected_runner):
-        refuse("A reviewed Studio result digest and runner commit are required")
-    descriptor = os.open(
-        path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    )
-    with os.fdopen(descriptor, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-            or not 0 < info.st_size <= MAX_METADATA
-        ):
-            refuse("A bounded private Studio result is required")
-        raw = stream.read(MAX_METADATA + 1)
-    if len(raw) != info.st_size or hashlib.sha256(raw).hexdigest() != expected_digest:
-        refuse("Studio result differs from the reviewed bytes")
-    report = contract.load_json(raw)
-    if profile in check_release.STUDIO_WORKSPACE_ONLY_PROFILES:
-        _, manager_checks = contract.workspace_only_oracle(oracle, profile)
-        contract.require_workspace_only_pass_result(
-            report, expected_runner, manager_checks, profile=profile
-        )
-        return {key: report[key] for key in ("source", "artifacts", "profile")}
-    if profile not in (None, check_release.STUDIO_V5_PROFILE):
-        refuse("Unsupported tracked Studio release policy")
-    contract.require_pass_result(report, expected_runner, oracle.CHECKS)
-    return {key: report[key] for key in ("source", "artifacts")}
-
-
-def check_studio_pair(report, identity, digests):
-    if report.get("profile") != identity.get("studio_profile"):
-        refuse("Studio acceptance profile differs from this release")
-    commit, version, channel = (
-        identity["commit"],
-        identity["version"],
-        identity["release_channel"],
-    )
-    if (
-        type(source := report.get("source")) is not dict
-        or source.get("dirty") is not False
-        or source
-        != {
-            "commit": commit,
-            "version": version,
-            "release_channel": channel,
-            "dirty": False,
-        }
-    ):
-        refuse("Studio acceptance source or channel differs from this release")
-    public = identity["distribution_version"]
-    if report.get("artifacts") != {
-        "commit": commit,
-        "release_channel": channel,
-        "wheel_sha256": digests[f"oc_box-{public}-py3-none-any.whl"][0],
-        "sdist_sha256": digests[f"oc_box-{public}.tar.gz"][0],
-    }:
-        refuse("Package archives differ from the accepted Studio pair")
 
 
 def file_digest(path):
@@ -412,7 +337,7 @@ class CanonicalRedirect(HTTPRedirectHandler):
         )
 
 
-def download_digest(tag, name, size, *, destination=None):
+def download_digest(tag, name, size):
     # Both components are derived from the validated identity, never API URLs.
     if (
         not re.fullmatch(r"v\d+\.\d+\.\d+(?:\.dev0)?", tag)
@@ -446,8 +371,6 @@ def download_digest(tag, name, size, *, destination=None):
             if total > size or total > MAX_ARCHIVE:
                 refuse("GitHub asset download exceeds its size bound")
             digest.update(chunk)
-            if destination is not None:
-                destination.write(chunk)
         if total != size:
             refuse("GitHub asset size differs from the built archive")
     return digest.hexdigest()
@@ -463,7 +386,7 @@ def published_asset_inventory(release):
     return assets
 
 
-def published_assets(release, names, *, require_pair=False):
+def published_assets(release, names):
     packages = {}
     for asset in published_asset_inventory(release):
         name = asset["name"]
@@ -484,18 +407,12 @@ def published_assets(release, names, *, require_pair=False):
         else:
             refuse("Unknown GitHub asset digest requires independent verification")
         packages[name] = (size, actual)
-    if require_pair and packages.keys() != names:
-        refuse("Both accepted Studio package assets must already be published")
     return packages
 
 
-def check_published_assets(
-    release, identity, digests, *, downloader=download_digest, require_pair=False
-):
+def check_published_assets(release, identity, digests, *, downloader=download_digest):
     is_draft = release.get("draft") is True
-    for name, (size, actual) in published_assets(
-        release, digests.keys(), require_pair=require_pair
-    ).items():
+    for name, (size, actual) in published_assets(release, digests.keys()).items():
         expected, expected_size = digests[name]
         if size != expected_size:
             refuse("GitHub package asset size differs from the built archive")
@@ -515,7 +432,6 @@ def check(
     release=None,
     downloader=download_digest,
     allow_draft=False,
-    studio_acceptance=None,
 ):
     if (
         not isinstance(identity, dict)
@@ -540,26 +456,9 @@ def check(
             refuse("Source identity changed after initial validation")
 
     revalidate()
-    marked_studio = (
-        check_release.studio_profile(root, commit=identity["commit"]) is not None
-    )
-    if publishing and allow_draft and (marked_studio or studio_acceptance is not None):
-        refuse(
-            "Marked Studio publication requires an already-published immutable release"
-        )
-    if publishing and studio_acceptance is None and marked_studio:
-        refuse("Marked Studio publication requires reviewed acceptance")
     digests = check_archives(directory, identity)
-    if studio_acceptance is not None:
-        check_studio_pair(studio_acceptance, identity, digests)
     if publishing:
-        check_published_assets(
-            release,
-            identity,
-            digests,
-            downloader=downloader,
-            require_pair=studio_acceptance is not None,
-        )
+        check_published_assets(release, identity, digests, downloader=downloader)
     # Downloads and archive inspection may take time. Refuse late source or
     # artifact mutations before writing the publishable bundle.
     revalidate()
@@ -601,34 +500,10 @@ def main(argv=None):
     parser.add_argument("--identity", type=Path, required=True)
     parser.add_argument("--release-json", type=Path)
     parser.add_argument("--allow-draft", action="store_true")
-    parser.add_argument(
-        "--studio-result", type=Path, help="independently reviewed frozen Studio result"
-    )
-    parser.add_argument("--expect-studio-result-sha256")
-    parser.add_argument("--expect-studio-runner-commit")
     args = parser.parse_args(argv)
     if args.allow_draft and args.release_json is None:
         parser.error("--allow-draft requires --release-json.")
-    studio_inputs = (
-        args.studio_result,
-        args.expect_studio_result_sha256,
-        args.expect_studio_runner_commit,
-    )
-    studio_requested = any(value is not None for value in studio_inputs)
-    if studio_requested and any(value is None for value in studio_inputs):
-        parser.error(
-            "Provide the Studio result, expected SHA-256, and expected runner commit together."
-        )
-    if args.allow_draft and studio_requested:
-        parser.error("--allow-draft cannot be combined with --studio-result.")
     try:
-        studio_acceptance = (
-            read_reviewed_studio_result(
-                *studio_inputs, profile=check_release.studio_profile(args.root)
-            )
-            if studio_requested
-            else None
-        )
         identity = load_json(bounded_file(args.identity, MAX_METADATA))
         release = (
             load_json(bounded_file(args.release_json, MAX_RELEASE_JSON))
@@ -641,7 +516,6 @@ def main(argv=None):
             identity,
             release=release,
             allow_draft=args.allow_draft,
-            studio_acceptance=studio_acceptance,
         )
         write_bundle(args.distribution_dir, identity, digests)
     except VALIDATION_ERRORS:
@@ -653,8 +527,6 @@ def main(argv=None):
     print(
         "Validated clean source, exact wheel/sdist identity and existing release assets."
     )
-    if studio_requested:
-        print("The exact wheel and sdist match the reviewed frozen Studio result.")
     return 0
 
 

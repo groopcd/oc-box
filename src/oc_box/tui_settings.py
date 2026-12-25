@@ -315,6 +315,8 @@ class SettingsPanel(Vertical):
                 ):
                     yield Label(label, id=f"wspref-label-{field['key']}")
                     yield self._preference_widget(field)
+                if field.get("warning"):
+                    yield Static(field["warning"], markup=False)
             yield Button(
                 "Save preferences",
                 id="save-workspace-preferences",

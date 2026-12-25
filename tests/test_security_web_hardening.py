@@ -963,6 +963,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
         transport._selected = profile
         transport._selected_project = "proj1"
         transport._native_send_review = None
+        transport._resident_lease = None
         transport._active_chat_session = "ses_live_np"
         proof = possession._ChatProof(object(), profile, "proj1", "cookie=1")
         admission = SimpleNamespace(proof=proof)

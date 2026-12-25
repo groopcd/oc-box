@@ -63,10 +63,6 @@ SETTINGS_STATUS_PATH = b"/oc-box/studio/settings/status"
 SESSION_ACTION_PROPOSE_PATH = b"/oc-box/studio/session-archive/propose"
 SESSION_ACTION_STATUS_PATH = b"/oc-box/studio/session-archive/status"
 SESSION_TREE_INSPECT_PATH = b"/oc-box/studio/session-tree/inspect"
-WORKSPACE_ACTION_PROPOSE_PATH = b"/oc-box/studio/workspace-operation/propose"
-WORKSPACE_ACTION_STATUS_PATH = b"/oc-box/studio/workspace-operation/status"
-SESSION_BACKUP_PROPOSE_PATH = b"/oc-box/studio/session-backup/propose"
-SESSION_BACKUP_STATUS_PATH = b"/oc-box/studio/session-backup/status"
 _STOCK_ENTRY_SIZE = 9401
 _STOCK_ENTRY_CHUNK = (f"{_STOCK_ENTRY_SIZE:x}\r\n".encode("ascii"), b"\r\n0\r\n\r\n")
 _STOCK_ENTRY_WIRE_SIZE = _STOCK_ENTRY_SIZE + sum(map(len, _STOCK_ENTRY_CHUNK))
@@ -132,7 +128,6 @@ class Operation(Enum):
     MANAGER_PANELS = "manager-panels"
     MANAGER_LOGS_COPY = "manager-logs-copy"
     MANAGER_SESSION_PANEL = "manager-session-panel"
-    MANAGER_WORKSPACE_ACTION_PANEL = "manager-workspace-action-panel"
     MANAGER_SETTINGS_PANEL = "manager-settings-panel"
     MANAGER_TERMINAL_ASSET = "manager-terminal-asset"
     TERMINAL_CHALLENGE = "terminal-challenge"
@@ -178,10 +173,6 @@ class Operation(Enum):
     SESSION_ACTION_PROPOSE = "session-action-propose"
     SESSION_ACTION_STATUS = "session-action-status"
     SESSION_TREE_INSPECT = "session-tree-inspect"
-    WORKSPACE_ACTION_PROPOSE = "workspace-action-propose"
-    WORKSPACE_ACTION_STATUS = "workspace-action-status"
-    SESSION_BACKUP_PROPOSE = "session-backup-propose"
-    SESSION_BACKUP_STATUS = "session-backup-status"
 
 
 class SettingsResult(Enum):
@@ -222,7 +213,6 @@ _PAGE_ASSETS = {
     Operation.MANAGER_PANELS: page.PANELS_PATH,
     Operation.MANAGER_LOGS_COPY: page.LOGS_COPY_PATH,
     Operation.MANAGER_SESSION_PANEL: page.SESSION_PANEL_PATH,
-    Operation.MANAGER_WORKSPACE_ACTION_PANEL: page.WORKSPACE_ACTION_PANEL_PATH,
     Operation.MANAGER_SETTINGS_PANEL: page.SETTINGS_PANEL_PATH,
     Operation.CHAT_TRANSCRIPT: page.CHAT_TRANSCRIPT_PATH,
     Operation.CHAT_COMPOSER: page.CHAT_COMPOSER_PATH,
@@ -318,31 +308,6 @@ _SESSION_ACTION_RULES = {
     )
 }
 _SESSION_ACTIONS = tuple(rule[0] for rule in _SESSION_ACTION_RULES.values())
-_WORKSPACE_ACTION_RULES = {
-    b"POST " + path + b" HTTP/1.1": (
-        action,
-        (Phase.MANAGER_READS,),
-        (b"ticket", b"catalog", b"word", b"proof")
-        if action is Operation.SESSION_BACKUP_PROPOSE
-        else (b"ticket", b"word", b"proof"),
-        None,
-    )
-    for path, action in (
-        (WORKSPACE_ACTION_PROPOSE_PATH, Operation.WORKSPACE_ACTION_PROPOSE),
-        (WORKSPACE_ACTION_STATUS_PATH, Operation.WORKSPACE_ACTION_STATUS),
-        (SESSION_BACKUP_PROPOSE_PATH, Operation.SESSION_BACKUP_PROPOSE),
-        (SESSION_BACKUP_STATUS_PATH, Operation.SESSION_BACKUP_STATUS),
-    )
-}
-_SESSION_BACKUP_ACTIONS = (
-    Operation.SESSION_BACKUP_PROPOSE,
-    Operation.SESSION_BACKUP_STATUS,
-)
-_WORKSPACE_ACTIONS = (
-    Operation.WORKSPACE_ACTION_PROPOSE,
-    Operation.WORKSPACE_ACTION_STATUS,
-    *_SESSION_BACKUP_ACTIONS,
-)
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -411,7 +376,6 @@ class _RequestExchange:
     _write_settings: Callable | None = None
     _write_chat: Callable | None = None
     _write_session_action: Callable | None = None
-    _write_workspace_action: Callable | None = None
     _tree_alive: Callable | None = None
     _write_tree_result: Callable | None = None
     _write_chat_read: Callable | None = None
@@ -755,9 +719,7 @@ def _head(
         if manager_settings:
             rule = _SETTINGS_RULES.get(start)
         if rule is None and manager_reads:
-            rule = _SESSION_ACTION_RULES.get(start) or _WORKSPACE_ACTION_RULES.get(
-                start
-            )
+            rule = _SESSION_ACTION_RULES.get(start)
     if rule is not None:
         operation, phases, names, query = rule
         if origin != expected or b"cookie" in fields:
@@ -1137,7 +1099,6 @@ def _exchange(
                 Operation.CHAT,
                 Operation.SESSION_ACTION_PROPOSE,
                 Operation.SESSION_TREE_INSPECT,
-                Operation.WORKSPACE_ACTION_PROPOSE,
                 Operation.TERMINAL_CHALLENGE,
             )
         )
@@ -1348,7 +1309,6 @@ def _exchange(
         or operation is Operation.NATIVE_BOOTSTRAP
         or operation in _APPROVAL_OPERATIONS
         or operation in _SESSION_ACTIONS
-        or operation in _WORKSPACE_ACTIONS
     ):
         raise IngressError()
     if operation in (
@@ -1867,19 +1827,6 @@ def _exchange(
             stream.sendall(page.reply(body, b"text/plain"))
             return tree_alive(candidate, effect_deadline)
 
-        def write_workspace_action(candidate, body, effect_deadline):
-            actions = (
-                _SESSION_BACKUP_ACTIONS
-                if operation in _SESSION_BACKUP_ACTIONS
-                else (
-                    Operation.WORKSPACE_ACTION_PROPOSE,
-                    Operation.WORKSPACE_ACTION_STATUS,
-                )
-            )
-            return write_review_action(
-                candidate, body, effect_deadline, *actions, b"prhnsua"
-            )
-
         def write_bootstrap(candidate, word, effect_deadline):
             if type(manager_page) is not page._Page:
                 return False
@@ -1921,8 +1868,6 @@ def _exchange(
                 raw = manager_page.logs_copy
             elif operation is Operation.MANAGER_SESSION_PANEL:
                 raw = manager_page.session_panel
-            elif operation is Operation.MANAGER_WORKSPACE_ACTION_PANEL:
-                raw = manager_page.workspace_action_panel
             elif operation is Operation.MANAGER_SETTINGS_PANEL:
                 raw = manager_page.settings_panel
             elif operation is Operation.CHAT_TRANSCRIPT:
@@ -1966,7 +1911,6 @@ def _exchange(
             write_settings,
             write_chat,
             write_session_action,
-            write_workspace_action,
             tree_alive,
             write_tree_result,
             write_chat_read,
@@ -2024,7 +1968,6 @@ def bind_ingress(
     _manager_settings=False,
     _manager_page=None,
     _stock_session=False,
-    _resident=None,
     _terminal_broker=None,
     _tls=None,
     _read_only_chat=False,
@@ -2087,7 +2030,6 @@ def bind_ingress(
         manager=route(manager),
         native=route(native),
         capacity=capacity,
-        **({"_resident": _resident} if _resident is not None else {}),
         **({"_tls": _tls} if _tls is not None else {}),
     )
     return coordinator

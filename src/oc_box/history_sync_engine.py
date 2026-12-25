@@ -322,7 +322,6 @@ def _live_export_pass(box, data):
             action_timeout=min(180.0, rem),
             startup_timeout=min(45.0, rem),
             gate=history_recovery.admit,
-            spawn_options=getattr(command, "engine_spawn_options", None),
         )
     elif quiet_live:
         command = quiet_source.worker_command(data, live_history_sync.STDIN_BOOTSTRAP)
@@ -829,7 +828,6 @@ def _call_db_hashes(
             action_timeout=reader_timeout,
             startup_timeout=min(30.0, reader_timeout),
             gate=history_recovery.admit,
-            spawn_options=getattr(cmd, "engine_spawn_options", None),
         )
         active_exc = None
         try:

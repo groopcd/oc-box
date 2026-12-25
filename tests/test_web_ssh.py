@@ -508,7 +508,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                         return_value=contextlib.nullcontext(fake_attached),
                     ),
                     patch.object(
-                        web_studio_attach, "run_live_studio", return_value=(0, None)
+                        web_studio_attach, "run_live_studio", return_value=0
                     ) as run_live,
                 ):
                     rc = box.main(["web", "--ssh", "--project", str(project)])
@@ -621,7 +621,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                         side_effect=AssertionError("ssh_mode must imply no_open"),
                     ),
                 ):
-                    code, handoff = web_studio_attach.run_live_studio(
+                    code = web_studio_attach.run_live_studio(
                         SimpleNamespace(),
                         Path("/work/w1"),
                         {"id": "a" * 32},
@@ -632,7 +632,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                         port_hints=hints,
                         ssh_nonce=ssh_nonce,
                     )
-                self.assertEqual((code, handoff), (0, None))
+                self.assertEqual(code, 0)
                 self.assertEqual(len(bind_calls), 1)
                 self.assertEqual(bind_calls[0].get("reserve_ttl"), 300)
                 text = "".join(written)
@@ -691,7 +691,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                 return_value=contextlib.nullcontext(FakeTerminal([])),
             ),
         ):
-            code, handoff = web_studio_attach.run_live_studio(
+            code = web_studio_attach.run_live_studio(
                 SimpleNamespace(),
                 Path("/work/w1"),
                 {"id": "a" * 32},
@@ -700,7 +700,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                 no_open=True,
                 ssh_mode=False,
             )
-        self.assertEqual((code, handoff), (0, None))
+        self.assertEqual(code, 0)
         self.assertEqual(len(bind_calls), 1)
         self.assertNotIn("reserve_ttl", bind_calls[0])
 
@@ -720,7 +720,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
             patch.object(web_studio_attach, "sleep", side_effect=KeyboardInterrupt),
             contextlib.redirect_stdout(silent_out),
         ):
-            code, handoff = web_studio_attach.run_live_studio(
+            code = web_studio_attach.run_live_studio(
                 SimpleNamespace(),
                 Path("/work/w1"),
                 {"id": "a" * 32},
@@ -730,7 +730,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                 ssh_mode=True,
                 ssh_nonce=None,
             )
-        self.assertEqual((code, handoff), (0, None))
+        self.assertEqual(code, 0)
         self.assertIn("When finished, press Ctrl-C here", silent_out.getvalue())
         self.assertNotIn("press Enter or Ctrl-C here", silent_out.getvalue())
 
@@ -788,11 +788,11 @@ class FakeAttached:
 with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
      patch.object(attach.pairing, "OriginalPairTransport", FakeTransport), \\
      patch.object(owners, "_foreground", return_value=True):
-    code, handoff = attach.run_live_studio(
+    code = attach.run_live_studio(
         SimpleNamespace(), Path("/work/w1"), {"id": "a" * 32}, {"url": "http://127.0.0.1:1"},
         owning=False, no_open=False, ssh_mode=True, ssh_nonce=None,
     )
-    assert code == 0 and handoff is None, (code, handoff)
+    assert code == 0, code
 """
         master, slave = pty.openpty()
 

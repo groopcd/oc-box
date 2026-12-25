@@ -1058,6 +1058,28 @@ def _device_engine_scope(data, container, environment):
         _DEVICE_LEASE.reset(token)
 
 
+def _saved_choices(box, data):
+    """The workspace's saved preferences, or None when they cannot be read."""
+    try:
+        path = box.state_root() / "workspaces" / data["id"] / "workspace.json"
+        return box.workspace_ui_preferences(path, data)
+    except Exception:
+        return None
+
+
+def _custom_args_open_allowed(box, data):
+    """Whether this --podman-arg workspace still allows host file opening."""
+    if not data.get("podman_args"):
+        return False
+    saved = _saved_choices(box, data)
+    return saved is not None and saved.get("host_file_open_podman_args", True) is True
+
+
+def _strict_mounts_required(box, data):
+    saved = _saved_choices(box, data)
+    return saved is None or saved.get("host_file_open_strict", False) is not False
+
+
 def client_command(
     box,
     data,
@@ -1126,7 +1148,6 @@ def client_command(
     if type(image_preview) is not bool:
         raise box.BoxError("Invalid private workspace image-preview setting.")
     active_engine = getattr(guarded, "engine_env", None)
-    reviewed = getattr(guarded, "owning_engine", None)
     if active_engine is None:
         active_engine = _borrowed_device_engine(data, guarded_container)
     if engine_env is not None and (
@@ -1256,8 +1277,12 @@ def client_command(
             if reason is not None:
                 preview.report_unavailable(reason)
             engine_options = {"engine_env": pinned} if pinned is not None else {}
+            custom_args = _custom_args_open_allowed(box, data)
+            strict = _strict_mounts_required(box, data)
             verified = (
-                preview.client_binding(box, data, connection, **engine_options)
+                preview.client_binding(
+                    box, data, connection, custom_args=custom_args, **engine_options
+                )
                 if reason is None
                 else None
             )
@@ -1272,7 +1297,13 @@ def client_command(
                 if reason is None:
                     refusals = []
                     sources = preview.host_export_mounts(
-                        box, data, container, refusals=refusals, **engine_options
+                        box,
+                        data,
+                        container,
+                        refusals=refusals,
+                        custom_args=custom_args,
+                        strict=strict,
+                        **engine_options,
                     )
                     reason = (
                         (refusals[0] if refusals else "mount-inventory-unverified")
@@ -1287,18 +1318,38 @@ def client_command(
                         names[preview.ALT_CLICK] = "1"
 
                     def preview_host_open(kind, candidate):
-                        with (
-                            safeguard.reviewed_engine_scope(reviewed)
-                            if reviewed is not None
-                            else contextlib.nullcontext()
+                        # Turning the choice off applies to this client at once.
+                        if data.get("podman_args") and not _custom_args_open_allowed(
+                            box, data
                         ):
-                            sources = preview.host_export_mounts(
-                                box, data, container, **engine_options
+                            raise file_preview_host.PreviewError(
+                                "custom-args-off", reason="custom-args-off"
                             )
+                        refusals = []
+                        # Turning strictness on applies to this client at once.
+                        required = strict or _strict_mounts_required(box, data)
+                        sources = preview.host_export_mounts(
+                            box,
+                            data,
+                            container,
+                            refusals=refusals,
+                            custom_args=custom_args,
+                            strict=required,
+                            **engine_options,
+                        )
                         if sources is None:
                             raise file_preview_host.PreviewError(
                                 "host-mounts-unverified",
-                                reason="mount-recheck-unverified",
+                                reason=refusals[0]
+                                if refusals
+                                and refusals[0]
+                                in (
+                                    "container-mount-exposes-staging",
+                                    "overlay-upper-unverified",
+                                    "overlay-mount-unverified",
+                                    "mount-could-be-redirected",
+                                )
+                                else "mount-recheck-unverified",
                             )
                         file_preview_host.open_artifact(
                             kind, candidate, host_mounts=sources
@@ -1306,6 +1357,20 @@ def client_command(
 
                 if preview_host_open is None:
                     preview.report_unavailable(reason)
+                elif custom_args:
+                    startup_output.line(
+                        "oc-box: Caution: this workspace uses --podman-arg. "
+                        + (
+                            "Only mounts are checked, so a program in it may still "
+                            "change what your desktop opens."
+                            if strict
+                            else "A hostile program in a container could change what "
+                            "your desktop opens. Stricter: oc-box preferences "
+                            "--host-file-open-strict on."
+                        )
+                        + " Turn off: oc-box preferences --host-file-open-podman-args off",
+                        flush=True,
+                    )
         if features_sidebar is not None:
             try:
                 if not isinstance(features_sidebar, dict) or not isinstance(
@@ -2626,7 +2691,6 @@ class Owner:
         self._guest_proof = None
         self._retained_studio = None
         self._engine_env = None
-        self._reviewed_engine = None
         self._live_worker_token = None
 
     def __enter__(self):
@@ -2646,9 +2710,8 @@ class Owner:
         guarded = safeguard.current() if safeguard else None
         pinned = getattr(guarded, "engine_env", None)
         # Request threads do not inherit Admission. Keep only the verified
-        # Podman environment and optional reviewed binding, never in a reply.
+        # Podman environment, never in a reply.
         self._engine_env = pinned.copy() if pinned is not None else None
-        self._reviewed_engine = getattr(guarded, "owning_engine", None)
         if named and guarded:
             # These startup envelopes were verified separately. Do not waive
             # either exact readiness check to let one masquerade as the other.
@@ -2775,7 +2838,6 @@ class Owner:
                     stdout=subprocess.PIPE,
                     stderr=self.error_file,
                     start_new_session=True,
-                    **getattr(command, "engine_spawn_options", {}),
                 )
             assert self.child.stdout is not None
             output = bytearray()
@@ -2993,12 +3055,7 @@ class Owner:
             engine_options = (
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
             )
-            with (
-                history_recovery.budget(4),
-                self.box.runtime_safeguard.reviewed_engine_scope(self._reviewed_engine)
-                if self._reviewed_engine is not None
-                else contextlib.nullcontext(),
-            ):
+            with history_recovery.budget(4):
                 live = False
                 if not may_reselect:
                     report = ui_state.read_snapshot(
@@ -4066,7 +4123,7 @@ def web_session(box, data, connection, args):
         if requested is None and (launch_ctx["owning"] or read_only or send_only):
             requested = connection.get("session")
         try:
-            code, pending_backup = web_studio_attach.run_live_studio(
+            return web_studio_attach.run_live_studio(
                 box,
                 launch_ctx["path"],
                 data,
@@ -4087,9 +4144,6 @@ def web_session(box, data, connection, args):
             )
         except web_studio_attach.AttachedStudioError as exc:
             raise box.BoxError(str(exc)) from exc
-        if launch_ctx["owning"]:
-            args._pending_owned_backup = pending_backup
-        return code
     if getattr(args, "web_ssl", False):
         raise box.BoxError(
             "'oc-box web --ssl' requires a Studio launch context and cannot fall back to plain HTTP."

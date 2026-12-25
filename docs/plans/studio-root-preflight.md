@@ -1,5 +1,8 @@
 # Stopped Studio root preflight (unserved)
 
+> **Removed:** the installed Studio path was deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
 The private `web_studio_guest_root_preflight.probe` checks one explicitly
 selected session against the original pinned prepared store and the private
 caller's verified stopped-original mount projection. It only supports the

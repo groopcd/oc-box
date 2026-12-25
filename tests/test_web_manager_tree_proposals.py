@@ -61,9 +61,7 @@ class Fixture:
             _live=lambda: self.owner_live,
         )
         self.document = document = SimpleNamespace(
-            _owner=SimpleNamespace(
-                _producer=SimpleNamespace(_reviewed_gateway=self.source)
-            ),
+            _owner=SimpleNamespace(_reviewed_gateway=self.source),
             _coordinator=self.coord,
             _snapshot=object(),
             _closed=Event(),

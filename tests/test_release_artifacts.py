@@ -13,7 +13,6 @@ import textwrap
 import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
-from copy import deepcopy
 from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
@@ -24,19 +23,9 @@ from urllib.request import (
     ProxyHandler,
 )
 
-from test_studio_external_acceptance_contract import _ADMISSION as studio_admission
-from test_studio_external_acceptance_contract import report as studio_live_report
-from test_studio_workspace_only_acceptance_contract import (
-    admission as workspace_only_admission,
-)
-from test_studio_workspace_only_acceptance_contract import synthetic_records
 from tools import check_published_release as published
 from tools import check_release
 from tools import check_release_artifacts as artifacts
-from tools import check_studio_manager_browser_acceptance as studio_oracle
-from tools import run_studio_external_acceptance as studio_runner
-from tools import studio_external_acceptance_contract as studio_contract
-from tools import studio_release
 
 
 APP = Path(__file__).resolve().parents[1]
@@ -566,375 +555,27 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             with self.subTest(identity=identity), self.assertRaises(ValueError):
                 artifacts.check(self.root, self.dist, identity)
 
-    def studio_result(self, wheel, sdist):
-        source = {
-            key: self.identity[key]
-            for key in ("commit", "version", "release_channel", "dirty")
-        }
-        live = studio_live_report()
-        for case in live["cases"][:2]:
-            manager = case["manager"]
-            manager["fixture"]["source"] = source["commit"]
-            manager["observation"] = {
-                "binding": dict(manager["fixture"]),
-                "checks": dict.fromkeys(studio_oracle.CHECKS, "VERIFIED"),
-            }
-        admission = live["admission_sha256"]
-        observations, complete = studio_contract.observations(
-            json.dumps(live).encode(),
-            {**studio_admission, "source": source},
-            admission,
-            studio_oracle,
-        )
-        self.assertTrue(complete)
-        return {
-            "format": studio_contract.FINAL_FORMAT,
-            "verdict": "PASS",
-            "external_acceptance_established": True,
-            "source": source,
-            "runner": {
-                "commit": "a" * 40,
-                "sha256": {
-                    f"tools/{name}": "e" * 64
-                    for name in (
-                        "run_studio_external_acceptance.py",
-                        studio_runner._PREREQUISITE,
-                        studio_runner._HISTORY,
-                        studio_runner._CONTRACT,
-                        studio_runner._SECURITY,
-                    )
-                },
-            },
-            "checks": {
-                **dict.fromkeys(
-                    (
-                        "source_channel_identity",
-                        "build_only_wheel_and_sdist",
-                        "security_evidence_policy",
-                        "wheel_matches_source_and_noneditable_install",
-                        "manuals_and_completion",
-                        *studio_runner._NATIVE_TESTS,
-                    ),
-                    "passed",
-                ),
-                "source_regressions": {"ran": 12, "skipped": 1},
-            },
-            "artifacts": {
-                "commit": source["commit"],
-                "release_channel": source["release_channel"],
-                "wheel_sha256": artifacts.file_digest(wheel)[0],
-                "sdist_sha256": artifacts.file_digest(sdist)[0],
-            },
-            "exercise_exit": 0,
-            "exercise_cancelled": False,
-            "admission_sha256": admission,
-            "security": {
-                "manifest_sha256": "b" * 64,
-                "policy": dict.fromkeys(studio_runner._SCANS, "passed"),
-            },
-            "observations": observations,
-        }
-
-    def write_studio_result(self, value):
-        result = self.work / "private-result.json"
-        result.touch(mode=0o600)
-        raw = (json.dumps(value, sort_keys=True) + "\n").encode()
-        result.write_bytes(raw)
-        return result, hashlib.sha256(raw).hexdigest()
-
-    def studio_workspace_only_result(
-        self, wheel, sdist, *, profile=studio_contract.WORKSPACE_ONLY_PROFILE
-    ):
-        result = self.studio_result(wheel, sdist)
-        admission = {**workspace_only_admission(profile), "source": result["source"]}
-        live = synthetic_records(admission)
-        for case in live["cases"]:
-            manager = case.get("manager")
-            if manager is None:
-                continue
-            manager["fixture"]["source"] = result["source"]["commit"]
-            manager["observation"]["binding"]["source"] = result["source"]["commit"]
-        admission_digest = live["admission_sha256"]
-        observations, complete = studio_contract.workspace_only_observations(
-            json.dumps(live).encode(),
-            admission,
-            admission_digest,
-            studio_oracle,
-            profile=profile,
-        )
-        self.assertTrue(complete)
-        return {
-            **result,
-            "format": studio_contract.WORKSPACE_ONLY_FORMATS[profile]["result"],
-            "profile": profile,
-            "admission_sha256": admission_digest,
-            "observations": observations,
-        }
-
-    def select_studio_profile(self, profile):
-        policy = self.root / check_release.STUDIO_POLICY
-        policy.parent.mkdir(exist_ok=True)
-        policy.write_text(profile + "\n")
-        self.git("add", check_release.STUDIO_POLICY)
-        self.git("commit", "-m", "Select Studio publication")
-        self.identity = check_release.validate(self.root)
-
-    def test_studio_handoff_uses_owner_approval_and_rechecks_actual_bytes(self):
-        self.check_studio_handoff("studio-v1")
-
-    def test_workspace_only_handoff_binds_profile_and_rechecks_actual_bytes(self):
-        self.check_studio_handoff(studio_contract.WORKSPACE_ONLY_PROFILE)
-
-    def test_workspace_only_v2_handoff_binds_profile_and_rechecks_actual_bytes(self):
-        self.check_studio_handoff(studio_contract.WORKSPACE_ONLY_V2_PROFILE)
-
-    def test_workspace_only_v2_brave_handoff_binds_profile_and_rechecks_actual_bytes(
-        self,
-    ):
-        self.check_studio_handoff(studio_contract.WORKSPACE_ONLY_V2_BRAVE_PROFILE)
-
-    def check_studio_handoff(self, profile):
-        self.select_studio_profile(profile)
-        workspace_only = profile in check_release.STUDIO_WORKSPACE_ONLY_PROFILES
-        profile_fields = {"profile": profile} if workspace_only else {}
-        if workspace_only:
-            self.assertEqual(self.identity["studio_profile"], profile)
-        else:
-            self.assertNotIn("studio_profile", self.identity)
-        pair = self.write_archives()
-        reports = {
-            check_release.STUDIO_V5_PROFILE: self.studio_result(*pair),
-            **{
-                candidate: self.studio_workspace_only_result(*pair, profile=candidate)
-                for candidate in check_release.STUDIO_WORKSPACE_ONLY_PROFILES
-            },
-        }
-        report = reports.pop(profile)
-        identity_path = self.work / "identity.json"
-        identity_path.write_text(json.dumps(self.identity))
-        stage = self.work / "staged"
-
-        def arguments(directory):
-            return [
-                "--root",
-                str(self.root),
-                str(directory),
-                "--identity",
-                str(identity_path),
-            ]
-
-        def approve(value):
-            path, digest = self.write_studio_result(value)
-            with (
-                redirect_stdout(output := io.StringIO()),
-                redirect_stderr(io.StringIO()),
-            ):
-                studio_release.main(
-                    [
-                        *arguments(self.dist),
-                        "approve",
-                        "--studio-result",
-                        str(path),
-                        "--expect-studio-result-sha256",
-                        digest,
-                        "--expect-studio-runner-commit",
-                        value["runner"]["commit"],
-                    ]
-                )
-            return output.getvalue(), digest
-
-        for other_profile, other in reports.items():
-            with (
-                self.subTest(other=other_profile),
-                self.assertRaises(SystemExit) as error,
-            ):
-                approve(other)
-            self.assertEqual(error.exception.code, 1)
-        output, digest = approve(report)
-        approval = {
-            **{
-                key: self.identity[key]
-                for key in ("tag", "commit", "version", "release_channel")
-            },
-            "result_sha256": digest,
-            "runner_commit": report["runner"]["commit"],
-            "wheel_sha256": report["artifacts"]["wheel_sha256"],
-            "sdist_sha256": report["artifacts"]["sdist_sha256"],
-            **profile_fields,
-        }
-        canonical = json.dumps(approval, sort_keys=True, separators=(",", ":"))
-        self.assertEqual(output, canonical + "\n")
-
-        release = self.publication()
-        release.update(immutable=True, assets=[self.asset(p) for p in pair])
-        identity_path.write_text(json.dumps(self.identity))
-        release_path = self.work / "release.json"
-        release_path.write_text(json.dumps(release))
-        with self.assertRaisesRegex(ValueError, "requires reviewed acceptance"):
-            self.check(release=release)
-
-        def invoke(mode, pins, expected="", directory=stage):
-            with (
-                patch.dict(
-                    os.environ,
-                    {
-                        "STUDIO_RELEASE_APPROVAL": pins,
-                        "VERIFIED_STUDIO_APPROVAL_SHA256": expected,
-                    },
-                ),
-                redirect_stdout(output := io.StringIO()),
-                redirect_stderr(io.StringIO()),
-            ):
-                studio_release.main(
-                    [*arguments(directory), mode, "--release-json", str(release_path)]
-                )
-            return output.getvalue().strip()
-
-        good = json.dumps(
-            approval
-        )  # Approval digest is canonical, not input whitespace.
-        wrong_profile = {
-            **approval,
-            "profile": (
-                studio_contract.WORKSPACE_ONLY_PROFILE
-                if profile == studio_contract.WORKSPACE_ONLY_V2_PROFILE
-                else studio_contract.WORKSPACE_ONLY_V2_PROFILE
-            ),
-        }
-        invalid_pins = [
-            "",
-            json.dumps({**approval, "result_sha256": ""}),
-            json.dumps({**approval, "runner_commit": ""}),
-            json.dumps({**approval, "tag": "v1.0.0"}),
-            json.dumps({**approval, "commit": "f" * 40}),
-            json.dumps({**approval, "version": "1.0.0"}),
-            json.dumps({**approval, "release_channel": "devel"}),
-            json.dumps({**approval, "unexpected": True}),
-            json.dumps(wrong_profile),
-        ]
-        if workspace_only:
-            missing_profile = dict(approval)
-            del missing_profile["profile"]
-            invalid_pins.append(json.dumps(missing_profile))
-        for pins in invalid_pins:
-            with (
-                self.subTest(pins=pins),
-                patch.object(artifacts, "download_digest", side_effect=AssertionError),
-                self.assertRaises(SystemExit),
-            ):
-                invoke("stage", pins)
-            self.assertFalse(stage.exists())
-        for metadata in (
-            {**release, "immutable": None},
-            {**release, "assets": release["assets"][:1]},
-        ):
-            release_path.write_text(json.dumps(metadata))
-            with self.assertRaises(SystemExit):
-                invoke("stage", good)
-            self.assertFalse(stage.exists())
-        release_path.write_text(json.dumps(release))
-
-        packages = {p.name: p.read_bytes() for p in pair}
-
-        def download(tag, name, size, *, destination):
-            self.assertEqual(tag, self.identity["tag"])
-            data = packages[name]
-            self.assertEqual(size, len(data))
-            destination.write(data)
-            return hashlib.sha256(data).hexdigest()
-
-        wrong_name = pair[0].name
-        accepted = packages[wrong_name]
-        packages[wrong_name] = b"x" + accepted[1:]
-        with (
-            patch.object(artifacts, "download_digest", side_effect=download),
-            self.assertRaises(SystemExit),
-        ):
-            invoke("stage", good, directory=self.work / "bad-stage")
-        packages[wrong_name] = accepted
-        with patch.object(artifacts, "download_digest", side_effect=download) as fetch:
-            invoke("stage", good)
-        self.assertEqual(fetch.call_count, 2)
-        self.assertEqual({p.name: p.read_bytes() for p in stage.iterdir()}, packages)
-        with self.assertRaises(SystemExit):
-            invoke("bundle", json.dumps(wrong_profile))
-        fingerprint = invoke("bundle", good)
-        self.assertEqual(
-            fingerprint, hashlib.sha256(canonical.encode("ascii")).hexdigest()
-        )
-        self.assertEqual(
-            (stage / artifacts.IDENTITY_NAME).read_bytes(),
-            (json.dumps(self.identity, sort_keys=True, indent=2) + "\n").encode(),
-        )
-        for field in ("result_sha256", "runner_commit"):
-            with self.subTest(field=field), self.assertRaises(SystemExit):
-                replacement = "d" * len(approval[field])
-                invoke(
-                    "recheck", json.dumps({**approval, field: replacement}), fingerprint
-                )
-        for name in (artifacts.IDENTITY_NAME, artifacts.CHECKSUM_NAME):
-            (stage / name).unlink()  # The existing transfer copies only distributions.
-        with self.assertRaises(SystemExit):
-            invoke("recheck", json.dumps(wrong_profile), fingerprint)
-        invoke("recheck", good, fingerprint)
-        if workspace_only:
-            stripped = dict(self.identity)
-            del stripped["studio_profile"]
-            identity_path.write_text(json.dumps(stripped))
-            with self.assertRaises(SystemExit):
-                invoke("recheck", good, fingerprint)
-            identity_path.write_text(json.dumps(self.identity))
-        release_path.write_text(json.dumps({**release, "immutable": False}))
-        with self.assertRaises(SystemExit):
-            invoke("recheck", good, fingerprint)
-        release_path.write_text(json.dumps(release))
-        # A consistent alternative bundle (including fresh checksums) is not approval.
-        wrong = stage / pair[0].name
-        wrong.write_bytes(wrong.read_bytes() + b"alternate")
-        artifacts.write_bundle(
-            stage,
-            self.identity,
-            {p.name: artifacts.file_digest(stage / p.name) for p in pair},
-        )
-        for name in (artifacts.IDENTITY_NAME, artifacts.CHECKSUM_NAME):
-            (stage / name).unlink()
-        with self.assertRaises(SystemExit):
-            invoke("recheck", good, fingerprint)
-
-    def test_candidate_routes_only_tracked_studio_policy_without_fallback(self):
+    def test_candidate_routes_publication_and_preflight(self):
         workflow = (APP / ".github/workflows/publish.yml").read_text()
         section = workflow.split("name: Pin the release or preflight candidate", 1)[1]
         script = textwrap.dedent(
             section.split("run: |\n", 1)[1].split("\n  publication_status:\n", 1)[0]
         )
-        (self.root / "tools").mkdir()
-        shutil.copyfile(
-            APP / "tools/check_release.py", self.root / "tools/check_release.py"
-        )
-        policy = self.root / check_release.STUDIO_POLICY
-        policy.parent.mkdir()
-        policy.write_text(studio_contract.WORKSPACE_ONLY_PROFILE + "\n")
+        commit = self.git("rev-parse", "HEAD")
+        tag = self.identity["tag"]
+        self.git("tag", tag)
         output = self.work / "outputs"
-        for index, profile in enumerate(
-            (
-                None,
-                "studio-v1",
-                *check_release.STUDIO_WORKSPACE_ONLY_PROFILES,
-                "unknown",
-            )
+        for event, ref, publish, release_tag, expected in (
+            ("release", "refs/tags/" + tag, True, tag, "legacy"),
+            ("workflow_dispatch", "refs/heads/master", True, tag, "legacy"),
+            ("workflow_dispatch", "refs/heads/master", False, tag, "preflight"),
+            ("workflow_dispatch", "refs/heads/topic", False, "", "preflight"),
+            ("workflow_dispatch", "refs/heads/topic", True, tag, None),
+            ("workflow_dispatch", "refs/heads/devel", True, tag, None),
+            ("workflow_dispatch", "refs/heads/master", True, "", None),
+            ("workflow_dispatch", "refs/heads/master", True, "v9.9.9", None),
         ):
-            if profile is not None:
-                policy.write_text(profile + "\n")
-                self.git("add", check_release.STUDIO_POLICY)
-                self.git("commit", "-m", "Select Studio publication")
-            commit = self.git("rev-parse", "HEAD")
-            tag = f"v1.6.{index}"
-            self.git("tag", tag)
-            for event, publish, expected in (
-                ("release", True, "hold" if profile else "legacy"),
-                ("workflow_dispatch", True, "studio" if profile else "legacy"),
-                ("workflow_dispatch", False, "preflight"),
-            ):
+            with self.subTest(event=event, ref=ref, publish=publish, tag=release_tag):
                 output.write_text("")
                 run = subprocess.run(
                     ["bash", "-e", "-c", script],
@@ -943,8 +584,8 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                         **self.env,
                         "EVENT": event,
                         "EVENT_SHA": commit,
-                        "EVENT_REF": "refs/heads/master",
-                        "RELEASE_TAG": tag,
+                        "EVENT_REF": ref,
+                        "RELEASE_TAG": release_tag,
                         "PUBLISH_REQUESTED": str(publish).lower(),
                         "GITHUB_OUTPUT": str(output),
                         "GITHUB_STEP_SUMMARY": str(self.work / "summary"),
@@ -953,263 +594,47 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                     text=True,
                     timeout=10,
                 )
-                if profile == "unknown":
-                    self.assertEqual(run.returncode, 1)
+                if expected is None:
+                    self.assertNotEqual(run.returncode, 0)
                     self.assertEqual(output.read_text(), "")
                 else:
                     self.assertEqual(run.returncode, 0, run.stderr)
-                    self.assertIn(f"route={expected}\n", output.read_text())
-
-    def test_studio_release_binds_exact_pair_to_a_complete_reviewed_v5_result(self):
-        wheel, sdist = self.write_archives()
-        report = self.studio_result(wheel, sdist)
-        runner = report["runner"]["commit"]
-        result, digest = self.write_studio_result(report)
-        accepted = artifacts.read_reviewed_studio_result(result, digest, runner)
-        self.assertEqual(
-            self.check(studio_acceptance=accepted).keys(), {wheel.name, sdist.name}
-        )
-        cases = ("observations", "cases")
-        primary = (*cases, 0, "send_attempts", "primary")
-        for field, value in (
-            (("verdict",), "INCOMPLETE"),
-            (("format",), "oc-box-installed-studio-external-result-v4"),
-            (("exercise_exit",), False),
-            (("boundary",), "live-observations"),
-            (("runner", "sha256"), {"fixture.py": "e" * 64}),
-            (("security",), {}),
-            (("security", "policy", "pip-audit.json"), "blocked"),
-            (("checks", "source_regressions"), {"ran": 12, "skipped": 12}),
-            (("checks", "native-studio-history"), "failed"),
-            (("observations", "admission_sha256"), "d" * 64),
-            (cases, [{"name": name} for name in studio_contract.CASES]),
-            ((*cases, 0, "provider_requests"), 0),
-            ((*cases, 0, "manager", "terminal-exact-detach-reattach"), "NOT_RUN"),
-            (
-                (*cases, 1, "store_sha256"),
-                report["observations"]["cases"][0]["store_sha256"],
-            ),
-            ((*cases, 2, "owner_exits", "owner"), -2),
-            ((*primary, "views", "chat"), False),
-            ((*primary, "provider_requests"), True),
-            ((*primary, "provider_receipt_fresh"), 1),
-            (
-                (*primary, "gesture"),
-                {
-                    "source": "operator-observed",
-                    "fallback_reason": "delivery-protocol-unsupported",
-                    "fixture_receipt_matches": True,
-                },
-            ),
-        ):
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                variant = deepcopy(report)
-                target = variant
-                for key in field[:-1]:
-                    target = target[key]
-                target[field[-1]] = value
-                changed_path, changed_digest = self.write_studio_result(variant)
-                artifacts.read_reviewed_studio_result(
-                    changed_path, changed_digest, runner
-                )
-        with self.assertRaises(ValueError):
-            artifacts.read_reviewed_studio_result(result, digest, runner)
-        self.write_studio_result(report)
-        with self.assertRaises(ValueError):
-            artifacts.read_reviewed_studio_result(result, digest, "c" * 40)
-
-        for key in ("wheel_sha256", "sdist_sha256"):
-            changed = {"artifacts": {**accepted["artifacts"], key: "d" * 64}}
-            with (
-                self.subTest(artifact=key),
-                self.assertRaisesRegex(ValueError, "accepted Studio pair"),
-            ):
-                self.check(studio_acceptance={**accepted, **changed})
-        with self.assertRaisesRegex(ValueError, "source or channel"):
-            changed_source = {**accepted["source"], "release_channel": "devel"}
-            self.check(studio_acceptance={**accepted, "source": changed_source})
-
-    def test_cli_studio_checks_pair_and_keeps_private_evidence_out_of_outputs(self):
-        self.check_cli_studio_result()
-
-    def test_workspace_only_artifact_cli_checks_pair_and_requires_review_for_publish(
-        self,
-    ):
-        self.check_cli_studio_result(profile=studio_contract.WORKSPACE_ONLY_PROFILE)
-
-    def test_workspace_only_v2_artifact_cli_checks_pair_and_requires_review_for_publish(
-        self,
-    ):
-        self.check_cli_studio_result(profile=studio_contract.WORKSPACE_ONLY_V2_PROFILE)
-
-    def test_workspace_only_v2_final_result_requires_exact_deferred_and_later_owner_proof(
-        self,
-    ):
-        profile = studio_contract.WORKSPACE_ONLY_V2_PROFILE
-        self.select_studio_profile(profile)
-        report = self.studio_workspace_only_result(
-            *self.write_archives(), profile=profile
-        )
-        for path, replacement in (
-            (("format",), studio_contract.WORKSPACE_ONLY_FINAL_FORMAT),
-            (("observations", "format"), studio_contract.WORKSPACE_ONLY_LIVE_FORMAT),
-            (
-                (
-                    "observations",
-                    "cases",
-                    0,
-                    "deferred_session_merge",
-                    "host_mirror_unchanged",
-                ),
-                1,
-            ),
-            (("observations", "cases", 0, "repeat_owner", "fresh_owner"), False),
-            (
-                (
-                    "observations",
-                    "cases",
-                    1,
-                    "deferred_session_merge",
-                    "forged_proposal_refused_before_dispatch",
-                ),
-                None,
-            ),
-        ):
-            with self.subTest(path=path), self.assertRaises(ValueError):
-                variant = deepcopy(report)
-                target = variant
-                for key in path[:-1]:
-                    target = target[key]
-                target[path[-1]] = replacement
-                result, digest = self.write_studio_result(variant)
-                artifacts.read_reviewed_studio_result(
-                    result, digest, report["runner"]["commit"], profile=profile
-                )
-
-    def check_cli_studio_result(self, *, profile=None):
-        if profile is not None:
-            self.select_studio_profile(profile)
-        wheel, sdist = self.write_archives()
-        report = (
-            self.studio_result(wheel, sdist)
-            if profile is None
-            else self.studio_workspace_only_result(wheel, sdist, profile=profile)
-        )
-        result_path, digest = self.write_studio_result(report)
-        raw = result_path.read_bytes()
-        runner = report["runner"]["commit"]
-        identity_path = self.work / "identity.json"
-        release_path = self.work / "release.json"
-        command = [
-            sys.executable,
-            "-B",
-            str(APP / "tools/check_release_artifacts.py"),
-            str(self.dist),
-            "--root",
-            str(self.root),
-            "--identity",
-            str(identity_path),
-        ]
-        result_args = ("--studio-result", str(result_path))
-        digest_flag = "--expect-studio-result-sha256"
-        runner_args = ("--expect-studio-runner-commit", runner)
-        studio_flags = (result_args, (digest_flag, digest), runner_args)
-        studio_args = [arg for option in studio_flags for arg in option]
-        package_digests = {
-            path.name: artifacts.file_digest(path)[0] for path in (wheel, sdist)
-        }
-        bundle_identity = self.dist / artifacts.IDENTITY_NAME
-        bundle_checksums = self.dist / artifacts.CHECKSUM_NAME
-
-        def invoke(*args):
-            invocation = subprocess.run(
-                [*command, *args],
-                env=self.env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            for value in (str(result_path), digest, runner, report["admission_sha256"]):
-                self.assertNotIn(value, invocation.stdout + invocation.stderr)
-            return invocation
-
-        def verify_and_clear_bundle():
-            self.assertEqual(
-                {path.name for path in self.dist.iterdir()},
-                {*package_digests, bundle_identity.name, bundle_checksums.name},
-            )
-            identity = bundle_identity.read_bytes()
-            self.assertEqual(json.loads(identity), self.identity)
-            checksums = {
-                **package_digests,
-                bundle_identity.name: hashlib.sha256(identity).hexdigest(),
-            }
-            self.assertEqual(
-                bundle_checksums.read_text(),
-                "".join(f"{sha}  {name}\n" for name, sha in sorted(checksums.items())),
-            )
-            self.assertEqual(result_path.read_bytes(), raw)
-            bundle_identity.unlink()
-            bundle_checksums.unlink()
-
-        identity_path.write_text(json.dumps(self.identity))
-        for missing in studio_flags:
-            with self.subTest(missing=missing[0]):
-                partial = [
-                    arg
-                    for option in studio_flags
-                    if option != missing
-                    for arg in option
-                ]
-                invocation = invoke(*partial)
-                self.assertEqual(invocation.returncode, 2)
-                self.assertIn("expected runner commit together", invocation.stderr)
-                self.assertFalse(bundle_identity.exists() or bundle_checksums.exists())
-
-        invocation = invoke(*studio_args)
-        self.assertEqual(invocation.returncode, 0, invocation.stderr)
-        self.assertIn("match the reviewed frozen Studio result", invocation.stdout)
-        verify_and_clear_bundle()
-
-        malformed = deepcopy(report)
-        private_marker = "synthetic-raw-evidence-not-for-output"
-        malformed["observations"]["cases"][0]["raw_evidence"] = private_marker
-        _, malformed_digest = self.write_studio_result(malformed)
-        invocation = invoke(*result_args, digest_flag, malformed_digest, *runner_args)
-        self.assertEqual(invocation.returncode, 1)
-        self.assertIn("validation refused", invocation.stderr)
-        self.assertNotIn(private_marker, invocation.stdout + invocation.stderr)
-        self.assertNotIn(malformed_digest, invocation.stdout + invocation.stderr)
-        self.assertFalse(bundle_identity.exists() or bundle_checksums.exists())
-        self.write_studio_result(report)
-
-        release = self.publication()
-        identity_path.write_text(json.dumps(self.identity))
-        release_args = ("--release-json", str(release_path))
-        release_path.write_text(json.dumps(release))
-        invocation = invoke(*release_args)
-        if profile is None:
-            # Legacy initial release is asset-free.
-            self.assertEqual(invocation.returncode, 0, invocation.stderr)
-            verify_and_clear_bundle()
-        else:
-            self.assertEqual(invocation.returncode, 1)
-            self.assertFalse(bundle_identity.exists() or bundle_checksums.exists())
-        for paths in ((), (wheel,), (sdist,), (wheel, sdist)):
-            with self.subTest(assets=[path.name for path in paths]):
-                release["assets"] = [self.asset(path) for path in paths]
-                release_path.write_text(json.dumps(release))
-                invocation = invoke(*studio_args, *release_args)
-                if len(paths) == 2:
-                    self.assertEqual(invocation.returncode, 0, invocation.stderr)
-                    verify_and_clear_bundle()
-                else:
-                    self.assertEqual(invocation.returncode, 1)
-                    self.assertIn("validation refused", invocation.stderr)
-                    self.assertFalse(
-                        bundle_identity.exists() or bundle_checksums.exists()
+                    self.assertEqual(
+                        output.read_text(), f"commit={commit}\nroute={expected}\n"
                     )
+
+        marker = self.root / ".github/studio-release-policy"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text("studio-workspace-only-v2-brave\n")
+        self.git("add", "-f", str(marker))
+        self.git("commit", "-qm", "restore the retired marker")
+        self.git("tag", "-f", tag)
+        for event, publish, release_tag in (
+            ("release", True, tag),
+            ("workflow_dispatch", True, tag),
+            ("workflow_dispatch", False, ""),
+        ):
+            with self.subTest(marked=event, publish=publish):
+                output.write_text("")
+                run = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=self.root,
+                    env={
+                        **self.env,
+                        "EVENT": event,
+                        "EVENT_SHA": self.git("rev-parse", "HEAD"),
+                        "EVENT_REF": "refs/heads/master",
+                        "RELEASE_TAG": release_tag,
+                        "PUBLISH_REQUESTED": str(publish).lower(),
+                        "GITHUB_OUTPUT": str(output),
+                        "GITHUB_STEP_SUMMARY": str(self.work / "summary"),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual(output.read_text(), "")
 
     def test_draft_release_accepts_empty_or_digest_verified_assets_and_refuses_missing_digests(
         self,
@@ -1308,12 +733,18 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "--identity",
             str(identity_path),
         ]
-        for publishing in (False, True):
-            with self.subTest(publishing=publishing):
+        bundle = (artifacts.IDENTITY_NAME, artifacts.CHECKSUM_NAME)
+        release = None
+        for publishing, assets in (
+            (False, ()),
+            (True, ()),  # An initial publication has no assets yet.
+            (True, paths),
+        ):
+            with self.subTest(publishing=publishing, assets=len(assets)):
                 extra = []
                 if publishing:
-                    release = self.publication()
-                    release["assets"] = [self.asset(path) for path in paths]
+                    release = release or self.publication()
+                    release["assets"] = [self.asset(path) for path in assets]
                     release_path.write_text(json.dumps(release))
                     extra = ["--release-json", str(release_path)]
                 identity_path.write_text(json.dumps(self.identity))
@@ -1326,10 +757,27 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
+                identity = (self.dist / artifacts.IDENTITY_NAME).read_bytes()
+                self.assertEqual(json.loads(identity), self.identity)
+                checksums = {
+                    path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in paths
+                }
+                checksums[artifacts.IDENTITY_NAME] = hashlib.sha256(
+                    identity
+                ).hexdigest()
                 self.assertEqual(
-                    json.loads((self.dist / artifacts.IDENTITY_NAME).read_text()),
-                    self.identity,
+                    (self.dist / artifacts.CHECKSUM_NAME).read_text(),
+                    "".join(
+                        f"{sha}  {name}\n" for name, sha in sorted(checksums.items())
+                    ),
                 )
+                self.assertEqual(
+                    {path.name for path in self.dist.iterdir()},
+                    set(checksums) | {bundle[1]},
+                )
+                for name in bundle:
+                    (self.dist / name).unlink()
         self.source.write_text(self.source.read_text() + "# dirty\n")
         result = subprocess.run(
             [*command, *extra],
@@ -1343,6 +791,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         self.assertIn("validation refused", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertNotIn(str(self.root), result.stderr)
+        self.assertFalse(any((self.dist / name).exists() for name in bundle))
         # An absent digest never silently passes when anonymous fetching fails.
         self.source.write_bytes(
             self.git("show", "HEAD:" + check_release.SOURCE).encode() + b"\n"
@@ -1552,7 +1001,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             self.assertIn(f"uses: ./.github/workflows/{name}", workflow)
         self.assertIn("permissions:\n  contents: read\n", workflow)
         # Preflight resolution and candidate relay stay strictly read-only; only
-        # publication_status holds contents: write (gated to legacy/studio).
+        # publication_status holds contents: write (gated to publication).
         self.assertNotIn("contents: write", candidate_resolve_job)
         self.assertNotIn("permissions:", candidate_resolve_job)
         self.assertNotIn("contents: write", candidate_job)
@@ -1611,16 +1060,6 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         self.assertIn("needs.github_release.result == 'success'", publish_job)
         self.assertIn("needs.github_release.result == 'skipped'", publish_job)
         self.assertIn("needs.candidate.outputs.route == 'legacy'", publish_job)
-        self.assertIn("needs.candidate.outputs.route == 'studio'", publish_job)
-        self.assertIn("github.event_name == 'workflow_dispatch'", publish_job)
-        self.assertIn("inputs.publish", publish_job)
-        studio_stage = workflow.index("stage --release-json")
-        self.assertLess(studio_stage, workflow.index("tools/check_package.py"))
-        self.assertIn("if: needs.candidate.outputs.route != 'studio'", workflow)
-        self.assertLess(
-            publish_job.index("recheck --release-json"),
-            publish_job.index("Publish with PyPI"),
-        )
         self.assertIn("id-token: write", publish_job)
         self.assertNotIn("contents: write", publish_job)
         self.assertIn(
@@ -1640,7 +1079,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             workflow.count(
                 'gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG"'
             ),
-            4,
+            3,
         )
         for name in (
             "validated-identity.json",
@@ -2544,47 +1983,6 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
                         allow_draft=allow_draft,
                     )
                     self.assertEqual(observed, [])
-
-    def test_studio_duplicate_skip_requires_approval_and_both_immutable_assets(self):
-        policy = self.root / check_release.STUDIO_POLICY
-        policy.parent.mkdir()
-        policy.write_text(studio_contract.WORKSPACE_ONLY_V2_PROFILE + "\n")
-        self.git("add", check_release.STUDIO_POLICY)
-        self.git("commit", "-m", "Select Studio acceptance profile")
-        self.select_channel("devel")
-        self.release = self.publication()
-        self.release["immutable"] = True
-        self.paths = self.write_archives()
-        self.version = self.identity["distribution_version"]
-        self.endpoint = f"https://pypi.org/pypi/oc-box/{self.version}/json"
-        approval = {
-            **{key: self.identity[key] for key in studio_release.IDENTITY_FIELDS},
-            "profile": studio_contract.WORKSPACE_ONLY_V2_PROFILE,
-            "runner_commit": "a" * 40,
-            "result_sha256": "b" * 64,
-            **{
-                key: hashlib.sha256(path.read_bytes()).hexdigest()
-                for key, path in zip(("wheel_sha256", "sdist_sha256"), self.paths)
-            },
-        }
-        metadata = self.metadata()
-        self.release["assets"] = [self.asset(path) for path in self.paths]
-        with patch.dict(os.environ, {"STUDIO_RELEASE_APPROVAL": ""}):
-            self.assertEqual(self.run_cli({}, expected=None), [])
-        with patch.dict(
-            os.environ,
-            {
-                "STUDIO_RELEASE_APPROVAL": studio_release.encode(approval).decode(
-                    "ascii"
-                )
-            },
-        ):
-            self.run_cli(self.routes(metadata), expected="true")
-            self.release["immutable"] = False
-            self.assertEqual(self.run_cli({}, expected=None), [])
-            self.release["immutable"] = True
-            self.release["assets"].pop()
-            self.run_cli(self.routes(metadata), expected=None)
 
     def test_source_and_release_inventory_are_required_before_lookup(self):
         self.assertEqual(self.run_cli({}, expected=None, tag="v1.2.3"), [])

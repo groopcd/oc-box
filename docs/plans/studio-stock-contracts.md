@@ -1,5 +1,8 @@
 # Stock runtime contracts for full Studio
 
+> **Removed:** the Studio release route and its acceptance profiles were deleted.
+> This page is kept as a design record.
+
 These are proposals and acceptance criteria. They do not enable a route.
 The [installed browser acceptance](studio-manager-browser-acceptance.md)
 still applies to the complete feature.

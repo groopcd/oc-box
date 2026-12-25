@@ -242,7 +242,7 @@ class InContainerPythonIsolationTests(unittest.TestCase):
         self.assertEqual(worker[worker.index("--workdir") + 1], "/")
         self.assertIn("/usr/bin/python3", worker)
 
-    def test_maintenance_and_v2_terminal_forward_engine_spawn_options(self):
+    def test_maintenance_and_v2_terminal_reach_the_terminal_relay(self):
         info = {
             "State": {"Running": True, "Paused": False},
             "Mounts": [
@@ -253,12 +253,7 @@ class InContainerPythonIsolationTests(unittest.TestCase):
             ],
         }
 
-        class FakeCmd(box.ContainerCommand):
-            @property
-            def engine_spawn_options(self):
-                return {"cwd": "/"}
-
-        fake_cmd = FakeCmd(["podman", "exec", "c"], {"PATH": "/usr/bin"})
+        fake_cmd = box.ContainerCommand(["podman", "exec", "c"], {"PATH": "/usr/bin"})
         with (
             patch.object(box, "inspect_owned", return_value=info),
             patch.object(box, "maintenance_command", return_value=fake_cmd),
@@ -266,9 +261,9 @@ class InContainerPythonIsolationTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(box.maintenance_terminal(self.path, self.data), 0)
-        self.assertEqual(relay_mock.call_args.kwargs.get("cwd"), "/")
+        relay_mock.assert_called_once()
 
-        # V2 oc-box terminal passes SYSTEM_HELPER to session_terminal.py and forwards engine_spawn_options
+        # V2 oc-box terminal passes SYSTEM_HELPER to session_terminal.py
         connection = {
             "url": "http://127.0.0.1:12345",
             "password": "synthetic-private-password",
@@ -301,7 +296,7 @@ class InContainerPythonIsolationTests(unittest.TestCase):
             captured_args[0][:5],
             ["/usr/bin/python3", "-I", "-S", "-B", "-c"],
         )
-        self.assertEqual(term_relay.call_args.kwargs.get("cwd"), "/")
+        term_relay.assert_called_once()
 
 
 class ValidateProjectProtectionTests(unittest.TestCase):

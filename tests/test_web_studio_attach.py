@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 from oc_box import (
     factory_client,
     file_preview,
+    file_preview_host,
     history_recovery,
     host_file_open_policy,
     native_tabs,
@@ -32,7 +33,6 @@ from oc_box import (
     web_manager_owner as owners,
     web_manager_page as page,
     web_manager_reservations as ports,
-    web_manager_workspace_proposals as workspace_proposals,
     web_named_protocol,
     web_studio_attach as attach,
     web_studio_file_preview,
@@ -245,6 +245,93 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         self.assertTrue(web_studio_file_preview._host_open_enabled(owner))
         save(False)
         self.assertFalse(web_studio_file_preview._host_open_enabled(owner))
+
+    def test_host_open_with_podman_args_warns_and_can_be_switched_off(self):
+        self.data["podman_args"] = ["--volume=/synthetic:/data"]
+        box.atomic_json(self.path, self.data)
+        (self.project / "notes.txt").write_text("synthetic\n")
+        workspace_preferences.set_preferences(
+            self.path, self.data["id"], host_file_open=True
+        )
+        preview = web_studio_file_preview.live_file_preview
+        with patch.object(
+            file_preview_host, "readiness_reason", return_value=None
+        ) as desktop:
+            owner = self._make_owner()
+            reply = preview(owner, {"path": "notes.txt"})
+            self.assertTrue(reply["hostOpenAllowed"], reply)
+            self.assertIn("--podman-arg", reply["hostOpenNote"])
+
+            with (
+                patch.object(file_preview, "client_binding") as binding,
+                patch.object(
+                    file_preview, "host_export_mounts", return_value=("/synthetic",)
+                ) as exports,
+            ):
+                binding.return_value = (self.cid, {})
+                self.assertEqual(owner.host_mount_sources(), ("/synthetic",))
+                self.assertTrue(binding.call_args.kwargs["custom_args"])
+                self.assertTrue(exports.call_args.kwargs["custom_args"])
+
+            desktop.return_value = "desktop-session-unavailable"
+            reply = preview(owner, {"path": "notes.txt"})
+            self.assertFalse(reply["hostOpenAllowed"])
+            self.assertIn("desktop session", reply["hostOpenNote"])
+            desktop.return_value = None
+
+            workspace_preferences.set_preferences(
+                self.path, self.data["id"], host_file_open_podman_args=False
+            )
+            reply = preview(owner, {"path": "notes.txt"})
+            self.assertFalse(reply["hostOpenAllowed"])
+            self.assertIn("is off for this workspace", reply["hostOpenNote"])
+            refused = preview(owner, {"path": "notes.txt", "action": "open_host"})
+            self.assertEqual(refused["message"], reply["hostOpenNote"])
+
+            owner.data["restore_incomplete"] = True
+            self.assertIn(
+                "unfinished restore",
+                preview(owner, {"path": "notes.txt"})["hostOpenNote"],
+            )
+            del owner.data["restore_incomplete"]
+
+            # With host opening off altogether there is nothing to explain.
+            workspace_preferences.set_preferences(
+                self.path, self.data["id"], host_file_open=False
+            )
+            reply = preview(owner, {"path": "notes.txt"})
+            self.assertFalse(reply["hostOpenAllowed"])
+            self.assertNotIn("hostOpenNote", reply)
+
+    def test_strict_mount_check_on_applies_at_once_and_off_waits_for_restart(self):
+        def save(strict):
+            workspace_preferences.set_preferences(
+                self.path, self.data["id"], host_file_open_strict=strict
+            )
+
+        def inventory(owner):
+            with (
+                patch.object(
+                    file_preview, "client_binding", return_value=(self.cid, {})
+                ),
+                patch.object(
+                    file_preview, "host_export_mounts", return_value=("/synthetic",)
+                ) as exports,
+            ):
+                owner.host_mount_sources()
+            return exports.call_args.kwargs["strict"]
+
+        owner = self._make_owner()
+        self.assertFalse(inventory(owner))
+        save(True)
+        self.assertTrue(inventory(owner))
+        owner = self._make_owner()
+        save(False)
+        self.assertTrue(inventory(owner))
+        self.assertFalse(inventory(self._make_owner()))
+        # An unreadable choice must not weaken the check.
+        self.path.with_name(workspace_preferences.FILE_NAME).write_text("{}")
+        self.assertTrue(web_studio_file_preview.strict_choice(owner))
 
     def test_owner_pins_identity_and_tracks_control_socket_liveness(self):
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1676,7 +1763,10 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             self.assertTrue(loaded.live_terminal)
             self.assertIn(b'data-auto-panels="true"', loaded.html)
             self.assertIn(b'data-reattach="true"', loaded.html)
-            self.assertIn(b'data-live-operations="true"', loaded.html)
+            self.assertIn(
+                b'<div id="studio-status" hidden data-live-operations="true">',
+                loaded.html,
+            )
             self.assertNotIn(b"studio-open-chat", loaded.html)
             self.assertNotIn(b"studio-open-stock", loaded.html)
             self.assertNotIn(b"studio-view-status", loaded.html)
@@ -1757,11 +1847,11 @@ class FakeAttached:
 with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
      patch.object(attach.pairing, "OriginalPairTransport", FakeTransport), \\
      patch.object(owners, "_foreground", return_value=True):
-    code, handoff = attach.run_live_studio(
+    code = attach.run_live_studio(
         SimpleNamespace(), Path("/tmp/w1"), {{"id": "w1"}}, {{"url": "http://127.0.0.1:1"}},
         owning=False, no_open=True,
     )
-    assert code == 0 and handoff is None, (code, handoff)
+    assert code == 0, code
 """
         for label, send_bytes in (("enter", b"\n"), ("eof", b"\x04")):
             with self.subTest(disconnect=label):

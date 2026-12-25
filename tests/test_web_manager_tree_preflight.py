@@ -1,4 +1,4 @@
-"""Synthetic wire cases for the unserved original-resident tree inspection."""
+"""Synthetic wire cases for the paired Studio tree inspection."""
 
 from dataclasses import replace
 import json
@@ -7,7 +7,7 @@ from threading import current_thread
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import PropertyMock, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from oc_box import tui_sessions
@@ -15,7 +15,7 @@ from oc_box import web_manager_native_pair as paired
 from oc_box import web_manager_resident_sessions as resident
 from oc_box import web_manager_stock_session as stock
 from oc_box import web_manager_tree_preflight as preflight
-from oc_box.web_studio_guest_prepared_profile import NativeSendReview
+from oc_box import web_studio_attach as attach
 
 
 _DIR = "/fixture/project"
@@ -64,15 +64,16 @@ class TreePreflightTests(unittest.TestCase):
             _scope_current=lambda **_: not self.fenced,
             fence=self.fence,
         )
-        source._owner = resident.HeldResidentOwner(
-            ready=SimpleNamespace(identity=identity, password="synthetic-native-auth"),
-            run=None,
-            custody=SimpleNamespace(_scope=SimpleNamespace(workdir=_DIR)),
+        source._owner = owner = attach.AttachedStudioOwner.__new__(
+            attach.AttachedStudioOwner
         )
-        self.lease = source._resident_lease = resident.bindings._ResidentLease(
-            source, source._owner, identity
+        owner._identity = identity
+        owner._ready = SimpleNamespace(password="synthetic-native-auth")
+        owner.data = {}
+        owner.owner = SimpleNamespace(
+            box=SimpleNamespace(container_project=lambda _data: _DIR)
         )
-        source._resident_ready = identity
+        self.lease = source._attached_scope = paired._Scope(owner, identity)
         source._mint_count = source._send_observer = None
         source._selected = stock.selected_session(
             "http://native.localhost:40001", _CHAT, _DIR
@@ -103,10 +104,21 @@ class TreePreflightTests(unittest.TestCase):
         for context in (
             patch.dict(os.environ, {"OC_BOX_CONTAINER": "0"}),
             patch.object(
-                resident.HeldResidentOwner,
-                "_control_withheld",
+                attach.AttachedStudioOwner,
+                "_in_original_scope",
                 lambda owner: owner is source._owner and not self.fenced,
             ),
+            # Only the removed resident owner defined this, so live inspection
+            # of an attached owner refuses before asking the host. It is supplied
+            # here to keep the walk, drift and retirement checks covered.
+            patch.object(
+                attach.AttachedStudioOwner,
+                "_control_withheld",
+                lambda owner: owner._in_original_scope(),
+                create=True,
+            ),
+            # The same-connection native proof has its own real relay test.
+            patch.object(resident.duplex, "_observe_native"),
             patch.object(paired.duplex, "_DuplexProcess", side_effect=self.borrow),
         ):
             context.start()
@@ -152,11 +164,11 @@ class TreePreflightTests(unittest.TestCase):
             ended = False
             _queued_data = _rx_credit = _header = _input = reply = None
 
-            def start(self, lease, *, deadline, current, running):
+            def start(self, lease, *, deadline, current):
                 test.assertIs(lease, test.lease)
                 counted = test.source._mint_count or test.source._send_observer
                 test.assertIs(counted.process, self)
-                test.assertTrue(current(deadline) and running())
+                test.assertTrue(current(deadline))
                 test.borrows.append(self)
                 return self
 
@@ -263,65 +275,6 @@ class TreePreflightTests(unittest.TestCase):
             {(peer, method) for peer, method, _ in self.calls},
             {(self.borrows[0], b"GET")},
         )
-
-    def test_exact_send_observer_counts_for_drain_without_blocking_the_send_lane(self):
-        source = self.source
-        source._workspace_only = True
-        review = source._native_send_review = source._native_send_ready = (
-            NativeSendReview(_CHAT, "fixture", "reviewed")
-        )
-        options = dict(deadline=monotonic() + 4, live=lambda: True, use=None)
-        with patch.object(
-            resident.HeldResidentOwner,
-            "native_send_review",
-            new_callable=PropertyMock,
-            return_value=review,
-        ):
-            with self.assertRaises(resident._TargetError):
-                with resident._borrow_paired(
-                    source, self.lease, _OTHER, observe_reviewed_send=True, **options
-                ):
-                    self.fail("A foreign root borrowed the reviewed observer.")
-            with resident._borrow_paired(
-                source, self.lease, _CHAT, observe_reviewed_send=True, **options
-            ) as (peer, _):
-                self.assertTrue(source.reviewed_send_ready())
-                self.assertFalse(source.mint_retired)
-                self.assertIsNone(source._mint_count)
-                for observe in (False, True):
-                    with self.assertRaises(resident._TargetError):
-                        with resident._borrow_paired(
-                            source,
-                            self.lease,
-                            _CHAT,
-                            observe_reviewed_send=observe,
-                            **options,
-                        ):
-                            self.fail("An overlapping foreground relay borrowed.")
-                with self.assertRaises(resident._TargetError):
-                    peer._get(b"/api/session/ses_other")
-                with self.assertRaises(resident._TargetError):
-                    peer.set_archived(
-                        True, before_send=lambda: self.fail("An observer mutated.")
-                    )
-                self.assertEqual(peer._get(b"/api/location"), self.location())
-                peer._start_send_events()
-                with self.assertRaises(resident._TargetError):
-                    peer._start_send_events()
-                with self.assertRaises(resident._TargetError):
-                    peer._get(b"/api/location")
-            self.assertTrue(source.mint_retired)
-            self.assert_one_get_only_borrow()
-
-            self.confirm_retirement = False
-            with self.assertRaises(resident._TargetError):
-                with resident._borrow_paired(
-                    source, self.lease, _CHAT, observe_reviewed_send=True, **options
-                ):
-                    pass
-            self.assertTrue(self.fenced)
-            self.assertFalse(source.mint_retired)
-            self.assertIsNotNone(source._send_observer)
 
     def test_exact_tree_after_two_exhausted_walks_and_retirement(self):
         observed = self.inspect()

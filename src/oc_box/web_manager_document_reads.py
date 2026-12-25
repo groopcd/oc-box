@@ -13,7 +13,6 @@ if __package__:
     from . import web_manager_reads as reads, web_manager_reservations as ports
     from .web_manager_access import Capability
     from .web_studio_guest_owner import GuestOwnerIdentity
-    from .web_studio_guest_resident_producer import HeldResidentOwner
     from . import web_manager_resident_sessions as resident_sessions
     from .web_manager_session_proposals import SessionProposals
 else:
@@ -23,7 +22,6 @@ else:
     import web_manager_reservations as ports
     from web_manager_access import Capability
     from web_studio_guest_owner import GuestOwnerIdentity
-    from web_studio_guest_resident_producer import HeldResidentOwner
     import web_manager_resident_sessions as resident_sessions
     from web_manager_session_proposals import SessionProposals
 
@@ -130,9 +128,7 @@ class _DocumentReads:
         self._session_view = None
         self._settings_bound = False
         self._session_proposals = None
-        self._session_backup_proposals = None
         self._workspace_review_pending = False
-        self._workspace_proposals = None
 
     def _close_locked(self):
         self._closed.set()
@@ -142,12 +138,6 @@ class _DocumentReads:
         if self._session_proposals is not None:
             self._session_proposals.close()
             self._session_proposals = None
-        if self._session_backup_proposals is not None:
-            self._session_backup_proposals.close()
-            self._session_backup_proposals = None
-        if self._workspace_proposals is not None:
-            self._workspace_proposals.close()
-            self._workspace_proposals = None
 
     def close(self):
         with self._lock:
@@ -279,10 +269,7 @@ class _DocumentReads:
     def arm_session_actions(self, grant):
         """A reviewed foreground may accept proposals, never preapprove an effect."""
         if (
-            (
-                type(self._owner) is not HeldResidentOwner
-                and not owners._is_attached(self._owner)
-            )
+            not owners._is_attached(self._owner)
             or not self._browser_page
             or not owners._foreground(self._owner)
         ):
@@ -302,95 +289,6 @@ class _DocumentReads:
         proposals = self._session_proposals
         if proposals is not None:
             proposals.dispatch(request)
-
-    def arm_session_backup(self, launch, grant):
-        if __package__:
-            from . import web_manager_workspace_actions as actions
-            from .web_manager_workspace_proposals import WorkspaceProposals
-        else:
-            import web_manager_workspace_actions as actions
-            from web_manager_workspace_proposals import WorkspaceProposals
-
-        if (
-            launch.owner is not self._owner
-            or not launch._settings
-            or launch._archive_receiver is None
-            or not owners._foreground(self._owner)
-        ):
-            return None
-        with self._lock:
-            sessions = self._session_proposals
-            if not self._live() or grant is not self._grant or sessions is None:
-                return None
-        reviewed = actions.WorkspaceActions(
-            launch, grant, approved_operations=frozenset({actions._SESSION_BACKUP})
-        )
-        with self._lock:
-            if (
-                not self._live()
-                or grant is not self._grant
-                or sessions is not self._session_proposals
-                or self._session_backup_proposals is not None
-            ):
-                return None
-            self._session_backup_proposals = WorkspaceProposals(
-                self,
-                grant,
-                self._key,
-                reviewed,
-                receiver=launch._archive_receiver,
-                sessions=sessions,
-            )
-            return self._session_backup_proposals
-
-    def expect_workspace_review(self):
-        """Do not spend the one approval reply before separate host opt-in."""
-        if (
-            type(self._owner) is not HeldResidentOwner
-            or not self._browser_page
-            or not owners._foreground(self._owner)
-        ):
-            return False
-        with self._lock:
-            if self._closed.is_set() or self._launch is not None:
-                return False
-            self._workspace_review_pending = True
-            return True
-
-    def finish_workspace_review(self, grant, reviewed):
-        if not owners._foreground(self._owner):
-            return None
-        if __package__:
-            from .web_manager_workspace_actions import WorkspaceActions
-            from .web_manager_workspace_proposals import WorkspaceProposals
-        else:
-            from web_manager_workspace_actions import WorkspaceActions
-            from web_manager_workspace_proposals import WorkspaceProposals
-
-        with self._lock:
-            if (
-                not self._workspace_review_pending
-                or not self._live()
-                or grant is not self._grant
-            ):
-                return None
-            self._workspace_review_pending = False
-            if (
-                type(reviewed) is not WorkspaceActions
-                or reviewed._grant is not grant
-                or reviewed._reads is not self
-                or reviewed._resident is not self._owner
-                or Capability.STORAGE not in grant.capabilities
-            ):
-                return None
-            self._workspace_proposals = WorkspaceProposals(
-                self,
-                grant,
-                self._key,
-                reviewed,
-                receiver=reviewed._launch._archive_receiver,
-            )
-            return self._workspace_proposals
 
     def expect_attached_review(self):
         """Hold approval until all live Studio brokers are armed."""
@@ -420,15 +318,6 @@ class _DocumentReads:
             self._workspace_review_pending = False
             return True
 
-    def dispatch_workspace_action(self, request):
-        proposals = (
-            self._session_backup_proposals
-            if request.operation in ingress._SESSION_BACKUP_ACTIONS
-            else self._workspace_proposals
-        )
-        if proposals is not None:
-            proposals.dispatch(request)
-
     def dispatch(self, request):
         exchange = request._exchange
         query = request.read_query
@@ -436,7 +325,7 @@ class _DocumentReads:
             return
         approval = request.operation in ingress._APPROVAL_OPERATIONS
         resident_catalog = (
-            (type(self._owner) is HeldResidentOwner or owners._is_attached(self._owner))
+            owners._is_attached(self._owner)
             and query is not None
             and query.kind is reads.ReadKind.SESSIONS
             and self._builtin
@@ -623,8 +512,6 @@ class _DocumentReads:
                         capability.value for capability in grant.capabilities
                     )
                 }
-                if self._workspace_proposals is not None:
-                    result["workspaceActions"] = True
             elif not self._builtin:
                 self._handler(grant, query, deadline=deadline, current=current)
                 return
@@ -654,10 +541,7 @@ class _DocumentReads:
                         if proposals is not None and choices:
                             result["archiveReview"] = result["view"]
                             result["treeReview"] = result["view"]
-                            if getattr(proposals, "_delete_enabled", False):
-                                result["deleteReview"] = result["view"]
-                            if self._session_backup_proposals is not None:
-                                result["sessionBackupReview"] = result["view"]
+                            result["deleteReview"] = result["view"]
                     else:
                         result = catalog
                 else:

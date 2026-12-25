@@ -116,7 +116,6 @@ class EngineLink:
         self._closing = self._killed = self._late = False
         options = {
             "start_new_session": True,
-            **getattr(command, "engine_spawn_options", {}),
         }
         try:
             self.process = subprocess.Popen(

@@ -6,7 +6,7 @@ from dataclasses import replace
 import base64
 import json
 import os
-from threading import Event, Lock, current_thread
+from threading import Event, current_thread
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -16,10 +16,12 @@ from urllib.parse import parse_qs, urlsplit
 from oc_box import tui_backend, tui_sessions, workspace_service
 from oc_box import web_manager_access as access
 from oc_box import web_manager_ingress as ingress
+from oc_box import web_manager_native_pair as paired
 from oc_box import web_manager_operations as ops
 from oc_box import web_manager_resident_sessions as resident
 from oc_box import web_manager_session_actions as actions
 from oc_box import web_manager_session_proposals as proposals
+from oc_box import web_studio_attach as attach
 from oc_box.web_studio_guest import GuestGrant
 from fixture_context import ContextTestCase
 from test_tui_sessions import NativeFixture, page, session
@@ -820,9 +822,9 @@ class SessionTreeDeleteTests(_SessionActionsFixture, ContextTestCase):
                 self.readback = self.after_delete = None
 
 
-class ResidentArchiveEffectTests(unittest.TestCase):
-    def test_exact_resident_archive_and_unarchive_readback_and_no_replay(self):
-        identity = SimpleNamespace(endpoint="http://127.0.0.1:8123")
+class PairedArchiveEffectTests(unittest.TestCase):
+    def test_exact_paired_archive_and_unarchive_readback_and_no_replay(self):
+        identity = SimpleNamespace(endpoint="http://127.0.0.1:8123", version="2.4.1")
         route = f"/api/session/{ROOT}".encode()
         row = session(ROOT, DIRECTORY)
         detected = {
@@ -833,29 +835,31 @@ class ResidentArchiveEffectTests(unittest.TestCase):
                 "canonical": DIRECTORY,
             },
         }
-        source = SimpleNamespace(
-            owner=SimpleNamespace(path=object()),
-            stop_token=object(),
-            ready=SimpleNamespace(password="synthetic-native-auth"),
-            custody=SimpleNamespace(_scope=SimpleNamespace(workdir=DIRECTORY)),
+        project = resident.web_history._manager_location(detected, DIRECTORY)
+        owner = attach.AttachedStudioOwner.__new__(attach.AttachedStudioOwner)
+        owner._identity = identity
+        owner._ready = SimpleNamespace(password="synthetic-native-auth")
+        owner._retired, owner._control_socket, owner._live_owner = False, None, None
+        owner.data, owner.stop_token = {}, object()
+        owner.owner = SimpleNamespace(
+            path=object(),
+            box=SimpleNamespace(container_project=lambda _data: DIRECTORY),
         )
-        witness = object()
-        binding = SimpleNamespace(
-            identity=identity,
-            owner=source,
-            native=SimpleNamespace(binding=witness),
-            current=lambda *, deadline: witness,
+        source = paired.OriginalPairTransport.__new__(paired.OriginalPairTransport)
+        source._owner = owner
+        source._allocation = SimpleNamespace(_foreground=current_thread())
+        source._pair = object()
+        source._listening = SimpleNamespace(_scope=identity, prelisten=source._pair)
+        source._coordinator = SimpleNamespace(
+            _listening=source._listening,
+            _started=True,
+            _owns=lambda: True,
+            _live=lambda: True,
+            _scope_current=lambda **_: True,
+            fence=lambda: self.fail("A retired borrow was fenced."),
         )
-        gateway = resident.gateways._ManagedGateway.__new__(
-            resident.gateways._ManagedGateway
-        )
-        gateway._binding, gateway._foreground, gateway._started = (
-            binding,
-            current_thread(),
-            True,
-        )
-        gateway._fenced, gateway._failed = Event(), Event()
-        gateway._relays_lock, gateway._relays = Lock(), set()
+        binding = source._attached_scope = paired._Scope(owner, identity)
+        source._mint_count = source._send_observer = None
         requests, writes = [], []
         stop, wrong_readback = False, False
         held = False
@@ -867,10 +871,10 @@ class ResidentArchiveEffectTests(unittest.TestCase):
             ended = False
             _queued_data = _rx_credit = _header = _input = reply = None
 
-            def start(self, bound, *, deadline, current, running):
-                test.assertIn(self, gateway._relays)
+            def start(self, bound, *, deadline, current):
+                test.assertIs(source._mint_count.process, self)
                 test.assertIs(bound, binding)
-                test.assertTrue(current(deadline) and running())
+                test.assertTrue(current(deadline))
                 return self
 
             def open(self):
@@ -930,13 +934,13 @@ class ResidentArchiveEffectTests(unittest.TestCase):
                 pass
 
             def retire(self):
-                test.assertIn(self, gateway._relays)
+                test.assertIs(source._mint_count.process, self)
                 return True
 
         @contextmanager
         def admission(path, *, timeout):
             nonlocal held
-            self.assertIs(path, source.owner.path)
+            self.assertIs(path, owner.owner.path)
             self.assertFalse(held)
             held = True
             try:
@@ -945,14 +949,23 @@ class ResidentArchiveEffectTests(unittest.TestCase):
                 held = False
 
         def unchanged(path, baseline):
-            self.assertIs(path, source.owner.path)
-            self.assertIs(baseline, source.stop_token)
+            self.assertIs(path, owner.owner.path)
+            self.assertIs(baseline, owner.stop_token)
             return not stop
 
         def selection():
-            return resident.review_target(
-                gateway,
+            listed = tui_sessions.normalize_session(row)
+            choice = resident._CatalogChoice(
+                identity,
                 ROOT,
+                project,
+                "archived" in listed["time"],
+                resident._revision(listed),
+            )
+            return resident.review_target(
+                source,
+                ROOT,
+                choice=choice,
                 confirm_local=lambda target, **_: target,
                 deadline=deadline,
             )
@@ -972,7 +985,8 @@ class ResidentArchiveEffectTests(unittest.TestCase):
             )
 
         with (
-            patch.object(resident, "_held", return_value=True),
+            # The same-connection native proof has its own real relay test.
+            patch.object(resident.duplex, "_observe_native"),
             patch.object(resident.duplex, "_DuplexProcess", side_effect=Borrow),
             patch.object(
                 resident.workspace_control, "admission", side_effect=admission
@@ -1010,7 +1024,7 @@ class ResidentArchiveEffectTests(unittest.TestCase):
             self.assertIs(act(selection(), ARCHIVE), ops.Outcome.UNCERTAIN)
             self.assertIs(act(selection(), UNARCHIVE), ops.Outcome.REFUSED)
             self.assertEqual(writes, [True, False, True])
-            self.assertFalse(gateway._relays)
+            self.assertTrue(source.mint_retired)
             for peer, method, _ in requests:
                 if method == b"PATCH":
                     self.assertEqual(
@@ -1051,7 +1065,7 @@ class SessionPanelProposalTests(unittest.TestCase):
         )
         source = object()
         document = SimpleNamespace(
-            _owner=SimpleNamespace(_producer=SimpleNamespace(_reviewed_gateway=source)),
+            _owner=SimpleNamespace(_reviewed_gateway=source),
             _coordinator=coord,
             _snapshot=object(),
             _closed=Event(),

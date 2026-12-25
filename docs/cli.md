@@ -20,7 +20,7 @@ oc-box factory ACTION [--project PATH | --workspace ID] [ACTION-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box purge --workspace ID --discard-guarded
 oc-box purge --cleanup
@@ -573,20 +573,14 @@ booted. An explicit Podman `--ulimit` on the source makes it ineligible.
 Containers changed outside oc-box (for example with `podman update --ulimit`)
 are not supported migration sources; those changes are not always detectable.
 
-For an eligible stopped stable OpenCode 2.x workspace that positively lacks a
-container init, a foreground owning `oc-box start` can also offer preparation
-for Web Studio. The single `Convert now? [y/N]` review identifies the existing
-container, explains what is retained, and approves the same safeguard's
-snapshot-and-replacement transaction. `N` or Enter continues the normal start
-without recording a preference, so the next eligible start can ask again.
-There is no offer for attached clients, non-interactive starts, an already
-enrolled runtime floor, or an unverified local init or store.
+If a container has no init, `oc-box reset` rebuilds the container with one.
+The rebuild keeps the project and private home and discards changes to the
+container OS.
 
-The Studio replacement briefly starts the staged container, verifies access
-to the original project and private home, and proves it stops on one `TERM`
-without escalation before retiring the parked original. It does not open a
-browser. The legacy rebuild option cannot adopt an incomplete Studio
-conversion; preserve the resources if the outcome is uncertain.
+A release that offered a Web Studio conversion during `oc-box start` may have
+left it unconfirmed. oc-box then refuses to start, reset or purge that
+workspace, and neither replacement flag adopts it. Keep the existing containers
+and private volume and inspect them from the host.
 
 If Podman confirms that the OS snapshot failed before the name switch and
 oc-box can still verify the original resources, you may separately approve
@@ -661,6 +655,8 @@ oc-box preferences --project ~/devel/demo --host-clipboard on
 oc-box preferences --project ~/devel/demo --host-clipboard-symlinks off
 oc-box preferences --project ~/devel/demo --host-clipboard off
 oc-box preferences --project ~/devel/demo --host-file-open on
+oc-box preferences --project ~/devel/demo --host-file-open-podman-args off
+oc-box preferences --project ~/devel/demo --host-file-open-strict on
 oc-box preferences --project ~/devel/demo --image-preview on
 oc-box preferences --project ~/devel/demo --live-history-sync off
 oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
@@ -684,6 +680,34 @@ it was already allowed when this one started. A terminal client's
 `--no-host-file-open` does not apply to Studio. Files open on the machine that
 runs `oc-box web`.
 
+**Workspaces created with `--podman-arg`.** oc-box cannot fully check what custom
+Podman arguments give a workspace. Studio and the terminal still offer host file
+opening there, with a caution. For the strict behaviour, save
+`--host-file-open-podman-args off`; it applies at once to a running client.
+Turning it back on applies the next time the client or `oc-box web` starts.
+
+**What is checked before every host open.** A staged copy must not be reachable
+from any container. oc-box checks the configured mounts and also asks what each
+running container really has mounted, so a bind mount that was redirected after
+a restart is found. Opening is refused if the staging folder is mounted, if a
+container was given its own overlay `upperdir` inside a folder a container can
+write, or if a container has an overlay (`:O`) mount whose folders Podman does
+not report, as happens with `fuse-overlayfs`. By default, an overlay whose lower
+folder was redirected and then put back is not found. Access granted other than by a mount, such as `--privileged`,
+`--pid=host`, a control socket or a desktop settings folder, can still let a
+program in a workspace change what your desktop opens.
+
+**The strict mount check** (`--host-file-open-strict on`, off by default). What a
+running container reports is its own view, and a deliberately hostile container
+can narrow it (for example with `chroot`) to hide a redirected mount. With the
+strict check, oc-box also refuses while any running container mounts a folder
+from inside a folder that a container can write, such as database data kept in a
+project or a project subfolder mounted a second time. It also covers overlay
+lower folders. It judges by the containers that exist at that moment, so it
+cannot account for one that redirected a folder and was then removed. Turning it
+on applies to a running client at once; turning it off applies the next time the client or
+`oc-box web` starts.
+
 `--project` and `--workspace` are mutually exclusive. With no change option this
 is read-only. The independent settings accept `on`/`off` except `--startup-logo`:
 
@@ -693,6 +717,8 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--host-clipboard` | `off`: no clipboard shortcut |
 | `--host-clipboard-symlinks` | `on`: follow ordinary links for clipboard file imports |
 | `--host-file-open` | Follow the verified installation policy for host file opening |
+| `--host-file-open-podman-args` | `on`: offer host file opening in workspaces created with `--podman-arg` |
+| `--host-file-open-strict` | `off`: do not refuse mounts only because a container could have redirected them |
 | `--image-preview` | `off`: no launcher image-preview override; keep native settings |
 | `--live-history-sync` | `on`: run paced background history sync during owning V2 launches |
 | `--live-history-sync-sidebar` | `on`: show live history sync status in the right sidebar when live sync is enabled |
@@ -1208,29 +1234,22 @@ and panels after cryptographic enrollment completes:
   images, PDF, or text files), at most 20 MiB each and 25 MiB in total.
   Attachments need the default full mode, not `--read-only` or `--send-only`.
 - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
-  unarchive, tree inspection, session-tree delete with host-TTY confirmation,
-  and `.ocsession` backup), **Logs** (private activity and preparation rings),
-  and **Storage** (with explicit measurement).
+  unarchive, tree inspection, and session-tree delete with host-TTY
+  confirmation), **Logs** (private activity and preparation rings), and
+  **Storage** (with explicit measurement).
 - **Terminals** (persistent native session shell PTY with resize, pop-out,
   docking, detach, and reconnect).
 - **Settings** (saves of Studio display choices and future-client workspace
   preferences in `ui-preferences.json`, host logging settings and automatic
   resource ceilings).
-- **Backup/Restore** (live read-only `.ocbox`/`.ocsession` inspection, live
-  `.ocsession` backup/restore, and new-directory workspace restore).
 - **Factory** (a view next to Chat, with a session open; not with `--ssh` or
   `--ssh-host`): orchestrator runs and the review workflows. See
   [factory](#factory).
 
-Stopped-only mutations remain strictly enforced: **Workspace backup**
-(`full`/`portable`) and **Workspace purge** never stop or mutate an externally
-owned running workspace. When attached to a running owner, workspace backup and
-purge refuse and direct you to stop the owner first. When `oc-box web` owns the
-launch, an approved workspace backup disconnects Studio, waits for attached
-clients, syncs host history, stops the container, and runs `oc-box backup` on
-the positively verified stopped workspace. Destructive confirmations, archive
-host paths, and encryption passphrases stay on the host controlling terminal
-and never cross browser DOM or HTTP/WebSocket payloads.
+Studio does not back up, restore, or remove workspaces; use `oc-box backup`,
+`oc-box restore`, and `oc-box purge` on the host. Destructive confirmations stay
+on the host controlling terminal and never cross browser DOM or HTTP/WebSocket
+payloads.
 
 Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
 limit Studio to read-only browsing or text-Send-only access without composer
@@ -1262,8 +1281,8 @@ oc-box web --ssh-host user@devbox --project /work/demo --no-open --remote-oc-box
 
 Local `oc-box` opens one multiplexed SSH session, forwards both exact remote
 loopback ports to local `127.0.0.1`, and opens Studio locally once both tunnels
-are active. Remote vault unlocks, backup passphrases, and confirmations remain
-on that interactive SSH terminal.
+are active. Remote vault unlocks and confirmations remain on that interactive
+SSH terminal.
 
 From inside an existing SSH session on the remote host:
 
@@ -1300,9 +1319,8 @@ command is needed for web access; closing the browser tab alone does not close
 Studio or terminate the owner.
 
 The retired single-origin `/auth/oc-box-sessions` iframe wrapper and `--studio`,
-`--attachments`, and `--workspace-layout` flags have been removed. Browser-side
-Studio UI external acceptance currently covers Brave (`studio-workspace-only-v2-brave`);
-the automated browser tests run in both Chromium and Firefox.
+`--attachments`, and `--workspace-layout` flags have been removed. The automated
+Studio browser tests run in both Chromium and Firefox.
 
 When the OpenCode 2.x UI of `oc-box start`, `reset` or `web` ends while
 conversation turns, background commands or subagents are still running, the
@@ -4754,8 +4772,9 @@ Request host file opening for this native `start` (including the
 implicit command) or `reset` TUI client. Applies to an owning client or an
 additional `start` client; it does not change a running owner's settings. A
 positive request requires interactive, stable native OpenCode 2.x under
-direct Konsole, Yakuake, or Windows Terminal on WSL 2 and is incompatible with
-custom Podman arguments.
+direct Konsole, Yakuake, or Windows Terminal on WSL 2. In a workspace created
+with `--podman-arg` it also follows
+[`--host-file-open-podman-args`](#--host-file-open-podman-args).
 If actual mount or desktop admission later fails, host opening stays off.
 
 ### --no-host-file-open
@@ -4781,6 +4800,21 @@ clients are not decorated.
 From a source checkout, `python3 tools/demo_startup_logo.py ascii` and
 `python3 tools/demo_startup_logo.py graphics` preview the badge with synthetic
 output, without launching a workspace or saving preferences.
+
+### --host-file-open-podman-args
+
+With `on|off` under [`preferences`](#preferences): whether Studio and the
+terminal offer host file opening in a workspace created with `--podman-arg`,
+when host file opening is enabled for it. The default is `on`. oc-box cannot fully check what
+custom Podman arguments give a workspace, so `off` keeps the strict behaviour.
+See [preferences](#preferences) for the risk and when a change takes effect.
+
+### --host-file-open-strict
+
+With `on|off` under [`preferences`](#preferences): whether host file opening also
+refuses while any container has a mount that a container could have redirected.
+The default is `off`. See [preferences](#preferences) for what this protects
+against and what it refuses.
 
 ### Experimental Ctrl-click host file opening
 
@@ -4829,8 +4863,8 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
   This is not a test of the original page's appearance or behavior.
 
 Other formats, special files, filesystem links, unsafe paths, changing files
-and unexpected mounts are refused. Custom Podman arguments disable the
-experiment. Use direct Konsole, Yakuake, or Windows Terminal on WSL 2 with mouse
+and unexpected mounts are refused. Workspaces created with `--podman-arg`
+follow [`--host-file-open-podman-args`](#--host-file-open-podman-args). Use direct Konsole, Yakuake, or Windows Terminal on WSL 2 with mouse
 reporting enabled.
 Kitty is not supported by this experiment: its optional terminal remote control
 can inject raw input. The host must have trusted `/usr/bin/xdg-open` and

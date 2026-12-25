@@ -2,14 +2,78 @@
 
 import json
 import os
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from oc_box import file_preview, file_preview_host, oc_box as box, workspace_service
 
 RETIRED_SWITCH = "OC_BOX_EXPERIMENTAL_FILE_OPEN"
+
+
+class LiveMountTests(unittest.TestCase):
+    """The mount table a container really has, against the staging folder."""
+
+    HOST = [("0:57", "/", "/run/user/1000", "tmpfs", "rw")]
+
+    def exposure(self, *entries, host=None):
+        tables = {"self": host or self.HOST, 7: list(entries)}
+        with (
+            patch.object(
+                file_preview_host, "_storage_root", return_value="/run/user/1000"
+            ),
+            patch.object(os, "geteuid", return_value=1000),
+            patch.object(
+                file_preview_host,
+                "_mount_table",
+                side_effect=lambda pid="self": tables[pid],
+            ),
+        ):
+            return file_preview_host.staging_exposure(7)
+
+    def test_only_a_mount_covering_the_staging_folder_is_exposure(self):
+        for device, source, exposed in (
+            ("0:57", "/oc-box-open-v2-1000", True),
+            ("0:57", "/oc-box-open-v2-1000/inner", True),
+            ("0:57", "/", True),
+            ("0:57", "/containers/userdata/hosts", False),
+            ("0:57", "/oc-box-open-v2-10001", False),
+            ("0:58", "/oc-box-open-v2-1000", False),
+            ("0:4", "net:[4026531840]", False),
+        ):
+            with self.subTest(device=device, source=source):
+                entry = (device, source, "/anywhere", "tmpfs", "rw")
+                self.assertIs(self.exposure(entry), exposed)
+
+    def test_runtime_folder_inside_a_larger_filesystem(self):
+        host = [
+            ("8:1", "/", "/", "ext4", "rw"),
+            ("8:1", "/srv/runtime", "/run/user/1000", "ext4", "rw"),
+        ]
+        for source, exposed in (("/srv", True), ("/home", False)):
+            entry = ("8:1", source, "/data", "ext4", "rw")
+            self.assertIs(self.exposure(entry, host=host), exposed)
+
+    def test_overlay_writing_into_the_staging_folder_is_exposure(self):
+        for folder, exposed in (
+            ("/run/user/1000/oc-box-open-v2-1000", True),
+            ("/run/user/1000", True),
+            ("/synthetic/upper", False),
+        ):
+            for options in (
+                f"rw,upperdir={folder},workdir=/synthetic/work",
+                f"rw,lowerdir=/synthetic/base:{folder}",
+                f"rw,lowerdir+={folder}",
+            ):
+                entry = ("0:60", "/", "/data", "overlay", options)
+                self.assertIs(self.exposure(entry), exposed, options)
+
+    def test_this_process_mount_table_is_readable(self):
+        points = [entry[2] for entry in file_preview_host._mount_table()]
+        self.assertIn("/", points)
 
 
 class PreviewAdmissionTests(unittest.TestCase):
@@ -34,7 +98,7 @@ class PreviewAdmissionTests(unittest.TestCase):
         self.info = {
             "Id": self.container_id,
             "Config": {"Labels": {box.LABEL: self.data["id"]}},
-            "State": {"Running": True},
+            "State": {"Running": True, "Pid": 4242},
             "Mounts": [
                 {
                     "Type": "bind",
@@ -58,6 +122,10 @@ class PreviewAdmissionTests(unittest.TestCase):
             "Mountpoint": "/synthetic/volume",
             "Labels": {box.LABEL: self.data["id"]},
         }
+
+        live = patch.object(file_preview_host, "staging_exposure", return_value=False)
+        self.exposure = live.start()
+        self.addCleanup(live.stop)
 
     def command(self, args=None, **kwargs):
         return workspace_service.client_command(
@@ -128,11 +196,7 @@ class PreviewAdmissionTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(box.BoxError, "native-version-unsupported"):
                 box.validate_host_file_open(args, "1.19.5")
-            with self.assertRaisesRegex(box.BoxError, "custom Podman arguments"):
-                box.validate_host_file_open(
-                    args, "2.4.1", {"podman_args": ["synthetic-option"]}
-                )
-            args.clear_podman_args = True
+            # The saved choice, not the flag check, governs custom arguments.
             box.validate_host_file_open(
                 args, "2.4.1", {"podman_args": ["synthetic-option"]}
             )
@@ -315,6 +379,222 @@ class PreviewAdmissionTests(unittest.TestCase):
                 self.assertIsNone(file_preview.client_binding(box, data, connection))
         engine.assert_not_called()
 
+    def test_custom_args_admit_extra_mounts_only_for_podman_args_workspaces(self):
+        extra = {"Type": "bind", "Source": "/synthetic/extra", "Destination": "/data"}
+        info = {**self.info, "Mounts": [*self.info["Mounts"], extra]}
+        custom = {**self.data, "podman_args": ["--volume=/synthetic/extra:/data"]}
+        self.assertIsNone(file_preview.verify_roots(box, custom, info))
+        self.assertIsNotNone(
+            file_preview.verify_roots(box, custom, info, extra_mounts=True)
+        )
+        # The registered project and home checks are not relaxed.
+        swapped = [{**self.info["Mounts"][0], "Source": "/synthetic/other"}]
+        self.assertIsNone(
+            file_preview.verify_roots(
+                box,
+                custom,
+                {**info, "Mounts": [*swapped, self.info["Mounts"][1], extra]},
+                extra_mounts=True,
+            )
+        )
+
+        ids = self.container_id + "\n"
+        replies = (ids, json.dumps([info]), json.dumps([self.volume]), ids)
+        for data, custom_args, expected in (
+            (custom, False, None),
+            (self.data, True, None),
+            (
+                custom,
+                True,
+                ("/synthetic/extra", "/synthetic/project", "/synthetic/volume"),
+            ),
+        ):
+            with (
+                self.subTest(podman_args="podman_args" in data, opted=custom_args),
+                patch.object(box, "workspace_paths", return_value=[]),
+                patch.object(
+                    box,
+                    "podman",
+                    side_effect=[
+                        SimpleNamespace(returncode=0, stdout=reply) for reply in replies
+                    ],
+                ),
+            ):
+                self.assertEqual(
+                    file_preview.host_export_mounts(
+                        box, data, self.container_id, custom_args=custom_args
+                    ),
+                    expected,
+                )
+
+    def test_running_containers_are_judged_by_what_is_really_mounted(self):
+        ids = self.container_id + "\n"
+        merge = "/synthetic/storage/userdata/overlay/1/merge"
+        managed = "/synthetic/storage/userdata/overlay/1/upper"
+        chosen = self.data["project"] + "/upper"
+        for binds, exposure, state, expected in (
+            ([], False, {}, []),
+            ([], True, {}, ["container-mount-exposes-staging"]),
+            # Podman's own upper folder is beside the mount source.
+            ([f"{merge}:/o:lowerdir=/x,upperdir={managed},workdir=/w"], False, {}, []),
+            # A chosen one that a container could redirect proves nothing.
+            (
+                [f"{merge}:/o:lowerdir=/x,upperdir={chosen},workdir=/w"],
+                False,
+                {},
+                ["overlay-upper-unverified"],
+            ),
+            (
+                [f"{merge}:/o:lowerdir=/x,upperdirx={chosen},workdirx=/w"],
+                False,
+                {},
+                ["overlay-upper-unverified"],
+            ),
+            # Not every storage driver reports the upper folder in the mount table.
+            (
+                [f"{merge}:/o:lowerdir=/x,upperdir=/synthetic/spool,workdir=/w"],
+                False,
+                {},
+                ["overlay-upper-unverified"],
+            ),
+            # fuse-overlayfs reports only Podman's merge folder.
+            ([f"{merge}:/o:bind,slave"], False, {}, ["overlay-mount-unverified"]),
+            ([], False, {"Pid": 0}, ["container-mounts-unverified"]),
+            ([], OSError("gone"), {}, ["container-mounts-unverified"]),
+        ):
+            info = {
+                **self.info,
+                "State": {**self.info["State"], **state},
+                "HostConfig": {"Binds": binds},
+            }
+            if binds:
+                # The overlay appears in the mounts as a bind of its merge folder.
+                info = {
+                    **info,
+                    "Mounts": [
+                        *self.info["Mounts"],
+                        {"Type": "bind", "Source": merge, "Destination": "/o"},
+                    ],
+                }
+            replies = (ids, json.dumps([info]), json.dumps([self.volume]), ids)
+            with (
+                self.subTest(expected=expected, binds=binds),
+                patch.object(
+                    file_preview_host, "staging_exposure", side_effect=[exposure]
+                ),
+                patch.object(
+                    file_preview_host,
+                    "overlaps_staging",
+                    side_effect=lambda path: path == "/synthetic/spool",
+                ),
+                patch.object(box, "workspace_paths", return_value=[]),
+                patch.object(
+                    box,
+                    "podman",
+                    side_effect=[
+                        SimpleNamespace(returncode=0, stdout=reply) for reply in replies
+                    ],
+                ),
+            ):
+                refusals = []
+                # A --podman-arg workspace may carry the extra overlay mount.
+                sources = file_preview.host_export_mounts(
+                    box,
+                    {**self.data, "podman_args": ["--volume=synthetic"]},
+                    self.container_id,
+                    refusals=refusals,
+                    custom_args=True,
+                )
+                self.assertEqual(
+                    (sources is None, refusals), (bool(expected), expected)
+                )
+
+    def test_strict_check_refuses_any_mount_a_container_could_redirect(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            project = root / "project"
+            outside = root / "outside"
+            volume = root / "volume"
+            for folder in (project / "cache", outside / "data" / "inner", volume):
+                folder.mkdir(parents=True)
+            (root / "link-into-project").symlink_to(project / "cache")
+            # A link a container can rewrite, reached through a harmless name.
+            (project / "cache" / "hop").symlink_to(outside / "data")
+            data = {**self.data, "project": str(project)}
+            own = [
+                {**self.info["Mounts"][0], "Source": str(project), "RW": True},
+                {**self.info["Mounts"][1], "Source": str(volume)},
+            ]
+            merge = "/synthetic/storage/overlay/1/merge"
+            other = "e" * 64
+            ids = self.container_id + "\n" + other + "\n"
+            running = {"Status": "running", "Running": True, "Pid": 7}
+            stopped = {"Status": "exited", "Running": False, "Paused": False}
+            for source, lower, state, refused, *upper in (
+                (outside / "data", None, running, False),
+                # Writable through a chosen upper folder.
+                (outside / "data" / "inner", outside, running, True, outside / "data"),
+                (project, None, running, False),
+                (project / "cache", None, running, True),
+                (root / "link-into-project", None, running, True),
+                (project / "cache" / "hop", None, running, True),
+                (project / "cache", None, stopped, False),
+                (outside / "data", project / "cache", running, True),
+                (outside / "data", outside / "data", running, False),
+            ):
+                binds = (
+                    [
+                        f"{merge}:/o:lowerdir={lower},upperdir="
+                        + str(upper[0] if upper else merge[:-5] + "upper")
+                    ]
+                    if lower
+                    else []
+                )
+                entries = [
+                    {**self.info, "Mounts": own},
+                    {
+                        "Id": other,
+                        "State": state,
+                        "HostConfig": {"Binds": binds},
+                        "Mounts": [{"Type": "bind", "Source": str(source)}],
+                    },
+                ]
+                for strict in (False, True):
+                    replies = (
+                        ids,
+                        json.dumps(entries),
+                        json.dumps([{**self.volume, "Mountpoint": str(volume)}]),
+                        ids,
+                    )
+                    with (
+                        patch.object(
+                            file_preview_host, "overlaps_staging", return_value=False
+                        ),
+                        self.subTest(source=source.name, lower=lower, strict=strict),
+                        patch.object(box, "workspace_paths", return_value=[]),
+                        patch.object(
+                            box,
+                            "podman",
+                            side_effect=[
+                                SimpleNamespace(returncode=0, stdout=reply)
+                                for reply in replies
+                            ],
+                        ),
+                    ):
+                        refusals = []
+                        sources = file_preview.host_export_mounts(
+                            box,
+                            data,
+                            self.container_id,
+                            refusals=refusals,
+                            strict=strict,
+                        )
+                        expected = (
+                            ["mount-could-be-redirected"] if strict and refused else []
+                        )
+                        self.assertEqual(refusals, expected)
+                        self.assertEqual(sources is None, bool(expected))
+
     def test_refuses_unowned_or_bind_backed_volume_before_stat(self):
         for field, value in (
             ("Driver", "external"),
@@ -411,7 +691,7 @@ class PreviewAdmissionTests(unittest.TestCase):
     def test_reports_desktop_and_engine_refusals_without_swallowing_native_tui(self):
         verified = (self.container_id, {"roots": [self.project, self.data["home"]]})
 
-        def missing_inventory(*_args, refusals):
+        def missing_inventory(*_args, refusals, **_options):
             refusals.append("container-mount-layout-unsupported")
 
         for desktop_reason, expected in (
@@ -439,6 +719,54 @@ class PreviewAdmissionTests(unittest.TestCase):
             self.assertIn(self.data["container"], command)
             self.assertNotIn(file_preview.ROOTS, " ".join(command))
             self.assertEqual(inventory.call_count, int(desktop_reason is None))
+
+    def test_terminal_host_open_with_podman_args_follows_the_saved_choice(self):
+        self.data["podman_args"] = ["--volume=/synthetic:/data"]
+        verified = (self.container_id, {"roots": [self.project, self.data["home"]]})
+        choice = {"host_file_open_podman_args": True}
+        with (
+            patch.object(
+                box, "workspace_ui_preferences", side_effect=lambda *_: dict(choice)
+            ),
+            patch.object(
+                file_preview, "client_binding", return_value=verified
+            ) as binding,
+            patch.object(
+                file_preview, "host_export_mounts", return_value=("/synthetic",)
+            ) as inventory,
+            patch.object(file_preview_host, "readiness_reason", return_value=None),
+            patch.object(file_preview_host, "open_artifact") as opened,
+            patch("oc_box.host_drop.preflight", return_value="konsole"),
+            patch.object(box.sys.stdin, "isatty", return_value=True),
+            patch.object(box.sys.stdout, "isatty", return_value=True),
+            patch("builtins.print") as notice,
+        ):
+            command = self.command()
+            self.assertTrue(binding.call_args.kwargs["custom_args"])
+            self.assertTrue(inventory.call_args.kwargs["custom_args"])
+            self.assertIn("uses --podman-arg", notice.call_args.args[0])
+            command.preview_host_open("txt", b"synthetic")
+            opened.assert_called_once()
+            self.assertFalse(inventory.call_args.kwargs["strict"])
+            self.assertIn("--host-file-open-strict", notice.call_args.args[0])
+
+            # Turning strictness on reaches this already-running client.
+            choice["host_file_open_strict"] = True
+            command.preview_host_open("txt", b"synthetic")
+            self.assertTrue(inventory.call_args.kwargs["strict"])
+            opened.reset_mock()
+            opened("txt")
+
+            choice["host_file_open_podman_args"] = False
+            with self.assertRaises(file_preview_host.PreviewError) as refused:
+                command.preview_host_open("txt", b"synthetic")
+            self.assertEqual(
+                file_preview_host.safe_open_failure(refused.exception),
+                "custom-args-off",
+            )
+            opened.assert_called_once()
+            self.command()
+            self.assertFalse(binding.call_args.kwargs["custom_args"])
 
     def test_host_opener_rechecks_private_inventory_after_click(self):
         verified = (self.container_id, {"roots": [self.project, self.data["home"]]})
@@ -547,6 +875,7 @@ class PreviewAdmissionTests(unittest.TestCase):
                             "Status": "running",
                             "Running": True,
                             "Paused": False,
+                            "Pid": 8,
                         },
                         "Mounts": [{"Type": "bind", "Source": source}],
                     }
@@ -575,10 +904,10 @@ class PreviewAdmissionTests(unittest.TestCase):
         stopped = {"Status": "exited", "Running": False, "Paused": False}
         self.assertIn(file_preview_host.InactiveMountSource(source), inventory(stopped))
         for state in (
-            {"Status": "paused", "Running": True, "Paused": True},
-            {"Status": "restarting", "Running": False, "Paused": False},
-            {"Status": "exited", "Running": False},
-            {**stopped, "Restarting": True},
+            {"Status": "paused", "Running": True, "Paused": True, "Pid": 7},
+            {"Status": "restarting", "Running": False, "Paused": False, "Pid": 7},
+            {"Status": "exited", "Running": False, "Pid": 7},
+            {**stopped, "Restarting": True, "Pid": 7},
         ):
             with self.subTest(state=state):
                 self.assertIn(source, inventory(state))

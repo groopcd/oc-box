@@ -2818,7 +2818,6 @@ class _Exports:
                 stdout=subprocess.PIPE,
                 stderr=self.error_file,
                 start_new_session=True,
-                **getattr(command, "engine_spawn_options", {}),
             )
         os.set_blocking(self.child.stdin.fileno(), False)
         os.set_blocking(self.child.stdout.fileno(), False)
@@ -3340,7 +3339,6 @@ class Reader:
                     stdout=subprocess.PIPE,
                     stderr=self.error_file,
                     start_new_session=True,
-                    **getattr(command, "engine_spawn_options", {}),
                 )
             payload = (
                 json.dumps(

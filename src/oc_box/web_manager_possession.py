@@ -2150,12 +2150,10 @@ def bind_possession(
     _manager_page=False,
     _manager_settings=False,
     _retain_coordinator=None,
-    _resident=None,
     _chat=None,
     _read_only_chat=False,
     _send_only_chat=False,
     _workspace_only=False,
-    _archive_result=None,
     _manager_terminal=False,
     _auto_panels=False,
     _single_lifetime_terminal=True,
@@ -2260,7 +2258,7 @@ def bind_possession(
             _chat is not None
             and not (
                 callable(_chat)
-                and (_resident is not None or attached)
+                and attached
                 and _manager_page
                 and (_stock_mount or _auto_panels)
                 and _stock_session is not None
@@ -2288,9 +2286,6 @@ def bind_possession(
         raise ingress.IngressError()
 
     def manager_input(request, *, deadline, current):
-        if request.operation in ingress._WORKSPACE_ACTIONS:
-            state._reads.dispatch_workspace_action(request)
-            return
         if request.operation in ingress._SESSION_ACTIONS:
             state._reads.dispatch_session_action(request)
             return
@@ -2356,7 +2351,6 @@ def bind_possession(
                 read_only_chat=_read_only_chat,
                 send_only_chat=_send_only_chat,
                 workspace_only=_workspace_only,
-                archive_result=_archive_result,
                 **({"terminal": True} if _manager_terminal else {}),
                 **({"auto_panels": True} if _auto_panels else {}),
                 **(
@@ -2405,7 +2399,6 @@ def bind_possession(
             if _manager_terminal
             else {}
         ),
-        **({"_resident": _resident} if _resident is not None else {}),
         **({"_tls": _tls} if _tls is not None else {}),
     )
     try:

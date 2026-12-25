@@ -798,7 +798,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   recovery Reader lease, its helper commands, and the owner's request and
   host-open workers; a thread does not inherit admission context. Never publish
   engine selectors in socket replies or forward provider secrets to the Reader,
-  tab probes, or mount rechecks.
+  tab probes, or mount rechecks. Records targeting the removed
+  `studio-graceful-init` conversion stay refused (`graceful_pending`); never
+  adopt, retire or clear them.
 - **`guarded_devices.py`**: Narrow owning admission for previously registered
   direct accelerator/render character nodes and the exact `/dev/kvm:rw` binding.
   Keep workspace devices out of isolated native preflight. Require local
@@ -1018,6 +1020,22 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   at once. A terminal client's launch flags do not apply to Studio. It stages a
   file only after the same project/home mount verification and all-container
   mount inventory as the terminal opener; refuse when either is unverified.
+  Unless `host_file_open_podman_args` is off, both openers admit `--podman-arg`
+  workspaces and their extra mounts, with a caution; the terminal's in-container
+  reader still refuses to cross into them. Configured mount sources do not prove
+  what is mounted (Podman re-resolves bind sources at each start), so
+  `host_export_mounts` must also read `/proc/<pid>/mountinfo` of every
+  container that is not positively stopped and refuse one whose mounts cover the
+  staging folder; an unreadable table refuses. Overlay upper folders are
+  reported as text, so also refuse a chosen `upperdir` (not Podman's managed one)
+  that a container can redirect. Do not judge the mount table's overlay entries
+  for that: a mounted home folder brings Podman's own overlays with it.
+  The mount table is the container's own view and can be narrowed, so
+  `host_file_open_strict` (off by default) also refuses any source or overlay
+  lower folder of a running container that a container could redirect. An
+  overlay whose folders Podman does not report (fuse-overlayfs) is always
+  refused. Restrictive choices apply to a live
+  client at once; permissive ones wait for its next start.
   Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.
@@ -1057,6 +1075,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   owner's remembered session. Fallback selection uses the same active-root and
   directory checks as pairing. The initial rail read can run alongside the
   transcript; rail refreshes do not change the confirmed session or its draft.
+- **Studio has one path**: `oc-box web` attaches to a running workspace or runs
+  as its foreground owner (`web_studio_attach.py`). The installed Studio path,
+  with its own guest owner and replacement runtime, was removed; do not add
+  another owner type. `oc-box start` makes no Web Studio conversion offer; live
+  Studio borrows the host terminal through `studio_init_offer.terminal()`.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
   owner lease. Default live Studio confirms the native pairing without mounting
   or serving Original OpenCode. Restricted Studio keeps the reviewed native
@@ -1184,7 +1207,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **`install.py` (under `src/oc_box/`)**: Copies the launcher to
   `~/.local/share/oc-box` and creates `~/.local/bin/oc-box`.
 - **`installation.py`**: Staged immutable installed copies and launcher
-  activation.
+  activation. Activation also removes root links to files the new release no
+  longer ships, and only links whose target is exactly `current/<their name>`.
+  Rollback recreates the links for the files the chosen release actually has,
+  and only where nothing exists at that name.
 - **`updater.py` / `install.sh`**: Public GitHub upgrades and one-line
   bootstrap. Updates fetch the fixed public HTTPS upstream anonymously with
   sanitized Git configuration/environment. Never reuse publishing/provider

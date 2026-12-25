@@ -337,7 +337,6 @@ class ManagerReadTests(unittest.TestCase):
 
     def test_owner_cpu_sampler_persists_per_owner_and_isolates_owners(self):
         import gc
-        from oc_box.web_studio_guest_resident_producer import HeldResidentOwner
 
         class _Owner:
             pass
@@ -347,22 +346,10 @@ class ManagerReadTests(unittest.TestCase):
         self.assertIs(s1, reads._owner_cpu_sampler(o1))
         self.assertIsNot(s1, reads._owner_cpu_sampler(o2))
 
-        # Real slotted HeldResidentOwner (no __weakref__) MUST persist via _producer!
-        producer = _Owner()
-        held = HeldResidentOwner(
-            ready=object(),
-            run=object(),
-            custody=object(),
-            _producer=producer,
-        )
-        s_held = reads._owner_cpu_sampler(held)
-        self.assertIs(s_held, reads._owner_cpu_sampler(held))
-        self.assertIsNot(s_held, s1)
-
-        # GC of producer releases entry from WeakKeyDictionary automatically.
-        del held, producer
+        # GC of an owner releases its entry from the WeakKeyDictionary.
+        del o1
         gc.collect()
-        self.assertNotIn(s_held, list(reads._OWNER_CPU_SAMPLERS.values()))
+        self.assertNotIn(s1, list(reads._OWNER_CPU_SAMPLERS.values()))
 
         # Non-weakrefable owner falls back cleanly without raising.
         self.assertIsNotNone(reads._owner_cpu_sampler(object()))

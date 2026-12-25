@@ -10,9 +10,10 @@ import sys
 import unicodedata
 
 if __package__:
-    from . import runtime_slot, startup_output
+    from . import file_preview_host, runtime_slot, startup_output
     from .file_preview_host import InactiveMountSource
 else:
+    import file_preview_host
     import runtime_slot
     import startup_output
     from file_preview_host import InactiveMountSource
@@ -73,8 +74,12 @@ def _root(path):
     )
 
 
-def verify_roots(box, data, info):
-    """Only the registered project bind and named workspace home are trusted."""
+def verify_roots(box, data, info, *, extra_mounts=False):
+    """Only the registered project bind and named workspace home are trusted.
+
+    ``extra_mounts`` tolerates mounts at other destinations. The project, home
+    and slot checks stay the same.
+    """
     project, home = box.container_project(data), data.get("home")
     slot_root = runtime_slot.SLOT_ROOT
     if (
@@ -113,6 +118,8 @@ def verify_roots(box, data, info):
         if not isinstance(mount, dict):
             return None
         dest = mount.get("Destination")
+        if extra_mounts and dest not in allowed:
+            continue
         # Leave custom data mounts entirely out of this experiment. Kernel
         # mount IDs also guard runtime-generated mounts not in inspect.
         if dest not in allowed or dest in by_destination:
@@ -185,21 +192,32 @@ def _volume_source(box, data, volume, source):
     return (project, home) if project and home else None
 
 
-def client_binding(box, data, connection, *, engine_env=None, notify=True):
-    """Verify the project and private home mounts for an existing owner."""
+def client_binding(
+    box, data, connection, *, engine_env=None, notify=True, custom_args=False
+):
+    """Verify the project and private home mounts for an existing owner.
+
+    ``custom_args`` admits a workspace created with --podman-arg. Only callers
+    that never read through container paths may set it.
+    """
     binding = None
     release = data.get("opencode_version")
+    custom = custom_args and bool(data.get("podman_args"))
     if (
         supports(release)
         and connection.get("version", release) == release
         and connection.get("workspace") == data.get("id")
         and data.get("ready") is True
-        and not data.get("podman_args")
+        and (custom or not data.get("podman_args"))
         and not data.get("restore_incomplete")
     ):
         try:
             info = _inspect(box, "container", data["container"], engine_env=engine_env)
-            verified = verify_roots(box, data, info) if info is not None else None
+            verified = (
+                verify_roots(box, data, info, extra_mounts=custom)
+                if info is not None
+                else None
+            )
             if verified is not None:
                 container, roots, source = verified
                 volume = _inspect(
@@ -250,8 +268,104 @@ def client_binding(box, data, connection, *, engine_env=None, notify=True):
     return binding
 
 
-def host_export_mounts(box, data, container, *, refusals=None, engine_env=None):
-    """Inspect the active local engine for host mounts that could see the spool."""
+def _changeable_from_a_container(path, writable):
+    """Whether any step on the way to ``path`` lies in a folder a container writes.
+
+    The kernel reports an overlay's upper folder as the text it was given, so a
+    path a container can redirect does not show what is really in use.
+    """
+    folders = set()
+    for source in writable:
+        try:
+            info = os.stat(source)
+        except OSError:
+            continue
+        folders.add((info.st_dev, info.st_ino))
+    current, parts, links = "/", path.split("/")[1:], 0
+    while parts:
+        try:
+            info = os.stat(current)
+        except OSError:
+            return True
+        if (info.st_dev, info.st_ino) in folders:
+            return True
+        name = parts.pop(0)
+        if name in ("", "."):
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        step = os.path.join(current, name)
+        if not os.path.islink(step):
+            current = step
+            continue
+        links += 1
+        if links > 40:
+            return True
+        target = os.readlink(step)
+        if target.startswith("/"):
+            current = "/"
+        parts = target.split("/") + parts
+    return False
+
+
+def _chosen_overlay_folders(item, kind):
+    """``upperdir`` or ``lowerdir`` folders that a container's options name.
+
+    Podman keeps its own upper folder beside the mount source; anything else was
+    chosen by whoever created the container. It matches the option by prefix.
+    """
+    config = item.get("HostConfig")
+    for bind in (config.get("Binds") or []) if isinstance(config, dict) else []:
+        fields = bind.split(":")
+        if len(fields) < 3:
+            continue
+        managed = os.path.join(os.path.dirname(fields[0]), "upper")
+        for option in fields[-1].split(","):
+            name, separator, folder = option.partition("=")
+            if separator and name.startswith(kind) and folder != managed:
+                yield folder
+
+
+def _overlay_is_unreported(item):
+    """Whether an overlay mount's folders are missing, as with fuse-overlayfs.
+
+    Podman then reports only its own merge folder, so what lies under it cannot
+    be checked.
+    """
+    config = item.get("HostConfig")
+    reported = set()
+    for bind in (config.get("Binds") or []) if isinstance(config, dict) else []:
+        fields = bind.split(":")
+        if len(fields) >= 3 and any(
+            option.startswith("lowerdir") for option in fields[-1].split(",")
+        ):
+            reported.add(fields[0])
+    return any(
+        re.search(r"/userdata/overlay/[0-9]+/merge$", str(mount.get("Source")))
+        and mount.get("Source") not in reported
+        for mount in item.get("Mounts") or []
+        if isinstance(mount, dict)
+    )
+
+
+def host_export_mounts(
+    box,
+    data,
+    container,
+    *,
+    refusals=None,
+    engine_env=None,
+    custom_args=False,
+    strict=False,
+):
+    """Inspect the active local engine for host mounts that could see the spool.
+
+    A running container's mount table is read from inside its view, which a
+    hostile container can narrow. ``strict`` therefore also refuses any mount a
+    container could have redirected, whatever the container reports.
+    """
+    custom = custom_args and bool(data.get("podman_args"))
 
     def refuse(reason):
         if refusals is not None:
@@ -298,6 +412,11 @@ def host_export_mounts(box, data, container, *, refusals=None, engine_env=None):
         sources = {data["project"]}
         inactive_sources = set()
         volumes = {}
+        writable = set()
+        running = []
+        uppers = []
+        in_use = []
+        unreported = False
         phase = "workspace-registry-unverified"
         registry = box.workspace_paths()
         if len(registry) > 512:
@@ -316,7 +435,10 @@ def host_export_mounts(box, data, container, *, refusals=None, engine_env=None):
             if ident not in remaining:
                 return refuse(phase)
             remaining.remove(ident)
-            if ident == container and verify_roots(box, data, item) is None:
+            if (
+                ident == container
+                and verify_roots(box, data, item, extra_mounts=custom) is None
+            ):
                 return refuse("workspace-mounts-changed")
             state = item.get("State")
             # Only positively known inactive states get the absent-source
@@ -330,9 +452,16 @@ def host_export_mounts(box, data, container, *, refusals=None, engine_env=None):
                 and state.get("Paused") is False
                 and state.get("Restarting", False) is False
             )
+            if not inactive:
+                running.append(state.get("Pid") if isinstance(state, dict) else None)
+                uppers.extend(_chosen_overlay_folders(item, "upperdir"))
+                in_use.extend(_chosen_overlay_folders(item, "lowerdir"))
             mounts = item.get("Mounts")
             if not isinstance(mounts, list):
                 return refuse(phase)
+            unreported = unreported or (not inactive and _overlay_is_unreported(item))
+            # A container also writes through an upper folder it was given.
+            writable.update(_chosen_overlay_folders(item, "upperdir"))
             for mount in mounts:
                 source = mount.get("Source")
                 kind = mount.get("Type")
@@ -349,8 +478,32 @@ def host_export_mounts(box, data, container, *, refusals=None, engine_env=None):
                     if volumes.setdefault(name, source) != source:
                         return refuse(phase)
                 (inactive_sources if inactive else sources).add(source)
+                if not inactive:
+                    in_use.append(source)
+                if mount.get("RW") is not False:
+                    writable.add(source)
         if remaining or len(sources | inactive_sources) > 512 or len(volumes) > 128:
             return refuse(phase)
+        phase = "container-mounts-unverified"
+        for pid in running:
+            if type(pid) is not int or pid <= 0:
+                return refuse(phase)
+            if file_preview_host.staging_exposure(pid):
+                return refuse("container-mount-exposes-staging")
+        if unreported:
+            return refuse("overlay-mount-unverified")
+        # The kernel reports an upper folder as the text it was given, so one that
+        # a container could redirect shows nothing about where writes go.
+        if any(
+            file_preview_host.overlaps_staging(path)
+            or _changeable_from_a_container(path, writable)
+            for path in uppers
+        ):
+            return refuse("overlay-upper-unverified")
+        if strict and any(
+            _changeable_from_a_container(path, writable) for path in in_use
+        ):
+            return refuse("mount-could-be-redirected")
         if volumes:
             phase = "volume-inspect-unverified"
             result = query("volume", "inspect", *sorted(volumes))

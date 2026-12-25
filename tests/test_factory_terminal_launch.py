@@ -217,7 +217,6 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             ("default-start-error", ["publish", "start", "relay", "wait", "history"]),
             ("default-unbound", without),
             ("default-background", without),
-            ("default-supervised", without),
             ("default-in-container", without),
             ("default-unreadable-choice", without),
             ("saved-off", without),
@@ -355,11 +354,6 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
                     box,
                     "_inside_container",
                     return_value=outcome == "default-in-container",
-                ),
-                patch.object(
-                    box.runtime_safeguard,
-                    "studio_supervised",
-                    return_value=outcome == "default-supervised",
                 ),
                 patch.object(
                     box,

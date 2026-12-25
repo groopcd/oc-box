@@ -1,5 +1,8 @@
 # Studio: reviewed stock-provider startup
 
+> **Removed:** the installed Studio path was deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
 ## Approved stock-native direction
 
 Studio keeps the stock OpenCode executable and the existing workspace,

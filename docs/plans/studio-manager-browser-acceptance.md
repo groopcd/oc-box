@@ -1,5 +1,9 @@
 # Paired Studio manager: Phase 5 browser operator handoff
 
+> **Removed:** the installed Studio path, its acceptance harness and the Studio
+> release route were deleted. This page is kept as a design record; the files and
+> commands it names are gone.
+
 This is a manual acceptance oracle, **not an execution record**. Its inspection
 baseline is `c17edf4503e7646b9a9a0f6b557179ab97ac1b58`. No browser, profile,
 VM, Podman, or installed-host run was made for this handoff. Run it only on
@@ -153,7 +157,7 @@ invocation distinct from the workspace archive trials.
 
 ## Report and reuse
 
-Use the [read-only completeness checker](../../tools/check_studio_manager_browser_acceptance.py)
+Use the read-only completeness checker (`tools/check_studio_manager_browser_acceptance.py`)
 with an independently reviewed private fixture JSON (the `binding` object
 alone) and a private observation JSON for the same browser and run:
 

@@ -225,6 +225,10 @@ class TuiRegistryTests(_Fixture, FastAsyncioTestCase):
         async with app.run_test(size=(100, 30)) as pilot:
             await self.open_settings(app, pilot)
             switch = app.query_one("#wspref-new_addon", Switch)
+            self.assertIn(
+                preferences.PODMAN_ARGS_OPEN_WARNING,
+                [str(note.render()) for note in app.query(Static)],
+            )
             self.assertFalse(switch.disabled)
             self.assertEqual(app.query_one("#wspref-new_choice", Select).value, "one")
             self.assertIn(

@@ -20,6 +20,7 @@ import unicodedata
 if __package__:
     from . import (
         file_open_formats,
+        file_preview,
         file_preview_host,
         file_preview_io,
         file_preview_png,
@@ -27,6 +28,7 @@ if __package__:
     )
 else:
     import file_open_formats
+    import file_preview
     import file_preview_host
     import file_preview_io
     import file_preview_png
@@ -144,6 +146,19 @@ _TEXT_BASENAMES = frozenset(
         "contributors",
         "copying",
     }
+)
+
+_CUSTOM_ARGS_CAUTION = (
+    "Caution: this workspace was created with --podman-arg. A hostile container can "
+    "hide a mount from oc-box unless the strict mount check is on, and access such "
+    "as --privileged or --pid=host is not checked, so a program could change what "
+    "your desktop opens. Both switches are in Settings."
+)
+_CUSTOM_ARGS_STRICT_CAUTION = (
+    "Caution: this workspace was created with --podman-arg. Only mounts are checked, "
+    "so access such as --privileged, --pid=host, a control socket or a desktop "
+    "settings folder could still let a program change what your desktop opens. To "
+    "turn this off, use Settings, Open on host with --podman-arg."
 )
 
 _SENSITIVE_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".kube"})
@@ -403,6 +418,78 @@ def _host_open_enabled(owner):
     return started and host_open_choice(owner)
 
 
+def custom_args_choice(owner):
+    """Whether the saved choice allows host open with custom Podman arguments."""
+    try:
+        saved = workspace_preferences.read(owner.owner.path, owner.data["id"])
+        return (
+            saved.get(
+                "host_file_open_podman_args",
+                workspace_preferences.DEFAULT_HOST_FILE_OPEN_PODMAN_ARGS,
+            )
+            is True
+        )
+    except Exception:
+        return False
+
+
+def custom_args_allowed(owner):
+    # Like host_file_open: enabling waits for a restart, disabling applies at once.
+    started = getattr(owner, "host_open_custom_args_at_start", False) is True
+    return started and custom_args_choice(owner)
+
+
+def strict_choice(owner):
+    """Whether the strict mount check is saved; an unreadable choice counts as yes."""
+    try:
+        saved = workspace_preferences.read(owner.owner.path, owner.data["id"])
+        return (
+            saved.get(
+                "host_file_open_strict",
+                workspace_preferences.DEFAULT_HOST_FILE_OPEN_STRICT,
+            )
+            is not False
+        )
+    except Exception:
+        return True
+
+
+def strict_required(owner):
+    # Turning it on applies at once; turning it off waits for the next Studio start.
+    started = getattr(owner, "host_open_strict_at_start", True) is not False
+    return started or strict_choice(owner)
+
+
+def _unavailable(reason):
+    """A plain sentence for a fixed host-opener readiness code."""
+    if reason == "desktop-session-unavailable":
+        return "Open on host needs a desktop session where oc-box web is running."
+    if reason.startswith(("xdg-open-", "xdg-mime-")):
+        return "Open on host needs a trusted xdg-open and xdg-mime on this computer."
+    return (
+        f"Open on host cannot use a private staging folder on this computer ({reason})."
+    )
+
+
+def host_open_blocker(owner):
+    """Why host open cannot work here, judged without asking Podman, or ""."""
+    data = owner.data
+    if data.get("restore_incomplete"):
+        return "Open on host is unavailable until the unfinished restore of this workspace is completed."
+    if data.get("ready") is not True:
+        return "Open on host is unavailable until workspace setup is finished."
+    if not file_preview.supports(data.get("opencode_version")):
+        return "Open on host is unavailable with this OpenCode version."
+    if data.get("podman_args") and not custom_args_allowed(owner):
+        return (
+            "Open on host is off for this workspace, which was created with --podman-arg. "
+            'To allow it, turn on "Open on host with --podman-arg" in Settings and '
+            "restart oc-box web."
+        )
+    reason = file_preview_host.readiness_reason()
+    return _unavailable(reason) if reason else ""
+
+
 def _validate_image(mime, raw):
     if mime == "image/png":
         try:
@@ -521,6 +608,24 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
         }
 
     host_enabled = _host_open_enabled(owner)
+    blocked = host_open_blocker(owner) if host_enabled else ""
+    host_enabled = host_enabled and not blocked
+    caution = ""
+    if host_enabled and owner.data.get("podman_args"):
+        caution = (
+            _CUSTOM_ARGS_STRICT_CAUTION
+            if strict_required(owner)
+            else _CUSTOM_ARGS_CAUTION
+        )
+
+    def with_note(reply):
+        # A blocker explains a missing button; a caution accompanies a shown one.
+        note = blocked if host_kind else ""
+        if reply["hostOpenAllowed"]:
+            note = caution
+        if note:
+            reply["hostOpenNote"] = note
+        return reply
 
     if kind == "image":
         checked = _validate_image(mime, raw)
@@ -538,19 +643,22 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
                 checked,
                 owner,
                 basename,
+                blocked=blocked,
                 deadline=deadline,
                 check=check,
             )
-        return {
-            "ok": True,
-            "kind": "image",
-            "name": basename,
-            "relPath": rel_path,
-            "mime": mime,
-            "size": len(checked),
-            "dataB64": base64.b64encode(checked).decode("ascii"),
-            "hostOpenAllowed": can_host_open,
-        }
+        return with_note(
+            {
+                "ok": True,
+                "kind": "image",
+                "name": basename,
+                "relPath": rel_path,
+                "mime": mime,
+                "size": len(checked),
+                "dataB64": base64.b64encode(checked).decode("ascii"),
+                "hostOpenAllowed": can_host_open,
+            }
+        )
 
     if kind == "pdf":
         if not raw.startswith(b"%PDF-"):
@@ -621,6 +729,7 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
             raw,
             owner,
             basename,
+            blocked=blocked,
             deadline=deadline,
             check=check,
         )
@@ -639,17 +748,26 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
         reply["line"] = line
     if sanitized_html is not None:
         reply["sanitizedHtml"] = sanitized_html
-    return reply
+    return with_note(reply)
 
 
 def _dispatch_host_open(
-    allowed, host_kind, raw_bytes, owner, basename, *, deadline=None, check=None
+    allowed,
+    host_kind,
+    raw_bytes,
+    owner,
+    basename,
+    *,
+    blocked="",
+    deadline=None,
+    check=None,
 ):
     if not allowed or host_kind not in ("png", "txt", "md", "html"):
         return {
             "ok": False,
             "reason": "host-open-disabled",
-            "message": "Host file open is disabled or unsupported for this file.",
+            "message": blocked
+            or "Host file open is disabled or unsupported for this file.",
         }
     try:
         # The staged copy must stay outside every host path a container can reach.
@@ -662,10 +780,20 @@ def _dispatch_host_open(
         return {"ok": True, "message": f"Opened {basename} on host."}
     except file_preview_host.PreviewError as err:
         reason = file_preview_host.safe_open_failure(err)
+        explanation = {
+            "mount-recheck-unverified": "oc-box could not verify which folders the containers can reach",
+            "runtime-staging-overlaps-mount": "a container mounts the folder oc-box uses to stage files",
+            "container-mount-exposes-staging": "a running container has the folder oc-box stages files in mounted",
+            "overlay-upper-unverified": "an overlay upperdir used by a container cannot be checked",
+            "overlay-mount-unverified": "an overlay (:O) mount whose folders Podman does not report",
+            "mount-could-be-redirected": "strict mount check: a container mounts a folder from inside a folder a container can write",
+        }.get(reason)
         return {
             "ok": False,
             "reason": reason,
-            "message": f"Host open refused ({reason}).",
+            "message": f"Host open refused: {explanation} ({reason})."
+            if explanation
+            else f"Host open refused ({reason}).",
         }
     except Exception:
         return {

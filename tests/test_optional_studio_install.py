@@ -31,12 +31,8 @@ SRC = APP / "src/oc_box"
 # strictly inside a Studio-only code path or guarded by studio_installed().
 _ALLOWED_LAZY_CORE_TO_STUDIO = {
     ("oc_box", "studio_init_offer"),
-    ("oc_box", "web_manager_stock_session"),
     ("oc_box", "web_ssh"),
-    ("oc_box", "web_studio_installed"),
-    ("session_backups", "web_studio_guest_prepared_wire"),
     ("web_named_transport", "web_named_studio_ui"),
-    ("web_studio_guest_owner", "web_studio_guest_resident_producer"),
     ("workspace_service", "web_studio_attach"),
 }
 
@@ -72,7 +68,6 @@ class StudioBoundaryTests(unittest.TestCase):
         for name in (
             "web_studio_attach.py",
             "web_studio_commands.py",
-            "web_studio_installed.py",
             "web_ssh.py",
             "web_manager_bootstrap.mjs",
             "web_manager_slash.mjs",
@@ -201,7 +196,6 @@ class OptionalFeatureMatrixTests(unittest.TestCase):
                         )
                         for name in (
                             "web_studio_attach.py",
-                            "web_studio_installed.py",
                             "web_ssh.py",
                             "web_manager_bootstrap.mjs",
                         ):
@@ -296,6 +290,127 @@ class OptionalFeatureMatrixTests(unittest.TestCase):
                                     "Local Studio CA management must run as the normal host user",
                                     remove_ca.stderr,
                                 )
+
+    def test_reinstall_removes_links_for_files_a_release_no_longer_ships(self):
+        with (
+            tempfile.TemporaryDirectory(prefix="oc-box-retired-") as temporary,
+            patch.object(installation.shutil, "which", return_value=None),
+        ):
+            home = Path(temporary) / "home"
+            home.mkdir()
+            retired = Path(temporary) / "retired_probe.py"
+            retired.write_text("# shipped by an earlier release\n")
+            source_file = installation.source_file
+            with (
+                patch.object(
+                    installation,
+                    "PROGRAM_FILES",
+                    (*installation.PROGRAM_FILES, retired.name),
+                ),
+                patch.object(
+                    installation,
+                    "source_file",
+                    side_effect=lambda source, name: (
+                        retired if name == retired.name else source_file(source, name)
+                    ),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                installation.install(APP, home)
+            target = home / ".local/share/oc-box"
+            self.assertEqual(
+                os.readlink(target / retired.name), "current/" + retired.name
+            )
+            # Only the installer's own current/<name> links may be removed.
+            (target / "notes.txt").write_text("keep\n")
+            (target / "other-target").symlink_to("current/another-name")
+            (target / "outside").symlink_to(temporary)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                release = installation.install(APP, home)
+
+            self.assertFalse((target / retired.name).is_symlink())
+            self.assertEqual((target / "notes.txt").read_text(), "keep\n")
+            self.assertEqual(
+                os.readlink(target / "other-target"), "current/another-name"
+            )
+            self.assertEqual(os.readlink(target / "outside"), temporary)
+            self.assertTrue((target / "oc_box.py").is_symlink())
+            self.assertEqual(
+                ownership.review_installation(release, home=home).release, release
+            )
+
+    def test_rollback_restores_links_for_files_the_previous_release_has(self):
+        # Rollback only accepts a release with a commit, which a source archive
+        # does not have.
+        build = {**installation.get_version_info(APP), "commit": "0" * 40}
+        with (
+            tempfile.TemporaryDirectory(prefix="oc-box-restored-") as temporary,
+            patch.object(installation.shutil, "which", return_value=None),
+            patch.object(installation, "get_version_info", return_value=build),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            home = Path(temporary) / "home"
+            home.mkdir()
+            sources = Path(temporary) / "earlier"
+            sources.mkdir()
+            retired = (
+                "retired_a.py",
+                "retired_b.mjs",
+                "taken_file.py",
+                "taken_link.py",
+            )
+            for name in retired:
+                (sources / name).write_text("# shipped by an earlier release\n")
+            source_file = installation.source_file
+            with (
+                patch.object(
+                    installation,
+                    "PROGRAM_FILES",
+                    (*installation.PROGRAM_FILES, *retired),
+                ),
+                patch.object(
+                    installation,
+                    "source_file",
+                    side_effect=lambda source, name: (
+                        sources / name if name in retired else source_file(source, name)
+                    ),
+                ),
+            ):
+                installation.install(APP, home)
+            target = home / ".local/share/oc-box"
+
+            def links():
+                return {
+                    path.name: os.readlink(path)
+                    for path in target.iterdir()
+                    if path.is_symlink() and path.name != "current"
+                }
+
+            earlier = links()
+            upgraded = installation.install(APP, home)
+            current = links()
+            self.assertEqual(set(earlier) - set(current), set(retired))
+            # A user may have put something of their own at a removed name.
+            (target / "taken_file.py").write_text("keep\n")
+            (target / "taken_link.py").symlink_to("current/oc_box.py")
+
+            installation.rollback_release(home, active_release=upgraded)
+
+            rolled_back = links()
+            expected = {**earlier, "taken_link.py": "current/oc_box.py"}
+            del expected["taken_file.py"]
+            self.assertEqual(rolled_back, expected)
+            self.assertEqual((target / "taken_file.py").read_text(), "keep\n")
+            self.assertTrue(all((target / name).exists() for name in rolled_back))
+
+            again = installation.install(APP, home)
+
+            self.assertEqual(links(), current | {"taken_link.py": "current/oc_box.py"})
+            self.assertEqual((target / "taken_file.py").read_text(), "keep\n")
+            self.assertEqual(
+                ownership.review_installation(again, home=home).release, again
+            )
 
     def test_no_studio_ssl_remove_ca_actually_removes_existing_persistent_ca(self):
         with (
