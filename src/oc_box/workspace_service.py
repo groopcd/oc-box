@@ -220,6 +220,7 @@ class HistorySource:
         self._lifecycle_lock = None
         self.started = False
         self.fallback = False
+        self.copied = None
 
     def fail(self, category):
         error = self.box.BoxError(
@@ -508,7 +509,8 @@ class HistorySource:
             )
             # Child startup alarm is 45s, leaving time for its native cleanup
             # before this wrapper's independent hard deadline.
-            deadline = time.monotonic() + 60
+            # A source that has to be copied first takes longer than 45s.
+            deadline = time.monotonic() + (200 if self.exact else 60)
             self._write(payload, deadline)
             while b"\n" not in output:
                 remaining = deadline - time.monotonic()
@@ -550,11 +552,17 @@ class HistorySource:
                 self.shutdown()
                 self.fallback = True
                 return None
+            copied = response.pop("copied", None) if self.exact else None
+            if copied is not None and (
+                type(copied) is not str or copied not in bridge.HISTORY_SOURCE_ERRORS
+            ):
+                raise self.fail("startup-response")
             if set(response) != {"endpoint"} or set(response["endpoint"]) != {
                 "url",
                 "password",
             }:
                 raise self.fail("startup-response")
+            self.copied = copied
             endpoint = validate_endpoint(response["endpoint"])
             ready = True
             if self._poll() is not None:
@@ -722,6 +730,12 @@ def history_source(box, data, *, stopped_source=False):
             return
     source = HistorySource(box, data, stopped_source=stopped_source)
     with source as connection:
+        if source.copied:
+            startup_output.line(
+                f"oc-box: Reading history from a private copy ({source.copied}); "
+                "the workspace is left as it is.",
+                flush=True,
+            )
         token = _QUIET_HISTORY_SOURCE.set(
             source if source.exact and connection is not None else None
         )

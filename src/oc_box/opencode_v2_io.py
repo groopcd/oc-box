@@ -592,7 +592,7 @@ def verified_web_sessions(request, members, *, directory=None):
     return verified
 
 
-def checked_export(request, ident, *, export_request=None):
+def checked_export(request, ident, *, export_request=None, idle=False):
     """Native export filters unsettled messages; never accept that as full history.
 
     A running shell/compaction, or an unfinished assistant with nothing settled
@@ -600,6 +600,10 @@ def checked_export(request, ident, *, export_request=None):
     the session has already moved past (a settled message follows it and the
     session is idle) will never settle: native keeps it out of its export, so the
     archive mirrors that export and the omitted count is reported separately.
+
+    ``idle`` means the caller verified that the workspace's processes were gone
+    before this source was opened. Nothing can finish any unsettled entry then,
+    so all of them are left out and counted in the same way.
     """
     route = "/api/session/" + quote(ident, safe="") + "/message?limit=100"
     expected, identities, cursors = [], set(), set()
@@ -622,7 +626,10 @@ def checked_export(request, ident, *, export_request=None):
             if message["id"] in identities:
                 raise FixedError(HISTORY_INCONSISTENT)
             kind = message.get("type")
-            if kind in ("shell", "compaction") and message.get("status") == "running":
+            running = (
+                kind in ("shell", "compaction") and message.get("status") == "running"
+            )
+            if running and not idle:
                 raise UnsettledExport(
                     "running-shell" if kind == "shell" else "running-compaction"
                 )
@@ -630,7 +637,7 @@ def checked_export(request, ident, *, export_request=None):
                 kind == "assistant" and message.get("time", {}).get("completed") is None
             )
             identities.add(message["id"])
-            if trailing_unfinished:
+            if running or trailing_unfinished:
                 omitted += 1
             else:
                 expected.append(message)
@@ -642,7 +649,7 @@ def checked_export(request, ident, *, export_request=None):
         if cursor in cursors:
             raise FixedError(HISTORY_CURSOR)
         cursors.add(cursor)
-    if trailing_unfinished:
+    if trailing_unfinished and not idle:
         raise UnsettledExport("assistant-tail")
     response = (request if export_request is None else export_request)(
         "GET", "/api/experimental/session/" + quote(ident, safe="") + "/export"
@@ -663,7 +670,7 @@ def checked_export(request, ident, *, export_request=None):
     return exported
 
 
-def _quiet_export_wire(request, ident):
+def _quiet_export_wire(request, ident, *, idle=False):
     """Keep the native JSON only if it represents exactly the checked result."""
     wire, native_value = b"", None
 
@@ -674,7 +681,7 @@ def _quiet_export_wire(request, ident):
             wire, native_value = raw, response["data"]
         return response
 
-    checked = checked_export(request, ident, export_request=read_export)
+    checked = checked_export(request, ident, export_request=read_export, idle=idle)
     if wire and checked is native_value:
         return wire
     # An interrupted-count annotation changes the object; do not emit the
@@ -801,7 +808,7 @@ def server(
                 )
             yield request
         finally:
-            forced = False
+            forced = survivors = False
             clean_control = not exact_history_source or child.poll() is None
             if child.stdin:
                 try:
@@ -845,6 +852,7 @@ def server(
                         pass
                     else:
                         clean_control = False
+                        survivors = True
             except (OSError, subprocess.SubprocessError):
                 if exact_history_source:
                     raise HistorySourceError("cleanup-failed") from None
@@ -855,7 +863,13 @@ def server(
             if exit_info is not None:
                 exit_info.update(code=child.returncode, forced=forced)
             if not clean_control:
-                raise HistorySourceError("cleanup-failed")
+                error = HistorySourceError("cleanup-failed")
+                error.native_exited = (
+                    not forced
+                    and not survivors
+                    and child.returncode not in (None, 0)
+                )
+                raise error
 
 
 def seed_database():
@@ -969,6 +983,8 @@ HISTORY_SOURCE_ERRORS = frozenset(
         "database-unsafe",
         "database-invalid",
         "database-schema",
+        "copy-space",
+        "copy-failed",
         "schedule-schema",
         "schedule-present",
         "system-config",
@@ -993,6 +1009,7 @@ HISTORY_SOURCE_ERRORS = frozenset(
         "machine-state",
         "blob-schema",
         "blob-state",
+        "inbox-schema",
         "host-service-state",
         "deadline",
         "unsupported-version",
@@ -1017,6 +1034,43 @@ def history_source_2x(version):
 
 def history_source_supported(version):
     return version == "2.3.0" or history_source_2x(version)
+
+
+# Refusals about what a workspace's store holds: a copy with that removed is safe
+# to open. Everything else (system policy, an unsafe or foreign file, the wrong
+# binary) is not something a copy changes, and stays a refusal.
+HISTORY_COPY_CATEGORIES = frozenset(
+    (
+        "database-invalid",
+        "database-schema",
+        "schedule-schema",
+        "schedule-present",
+        "job-schema",
+        "job-metadata",
+        "job-kind",
+        "job-limit",
+        "legacy-jobs",
+        "jobs-present",
+        "queue-metadata",
+        "queued-work",
+        "execution-schema",
+        "execution-present",
+        "video-state",
+        "push-state",
+        "workspace-state",
+        "machine-schema",
+        "machine-state",
+        "inbox-schema",
+        "project-state",
+        "migration-state",
+        "space-schema",
+        "space-state",
+        "blob-schema",
+        "blob-state",
+        "host-service-state",
+        "deadline",
+    )
+)
 
 
 class HistorySourceError(ValueError):
@@ -1791,6 +1845,21 @@ def _valid_project(value):
     )
 
 
+@contextlib.contextmanager
+def _unopenable_copy(category, published):
+    """A copy that native cannot open either reports why the original was refused.
+
+    Only when native gave up on it by itself and nothing was left running; any
+    other failure, including an unverified cleanup, is reported as it is.
+    """
+    try:
+        yield
+    except HistorySourceError as error:
+        if category and not published and getattr(error, "native_exited", False):
+            raise HistorySourceError(category) from None
+        raise
+
+
 def history_source_lease(binary, *, purge_read=False):
     """Container-only optional quiet source; never a recovery Reader or owner.
 
@@ -1882,6 +1951,15 @@ def history_source_lease(binary, *, purge_read=False):
     database_options = {}
     if inspect_scope:
         _purge_home_scope(settings["home"], startup_deadline, **scope_options)
+
+    def refused(category):
+        # Plain sync reads a copy of a store that may not have a server started
+        # on it. The sealed purge read only ever accepts the original.
+        if not exact or purge_read or category not in HISTORY_COPY_CATEGORIES:
+            raise HistorySourceError(category) from None
+        return category
+
+    copied = None
     if exact:
         # A stale or active native registration is not permission to start a
         # second service on the source. Never discover it or read credentials.
@@ -1904,12 +1982,32 @@ def history_source_lease(binary, *, purge_read=False):
             if purge_read:
                 database_options["purge_inventory"] = capture_inventory
         except guards["Refusal"] as error:
-            raise HistorySourceError(error.category) from None
+            copied = refused(error.category)
         except OSError:
-            raise HistorySourceError("database-unsafe") from None
-    fallback = history_source_database(
-        guards, database, deadline=startup_deadline, preflight=exact, **database_options
-    )
+            copied = refused("database-unsafe")
+
+    def inspect(deadline, **options):
+        if copied:
+            # The copy has no pending work to reread, but system policy outranks
+            # the fence for it as much as for the original.
+            try:
+                guards["_check_system_config"]()
+            except guards["Refusal"] as error:
+                raise HistorySourceError(error.category) from None
+            return None
+        return history_source_database(
+            guards, database, deadline=deadline, **options, **database_options
+        )
+
+    try:
+        fallback = inspect(startup_deadline, preflight=exact)
+    except HistorySourceError as error:
+        fallback, copied = None, refused(error.category)
+    if exact and not purge_read and fallback not in (None, "database-missing"):
+        fallback, copied = None, fallback
+    if copied and not os.path.lexists(database):
+        # There is nothing to copy; keep the ordinary path for a missing store.
+        fallback, copied = "database-missing", None
     if inspect_scope and fallback == "database-missing":
         raise FixedError(PURGE_HOME_SCOPE)
     if fallback and not exact:
@@ -1930,6 +2028,16 @@ def history_source_lease(binary, *, purge_read=False):
             probe_data,
         ),
     ):
+        if copied:
+            try:
+                env["XDG_DATA_HOME"] = str(
+                    guards["copy_history_source"](
+                        settings["home"], root, time.monotonic() + 90
+                    )
+                )
+            except guards["Refusal"] as error:
+                raise HistorySourceError(error.category) from None
+            startup_deadline = time.monotonic() + 45
         os.chdir(root)
         os.environ.clear()
         os.environ.update(env)
@@ -1967,13 +2075,7 @@ def history_source_lease(binary, *, purge_read=False):
                     raise HistorySourceError("identity")
             except OSError:
                 raise HistorySourceError("identity") from None
-            revalidated = history_source_database(
-                guards,
-                database,
-                deadline=startup_deadline,
-                preflight=True,
-                **database_options,
-            )
+            revalidated = inspect(startup_deadline, preflight=True)
             if revalidated != fallback:
                 raise HistorySourceError("activity")
             if fallback:
@@ -1981,15 +2083,18 @@ def history_source_lease(binary, *, purge_read=False):
                     raise HistorySourceError(fallback)
                 write_control_record(descriptor, {"fallback": fallback})
                 return
-        exit_info = {}
+        exit_info, published = {}, []
         _deadline_timeout(startup_deadline)
         recheck_binary()
-        with server(
-            binary,
-            exit_info=exit_info,
-            startup_deadline=startup_deadline,
-            **({"exact_history_source": True} if exact else {}),
-        ) as request:
+        with (
+            _unopenable_copy(copied, published),
+            server(
+                binary,
+                exit_info=exit_info,
+                startup_deadline=startup_deadline,
+                **({"exact_history_source": True} if exact else {}),
+            ) as request,
+        ):
             if exact:
                 _history_source_24_identity(
                     request, release, binary, executable, startup_deadline
@@ -1999,9 +2104,7 @@ def history_source_lease(binary, *, purge_read=False):
             )
             # Check once more before publishing; startup must not introduce
             # durable work. A post-start refusal is fatal, never a fallback.
-            if history_source_database(
-                guards, database, deadline=startup_deadline, **database_options
-            ):
+            if inspect(startup_deadline):
                 raise HistorySourceError("activity")
             _deadline_timeout(startup_deadline)
             if purge_read:
@@ -2025,7 +2128,14 @@ def history_source_lease(binary, *, purge_read=False):
                     )
                 )
             else:
-                write_control_record(descriptor, {"endpoint": request.endpoint})
+                write_control_record(
+                    descriptor,
+                    {
+                        "endpoint": request.endpoint,
+                        **({"copied": copied} if copied else {}),
+                    },
+                )
+                published.append(True)
                 lease_deadline = time.monotonic() + 600
                 while request.alive():
                     if time.monotonic() >= lease_deadline:
@@ -2049,16 +2159,12 @@ def history_source_lease(binary, *, purge_read=False):
             history_source_quiet(
                 request, deadline=final_deadline, **({"exact": True} if exact else {})
             )
-            if history_source_database(
-                guards, database, deadline=final_deadline, **database_options
-            ):
+            if inspect(final_deadline):
                 raise HistorySourceError("activity")
         if exit_info != {"code": 0, "forced": False}:
             raise HistorySourceError("cleanup-failed")
         if exact:
-            history_source_database(
-                guards, database, deadline=final_deadline, **database_options
-            )
+            inspect(final_deadline)
         if inspect_scope:
             _purge_home_scope(settings["home"], time.monotonic() + 15, **scope_options)
         if purge_read:
@@ -2164,6 +2270,8 @@ def history_worker():
                 keys = {"id", "action"}
                 if action == "export":
                     keys.add("session")
+                    if message.get("idle") is True:
+                        keys.add("idle")
                 if set(message) != keys or action not in ("sessions", "export"):
                     raise FixedError(WORKER)
                 if action == "export" and (
@@ -2175,7 +2283,9 @@ def history_worker():
                 value = (
                     session_inventory(bounded_request, directory)
                     if action == "sessions"
-                    else checked_export(bounded_request, session)
+                    else checked_export(
+                        bounded_request, session, idle="idle" in message
+                    )
                 )
                 body = json.dumps(value).encode("utf-8")
                 action_limit = min(
@@ -2333,16 +2443,17 @@ def main(argv):
         ) as request:
             if endpoint is not None and not quiet:
                 request = partial(live_history_request, request)
+            idle = settings.get("idle") is True
             if checked_wire:
                 sys.stdout.buffer.write(
-                    _quiet_export_wire(request, settings["session"])
+                    _quiet_export_wire(request, settings["session"], idle=idle)
                 )
                 sys.stdout.buffer.flush()
                 return
             value = (
                 session_inventory(request, settings["directory"])
                 if action == "sessions"
-                else checked_export(request, settings["session"])
+                else checked_export(request, settings["session"], idle=idle)
             )
             print(json.dumps(value, separators=(",", ":")), flush=True)
     elif action in ("web-sessions", "open-tab-sessions"):

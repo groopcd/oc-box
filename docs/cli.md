@@ -931,6 +931,15 @@ discovers saved sessions, exports them, and imports separate namespaced
 archive copies into the host database. It stops the container afterward, even
 if it had been running.
 
+On OpenCode 2.x, `sync` copies everything that finished, even when the workspace
+was cut off by `oc-box stop`, a crash or a host restart. No other `oc-box` can be
+using the workspace at that point, so a container still left running is stopped
+before it is read rather than after. A reply, tool call, `!` command or
+compaction that was still in progress can then never finish: it is left out of
+the host copy, counted in the result, and stays in the workspace. Messages still
+waiting to be sent are not part of the conversation and also stay there. Once you
+continue the conversation, the next sync updates the host copy.
+
 When recreating a missing container for a registered workspace, `sync` can save
 and apply `--cpus`, `--memory`, and `--pids-limit` overrides. It refuses explicit
 limit changes if an owned container already exists, even when stopped; use
@@ -951,8 +960,9 @@ credentials, replays a normal launch, or starts an owner. Matching supported
 native versions, the verified passive entrypoint, standard mounts and clear
 stop/transition state are required; a legacy PATH-relative entrypoint cannot
 be restarted by this mode. A refusal does not fall back to ordinary `sync`.
-This mode does not finish earlier interrupted work or accept an incomplete
-native export. Use encrypted workspace backup to preserve pending private state.
+This mode does not finish earlier interrupted work. It leaves unfinished entries
+out in the same way as ordinary `sync`. Use encrypted workspace backup to
+preserve pending private state.
 
 On V2, discovery reads every native API page at the workspace's internal project
 directory, including archived conversations, forks, and linked child/subagent
@@ -971,7 +981,9 @@ delete conversations. Other metadata is preserved; an existing value at this
 reserved key is retained under the annotation's `sourceMetadata` field. Native
 parent links, fork state, permissions, and revert controls are not reactivated.
 Replacing an archive refuses observed native host child links, because native
-deletion would recursively remove those conversations. Successful V2 imports are
+deletion would recursively remove those conversations. Only that archive is left
+as it was; the other sessions still synchronize, and the command reports how many
+were not updated. Successful V2 imports are
 re-exported to verify transcript and metadata before marking them synchronized.
 Treat generated host conversations as archive mirrors, not bidirectional working
 copies. Do not edit them or create native children while sync runs: the child
@@ -1003,14 +1015,24 @@ journal structure, `space` epoch and `blob_v2` safety, audited `artifact` and
 workspace, video, machine, scheduler, job, inbox, or active execution state).
 Every active non-global project's canonical checkout must be the existing
 verified project bind, so native startup cannot sweep an unrelated checkout.
-Positively identified pre-start ineligibility can keep the previous ordinary
-path after clean helper exit; an unverified store, schema/capability refusal,
-native startup or cleanup failure cannot. Runtime-guarded workspaces do not use
-this optimization. This does not bypass ordinary preparation for `sync` without
-`--persisted`. Schema, project, migration, space, blob, push-state, or
-workspace-state refusals require inspection before retrying. The separate
-in-volume scratch and bound-overlap paths remain restricted to verified stock
-2.4.0 and 2.4.1.
+
+A store that does not pass those checks, for example because it holds queued or
+scheduled work, is read from a private copy instead. A native server is never
+started on it. The copy is made inside the container, with queued, scheduled and
+background work, push, video, remote workspace and machine records, execution
+claims and stored credentials removed. The same denying policy applies to it, and
+it is deleted afterward. The workspace's own database is only read. `sync` says
+when it does this and why. It needs free space for a copy of the database. If the
+space is missing, or native OpenCode cannot open the copy either, the command
+fails and reports the reason. Some refusals are not about what the database
+holds and are never answered with a copy: files in the workspace's
+`/etc/opencode` (remove them and sync again), a database file with unsafe
+ownership or permissions, and an OpenCode runtime that does not match the
+workspace. A missing database keeps the previous ordinary
+path. Runtime-guarded workspaces do not use this source. This does not bypass
+ordinary preparation for `sync` without `--persisted`. The separate in-volume
+scratch and bound-overlap paths remain restricted to verified stock 2.4.0 and
+2.4.1.
 
 This optimization does not apply to existing owners or post-stop recovery
 readers, and does not change their readiness/stop guarantees. Destination
@@ -1030,17 +1052,19 @@ reports newly verified, already checkpointed and pending counts separately.
 To inspect previously recorded aggregate results without starting another pass,
 use `oc-box logs --project ~/devel/demo --level debug --limit 40`.
 
-V2 exports are checked against the paginated projected transcript. An unfinished
-tail assistant, running user shell/compaction, or changing transcript leaves that
-session pending, while other sessions can still synchronize. On a supported
-ordinary pass, recognized unfinished-assistant-tail reasons can prompt a
-suggestion to review `oc-box sync --repair-interrupted` after cleanup is
-verified. The suggestion does not establish that the workspace or session
-qualifies for repair.
+V2 exports are checked against the paginated projected transcript. While the
+workspace is still running, for example during an exit-time or live sync, an
+unfinished tail assistant, running user shell/compaction, or changing transcript
+leaves that session pending, while other sessions can still synchronize. Once
+`sync` has verified that the workspace is stopped, such entries are omitted
+instead, and the omitted count is annotated on the archive. `oc-box sync
+--repair-interrupted` remains available for finishing interrupted subagent runs.
 
 In an inactive session, an unfinished assistant followed by settled messages is
 superseded: sync mirrors native's export and annotates the omitted count. The
 exception is refused while that session is active. See the Sessions and recovery section.
+Automatic recovery after an exit that went wrong reports unfinished work as
+pending; run `sync` yourself to copy what did finish.
 History archives are not full backups of pending input, execution state, or
 persistent shell terminals; use encrypted workspace backup for full private state.
 

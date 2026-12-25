@@ -206,7 +206,12 @@ def _report_history_result(box, report, *, recovered, error):
             )
         elif quiet_refused:
             next_step = (
-                "Inspect the native state before retrying."
+                "Free some disk space, then run 'oc-box sync' again."
+                if source_refusal == "copy-space"
+                else "Remove the files in the workspace's /etc/opencode, then run "
+                "'oc-box sync' again."
+                if source_refusal == "system-config"
+                else "Inspect the native state before retrying."
                 if inspect_source
                 else "For a compatible stopped workspace, use 'oc-box sync --persisted'."
             )
@@ -283,7 +288,10 @@ def _report_history_result(box, report, *, recovered, error):
         reason = None if report.populated else "not-needed"
         message = "History synced." if report.populated else "No history to sync."
         if report.populated and report.omitted_interrupted_assistants:
-            message += " Native export omitted interrupted assistant messages."
+            message += (
+                " Unfinished work from an interrupted run was left out; it stays in "
+                "the workspace."
+            )
         message += cleared_note
     else:
         return
