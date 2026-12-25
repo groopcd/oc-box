@@ -238,6 +238,9 @@ def observe(record, viewer, name):
     record["processes"] = re.sub(r"[0-9a-f]{24,}", "<id>", processes).splitlines()[:6]
     text = screen_text(shot(name))
     record["screen_mentions_opened"] = "OPENED" in text.upper()
+    record["steps"] = shell(
+        "cat /tmp/hostopen-trace.log 2>/dev/null; : >/tmp/hostopen-trace.log"
+    ).splitlines()[-8:]
 
 
 def terminal_cases(tag, window):

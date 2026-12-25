@@ -33,6 +33,8 @@ for name in demo demo-args; do
   cp "$here/opencode.json" "$project/opencode.json"
 done
 
+"$HOME/oc/bin/python3" "$here/trace.py"
+
 oc-box create --project "$HOME/demo" --no-start
 oc-box create --project "$HOME/demo-args" --no-start --podman-arg=--env=OCBOX_HOSTOPEN_TEST=1
 oc-box preferences --project "$HOME/demo" --host-file-open on
