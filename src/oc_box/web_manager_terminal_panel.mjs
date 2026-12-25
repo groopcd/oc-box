@@ -133,7 +133,8 @@ const boundSize = (value, max) => Math.min(max, Math.max(1, value));
  *   The panel requires a new projected frame at the acknowledged geometry
  *   before restoring display/input. Neither operation proves native readiness.
  *   The same arbiter gates dock and pop-out; a move is not a host operation.
- *   No input queues, replay, or auto-reconnect. A reconnect needs a fresh
+ *   The transport queues nothing (the handoff holds type-ahead for one frame).
+ *   No replay or auto-reconnect. A reconnect needs a fresh
  *   host-reviewed attachment, not reuse of this consumed panel.
  * - detach({signal}) requests retirement of the exact attempt (including a
  *   pending host review, or after observation was fenced) and returns its
