@@ -445,13 +445,10 @@ class CopilotRoute(ModelRoute):
     def check(self, body):
         canonical = check_request(self, body)
         request = json.loads(canonical)
-        # Paid priority tiers, server-side storage and references to stored items.
+        # Paid priority tiers and server-side storage.
         _require(request.keys().isdisjoint({"service_tier", "speed"}), "field")
-        _require(request.get("store") in (None, False), "field")
-        if self.api == "openai-responses" and isinstance(request.get("input"), list):
-            _require(
-                all(item.get("type") != "item_reference" for item in request["input"])
-            )
+        # The original body: the canonical one may have had store replaced.
+        _require(json.loads(body).get("store") in (None, False), "field")
         return canonical
 
     def headers(self, agent, body):
@@ -602,10 +599,8 @@ def _check_responses(request):
         elif kind in ("function_call_output", "custom_tool_call_output"):
             _check_response_parts(item.get("output"))
         else:
-            _require(
-                kind
-                in ("function_call", "custom_tool_call", "reasoning", "item_reference")
-            )
+            # Not item_reference: a stored item is billed but not in the request.
+            _require(kind in ("function_call", "custom_tool_call", "reasoning"))
 
 
 def _check_blocks(content, depth=0):
@@ -668,6 +663,9 @@ def check_request(route, body):
             for tool in _objects(tools):
                 _require(tool.get("type") in api.tool_types, "tool")
         _CHECKS[route.api](request)
+        if route.api == "openai-responses":
+            # Omitting it may mean true at the provider.
+            request["store"] = False
         if route.api == "openai-chat" and request.get("stream"):
             # Without this a chat stream reports no token usage.
             options = request.get("stream_options")

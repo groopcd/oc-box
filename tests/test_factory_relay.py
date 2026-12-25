@@ -246,6 +246,25 @@ class RequestPolicyTests(unittest.TestCase):
         body = raw if raw is not None else json.dumps(request).encode()
         return json.loads(relay.check_request(route(api), body))
 
+    def test_responses_requests_never_use_stored_items(self):
+        reference = {"type": "item_reference", "id": "msg_x"}
+        for target in (route("openai-responses"), copilot()):
+            request = {"model": target.model, "input": "x"}
+            for extra in ({}, {"store": None}, {"store": False}):
+                with self.subTest(route=target, extra=extra):
+                    body = json.dumps({**request, **extra}).encode()
+                    self.assertIs(json.loads(target.check(body))["store"], False)
+            with self.subTest(route=target, extra="reference"):
+                body = json.dumps({**request, "input": [reference]}).encode()
+                with self.assertRaises(relay.Refusal) as caught:
+                    target.check(body)
+                self.assertEqual(str(caught.exception), "content")
+        # An API-key route replaces store=true; Copilot refuses it (tested below).
+        sent = self.check(
+            "openai-responses", {"model": "fixture-model", "input": "x", "store": True}
+        )
+        self.assertIs(sent["store"], False)
+
     def test_ordinary_requests_are_forwarded_unchanged(self):
         function = {"type": "function", "function": {"name": "shell"}}
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
