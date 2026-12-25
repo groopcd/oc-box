@@ -556,6 +556,17 @@ class FactoryNativeRelayTests(unittest.TestCase):
         modes.feed(b"\x1b[?1049l\x1b[<u")
         self.assertEqual(modes.restore(), b"")
 
+    def test_mode_tracking_survives_hostile_parameters(self):
+        modes = terminal_ui._HostModes()
+        huge = b"9" * 5000
+        modes.feed(
+            b"\x1b[?" + huge + b";2004h\x1b[>1u\x1b[<" + huge + b"u"
+            b"\x1b[>4;" + huge + b"m"
+        )
+        self.assertEqual(modes.restore(), b"\x18\x1b[0m\x1b[?2004l")
+        with patch.object(modes, "_apply", side_effect=ValueError):
+            modes.feed(b"\x1b[?1049h")
+
     def test_host_menu_quiets_terminal_modes_and_repaints_the_app(self):
         driver = r"""
 import fcntl, os, sys, termios

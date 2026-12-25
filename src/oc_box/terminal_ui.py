@@ -1,6 +1,7 @@
 """Relay the normal TUI through a PTY, showing progress until it renders text."""
 
 import codecs
+import contextlib
 import errno
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
@@ -134,7 +135,9 @@ class _HostModes:
         end = 0
         for match in _CSI.finditer(data):
             end = match.end()
-            self._apply(*match.groups())
+            # Guest output: tracking may miss a mode, never stop forwarding.
+            with contextlib.suppress(Exception):
+                self._apply(*match.groups())
         tail = _CSI_TAIL.search(data, end)
         self._tail = tail.group() if tail and len(tail.group()) <= 64 else b""
 
@@ -142,7 +145,7 @@ class _HostModes:
         if prefix == b"?" and final in (b"h", b"l"):
             enabled = final == b"h"
             for number in parameters.split(b";"):
-                mode = int(number) if number.isdigit() else None
+                mode = int(number) if number.isdigit() and len(number) <= 5 else None
                 if mode == 25:
                     self._hidden_cursor = not enabled
                 elif mode == 7:
@@ -163,7 +166,7 @@ class _HostModes:
         elif prefix in (b">", b"=", b"<") and final == b"u":
             screen = self._alternate is not None
             if prefix == b"<":
-                count = int(parameters) if parameters.isdigit() else 1
+                count = int(parameters[:5]) if parameters.isdigit() else 1
                 self._kitty_depth[screen] = max(0, self._kitty_depth[screen] - count)
             else:
                 self._kitty_keys = True
@@ -174,7 +177,7 @@ class _HostModes:
                     self._kitty_flags[screen] = flags not in (b"", b"0")
         elif prefix == b">" and final == b"m":
             resource, _, value = parameters.partition(b";")
-            if resource == b"4":
+            if resource == b"4" and len(value) <= 5:
                 self._modify_keys = b"" if value == b"0" else value
 
     def suspend(self):
