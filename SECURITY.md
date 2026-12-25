@@ -494,30 +494,45 @@ container planted under a familiar name.
 
 - The GitHub-installed launcher wrapper starts the base Python interpreter
   recorded at installation by its absolute path, falling back only to
-  `/usr/bin/python3`. It never searches `PATH`, runs with `-E` and unsets
-  `PYTHONUSERBASE`, so the shell's Python variables cannot add modules. The
-  installer refuses an interpreter from a virtual environment or a project.
+  `/usr/bin/python3`. It never searches `PATH`. It unsets
+  `__PYVENV_LAUNCHER__` and runs with `-E -s`, so the shell's Python variables
+  and your user site-packages add no modules. The installer refuses an
+  interpreter from a virtual environment or a project.
 - Before looking up any program, `oc-box` drops `PATH` entries that are
-  relative or empty, or lie in the current folder's project, the `--project`
-  folder or a registered workspace's project. Host children do not inherit
-  `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE` or
-  `PYTHONPYCACHEPREFIX`. `install.sh` applies the `PATH` rule to the current
-  folder's project.
+  relative or empty, that lead into a project at any link on the way, or where a
+  tool it runs (`python3`, `podman`, `git`, `age`, `xdg-open` and similar) does.
+  Projects are the current folder's project, the `--project` folder, registered
+  workspaces and folders holding `.oc-box-id`. Host children do not inherit
+  `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`,
+  `PYTHONPYCACHEPREFIX` or `__PYVENV_LAUNCHER__`.
 - `TMPDIR`, `TEMP` and `TMP` are dropped when relative or inside a project, so
   downloads and other temporary work stay out of container-writable folders.
+- `install.sh` applies the same rules with the current folder's project and the
+  registered ones.
 
-**What this cannot protect:** your shell looks commands up before `oc-box`
-starts. With a project folder first on `PATH`, a planted `oc-box`, `sh`, `curl`,
-`git` or any other name you type runs on the host, so keep project folders off
-your host `PATH`. A `pipx`, `uv` or `pip` installation starts through that
-tool's own launcher, which honors the shell's Python variables. Other variables
-that a project's shell hooks set (`LD_*`, `GIT_*`, `XDG_*`,
-`CONTAINERS_CONF`) still apply, and so does code that you source from a project,
-such as a virtual environment's `activate` script.
+What stays open:
 
-GitHub installations from releases without these rules keep the earlier wrapper
+- Your shell looks commands up before `oc-box` starts. With a project folder
+  first on `PATH`, a planted `oc-box`, `sh`, `curl`, `git` or any other name you
+  type runs on the host. Keep project folders off your host `PATH`.
+- A project that holds the launcher is full compromise. oc-box refuses one that
+  contains the installation or `~/.local`, but not `~/.local/bin` itself; never
+  use that folder as a project.
+- `pipx`, `uv` and `pip` installations start through that tool's own launcher,
+  which honors the shell's Python variables and user site-packages.
+- Other variables set by a project's shell hooks (`LD_*`, `GIT_*`, `XDG_*`,
+  `CONTAINERS_CONF`) still apply, as does code you source from a project, such
+  as a virtual environment's `activate` script.
+- Writable `--podman-arg` mounts are not treated as projects. Neither is another
+  folder that only has `.git`, which oc-box never mounted.
+- `install.sh` cannot read a registered path that JSON escapes (non-ASCII,
+  quotes, backslashes); it then relies on the `.oc-box-id` marker.
+
+GitHub installations of releases without these rules keep the earlier wrapper
 until upgraded. Run that upgrade from your home folder with no activated
-environment. Rolling back to such a release restores its wrapper.
+environment. Rolling back to such a release restores its wrapper. If that
+release then rolls forward again, the newer one prints the command that replaces
+the wrapper.
 
 ## Host-side operations
 

@@ -59,15 +59,15 @@ def launcher_bytes(release, interpreter):
     """The exact shell wrapper written on activation.
 
     It never looks a program up on PATH: a project folder there is writable from
-    inside its container. -E and unset stop the shell's Python variables from
-    adding modules.
+    inside its container. -E, -s and unset keep the shell's Python variables and
+    the user site-packages from adding modules.
     """
     return (
         "#!/bin/sh\ninterpreter="
         + shlex.quote(interpreter)
         + '\n[ -x "$interpreter" ] || interpreter='
         + _SYSTEM_PYTHON
-        + '\nunset PYTHONUSERBASE\nexec "$interpreter" -E -B '
+        + '\nunset __PYVENV_LAUNCHER__\nexec "$interpreter" -E -s -B '
         + shlex.quote(str(release / "oc_box.py"))
         + ' "$@"\n'
     ).encode()
@@ -138,6 +138,35 @@ def _current_form(release, content):
 def launcher_matches(release, content):
     """Whether content is exactly a wrapper for release that may be verified."""
     return content == legacy_launcher_bytes(release) or _current_form(release, content)
+
+
+def legacy_launcher_warning(home, release):
+    """How to replace an earlier wrapper that still starts release, else None.
+
+    Rewriting it here could record another interpreter than the one the private
+    vault and TUI packages were installed for; an upgrade installs both again.
+    """
+    try:
+        with _directory(home / LAUNCHER.parent) as bin_fd:
+            content = None if bin_fd is None else read_launcher(bin_fd)
+    except _OFF:
+        return None
+    if content not in (
+        legacy_launcher_bytes(release),
+        legacy_launcher_bytes(release, ""),
+    ):
+        return None
+    try:
+        interpreter = recorded_interpreter()
+    except _OFF:
+        interpreter = _SYSTEM_PYTHON
+    # By absolute paths, so that running it looks nothing up on PATH either.
+    command = [interpreter, "-E", "-s", "-B", str(release / "oc_box.py")]
+    return (
+        "the installed launcher looks python3 up on PATH, as after a rollback by "
+        "an earlier release. Rewrite it with: "
+        + shlex.join([*command, "upgrade", "--force"])
+    )
 
 
 def _absolute(path):
