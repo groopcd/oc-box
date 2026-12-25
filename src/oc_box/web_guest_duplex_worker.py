@@ -168,10 +168,9 @@ class _Output:
 
 
 class _Worker:
-    def __init__(self, port, native_pid=None, *, connected=None):
+    def __init__(self, port, native_pid=None):
         self.port, self.native_pid = port, native_pid
         self.native = None
-        self._connected_loan = connected
         self.opened = self.connecting = self.ready = self.ended = False
         self.primed = False
         self.tag = self.challenge = None
@@ -197,9 +196,6 @@ class _Worker:
         self.output.append(_Output(op, encode(op, payload), deadline))
 
     def _close_native(self):
-        if self._connected_loan is not None:
-            pending, self._connected_loan = self._connected_loan, None
-            pending.close()
         if self.native is not None:
             native, self.native = self.native, None
             native.close()  # No duplicate, linger setting, or reopen.
@@ -217,11 +213,6 @@ class _Worker:
     def _open(self, tag):
         self.tag = tag
         self.opened = True
-        if self._connected_loan is not None:
-            self.native, self._connected_loan = self._connected_loan, None
-            self.native.setblocking(False)
-            self._connected()
-            return
         self.native = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.native.setblocking(False)
         status = self.native.connect_ex(("127.0.0.1", self.port))
@@ -455,49 +446,6 @@ def _run_worker(worker):
         worker.run()
     finally:
         worker._close_native()
-
-
-def _run_loan(stream, port, native_pid):
-    """Use one exclusively loaned original native socket, never a new connect.
-
-    The same-namespace entry supplies a native PID. The owner-verified entry
-    consumes a socket already checked by the direct-parent carrier.
-    """
-    if type(stream) is not socket.socket:
-        raise DuplexError()
-    with stream:
-        if (
-            stream.family != socket.AF_INET
-            or stream.type != socket.SOCK_STREAM
-            or stream.fileno() < 3
-            or os.get_inheritable(stream.fileno())
-            or type(port) is not int
-            or not 1 <= port <= 65535
-            or stream.getpeername() != ("127.0.0.1", port)
-        ):
-            raise DuplexError()
-        _run_worker(_Worker(port, native_pid, connected=stream))
-
-
-def run_connected(stream, port, native_pid):
-    """Reverify a socket loan in the original native PID and network view."""
-    if type(native_pid) is not int or not 1 < native_pid <= 2**31 - 1:
-        if type(stream) is socket.socket:
-            stream.close()
-        raise DuplexError()
-    _run_loan(stream, port, native_pid)
-
-
-def run_owner_verified(stream, port):
-    """Use a single socket verified by the retained owner before transfer.
-
-    This private entry is for the fixed, counted host worker outside the
-    native PID/network view. The host launcher must exclusively receive
-    the descriptor from the authenticated original carrier; the endpoint
-    tuple alone cannot prove that provenance. There is no CLI for this
-    entry and no reconnect on failure.
-    """
-    _run_loan(stream, port, None)
 
 
 def main(args: list[str]) -> int:

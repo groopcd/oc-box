@@ -292,15 +292,6 @@ preparation; launch checks it again before attempting the owner attachment.
 Once an owner attach exists, a false close retains every path-bound resource;
 do not treat that as a normal client exit. No CLI calls this internal API yet.
 
-`load_named_inputs` accepts one explicit, owner-only regular JSON profile
-(`0400` or `0600`, at most 16 KiB, no symlink or additional hard link).
-Its exact v1 fields are `version: 1`, `tls` (the four absolute `account_cert`,
-`account_key`, `workspace_cert`, `workspace_key` paths), `wasm` and `verifier`
-(each `{path, size, sha256}` for an independently reviewed artifact), and
-the absolute `account_store` path. Unknown fields, including password or
-secret fields, refuse. The profile read does not open the referenced files,
-choose artifacts, update profile files or authorize distribution.
-
 `run_named_client` is the foreground loop for a prepared named Studio
 client. It opens only the fixed, token-free workspace entry in a sanitized
 browser subprocess, or prints it for explicit opening. A caller must handle
@@ -309,14 +300,6 @@ through ordinary cleanup that releases the owner would be unsafe. An interrupt
 or error during `close()` is also an unconfirmed drain, even if a prior
 interrupt already ended the client loop. The launcher integration and its real
 host cancellation tests remain gated.
-
-`run_retained_named_client` is the foreground seam for a future owning caller
-that holds both the workspace lifecycle lock and a durable named stop fence.
-It latches Ctrl-C instead of unwinding those scopes. If teardown was not
-confirmed, it retains the original owner/handle and checks only the existing
-drain; it cannot start again, declare success, or release the caller to history
-and container stop without a positive verdict. This does not route
-second-terminal `stop` or make a process exit a drain acknowledgement.
 
 A later LAN instance can use distinct existing sites and certificates under
 operator control. Isolated guest LAN tests can establish transport behavior

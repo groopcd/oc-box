@@ -188,7 +188,7 @@ class JoinTests(unittest.TestCase):
             },
             {"browser": GuestGrant(True)},
             {"capabilities": {"status"}},
-            {"capabilities": frozenset({access.Capability.WORKSPACE_REMOVE})},
+            {"capabilities": frozenset({access.Capability.SESSION_DELETE})},
             {"capabilities": frozenset({access.Capability.TERMINAL_CONTROL})},
             {"capabilities": frozenset()},
             {"verify_pairing": None},

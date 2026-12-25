@@ -1111,33 +1111,6 @@ class _HeldRun:
                 and _phase(slot, self._row) is expected
             )
 
-    def check_live_borrow(self, identity, *, deadline):
-        """Read-only check of the actual arm and owner's still-held kernel lock.
-
-        A private Gateway may borrow this evidence on its registered threads.
-        No ContextVar, wait custody, publication, or retirement comes with it.
-        """
-
-        def recheck(directory):
-            _require(
-                self._pid == os.getpid()
-                and self._thread.is_alive()
-                and self._held[1].fileno() == self._lock
-                and identity is not None
-                and identity is self._identity
-                and self._ticket is None
-                and not self._blocked
-                and self._observe_owner(directory) == self._registry
-            )
-            self._observe_phase(directory, Phase.ARMED)
-
-        with _errors(), control._workspace_directory(self._path) as directory:
-            _remaining(deadline)
-            recheck(directory)
-            _require(control.unchanged(self._path, self._baseline))
-            recheck(directory)
-            _remaining(deadline)
-
     def _editing(self, expected, publish, deadline, witness, original):
         with _errors(), ExitStack() as stack:
             _require(not self._blocked and type(deadline) in (int, float))
@@ -1242,29 +1215,6 @@ class _HeldRun:
         self._ticket = object()
         return self._ticket
 
-    def check_exec_custody(self, *, deadline, identity=None, ticket=None):
-        """Check the held phase without invoking a live witness or taking a wait."""
-        with _errors():
-            _remaining(deadline)
-            _require(not self._blocked)
-            if ticket is None:
-                _require(
-                    self._ticket is None and self._identity is None and identity is None
-                )
-                expected = Phase.ARMED
-            else:
-                _require(
-                    self._ticket is ticket
-                    and self._identity is identity
-                    and identity is not None
-                )
-                expected = Phase.RETIRING
-            with control._workspace_directory(self._path) as directory:
-                self._check_phase(directory, expected)
-                _require(control.unchanged(self._path, self._baseline))
-                self._check_phase(directory, expected)
-            _remaining(deadline)
-
     def record_retirement(self, ticket, *, verify, deadline):
         """Record externally checked original receipt; never clear the fence.
 
@@ -1274,19 +1224,6 @@ class _HeldRun:
         """
         _require(ticket is not None and ticket is self._ticket and callable(verify))
         self._editing(Phase.RETIRING, Phase.RECEIPT, deadline, verify, ticket)
-
-    def check_retirement_record(self, ticket, *, deadline):
-        """Check the held receipt phase, not the native reap or engine state."""
-        with _errors():
-            _remaining(deadline)
-            _require(
-                not self._blocked and ticket is not None and ticket is self._ticket
-            )
-            with control._workspace_directory(self._path) as directory:
-                self._check_phase(directory, Phase.RECEIPT)
-                _require(control.unchanged(self._path, self._baseline))
-                self._check_phase(directory, Phase.RECEIPT)
-            _remaining(deadline)
 
     @contextmanager
     def _stop_authority(self, ticket, *, deadline, release=False):

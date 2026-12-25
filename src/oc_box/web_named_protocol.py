@@ -186,49 +186,6 @@ def _running_instance(
     return container, started
 
 
-def _prepared_home(box, data, source, *, env, deadline, engine=None, stopped=False):
-    """Read only the same engine's ordinary private named volume."""
-    name = data["home_volume"]
-    if (
-        type(stopped) is not bool
-        or name != "oc-box-home-" + data["id"]
-        or not source.endswith(f"/{name}/_data")
-    ):
-        raise OwnerLeaseError()
-    volume = _inspect_one(
-        box, "volume", name, env=env, deadline=deadline, engine=engine
-    )
-    # Podman need not mount an optionless local volume on the host. Its
-    # counter can be zero while the container's separately checked bind exists.
-    mount_counts = (0,) if stopped else (0, 1)
-    if (
-        volume.get("Name") != name
-        or volume.get("Driver") != "local"
-        or volume.get("Scope") != "local"
-        or volume.get("Options") not in (None, {})
-        or volume.get("Anonymous", False) is not False
-        or volume.get("StorageID", "") != ""
-        or volume.get("Mountpoint") != source
-        or type(volume.get("MountCount")) is not int
-        or volume["MountCount"] not in mount_counts
-        or type(volume.get("Labels")) is not dict
-        or volume["Labels"].get(box.LABEL) != data["id"]
-    ):
-        raise OwnerLeaseError()
-    created = volume.get("CreatedAt")
-    if not isinstance(created, str) or not 1 <= len(created) <= 64:
-        raise OwnerLeaseError()
-    normalized = re.sub(
-        r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), created, count=1
-    )
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1] + "+00:00"
-    timestamp = datetime.fromisoformat(normalized)
-    if timestamp.tzinfo is None or timestamp.year <= 1:
-        raise OwnerLeaseError()
-    return name, source, created
-
-
 class NamedControl:
     """One owner-generated capability, one claim, no mode conversion or retry."""
 

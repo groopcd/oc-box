@@ -362,7 +362,6 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
         state._read_only_chat = read_only
         state._send_only_chat = send_only
         state._auto_panels_enabled = auto_panels
-        state._live_ops_enabled = manager_settings and attached
         state._settings_enabled = manager_settings
         state._chat_requires_read_grant = read_only or send_only
         state._chat_sequence = 0

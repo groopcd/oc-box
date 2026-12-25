@@ -220,7 +220,6 @@ class _AttachedOwnerHandle:
         self.connection = connection
         self._guest_proof = guest_proof
         self._live_owner = owner
-        self._attached_studio = True
 
 
 def _probe_live_info(box, data, connection):

@@ -222,24 +222,19 @@ class _SessionPeer:
         tunnel.open()  # Spend the sealed handoff; no second socket.
         auth = base64.b64encode(("opencode:" + password).encode("ascii"))
         self._hidden = (password, auth.decode("ascii"))
-        self._authorization = (
+        self._headers = (
             b" HTTP/1.1\r\nHost: "
             + identity.endpoint.removeprefix("http://").encode("ascii")
             + b"\r\nAuthorization: Basic "
             + auth
-            + b"\r\n"
-        )
-        self._headers = (
-            self._authorization
-            + b"Accept: application/json\r\nAccept-Encoding: identity\r\n"
-            + b"Connection: keep-alive\r\n"
+            + b"\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n"
+            b"Connection: keep-alive\r\n"
         )
         self._route = b"/api/session/" + session_id.encode("ascii")
         self._session_id = session_id
         self.directory = directory
         self.deadline, self._live, self._tunnel = deadline, live, tunnel
         self.patch_attempted = False
-        self._events_started = False
         self._observer_reads = (
             frozenset(
                 b"GET " + path + self._headers + b"\r\n"
@@ -273,9 +268,8 @@ class _SessionPeer:
             tunnel.open()
             while not tunnel.ready:
                 self._step()
-        if self._events_started or (
-            self._observer_reads is not None
-            and (patch or wire not in self._observer_reads)
+        if self._observer_reads is not None and (
+            patch or wire not in self._observer_reads
         ):
             raise _TargetError()
         if patch:
@@ -325,21 +319,6 @@ class _SessionPeer:
         return self._exchange(
             b"GET " + path + self._headers + b"\r\n", limit=limit, raw=raw
         )
-
-    def _start_send_events(self):
-        """Open the fixed live Send feed as this connection's last request."""
-        self._require()
-        if self.patch_attempted or self._events_started:
-            raise _TargetError()
-        self._events_started = True
-        request = (
-            b"GET /api/event?types=session.inbox.enqueued&types=session.execution.succeeded"
-            + self._authorization
-            + b"Accept: text/event-stream\r\nAccept-Encoding: identity\r\n"
-            + b"Connection: close\r\n\r\n"
-        )
-        if not self._tunnel.send(request):
-            raise _TargetError()
 
     def snapshot(self):
         def location():

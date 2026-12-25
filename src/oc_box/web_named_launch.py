@@ -1,16 +1,13 @@
 """Host preflight and retained resources for an explicitly prepared named launch."""
 
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import re
-import signal
-import stat
 import subprocess
 import sys
-from time import monotonic, sleep
+from time import monotonic
 
 if __package__:
     from . import (
@@ -21,7 +18,6 @@ if __package__:
         web_named_foreground,
         web_named_listeners,
         web_named_site_lifecycle,
-        web_tls,
     )
 else:
     import secret_prompt
@@ -31,7 +27,6 @@ else:
     import web_named_foreground
     import web_named_listeners
     import web_named_site_lifecycle
-    import web_tls
 
 
 class NamedLaunchError(ValueError):
@@ -89,116 +84,6 @@ class NamedLaunchInputs:
             raise NamedLaunchError(
                 "Named HTTPS requires independently reviewed artifact pins."
             )
-
-
-_PROFILE_LIMIT = 16384
-_CERT_KEYS = ("account_cert", "account_key", "workspace_cert", "workspace_key")
-
-
-def _profile_path(value):
-    if (
-        type(value) is not str
-        or not 1 < len(value.encode("utf-8")) <= 4096
-        or not value.startswith("/")
-        or any(ord(char) < 32 or ord(char) == 127 for char in value)
-    ):
-        raise ValueError
-    path = Path(value)
-    if path.anchor != "/" or str(path) != value or ".." in path.parts:
-        raise ValueError
-    return path
-
-
-def _unique(values):
-    result = dict(values)
-    if len(result) != len(values):
-        raise ValueError
-    return result
-
-
-def _artifact(row):
-    if (
-        type(row) is not dict
-        or row.keys() != {"path", "size", "sha256"}
-        or type(row["sha256"]) is not str
-        or re.fullmatch(r"[a-f0-9]{64}", row["sha256"]) is None
-    ):
-        raise ValueError
-    return _profile_path(row["path"]), web_named_account_assets.ReviewedArtifactPin(
-        row["size"], bytes.fromhex(row["sha256"])
-    )
-
-
-def load_named_inputs(path):
-    """Read one explicitly selected private host profile, without creating it.
-
-    The profile selects paths and independently reviewed SHA-256 pins only.
-    It is not approval to distribute artifacts and contains no password or
-    credential fields. The eventual TLS/artifact/account loaders independently
-    verify their corresponding input descriptors before use.
-    """
-    if not web_named_listeners._host_allowed():
-        raise NamedLaunchError(
-            "Named HTTPS preparation requires a regular Linux host user."
-        )
-    try:
-        if not isinstance(path, Path):
-            raise ValueError
-        path = _profile_path(str(path))
-        with ExitStack() as cleanup:
-            pinned = web_tls._pin_file(path, cleanup)
-            info = os.fstat(pinned)
-            stamp = web_tls._stamp(info)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
-                or not 0 < info.st_size <= _PROFILE_LIMIT
-            ):
-                raise ValueError
-            data_fd = os.open(
-                f"/proc/self/fd/{pinned}", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
-            )
-            cleanup.callback(os.close, data_fd)
-            if web_tls._stamp(os.fstat(data_fd)) != stamp:
-                raise ValueError
-            raw = bytearray()
-            while len(raw) < info.st_size:
-                chunk = os.pread(data_fd, info.st_size - len(raw), len(raw))
-                if not chunk:
-                    raise ValueError
-                raw.extend(chunk)
-            if (
-                os.pread(data_fd, 1, len(raw))
-                or web_tls._stamp(os.fstat(data_fd)) != stamp
-                or web_tls._stamp(os.fstat(web_tls._pin_file(path, cleanup))) != stamp
-            ):
-                raise ValueError
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-        if (
-            type(value) is not dict
-            or value.keys() != {"version", "tls", "wasm", "verifier", "account_store"}
-            or type(value["version"]) is not int
-            or value["version"] != 1
-            or type(value["tls"]) is not dict
-            or set(value["tls"]) != set(_CERT_KEYS)
-        ):
-            raise ValueError
-        wasm, wasm_pin = _artifact(value["wasm"])
-        verifier, verifier_pin = _artifact(value["verifier"])
-        return NamedLaunchInputs(
-            *(_profile_path(value["tls"][key]) for key in _CERT_KEYS),
-            wasm,
-            wasm_pin,
-            verifier,
-            verifier_pin,
-            _profile_path(value["account_store"]),
-        )
-    except (OSError, ValueError, TypeError, RecursionError):
-        raise NamedLaunchError(
-            "The explicit named HTTPS profile could not be verified."
-        ) from None
 
 
 class PreparedNamedLaunch:
@@ -379,7 +264,7 @@ def _activate_browser(box, url):
         pass
 
 
-def run_named_client(box, owner, prepared, *, no_open, interrupted=None):
+def run_named_client(box, owner, prepared, *, no_open):
     """Run the actual scoped Studio client loop, not an ordinary owner exit.
 
     The calling lifecycle owns the controlling terminal and verified owner,
@@ -388,23 +273,15 @@ def run_named_client(box, owner, prepared, *, no_open, interrupted=None):
     without confirmed drain. Nothing here opens or refreshes the provider
     vault, mutates native history, starts a workspace, or falls back to pairing.
     """
-    if (
-        type(prepared) is not PreparedNamedLaunch
-        or type(no_open) is not bool
-        or (interrupted is not None and not callable(interrupted))
-    ):
+    if type(prepared) is not PreparedNamedLaunch or type(no_open) is not bool:
         raise NamedLaunchError("Invalid prepared named Studio client.")
     try:
-        if interrupted is not None and interrupted():
-            return 130
         url = prepared.start(owner, expires_at=monotonic() + 8 * 60 * 60, studio=True)
         expected = prepared._profile.origins.workspace.value + "/auth/oc-box-entry"
         if url != expected:
             raise NamedLaunchError(
                 "Named Studio did not produce the verified workspace entry URL."
             )
-        if interrupted is not None and interrupted():
-            return 130
         startup_output.line(
             "oc-box: Named workspace Studio\n"
             + url
@@ -413,16 +290,9 @@ def run_named_client(box, owner, prepared, *, no_open, interrupted=None):
         )
         if not no_open:
             _activate_browser(box, url)
-        if interrupted is None:
-            stopped = prepared.wait_stopped()
-        else:
-            stopped = False
-            while not interrupted() and stopped is not True:
-                stopped = prepared.wait_stopped(timeout=0.25)
-            if interrupted():
-                return 130
-        if stopped is not True or (
-            prepared.stop_reason is not web_named_site_lifecycle.StopReason.REQUESTED
+        if (
+            prepared.wait_stopped() is not True
+            or prepared.stop_reason is not web_named_site_lifecycle.StopReason.REQUESTED
         ):
             raise NamedLaunchError(
                 "The named Studio site stopped; reopen it from the host."
@@ -440,53 +310,3 @@ def run_named_client(box, owner, prepared, *, no_open, interrupted=None):
             raise NamedClientUndrained() from None
         if drained is not True:
             raise NamedClientUndrained() from None
-
-
-def run_retained_named_client(box, owner, prepared, *, no_open):
-    """Keep the original foreground scopes live if teardown was unconfirmed.
-
-    Internal seam only: the owning caller must already hold the original
-    workspace lifecycle lock and a durable named stop fence. Revocation starts
-    at the first close; recheck only the same drain, never start another site.
-    If drain never verifies, this call deliberately does not return. A process
-    crash is not a normal exit; the durable caller-owned fence must outlive it.
-    """
-    interrupted = False
-
-    def interrupt(_signum, _frame):
-        nonlocal interrupted
-        # A second Ctrl-C must neither unwind the owner nor acquire a lock.
-        interrupted = True
-
-    previous = signal.signal(signal.SIGINT, interrupt)
-    try:
-        try:
-            return run_named_client(
-                box, owner, prepared, no_open=no_open, interrupted=lambda: interrupted
-            )
-        except NamedClientUndrained:
-            with suppress(OSError, ValueError):
-                startup_output.line(
-                    "oc-box: Named Studio drain is not yet verified. Keeping the original "
-                    "workspace owner open; history sync and stop are on hold.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            while True:
-                try:
-                    if prepared.close() is True:
-                        break
-                except BaseException:
-                    # The signal handler above prevents real Ctrl-C from
-                    # interrupting this hold; a failed check isn't proof either.
-                    pass
-                sleep(1)
-            with suppress(OSError, ValueError):
-                startup_output.line(
-                    "oc-box: Named Studio drain verified after a shutdown delay.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            return 130 if interrupted else 1
-    finally:
-        signal.signal(signal.SIGINT, previous)
