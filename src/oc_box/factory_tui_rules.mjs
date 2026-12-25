@@ -142,8 +142,9 @@ export const APPLY_TEXT = {
   "not-appliable": "These changes cannot be applied now. Read the run's results.",
   "ack-required": "Confirm the flagged files and review objections before applying.",
 }
-// With these the host drew nothing over the screens.
-export const NOT_SHOWN = ["confirm-paused", "confirm-off", "confirm-unavailable", "confirm-too-large"]
+// The host answers an apply once its confirmation is gone, so the next key may
+// act. With no answer it may still be up.
+export const confirmationGone = (outcome) => outcome.code !== "channel"
 
 export function refusedText(code) {
   if (code === "rate-limited") return "Too many changes at once. Nothing was changed."

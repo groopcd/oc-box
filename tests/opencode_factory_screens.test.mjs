@@ -9,7 +9,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 import {
   AGENT_OPTIONS, allows, answers, answersFor, appliable, APPLY_TIMEOUT, applyRun, APPROVAL_OPTIONS,
-  approvable, ARM_MS, binding, builders, NOT_SHOWN, refusedText,
+  approvable, ARM_MS, binding, builders, confirmationGone, refusedText,
   capable, channelName, checksWithOutput, clampTop, clearText, confirmOptions, cover, covered,
   counted, createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, DWELL_MS,
   headerText, restored,
@@ -277,7 +277,12 @@ test("rule 5: the screens never apply or recover; they ask the host to confirm",
     { ...allowed, result: null }]) {
     assert.ok(!appliable(no))
   }
-  for (const code of NOT_SHOWN) assert.doesNotMatch(refusedText(code), /Factory refused that/, code)
+  for (const code of ["confirm-paused", "confirm-off", "confirm-unavailable", "confirm-too-large"]) {
+    assert.doesNotMatch(refusedText(code), /Factory refused that/, code)
+  }
+  // Any answer from the host means its screen is gone; no answer does not.
+  for (const code of [undefined, "declined", "confirm-paused", "unverified"]) assert.ok(confirmationGone({ code }))
+  assert.ok(!confirmationGone({ code: "channel" }))
 })
 
 // ---- rule 6: chrome is one row --------------------------------------------------

@@ -369,6 +369,16 @@ class Screens:
             "the goal takes several lines and pasted text",
             all(self.has(line) for line in lines),
         )
+        if first:
+            columns, rows = self.term.columns, self.term.rows
+            self.resize(50, rows)
+            self.term.capture("02-goal-at-50-columns")
+            said = " ".join(self.term.words().replace("\u21b3", " ").split())
+            self.check(
+                "the goal's question is whole at 50 columns",
+                "What should the agents do? Several lines and paste are fine." in said,
+            )
+            self.resize(columns, rows)
         self.press("ctrl+s", settle=1)
         self.wait("Model for the planner", 90)
         if first:
@@ -695,10 +705,8 @@ def full_run(it, reviewer):
     it.check("a wrong code applies nothing", unapplied())
 
     confirmations = term.raw.count(CONFIRMING)
-    it.press("y", settle=0.5)
-    it.check("the first key back asks for nothing", not it.has("Wait half a minute"))
-    it.press("y", settle=1)
-    it.wait("Wait half a minute")
+    it.press("y", settle=1)  # the first key after the host's screen
+    it.check("the first y back is answered: not yet", it.has("Wait half a minute"))
     term.capture("36-paused-after-a-refusal")
     it.check(
         "right after a refusal nothing is drawn",

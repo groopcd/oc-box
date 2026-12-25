@@ -109,8 +109,10 @@ rows it means to show: a dialog, a toast from anyone or another add-on's popup
 changes characters there. This works with the mouse off, where OpenCode's hit
 test finds nothing. Where a release has no such frame, the screens are not
 offered. The host's apply confirmation is drawn over the terminal where the
-plugin cannot see it: it counts as covering until the next key reaches the
-screen, and that key approves nothing. Not seen: anything drawn outside OpenCode's renderer, such as a
+plugin cannot see it: it counts as covering until the host answers, which it
+does once its screen is gone and what was typed there is discarded. Without an
+answer it counts until the next key reaches the screen, and that key approves
+nothing. Not seen: anything drawn outside OpenCode's renderer, such as a
 terminal multiplexer's popup.
 
 Tests: `tests/opencode_factory_screens.test.mjs` names the rule in each test;

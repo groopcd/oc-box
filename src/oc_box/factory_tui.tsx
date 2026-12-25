@@ -5,9 +5,10 @@
 import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show } from "solid-js"
 import {
   AGENT_OPTIONS, agentWord, allows, ANSWER_BYTES, answers, answersFor, appliable, applyRun,
-  APPROVAL_OPTIONS, approvable, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText, confirmOptions, counted, covered,
+  APPROVAL_OPTIONS, approvable, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText,
+  confirmationGone, confirmOptions, counted, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
-  errorText, gate, GOAL_BYTES, headerText, MESSAGE_BYTES, modelList, normalize, NOT_SHOWN, notesText,
+  errorText, gate, GOAL_BYTES, headerText, MESSAGE_BYTES, modelList, normalize, notesText,
   outputPages,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
@@ -109,9 +110,9 @@ function Note(props) {
   )
 }
 
-// Route keys: [bind, run, acts]. After the host drew over the screens, the first
-// key only says they are in sight again, and one that would act does nothing. A note is said once: the
-// next key puts it away.
+// Route keys: [bind, run, acts]. While the host may still be drawn over the
+// screens, the first key only says they are in sight again, and one that would
+// act does nothing. A note is said once: the next key puts it away.
 function useKeys(app, commands, returned, options = {}) {
   app.context.keymap.layer(() => ({
     ...options,
@@ -336,7 +337,7 @@ function Goal(props) {
   return (
     <box flexDirection="column" flexGrow={1}>
       <Line fg={color.base()}><b>New goal</b></Line>
-      <Line fg={color.muted()}>What should the agents do? Several lines and paste are fine.</Line>
+      <Message app={app} fg={color.muted()} text="What should the agents do? Several lines and paste are fine." />
       <Note app={app} color={color} />
       <box border borderColor={color.muted()} flexGrow={1} flexBasis={0} marginTop={1}>
         <textarea
@@ -344,7 +345,7 @@ function Goal(props) {
           initialValue={app.draft.goal} textColor={color.base()} width="100%" height="100%"
         />
       </box>
-      <Line fg={color.muted()}>ctrl+s choose models · enter new line · esc back</Line>
+      <Message app={app} fg={color.muted()} text="ctrl+s choose models · enter new line · esc back" />
     </box>
   )
 }
@@ -488,10 +489,10 @@ async function apply(app, { run, generation }) {
   app.say("Waiting for the confirmation on this computer…", "info")
   const send = async () => {
     const outcome = await applyRun(app.ask, run, generation)
+    if (confirmationGone(outcome)) app.setAway("")
     return outcome.ok ? outcome : { ...outcome, text: outcome.text.replace("RUN_ID", visible(run.id)) }
   }
-  await perform(app, send, "Apply requested. The run shows the outcome.",
-    (outcome) => { if (NOT_SHOWN.includes(outcome.code)) app.setAway("") })
+  await perform(app, send, "Apply requested. The run shows the outcome.")
 }
 
 async function pause(app, { run, generation }) {
