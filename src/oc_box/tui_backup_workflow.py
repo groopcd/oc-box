@@ -372,8 +372,8 @@ class MetadataReview(_PrivateOperationModal):
                 )
                 if self.metadata.get("format") == "workspace":
                     yield Static(
-                        "The restored workspace forwards no host variables or vault "
-                        "entries until you choose with 'oc-box credentials'.",
+                        "The restored workspace gets no host variables, vault entries "
+                        "or saved logins until you choose with 'oc-box credentials'.",
                         markup=False,
                     )
                 if self.metadata.get("restore_host"):
@@ -397,7 +397,12 @@ class MetadataReview(_PrivateOperationModal):
             if self._asks_credentials:
                 yield Static(
                     "Type keep-credentials to give this archive's container the "
-                    "credentials listed above.",
+                    "credentials listed above"
+                    + (
+                        "."
+                        if self.metadata.get("standalone")
+                        else " and your saved OpenCode logins."
+                    ),
                     markup=False,
                 )
                 yield Input(id="metadata-credential-confirmation", max_length=32)

@@ -92,6 +92,15 @@ def policy(data, *, version=None):
     }
 
 
+def withholds_logins(data):
+    """A restored workspace gets no saved host login until credentials are chosen.
+
+    It runs an archive's files. Choosing is approving the archived policy during
+    restore, or saving a mode other than "none" with 'oc-box credentials'.
+    """
+    return "restored_from" in data and policy(data)["mode"] == "none"
+
+
 def configure(data, *, mode=None, env=(), secrets=(), clear=False):
     result = policy(data)
     if clear:

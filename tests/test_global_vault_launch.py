@@ -555,6 +555,65 @@ class GlobalVaultLaunchTests(TestCase):
                     self.assertEqual(blob in inputs, forwarded)
                     self.assertEqual(saved in inputs, not forwarded)
 
+    def test_a_restored_workspace_gets_no_saved_login_until_one_is_chosen(self):
+        path, data = self.existing()
+        secrets = ("synthetic-saved-login", "synthetic-saved-mcp")
+        home = self.root / "data/opencode"
+        home.mkdir(parents=True)
+        (home / "auth.json").write_text(json.dumps({"saved": {"key": secrets[0]}}))
+        (home / "mcp-auth.json").write_text(json.dumps({"mcp": {"token": secrets[1]}}))
+        entry = {"id": "a", "integrationID": "b", "value": {"key": secrets[0]}}
+
+        def execute(command, **kwargs):
+            if "auth" in command and "export" in command:
+                return subprocess.CompletedProcess([], 0, json.dumps([entry]), "")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        cases = [
+            # restored, saved mode, host logins copied
+            (True, "none", False),
+            (True, "selected", True),
+            (True, "env", True),
+            (False, "none", True),
+        ]
+        for release in ("1.19.5", "2.2.6"):
+            for restored, mode, copied in cases:
+                with self.subTest(release=release, restored=restored, mode=mode):
+                    data.pop("restored_from", None)
+                    if restored:
+                        data["restored_from"] = {"kind": "portable"}
+                    data["opencode_version"] = release
+                    data["credentials"] = {"mode": mode, "env": [], "vault": []}
+                    box.atomic_json(path, data)
+                    with (
+                        patch.object(box, "ensure_opencode_version"),
+                        patch.object(box, "config_archive", return_value=b"fixture"),
+                        patch.object(box, "run", side_effect=execute) as run,
+                        patch.object(
+                            box.subprocess,
+                            "run",
+                            return_value=subprocess.CompletedProcess(
+                                [], 0, b"Reusing container plugin dependencies.\n", b""
+                            ),
+                        ),
+                        credentials.unlocked(data),
+                    ):
+                        box.prepare_runtime(path, data, release)
+                    sent = "".join(
+                        str(call.kwargs.get("input") or "")
+                        for call in run.call_args_list
+                    )
+                    exported = any(
+                        "export" in call.args[0] and "auth" in call.args[0]
+                        for call in run.call_args_list
+                    )
+                    self.assertEqual(secrets[0] in sent, copied)
+                    if release.startswith("1."):
+                        self.assertEqual(secrets[1] in sent, copied)
+                    else:
+                        # A withheld launch does not even read the host's logins.
+                        self.assertEqual(exported, copied)
+
     def test_dropping_overrides_removes_only_what_the_launcher_created(self):
         def stored(ident, label="oc-box auth override"):
             return {"id": ident, "label": label, "integrationID": ident, "value": {}}
