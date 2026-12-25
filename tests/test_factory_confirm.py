@@ -17,10 +17,18 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from oc_box import factory_terminal_orch, terminal_ui
+import pyte
+
+from oc_box import factory_terminal, factory_terminal_orch, terminal_ui
 from oc_box import factory_orch_protocol as protocol
+
+try:
+    from fake_orchestrator import FakeOrchestrator, WORKSPACE
+except ImportError:
+    from tests.fake_orchestrator import FakeOrchestrator, WORKSPACE
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
@@ -167,6 +175,124 @@ class HostRequestTests(unittest.TestCase):
         waiting.join(5)
         self.assertEqual(results, [None])
         self.assertIsNone(requests.show(Mock(), wait=30))
+
+
+class _Emulated:
+    """A host terminal as its user sees it: what is on screen at each prompt."""
+
+    def __init__(self, columns, rows):
+        self.columns, self.rows = columns, rows
+        self.screen = pyte.Screen(columns, rows)
+        self.stream = pyte.Stream(self.screen)
+        self.written, self.asked = [], []  # rows, and (prompt, screen rows)
+
+    def write(self, text, *, deadline):
+        self.written.extend(line.rstrip() for line in text.split("\n"))
+        self.stream.feed(text.replace("\n", "\r\n"))
+
+    def clear(self, *, deadline):
+        self.stream.feed("\x1b[H\x1b[J")
+
+    def size(self):
+        return self.columns, self.rows
+
+    def line(self, *, deadline, cancelled, prompt=None, **options):
+        self.write(prompt, deadline=deadline)
+        said = " ".join(prompt.replace("\u21b3", " ").split())
+        self.asked.append((said, [line.rstrip() for line in self.screen.display]))
+        reply = "yes" if "yes to" in said else ""  # reads everything, applies none
+        self.stream.feed(reply + "\r\n")
+        return (reply + "\n").encode()
+
+    def seen_before(self, question):
+        """Every row that was on screen at a prompt up to ``question``."""
+        rows = set()
+        for said, screen in self.asked:
+            rows.update(screen)
+            if question in said:
+                return rows
+        raise AssertionError(f"never asked {question!r}: {[a for a, _ in self.asked]}")
+
+
+class VisibleTests(unittest.TestCase):
+    """What the user is asked to confirm was on the screen, at every size."""
+
+    SIZES = ((30, 24), (40, 24), (60, 24), (80, 24), (60, 12), (120, 50))
+    FILES = ("scripts/release.sh", ".github/workflows/publish.yml", "assets/logo.bin")
+
+    def test_each_section_is_on_screen_before_the_question_about_it(self):
+        flags = [
+            {"path": path, "category": category}
+            for path, category in zip(self.FILES, ("script", "ci", "not-shown"))
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with FakeOrchestrator(root, WORKSPACE, "ready") as fake:
+                run = fake._runs[0]
+                view = run.view["result"]
+                view.update(
+                    flags=flags,
+                    flags_total=len(flags),
+                    apply={
+                        "allowed": True,
+                        "needs": ["flags", "findings"],
+                        "blockers": [],
+                    },
+                )
+                box = SimpleNamespace(state_root=lambda: root)
+                for size in self.SIZES:
+                    for fill in range(24):  # every way a last page can be filled
+                        with self.subTest(size=size, fill=fill):
+                            run.diff = "".join(
+                                _section(
+                                    name,
+                                    "\n".join(f"+echo {n:02}" for n in range(lines)),
+                                )
+                                for name, lines in zip(self.FILES, (fill + 1, 3, 1))
+                            )
+                            self.check(box, fake, run, size)
+
+    def check(self, box, fake, run, size):
+        terminal = _Emulated(*size)
+        show, ask, measure, clear = factory_terminal._host_io(
+            terminal, lambda: False, time.monotonic() + 60
+        )
+        result = run.view["result"]
+        self.assertIsNone(
+            factory_terminal_orch.confirm(
+                box,
+                None,
+                {"id": WORKSPACE},
+                run.view["id"],
+                result["head"],
+                fake.generation,
+                show=show,
+                ask=ask,
+                size=measure,
+                clear=clear,
+                checked=lambda: True,
+            )
+        )
+        listed, changes = factory_terminal_orch.flagged_changes(result, run.diff)
+
+        def rows(text, *, diff=False):
+            wrapped = factory_terminal_orch._rows(text, size[0], diff=diff)
+            return {row.rstrip() for row in wrapped if row.strip()}
+
+        seen = terminal.seen_before("checked the flagged files")
+        wanted = (
+            rows(factory_terminal_orch._result_text(run.view))
+            | rows(listed)
+            | rows(changes, diff=True)
+        )
+        self.assertEqual(wanted - seen, set())
+        self.assertEqual(
+            rows(factory_terminal_orch._objections_text(result))
+            - terminal.seen_before("despite the reviewers' objections"),
+            set(),
+        )
+        everywhere = {row for _, screen in terminal.asked for row in screen}
+        self.assertEqual({row for row in terminal.written if row} - everywhere, set())
 
 
 # The real relay, gateway, window and confirmation, on the fake coordinator.
