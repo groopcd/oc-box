@@ -240,14 +240,14 @@ class ChannelBootstrapTests(unittest.TestCase):
             ),
         )
 
-    def run_bootstrap(self, *args, xdg=True, cwd=None, first=None):
+    def run_bootstrap(self, *args, xdg=True, cwd=None, first=None, tmpdir=None):
         self.api_spec.write_text(json.dumps(self.discovery))
         env = {
             **os.environ,
             **HOSTILE,
             "HOME": str(self.home),
             "PATH": str(self.binary) + ":" + os.environ["PATH"],
-            "TMPDIR": str(self.root),
+            "TMPDIR": str(tmpdir or self.root),
         }
         if first:
             env["PATH"] = first + ":" + env["PATH"]
@@ -283,6 +283,19 @@ class ChannelBootstrapTests(unittest.TestCase):
         self.assertNotIn(
             str(project), json.loads(self.installed.read_text())["env"]["PATH"]
         )
+
+    def test_download_never_lands_in_a_project_tmpdir(self):
+        project = self.root / "project"
+        (project / ".git").mkdir(parents=True)
+        (project / "tmp").mkdir()
+        result = self.run_bootstrap(cwd=project, tmpdir=project / "tmp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (clone,) = [
+            call["argv"]
+            for call in self.records(self.git_log)
+            if "clone" in call["argv"]
+        ]
+        self.assertNotIn(str(project), clone[-1])
 
     def records(self, path):
         return (

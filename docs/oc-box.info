@@ -7043,8 +7043,10 @@ project.  ‘/’, your home folder, its parents and system folders are not
 treated as projects.  When standard error is a terminal, one line names
 the ignored folders.  - ‘PYTHONPATH’, ‘PYTHONHOME’, ‘PYTHONSTARTUP’,
 ‘PYTHONUSERBASE’ and ‘PYTHONPYCACHEPREFIX’ are not passed on to host
-programs.  - ‘install.sh’ applies the ‘PATH’ rule to the current
-folder's project.
+programs.  - ‘TMPDIR’, ‘TEMP’ and ‘TMP’ are ignored when relative or
+inside a project, so temporary files go to the system's temporary folder
+instead.  - ‘install.sh’ applies the ‘PATH’ and ‘TMPDIR’ rules to the
+current folder's project.
 
 These rules cannot protect the names your own shell looks up.  With a
 project folder first on ‘PATH’ (an activated in-project ‘.venv’,
@@ -7856,13 +7858,13 @@ Node: Sessions and recovery360570
 Node: Devices and host permissions367540
 Node: Resource reports369897
 Node: Configuration and environment372259
-Node: Files387877
-Node: Exit status398875
-Node: Examples400283
-Node: Troubleshooting402451
-Node: Installation and manuals415122
-Node: Authors and license425913
-Node: See also426520
+Node: Files388048
+Node: Exit status399046
+Node: Examples400454
+Node: Troubleshooting402622
+Node: Installation and manuals415293
+Node: Authors and license426084
+Node: See also426691
 
 End Tag Table
 

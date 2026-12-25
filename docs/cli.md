@@ -6386,7 +6386,10 @@ programs found there on the host.
   terminal, one line names the ignored folders.
 - `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE` and
   `PYTHONPYCACHEPREFIX` are not passed on to host programs.
-- `install.sh` applies the `PATH` rule to the current folder's project.
+- `TMPDIR`, `TEMP` and `TMP` are ignored when relative or inside a project, so
+  temporary files go to the system's temporary folder instead.
+- `install.sh` applies the `PATH` and `TMPDIR` rules to the current folder's
+  project.
 
 These rules cannot protect the names your own shell looks up. With a project
 folder first on `PATH` (an activated in-project `.venv`, `direnv`), a file

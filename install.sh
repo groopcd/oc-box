@@ -3,10 +3,29 @@
 set -eu
 
 # A project folder is writable from inside its container. Before looking up any
-# program, drop PATH entries that are relative or inside the current project.
-# Only shell builtins may be used here.
+# program, drop PATH entries and TMPDIR when relative or inside the current
+# project. Only shell builtins may be used here.
 real_folder() {
     (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
+# Whether a folder is relative, or any folder on the way to it is in a project.
+unsafe_folder() {
+    case $1 in
+        /*) prefix=$1 ;;
+        *) return 0 ;;
+    esac
+    while [ -n "$prefix" ]; do
+        real=$(real_folder "$prefix")
+        if [ -n "$project" ]; then
+            case $real/ in "$project"/*) return 0 ;; esac
+        fi
+        if [ -e "$real/.oc-box-id" ]; then
+            case $home/ in "$real"/*) ;; *) return 0 ;; esac
+        fi
+        prefix=${prefix%/*}
+    done
+    return 1
 }
 
 safe_path() {
@@ -32,22 +51,7 @@ safe_path() {
     set -f
     IFS=:
     for entry in $PATH; do
-        inside=false
-        case $entry in
-            /*) prefix=$entry ;;
-            *) prefix=; inside=true ;;
-        esac
-        while [ -n "$prefix" ]; do
-            real=$(real_folder "$prefix")
-            if [ -n "$project" ]; then
-                case $real/ in "$project"/*) inside=true ;; esac
-            fi
-            if [ -e "$real/.oc-box-id" ]; then
-                case $home/ in "$real"/*) ;; *) inside=true ;; esac
-            fi
-            prefix=${prefix%/*}
-        done
-        if [ "$inside" = true ]; then
+        if unsafe_folder "$entry"; then
             ignored="$ignored ${entry:-.}"
         else
             kept="$kept${kept:+:}$entry"
@@ -57,6 +61,9 @@ safe_path() {
     set +f
     PATH=${kept:-/usr/bin:/bin}
     export PATH
+    if [ -n "${TMPDIR-}" ] && unsafe_folder "$TMPDIR"; then
+        unset TMPDIR
+    fi
     if [ -n "$ignored" ] && [ -t 2 ]; then
         printf 'oc-box: ignoring PATH folders that are relative or inside a project:%s\n' "$ignored" >&2
     fi
