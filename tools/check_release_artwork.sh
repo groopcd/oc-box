@@ -17,7 +17,7 @@ candidate=$(git rev-parse --verify HEAD)
 python3 -m venv "$target"
 "$target/bin/python" -m pip --isolated install \
     --require-hashes --only-binary=:all: --no-deps \
-    -r "$policy/tools/release-artwork-requirements.lock"
+    -r "$policy/tools/release-artwork-requirements.txt"
 (
     cd -- "$policy"
     bash tools/audit_release_python.sh "$target" "$candidate" --gate \
