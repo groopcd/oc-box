@@ -45,7 +45,7 @@ jobs:
           $inWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($script -replace '\\', '/')).Trim()
           wsl.exe -d $env:WSL_DISTRO -u root -- install -m 0755 $inWsl /usr/local/bin/wsl2_ci_bootstrap.sh
           wsl.exe -d $env:WSL_DISTRO -u root -- /usr/local/bin/wsl2_ci_bootstrap.sh provision-root
-          wsl.exe -d $env:WSL_DISTRO -u root -- bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xdg-utils shared-mime-info mousepad ristretto netsurf-gtk tesseract-ocr tesseract-ocr-eng fonts-dejavu-core adwaita-icon-theme librsvg2-common >/dev/null'
+          wsl.exe -d $env:WSL_DISTRO -u root -- bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xdg-utils shared-mime-info file mousepad ristretto netsurf-gtk tesseract-ocr tesseract-ocr-eng fonts-dejavu-core adwaita-icon-theme librsvg2-common >/dev/null'
           wsl.exe --terminate $env:WSL_DISTRO
           wsl.exe -d $env:WSL_DISTRO -u root -- /usr/local/bin/wsl2_ci_bootstrap.sh enable-linger
           wsl.exe -d $env:WSL_DISTRO -u tester -- /usr/local/bin/wsl2_ci_bootstrap.sh probe-podman /tmp/probe.json
