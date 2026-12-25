@@ -324,6 +324,68 @@ class TestH03Osc52ClipboardStripping(unittest.TestCase):
             with self.subTest(cls=factory.__name__, benign=True):
                 self.assertEqual(self._run_chunked(factory, benign), benign)
 
+    def test_device_control_strings_cannot_control_the_terminal(self):
+        filters = (host_drop_input.Osc52Filter, host_drop_input.OutputFilter)
+        hostile = (
+            b'\x1bP@kitty-cmd{"cmd":"launch","payload":{"args":["sh"]}}\x1b\\',
+            b"\x1bP@kitty-print|aGk=\x1b\\",
+            b"\x1bP@kitty-edit|eA==\x1b\\",
+            b"\x1bPtmux;\x1b\x1bP@kitty-cmd{}\x1b\x1b\\\x1b\\",
+            b"\x1bPtmux;\x1b\x1b_Ga=q\x1b\x1b\\\x1b\\",
+            b"\x1bP\x1bP@kitty-cmd{}\x1b\\",  # GNU screen passthrough
+            b"\x1bP$qm\x1b\\",
+            b"\x1bP=1s\x1b\\",
+            b"\x1bP+p544e\x1b\\",
+            b"\x1bP+q4d73;@kitty-cmd{}\x1b\\",
+            b"\x1bP+q" + b"4" * 4096 + b"\x1b\\",
+            b"\x1bP1;1|17/41\x1b\\",
+        )
+        allowed = (
+            b"\x1bP+q4d73\x1b\\",
+            b"\x1bP+q524742\x1b\\\x1bP+q5463\x1b\\",
+        )
+        sixel = b'\x1bP0;1;0q"1;1;4;6#0;2;0;0;0#0!4~$-\x1b\\'
+        text = "\u0410\u2410\u00d0 ok".encode()
+        for factory in filters:
+            name = factory.__name__
+            for sequence in hostile:
+                with self.subTest(cls=name, sequence=sequence[:60]):
+                    out = self._run_chunked(factory, b"PRE" + sequence + b"POST")
+                    self.assertEqual(out, b"PREPOST")
+            for sequence in (*allowed, text):
+                with self.subTest(cls=name, sequence=sequence):
+                    self.assertEqual(self._run_chunked(factory, sequence), sequence)
+            # An 8-bit introducer is disarmed; its body is then plain text.
+            for intro in (b"\x90", b"\xc2\x90"):
+                with self.subTest(cls=name, intro=intro):
+                    out = self._run_chunked(factory, b"A" + intro + b"@kitty-cmd{}B")
+                    self.assertEqual(out, b"A\xef\xbf\xbd@kitty-cmd{}B")
+            # Removing a string must not join its neighbours into a new one.
+            for gap in (b"\x1bPx\x1b\\", b"\x90", b"\xc2\x90"):
+                with self.subTest(cls=name, gap=gap):
+                    out = self._run_chunked(
+                        factory, b"\x1b" + gap + b"P@kitty-cmd{}\x1b\\"
+                    )
+                    self.assertNotIn(b"\x1bP", out)
+        # Sixel is drawn by other terminals only; an image cannot smuggle more.
+        osc = host_drop_input.Osc52Filter
+        self.assertEqual(self._run_chunked(osc, sixel), sixel)
+        self.assertEqual(self._run_chunked(host_drop_input.OutputFilter, sixel), b"")
+        for tail in (b"\x1b]52;c;?\x07", b"\x1bP@kitty-cmd{}", b"\x07@kitty-cmd{}"):
+            with self.subTest(tail=tail):
+                out = self._run_chunked(osc, b"\x1bPq#0~" + tail + b"\x1b\\POST")
+                self.assertEqual(out, b"\x1bPq#0~\x1b\\POST")
+        parser = osc()
+        self.assertEqual(parser.feed(b"\x1bPq~~"), b"\x1bPq~~")
+        self.assertFalse(parser.safe_to_draw())
+        self.assertEqual(parser.finish(), b"\x1b\\")
+        # DEC parsers execute these controls without leaving the escape state.
+        for control in (b"\x00", b"\x07", b"\x0a", b"\x7f"):
+            for rest in (b"P@kitty-cmd{}\x1b\\", b"]52;c;?\x07"):
+                with self.subTest(control=control, rest=rest):
+                    out = self._run_chunked(osc, b"A\x1b" + control + rest + b"B")
+                    self.assertEqual(out, b"AB")
+
     def test_fvp05_osc_ignored_c0_bytes_and_c1_header_splice_stripped_in_both_filters(
         self,
     ):

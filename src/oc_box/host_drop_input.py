@@ -1057,6 +1057,90 @@ _OSC52_SELECTION_BYTES = frozenset(b"cpsq01234567")
 _OSC52_MAX_SELECTION = 8
 # 5522 is Kitty's clipboard protocol. Its reads and writes are always stripped.
 _CLIPBOARD_SELECTORS = (b"52", b"5522")
+# DEC parsers execute these, BEL included, without leaving the escape state.
+_ESCAPE_IGNORED_C0 = _OSC_IGNORED_C0 | {_BEL}
+_C1_DCS = 0x90
+# Replaces an 8-bit DCS introducer; its body then stays ordinary text.
+_C1_REPLACEMENT = "\ufffd".encode()
+_MAX_DCS_QUERY = 256
+_DCS_QUERY_DATA = frozenset(b"0123456789abcdefABCDEF;")
+_SIXEL_PARAMETERS = frozenset(b"0123456789;")
+_SIXEL_DATA = frozenset((*range(0x20, 0x7F), 0x0A, 0x0D))
+
+
+class _DcsString:
+    """The rest of one ``ESC P`` device control string.
+
+    Only what native OpenCode sends passes: XTGETTCAP queries and Sixel images.
+    Everything else is dropped up to its terminator, including Kitty remote
+    control (``@kitty-``) and tmux or screen passthrough.
+    """
+
+    __slots__ = ("_body", "_ends", "_escape", "_phase", "_sixel", "emitted")
+
+    def __init__(self, *, canonical, sixel, bel_ends=False):
+        self._body = bytearray()
+        self._phase = "header" if canonical else "drop"
+        self._sixel = sixel
+        # CAN, SUB and C1 ST abort a DCS; Kitty also ends one at BEL.
+        self._ends = (0x18, 0x1A, _ST) + ((_BEL,) if bel_ends else ())
+        self._escape = False
+        self.emitted = False
+
+    def _write(self, data, output):
+        output.extend(data)
+        self.emitted = True
+
+    def close(self, output):
+        """End an image the terminal already started to receive."""
+        if self._phase == "image":
+            self._write(b"\x1b\\", output)
+        self._phase = "drop"
+
+    def feed(self, code, raw, output):
+        """Consume one unit (code None: not ASCII or C1); True once ended."""
+        if code in self._ends:
+            self.close(output)
+            return True
+        if self._escape:
+            self._escape = False
+            if code == ord("\\"):
+                if self._phase == "query" and len(self._body) > 2:
+                    self._write(b"\x1bP" + self._body + b"\x1b\\", output)
+                self.close(output)
+                return True
+            # tmux doubles every ESC it wraps, so a pair ends nothing.
+            self.close(output)
+        elif code == _ESC:
+            self._escape = True
+        elif self._phase == "image":
+            if code in _SIXEL_DATA:
+                self._write(raw, output)
+            else:
+                self.close(output)
+        elif self._phase == "query":
+            if (
+                code == ord("q")
+                if len(self._body) == 1
+                else code in _DCS_QUERY_DATA and len(self._body) < _MAX_DCS_QUERY
+            ):
+                self._body.append(code)
+            else:
+                self._phase = "drop"
+        elif self._phase == "header":
+            if code == ord("+") and not self._body:
+                self._body.append(code)
+                self._phase = "query"
+            elif code in _SIXEL_PARAMETERS and len(self._body) < 16:
+                self._body.append(code)
+            elif code == ord("q") and self._sixel:
+                self._write(b"\x1bP" + self._body + b"q", output)
+                self._phase = "image"
+            else:
+                self._phase = "drop"
+        return False
+
+
 _OSC52_BASE64_DATA = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 )
@@ -1160,9 +1244,12 @@ class Osc52Filter:
 
     Kitty's OSC 5522 clipboard protocol is stripped the same way, writes included.
 
+    Device control strings pass only as ``_DcsString`` allows, and a C1 DCS
+    introducer is replaced.
+
     Preserves all other sequences byte-exact (SGR, OSC 0/2/8 hyperlinks,
-    Kitty graphics APC, keyboard CSI, DCS/PM/SOS, and UTF-8 text whose
-    continuation bytes happen to equal 0x9c or 0x9d).
+    Kitty graphics APC, keyboard CSI, PM/SOS, and UTF-8 text whose
+    continuation bytes happen to equal 0x90, 0x9c or 0x9d).
     """
 
     _MAX_LEADING_ZEROS = 1024
@@ -1178,6 +1265,7 @@ class Osc52Filter:
         self._header_dirty = False
         self._osc52_esc = False
         self._osc52_write = None
+        self._dcs = None
         # Track whether the immediately preceding emitted bytes ended in an
         # unclosed ESC or an incomplete OSC numeric selector (e.g. "\x1b]5").
         self._prev_kind = "text"
@@ -1249,7 +1337,19 @@ class Osc52Filter:
         else:
             self._osc52_esc = code == _ESC
 
+    def _end_dcs(self, output):
+        if self._dcs.emitted:
+            self._prev_kind = "text"
+        else:
+            self._emit_st_if_needed(output)
+        self._dcs = None
+        self._state = "text"
+
     def _consume_unit(self, code, raw, output):
+        if self._state == "dcs":
+            if self._dcs.feed(code, raw, output):
+                self._end_dcs(output)
+            return
         if self._state == "osc52":
             self._consume_osc52(code, raw, output)
             return
@@ -1280,6 +1380,8 @@ class Osc52Filter:
                     self._prev_kind = "osc_digits"
                 self._enter_header(raw[-1:])
             else:
+                if raw.endswith(b"\x90"):
+                    raw = raw[:-1] + _C1_REPLACEMENT
                 self._emit_text(raw, output)
                 if from_osc:
                     self._prev_kind = "osc_digits"
@@ -1341,8 +1443,14 @@ class Osc52Filter:
             return
 
         if self._state == "escape":
-            if code in _OSC_IGNORED_C0:
+            if code in _ESCAPE_IGNORED_C0:
                 self._header_dirty = True
+                return
+            if code == ord("P"):
+                self._dcs = _DcsString(canonical=not self._header_dirty, sixel=True)
+                self._held.clear()
+                self._header_dirty = False
+                self._state = "dcs"
                 return
             if code == ord("]"):
                 intro = bytes(self._held) + raw
@@ -1364,6 +1472,9 @@ class Osc52Filter:
             self._state = "escape"
         elif code == _OSC:
             self._enter_header(raw)
+        elif code == _C1_DCS:
+            self._emit_st_if_needed(output)
+            self._emit_text(_C1_REPLACEMENT, output)
         else:
             self._emit_text(raw, output)
 
@@ -1381,7 +1492,10 @@ class Osc52Filter:
         self._closed = True
         pending = self._units.finish()
         output = bytearray()
-        if self._state == "osc52" or (
+        if self._state == "dcs":
+            self._dcs.close(output)
+            self._end_dcs(output)
+        elif self._state == "osc52" or (
             self._state == "header" and self._sig in _CLIPBOARD_SELECTORS
         ):
             self._emit_st_if_needed(output)
@@ -1417,7 +1531,7 @@ class OutputFilter:
     Every literal ESC ] numeric-72 header is reserved, even inside another
     string. Kitty's five-digit selector/optional separator rules apply. Valid
     graphics base64 and keyboard CSI contain no such literal private pattern;
-    all other non-clipboard bytes pass unchanged.
+    other bytes pass unchanged, except as below.
 
     For OSC 52 clipboard sequences, bounded canonical C0 writes up to
     ``MAX_KITTY_OSC52_WRITE_BASE64`` (strictly below ``MAX_OUTPUT_CONTROL``)
@@ -1426,6 +1540,9 @@ class OutputFilter:
     or obfuscated selectors, malformed/oversized writes, and splice attempts are
     stripped in O(1) memory without raising ``ReservationError``. So is every
     OSC 5522 (Kitty clipboard protocol) sequence, whether it reads or writes.
+
+    Device control strings pass only as ``_DcsString`` allows, without Sixel,
+    which Kitty does not draw. A C1 DCS introducer is replaced.
 
     A blocked OSC 72 span becomes SPACE + C0 ST, not empty output: the space
     prevents numeric-header joins and ST closes known C0 string contexts.
@@ -1458,6 +1575,7 @@ class OutputFilter:
         self._private_escape = False
         self._osc52_escape = False
         self._osc52_write = None
+        self._dcs = None
         self._c1_header_open = False
         self._utf8_need = 0
         self._closed = False
@@ -1497,7 +1615,7 @@ class OutputFilter:
             self._boundary.consume(value)
             output.append(value)
 
-    def _emit_osc52_guard(self, output):
+    def _emit_guard(self, output):
         if self._boundary.state == "escape":
             self._emit(b"\\", output)
         elif self._boundary.state != "text" or self._c1_header_open:
@@ -1529,7 +1647,7 @@ class OutputFilter:
                     self._state = "text"
                     return
                 if status == "drop":
-                    self._emit_osc52_guard(output)
+                    self._emit_guard(output)
                     self._osc52_escape = False
                     self._osc52_units.finish()
                     self._state = "text"
@@ -1540,7 +1658,7 @@ class OutputFilter:
                 continue
             escaped_st = self._osc52_escape and code == ord("\\")
             if code == _BEL or code == _ST or escaped_st:
-                self._emit_osc52_guard(output)
+                self._emit_guard(output)
                 self._osc52_escape = False
                 self._osc52_units.finish()
                 self._state = "text"
@@ -1554,8 +1672,21 @@ class OutputFilter:
             and self._units.low <= value <= self._units.high
         )
 
+    def _end_dcs(self, output):
+        if not self._dcs.emitted:
+            self._emit_guard(output)
+        self._dcs = None
+        self._state = "text"
+
     def _consume(self, value, output):
-        if self._state == "private":
+        if self._state == "dcs":
+            produced = bytearray()
+            code = value if value < 0x80 else None
+            done = self._dcs.feed(code, bytes((value,)), produced)
+            self._emit(produced, output)
+            if done:
+                self._end_dcs(output)
+        elif self._state == "private":
             self._discard(value, output)
         elif self._state == "osc52":
             self._discard_osc52(value, output)
@@ -1654,6 +1785,10 @@ class OutputFilter:
                 self._zeros = 0
                 self._sig.clear()
                 self._header_dirty = False
+            elif value == ord("P"):
+                self._dcs = _DcsString(canonical=True, sixel=False, bel_ends=True)
+                self._held.clear()
+                self._state = "dcs"
             else:
                 self._emit(self._held, output)
                 self._held.clear()
@@ -1688,6 +1823,11 @@ class OutputFilter:
                 self._zeros = 0
                 self._sig.clear()
                 self._header_dirty = False
+            elif value == _C1_DCS:
+                self._held.clear()
+                self._state = "text"
+                self._c1_header_open = False
+                self._emit(_C1_REPLACEMENT, output)
             else:
                 self._emit(self._held, output)
                 self._held.clear()
@@ -1713,6 +1853,9 @@ class OutputFilter:
             else:
                 self._c1_header_open = False
                 self._emit(bytes((value,)), output)
+        elif value == _C1_DCS and not self._is_valid_utf8_continuation(value):
+            self._c1_header_open = False
+            self._emit(_C1_REPLACEMENT, output)
         else:
             self._c1_header_open = False
             self._emit(bytes((value,)), output)
@@ -1742,7 +1885,12 @@ class OutputFilter:
         output = bytearray()
         try:
             total_digits = self._zeros + len(self._sig)
-            if self._state == "private" or (
+            if self._state == "dcs":
+                produced = bytearray()
+                self._dcs.close(produced)
+                self._emit(produced, output)
+                self._end_dcs(output)
+            elif self._state == "private" or (
                 self._state == "header"
                 and self._sig == b"72"
                 and total_digits <= _OSC_SELECTOR_DIGITS
@@ -1752,7 +1900,7 @@ class OutputFilter:
                 self._state in ("header", "c1_header")
                 and self._sig in _CLIPBOARD_SELECTORS
             ):
-                self._emit_osc52_guard(output)
+                self._emit_guard(output)
             elif self._state in ("header", "c1_header"):
                 self._emit(self._flush_header_bytes(), output)
             else:
