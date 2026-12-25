@@ -5452,15 +5452,19 @@ direct Konsole, Yakuake, or Windows Terminal on WSL 2 with mouse
 reporting enabled.  Kitty is not supported by this experiment: its
 optional terminal remote control can inject raw input.  The host must
 have trusted ‘/usr/bin/xdg-open’ and ‘/usr/bin/xdg-mime’, a desktop
-session (WSLg on Windows), and a private ‘XDG_RUNTIME_DIR’.  Incomplete
-mount inspection disables host opening.  The check covers the current
-local Podman store and registered projects; it is not a census of other
-engines or atomic with container starts.  If a stopped container
-references a missing mount source, oc-box checks the path and its
-nearest existing parent for overlap.  Missing active sources, dangling
-links, and inaccessible sources still block host opening.  Do not mount
-workspace data onto the host runtime or staging directory; this check
-does not prove isolation for arbitrary host bind layouts.
+session (WSLg on Windows), and a private ‘XDG_RUNTIME_DIR’.  Without a
+desktop environment, as on WSL 2, ‘xdg-mime’ also needs ‘file’ or
+‘mimetype’, and ‘xdg-open’ may return only when the viewer closes.
+oc-box then leaves the viewer open, and Studio says the file was sent
+but has not been confirmed.  Incomplete mount inspection disables host
+opening.  The check covers the current local Podman store and registered
+projects; it is not a census of other engines or atomic with container
+starts.  If a stopped container references a missing mount source,
+oc-box checks the path and its nearest existing parent for overlap.
+Missing active sources, dangling links, and inaccessible sources still
+block host opening.  Do not mount workspace data onto the host runtime
+or staging directory; this check does not prove isolation for arbitrary
+host bind layouts.
 
 The host relay grants at most one bounded transfer per matched modified
 click.  OpenCode chooses the link target; opt in only for a workspace
@@ -7962,19 +7966,19 @@ Node: Synopsis930
 Node: Description7161
 Node: Commands13338
 Node: Options253098
-Node: Lifecycle and persistence355731
-Node: Distribution images358385
-Node: Sessions and recovery364044
-Node: Devices and host permissions371014
-Node: Resource reports373371
-Node: Configuration and environment375733
-Node: Files394576
-Node: Exit status405574
-Node: Examples406982
-Node: Troubleshooting409150
-Node: Installation and manuals421905
-Node: Authors and license432696
-Node: See also433303
+Node: Lifecycle and persistence355988
+Node: Distribution images358642
+Node: Sessions and recovery364301
+Node: Devices and host permissions371271
+Node: Resource reports373628
+Node: Configuration and environment375990
+Node: Files394833
+Node: Exit status405831
+Node: Examples407239
+Node: Troubleshooting409407
+Node: Installation and manuals422162
+Node: Authors and license432953
+Node: See also433560
 
 End Tag Table
 

@@ -799,7 +799,15 @@ def _dispatch_host_open(
             raise file_preview_host.PreviewError(
                 "Host mounts are unverified.", reason="mount-recheck-unverified"
             )
-        file_preview_host.open_artifact(host_kind, raw_bytes, host_mounts=mounts)
+        confirmed = file_preview_host.open_artifact(
+            host_kind, raw_bytes, host_mounts=mounts
+        )
+        if confirmed is False:
+            return {
+                "ok": True,
+                "message": f"Sent {basename} to your desktop, which has not "
+                "reported back. Check that it opened.",
+            }
         return {"ok": True, "message": f"Opened {basename} on host."}
     except file_preview_host.PreviewError as err:
         reason = file_preview_host.safe_open_failure(err)

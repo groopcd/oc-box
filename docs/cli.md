@@ -4947,7 +4947,10 @@ reporting enabled.
 Kitty is not supported by this experiment: its optional terminal remote control
 can inject raw input. The host must have trusted `/usr/bin/xdg-open` and
 `/usr/bin/xdg-mime`, a desktop session (WSLg on Windows), and a private
-`XDG_RUNTIME_DIR`. Incomplete mount inspection
+`XDG_RUNTIME_DIR`. Without a desktop environment, as on WSL 2, `xdg-mime` also
+needs `file` or `mimetype`, and `xdg-open` may return only when the viewer
+closes. oc-box then leaves the viewer open, and Studio says the file was sent
+but has not been confirmed. Incomplete mount inspection
 disables host opening. The check covers the current local Podman store and
 registered projects; it is not a census of other engines or atomic with
 container starts. If a stopped container references a missing mount source,
