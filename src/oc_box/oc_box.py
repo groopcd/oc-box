@@ -6072,6 +6072,14 @@ def _namespaced_archive_id(namespace, ident, prefix):
     return prefix + "_" + namespace + "_" + ident.split("_", 1)[-1]
 
 
+def _transcript_archive_id(namespace, ident, prefix):
+    # Only the native "prefix_suffix" form maps one-to-one: with any other, two
+    # IDs could share a suffix and one transcript would extend or replace another.
+    if not ident.startswith(prefix + "_"):
+        raise BoxError("Unsupported ID in the container session export.")
+    return _namespaced_archive_id(namespace, ident, prefix)
+
+
 def _archive_namespace(workspace_id):
     return hashlib.sha256(workspace_id.encode()).hexdigest()[:12]
 
@@ -6095,7 +6103,7 @@ def archive_session(export, data, *, copy_payload=True):
         return opencode_compat.native_archive(
             export,
             data,
-            lambda ident, prefix: _namespaced_archive_id(namespace, ident, prefix),
+            lambda ident, prefix: _transcript_archive_id(namespace, ident, prefix),
             copy_payload=copy_payload,
         )
     # Only schema identity fields are changed; conversation/tool text is intact.
@@ -6103,18 +6111,18 @@ def archive_session(export, data, *, copy_payload=True):
     namespace = _archive_namespace(data["id"])
     mapping = {}
     info = result["info"]
-    mapping[info["id"]] = _namespaced_archive_id(namespace, info["id"], "ses")
+    mapping[info["id"]] = _transcript_archive_id(namespace, info["id"], "ses")
     for message in result["messages"]:
         ident = message["info"]["id"]
         if not isinstance(ident, str) or not re.fullmatch(r"msg[A-Za-z0-9_-]+", ident):
             raise BoxError("Invalid exported message ID")
-        mapping[ident] = _namespaced_archive_id(namespace, ident, "msg")
+        mapping[ident] = _transcript_archive_id(namespace, ident, "msg")
         for part in message["parts"]:
             if not isinstance(part.get("id"), str) or not re.fullmatch(
                 r"prt[A-Za-z0-9_-]+", part["id"]
             ):
                 raise BoxError("Invalid exported part ID")
-            mapping[part["id"]] = _namespaced_archive_id(namespace, part["id"], "prt")
+            mapping[part["id"]] = _transcript_archive_id(namespace, part["id"], "prt")
 
     def remap(value):
         if isinstance(value, list):
