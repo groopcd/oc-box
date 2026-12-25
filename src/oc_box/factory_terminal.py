@@ -18,7 +18,7 @@ if __package__:
         factory_service,
         workspace_service,
     )
-    from .terminal_ui import FACTORY_PAGE_DOWN, FACTORY_PAGE_UP
+    from .terminal_ui import FACTORY_PAGE_DOWN, FACTORY_PAGE_UP, HostRequests
 else:
     import factory_client
     import factory_edit
@@ -27,7 +27,7 @@ else:
     import factory_orch_daemon
     import factory_service
     import workspace_service
-    from terminal_ui import FACTORY_PAGE_DOWN, FACTORY_PAGE_UP
+    from terminal_ui import FACTORY_PAGE_DOWN, FACTORY_PAGE_UP, HostRequests
 
 
 _RUN_STATES = factory_mcp.RUN_STATES | {
@@ -57,6 +57,10 @@ class OwnerMenu:
         # The channel to the screens inside OpenCode starts from its own thread.
         self._starting = threading.Lock()
         self._closed = False
+        # The channel's apply is confirmed on this window's terminal, which the
+        # relay hands over through this.
+        self.requests = HostRequests()
+        self._consent = None
 
     def start(self):
         """Check the owner; nothing runs until the menu needs it."""
@@ -80,6 +84,67 @@ class OwnerMenu:
             ):
                 factory_orch_daemon.ensure(self.box, self.path, self.data)
                 self._started = True
+
+    def confirm_apply(self, run_id, head, generation):
+        """The channel's ``apply``, from its thread: True once this window's user
+        applied on the host's own screen, else why not, as a code."""
+        if __package__:
+            from . import factory_terminal_orch
+        else:
+            import factory_terminal_orch
+        if self._consent is None:
+            self._consent = factory_terminal_orch.Consent()
+        if blocked := self._consent.blocked():
+            return blocked
+        # Read before the terminal is taken: nothing is drawn for a request that
+        # no longer holds.
+        try:
+            reply = factory_client.orch(
+                self.data["id"],
+                "orch_run",
+                {"run_id": run_id},
+                state_root=self.box.state_root(),
+            )
+        except factory_client.FactoryError as error:
+            return error.code
+        if problem := factory_terminal_orch.apply_problem(reply, head, generation):
+            return problem
+        shown = []
+
+        def screen(terminal, *, deadline, cancelled):
+            shown.append(True)
+
+            def leaving():
+                return self._closed or self.owner.closing
+
+            def ended():
+                return cancelled() or leaving() or monotonic() >= deadline
+
+            show, ask, size, clear = _host_io(terminal, ended, deadline)
+            outcome = factory_terminal_orch.confirm(
+                self.box,
+                self.path,
+                self.data,
+                run_id,
+                head,
+                generation,
+                show=show,
+                ask=ask,
+                size=size,
+                clear=clear,
+                checked=lambda: not ended() and self.owner.factory_menu_ready(),
+            )
+            if leaving():  # the user may still be typing
+                getattr(terminal, "abandon", lambda reason: None)("stopping")
+            return outcome
+
+        outcome = self.requests.show(screen)
+        if not shown:
+            return "confirm-unavailable"
+        if outcome is None:  # shown, and not gone through with
+            self._consent.refused()
+            return "declined"
+        return outcome
 
     def open(self, session, terminal, *, deadline, cancelled):
         # Opening the menu starts nothing; choosing something in it may.
@@ -167,24 +232,8 @@ class OwnerMenu:
             )
 
 
-def open_menu(
-    box, path, data, owner, session, terminal, *, deadline, cancelled, start=None
-):
-    """Treat a native menu request as advisory; admit work only from host input.
-
-    ``start`` starts the coordinator when a choice here needs it.
-    """
-    workspace_id = data["id"]
-    state_root = box.state_root()
-
-    def ended():
-        return cancelled() or owner.closing or monotonic() >= deadline
-
-    def abandon(reason):
-        # The user may still be typing: the terminal says why and waits.
-        note = getattr(terminal, "abandon", None)
-        if note is not None:
-            note(reason)
+def _host_io(terminal, ended, deadline):
+    """``(show, ask, size, clear)`` on the host terminal until ``ended()``."""
 
     def show(text):
         if ended():
@@ -222,6 +271,30 @@ def open_menu(
         if reply is None or ended():
             return None
         return reply.decode("utf-8").strip()
+
+    return show, ask, size, clear
+
+
+def open_menu(
+    box, path, data, owner, session, terminal, *, deadline, cancelled, start=None
+):
+    """Treat a native menu request as advisory; admit work only from host input.
+
+    ``start`` starts the coordinator when a choice here needs it.
+    """
+    workspace_id = data["id"]
+    state_root = box.state_root()
+
+    def ended():
+        return cancelled() or owner.closing or monotonic() >= deadline
+
+    def abandon(reason):
+        # The user may still be typing: the terminal says why and waits.
+        note = getattr(terminal, "abandon", None)
+        if note is not None:
+            note(reason)
+
+    show, ask, size, clear = _host_io(terminal, ended, deadline)
 
     def leave(message):
         show(f"\n{message}\n")

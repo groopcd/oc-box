@@ -121,6 +121,16 @@ sys.exit(1)
 """
 
 
+# Goals whose second reviewer asks for a change: (path, line, what).
+OBJECTIONS = {
+    READY: (
+        "bin/publish.sh",
+        4,
+        "The script uploads without asking.\nAdd a --confirm flag.",
+    )
+}
+
+
 def _goal(prompt):
     return next((goal for goal in TITLES if goal in prompt), None)
 
@@ -223,22 +233,14 @@ class Model(BaseHTTPRequestHandler):
         }
 
     def review(self, prompt, goal, model):
-        objects = goal == READY and model != "m"  # the second reviewer
+        finding = OBJECTIONS.get(goal) if model != "m" else None  # second reviewer
         review = {
             "change_set": re.search(r"CS-[A-Z2-7]{8}", prompt)[0],
-            "decision": "changes-requested" if objects else "approve",
-            "findings": [
-                {
-                    "path": "bin/publish.sh",
-                    "line": 4,
-                    "text": "The script uploads without asking.\nAdd a --confirm flag.",
-                }
-            ]
-            if objects
+            "decision": "changes-requested" if finding else "approve",
+            "findings": [dict(zip(("path", "line", "text"), finding))]
+            if finding
             else [],
-            "notes": "The publish script needs a guard."
-            if objects
-            else "Small and tested.",
+            "notes": "It needs a change." if finding else "Small and tested.",
         }
         return f"```json\n{json.dumps(review)}\n```"
 
@@ -325,7 +327,7 @@ class Terminal:
             struct.pack("HHHH", self.rows, self.columns, 0, 0),
         )
         self.process = subprocess.Popen(
-            [opencode, "--standalone"],
+            self.command(opencode),
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -335,6 +337,9 @@ class Terminal:
             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
         )
         os.close(slave)
+
+    def command(self, opencode):
+        return [opencode, "--standalone"]
 
     def quiet_pressure(self, addon):
         """No resource warning from this machine's load in the middle of a check."""

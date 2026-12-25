@@ -8,7 +8,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import {
-  AGENT_OPTIONS, allows, answers, answersFor, APPROVAL_OPTIONS, approvable, ARM_MS, binding, builders,
+  AGENT_OPTIONS, allows, answers, answersFor, appliable, APPLY_TIMEOUT, applyRun, APPROVAL_OPTIONS,
+  approvable, ARM_MS, binding, builders, NOT_SHOWN, refusedText,
   capable, channelName, checksWithOutput, clampTop, clearText, confirmOptions, cover, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, DWELL_MS,
   ensureFactory, gate, HIDDEN_NOTICE, HIDDEN_PATTERNS_NOTICE, joinPages, modelList, normalize,
@@ -225,10 +226,25 @@ test("rule 5: lists start on the harmless entry, and there is no confirm dialog"
   assert.doesNotMatch(source("factory_tui.tsx"), /dialog\.confirm/)
 })
 
-test("rule 5: apply and recover are not on these screens", () => {
+test("rule 5: the screens never apply or recover; they ask the host to confirm", async () => {
   for (const name of ["factory_tui.tsx", "factory_tui_rules.mjs"]) {
-    assert.doesNotMatch(source(name), /"(orch_apply|orch_recover|orch_shutdown|apply)"/, name)
+    assert.doesNotMatch(source(name), /"(orch_apply|orch_recover|orch_shutdown)"|ack_flags|ack_findings/, name)
   }
+  const sent = []
+  const ask = async (action, payload, options) => {
+    sent.push({ action, payload, ...options })
+    return { ok: true, data: { ok: true } }
+  }
+  await applyRun(ask, run, "g1")
+  assert.deepEqual(sent, [{ action: "apply", payload: { run_id: run.id, head: run.result.head },
+    generation: "g1", timeout: APPLY_TIMEOUT }])
+  const allowed = { ...run, result: { ...run.result, apply: { allowed: true, needs: ["flags"], blockers: [] } } }
+  assert.ok(appliable(allowed))
+  for (const no of [run, { ...allowed, state: "applying" }, { ...allowed, recoverable: true },
+    { ...allowed, result: null }]) {
+    assert.ok(!appliable(no))
+  }
+  for (const code of NOT_SHOWN) assert.doesNotMatch(refusedText(code), /Factory refused that/, code)
 })
 
 // ---- rule 6: chrome is one row --------------------------------------------------

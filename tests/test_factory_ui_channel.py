@@ -309,6 +309,14 @@ class ApplyTests(_GatewayCase):
         self.assertEqual(reply, {"v": 1, "id": 1, "ok": False, "error": "unverified"})
         self.assertEqual(self.calls, [])  # the gateway itself never applies
 
+    def test_why_the_window_did_not_apply_is_passed_on(self):
+        confirm = Mock()
+        for code in gateway_module.APPLY_REFUSALS:
+            self.gateway = self.make(confirm_apply=confirm)
+            confirm.return_value = code
+            with self.subTest(code=code):
+                self.refused(self.request(), code)
+
     def test_the_container_cannot_acknowledge_or_name_anything_else(self):
         confirm = Mock(return_value=True)
         self.gateway = self.make(confirm_apply=confirm)
@@ -819,7 +827,7 @@ class RealOwnerTests(unittest.TestCase):
                 root / "workspace.json",
                 data,
                 owner,
-                SimpleNamespace(_ensure=start),
+                SimpleNamespace(_ensure=start, confirm_apply=Mock()),
             )
             self.addCleanup(channel.close)
             path = root / "ui" / f"{channel.name}.sock"
@@ -891,7 +899,7 @@ class OwnerHookTests(unittest.TestCase):
     def setUp(self):
         self.data = {"id": WORKSPACE, "container": "synthetic", "home": "/home/x"}
         self.owner = SimpleNamespace(connection={}, factory_menu_ready=lambda: True)
-        self.menu = SimpleNamespace(_ensure=Mock())
+        self.menu = SimpleNamespace(_ensure=Mock(), confirm_apply=Mock())
 
     def open(self, **environment):
         output = io.StringIO()

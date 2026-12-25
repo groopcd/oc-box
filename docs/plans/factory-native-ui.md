@@ -2,11 +2,12 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 24 December 2026: phase 1 (design and prototype), phase 2 (host channel,
-**passed on a real host**), phase 3 (read screens) and phase 4 (actions from the
-screens) are done. The branch has `devel` `33739d0` merged. Nothing here is
-released. The channel is off by default; with it on, `/factory` shows the
-screens, and apply and recover are still made in the line menu.
+Status, 25 December 2026: phases 1 (design and prototype), 2 (host channel,
+**passed on a real host**), 3 (read screens, **passed on a real host**), 4
+(actions from the screens) and 5 (apply through the host's confirmation) are
+done. The branch has `devel` `33739d0` merged. Nothing here is released. The
+channel is off by default; with it on, `/factory` shows the screens, and only
+recover is still made in the line menu alone.
 
 ## Decided
 
@@ -62,14 +63,14 @@ even loaded.
 | --- | --- |
 | Runs, grouped as in the menu | `↑↓`, `enter`; `n` new goal, `o` models, `c` clear finished runs, `s` start Factory |
 | New goal: several lines of text | `ctrl+s`, then model and variant for planner, builders and reviewers, agents at once, plan first or start at once, permissions |
-| Run: stages, agents, waiting questions, result summary | Read: `p` `r` `d` `w` `t` `o` `n`. Change: `z` pause or resume, `g` message an agent, `s` stop an agent or the run, `x` discard, `X` remove |
+| Run: stages, agents, waiting questions, result summary | Read: `p` `r` `d` `w` `t` `o` `n`. Change: `z` pause or resume, `g` message an agent, `s` stop an agent or the run, `y` apply (asks the host), `x` discard, `X` remove |
 | Reader for any of those, loaded page by page | `↑↓`, `space`, `b`, `home`, `end`; `r` reads it anew after it changed |
 | Reader of a plan that waits | `a` approve |
 | Reader of one question | `o` allow once, `R` allow for this run, `d` deny, with an optional reply |
 | Reader of the start and clear screens | `s` start, `c` remove the listed runs |
 
 `m` opens the line menu from any of them except the goal text; `esc` goes back.
-Apply and recover are only in the menu until phase 5.
+Recover is only in the menu.
 
 Each change is sent once, with the generation of what was read, and is never
 resent: without a reply the screen says that it is not confirmed. A change that
@@ -106,13 +107,13 @@ popup is found by asking the renderer what is on top at each cell of the text
 (`context.renderer.hitTest`); where OpenCode has no such call, the screens are
 not offered. The host's line menu is drawn over the terminal where the plugin
 cannot see it: `m` counts as covering until the next key reaches the screen, and
-that key approves nothing. Not seen: anything drawn outside OpenCode's renderer,
-such as a terminal multiplexer's popup. **Phase 5's confirmation must be marked
-as covering in the same way** when the screens ask for it.
+that key approves nothing. The host's apply confirmation counts as covering
+the same way. Not seen: anything drawn outside OpenCode's renderer, such as a
+terminal multiplexer's popup.
 
 Tests: `tests/opencode_factory_screens.test.mjs` names the rule in each test;
 `tests/smoke_factory_actions.py` tries them in a real TUI. Rule 5's typed `yes`
-belongs to apply, which these screens do not have (a test asserts it).
+and code belong to apply, which only the host's screen does.
 
 ## The channel
 
@@ -214,8 +215,8 @@ does not exist, and reaching it through `/proc/1/root` is refused.
 - **Remove finished runs from the list, hiding what it did there**, including a
   run it started itself. An `orch_clear` that removes nothing can have the host
   start a tidying engine only once per coordinator.
-- Ask the host to show its apply confirmation at a moment you did not choose.
-  It cannot confirm it.
+- Ask the host to show its apply confirmation within 10 s of a key you pressed,
+  at most three times per window if you turn it down. It cannot confirm it.
 - Disable the channel for this window, or **lie to you**: change the plugin's
   files, replace the socket (show a harmless diff and send approval for another
   plan), or draw over the screen.
@@ -249,26 +250,39 @@ Neither is changed here; both are in `v2.1.428.dev0`.
 | Coordinator checks: revision, head, generation, hidden requests, run limits, time and budgets | The plugin's arming delay, read tracking and typed `yes` |
 | Host-side confirmation of apply | `source` field, hidden or greyed actions |
 
-### Host-side confirmation of apply (phase 5)
+### Host-side confirmation of apply
 
-The channel's `apply` request calls the window's confirmation inside the host
-process; no terminal frame is involved. The host pauses the terminal relay,
-discards typed-ahead input and shows **its own** data from the coordinator:
+The channel's `apply` request names a run and its result head, nothing else.
+The window (`OwnerMenu.confirm_apply`) first reads the run: for another head,
+another coordinator generation, a run that cannot be applied, or a view cut to
+fit a reply (objections may be missing), nothing is drawn. Otherwise the request
+waits for the relay (`terminal_ui.HostRequests`), which takes it only where
+`/factory` could open a menu: within 10 s of a key or click, with the output
+safe to draw over, and after the menu cooldown; untaken for 5 s it is dropped.
+No terminal frame is involved. The relay pauses the app, discards typed-ahead
+input and runs the confirmation, which shows **the coordinator's** data:
 
-- the result summary, page by page, as the line menu does today;
-- the diffs of the flagged files, and a plain statement for any that the diff
-  cannot show (`not-shown`);
-- the reviewers' objections, and flags and objections acknowledged separately;
+- the result summary, page by page, as the line menu does;
+- the changes to the flagged files, cut from the diff, with a plain statement
+  for any the diff cannot show (`not-shown`). Where a flagged file cannot be
+  picked out (past 100, flags are summed up by folder), the whole diff;
+- flags acknowledged, then the reviewers' objections and their acknowledgement;
 - a random `APPLY xxxxxx` code to type. Only then does the host send
   `orch_apply`, for exactly the head it showed.
 
-A container process cannot write to the screen or be forwarded anything during
-that time, and cannot know the code. Because it can ask again and again, the
-confirmation must allow one request at a time, pause 30 s after a refusal and
-turn itself off for the window after three.
+The paging and apply steps are the line menu's, moved into a base class both
+use. A container process cannot write to the terminal or be forwarded anything
+meanwhile, and cannot know the code. It can ask again and again, so: one
+confirmation at a time, none for 30 s after one that was not gone through with,
+and none in that window after three. The reply tells the screens why
+(`declined`, `confirm-paused`, `confirm-off`, …); the line menu and the CLI
+still apply.
 
 A container process can draw a look-alike of this screen. Typing into a fake
 authorises nothing on the host, but it can still mislead you.
+
+`tests/test_factory_confirm.py` runs it through the real relay on a real
+terminal: typed-ahead, pasted, forged and repeated requests apply nothing.
 
 ## Build plan
 
@@ -279,7 +293,7 @@ Effort is size of new code.
 | 2 Channel (**done**) | A request reaches the coordinator and returns | `factory_ui_gateway.py`, `factory_ui_channel.py`, `factory_ui_relay.py`; hooks in `workspace_service.py`, `oc_box.py` | M | Hostile-input tests; live round trip; a real oc-box workspace on a host |
 | 3 Read screens (**done**) | Run list, run, transcript, plan, diff, models on real data | new `factory_tui.tsx`, `factory_tui_rules.mjs`; `ui_state.py` packaging, `ui_state_tui.js` | M, ~700 | Node tests; captures on 2.6.6 and 2.6.7 |
 | 4 Actions (**done**) | New goal with a model **per role**, agent count, plan-first or start at once; approve, answer, message, stop, pause, discard, delete and clear finished | as above | M, ~450 | Every screen rule has a test; a full run driven from the TUI with fake models |
-| 5 Apply | Host confirmation (decision 2) | new host module from the line menu's paging and apply code; hook in `terminal_ui.py` | S–M, ~250 | PTY tests: typed-ahead, pasted, forged and repeated requests apply nothing |
+| 5 Apply (**done**) | Host confirmation (decision 2) | new host module from the line menu's paging and apply code; hook in `terminal_ui.py` | S–M, ~250 | PTY tests: typed-ahead, pasted, forged and repeated requests apply nothing |
 | 6 Release and removal | Audit, host checks, docs, channel on by default, line menu removed | `docs/cli.md`, invariants, tests | M | Security audit; rootless Podman acceptance in a VM; you decide to merge |
 
 ### Risks
@@ -303,6 +317,7 @@ it would live once the menu is gone:
 | `[w]` **Legacy Python implementation** (start) | `oc-box tui`, `oc-box factory implement`, browser dashboard |
 | Legacy view run, cancel, pause and resume the queue | `oc-box tui`, `oc-box factory status`, `cancel`, `pause`, `resume` |
 | Recover an unfinished apply | `oc-box factory recover`, `oc-box tui` (`R`), browser. The channel leaves `orch_recover` out; it could join the host confirmation screen |
+| Apply when the channel's confirmation is off after three refusals | `oc-box factory apply`, `oc-box tui`, browser |
 | List saved runs without starting the coordinator | `oc-box tui`; the screens say Factory is not running and list them once `s` or `n` started it |
 | Per-role models, agent count, start without plan approval | On the screens |
 | Answers and approvals only from your keyboard | Gone for plans and answers (decision 1) |
@@ -394,6 +409,7 @@ uv run --no-project --with pyte --with pillow python3 -B \
 The two `smoke_factory_*.py` scripts run inside a workspace container: real
 coordinator, engine, sandboxed agents, gateway and relay, a fake model, and a
 stock TUI whose OpenCode `--opencode` selects. The first reads prepared runs; the
-second drives whole runs with keys only. The PNG captures need DejaVu Sans Mono.
+second runs the TUI inside the host's terminal relay and drives whole runs,
+including apply, with keys only. The PNG captures need DejaVu Sans Mono.
 `OPENCODE_BIN` selects another OpenCode for the prototype. OpenCode always gets
 a private HOME and XDG folders and `--standalone`.

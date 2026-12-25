@@ -4,8 +4,10 @@
 uv run --no-project --with pyte --with pillow python3 -B \\
     tests/smoke_factory_actions.py [--opencode PATH] [--captures DIR] [--keep]
 
-The same stand-ins and the same place as ``smoke_factory_screens.py``. Everything
-is done with keys in a stock TUI: two goals are started, one plan approved,
+The same stand-ins and the same place as ``smoke_factory_screens.py``, but the
+TUI runs inside the host's real terminal relay with the line menu, the channel
+and the apply confirmation, as a workspace window does. Everything is done with
+keys in a stock TUI: two goals are started, one plan approved,
 questions answered, an agent messaged and stopped, a run paused, stopped,
 discarded, removed and cleared, at 80x24 and 160x50. Along the way each screen
 rule is tried: keys pressed early, after a jump, pasted, after a resize, under a
@@ -16,6 +18,7 @@ command line.
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -25,6 +28,7 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -35,9 +39,12 @@ from oc_box import (  # noqa: E402
     factory_client,
     factory_orch_daemon,
     factory_orch_host,
+    factory_terminal,
+    factory_terminal_orch,
     factory_ui_channel,
     factory_ui_gateway,
     factory_ui_relay,
+    terminal_ui,
 )
 
 real = screens.real
@@ -57,6 +64,9 @@ CHECKS = {
     GREET: [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}],
     WAIT: [],
 }
+WORKFLOW = "name: greet\non: [push]\njobs: {}\n"
+# A flagged script too long for one screen.
+SCRIPT = "#!/bin/sh\n" + "".join(f"echo step {n}\n" for n in range(1, 61))
 HELLO = 'def hello():\n    return "Hello!"\n'
 HELLO_TEST = """import unittest
 
@@ -82,6 +92,8 @@ def script(goal, task):
             shell("mkdir -p docs/more"),  # "for this run" covers it
             shell(TOO_LONG),
             write("hello.py", HELLO),
+            write(".github/workflows/greet.yml", WORKFLOW),  # flagged files
+            write("scripts/greet.sh", SCRIPT),
         ]
     return [shell(FETCH), shell("sleep 3"), write("test_hello.py", HELLO_TEST)]
 
@@ -90,8 +102,112 @@ screens.TITLES.update(TITLES)
 screens.TASKS.update(TASKS)
 screens.CHECKS.update(CHECKS)
 screens._script = script
+screens.OBJECTIONS[GREET] = ("hello.py", 2, "Greet by name too.")
 
 PASTE = "\x1b[200~{}\x1b[201~"
+PAUSE = 6  # seconds the window waits after a refusal, shortened for the smoke
+# What the host's confirmation asks, as it arrives at the terminal.
+READ = rb"\[Enter\] Read the results  \[q\] Stop: "
+MORE = rb"\[Enter\] More \(\d+ lines\)  \[q\] Stop: "
+FLAGS = rb"confirm you checked the flagged files: "
+FINDINGS = rb"apply despite the reviewers' objections: "
+CODE = rb"Type (APPLY [0-9a-f]{6}) to apply: "
+CONFIRMING = b"Apply to your checkout:"
+
+
+def daemon_command(config_path):
+    return lambda workspace_id: [
+        sys.executable,
+        "-B",
+        os.path.abspath(__file__),
+        "--serve",
+        config_path,
+    ]
+
+
+def window(config_path, opencode):
+    """One workspace window as the launcher builds it: the relay around OpenCode,
+    the line menu, the channel and the confirmation."""
+    config = json.loads(Path(config_path).read_text())
+    factory_orch_daemon.command = daemon_command(config_path)
+    factory_orch_host.WorkspaceHost = lambda box, path, data: real.Host(config)
+    factory_terminal_orch.APPLY_PAUSE_SECONDS = PAUSE
+    box = real.Box(config)
+    registration, data = box.find_workspace()
+    owner = SimpleNamespace(closing=False, factory_menu_ready=lambda: True)
+    menu = factory_terminal.OwnerMenu(box, registration, data, owner)
+    gateway = factory_ui_gateway.Gateway(
+        real.WORKSPACE,
+        state_root=box.state_root(),
+        ready=owner.factory_menu_ready,
+        start=menu._ensure,
+        confirm_apply=menu.confirm_apply,
+    )
+    script_text = Path(factory_ui_relay.__file__).read_text("utf-8")
+    channel = factory_ui_channel.Channel(
+        [sys.executable, "-I", "-S", "-B", "-c", script_text],
+        gateway,
+        os.environ["OC_BOX_FACTORY_UI"],
+    )
+
+    def open_menu(session, terminal, *, deadline, cancelled):
+        show, ask, size, clear = factory_terminal._host_io(
+            terminal, cancelled, deadline
+        )
+        factory_terminal_orch.menu(
+            box,
+            registration,
+            data,
+            show=show,
+            ask=ask,
+            checked=lambda: True,
+            pick_models=factory_terminal._pick_models,
+            size=size,
+            clear=clear,
+        )
+
+    try:
+        return terminal_ui.run_tui(
+            [opencode, "--standalone"],
+            env=dict(os.environ),
+            cwd=config["project"],
+            show_loading=False,
+            factory_open=open_menu,
+            factory_requests=menu.requests,
+        )
+    finally:
+        channel.close()
+
+
+class Window(screens.Terminal):
+    """The terminal of such a window."""
+
+    def __init__(self, config_path, *arguments):
+        self.config_path = config_path
+        super().__init__(*arguments)
+
+    def command(self, opencode):
+        return [
+            sys.executable,
+            "-B",
+            os.path.abspath(__file__),
+            "--window",
+            self.config_path,
+            opencode,
+        ]
+
+    def menus(self):
+        """How often the host drew its line menu."""
+        return self.raw.count(b"goals and agents")
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.terminate()  # the relay ends OpenCode with itself
+            try:
+                self.process.wait(10)
+            except subprocess.TimeoutExpired:
+                pass
+        super().close()
 
 
 class Screens:
@@ -99,6 +215,59 @@ class Screens:
 
     def __init__(self, term, size, box):
         self.term, self.size, self.box = term, size, box
+        self.mark = 0  # how far the host's prompts have been answered
+
+    def host(self, *patterns, seconds=90):
+        """Wait for the next of the host's prompts; returns its match."""
+        deadline = time.monotonic() + seconds
+        while True:
+            matches = [
+                match
+                for pattern in patterns
+                if (match := re.compile(pattern).search(self.term.raw, self.mark))
+            ]
+            if matches:
+                match = min(matches, key=lambda item: item.start())
+                self.mark = match.end()
+                self.term.pump(0.4)
+                return match
+            if time.monotonic() > deadline:
+                raise AssertionError(f"no {patterns}:\n{self.term.text()}")
+            self.term.pump(0.2)
+
+    def ask_to_apply(self):
+        self.mark = len(self.term.raw)
+        self.press("y", settle=0.3)
+        self.host(READ)
+
+    def read_confirmation(self, capture=False):
+        """Page through the confirmation and acknowledge; returns the code."""
+        taken, pages = set(), 0
+
+        asked = self.mark
+
+        def take(name):
+            if capture and name not in taken:
+                taken.add(name)
+                self.term.capture(name)
+
+        while True:
+            match = self.host(MORE, FLAGS, FINDINGS, CODE)
+            take("31-confirm-summary")
+            if match.re.pattern == MORE:
+                pages += 1
+                if b"Their changes follow." in self.term.raw[asked:]:
+                    take("32-confirm-flagged-changes")
+                self.press("enter", settle=0.3)
+            elif match.re.pattern == FLAGS:
+                take("32-confirm-flagged-changes-end")
+                self.press("yes", "enter", settle=0.3)
+            elif match.re.pattern == FINDINGS:
+                take("33-confirm-objections")
+                self.press("yes", "enter", settle=0.3)
+            else:
+                take("34-confirm-code")
+                return match.group(1).decode(), pages
 
     def check(self, label, condition, detail=""):
         check(f"{self.size}: {label}", condition, detail or self.term.text())
@@ -188,14 +357,14 @@ class Screens:
     def new_goal(self, lines, reviewer, start_right_away=False, first=True):
         self.press("n", settle=1)
         self.wait("ctrl+s choose models", 90)
-        frames = len(self.term.frames())
+        menus = self.term.menus()
         self.press(PASTE.format(lines[0]), settle=0.5)
         self.press("enter", settle=0.3)
         self.press(lines[1], settle=0.5)
         self.term.capture("02-goal")
         self.check(
             "the goal takes several lines and pasted text",
-            all(self.has(line) for line in lines) and len(self.term.frames()) == frames,
+            all(self.has(line) for line in lines) and self.term.menus() == menus,
         )
         self.press("ctrl+s", settle=1)
         self.wait("Model for the planner", 90)
@@ -314,13 +483,13 @@ class Screens:
 
 
 def full_run(it, reviewer):
-    """A goal started, approved, answered and discarded, all from the screens."""
+    """A goal started, approved, answered and applied, all from the screens."""
     term = it.term
     term.start_session()
     term.factory()
     it.wait("Factory is not running here.")
     term.capture("01-not-running")
-    it.check("opening starts nothing", it.runs() is None and not term.frames())
+    it.check("opening starts nothing", it.runs() is None and not term.menus())
 
     it.new_goal((GREET, "Keep it tiny."), reviewer)
     term.capture("05-start")
@@ -414,16 +583,19 @@ def full_run(it, reviewer):
     it.to_last_row()
     it.wait("a approve and start the agents")
 
-    # The line menu is drawn over the screens by the host, unseen from here.
-    frames = len(term.frames())
+    # The line menu is drawn over the screens by the host, unseen from there.
     it.press("m", settle=1)
-    it.check(
-        "m asks for the menu and counts as covering",
-        len(term.frames()) == frames + 1 and it.has("The line menu was opened"),
-    )
+    it.wait("goals and agents", 30)
+    term.capture("11-line-menu-over-the-screens")
+    it.check("m draws the host's line menu", term.menus() == 1)
+    it.press("enter", settle=2)  # [Enter] Back
+    it.wait("The line menu was opened")
+    it.check("back on the screens, they count as covered", waiting())
     term.capture("11-behind-the-menu")
     it.press("a", settle=0.3)
     it.check("the first key back approves nothing", waiting())
+    it.press("home", settle=0.8)
+    it.to_last_row()
     it.wait("a approve and start the agents")
     it.press("a", settle=1)
     it.wait("Plan approved.")
@@ -487,36 +659,78 @@ def full_run(it, reviewer):
         run["notes"],
     )
 
-    # ---- the result -------------------------------------------------------------
+    # ---- the result, applied through the host's confirmation ---------------------
     it.wait("Ready to review.")
     term.capture("16-ready")
-    it.check("apply stays in the line menu", it.has("m menu (apply)"))
-    frames = len(term.frames())
-    it.press("m", settle=1)
-    it.check("m opens it", len(term.frames()) == frames + 1)
-    it.press("x", settle=1)
-    it.check("the first key back discards nothing", not it.has("Keep it"))
-    it.press("x", settle=1)
-    it.wait("Keep it")
-    term.capture("17-discard-list")
-    it.press("enter", settle=1)
-    it.check("Enter alone discards nothing", it.run(run_id)["state"] == "ready")
-    it.press("x", settle=1)
-    it.wait("Keep it")
-    it.press("disc", "enter", settle=1)
-    it.check("nor does typed text and Enter", it.run(run_id)["state"] == "ready")
-    it.press("x", settle=1)
-    it.wait("Keep it")
-    it.press("down", "enter", settle=1)
-    it.wait("Discarded. Your checkout is not changed.")
-    it.check("the run is discarded", it.run(run_id)["state"] == "discarded")
-    term.capture("18-discarded")
+    it.check("apply is offered on the screens", it.has("y apply"))
+    checkout = Path(it.box.config["project"])
+
+    def unapplied():
+        return (
+            it.run(run_id)["state"] == "ready" and not (checkout / "hello.py").exists()
+        )
+
+    it.ask_to_apply()
+    term.capture("30-confirm-start")
+    it.check(
+        "the host asks, names the run and says what applies",
+        it.has("Apply to your checkout:") and it.has("type the code"),
+    )
+    it.press("enter", settle=0.3)
+    code, pages = it.read_confirmation(capture=True)
+    shown = bytes(term.raw)
+    it.check(
+        "the whole of a long flagged change is paged through",
+        (pages >= 2 or term.rows >= 50) and b"+echo step 60" in shown,
+        (pages, term.text()),
+    )
+    it.check(
+        "the flagged file's changes and the objection were shown",
+        b"Their changes follow." in shown
+        and b"+name: greet" in shown.split(b"Their changes follow.")[1]
+        and b"Greet by name too." in shown,
+    )
+    it.check("nothing is applied before the code", unapplied())
+    it.press("APPLY 000000" if code != "APPLY 000000" else "no", "enter", settle=1)
+    it.wait("The code did not match.")
+    term.capture("35-wrong-code")
+    it.press("enter", settle=2)  # [Enter] Back
+    it.wait("Nothing was applied.")
+    it.check("a wrong code applies nothing", unapplied())
+
+    confirmations = term.raw.count(CONFIRMING)
+    it.press("y", settle=0.5)
+    it.check("the first key back asks for nothing", not it.has("Wait half a minute"))
+    it.press("y", settle=1)
+    it.wait("Wait half a minute")
+    term.capture("36-paused-after-a-refusal")
+    it.check(
+        "right after a refusal nothing is drawn",
+        term.raw.count(CONFIRMING) == confirmations and unapplied(),
+    )
+    term.pump(PAUSE)
+
+    it.ask_to_apply()
+    it.press("enter", settle=0.3)
+    code, _ = it.read_confirmation()
+    it.press(code, "enter", settle=2)
+    it.wait("Applied to your checkout as uncommitted changes.", 120)
+    term.capture("37-applied")
+    it.check("the run is applied", it.run(run_id)["state"] == "applied")
+    it.check(
+        "the files are in the checkout, uncommitted",
+        (checkout / "hello.py").read_text() == HELLO
+        and (checkout / ".github/workflows/greet.yml").read_text() == WORKFLOW
+        and (checkout / "scripts/greet.sh").read_text() == SCRIPT
+        and "hello.py" in real.git(checkout, "status", "--short"),
+    )
     screens.back_to_runs(term)
     return run_id
 
 
-def stop_and_tidy(it, reviewer, discarded):
-    """A second goal started right away, stopped, removed; the rest cleared."""
+def stop_and_tidy(it, reviewer, applied):
+    """A second goal started right away, stopped, discarded and removed; the
+    applied one is cleared."""
     term = it.term
     before = it.runs()
     it.new_goal((WAIT, "Nothing else."), reviewer, start_right_away=True, first=False)
@@ -555,8 +769,25 @@ def stop_and_tidy(it, reviewer, discarded):
     it.press("down", "enter", settle=1)
     it.wait("Stop requested.")
     it.check("the run is stopped", it.run(run_id)["state"] == "stopped")
-    it.wait("X remove")
+    it.wait("x discard")
     term.capture("20-stopped")
+
+    it.press("x", settle=1)
+    it.wait("Keep it")
+    term.capture("17-discard-list")
+    it.press("enter", settle=1)
+    it.check("Enter alone discards nothing", it.run(run_id)["state"] == "stopped")
+    it.press("x", settle=1)
+    it.wait("Keep it")
+    it.press("disc", "enter", settle=1)
+    it.check("nor does typed text and Enter", it.run(run_id)["state"] == "stopped")
+    it.press("x", settle=1)
+    it.wait("Keep it")
+    it.press("down", "enter", settle=1)
+    it.wait("Discarded. Your checkout is not changed.")
+    it.check("the run is discarded", it.run(run_id)["state"] == "discarded")
+    term.capture("18-discarded")
+    it.wait("X remove")
 
     it.press("X", settle=1)
     it.wait("Keep it")
@@ -572,7 +803,7 @@ def stop_and_tidy(it, reviewer, discarded):
     it.press("c", settle=0.1)
     it.wait("Clear finished runs")
     it.press("c", settle=0.1)
-    it.check("clearing waits for the delay too", discarded in it.runs())
+    it.check("clearing waits for the delay too", applied in it.runs())
     term.capture("21-clear")
     it.wait("c remove them")
     it.press("c", settle=1)
@@ -608,12 +839,15 @@ def outdated_approval(it):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--serve", metavar="CONFIG", help=argparse.SUPPRESS)
+    parser.add_argument("--window", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--opencode", default=real.OPENCODE, help="the TUI under test")
     parser.add_argument("--captures", type=Path, help="save the screens here")
     parser.add_argument("--keep", action="store_true", help="keep the work folder")
     args = parser.parse_args(argv)
     if args.serve:
         return real.serve(json.loads(Path(args.serve).read_text()))
+    if args.window:
+        return window(*args.window)
 
     version = subprocess.run(
         [args.opencode, "--version"],
@@ -657,49 +891,37 @@ def main(argv=None):
     }
     (work / "config.json").write_text(json.dumps(config))
     box = real.Box(config)
-    factory_orch_daemon.command = lambda workspace_id: [
-        sys.executable,
-        "-B",
-        os.path.abspath(__file__),
-        "--serve",
-        str(work / "config.json"),
-    ]
+    factory_orch_daemon.command = daemon_command(str(work / "config.json"))
     factory_orch_host.WorkspaceHost = lambda box, path, data: real.Host(config)
-    relay = None
     try:
         reviewer = real.connect_keys(config, project)
-        script_text = Path(factory_ui_relay.__file__).read_text("utf-8")
-        gateway = factory_ui_gateway.Gateway(
-            real.WORKSPACE,
-            state_root=box.state_root(),
-            ready=lambda: True,
-            start=lambda: factory_orch_daemon.ensure(box, *box.find_workspace()),
-        )
-        name = secrets.token_hex(16)
-        relay = factory_ui_channel.Channel(
-            [sys.executable, "-I", "-S", "-B", "-c", script_text], gateway, name
-        )
         for size in screens.SIZES:
             label = "x".join(map(str, size))
-            term = screens.Terminal(
-                args.opencode, project, size, model_port, name, args.captures
+            term = Window(
+                str(work / "config.json"),
+                args.opencode,
+                project,
+                size,
+                model_port,
+                secrets.token_hex(16),
+                args.captures,
             )
             it = Screens(term, label, box)
             try:
-                discarded = full_run(it, reviewer)
-                stop_and_tidy(it, reviewer, discarded)
+                applied = full_run(it, reviewer)
+                stop_and_tidy(it, reviewer, applied)
                 outdated_approval(it)
             except AssertionError as error:
                 check(f"{label}: the run reached its end", False, error)
                 term.capture("failure")
             finally:
                 term.close()
-            # The next size starts as the first did: nothing runs.
+            # The next size starts as the first did: nothing runs, nothing applied.
             cli(box, "shutdown")
             real.stop_coordinator(config)
+            real.git(project, "reset", "--hard", "-q")
+            real.git(project, "clean", "-fdq")
     finally:
-        if relay is not None:
-            relay.close()
         real.stop_coordinator(config)
         server.stdin.close()
         server.wait(30)

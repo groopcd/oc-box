@@ -1060,6 +1060,7 @@ def client_command(
     features_sidebar=None,
     factory_open=None,
     factory_ui=None,
+    factory_requests=None,
     engine_env=None,
 ):
     """No host pass_env, auth refresh, profiles, or vault unlock on attach.
@@ -1187,6 +1188,8 @@ def client_command(
         and isinstance(factory_ui, str)
         and re.fullmatch(r"[0-9a-f]{32}", factory_ui)
     ):
+        raise box.BoxError("Invalid private workspace Factory channel.")
+    if factory_requests is not None and factory_ui is None:
         raise box.BoxError("Invalid private workspace Factory channel.")
     if native_tui:
         if factory_open is not None:
@@ -1349,6 +1352,8 @@ def client_command(
         result.preview_alt_click = preview_alt_click
     if factory_open is not None:
         result.factory_open = factory_open
+    if factory_requests is not None:
+        result.factory_requests = factory_requests
     return result
 
 

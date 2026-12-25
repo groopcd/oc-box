@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 import unicodedata
@@ -452,6 +453,77 @@ def factory_terminal_available(input_fd, output_fd):
         return False
 
 
+class _HostRequest:
+    def __init__(self, screen):
+        self.screen, self.result = screen, None
+        self.taken, self.done = threading.Event(), threading.Event()
+
+
+class HostRequests:
+    """One screen at a time that another thread asks the relay to draw on the
+    host terminal. The relay takes it between reads, once it may pause the app.
+    One not taken within ``wait`` seconds is withdrawn, so nothing appears long
+    after it was asked for.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._request = None
+        self._closed = False
+
+    def show(self, screen, *, wait=5.0):
+        """Run ``screen(terminal, deadline=…, cancelled=…)`` on the relay's thread.
+
+        Returns what it returned, or None where it was not shown or failed.
+        """
+        request = _HostRequest(screen)
+        with self._lock:
+            if self._closed or self._request is not None:
+                return None
+            self._request = request
+        if not request.taken.wait(wait):
+            with self._lock:
+                if not request.taken.is_set():
+                    self._request = None
+                    return None
+        request.done.wait()
+        return request.result
+
+    def waiting(self):
+        with self._lock:
+            return self._request is not None and not self._request.taken.is_set()
+
+    def run(self, hand_over):
+        """The relay: ``hand_over`` gives the waiting screen the terminal."""
+        with self._lock:
+            request = self._request
+            if request is None or request.taken.is_set():
+                return
+            request.taken.set()
+
+        def screen(_session, terminal, *, deadline, cancelled):
+            request.result = request.screen(
+                terminal, deadline=deadline, cancelled=cancelled
+            )
+
+        try:
+            hand_over(screen)
+        finally:
+            with self._lock:
+                self._request = None
+            request.done.set()
+
+    def close(self):
+        """The relay has ended: nothing more is shown."""
+        with self._lock:
+            self._closed = True
+            request = self._request
+            if request is not None and not request.taken.is_set():
+                self._request = None
+                request.taken.set()
+                request.done.set()
+
+
 class _FactoryTerminal:
     """Exact host descriptors, usable only within the synchronous handoff."""
 
@@ -724,7 +796,15 @@ class _FactoryTerminal:
         return None
 
 
-def _factory_open_on_host(callback, session_id, input_fd, output_fd, stopped, modes):
+def _factory_open_on_host(
+    callback,
+    session_id,
+    input_fd,
+    output_fd,
+    stopped,
+    modes,
+    opening="Opening Factory\u2026",
+):
     terminal = _FactoryTerminal(
         input_fd,
         output_fd,
@@ -742,7 +822,7 @@ def _factory_open_on_host(callback, session_id, input_fd, output_fd, stopped, mo
             terminal._send(modes.suspend(), float("inf"))
             termios.tcflush(input_fd, termios.TCIFLUSH)
             # Checking the session takes seconds; do not leave the screen blank.
-            terminal._send("Opening Factory\u2026\r\n".encode(), float("inf"))
+            terminal._send(f"{opening}\r\n".encode(), float("inf"))
             # The terminal ends the menu, through ``cancelled``, when it is idle.
             callback(
                 session_id,
@@ -800,6 +880,7 @@ def run_tui(
     preview_relay=None,
     preview_open=None,
     factory_open=None,
+    factory_requests=None,
     cwd=None,
 ):
     """Preserve terminal queries/input/resize; stop drawing at first UI text.
@@ -811,6 +892,10 @@ def run_tui(
     monotonic deadline and cancellation predicate, including for non-TTY work.
     A menu that ends without the user ending it says why and keeps the terminal
     until a deliberate Enter, so nothing typed at it reaches the app.
+
+    With ``factory_open``, ``factory_requests`` (a ``HostRequests``) lets another
+    thread ask for a host screen. It takes the terminal the same way, and only
+    where a menu could open: a key or click shortly before, and safe to draw.
     """
     input_fd = sys.stdin.fileno() if input_fd is None else input_fd
     output_fd = sys.stdout.fileno() if output_fd is None else output_fd
@@ -992,6 +1077,39 @@ def run_tui(
         def factory_stopped():
             return terminating or process.poll() is not None
 
+        def may_hand_over():
+            """Whether the app may be paused now for a host screen."""
+            input_parser = file_drops.input if file_drops is not None else preview_input
+            now = time.monotonic()
+            return (
+                stdin_open
+                and now >= next_factory_open
+                and user_input.recent(now)
+                and not factory_stopped()
+                and factory_terminal_available(input_fd, output_fd)
+                and safe_to_paint()
+                and (input_parser is None or input_parser.safe_to_pause())
+            )
+
+        def hand_over(screen, session_id=None, **options):
+            nonlocal stdin_open, repaint_due, next_factory_open, paused_for_factory
+            if preview_relay is not None:
+                preview_relay.break_press()
+            stdin_open = _factory_open_on_host(
+                screen,
+                session_id,
+                input_fd,
+                output_fd,
+                factory_stopped,
+                host_modes,
+                **options,
+            )
+            shrink()
+            user_input.spend()
+            repaint_due = time.monotonic() + _FACTORY_REPAINT_SECONDS
+            next_factory_open = time.monotonic() + _FACTORY_OPEN_COOLDOWN
+            paused_for_factory = True
+
         while True:
             now = time.monotonic()
             if factory_frames is not None and (expired := factory_frames.expire(now)):
@@ -1048,41 +1166,24 @@ def run_tui(
                 if factory_frames is None:
                     forward_native(output)
                 else:
-                    input_parser = (
-                        file_drops.input if file_drops is not None else preview_input
-                    )
                     for ordinary, session_id in factory_frames.feed(
                         output, time.monotonic()
                     ):
                         if ordinary:
                             forward_native(ordinary)
-                        if (
-                            session_id is not None
-                            and stdin_open
-                            and time.monotonic() >= next_factory_open
-                            and user_input.recent(time.monotonic())
-                            and not factory_stopped()
-                            and factory_terminal_available(input_fd, output_fd)
-                            and safe_to_paint()
-                            and (input_parser is None or input_parser.safe_to_pause())
-                        ):
-                            if preview_relay is not None:
-                                preview_relay.break_press()
-                            stdin_open = _factory_open_on_host(
-                                factory_open,
-                                session_id,
-                                input_fd,
-                                output_fd,
-                                factory_stopped,
-                                host_modes,
-                            )
-                            shrink()
-                            user_input.spend()
-                            repaint_due = time.monotonic() + _FACTORY_REPAINT_SECONDS
-                            next_factory_open = (
-                                time.monotonic() + _FACTORY_OPEN_COOLDOWN
-                            )
-                            paused_for_factory = True
+                        if session_id is not None and may_hand_over():
+                            hand_over(factory_open, session_id)
+            if (
+                factory_requests is not None
+                and factory_frames is not None
+                and factory_requests.waiting()
+                and may_hand_over()
+            ):
+                factory_requests.run(
+                    lambda screen: hand_over(
+                        screen, opening="Opening the apply confirmation\u2026"
+                    )
+                )
             if input_fd in ready and not paused_for_factory:
                 content = os.read(input_fd, 65536)
                 if content:
@@ -1124,6 +1225,8 @@ def run_tui(
         preview_framing_failed = True
         return 1
     finally:
+        if factory_requests is not None:
+            factory_requests.close()
         if clear_banner is not None:
             try:
                 clear_banner()

@@ -53,6 +53,23 @@ WRITES = (
 )
 START = "start"  # start the coordinator
 APPLY = "apply"  # ask the host to confirm and apply one result
+# Why a confirmation did not apply; anything else reads as declined.
+APPLY_REFUSALS = (
+    "declined",
+    "confirm-paused",
+    "confirm-off",
+    "confirm-unavailable",
+    "confirm-too-large",
+    "head-mismatch",
+    "not-appliable",
+    "results-loading",
+    "unavailable",
+    "owner-required",
+    "storage",
+    "not-found",
+    "ack-required",
+    "unverified",
+)
 # (burst, per second)
 _READ_RATE = (40, 20.0)
 _WRITE_RATE = (5, 1.0)
@@ -148,8 +165,8 @@ class Gateway:
 
     ``ready()`` is whether the owning window may still change things; ``start()``
     starts the coordinator. ``confirm_apply(run_id, head, generation)`` shows the
-    host's own screen, applies there and returns True if the user did; without
-    one nothing can be applied through the channel.
+    host's own screen, applies there and returns True if the user did, or one of
+    ``APPLY_REFUSALS``; without one nothing can be applied through the channel.
     """
 
     def __init__(
@@ -231,8 +248,9 @@ class Gateway:
         self._change(self._writes)
         if self._confirm is None:
             raise _Refused("confirm-unavailable")
-        if self._confirm(payload["run_id"], payload["head"], generation) is not True:
-            raise _Refused("declined")
+        outcome = self._confirm(payload["run_id"], payload["head"], generation)
+        if outcome is not True:
+            raise _Refused(outcome if outcome in APPLY_REFUSALS else "declined")
         return {"ok": True}
 
     def _send(self, action, payload, generation):

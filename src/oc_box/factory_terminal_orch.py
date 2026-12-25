@@ -80,6 +80,10 @@ _ANSWER_KEYS = (
     ("r", "deny", "Deny with a reply"),
 )
 _UNCONFIRMED = "Not confirmed: check the run before trying again. Nothing was retried."
+# The confirmation a program in the workspace can ask for: after one the user did
+# not go through, none for a while, and after three none in this window.
+APPLY_PAUSE_SECONDS = 30
+APPLY_REFUSALS = 3
 
 
 def _quote(value):
@@ -257,25 +261,16 @@ def blocker_notes(run):
     return notes
 
 
-class _Menu:
-    def __init__(
-        self,
-        box,
-        path,
-        data,
-        *,
-        show,
-        ask,
-        checked,
-        pick_models,
-        size,
-        clear,
-    ):
+class _Screen:
+    """Paged text, typed answers and changes at the host terminal: what the menu
+    and the confirmation for the screens inside OpenCode share."""
+
+    def __init__(self, box, path, data, *, show, ask, checked, size, clear):
         self.box, self.path, self.data = box, path, data
         self._show, self._ask, self.checked = show, ask, checked
-        self.pick_models, self.size, self.clear = pick_models, size, clear
+        self.size, self.clear = size, clear
         self.notes = []  # outcomes for the top of the next screen
-        self.goal = ""  # kept for another try within this menu only
+        self.refusal = None  # why the last change was not made
 
     def fitted(self, text):
         """Escaped and wrapped, so untrusted text cannot pose as a menu row."""
@@ -294,6 +289,125 @@ class _Menu:
     def pause(self):
         """Hold what was just shown until the user has read it."""
         self.ask("[Enter] Back: ")
+
+    def read(self, action, payload=None):
+        for attempt in range(1, _LOAD_TRIES + 1):
+            try:
+                return factory_client.orch(
+                    self.data["id"], action, payload, state_root=self.box.state_root()
+                )
+            except factory_client.FactoryError as error:
+                # Refused before anything was read: ask again shortly.
+                if error.code != "results-loading" or attempt == _LOAD_TRIES:
+                    raise
+                time.sleep(0.5)
+
+    def send(self, action, payload, generation):
+        """One change the user just confirmed at the host terminal; never resent."""
+        if not self.checked():
+            raise factory_client.FactoryError("unavailable")
+        factory_orch_daemon.ensure(self.box, self.path, self.data)
+        return factory_client.orch(
+            self.data["id"],
+            action,
+            payload,
+            state_root=self.box.state_root(),
+            generation=generation,
+        )
+
+    def change(self, action, payload, generation, done):
+        """Send it and note what happened; True once it was accepted."""
+        try:
+            self.send(action, payload, generation)
+        except factory_client.FactoryError as error:
+            self.refusal = error.code
+            self.note(
+                _UNCONFIRMED if error.code == "unverified" else error_text(error.code)
+            )
+            return False
+        self.note(done)
+        return True
+
+    def yes(self, prompt):
+        return self.ask(f"Type yes to {prompt}: ") == "yes"
+
+    def read_through(self, text, *, diff=False):
+        """Show all of ``text`` a screenful at a time; False if left before the end.
+
+        The menu has no scrollback, so nothing may scroll past unread before an
+        answer that depends on it is offered.
+        """
+        columns, height = self.size()
+        # Escaped first: what is written out takes more room than what it hides.
+        rows = _rows(visible(text, prose=True), columns, diff=diff)
+        page = max(3, height - 3)
+        for start in range(0, len(rows), page):
+            self.show("\n".join(rows[start : start + page]) + "\n")
+            left = len(rows) - start - page
+            if left <= 0:
+                break
+            prompt = f"[Enter] More ({left} lines)  [q] Stop: "
+            # Nothing is skipped, so PageUp only asks again.
+            while (reply := self.ask(prompt, paging=True)) == PAGE_UP:
+                pass
+            if reply not in ("", PAGE_DOWN):
+                return False
+        return True
+
+    def apply(self, run, generation, *, evidence=None):
+        """The results read through, each acknowledgement and a code, then
+        ``orch_apply`` for exactly the head shown. True once it was accepted.
+        ``evidence(need)`` shows what an acknowledgement is about before it is
+        asked, and returns False when that was left unread."""
+        result = run["result"]
+        if not self.read_through(_result_text(run)):
+            self.note("Nothing was applied.")
+            return False
+        apply = result["apply"]
+        if not apply["allowed"]:
+            self.pause()
+            self.note("These changes cannot be applied now.")
+            return False
+        if result["details_lost"]:  # again, next to what is confirmed
+            self.show(f"\n{protocol.DETAILS_LOST_TEXT}\n")
+        acknowledged = {"flags": False, "findings": False}
+        for need, prompt in (
+            ("flags", "confirm you checked the flagged files"),
+            ("findings", "apply despite the reviewers' objections"),
+        ):
+            if need in apply["needs"]:
+                if not ((evidence is None or evidence(need)) and self.yes(prompt)):
+                    self.note("Nothing was applied.")
+                    return False
+                acknowledged[need] = True
+        challenge = "APPLY " + secrets.token_hex(3)
+        if (
+            self.ask(
+                "\nThis changes your working tree; nothing is committed.\n"
+                f"Type {challenge} to apply: "
+            )
+            != challenge
+        ):
+            self.note("The code did not match. Nothing was applied.")
+            return False
+        return self.change(
+            "orch_apply",
+            {
+                "run_id": run["id"],
+                "head": result["head"],
+                "ack_flags": acknowledged["flags"],
+                "ack_findings": acknowledged["findings"],
+            },
+            generation,
+            "Apply requested.",
+        )
+
+
+class _Menu(_Screen):
+    def __init__(self, box, path, data, *, pick_models, **host):
+        super().__init__(box, path, data, **host)
+        self.pick_models = pick_models
+        self.goal = ""  # kept for another try within this menu only
 
     def watch(self, screen):
         """Ask at a screen that keeps itself current.
@@ -326,65 +440,6 @@ class _Menu:
         reply = self.ask(prompt, idle=idle)
         self.notes.clear()
         return reply, state
-
-    def read(self, action, payload=None):
-        for attempt in range(1, _LOAD_TRIES + 1):
-            try:
-                return factory_client.orch(
-                    self.data["id"], action, payload, state_root=self.box.state_root()
-                )
-            except factory_client.FactoryError as error:
-                # Refused before anything was read: ask again shortly.
-                if error.code != "results-loading" or attempt == _LOAD_TRIES:
-                    raise
-                time.sleep(0.5)
-
-    def send(self, action, payload, generation):
-        """One change the user just confirmed at the host terminal; never resent."""
-        if not self.checked():
-            raise factory_client.FactoryError("unavailable")
-        factory_orch_daemon.ensure(self.box, self.path, self.data)
-        return factory_client.orch(
-            self.data["id"],
-            action,
-            payload,
-            state_root=self.box.state_root(),
-            generation=generation,
-        )
-
-    def change(self, action, payload, generation, done):
-        try:
-            self.send(action, payload, generation)
-        except factory_client.FactoryError as error:
-            self.note(
-                _UNCONFIRMED if error.code == "unverified" else error_text(error.code)
-            )
-        else:
-            self.note(done)
-
-    def yes(self, prompt):
-        return self.ask(f"Type yes to {prompt}: ") == "yes"
-
-    def read_through(self, text):
-        """Show all of ``text`` a screenful at a time; False if left before the end.
-
-        The menu has no scrollback, so nothing may scroll past unread before an
-        answer that depends on it is offered.
-        """
-        columns, height = self.size()
-        rows, page = _rows(text, columns), max(3, height - 3)
-        for start in range(0, len(rows), page):
-            self.show("\n".join(rows[start : start + page]) + "\n")
-            left = len(rows) - start - page
-            if left <= 0:
-                break
-            prompt = f"[Enter] More ({left} lines)  [q] Stop: "
-            # Nothing is skipped, so PageUp only asks again.
-            while (reply := self.ask(prompt, paging=True)) == PAGE_UP:
-                pass
-            if reply not in ("", PAGE_DOWN):
-                return False
-        return True
 
     # ---- the run list -------------------------------------------------------
     def _list_screen(self, numbers):
@@ -801,50 +856,6 @@ class _Menu:
         # The end says what went wrong.
         self.browse([f"  | {row}" for row in rows], lambda: False, at_end=True)
 
-    def apply(self, run, generation):
-        result = run["result"]
-        if not self.read_through(_result_text(run)):
-            self.note("Nothing was applied.")
-            return
-        apply = result["apply"]
-        if not apply["allowed"]:
-            self.pause()
-            self.note("These changes cannot be applied now.")
-            return
-        if result["details_lost"]:  # again, next to what is confirmed
-            self.show(f"\n{protocol.DETAILS_LOST_TEXT}\n")
-        acknowledged = {"flags": False, "findings": False}
-        for need, prompt in (
-            ("flags", "confirm you checked the flagged files"),
-            ("findings", "apply despite the reviewers' objections"),
-        ):
-            if need in apply["needs"]:
-                if not self.yes(prompt):
-                    self.note("Nothing was applied.")
-                    return
-                acknowledged[need] = True
-        challenge = "APPLY " + secrets.token_hex(3)
-        if (
-            self.ask(
-                "\nThis changes your working tree; nothing is committed.\n"
-                f"Type {challenge} to apply: "
-            )
-            != challenge
-        ):
-            self.note("The code did not match. Nothing was applied.")
-            return
-        self.change(
-            "orch_apply",
-            {
-                "run_id": run["id"],
-                "head": result["head"],
-                "ack_flags": acknowledged["flags"],
-                "ack_findings": acknowledged["findings"],
-            },
-            generation,
-            "Apply requested.",
-        )
-
     # ---- a new goal -------------------------------------------------------------
     def catalog(self):
         """One row per usable model, and the call that gives a model's variants."""
@@ -1092,6 +1103,21 @@ def _plan_text(run):
     return "\n".join(lines) + "\n"
 
 
+def _review_lines(review):
+    lines = [
+        f"  Reviewer {review['agent_id'][1:]}: {_DECISIONS[review['decision']]}"
+    ]
+    if review["notes"]:
+        lines.append(_quote(review["notes"]))
+    for finding in review["findings"]:
+        where = _one(finding["path"])
+        if finding["line"]:
+            where += f":{finding['line']}"
+        lines.append(f"    {where}")
+        lines.append(_quote(finding["text"]))
+    return lines
+
+
 def _result_text(run):
     result = run["result"]
     lines = [f"\nChanges · {result['files_total']} files"]
@@ -1128,20 +1154,157 @@ def _result_text(run):
         lines.append(line)
     lines.append("Reviews")
     for review in result["reviews"]:
-        lines.append(
-            f"  Reviewer {review['agent_id'][1:]}: {_DECISIONS[review['decision']]}"
-        )
-        if review["notes"]:
-            lines.append(_quote(review["notes"]))
-        for finding in review["findings"]:
-            where = _one(finding["path"])
-            if finding["line"]:
-                where += f":{finding['line']}"
-            lines.append(f"    {where}")
-            lines.append(_quote(finding["text"]))
+        lines.extend(_review_lines(review))
     if run["state"] == "ready":
         lines.extend(text for _, text in blocker_notes(run))
     return "\n".join(lines) + "\n"
+
+
+class Consent:
+    """Whether this window may show another apply confirmation."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._refusals, self._until = 0, 0.0
+
+    def blocked(self):
+        """The refusal code while none may be shown, else None."""
+        if self._refusals >= APPLY_REFUSALS:
+            return "confirm-off"
+        return "confirm-paused" if self._clock() < self._until else None
+
+    def refused(self):
+        self._refusals += 1
+        self._until = self._clock() + APPLY_PAUSE_SECONDS
+
+
+def apply_problem(reply, head, generation):
+    """Why no confirmation is shown for this ``orch_run`` reply, or None."""
+    run = reply["run"]
+    result = run["result"]
+    if reply["generation"] != generation:
+        return "unavailable"  # another coordinator than the one that was read
+    if run["state"] != "ready":
+        return "not-appliable"
+    if result is None:
+        return "results-loading"
+    if result["head"] != head:
+        return "head-mismatch"
+    if not result["apply"]["allowed"]:
+        return "not-appliable"
+    # A view cut to fit may have lost objections: they cannot all be shown.
+    return "confirm-too-large" if run["truncated"] else None
+
+
+def flagged_changes(result, diff):
+    """What to read about the flagged files: ``(list, their part of the diff)``.
+
+    The whole diff where any of them cannot be picked out of it: past a hundred,
+    flags are summed up by folder.
+    """
+    sections = {}
+    for section in re.split(r"(?m)^(?=diff --git )", diff):
+        if not section.startswith("diff --git a/"):
+            continue
+        both = section.split("\n", 1)[0].removeprefix("diff --git a/")
+        path = both[: (len(both) - 3) // 2]  # "<path> b/<path>"
+        shown = protocol.clip(path[:200], protocol.PATH_BYTES, shown=True)
+        sections.setdefault(shown, []).append(section)
+    flags = result["flags"]
+    paths = dict.fromkeys(flag["path"] for flag in flags)
+    whole = len(flags) != result["flags_total"] or any(p not in sections for p in paths)
+    lines = ["\nFlagged files"]
+    lines.extend(
+        f"  ! {_one(flag['path'])} · "
+        f"{FLAG_WORDS.get(flag['category'], _one(flag['category']))}"
+        for flag in flags
+    )
+    hidden = [_one(f["path"]) for f in flags if f["category"] == "not-shown"]
+    if hidden:
+        lines.append(
+            "The diff cannot show the content of these. Check them another way "
+            "before you apply:"
+        )
+        lines.extend(f"  ! {path}" for path in hidden)
+    if whole:
+        lines.append(
+            "Not every flagged file can be picked out of the diff, so all of the "
+            "diff follows."
+        )
+        chosen = diff
+    else:
+        lines.append("Their changes follow.")
+        chosen = "".join(part for path in paths for part in sections[path])
+    return "\n".join(lines) + "\n", chosen.removesuffix("\n")
+
+
+def _objections_text(result):
+    lines = ["\nThe reviewers' objections"]
+    if result["details_lost"]:
+        lines.append(f"  {protocol.DETAILS_LOST_TEXT}")
+    for review in result["reviews"]:
+        if review["decision"] == "changes-requested":
+            lines.extend(_review_lines(review))
+    return "\n".join(lines) + "\n"
+
+
+class _Confirm(_Screen):
+    """The host's own screen before an apply asked for from inside the workspace."""
+
+    def confirm(self, run_id, head, generation):
+        """True once applied; a refusal code where the request no longer holds or
+        the change was refused; None where the user did not go through with it."""
+        reply = self.read("orch_run", {"run_id": run_id})
+        if problem := apply_problem(reply, head, generation):
+            return problem
+        run = reply["run"]
+        self.clear()
+        self.show(
+            f"\nApply to your checkout: {_named(run)}\n"
+            "The Factory screens inside OpenCode asked for this. Any program in the\n"
+            "workspace can ask too. Nothing is applied unless you type the code\n"
+            "shown at the end. Ctrl-C leaves.\n"
+        )
+        if self.ask("[Enter] Read the results  [q] Stop: ") != "":
+            return None
+        if self.apply(
+            run, reply["generation"], evidence=lambda need: self.evidence(run, need)
+        ):
+            return True
+        self.show("".join(f"\n{note}" for note in self.notes) + "\n")
+        self.pause()  # why, read before the app is drawn again
+        return self.refusal
+
+    def evidence(self, run, need):
+        """What an acknowledgement is about, read through."""
+        result = run["result"]
+        if need == "findings":
+            return self.read_through(_objections_text(result))
+        parts, offset = [], 0
+        try:
+            while offset is not None:
+                data = self.read("orch_diff", {"run_id": run["id"], "offset": offset})
+                if data["head"] != result["head"]:
+                    raise factory_client.FactoryError("head-mismatch")
+                parts.append(data["text"])
+                offset = data["next"]
+        except factory_client.FactoryError as error:
+            self.note(error_text(error.code))
+            return False
+        listed, changes = flagged_changes(result, "".join(parts))
+        return self.read_through(listed) and self.read_through(changes, diff=True)
+
+
+def confirm(box, path, data, run_id, head, generation, **host):
+    """Show the confirmation; see ``_Confirm.confirm``. ``host`` is ``show``,
+    ``ask``, ``checked``, ``size`` and ``clear``, as for the menu."""
+    screen = _Confirm(box, path, data, **host)
+    try:
+        return screen.confirm(run_id, head, generation)
+    except factory_client.FactoryError as error:
+        screen.show(f"\n{error_text(error.code)} Nothing was applied.\n")
+        screen.pause()
+        return error.code
 
 
 def saved_menu(rows, *, show, ask, columns=80):

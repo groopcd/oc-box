@@ -10,6 +10,7 @@ export const REPLY_LIMIT = 600 * 1024
 export const DWELL_MS = 150 // how long rows must stay up before they count
 export const ARM_MS = 1000 // after the last row, before a key may allow anything
 export const WRITE_TIMEOUT = 60000 // starting Factory takes a while
+export const APPLY_TIMEOUT = 4 * 60 * 60 * 1000 // the user reads and types on the host
 export const GOAL_BYTES = 4000
 export const ANSWER_BYTES = 1000
 export const MESSAGE_BYTES = 2000
@@ -127,19 +128,39 @@ export const REFUSED_TEXT = {
   storage: "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
 }
 
+// Why the host's confirmation did not apply.
+export const APPLY_TEXT = {
+  declined: "Nothing was applied.",
+  "confirm-paused": "Nothing was applied. Wait half a minute after a refusal, then press y again.",
+  "confirm-off": "Confirming is off in this window after three refusals. Apply from the line menu (m).",
+  "confirm-unavailable": "The confirmation could not be shown. Apply from the line menu (m).",
+  "confirm-too-large": "This result is too large to confirm here. Apply from the line menu (m).",
+  "head-mismatch": "This run's result is not the one you read. Read the results again.",
+  "not-appliable": "These changes cannot be applied now. Read the run's results.",
+  "ack-required": "Confirm the flagged files and review objections before applying.",
+}
+// With these the host drew nothing over the screens.
+export const NOT_SHOWN = ["confirm-paused", "confirm-off", "confirm-unavailable", "confirm-too-large"]
+
 export function refusedText(code) {
   if (code === "rate-limited") return "Too many changes at once. Nothing was changed."
-  return REFUSED_TEXT[code] ?? "Factory refused that. Nothing was changed."
+  return APPLY_TEXT[code] ?? REFUSED_TEXT[code] ?? "Factory refused that. Nothing was changed."
 }
 
 // One change, sent once. Never repeated, whatever becomes of it.
-export async function write(ask, action, payload, generation) {
-  const reply = await ask(action, payload, { generation, timeout: WRITE_TIMEOUT })
+export async function write(ask, action, payload, generation, timeout = WRITE_TIMEOUT) {
+  const reply = await ask(action, payload, { generation, timeout })
   if (reply.ok) return { ok: true, data: reply.data }
   // No reply, or one that cannot be trusted: the change may have been made.
   const uncertain = reply.error === "channel" || reply.error === "unverified"
-  return { ok: false, uncertain, text: uncertain ? UNCONFIRMED_TEXT : refusedText(reply.error) }
+  const text = uncertain ? UNCONFIRMED_TEXT : refusedText(reply.error)
+  return { ok: false, code: reply.error, uncertain, text }
 }
+
+// The screens never apply: the host shows its own confirmation and applies the
+// head named here, if the user types its code there.
+export const applyRun = (ask, run, generation) =>
+  write(ask, "apply", { run_id: run.id, head: run.result.head }, generation, APPLY_TIMEOUT)
 
 // The snapshot, starting Factory where none runs. Only ever called for a key that
 // says it starts it.
@@ -722,6 +743,8 @@ export const builders = (run) => (ACTIVE_STATES.includes(run.state)
     !["done", "failed", "stopped", "finishing"].includes(agent.state))
   : [])
 export const approvable = (run) => run.state === "awaiting_plan" && Boolean(run.plan)
+export const appliable = (run) =>
+  run.state === "ready" && Boolean(run.result?.apply.allowed) && !run.recoverable
 export const discardable = (run) =>
   ["ready", "failed", "stopped", "uncertain"].includes(run.state) && !run.recoverable
 export const removable = (run) =>

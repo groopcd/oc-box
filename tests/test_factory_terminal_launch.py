@@ -260,7 +260,9 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             if outcome == "default-close-error":
                 raise TypeError("private synthetic error")
 
-        menu = SimpleNamespace(start=start_menu, open=Mock(), close=close_menu)
+        menu = SimpleNamespace(
+            start=start_menu, open=Mock(), close=close_menu, requests=Mock()
+        )
         saved = {"factory": False} if outcome.startswith("saved-off") else {}
         unreadable = (
             box.BoxError("private synthetic error")
@@ -311,6 +313,11 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             if offered:
                 self.assertEqual(marker["OC_BOX_FACTORY_TUI"], "1")
                 self.assertIs(options["factory_open"], menu.open)
+                # The host's apply confirmation is reachable only with a channel.
+                self.assertIs(
+                    options.get("factory_requests"),
+                    menu.requests if outcome == "channel" else None,
+                )
             else:
                 self.assertNotIn("OC_BOX_FACTORY_TUI", marker)
                 self.assertNotIn("factory_open", options)

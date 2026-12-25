@@ -550,6 +550,7 @@ def run_tui(command, *, file_drops=None):
             "preview_open": preview_open,
         }
     factory_open = getattr(command, "factory_open", None)
+    factory_requests = getattr(command, "factory_requests", None)
     return relay(
         command,
         env=getattr(command, "environment", None),
@@ -557,6 +558,11 @@ def run_tui(command, *, file_drops=None):
         **({"file_drops": file_drops} if file_drops is not None else {}),
         **preview_options,
         **({"factory_open": factory_open} if callable(factory_open) else {}),
+        **(
+            {"factory_requests": factory_requests}
+            if factory_requests is not None
+            else {}
+        ),
     )
 
 
@@ -7344,7 +7350,12 @@ def _factory_channel(path, data, owner, menu):
     if not factory_ui_channel.enabled():
         return None
     channel = factory_ui_channel.open_for_owner(
-        sys.modules[__name__], path, data, owner, start=menu._ensure
+        sys.modules[__name__],
+        path,
+        data,
+        owner,
+        start=menu._ensure,
+        confirm_apply=menu.confirm_apply,
     )
     if channel is None:
         startup_output.line(
@@ -7675,7 +7686,10 @@ def launch_client(path, data, args, version, exported, owner=None):
                         else {}
                     ),
                     **(
-                        {"factory_ui": factory_channel.name}
+                        {
+                            "factory_ui": factory_channel.name,
+                            "factory_requests": factory_menu.requests,
+                        }
                         if factory_channel is not None
                         else {}
                     ),

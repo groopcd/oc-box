@@ -262,6 +262,22 @@ class ScreenRuleTests(unittest.TestCase):
             [],
         )
 
+    def test_every_reason_a_confirmation_did_not_apply_has_words(self):
+        texts = node(
+            "console.log(JSON.stringify(input.map(rules.refusedText)))",
+            list(factory_ui_gateway.APPLY_REFUSALS),
+        )
+        vague = [
+            code
+            for code, text in zip(factory_ui_gateway.APPLY_REFUSALS, texts)
+            if text == "Factory refused that. Nothing was changed."
+        ]
+        self.assertEqual(vague, ["unverified"])  # which reads as unconfirmed
+        self.assertEqual(
+            texts[factory_ui_gateway.APPLY_REFUSALS.index("head-mismatch")],
+            factory_terminal_orch.error_text("head-mismatch"),
+        )
+
     def test_refusals_say_what_the_line_menu_says(self):
         refused = node("console.log(JSON.stringify(rules.REFUSED_TEXT))")
         self.assertEqual(

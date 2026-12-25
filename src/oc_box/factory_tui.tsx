@@ -1,13 +1,14 @@
 /** @jsxImportSource @opentui/solid */
 // The Factory screens inside OpenCode. What they show, what may be done and how
-// it was read is in factory_tui_rules.mjs. Applying and recovering stay in the
-// host's line menu, which `m` opens.
+// it was read is in factory_tui_rules.mjs. Applying is confirmed on the host's
+// own screen; recovering stays in its line menu, which `m` opens.
 import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show } from "solid-js"
 import {
-  AGENT_OPTIONS, agentWord, allows, ANSWER_BYTES, answers, answersFor, APPROVAL_OPTIONS, approvable,
-  ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText, confirmOptions, covered,
+  AGENT_OPTIONS, agentWord, allows, ANSWER_BYTES, answers, answersFor, appliable, applyRun,
+  APPROVAL_OPTIONS, approvable, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText, confirmOptions, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
-  errorText, gate, GOAL_BYTES, headerText, MESSAGE_BYTES, modelList, normalize, notesText, outputPages,
+  errorText, gate, GOAL_BYTES, headerText, MESSAGE_BYTES, modelList, normalize, NOT_SHOWN, notesText,
+  outputPages,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
   unavailableText, variantsOf, visible, wrapRows, write,
@@ -26,7 +27,8 @@ export function install(context, { name, openMenu }) {
   const [selected, setSelected] = createSignal()
   const [note, setNote] = createSignal()
   const [busy, setBusy] = createSignal(false)
-  const [away, setAway] = createSignal(false)
+  // What the host drew over the screens, unseen from here; "" for nothing.
+  const [away, setAway] = createSignal("")
   let back = { type: "home" }
   let session
   const app = {
@@ -39,8 +41,7 @@ export function install(context, { name, openMenu }) {
       // Good news is not left standing while the run moves on; a problem is.
       if (tone === "good") setTimeout(() => { if (note() === said) setNote() }, NOTE_MS).unref?.()
     },
-    // The host draws its menu over the screens, where nothing here can see it.
-    menu: () => { setAway(true); openMenu(session) },
+    menu: () => { setAway("line menu"); openMenu(session) },
     leave: () => context.ui.router.navigate(back),
   }
   const unregister = context.ui.router.register({
@@ -56,7 +57,7 @@ export function install(context, { name, openMenu }) {
       if (route.type !== "session" || route.sessionID !== sessionID) return true
       back = { ...route }
       session = sessionID
-      setAway(false)
+      setAway("")
       app.go({ name: "runs" })
       context.ui.router.navigate({ type: "plugin", name: ROUTE })
       return true
@@ -95,8 +96,8 @@ function Note(props) {
   )
 }
 
-// Route keys: [bind, run, acts]. After `m`, the first key only says the screen is
-// in sight again, and one that would act does nothing. A note is said once: the
+// Route keys: [bind, run, acts]. After the host drew over the screens, the first
+// key only says they are in sight again, and one that would act does nothing. A note is said once: the
 // next key puts it away.
 function useKeys(app, commands, returned, options = {}) {
   app.context.keymap.layer(() => ({
@@ -106,7 +107,7 @@ function useKeys(app, commands, returned, options = {}) {
       run: () => {
         app.say()
         if (app.away()) {
-          app.setAway(false)
+          app.setAway("")
           returned?.()
           if (acts) return
         }
@@ -358,6 +359,7 @@ function Run(props) {
   }
   // Each acts on the run as it is on screen now.
   const changes = {
+    y: (now) => void apply(app, now),
     z: (now) => void pause(app, now),
     g: (now) => void message(app, now),
     s: (now) => void stop(app, now),
@@ -392,9 +394,10 @@ function Run(props) {
     stoppable(run()) && (run().paused ? "z resume" : "z pause"),
     builders(run()).length && "g message",
     stoppable(run()) && "s stop",
+    appliable(run()) && "y apply",
     discardable(run()) && "x discard",
     removable(run()) && "X remove",
-    run().recoverable ? "m menu (recover)" : run().state === "ready" ? "m menu (apply)" : "m menu",
+    run().recoverable ? "m menu (recover)" : "m menu",
     "esc runs",
   ].filter(Boolean).join(" · ") : "m menu · esc runs")
 
@@ -465,6 +468,15 @@ async function choose(app, title, options, { current, search = false } = {}) {
 }
 
 const prompt = (app, title, placeholder) => app.context.ui.dialog.prompt({ title, placeholder })
+
+// The host draws its confirmation over the screens: they count as covered.
+async function apply(app, { run, generation }) {
+  if (!appliable(run) || app.busy()) return
+  app.setAway("apply confirmation")
+  app.say("Waiting for the confirmation on this computer…", "info")
+  await perform(app, () => applyRun(app.ask, run, generation), "Apply requested. The run shows the outcome.",
+    (outcome) => { if (NOT_SHOWN.includes(outcome.code)) app.setAway("") })
+}
 
 async function pause(app, { run, generation }) {
   if (!stoppable(run)) return
@@ -748,7 +760,7 @@ function Reader(props) {
   const at = () => clampTop(top(), rows().length, height())
   const read = () => Math.min(seen()?.high ?? 0, rows().length)
   // A dialog, anything drawn over the rows, or the line menu, which cannot be seen.
-  const hidden = () => app.away() || app.context.keymap.mode.current() !== "base" ||
+  const hidden = () => Boolean(app.away()) || app.context.keymap.mode.current() !== "base" ||
     covered(app.context.renderer, body.element())
 
   const load = async () => {
@@ -832,7 +844,7 @@ function Reader(props) {
     if (app.note()) return { text: app.note().text, tone: color[app.note().tone]() }
     if (error()) return { text: errorText(error()), tone: color.error() }
     if (app.away()) {
-      return { text: "The line menu was opened: nothing counts until you press a key here.", tone: color.warn() }
+      return { text: `The ${app.away()} was opened: nothing counts until you press a key here.`, tone: color.warn() }
     }
     if (!more() && !text()) return { text: doc.tail ? "Nothing yet." : "There is nothing to show.", tone: color.muted() }
     const state = gate(seen(), now(), false)

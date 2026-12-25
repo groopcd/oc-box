@@ -5,8 +5,8 @@ way the history worker is started, and gives each of its lines to the
 ``factory_ui_gateway``. The host listens on nothing and hands the relay no
 credential. The channel lives as long as the window.
 
-Off unless ``OC_BOX_FACTORY_CHANNEL=1``: then ``/factory`` shows the read screens
-of ``factory_tui.tsx``.
+Off unless ``OC_BOX_FACTORY_CHANNEL=1``: then ``/factory`` shows the screens of
+``factory_tui.tsx``.
 """
 
 import contextlib
