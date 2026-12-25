@@ -496,6 +496,34 @@ def _inside(path, folder):
     return os.path.commonpath((folder, path)) == folder
 
 
+def without_windows_path(env):
+    """Drop Windows drive folders from a Podman query's PATH on WSL 2.
+
+    WSL appends them, and Podman searches every one for each optional runtime
+    it lacks, so one query took about a second and the mount check ran out of
+    time. No Podman helper can live on a Windows drive.
+    """
+    if "microsoft" not in os.uname().release.lower() or not env.get("PATH"):
+        return env
+    try:
+        mounts = sorted(
+            ((point, kind) for _, _, point, kind, _ in _mount_table()),
+            key=lambda mount: len(mount[0]),
+        )
+    except (OSError, ValueError):
+        return env
+
+    def on_windows(folder):
+        if not os.path.isabs(folder):
+            return False
+        # The latest of the longest mounts above the folder is the one in use.
+        above = [kind for point, kind in mounts if _inside(folder, point)]
+        return bool(above) and above[-1] in ("9p", "drvfs", "virtiofs")
+
+    kept = [part for part in env["PATH"].split(os.pathsep) if not on_windows(part)]
+    return {**env, "PATH": os.pathsep.join(kept)}
+
+
 def _staging_folder():
     return os.path.join(_storage_root(), _storage_name(os.geteuid()))
 
