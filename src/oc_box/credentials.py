@@ -92,11 +92,21 @@ def policy(data, *, version=None):
     }
 
 
+def strict_restore(data):
+    """Whether this workspace was restored under the current credential rules.
+
+    Restore records this. Workspaces restored by earlier releases carry no mark
+    and keep behaving as before.
+    """
+    record = data.get("restored_from")
+    return isinstance(record, dict) and record.get("strict_credentials") is True
+
+
 def _without_vault(data):
     """What a saved "vault" policy means where no vault can serve it."""
     # A restored workspace runs an archive's files: never widen to host
     # variables that neither its restore review nor a later choice named.
-    return "none" if "restored_from" in data else "env"
+    return "none" if strict_restore(data) else "env"
 
 
 def withholds_logins(data):
@@ -105,7 +115,7 @@ def withholds_logins(data):
     It runs an archive's files. Choosing is approving the archived policy during
     restore, or saving a mode other than "none" with 'oc-box credentials'.
     """
-    return "restored_from" in data and policy(data)["mode"] == "none"
+    return strict_restore(data) and policy(data)["mode"] == "none"
 
 
 def configure(data, *, mode=None, env=(), secrets=(), clear=False):

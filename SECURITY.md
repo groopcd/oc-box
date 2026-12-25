@@ -408,8 +408,8 @@ silently falling back. Vault support is installed by default since `2.0`/`2.1`;
 use `secrets init/set` before the first V2 project launch for global delivery;
 no per-project registration is needed. Native OpenCode saved/OAuth credential
 refresh and copying remain independent in every credential mode, including
-global vault mode; only a restored workspace in mode `none` receives no saved
-login. Global vault delivery concerns env-variable entries, not
+global vault mode; only mode `none` in a newly restored workspace (below) receives
+no saved login. Global vault delivery concerns env-variable entries, not
 structured OAuth refresh-token records. Configured global mode suppresses legacy
 ambient token/env overrides, including `OPENCODE_AUTH_CONTENT`, but retains
 ordinary supported native auth copying. No plaintext OpenCode JSON secrets are
@@ -661,6 +661,9 @@ only. Because the restored files come from the archive, a restored workspace
 starts with credential mode `none`: no host variables, vault entries or saved
 OpenCode logins reach it unless you approve the archived mode and names on your
 terminal or in the dashboard review, or choose later with `oc-box credentials`.
+Its `vault` policy also never falls back to host environment forwarding. A
+workspace restored by an earlier release keeps its previous fallback and login
+copying, and an earlier release run after a rollback ignores the newer rules.
 Restore only archives you trust. A full workspace backup may contain config/auth
 values already persisted inside it; forwarded credentials are readable by the
 agent/tools and may have been saved independently of the vault transport.

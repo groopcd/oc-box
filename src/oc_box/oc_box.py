@@ -9010,7 +9010,7 @@ def credentials_command(args):
             "V2 global vault: all current entries are used at the next owning launch; their names and values remain encrypted here. "
             + (
                 "This restored workspace forwards nothing on 1.x or without a vault."
-                if "restored_from" in data
+                if credentials.strict_restore(data)
                 else "V1 keeps legacy env forwarding."
             )
         )

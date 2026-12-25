@@ -1040,6 +1040,7 @@ class WorkspaceBackupTests(unittest.TestCase):
                     output.getvalue(),
                 )
                 self.assertIn("saved OpenCode logins reach it", output.getvalue())
+                self.assertIs(restored["restored_from"]["strict_credentials"], True)
                 self.assertTrue(credentials.withholds_logins(restored))
                 if asks:
                     self.approve.assert_called_once_with(archived, standalone)

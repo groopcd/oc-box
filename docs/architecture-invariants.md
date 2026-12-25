@@ -1166,11 +1166,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   integration. Never import plaintext `opencode.json` secrets or rewrite them
   into the vault. Existing copied/container config/auth secrets remain
   independent; mode changes do not revoke credentials.
-  A restored workspace also never falls back from `vault` to `env` (V1,
-  `--no-vault`, absent vault): that would forward what its review did not show.
-  The login exception (`credentials.withholds_logins`): a restored workspace in
-  mode `none` gets no saved host login, so neither read nor copy it, until the
-  policy is approved at restore or another mode is saved.
+  Restore records `restored_from.strict_credentials`
+  (`credentials.strict_restore`), and only those workspaces get two exceptions:
+  `vault` never falls back to `env` (V1, `--no-vault`, absent vault), and mode
+  `none` neither reads nor copies a saved host login
+  (`credentials.withholds_logins`) until the policy is approved at restore or
+  another mode is saved. Never backfill the mark: earlier restores may rely on
+  the old behaviour and already received logins. Releases without it read only
+  the presence of `restored_from`, so after a rollback they load and launch such
+  an entry without the exceptions.
 - Empty initialized vaults unlock and deliver no vault entries. Wrong
   passphrases, corrupt configured vaults, missing crypto, and wrong/missing
   selected credentials must abort before setup/reset deletion, never silently

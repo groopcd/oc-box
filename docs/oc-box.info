@@ -525,10 +525,11 @@ current entries unless an explicit env/selected policy overrides it.
 Changes to vault values/names apply on the next new owner, not to
 attached clients.  With no vault, env-file fallback remains available
 with concise setup guidance.  Native OpenCode saved/OAuth credential
-refresh/copy remains independent in every mode, except that a restored
-workspace in mode ‘none’ receives none.  ‘--no-vault’ opts out for one
-owning V2 launch without saving policy.  Configured vault failures abort
-before setup; they do not silently fall back to the environment.
+refresh/copy remains independent in every mode, except that a workspace
+restored under the [current rules](#restore) receives none in mode
+‘none’.  ‘--no-vault’ opts out for one owning V2 launch without saving
+policy.  Configured vault failures abort before setup; they do not
+silently fall back to the environment.
 
 Cold startup includes image/package/plugin downloads; warm launches
 retain compatible caches.  See [Lifecycle output](#lifecycle-output) for
@@ -3903,10 +3904,10 @@ vault entries; guidance suggests ‘oc-box secrets set NAME’.  A present
 corrupt vault, wrong passphrase, or missing crypto support aborts before
 container setup/reset deletion, with no silent fallback.  Native
 OpenCode saved/OAuth credential refresh and copying remain independent
-in every credential mode (except a restored workspace in mode ‘none’,
-see [restore](#restore)), including global vault mode: env entries do
-not replace structured OAuth refresh-token records.  A vault containing
-only ‘BRAVE_API_KEY’ does not disable existing Copilot OAuth.
+in every credential mode (except mode ‘none’ in a workspace restored
+under the [current rules](#restore)), including global vault mode: env
+entries do not replace structured OAuth refresh-token records.  A vault
+containing only ‘BRAVE_API_KEY’ does not disable existing Copilot OAuth.
 Configured global mode suppresses legacy ambient token/env overrides,
 including ‘OPENCODE_AUTH_CONTENT’, but keeps ordinary supported native
 auth integration.  No plaintext OpenCode JSON secrets are imported or
@@ -4317,10 +4318,18 @@ field for the same phrase.  For a host-linked workspace, approving also
 copies your saved OpenCode logins and any secrets typed into your
 OpenCode configuration.
 
-A restored workspace never widens a ‘vault’ policy to environment
-forwarding.  Where no vault can serve it (OpenCode 1.x, ‘--no-vault’, or
-no initialized vault), it forwards no host variables.  Choose ‘env’ or
-‘selected’ to forward some.
+**Current restore rules.** Restore records, in the workspace
+registration, the two rules below about ‘vault’ fallback and saved
+logins.  A workspace restored by a release that did not record them
+keeps its previous behaviour: ‘vault’ falls back to ‘env’ forwarding,
+and saved logins are copied in mode ‘none’.  An earlier release run
+after a rollback ignores the record and behaves that way too.  Restore
+the archive again to apply the rules to an older restore.
+
+A workspace restored under the current rules never widens a ‘vault’
+policy to environment forwarding.  Where no vault can serve it (OpenCode
+1.x, ‘--no-vault’, or no initialized vault), it forwards no host
+variables.  Choose ‘env’ or ‘selected’ to forward some.
 
 To enable credentials later, for example:
 
@@ -4328,10 +4337,10 @@ To enable credentials later, for example:
      oc-box credentials --workspace WORKSPACE_ID --credential-mode selected --env-secret NAME
 
 Use ‘env’ for automatic ‘_API_KEY’/‘_TOKEN’ and ‘pass_env’ forwarding.
-While a restored workspace's mode is ‘none’, it also receives no saved
-OpenCode login (provider or MCP) from this host, although other ‘none’
-workspaces do.  Approving the archived policy, or saving another mode,
-copies them on the next launch of a host-linked workspace;
+While such a restored workspace's mode is ‘none’, it also receives no
+saved OpenCode login (provider or MCP) from this host, although other
+‘none’ workspaces do.  Approving the archived policy, or saving another
+mode, copies them on the next launch of a host-linked workspace;
 ‘--credential-mode selected’ without names copies only those logins.
 Logins already stored inside the archive come back with it.  Restore
 only archives you trust.
@@ -5926,15 +5935,15 @@ and reinstalls baseline tools.  It is mutually exclusive with
 V2-only, for one **owning** start (including ‘--import-session’), reset,
 or web invocation.  Skip vault use without changing the saved workspace
 policy.  Global mode temporarily uses legacy env-file forwarding (a
-[restored](#restore) workspace forwards nothing instead); explicit
-env/selected modes skip vault entries but retain their env constraints.
-The next normal owner uses the saved/default policy again.  Attached
-TUI/web clients reject this flag and never unlock or refresh an existing
-service.  V1, info/status/list/doctor, credentials/secrets,
-terminal/maintenance, sync, stop, repair, purge, backup/info/ restore,
-upgrade, and other non-owning commands reject it.  It does not erase
-already persisted config/auth or hide secrets from existing container
-processes.
+workspace restored under the [current rules](#restore) forwards nothing
+instead); explicit env/selected modes skip vault entries but retain
+their env constraints.  The next normal owner uses the saved/default
+policy again.  Attached TUI/web clients reject this flag and never
+unlock or refresh an existing service.  V1, info/status/list/doctor,
+credentials/secrets, terminal/maintenance, sync, stop, repair, purge,
+backup/info/ restore, upgrade, and other non-owning commands reject it.
+It does not erase already persisted config/auth or hide secrets from
+existing container processes.
 
      oc-box start --project ~/devel/demo --no-vault
      oc-box reset --project ~/devel/demo --no-vault
@@ -6855,12 +6864,13 @@ independent checks.  Changes to host config are copied at the next
 owning launch; native V2 reload inside the container does not fetch new
 host config or vault values.  Host-only executables must be installed
 inside the container.  Native OpenCode saved/OAuth credential refresh
-and copying remain independent in every credential mode (except a
-restored workspace in mode ‘none’), including global vault mode;
-refreshed container auth is not written back to host auth.  Global vault
-entries are environment variables, not replacements for structured OAuth
-refresh-token records.  Existing copied/container config/auth secrets
-remain independent; changing credential mode does not revoke them.
+and copying remain independent in every credential mode (except mode
+‘none’ in a workspace restored under the [current rules](#restore)),
+including global vault mode; refreshed container auth is not written
+back to host auth.  Global vault entries are environment variables, not
+replacements for structured OAuth refresh-token records.  Existing
+copied/container config/auth secrets remain independent; changing
+credential mode does not revoke them.
 
 On OpenCode 2.x, oc-box also sets ‘"disabled": true’ in ‘service.json’
 in the container's OpenCode config.  An ‘opencode’ command typed inside
@@ -6946,12 +6956,12 @@ current host vault entries.  A present vault replaces ambient automatic
 ‘_API_KEY’/ ‘_TOKEN’ and ‘pass_env’ forwarding, including legacy
 ‘OPENCODE_AUTH_CONTENT’ overrides; no vault present retains env-file
 fallback with setup guidance.  Ordinary native OpenCode saved/OAuth
-credential refresh/copy remains independent in every mode, except a
-restored workspace in mode ‘none’.  V1 and explicit ‘env’ policy retain
-the legacy rules below; ‘selected’ policy instead uses only selected
-credential names.  ‘--no-vault’ is a one-owning-invocation V2
-compatibility opt-out, not a saved default or a way to refresh an
-attached service.
+credential refresh/copy remains independent in every mode, except mode
+‘none’ in a workspace restored under the [current rules](#restore).  V1
+and explicit ‘env’ policy retain the legacy rules below; ‘selected’
+policy instead uses only selected credential names.  ‘--no-vault’ is a
+one-owning-invocation V2 compatibility opt-out, not a saved default or a
+way to refresh an attached service.
 
 Under legacy env forwarding, variables ending ‘_API_KEY’ or ‘_TOKEN’,
 plus ‘GH_TOKEN’ and ‘GITHUB_TOKEN’, are passed when set.  Terminal
@@ -7075,9 +7085,10 @@ oc-box vault consumer.  For one-off env-file compatibility only:
 The recommended primary V2 oc-box workflow is global vault-first,
 without sourcing a file or registering project selections.  Native
 OpenCode saved/OAuth credential refresh and copying remain independent
-in every mode, including global vault mode; only a restored workspace in
-mode ‘none’ receives none.  oc-box never imports or rewrites plaintext
-OpenCode JSON secrets into its vault.
+in every mode, including global vault mode; only mode ‘none’ in a
+workspace restored under the [current rules](#restore) receives none.
+oc-box never imports or rewrites plaintext OpenCode JSON secrets into
+its vault.
 
 Legacy env forwarding can use ‘OPENCODE_AUTH_CONTENT’ as a provider-auth
 override.  Only ‘env’ credential mode forwards it: ‘none’, ‘selected’
@@ -7483,12 +7494,12 @@ prompts remain separate.
 =========================================
 
 V2 startup copies native OpenCode saved/OAuth credentials independently
-of the oc-box vault (not into a restored workspace in mode ‘none’).
-‘--no-vault’ skips vault entries, not native authentication or the
-private output capture that protects it.  The final error after cleanup
-explains a failed startup stage.  Use the launcher diagnostic settings
-above for additional safe stage details; they do not expose captured
-private output.
+of the oc-box vault (not in mode ‘none’ of a workspace restored under
+the [current rules](#restore)).  ‘--no-vault’ skips vault entries, not
+native authentication or the private output capture that protects it.
+The final error after cleanup explains a failed startup stage.  Use the
+launcher diagnostic settings above for additional safe stage details;
+they do not expose captured private output.
 
 Some older uv-managed Python builds omit ‘os.memfd_create’ even on
 capable Linux hosts.  oc-box first uses the Python binding, or, when it
@@ -7950,20 +7961,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options252542
-Node: Lifecycle and persistence355151
-Node: Distribution images357805
-Node: Sessions and recovery363464
-Node: Devices and host permissions370434
-Node: Resource reports372791
-Node: Configuration and environment375153
-Node: Files393889
-Node: Exit status404887
-Node: Examples406295
-Node: Troubleshooting408463
-Node: Installation and manuals421184
-Node: Authors and license431975
-Node: See also432582
+Node: Options253098
+Node: Lifecycle and persistence355731
+Node: Distribution images358385
+Node: Sessions and recovery364044
+Node: Devices and host permissions371014
+Node: Resource reports373371
+Node: Configuration and environment375733
+Node: Files394576
+Node: Exit status405574
+Node: Examples406982
+Node: Troubleshooting409150
+Node: Installation and manuals421905
+Node: Authors and license432696
+Node: See also433303
 
 End Tag Table
 
