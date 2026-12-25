@@ -1704,9 +1704,14 @@ def run(
             task = lifecycle_output.preparation_label(preparation)
             hint = lifecycle_output.preparation_failure_hint(details)
             raise BoxError(f"{task} timed out. {hint}") from exc
-        raise BoxError(
+        error = BoxError(
             f"{argv[0]} exceeded its {exc.timeout}s timeout; operation stopped."
-        ) from exc
+        )
+        deadline = history_recovery.DEADLINE.get()
+        # Lets recovery report its own time limit, not a generic failure.
+        if deadline is not None and time.monotonic() >= deadline:
+            error.history_budget_expired = True
+        raise error from exc
     history_recovery.remaining()
     if check and result.returncode:
         if tracked_preparation:
