@@ -4176,6 +4176,7 @@ class CopiedSourceTests(unittest.TestCase):
             rows += f"CREATE TABLE {table} (id TEXT); INSERT INTO {table} VALUES ('x');"
         with contextlib.closing(sqlite3.connect(self.database)) as store:
             store.executescript(rows)
+        os.chmod(self.database, 0o600)
 
     def copy(self, deadline=None):
         return history_reader.copy_history_source(
@@ -4219,6 +4220,45 @@ class CopiedSourceTests(unittest.TestCase):
         self.assertEqual(
             hashlib.sha256(self.database.read_bytes()).hexdigest(), before
         )
+
+    def test_copy_applies_the_store_checks_an_earlier_refusal_may_have_skipped(self):
+        outside = self.home.parent / "outside"
+        outside.mkdir()
+        other = outside / "other.db"
+        other.write_bytes(self.database.read_bytes())
+        other.chmod(0o600)
+        kept = self.database.read_bytes()
+        sidecar = self.database.with_name(self.database.name + "-wal")
+        journal = self.database.with_name(self.database.name + "-journal")
+        link = self.data.parent / "linked-database"
+
+        def replace_database():
+            self.database.unlink()
+            self.database.symlink_to(other)
+
+        for name, spoil, category in (
+            ("database link", replace_database, "database-unsafe"),
+            ("sidecar link", lambda: sidecar.symlink_to(other), "database-unsafe"),
+            ("journal", lambda: journal.write_bytes(b""), "database-unsafe"),
+            ("group write", lambda: self.database.chmod(0o620), "database-unsafe"),
+            ("hard link", lambda: link.hardlink_to(self.database), "database-unsafe"),
+            (
+                "blobs link",
+                lambda: (self.data / "blobs").symlink_to(outside),
+                "blob-state",
+            ),
+        ):
+            with self.subTest(name=name):
+                spoil()
+                self.root = self.root.parent / name.replace(" ", "-")
+                self.root.mkdir()
+                with self.assertRaisesRegex(history_reader.Refusal, category):
+                    self.copy()
+                for path in (sidecar, journal, link, self.data / "blobs"):
+                    path.unlink(missing_ok=True)
+                self.database.unlink()
+                self.database.write_bytes(kept)
+                self.database.chmod(0o600)
 
     def test_copy_refuses_without_space_time_or_a_readable_store(self):
         full = SimpleNamespace(free=0)
