@@ -1039,7 +1039,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "https://uploads.github.com/repos/groopcd/oc-box/releases/",
             github_release_job,
         )
-        self.assertIn("-F draft=false", github_release_job)
+        self.assertIn('"-F", "draft=false"', github_release_job)
         self.assertIn("--require-listed", github_release_job)
         self.assertIn("sleeps=(2 3 5 5)", github_release_job)
         self.assertIn("for attempt in 1 2 3 4 5; do", github_release_job)
@@ -1359,6 +1359,12 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "            print(json.dumps([[state['release'], *state.get('extra_releases', [])]]))\n"
             "    else:\n"
             "        print(json.dumps([[state['release'], *state.get('extra_releases', [])]]))\n"
+            "elif method == 'GET' and endpoint.endswith('/assets?per_page=100'):\n"
+            "    assert '--paginate' in args and '--slurp' in args\n"
+            "    pages = [state['release']['assets']]\n"
+            "    if state['case'] == 'unexpected-asset-on-later-page':\n"
+            "        pages.append([{'name': 'unreviewed.txt'}])\n"
+            "    print(json.dumps(pages))\n"
             "elif method == 'GET':\n"
             "    print(json.dumps(state['release']))\n"
             "elif method == 'POST':\n"
@@ -1379,6 +1385,8 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "    state['release']['published_at'] = '2026-11-13T00:00:00Z'\n"
             "    if state.get('drop_asset_on_patch'):\n"
             "        state['release']['assets'] = state['release']['assets'][:-1]\n"
+            "    if state['case'] == 'unexpected-asset-after-patch':\n"
+            "        state['release']['assets'].append({'name': 'unreviewed.txt'})\n"
             "    state_path.write_text(json.dumps(state))\n"
             "    print(json.dumps(state['release']))\n"
             "else:\n"
@@ -1496,6 +1504,42 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                 [],
             ),
             (
+                "unexpected-existing-attachment",
+                [asset_record(self.dist / "SHA256SUMS", name="unreviewed.txt")],
+                False,
+                False,
+                False,
+                [],
+                1,
+                False,
+                [],
+                [],
+            ),
+            (
+                "unexpected-asset-on-later-page",
+                [],
+                False,
+                False,
+                False,
+                [],
+                1,
+                False,
+                all_names,
+                [],
+            ),
+            (
+                "unexpected-asset-after-patch",
+                [],
+                False,
+                False,
+                False,
+                [],
+                1,
+                False,
+                all_names,
+                [],
+            ),
+            (
                 "missing-asset-after-patch",
                 [],
                 False,
@@ -1549,6 +1593,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                 state_file.write_text(
                     json.dumps(
                         {
+                            "case": label,
                             "release": rel,
                             "mutable_on_patch": mutable_on_patch,
                             "drop_asset_on_patch": drop_on_patch,
@@ -1619,8 +1664,18 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                     sleep_log.read_text().splitlines() if sleep_log.exists() else []
                 )
                 self.assertEqual(sleeps, expected_sleeps)
-                patched = any(line.startswith("PATCH ") for line in calls)
-                if ok or mutable_on_patch:
+                patch_calls = [
+                    index
+                    for index, line in enumerate(calls)
+                    if line.startswith("PATCH ")
+                ]
+                patched = bool(patch_calls)
+                if patched:
+                    self.assertEqual(len(patch_calls), 1)
+                    self.assertTrue(
+                        calls[patch_calls[0] - 1].endswith("/assets?per_page=100")
+                    )
+                if ok or mutable_on_patch or label == "unexpected-asset-after-patch":
                     self.assertTrue(patched)
                     self.assertEqual(
                         json.loads(state_file.read_text())["release"]["draft"], False
@@ -1806,6 +1861,7 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
         self.release = self.publication()
         self.release["immutable"] = True
         self.paths = self.write_archives()
+        self.release["assets"] = [self.asset(path) for path in self.paths]
         self.version = self.identity["distribution_version"]
         self.endpoint = f"https://pypi.org/pypi/oc-box/{self.version}/json"
         self.release_path = self.work / "release.json"
@@ -1908,46 +1964,50 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
         )
         return observed
 
-    def test_exact_published_pair_matches_present_github_assets(self):
+    def test_exact_published_pair_matches_both_github_assets(self):
         metadata = self.metadata()
-        for assets in ([], self.paths[:1], self.paths):
-            with self.subTest(attached_count=len(assets)):
-                self.release["assets"] = [self.asset(path) for path in assets]
-                routes = self.routes(metadata)
-                with patch.dict(
-                    os.environ,
-                    {
-                        "HTTPS_PROXY": "http://synthetic-user:secret@proxy.invalid",
-                        "PERSONAL_GITHUB_TOKEN": "synthetic-token",
-                        "GH_TOKEN": "synthetic-token",
-                    },
-                ):
-                    observed = self.run_cli(routes, expected="true")
-                self.assertEqual(
-                    [request.full_url for _, request, _ in observed], list(routes)
+        routes = self.routes(metadata)
+        with patch.dict(
+            os.environ,
+            {
+                "HTTPS_PROXY": "http://synthetic-user:secret@proxy.invalid",
+                "PERSONAL_GITHUB_TOKEN": "synthetic-token",
+                "GH_TOKEN": "synthetic-token",
+            },
+        ):
+            observed = self.run_cli(routes, expected="true")
+        self.assertEqual([request.full_url for _, request, _ in observed], list(routes))
+        for opener, request, timeout in observed:
+            self.assertEqual(timeout, 20)
+            self.assertEqual(request.get_method(), "GET")
+            self.assertIn("no-cache", request.get_header("Cache-control"))
+            self.assertEqual(request.get_header("Accept-encoding"), "identity")
+            self.assertIsNone(request.get_header("Authorization"))
+            self.assertIsNone(request.get_header("Proxy-authorization"))
+            self.assertTrue(
+                any(
+                    isinstance(handler, published.NoRedirect)
+                    for handler in opener.handlers
                 )
-                for opener, request, timeout in observed:
-                    self.assertEqual(timeout, 20)
-                    self.assertEqual(request.get_method(), "GET")
-                    self.assertIn("no-cache", request.get_header("Cache-control"))
-                    self.assertEqual(request.get_header("Accept-encoding"), "identity")
-                    self.assertIsNone(request.get_header("Authorization"))
-                    self.assertIsNone(request.get_header("Proxy-authorization"))
-                    self.assertTrue(
-                        any(
-                            isinstance(handler, published.NoRedirect)
-                            for handler in opener.handlers
-                        )
-                    )
-                    for handler in opener.handlers:
-                        if isinstance(handler, ProxyHandler):
-                            self.assertEqual(handler.proxies, {})
-                        self.assertNotIsInstance(
-                            handler,
-                            (AbstractBasicAuthHandler, AbstractDigestAuthHandler),
-                        )
+            )
+            for handler in opener.handlers:
+                if isinstance(handler, ProxyHandler):
+                    self.assertEqual(handler.proxies, {})
+                self.assertNotIsInstance(
+                    handler, (AbstractBasicAuthHandler, AbstractDigestAuthHandler)
+                )
+
+    def test_missing_github_assets_refuse_even_when_pypi_has_both_files(self):
+        for assets in ([], self.paths[:1], self.paths[1:]):
+            with self.subTest(attached=[path.name for path in assets]):
+                self.release["assets"] = [self.asset(path) for path in assets]
+                observed = self.run_cli(self.routes(self.metadata()), expected=None)
+                self.assertEqual(
+                    [request.full_url for _, request, _ in observed], [self.endpoint]
+                )
 
     def test_only_direct_exact_version_404_reports_absence(self):
+        self.release["assets"] = []
         observed = self.run_cli(
             {self.endpoint: self.error(self.endpoint, 404)}, expected="false"
         )
@@ -2071,13 +2131,16 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
                 routes[url] = response
                 self.assertEqual(len(self.run_cli(routes, expected=None)), 2)
 
-        self.release["assets"] = [
-            self.asset(self.paths[0], digest="sha256:" + "0" * 64)
-        ]
-        self.assertEqual(len(self.run_cli(self.routes(metadata), expected=None)), 3)
-        self.release["assets"] = []
-        # Even canonical files agreeing with PyPI's hashes must bind to the tag.
+        for index, path in enumerate(self.paths):
+            with self.subTest(mismatched=path.name):
+                self.release["assets"] = [self.asset(asset) for asset in self.paths]
+                self.release["assets"][index]["digest"] = "sha256:" + "0" * 64
+                self.assertEqual(
+                    len(self.run_cli(self.routes(metadata), expected=None)), 3
+                )
+        # Even when both services agree on the hashes, the files must bind to the tag.
         self.write_archives(change=self.mutate_json("wheel", "commit", "0" * 40))
+        self.release["assets"] = [self.asset(path) for path in self.paths]
         self.assertEqual(
             len(self.run_cli(self.routes(self.metadata()), expected=None)), 3
         )

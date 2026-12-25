@@ -167,6 +167,12 @@ def verify(root, tag, release, *, allow_draft=False):
         return False
 
     files = release_files(metadata, version)
+    # PyPI's digests identify its own downloads. Both files also need a record
+    # on the independently verified immutable GitHub release.
+    if artifacts.published_assets(release, files).keys() != files.keys():
+        raise ValueError(
+            "Both immutable GitHub package assets are required to verify PyPI"
+        )
     with tempfile.TemporaryDirectory(prefix="oc-box-published-release-") as directory:
         directory = Path(directory)
         expected_digests = {}

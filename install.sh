@@ -217,7 +217,10 @@ main() {
         base=$home/.cache
     fi
     work=$(mktemp -d "$base/oc-box-install.XXXXXXXX")
-    trap 'cd / && rm -rf -- "$work"' EXIT HUP INT TERM
+    trap 'cd / && rm -rf -- "$work"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     cd "$work"
     env -i PATH="$PATH" HOME="$HOME" PYTHONNOUSERSITE=1 \
         python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "Python 3.10+ is required")'

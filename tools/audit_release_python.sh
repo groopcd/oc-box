@@ -8,8 +8,12 @@ shift 2
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/oc-box-python-audit.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
 
-python3 -m venv "$work/scanner"
-"$work/scanner/bin/python" -m pip install --only-binary=:all: 'pip-audit==2.10.1'
+python3 -I -m venv "$work/scanner"
+scanner="$work/scanner/bin/python"
+PIP_CONFIG_FILE=/dev/null "$scanner" -I -m pip --isolated install \
+    --index-url https://pypi.org/simple --require-hashes --only-binary=:all: \
+    --no-deps -r tools/release-audit-requirements.txt
+"$scanner" -I -m pip --isolated check
 
 # Resolve the venv's installed metadata without importing packages or .pth
 # hooks from the environment being audited.
@@ -18,7 +22,7 @@ from pathlib import Path
 root = str(Path(sys.argv[1]).absolute())
 print(sysconfig.get_path("purelib", "venv", vars={"base": root, "platbase": root}))' "$target")
 status=0
-"$work/scanner/bin/python" -m pip_audit --path "$site" --strict \
+"$scanner" -I -m pip_audit --path "$site" --strict \
     --progress-spinner off --timeout 20 --format json --output "$work/audit.json" \
     || status=$?
 python3 tools/check_security_scan.py python "$work/audit.json" \

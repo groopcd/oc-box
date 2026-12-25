@@ -308,10 +308,10 @@ jobs:
           sudo apt-get -c "$apt_config" update
           sudo apt-get -c "$apt_config" install -y --no-install-recommends age
           python -m venv "$RUNNER_TEMP/oc-box-build"
-          python tools/release_python_deps.py --verify-lock tools/release-build-requirements.lock
+          python tools/release_python_deps.py --verify-lock tools/release-build-requirements.txt
           "$RUNNER_TEMP/oc-box-build/bin/python" -m pip install \
             --require-hashes --only-binary=:all: --no-deps \
-            --upgrade -r tools/release-build-requirements.lock
+            --upgrade -r tools/release-build-requirements.txt
       - name: Gate the resolved Python release dependencies
         env:
           CANDIDATE: ${{ needs.candidate.outputs.commit }}
@@ -360,7 +360,7 @@ jobs:
           fi
       - name: Run release, packaging, and security regressions in locked build venv
         # Full 426+ module regression coverage under the identical hash-pinned
-        # tools/release-build-requirements.lock venv (Python 3.13) and Python
+        # tools/release-build-requirements.txt venv (Python 3.13) and Python
         # 3.10 runs across 4 parallel shards in the required `source` gate.
         run: >-
           "$RUNNER_TEMP/oc-box-build/bin/python" -B tools/run_tests.py -s tests
@@ -586,10 +586,6 @@ jobs:
               "validated-identity.json": "application/json",
               "SHA256SUMS": "text/plain",
           }
-          expected_packages = {
-              f"oc_box-{version}-py3-none-any.whl",
-              f"oc_box-{version}.tar.gz",
-          }
           local_files = {}
           for name in upload_order:
               path = bundle / name
@@ -600,25 +596,23 @@ jobs:
                   "sha256:" + hashlib.sha256(data).hexdigest(),
               )
 
-          assets = release.get("assets")
-          assert isinstance(assets, list) and len(assets) <= 8192
-          existing = {}
-          for asset in assets:
-              assert isinstance(asset, dict) and isinstance(asset.get("name"), str)
-              name = asset["name"]
-              assert name not in existing
-              existing[name] = asset
-              if name.endswith((".whl", ".tar.gz")):
-                  assert name in expected_packages
-
-          for name in upload_order:
-              if name in existing:
+          def check_assets(assets, *, complete):
+              assert isinstance(assets, list) and len(assets) <= len(local_files)
+              observed = set()
+              for asset in assets:
+                  assert isinstance(asset, dict) and isinstance(asset.get("name"), str)
+                  name = asset["name"]
+                  assert name in local_files and name not in observed
+                  observed.add(name)
                   _, size, expected_digest = local_files[name]
-                  asset = existing[name]
                   assert asset.get("state") == "uploaded"
                   assert type(asset.get("size")) is int and asset["size"] == size
                   assert asset.get("digest") == expected_digest
+              if complete:
+                  assert observed == local_files.keys()
+              return observed
 
+          existing = check_assets(release.get("assets"), complete=False)
           for name in upload_order:
               if name in existing:
                   continue
@@ -645,48 +639,31 @@ jobs:
               assert uploaded.get("state") == "uploaded"
               assert type(uploaded.get("size")) is int and uploaded["size"] == size
               assert uploaded.get("digest") == expected_digest
-          PY
-          gh api --hostname github.com -X PATCH "repos/groopcd/oc-box/releases/$RELEASE_ID" \
-            -F draft=false > "$RUNNER_TEMP/oc-box-published-release.json"
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
 
-          runner_temp = Path(os.environ["RUNNER_TEMP"])
-          bundle = runner_temp / "release-artifacts"
-          release_id = int(os.environ["RELEASE_ID"])
-          release_tag = os.environ["RELEASE_TAG"]
-          identity = json.loads((bundle / "validated-identity.json").read_text())
-          version = identity["distribution_version"]
-          expected_names = (
-              f"oc_box-{version}-py3-none-any.whl",
-              f"oc_box-{version}.tar.gz",
-              "validated-identity.json",
-              "SHA256SUMS",
+          endpoint = f"repos/groopcd/oc-box/releases/{release_id}"
+          gh_api = ["gh", "api", "--hostname", "github.com"]
+          # Upload responses only confirm individual writes. Read the complete
+          # inventory again so another attachment cannot pass unnoticed.
+          pages = json.loads(
+              subprocess.check_output(
+                  [*gh_api, "--paginate", "--slurp", f"{endpoint}/assets?per_page=100"],
+                  text=True,
+              )
           )
-          published = json.loads((runner_temp / "oc-box-published-release.json").read_text())
+          assert isinstance(pages, list) and all(isinstance(page, list) for page in pages)
+          check_assets([asset for page in pages for asset in page], complete=True)
+          published = json.loads(
+              subprocess.check_output(
+                  [*gh_api, "-X", "PATCH", endpoint, "-F", "draft=false"], text=True
+              )
+          )
           assert published.get("id") == release_id
           assert published.get("draft") is False
           assert published.get("immutable") is True
           assert published.get("tag_name") == release_tag
           assert published.get("prerelease") is release_tag.endswith(".dev0")
-          assets = published.get("assets")
-          assert isinstance(assets, list) and len(assets) <= 8192
-          by_name = {}
-          for asset in assets:
-              assert isinstance(asset, dict) and isinstance(asset.get("name"), str)
-              name = asset["name"]
-              assert name not in by_name
-              by_name[name] = asset
-          for name in expected_names:
-              assert name in by_name
-              data = (bundle / name).read_bytes()
-              asset = by_name[name]
-              assert asset.get("state") == "uploaded"
-              assert type(asset.get("size")) is int and asset["size"] == len(data)
-              assert asset.get("digest") == "sha256:" + hashlib.sha256(data).hexdigest()
+          check_assets(published.get("assets"), complete=True)
+          (runner_temp / "oc-box-published-release.json").write_text(json.dumps(published))
           PY
           listed=false
           sleeps=(2 3 5 5)
