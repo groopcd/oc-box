@@ -396,7 +396,8 @@ test("mounting and showing controls are idle and do not touch the native frame o
   assert.equal(f.opens, 0);
   assert.deepEqual(f.inputs, []);
   assert.equal(f.screen(), undefined);
-  assert.match(f.mount.textContent, /Approve on the host/);
+  assert.match(f.mount.textContent, /host-selected existing session terminal/);
+  assert.doesNotMatch(f.mount.textContent, /approve on the host/i);
   assert.match(f.mount.textContent, /Do not enter passwords/);
   assert.equal(f.find("button", request).type, "button");
   assert.ok(f.mount.tree.some(node => node.className === "workspace-manager-toolbar"));

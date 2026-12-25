@@ -23,6 +23,7 @@ _WORD = base64.urlsafe_b64encode(_VALUE).rstrip(b"=")
 _ENROLL = b"invite=" + _WORD + b"&key=" + _WORD
 _PIN = b"slot=" + _WORD + b"&commitment=" + _WORD + b"&proof=" + _WORD
 _REDEEM = b"binding=" + _WORD + b"&opening=" + _WORD
+_PROOF = bytes(range(32, 64))
 
 
 def wire(site, method, path, *, origin=None, body=b"", headers=()):
@@ -810,3 +811,376 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             self.send(pair.manager, raw)
             self.assertEqual(len(received), 1)
             self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+
+class _TerminalBroker:
+    """Stands in for the live Studio terminal broker at the ingress seam."""
+
+    def __init__(self):
+        self.challenged, self.served = [], []
+        self.nonce = _VALUE
+        self.on_challenge = None
+
+    def challenge(self, use, *, proof, deadline):
+        self.challenged.append(proof)
+        if self.on_challenge is not None:
+            self.on_challenge()
+        return self.nonce
+
+    def serve(self, use, upgrade, *, deadline):
+        self.served.append(upgrade)
+        use.stream.settimeout(2)
+        use.stream.sendall(upgrade.reply)
+
+
+class TerminalHandshakeTests(GuestOwnerFixture, unittest.TestCase):
+    """The browser terminal challenge and upgrade live Studio serves."""
+
+    def listen(self, stack, *, broker=True, **page_changes):
+        proof = self.seal(stack)
+        allocation = ports.DualReservations()
+        stack.callback(allocation.close)
+        pair = self.pair = allocation.take()
+        page = ingress.page.load(
+            pair,
+            selected=stock_session.selected_session(
+                pair.native.origin, "ses_fixture", "/synthetic/project", live=True
+            ),
+            chat=True,
+            settings=True,
+            auto_panels=True,
+            terminal=True,
+            single_lifetime_terminal=False,
+        )
+        self.broker = _TerminalBroker()
+        self.lookups = 0
+        self.dispatched = []
+        self.on_phase = self.on_lookup = None
+
+        def run_once(name):
+            hook = getattr(self, name)
+            setattr(self, name, None)
+            if hook is not None:
+                hook()
+
+        def observe(listening, *, role, deadline):
+            run_once("on_phase")
+            return self.snapshot
+
+        def lookup():
+            self.lookups += 1
+            run_once("on_lookup")
+            return self.broker
+
+        def handler(request, *, deadline, current):
+            self.dispatched.append(request.operation)
+
+        coordinator = ingress.bind_ingress(
+            proof,
+            allocation,
+            pair,
+            observe_phase=observe,
+            manager=handler,
+            native=handler,
+            _manager_reads=True,
+            _manager_page=replace(page, **page_changes),
+            _terminal_broker=lookup if broker else None,
+        )
+        self.snapshot = ingress.PhaseSnapshot(
+            coordinator._listening, ingress.Phase.MANAGER_READS
+        )
+        stack.callback(coordinator.drain_review)
+        self.assertTrue(coordinator.start())
+        return coordinator
+
+    def challenge(
+        self,
+        *,
+        method=b"POST",
+        path=ingress.terminal_wire.CHALLENGE_PATH,
+        origin=...,
+        content_type=b"application/octet-stream",
+        length=b"32",
+        body=_PROOF,
+        headers=(),
+    ):
+        site = self.pair.manager
+        headers = list(headers)
+        if content_type is not None:
+            headers.append(b"Content-Type: " + content_type)
+        if length is not None:
+            headers.append(b"Content-Length: " + length)
+        origin = site.origin if origin is ... else origin
+        return wire(site, method, path, origin=origin, headers=headers) + body
+
+    def upgrade(self, *, site=None, origin=..., proof=True, headers=()):
+        site = site or self.pair.manager
+        protocol = ingress.terminal_wire.PROTOCOL
+        if proof:
+            protocol += b", oc-box.proof." + b".".join(
+                base64.urlsafe_b64encode(value).rstrip(b"=")
+                for value in (_VALUE, _PROOF)
+            )
+        return wire(
+            site,
+            b"GET",
+            ingress.terminal_wire.PATH,
+            origin=site.origin if origin is ... else origin,
+            headers=(
+                b"Connection: Upgrade",
+                b"Upgrade: websocket",
+                b"Sec-WebSocket-Version: 13",
+                b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+                b"Sec-WebSocket-Protocol: " + protocol,
+                *headers,
+            ),
+        )
+
+    def exchange(self, raw, *, site=None, pause=None, act=None):
+        """Return the whole reply, optionally acting while ingress is paused."""
+        entered, proceed = Event(), Event()
+
+        def hold():
+            entered.set()
+            proceed.wait(3)
+
+        if pause is not None:
+            setattr(self, pause, hold)
+        address = (site or self.pair.manager).address
+        with socket.create_connection(address, timeout=4) as peer:
+            peer.sendall(raw)
+            if pause is not None:
+                try:
+                    self.assertTrue(entered.wait(2))
+                    act(peer)
+                finally:
+                    proceed.set()
+            reply = bytearray()
+            # Closing with unread surplus may reset instead of ending cleanly.
+            with suppress(ConnectionResetError):
+                while chunk := peer.recv(4096):
+                    reply += chunk
+        return bytes(reply)
+
+    def replace_phase(self):
+        self.snapshot = replace(self.snapshot)  # Same values, another record.
+
+    def assert_challenge_accepted(self):
+        before = len(self.broker.challenged)
+        head, _, word = self.exchange(self.challenge()).partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200 OK\r\n"), head)
+        self.assertIn(b"\r\nContent-Length: 43\r\n", head)
+        self.assertIn(b"\r\nCache-Control: no-store\r\n", head)
+        self.assertEqual(word, _WORD)
+        self.assertEqual(self.broker.challenged[before:], [_PROOF])
+        self.assertEqual(self.dispatched, [])
+
+    def assert_upgrade_accepted(self):
+        before = len(self.broker.served)
+        reply = self.exchange(self.upgrade())
+        [served] = self.broker.served[before:]
+        self.assertTrue(reply.startswith(b"HTTP/1.1 101 Switching Protocols\r\n"))
+        self.assertEqual(reply, served.reply)
+        self.assertEqual(
+            (served.origin, served.challenge, served.proof),
+            (self.pair.manager.origin, _VALUE, _PROOF),
+        )
+        self.assertEqual(self.dispatched, [])
+
+    def assert_no_broker_lookup(self, raw, **options):
+        self.assertEqual(self.exchange(raw, **options), b"")
+        self.assertEqual(self.lookups, 0)
+        self.assertEqual(self.dispatched, [])
+
+    def test_challenge_framing_is_only_routed_on_an_enabled_manager(self):
+        def parse(role, *, enabled):
+            site = SimpleNamespace(role=role, authority="a" * 32 + ".localhost:13456")
+            site.origin = "http://" + site.authority
+            self.pair = SimpleNamespace(manager=site)
+            head = self.challenge(body=b"")[:-4]
+            return ingress._head(head, site, terminal_enabled=enabled)
+
+        operation, phases, _, size, *_ = parse(ports.Role.MANAGER, enabled=True)
+        self.assertIs(operation, ingress.Operation.TERMINAL_CHALLENGE)
+        self.assertEqual(phases, (ingress.Phase.MANAGER_READS,))
+        self.assertEqual(size, 32)
+        for role, enabled in ((ports.Role.NATIVE, True), (ports.Role.MANAGER, False)):
+            with (
+                self.subTest(role=role, enabled=enabled),
+                self.assertRaises(ingress.IngressError),
+            ):
+                parse(role, enabled=enabled)
+
+    def test_challenge_refuses_every_other_request_shape(self):
+        with ExitStack() as stack:
+            coordinator = self.listen(stack)
+            path = ingress.terminal_wire.CHALLENGE_PATH
+            bad = {
+                "method": self.challenge(method=b"GET"),
+                "query": self.challenge(path=path + b"?a=b"),
+                "child path": self.challenge(path=path + b"/a"),
+                "missing Origin": self.challenge(origin=None),
+                "native Origin": self.challenge(origin=self.pair.native.origin),
+                "null Origin": self.challenge(origin="null"),
+                "cookie": self.challenge(headers=(b"Cookie: synthetic=1",)),
+                "missing type": self.challenge(content_type=None),
+                "form type": self.challenge(content_type=ingress._FORM),
+                "missing length": self.challenge(length=None),
+                "short length": self.challenge(length=b"31"),
+                "long length": self.challenge(length=b"33"),
+                "padded length": self.challenge(length=b"032"),
+                "surplus": self.challenge(body=_PROOF + b"x"),
+            }
+            for case, raw in bad.items():
+                with self.subTest(case=case):
+                    self.assert_no_broker_lookup(raw)
+            self.assertEqual(self.broker.challenged, [])
+            self.assert_challenge_accepted()
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_challenge_needs_the_current_phase_and_an_open_peer(self):
+        with ExitStack() as stack:
+            coordinator = self.listen(stack)
+            current = self.snapshot
+            for case, snapshot in (
+                ("phase", replace(current, phase=ingress.Phase.DOCUMENT_PROVED)),
+                (
+                    "listener",
+                    replace(current, listening=replace(current.listening)),
+                ),
+                (
+                    "record type",
+                    SimpleNamespace(listening=current.listening, phase=current.phase),
+                ),
+            ):
+                with self.subTest(case=case):
+                    self.snapshot = snapshot
+                    self.assert_no_broker_lookup(self.challenge())
+            self.snapshot = current
+            for case, act in (
+                ("half-close", lambda peer: peer.shutdown(socket.SHUT_WR)),
+                ("queued surplus", lambda peer: peer.sendall(b"x")),
+            ):
+                with self.subTest(case=case):
+                    self.assert_no_broker_lookup(
+                        self.challenge(), pause="on_phase", act=act
+                    )
+            self.assertEqual(self.broker.challenged, [])
+            self.assert_challenge_accepted()
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_challenge_reply_is_only_an_exact_current_nonce(self):
+        with ExitStack() as stack:
+            coordinator = self.listen(stack)
+            for nonce in (None, b"n" * 31, b"n" * 33, bytearray(32), "n" * 32):
+                with self.subTest(nonce=type(nonce).__name__, size=len(nonce or "")):
+                    self.broker.nonce = nonce
+                    self.assertEqual(self.exchange(self.challenge()), b"")
+            self.broker.nonce = _VALUE
+
+            def refuse():
+                raise ValueError("synthetic refusal")
+
+            self.broker.on_challenge = refuse
+            self.assertEqual(self.exchange(self.challenge()), b"")
+            # Revoked while the broker minted the nonce.
+            self.broker.on_challenge = self.replace_phase
+            self.assertEqual(self.exchange(self.challenge()), b"")
+            self.broker.on_challenge = None
+
+            # Revoked before the broker was asked.
+            asked = len(self.broker.challenged)
+            self.on_lookup = self.replace_phase
+            self.assertEqual(self.exchange(self.challenge()), b"")
+            self.assertEqual(len(self.broker.challenged), asked)
+
+            broker, self.broker = self.broker, None
+            self.assertEqual(self.exchange(self.challenge()), b"")
+            self.broker = broker
+            self.assert_challenge_accepted()
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_upgrade_hands_the_parsed_request_to_the_broker(self):
+        with ExitStack() as stack:
+            coordinator = self.listen(stack)
+            self.assert_upgrade_accepted()
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_upgrade_refuses_other_listeners_phases_and_requests(self):
+        with ExitStack() as stack:
+            coordinator = self.listen(stack)
+            native = self.pair.native
+            for case, raw, site in (
+                ("native listener", self.upgrade(site=native), native),
+                ("native Origin", self.upgrade(origin=native.origin), None),
+                ("missing Origin", self.upgrade(origin=None), None),
+                ("missing proof", self.upgrade(proof=False), None),
+                ("cookie", self.upgrade(headers=(b"Cookie: synthetic=1",)), None),
+            ):
+                with self.subTest(case=case):
+                    self.assert_no_broker_lookup(raw, site=site)
+            current = self.snapshot
+            for case, snapshot in (
+                ("phase", replace(current, phase=ingress.Phase.DOCUMENT_PROVED)),
+                (
+                    "listener",
+                    replace(current, listening=replace(current.listening)),
+                ),
+                (
+                    "record type",
+                    SimpleNamespace(listening=current.listening, phase=current.phase),
+                ),
+            ):
+                with self.subTest(case=case):
+                    self.snapshot = snapshot
+                    self.assert_no_broker_lookup(self.upgrade())
+            self.snapshot = current
+            self.on_lookup = self.replace_phase
+            self.assertEqual(self.exchange(self.upgrade()), b"")
+            broker, self.broker = self.broker, None
+            self.assertEqual(self.exchange(self.upgrade()), b"")
+            self.broker = broker
+            self.assertEqual(broker.served, [])
+            self.assert_upgrade_accepted()
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_upgrade_refuses_surplus_bytes_and_a_closed_peer(self):
+        with ExitStack() as stack:
+            coordinator = self.listen(stack)
+            surplus = lambda peer: peer.sendall(b"x")
+            half_close = lambda peer: peer.shutdown(socket.SHUT_WR)
+            self.assert_no_broker_lookup(self.upgrade() + b"x")
+            for case, act in (("surplus", surplus), ("half-close", half_close)):
+                with self.subTest(case=case, when="before the broker lookup"):
+                    self.assert_no_broker_lookup(
+                        self.upgrade(), pause="on_phase", act=act
+                    )
+            for case, act in (("surplus", surplus), ("half-close", half_close)):
+                with self.subTest(case=case, when="during the broker lookup"):
+                    reply = self.exchange(self.upgrade(), pause="on_lookup", act=act)
+                    self.assertEqual(reply, b"")
+                    self.assertEqual(self.broker.served, [])
+            self.assert_upgrade_accepted()
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_terminal_routes_require_a_broker_and_a_terminal_page(self):
+        for case, options, enabled in (
+            ("no broker", {"broker": False}, False),
+            ("no terminal assets", {"terminal_assets": None}, False),
+            ("no terminal mode", {"live_terminal": False}, False),
+            ("workspace only", {"live_terminal": False, "workspace_only": True}, True),
+        ):
+            with self.subTest(case=case), ExitStack() as stack:
+                coordinator = self.listen(stack, **options)
+                if enabled:
+                    self.assert_challenge_accepted()
+                    self.assert_upgrade_accepted()
+                else:
+                    self.assert_no_broker_lookup(self.challenge())
+                    self.assert_no_broker_lookup(self.upgrade())
+                    self.assertEqual(self.broker.challenged, [])
+                self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+            # A binding is one-shot; the next case needs its own original owner.
+            self.owner = type(self.owner)(
+                self.owner.box, self.path, self.data, guest_stop_token=self.token
+            )
