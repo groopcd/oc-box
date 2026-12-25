@@ -226,7 +226,12 @@ oc-box --version
 ### GitHub installation layout
 
 The installer copies the launcher to `~/.local/share/oc-box` and creates
-`~/.local/bin/oc-box`. Add the bin directory to PATH if needed.
+`~/.local/bin/oc-box`. Add the bin directory to PATH if needed. The wrapper
+records the absolute path of the Python interpreter that installed it, so it does
+not look `python3` up on `PATH`; `/usr/bin/python3` is used if that interpreter
+is later removed. Install with a system Python, not one from a virtual
+environment or a project folder. See
+[host programs and project folders](../SECURITY.md#project-folders-and-host-programs).
 The ordinary CLI loads only Python's standard library at startup and needs no
 documentation build tools; `vault`, `tui`, and Studio (`web`) are installed by
 default and can be omitted or removed with `--no-*` / `oc-box upgrade --without-*`.
@@ -292,6 +297,11 @@ oc-box upgrade --stable      # Return to stable; warns if this downgrades code
 oc-box upgrade --auto-update on
 oc-box upgrade --auto-update off
 ```
+
+An installation whose wrapper still runs plain `python3` looks it up on `PATH`.
+Upgrade it from your home folder with no activated environment. If that upgrade
+runs automatically, the older launcher may report that it could not verify the
+update; the new version is installed and starts on the next launch.
 
 Automatic updates are **opt-in**. The active launcher can check the saved
 GitHub channel and continue in a verified target with the same arguments.

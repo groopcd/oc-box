@@ -1222,6 +1222,17 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   longer ships, and only links whose target is exactly `current/<their name>`.
   Rollback recreates the links for the files the chosen release actually has,
   and only where nothing exists at that name.
+- **Project folders never supply host programs.** A container can write its
+  project, so the wrapper (`host_file_open_policy.launcher_bytes`) names a
+  recorded base interpreter absolutely, falls back only to `/usr/bin/python3`,
+  and never searches `PATH`. `host_environment` drops relative and project
+  `PATH` entries and Python hook variables before `entrypoint()` or the
+  installer looks anything up; `install.sh` has the shell equivalent, using only
+  builtins. Verification accepts byte-exact wrappers only: the current template
+  or an earlier one. Rollback reads `LAUNCHER_MARK` in the target release and
+  writes the form that release can verify. Change `LAUNCHER_FORM` with the
+  template, and never change what `_snapshot` hashes into the activation token
+  that an older updater passes to a newer installer.
 - **`updater.py` / `install.sh`**: Public GitHub upgrades and one-line
   bootstrap. Updates fetch the fixed public HTTPS upstream anonymously with
   sanitized Git configuration/environment. Never reuse publishing/provider
