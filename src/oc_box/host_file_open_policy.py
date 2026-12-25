@@ -160,8 +160,16 @@ def legacy_launcher_warning(home, release):
         interpreter = recorded_interpreter()
     except _OFF:
         interpreter = _SYSTEM_PYTHON
-    # By absolute paths, so that running it looks nothing up on PATH either.
-    command = [interpreter, "-E", "-s", "-B", str(release / "oc_box.py")]
+    # By absolute paths, so that running it looks nothing up on PATH either, and
+    # with the wrapper's protections.
+    command = [
+        "/usr/bin/env",
+        "-u",
+        "__PYVENV_LAUNCHER__",
+        interpreter,
+        *host_environment.ISOLATED,
+        str(release / "oc_box.py"),
+    ]
     return (
         "the installed launcher looks python3 up on PATH, as after a rollback by "
         "an earlier release. Rewrite it with: "

@@ -6394,14 +6394,19 @@ programs found there on the host.
 - `TMPDIR`, `TEMP` and `TMP` are ignored when relative or inside a project, so
   temporary files go to the system's temporary folder instead.
 - `install.sh` applies these rules with the current folder's project and the
-  registered ones.
+  registered ones. If it cannot read a registration, such as a project path with
+  non-ASCII characters, it searches only system folders.
+- A new workspace cannot be `/tmp`, `/var/tmp`, `/opt` or another system folder
+  itself; choose a folder inside one, or elsewhere. Existing workspaces are
+  unaffected.
 
 These rules cannot protect the names your own shell looks up. With a project
 folder first on `PATH` (an activated in-project `.venv`, `direnv`), a file
 planted there as `oc-box`, `sh`, `curl` or `git` runs on the host when you type
 that name. Keep project folders off your host `PATH`, and never use
 `~/.local/bin` as a project. A `pipx`, `uv` or `pip` installation also starts
-through that tool's own launcher, which honors the shell's Python variables. The
+through that tool's own launcher, which honors the shell's Python variables. Do
+not make a workspace around the Python installation that installed oc-box. The
 security notes list what else stays open.
 
 ## Files

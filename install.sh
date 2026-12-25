@@ -73,21 +73,43 @@ safe_path() {
         fi
         folder=${folder%/*}
     done
-    # Registered projects, as oc-box writes them. A path that JSON escapes is not
-    # matched here and relies on its .oc-box-id marker.
+    # Registered projects, as oc-box writes them.
+    unread=false
     state=${OC_BOX_STATE_HOME-"${XDG_STATE_HOME-"$HOME/.local/state"}/oc-box"}
+    case $state in
+        '~') state=$HOME ;;
+        '~/'*) state=$HOME/${state#??} ;;
+        '~'*) unread=true ;;
+    esac
+    if [ -e "$state/workspaces" ] && [ ! -r "$state/workspaces" ]; then
+        unread=true
+    fi
     for record in "$state"/workspaces/*/workspace.json; do
-        [ -f "$record" ] && [ -r "$record" ] || continue
-        while IFS= read -r line || [ -n "$line" ]; do
-            case $line in
-                '  "project": "'*)
-                    line=${line#'  "project": "'}
-                    line=${line%,}
-                    add_project "${line%\"}"
-                    break ;;
-            esac
-        done < "$record"
+        [ -e "$record" ] || continue
+        found=false
+        if [ -f "$record" ] && [ -r "$record" ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+                case $line in
+                    '  "project": "'*)
+                        line=${line#'  "project": "'}
+                        line=${line%,}
+                        case $line in
+                            *\\*) ;; # JSON escapes, which are not decoded here
+                            *) add_project "${line%\"}"; found=true ;;
+                        esac
+                        break ;;
+                esac
+            done < "$record"
+        fi
+        [ "$found" = true ] || unread=true
     done
+    # With a project unknown, no folder of the user's can be trusted.
+    if [ "$unread" = true ]; then
+        PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin
+        if [ -t 2 ]; then
+            printf '%s\n' 'oc-box: cannot read every workspace registration; searching only system folders.' >&2
+        fi
+    fi
     kept=
     ignored=
     saved_ifs=$IFS

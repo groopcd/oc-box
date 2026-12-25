@@ -12,13 +12,14 @@ import time
 from pathlib import Path
 
 if __package__:
-    from . import factory_client, factory_orch_host
+    from . import factory_client, factory_orch_host, host_environment
     from . import factory_orch_protocol as protocol
     from .factory_client import FactoryError
 else:
     import factory_client
     import factory_orch_host
     import factory_orch_protocol as protocol
+    import host_environment
     from factory_client import FactoryError
 
 
@@ -30,7 +31,7 @@ def command(workspace_id):
     launcher = Path(__file__).resolve().with_name("oc_box.py")
     return [
         sys.executable,
-        "-B",
+        *host_environment.ISOLATED,
         str(launcher),
         "factory",
         "serve",

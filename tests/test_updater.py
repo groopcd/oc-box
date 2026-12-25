@@ -706,15 +706,28 @@ class UpdateTests(unittest.TestCase):
                 timeout=30,
             ).stdout.strip()
 
+        run = subprocess.run
+        installs = []
+
+        def spy(command, *args, **kwargs):
+            if str(command[-1]).endswith("install.py") or any(
+                str(item).endswith("/install.py") for item in command
+            ):
+                installs.append(command)
+            return run(command, *args, **kwargs)
+
         with (
             patch.object(active.os, "geteuid", return_value=1000),
             patch.object(
                 active, "editable_source_root", return_value=None, create=True
             ),
             patch.object(active, "git", side_effect=transport),
+            patch.object(subprocess, "run", side_effect=spy),
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             second = active.upgrade(APP)
+        if not legacy_updater:
+            self.assertEqual(installs[0][1:4], ["-E", "-s", "-B"])
         self.assertIn("Installed oc-box: 0.1.1+g", output.getvalue())
         self.assertIn("Installed oc-box: " + VERSION_SERIES + ".1+g", output.getvalue())
         self.assertIsNotNone(second)
