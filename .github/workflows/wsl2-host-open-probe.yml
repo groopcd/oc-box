@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/wsl2-host-open-probe.yml
       - .github/host-open-test/**
+      - src/oc_box/file_preview_host.py
 
 permissions:
   contents: read
