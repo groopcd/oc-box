@@ -184,6 +184,32 @@ class FileOpenFormatsTests(unittest.TestCase):
                     formats.prepare("md", source.encode()), source.encode()
                 )
 
+    def test_markdown_pipes_divide_code_only_where_a_cell_link_would_render(self):
+        link = "[x](./rel)"
+        table = "| a | b |\n|---|---|\n"
+        for name, source in {
+            "pipe in the link text": table + "| 1 | `[a|b](./x)` |\n",
+            "cell past the last column": table + f"| 1 | `a | {link}` |\n",
+            "header of no table": f"| h | `a | {link}` |\n|---|---|\n",
+            "column count mismatch": f"run `x | {link}`\n|---|\n",
+            "after the table, in a list": table + f"- run `x | {link}`\n",
+            "after the table, in a quote": table + f"> run `x | {link}`\n",
+            "after the table, in a heading": table + f"# run `x | {link}`\n",
+        }.items():
+            with self.subTest(case=name):
+                self.assertEqual(
+                    formats.prepare("md", source.encode()), source.encode()
+                )
+        for name, source in {
+            "link in its own cell": table + f"| `a | {link}` | 2 |\n",
+            "row without outer pipes": table + f"run `x | {link}`\n",
+            "header cell": f"| `a | {link}` |\n|---|---|\n",
+            "nested in a list": f"- a\n\n      | h | i |\n      |---|---|\n      | ` | {link}` |\n",
+        }.items():
+            with self.subTest(case=name):
+                output = formats.prepare("md", source.encode())
+                self.assertNotIn(b"](./rel)", output)
+
     def test_encoding_controls_and_input_bounds(self):
         for kind in ("txt", "md", "html"):
             for data in (
