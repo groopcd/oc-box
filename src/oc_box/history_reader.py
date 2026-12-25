@@ -2860,7 +2860,14 @@ class _Exports:
             or live.get("workspace") != self.workspace
             or {key: live.get(key) for key in ("url", "password")} != self.endpoint
             or action not in ("sessions", "export")
-            or set(settings) != ({"session"} if action == "export" else set())
+            or set(settings)
+            != (
+                set()
+                if action != "export"
+                else {"session", "idle"}
+                if settings.get("idle") is True
+                else {"session"}
+            )
         ):
             raise self.fail("reader-source")
         try:
