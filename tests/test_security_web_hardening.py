@@ -101,6 +101,44 @@ class SubprocessIsolationTests(unittest.TestCase):
         )
         self.assertEqual(named_run.call_args.kwargs.get("cwd"), "/")
 
+    def test_browser_openers_pass_the_kde_session_markers(self):
+        fake_box = SimpleNamespace(maintenance_host_env=lambda: {"PATH": "/usr/bin"})
+        session = {
+            "DISPLAY": ":0",
+            "KDE_SESSION_VERSION": "6",
+            "KDE_FULL_SESSION": "true",
+            "SYNTHETIC_PROVIDER_TOKEN": "not-a-credential",
+        }
+        launched = threading.Event()
+        seen = {}
+
+        class FakeProc:
+            def communicate(self, input=None, timeout=None):
+                launched.set()
+                return (b"", b"")
+
+        def fake_popen(args, **kwargs):
+            seen["ssh"] = kwargs["env"]
+            return FakeProc()
+
+        with patch.dict(os.environ, session):
+            with patch.object(attach.subprocess, "run") as attach_run:
+                attach.open_browser_link("http://manager.localhost/studio", fake_box)
+            with patch.object(web_named_launch.subprocess, "run") as named_run:
+                web_named_launch._activate_browser(
+                    fake_box, "https://workspace.example/auth/oc-box-entry"
+                )
+            with patch.object(web_ssh.subprocess, "Popen", side_effect=fake_popen):
+                web_ssh._open_browser_link("http://manager.localhost/studio", fake_box)
+                self.assertTrue(launched.wait(2.0))
+        seen["attach"] = attach_run.call_args.kwargs["env"]
+        seen["named"] = named_run.call_args.kwargs["env"]
+        for name, env in seen.items():
+            with self.subTest(opener=name):
+                self.assertEqual(env.get("KDE_SESSION_VERSION"), "6")
+                self.assertEqual(env.get("KDE_FULL_SESSION"), "true")
+                self.assertNotIn("SYNTHETIC_PROVIDER_TOKEN", env)
+
     def test_open_browser_link_immune_to_cwd_webbrowser_hijack(self):
         with tempfile.TemporaryDirectory() as tmp:
             evil_dir = Path(tmp)
