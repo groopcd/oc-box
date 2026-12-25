@@ -490,6 +490,72 @@ class FactoryNativeRelayTests(unittest.TestCase):
                 process.kill()
                 process.wait(timeout=5)
 
+    def test_modes_left_by_a_killed_app_are_switched_off(self):
+        driver = (
+            "import sys\nfrom oc_box import terminal_ui\n"
+            "raise SystemExit(terminal_ui.run_tui("
+            "[sys.executable, '-I', '-B', '-c', sys.argv[1]], show_loading=False))"
+        )
+        enabled = (
+            b"\x1b[?1049h\x1b[>1u\x1b[>4;2m\x1b[?1h\x1b=\x1b[?1003h\x1b[?1006h"
+            b"\x1b[?2004h\x1b[?2026h\x1b[?25l"
+        )
+        undone = (
+            b"\x18\x1b[0m\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?2026l\x1b>"
+            b"\x1b[>4;0m\x1b[<1u\x1b[0 q\x1b[r\x1b[?1049l\x1b[?25h"
+        )
+        cases = (
+            ("killed", "os.kill(os.getpid(), 9)", -9, undone),
+            ("container stopped", "raise SystemExit(137)", 137, undone),
+            (
+                "clean exit",
+                "os.write(1, b'\\x1b[?1003l\\x1b[?1006l\\x1b[?2004l\\x1b[?2026l"
+                "\\x1b[?1l\\x1b[>4;0m\\x1b[<u\\x1b[?1049l\\x1b[?25h')",
+                0,
+                b"",
+            ),
+        )
+        for name, ending, status, restored in cases:
+            with self.subTest(name):
+                master, slave = pty.openpty()
+                self.addCleanup(os.close, master)
+                self.addCleanup(os.close, slave)
+                original = termios.tcgetattr(slave)
+                guest = f"import os\nos.write(1, {enabled!r} + b'APP;')\n{ending}"
+                process = subprocess.Popen(
+                    [sys.executable, "-B", "-c", driver, guest],
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    env={**os.environ, "PYTHONPATH": str(SOURCE)},
+                )
+                self.addCleanup(process.kill)
+                output = bytearray()
+                deadline = time.monotonic() + 10
+                while True:
+                    done = process.poll() is not None
+                    if select.select([master], [], [], 0.05)[0]:
+                        output.extend(os.read(master, 8192))
+                    elif done or time.monotonic() >= deadline:
+                        break
+                self.assertEqual(process.wait(timeout=5), status % 256)
+                self.assertEqual(termios.tcgetattr(slave), original)
+                after = bytes(output).partition(b"APP;")[2]
+                if restored:
+                    self.assertEqual(after, restored)
+                else:
+                    self.assertNotIn(b"\x18", after)
+
+    def test_restore_pops_each_screen_own_keyboard_stack(self):
+        modes = terminal_ui._HostModes()
+        modes.feed(b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[>7u\x1b[<u")
+        self.assertEqual(
+            modes.restore(),
+            b"\x18\x1b[0m\x1b[<1u\x1b[0 q\x1b[r\x1b[?1049l\x1b[<1u",
+        )
+        modes.feed(b"\x1b[?1049l\x1b[<u")
+        self.assertEqual(modes.restore(), b"")
+
     def test_host_menu_quiets_terminal_modes_and_repaints_the_app(self):
         driver = r"""
 import fcntl, os, sys, termios
