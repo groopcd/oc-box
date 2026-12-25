@@ -1209,39 +1209,23 @@ def validate_manifest(box, value):
 _CREDENTIAL_PHRASE = "keep-credentials"
 
 
-def _restored_policy(config):
-    """Split the archived policy into (safe to keep, needs the user's approval).
+def _asked_policy(config):
+    """The archived policy, if it would give the restored container credentials.
 
-    The container's files come from the archive, so an archived policy that can
-    hand it host credentials is never installed on its own. Whatever is not kept
-    is left out, and the default applies when the workspace starts.
+    The container's files come from the archive, so a restored workspace starts
+    with credential mode "none" unless the user approves this.
     """
     archived = credentials.policy({"credentials": config["credentials"]})
-    standalone = config.get("standalone") is True
-    if (
-        archived["mode"] == "none"
-        or (
-            archived["mode"] == "selected"
-            and not (archived["env"] or archived["vault"])
-        )
-        # For a host-linked workspace a saved "vault" is the default itself.
-        or (archived["mode"] == "vault" and not standalone)
+    if archived["mode"] == "none" or (
+        archived["mode"] == "selected" and not (archived["env"] or archived["vault"])
     ):
-        return archived, None
-    default = credentials.policy(
-        {
-            key: config[key]
-            for key in ("standalone", "opencode_version")
-            if config.get(key)
-        }
-    )
-    # The archived release does not bind a host-linked launch: store nothing.
-    return None, None if archived == default else archived
+        return None
+    return archived
 
 
 def _credential_review(manifest):
     """Fields the dashboard shows before it may keep the archived policy."""
-    asked = _restored_policy(manifest["configuration"])[1]
+    asked = _asked_policy(manifest["configuration"])
     if asked is None:
         return {}
     return {
@@ -1261,13 +1245,13 @@ def _approve_credentials(asked):
     )
     vaulted = "every entry" if mode == "vault" else ", ".join(asked["vault"]) or "none"
     text = (
-        "The backup saved a credential policy that differs from the default:\n"
+        "The backup saved this credential policy:\n"
         f"  mode: {mode}\n"
         f"  host environment variables: {environment}\n"
         f"  vault entries: {vaulted}\n"
         "Keeping it gives these host credentials to the restored container, whose "
         "files come from the backup.\n"
-        f"Type {_CREDENTIAL_PHRASE} to keep it, or press Enter for the default: "
+        f"Type {_CREDENTIAL_PHRASE} to keep it, or press Enter to forward nothing: "
     )
     try:
         fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
@@ -1842,22 +1826,14 @@ def _restore_workspace(
             print(
                 "Archived device mappings/additional Podman options are NOT activated; reconfigure them explicitly after inspecting backup-info."
             )
-        kept_policy, asked_policy = _restored_policy(config)
-        if asked_policy is not None:
-            approved = (
-                _approve_credentials(asked_policy)
-                if interaction is None
-                else getattr(interaction, "keeps_credentials", False) is True
-            )
-            if approved:
-                kept_policy = asked_policy
-                print(f"Keeping the archived credential mode: {kept_policy['mode']}.")
-            else:
-                print(
-                    f"The archived credential mode ({asked_policy['mode']}) was not "
-                    "applied; the workspace uses the default policy. Change it with "
-                    "'oc-box credentials'."
-                )
+        policy = {"mode": "none", "env": [], "vault": []}
+        asked = _asked_policy(config)
+        if asked is not None and (
+            _approve_credentials(asked)
+            if interaction is None
+            else getattr(interaction, "keeps_credentials", False) is True
+        ):
+            policy = asked
         ident = uuid.uuid4().hex
         parent_fd = stack.enter_context(
             crypto.reviewed_directory(destination.parent, reviewed_parent)
@@ -1891,6 +1867,7 @@ def _restore_workspace(
             "cpus": config["cpus"],
             "memory": config["memory"],
             "pids": config["pids"],
+            "credentials": policy,
             "devices": [],
             "podman_args": [],
             "created": int(datetime.now(timezone.utc).timestamp()),
@@ -1905,8 +1882,6 @@ def _restore_workspace(
             "restore_incomplete": True,
             "restore_staging_project": str(project_stage),
         }
-        if kept_policy is not None:
-            data["credentials"] = kept_policy
         if config.get("opencode_version"):
             data["opencode_version"] = config["opencode_version"]
         if config.get("standalone") is True:
@@ -2182,8 +2157,21 @@ def _restore_workspace(
                 )
         if not host:
             print(
-                "The host vault was not restored/unlocked. Recreate required vault/env values before a selected-mode launch. Portable restores reinstall baseline/OS dependencies on their first normal start."
+                "The host vault was not restored/unlocked. Portable restores reinstall baseline/OS dependencies on their first normal start."
             )
+        if policy["mode"] == "none":
+            print(
+                "Credential mode is none: no host environment variables or vault entries are forwarded."
+                + (
+                    ""
+                    if config.get("standalone") is True
+                    else " Saved OpenCode logins are still copied."
+                )
+                + f"\nTo enable credentials: oc-box credentials --workspace {ident} --credential-mode MODE\n"
+                "MODE is vault (2.x), env, or selected with --env-secret/--vault-secret NAME."
+            )
+        else:
+            print(f"Keeping the archived credential mode: {policy['mode']}.")
 
 
 def parser_for(action):

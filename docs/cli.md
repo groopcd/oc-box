@@ -3901,28 +3901,30 @@ Restored project and staging roots are kept private (0700), even if the original
 root had broader permissions; permissions of ordinary files/subdirectories remain.
 
 The workspace restore does not unlock a vault or by itself install archived
-host settings. A restored default/global V2 workspace uses the restoring
-host's current vault. Restore archived host settings explicitly as described
-below, or provide matching host env/vault values before normal startup.
-Outside env files are excluded.
+host settings. A restored workspace starts with credential mode `none`, on 1.x
+and 2.x alike, so no host environment variables or vault entries reach it until
+you choose with `oc-box credentials`. Restore archived host settings explicitly
+as described below. Outside env files are excluded.
 
 **Archived credential policy.** A backup stores the workspace's credential mode
 and selected names (never values). The restored container's files come from the
 archive, so restore does not install a policy that could hand them host
 credentials unless you approve it. It shows the mode and names on your terminal;
 type `keep-credentials` to keep them. Anything else, or no controlling terminal,
-gives the restored workspace the default policy, and restore says so. The
-dashboard's restore review shows the same names and has a field for the same
-phrase. Policies that forward nothing (`none`, or `selected` without names) are
-kept without asking, as is global `vault` mode on a host-linked workspace, which
-is already the default there.
+leaves mode `none`. The dashboard's restore review shows the same names and has a
+field for the same phrase.
 
-The default is the one a new workspace of that kind gets: `none` for standalone
-workspaces; otherwise the global vault on 2.x, and automatic `_API_KEY`/`_TOKEN`
-and `pass_env` forwarding on 1.x or when the host has no vault. That can still be
-more than an archived `selected` policy named. Restore only archives you trust,
-and run `oc-box credentials` before the first start to choose less, for example
-`--credential-mode none --clear-credentials`.
+To enable credentials later, for example:
+
+```sh
+oc-box credentials --workspace WORKSPACE_ID --credential-mode vault
+oc-box credentials --workspace WORKSPACE_ID --credential-mode selected --env-secret NAME
+```
+
+Use `env` for automatic `_API_KEY`/`_TOKEN` and `pass_env` forwarding. Saved
+OpenCode logins are not governed by the credential mode: a host-linked restored
+workspace still receives them on its first start. Restore only archives you
+trust.
 
 Copied auth/config and secrets stored in project/home/OS are part of
 the encrypted payload and remain present after restore. A failed operation

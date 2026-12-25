@@ -1188,13 +1188,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `container_project`; host destinations, physical identities, and resource IDs
   are fresh, not DB path edits. Workspace-only backups record credential
   modes/policies but exclude the global host vault and outside env files.
-  Restore never installs an archived policy that can give the archive's
-  container host credentials without the user approving the shown mode and names
-  (terminal phrase or dashboard review). Otherwise store no policy, so the
-  default is chosen at launch; never compare against the archived release, which
-  does not bind a host-linked launch.
-  Restored default/global V2 uses the restoring host's vault, not old host
-  privileges; persisted workspace config/auth may still contain secrets. The
+  A restored workspace stores credential mode `none`, on 1.x and 2.x, unless the
+  user approves the shown archived mode and names (terminal phrase or dashboard
+  review). Never fall back to the launch default, which would give the archive's
+  container the vault or ambient tokens.
+  Persisted workspace config/auth may still contain secrets. The
   explicit `--host` component can carry the encrypted vault unchanged, with the
   original passphrase still required after restore.
 - **`session_backups.py`**: Encrypted bounded native V2 history, separate from

@@ -993,24 +993,28 @@ class WorkspaceBackupTests(unittest.TestCase):
         )
         self.assertTrue((home / ".local/share/opencode/opencode.db").exists())
 
-    def test_an_archived_policy_is_never_installed_without_approval(self):
+    def test_a_restored_workspace_forwards_nothing_without_approval(self):
         def policy(mode, env=(), vaulted=()):
             return {"mode": mode, "env": list(env), "vault": list(vaulted)}
 
-        named = policy("selected", ["AWS_SECRET_ACCESS_KEY"], ["EXAMPLE_TOKEN"])
         cases = (
-            # release, standalone, archived, kept without approval, asks
-            ("2.2.6", False, named, None, True),
-            ("2.2.6", False, policy("env"), None, True),
-            ("2.2.6", True, policy("env"), None, True),
-            ("2.2.6", True, policy("vault"), None, True),
-            # A crafted 1.x release must not turn "env" into a stored policy.
-            ("1.19.5", False, policy("env"), None, False),
-            ("2.2.6", False, policy("vault"), policy("vault"), False),
-            ("2.2.6", False, policy("selected"), policy("selected"), False),
-            ("2.2.6", False, policy("none"), policy("none"), False),
+            # release, standalone, archived, asks
+            (
+                "2.2.6",
+                False,
+                policy("selected", ["AWS_SECRET_ACCESS_KEY"], ["EXAMPLE_TOKEN"]),
+                True,
+            ),
+            ("2.2.6", False, policy("env"), True),
+            ("2.2.6", False, policy("vault"), True),
+            ("1.19.5", False, policy("env"), True),
+            ("1.19.5", False, policy("vault"), True),
+            ("2.2.6", True, policy("env"), True),
+            ("2.2.6", True, policy("vault"), True),
+            ("2.2.6", False, policy("selected"), False),
+            ("2.2.6", False, policy("none"), False),
         )
-        for index, (release, standalone, archived, kept, asks) in enumerate(cases):
+        for index, (release, standalone, archived, asks) in enumerate(cases):
             with self.subTest(release=release, standalone=standalone, saved=archived):
                 self.approve.reset_mock()
                 self.data.update(
@@ -1021,8 +1025,23 @@ class WorkspaceBackupTests(unittest.TestCase):
                 box.atomic_json(self.path, self.data)
                 self.archive = self.root / f"unapproved-{index}.ocbox"
                 self.backup(portable=True)
-                _, restored = self.restore(self.root / f"unapproved-{index}")
-                self.assertEqual(restored.get("credentials"), kept)
+                output = io.StringIO()
+                destination = self.root / f"unapproved-{index}"
+                args = argparse.Namespace(
+                    project=destination, file=self.archive, identity=[self.identity]
+                )
+                with contextlib.redirect_stdout(output):
+                    backups.restore_backup(box, args)
+                _, restored = box.find_workspace(destination)
+                self.assertEqual(restored["credentials"], policy("none"))
+                self.assertIn(
+                    f"oc-box credentials --workspace {restored['id']} "
+                    "--credential-mode MODE",
+                    output.getvalue(),
+                )
+                self.assertEqual(
+                    "logins are still copied" in output.getvalue(), not standalone
+                )
                 if asks:
                     self.approve.assert_called_once_with(archived)
                 else:
@@ -1056,10 +1075,12 @@ class WorkspaceBackupTests(unittest.TestCase):
                 self.assertEqual(shown["credential_vault"], ["EXAMPLE_TOKEN"])
                 _, restored = box.find_workspace(destination)
                 self.assertEqual(
-                    restored.get("credentials"),
-                    self.data["credentials"] if keeps else None,
+                    restored["credentials"],
+                    self.data["credentials"]
+                    if keeps
+                    else {"mode": "none", "env": [], "vault": []},
                 )
-                self.assertEqual("was not applied" in output.getvalue(), not keeps)
+                self.assertEqual("oc-box credentials" in output.getvalue(), not keeps)
         self.approve.assert_not_called()
 
     def test_credential_modes_roundtrip_without_vault_probe_or_unlock(self):

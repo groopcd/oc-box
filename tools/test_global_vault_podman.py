@@ -1796,16 +1796,17 @@ def full_backup_restore(root, baseline, expected, state, port, password, report)
         destination = root / "restored-full"
         safe_path(root, "restored-full", directory=True, optional=True)
         require(not destination.exists(), "restore-destination")
-        launcher(
-            [
-                "restore",
-                str(archive),
-                "--project",
-                str(destination),
-                "--identity",
-                str(identity),
-            ]
-        )
+        with patch.object(backups, "_approve_credentials", return_value=True):
+            launcher(
+                [
+                    "restore",
+                    str(archive),
+                    "--project",
+                    str(destination),
+                    "--identity",
+                    str(identity),
+                ]
+            )
     record_ids(root)
     restored_path, restored = workspace(root, "restored-full")
     verify_owned_resources(root, restored, stopped=True)

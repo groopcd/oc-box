@@ -517,8 +517,8 @@ rows. Full/portable backup contains both private databases and remembers the
 archived major; normal launch subsequently matches the current host release.
 Backups record workspace credential modes/policies but exclude the global host
 vault and outside env files. Protect the encrypted host vault separately. A
-restored default/global V2 workspace uses the restoring host's current vault,
-not the original host's vault or old privileges. Full backups may contain values
+restored workspace starts with credential mode `none` until you choose with
+`oc-box credentials`, or approve the archived policy during restore. Full backups may contain values
 already persisted in workspace config/auth/project/home/OS; delivered credentials
 remain readable by the agent/tools and can be deliberately written to disk.
 

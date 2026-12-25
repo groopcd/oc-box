@@ -2170,20 +2170,21 @@ print(json.dumps(hashlib.sha256(json.dumps(sorted(items)).encode()).hexdigest())
         ciphertext = digest(archive)
         destination = self.root / "restored-full"
         require(not destination.exists(), "backup")
-        require(
-            self.box.main(
-                [
-                    "restore",
-                    str(archive),
-                    "--project",
-                    str(destination),
-                    "--identity",
-                    str(identity),
-                ]
+        with patch.object(self.f.backups, "_approve_credentials", return_value=True):
+            require(
+                self.box.main(
+                    [
+                        "restore",
+                        str(archive),
+                        "--project",
+                        str(destination),
+                        "--identity",
+                        str(identity),
+                    ]
+                )
+                == 0,
+                "backup",
             )
-            == 0,
-            "backup",
-        )
         self.f.record_ids(self.root)
         restored_path, restored = self.f.workspace(self.root, "restored-full")
         self.f.verify_owned_resources(self.root, restored, stopped=True)

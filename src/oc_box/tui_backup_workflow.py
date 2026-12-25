@@ -370,6 +370,12 @@ class MetadataReview(_PrivateOperationModal):
                     "checks are process-local and cannot exclude other services.",
                     markup=False,
                 )
+                if self.metadata.get("format") == "workspace":
+                    yield Static(
+                        "The restored workspace forwards no host variables or vault "
+                        "entries until you choose with 'oc-box credentials'.",
+                        markup=False,
+                    )
                 if self.metadata.get("restore_host"):
                     yield Static(
                         "Host settings and the encrypted vault can change future forwarding, "
@@ -390,8 +396,8 @@ class MetadataReview(_PrivateOperationModal):
                 yield Input(id="metadata-opencode-confirmation", max_length=32)
             if self._asks_credentials:
                 yield Static(
-                    "The default credential policy applies. Type keep-credentials to "
-                    "give this archive's container the credentials listed above.",
+                    "Type keep-credentials to give this archive's container the "
+                    "credentials listed above.",
                     markup=False,
                 )
                 yield Input(id="metadata-credential-confirmation", max_length=32)
