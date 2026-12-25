@@ -761,9 +761,11 @@ def _admit(budgets, cost, worst, usual):
                 raise Refusal(f"{scope}budget-wait")  # retry when one has settled
             else:
                 continue
+            refusal = Refusal(f"{scope}budget-{kind}")
             if spent:
                 budget.exhausted = kind
-            raise Refusal(f"{scope}budget-{kind}")
+                refusal.spent = scope + kind
+            raise refusal
         for budget in budgets:
             budget.used_requests += 1
             budget.reserved += worst
@@ -968,6 +970,7 @@ class ModelRelay(_Server):
         # "cut" counts replies ended early, for example by an interrupted session,
         # "held" requests that had to wait for the budget.
         self.stats = {"forwarded": 0, "cut": 0, "held": 0, "refused": {}}
+        self._spent = ""
         self._requests = threading.BoundedSemaphore(_REQUESTS_AT_ONCE)
         self._held = threading.BoundedSemaphore(_HELD_AT_ONCE)
         self._closed = False
@@ -991,6 +994,16 @@ class ModelRelay(_Server):
             else:
                 refused = self.stats["refused"]
                 refused[code] = refused.get(code, 0) + 1
+
+    def take_spent(self):
+        """The limit that refused this agent since the last call, or "".
+
+        "requests" or "tokens" is the agent's own, "run-..." the run's. Another
+        agent spending the run's budget leaves it empty here.
+        """
+        with self._lock:
+            spent, self._spent = self._spent, ""
+        return spent
 
     def _discard_body(self, handler):
         """Read what is left, so the refusal arrives instead of a broken pipe."""
@@ -1120,6 +1133,9 @@ class ModelRelay(_Server):
             settle = self._admit_when_free(handler, cost, worst, usual)
         except Refusal as refusal:
             code = str(refusal)
+            if spent := getattr(refusal, "spent", None):
+                with self._lock:
+                    self._spent = spent
             if code == "busy" or code.endswith("-wait"):
                 return self._fail(handler, 429, code)
             return self._fail(handler, 402 if "budget-" in code else 400, code)

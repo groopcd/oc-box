@@ -389,6 +389,15 @@ class VerifyTests(SeamFixture):
         )
         self.assertEqual(self.run_stages(ctx).reason, "conflicts")
 
+    def test_resolver_and_reviewers_are_told_their_limits(self):
+        merged = LINES.replace("line 2\n", "mine and theirs\n")
+        ctx, _ = self.resolve(lambda text: {"app.py": merged})
+        note = stages.spending_note()
+        for limit in ("100 model requests", "3,000,000", "300 requests", "8,000,000"):
+            self.assertIn(limit, note)
+        for agent in ("resolver", "r1", "r2"):
+            self.assertIn(note, ctx.prompts[agent])
+
     def test_failed_checks_block_apply_and_record_the_baseline(self):
         ctx = self.context(
             FIRST,

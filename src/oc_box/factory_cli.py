@@ -414,7 +414,10 @@ def _print_run(protocol, run):
     for warning in run["warnings"]:
         print("Warning: " + protocol.WARNING_TEXT[warning])
     if run["reason"]:
-        print("Reason: " + protocol.REASON_TEXT[run["reason"]])
+        # A spent budget's summary names whose limit it was.
+        spent = run["reason"] == "budget"
+        text = run["summary"] if spent else protocol.REASON_TEXT[run["reason"]]
+        print("Reason: " + text)
     if plan := run["plan"]:
         print(f"Plan (revision {plan['revision']}): {_indent(plan['summary'])}")
         for task in plan["tasks"]:

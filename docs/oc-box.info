@@ -2724,11 +2724,14 @@ Each agent may make at most 100 model requests or use about 3 million
 tokens, and each run 300 requests or 8 million tokens.  Every request
 reserves at least the model's largest reply before it is sent, so a
 limit can be reached before that much is used.  A spent limit fails the
-run, or counts as a missing review when a reviewer spends it.  The
-limits are fixed and are not a money limit: there is no daily or
-per-workspace cap, several runs can be unfinished at once, and your
-provider bills or counts every request.  Watch your provider's usage
-page.
+run, or counts as a missing review when a reviewer spends it.  A run
+that fails this way says whose limit it was, an agent's or the run's,
+and whether requests or tokens ran out; after the coordinator restarts
+it says only that a limit was reached.  Builders, the resolver and
+reviewers are told these numbers.  The limits are fixed and are not a
+money limit: there is no daily or per-workspace cap, several runs can be
+unfinished at once, and your provider bills or counts every request.
+Watch your provider's usage page.
 
 4.25 factory — sandbox limits and what is not protected
 =======================================================
@@ -7866,20 +7869,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options249975
-Node: Lifecycle and persistence352485
-Node: Distribution images355139
-Node: Sessions and recovery360798
-Node: Devices and host permissions367768
-Node: Resource reports370125
-Node: Configuration and environment372487
-Node: Files389098
-Node: Exit status400096
-Node: Examples401504
-Node: Troubleshooting403672
-Node: Installation and manuals416343
-Node: Authors and license427134
-Node: See also427741
+Node: Options250223
+Node: Lifecycle and persistence352733
+Node: Distribution images355387
+Node: Sessions and recovery361046
+Node: Devices and host permissions368016
+Node: Resource reports370373
+Node: Configuration and environment372735
+Node: Files389346
+Node: Exit status400344
+Node: Examples401752
+Node: Troubleshooting403920
+Node: Installation and manuals416591
+Node: Authors and license427382
+Node: See also427989
 
 End Tag Table
 
