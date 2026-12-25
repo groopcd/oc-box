@@ -170,9 +170,12 @@ class _HostModes:
         if self._modify_keys:
             output += b"\x1b[>4;0m"
         # End a synchronized update, then reset newline mode (Enter would send two
-        # bytes), attributes, scroll region and character set before clearing.
+        # bytes), attributes, left and right margins, origin mode, scroll region,
+        # insert mode and character set before clearing: any of them could move
+        # or cut what the menu writes.
         return output + (
-            b"\x1b[?2026l\x1b[20l\x1b[0m\x1b[r\x1b(B\x0f\x1b[?7h\x1b[?25h\x1b[2J\x1b[H"
+            b"\x1b[?2026l\x1b[20l\x1b[0m\x1b[?69l\x1b[?6l\x1b[r\x1b[4l\x1b(B\x0f"
+            b"\x1b[?7h\x1b[?25h\x1b[2J\x1b[H"
         )
 
     def resume(self):

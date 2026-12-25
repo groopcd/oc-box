@@ -821,6 +821,14 @@ os.write(1, b'GOT %r;' % got)
         self.assertNotIn(b"?25l", modes.resume())
         self.assertNotIn(b"u", modes.resume())
 
+    def test_a_host_menu_starts_without_margins_or_an_origin(self):
+        modes = terminal_ui._HostModes()
+        modes.feed(b"\x1b[?69h\x1b[5;30s\x1b[3;9r\x1b[?6h\x1b[4h")
+        before, cleared, _ = modes.suspend().partition(b"\x1b[2J")
+        self.assertTrue(cleared)
+        for reset in (b"\x1b[?69l", b"\x1b[?6l", b"\x1b[r", b"\x1b[4l"):
+            self.assertIn(reset, before)
+
     def test_pipe_is_transparent_even_with_callback(self):
         code = f"""
 import sys
