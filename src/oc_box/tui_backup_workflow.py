@@ -401,7 +401,7 @@ class MetadataReview(_PrivateOperationModal):
                     + (
                         "."
                         if self.metadata.get("standalone")
-                        else " and your saved OpenCode logins."
+                        else ", your saved OpenCode logins and any secrets in its config."
                     ),
                     markup=False,
                 )

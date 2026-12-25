@@ -9007,7 +9007,12 @@ def credentials_command(args):
         )
     elif selected["mode"] == "vault":
         print(
-            "V2 global vault: all current entries are used at the next owning launch; their names and values remain encrypted here. V1 keeps legacy env forwarding."
+            "V2 global vault: all current entries are used at the next owning launch; their names and values remain encrypted here. "
+            + (
+                "This restored workspace forwards nothing on 1.x or without a vault."
+                if "restored_from" in data
+                else "V1 keeps legacy env forwarding."
+            )
         )
     print(
         "No secret values were read. Changes apply to the next normal launch, not terminal; copied config/auth and existing container secrets are independent."

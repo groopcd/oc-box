@@ -1478,7 +1478,9 @@ Extraction refuses traversal, duplicate/excessive entries, special devices/ FIFO
 .PP
 The workspace restore does not unlock a vault or by itself install archived host settings. A restored workspace starts with credential mode \fBnone\fR, on 1.x and 2.x alike, so no host environment variables or vault entries reach it until you choose with \fBoc\-box credentials\fR\&. Restore archived host settings explicitly as described below. Outside env files are excluded.
 .PP
-**Archived credential policy.** A backup stores the workspace's credential mode and selected names (never values). The restored container's files come from the archive, so restore does not install a policy that could hand them host credentials unless you approve it. It shows the mode and names on your terminal; type \fBkeep\-credentials\fR to keep them. Anything else, or no controlling terminal, leaves mode \fBnone\fR\&. The dashboard's restore review shows the same names and has a field for the same phrase.
+**Archived credential policy.** A backup stores the workspace's credential mode and selected names (never values). The restored container's files come from the archive, so restore does not install a policy that could hand them host credentials unless you approve it. It shows the mode and names on your terminal; type \fBkeep\-credentials\fR to keep them. Anything else, or no controlling terminal, leaves mode \fBnone\fR\&. The dashboard's restore review shows the same names and has a field for the same phrase. For a host\-linked workspace, approving also copies your saved OpenCode logins and any secrets typed into your OpenCode configuration.
+.PP
+A restored workspace never widens a \fBvault\fR policy to environment forwarding. Where no vault can serve it (OpenCode 1.x, \fB\-\-no\-vault\fR, or no initialized vault), it forwards no host variables. Choose \fBenv\fR or \fBselected\fR to forward some.
 .PP
 To enable credentials later, for example:
 .PP
@@ -2033,7 +2035,7 @@ Owning \fBstart\fR only. Explicitly approve the one\-time stopped legacy contain
 Owning \fBstart\fR only. After a confirmed OS snapshot failure, approve replacing just the old container OS, keeping the project and private conversation volume. This discards changes to the old writable OS layer and reinstalls baseline tools. It is mutually exclusive with \fB\-\-convert\-legacy\-container\fR\&.
 .SS \-\-no\-vault
 .PP
-V2\-only, for one **owning** start (including \fB\-\-import\-session\fR), reset, or web invocation. Skip vault use without changing the saved workspace policy. Global mode temporarily uses legacy env\-file forwarding; explicit env/selected modes skip vault entries but retain their env constraints. The next normal owner uses the saved/default policy again. Attached TUI/web clients reject this flag and never unlock or refresh an existing service. V1, info/status/list/doctor, credentials/secrets, terminal/maintenance, sync, stop, repair, purge, backup/info/ restore, upgrade, and other non\-owning commands reject it. It does not erase already persisted config/auth or hide secrets from existing container processes.
+V2\-only, for one **owning** start (including \fB\-\-import\-session\fR), reset, or web invocation. Skip vault use without changing the saved workspace policy. Global mode temporarily uses legacy env\-file forwarding (a [restored](#restore) workspace forwards nothing instead); explicit env/selected modes skip vault entries but retain their env constraints. The next normal owner uses the saved/default policy again. Attached TUI/web clients reject this flag and never unlock or refresh an existing service. V1, info/status/list/doctor, credentials/secrets, terminal/maintenance, sync, stop, repair, purge, backup/info/ restore, upgrade, and other non\-owning commands reject it. It does not erase already persisted config/auth or hide secrets from existing container processes.
 .PP
 .nf
 .fam C

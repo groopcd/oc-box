@@ -3918,7 +3918,13 @@ archive, so restore does not install a policy that could hand them host
 credentials unless you approve it. It shows the mode and names on your terminal;
 type `keep-credentials` to keep them. Anything else, or no controlling terminal,
 leaves mode `none`. The dashboard's restore review shows the same names and has a
-field for the same phrase.
+field for the same phrase. For a host-linked workspace, approving also copies your
+saved OpenCode logins and any secrets typed into your OpenCode configuration.
+
+A restored workspace never widens a `vault` policy to environment forwarding.
+Where no vault can serve it (OpenCode 1.x, `--no-vault`, or no initialized
+vault), it forwards no host variables. Choose `env` or `selected` to forward
+some.
 
 To enable credentials later, for example:
 
@@ -5374,7 +5380,8 @@ tools. It is mutually exclusive with `--convert-legacy-container`.
 
 V2-only, for one **owning** start (including `--import-session`), reset, or web
 invocation. Skip vault use without changing the saved workspace policy. Global
-mode temporarily uses legacy env-file forwarding; explicit env/selected modes
+mode temporarily uses legacy env-file forwarding (a
+[restored](#restore) workspace forwards nothing instead); explicit env/selected modes
 skip vault entries but retain their env constraints. The next normal owner uses
 the saved/default policy again. Attached TUI/web clients reject this flag and
 never unlock or refresh an existing service. V1, info/status/list/doctor,

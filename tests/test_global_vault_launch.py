@@ -614,6 +614,46 @@ class GlobalVaultLaunchTests(TestCase):
                         # A withheld launch does not even read the host's logins.
                         self.assertEqual(exported, copied)
 
+    def test_a_restored_vault_policy_never_falls_back_to_the_environment(self):
+        _, data = self.existing()
+        data["restored_from"] = {"kind": "portable"}
+        settings = Path(os.environ["XDG_CONFIG_HOME"]) / "oc-box/config.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text('{"pass_env":["MY_SETTING"]}')
+        vault_file = vault.vault_path()
+        cases = (
+            # release, --no-vault, vault present, vault delivered
+            ("2.2.6", False, True, True),
+            ("2.2.6", True, True, False),
+            ("1.19.5", False, True, False),
+            ("2.2.6", False, False, False),
+        )
+        for release, no_vault, has_vault, delivered in cases:
+            with self.subTest(release=release, no_vault=no_vault, has_vault=has_vault):
+                if not has_vault:
+                    vault_file.unlink()
+                data["opencode_version"] = release
+                data["credentials"] = {"mode": "vault", "env": [], "vault": []}
+                with (
+                    patch.dict(os.environ, {"MY_SETTING": "synthetic-setting"}),
+                    patch.object(
+                        vault,
+                        "select_all",
+                        side_effect=lambda: {"BRAVE_API_KEY": self.value},
+                    ),
+                    credentials.unlocked(data, no_vault=no_vault),
+                ):
+                    env = box.container_env(data)
+                    mode = credentials.effective_policy(data)["mode"]
+                self.assertEqual(mode, "vault" if delivered else "none")
+                self.assertNotIn("MY_SETTING", env)
+                self.assertEqual(
+                    env.get("BRAVE_API_KEY"), self.value if delivered else None
+                )
+        # The same holds outside a launch.
+        data["opencode_version"] = "1.19.5"
+        self.assertEqual(credentials.effective_policy(data)["mode"], "none")
+
     def test_dropping_overrides_removes_only_what_the_launcher_created(self):
         def stored(ident, label="oc-box auth override"):
             return {"id": ident, "label": label, "integrationID": ident, "value": {}}

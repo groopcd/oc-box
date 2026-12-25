@@ -2106,6 +2106,17 @@ class ApproveCredentialsTests(unittest.TestCase):
                     self.assertIn(text, shown)
                 # Approving also copies saved logins, except to standalone.
                 self.assertEqual("saved OpenCode logins" in shown, not standalone)
+                self.assertEqual("secrets in its config" in shown, not standalone)
+        ours, terminal = socket.socketpair()
+        self.addCleanup(terminal.close)
+        terminal.sendall(b"\n")
+        with patch.object(backups.os, "open", return_value=ours.detach()):
+            backups._approve_credentials(
+                {"mode": "vault", "env": [], "vault": []}, False
+            )
+        shown = terminal.recv(4096).decode()
+        self.assertIn("host environment variables: none", shown)
+        self.assertIn("nothing on OpenCode 1.x or without a vault", shown)
         with patch.object(backups.os, "open", side_effect=OSError(errno.ENXIO, "")):
             self.assertFalse(backups._approve_credentials(asked, False))
 

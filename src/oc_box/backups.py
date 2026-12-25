@@ -1243,13 +1243,21 @@ def _approve_credentials(asked, standalone):
         if mode == "env"
         else ", ".join(asked["env"]) or "none"
     )
-    vaulted = "every entry" if mode == "vault" else ", ".join(asked["vault"]) or "none"
+    vaulted = (
+        "every entry (nothing on OpenCode 1.x or without a vault)"
+        if mode == "vault"
+        else ", ".join(asked["vault"]) or "none"
+    )
     text = (
         "The backup saved this credential policy:\n"
         f"  mode: {mode}\n"
         f"  host environment variables: {environment}\n"
         f"  vault entries: {vaulted}\n"
-        + ("" if standalone else "  saved OpenCode logins: copied from this host\n")
+        + (
+            ""
+            if standalone
+            else "  saved OpenCode logins and secrets in its config: copied from this host\n"
+        )
         + "Keeping it gives these host credentials to the restored container, whose "
         "files come from the backup.\n"
         f"Type {_CREDENTIAL_PHRASE} to keep it, or press Enter to forward nothing: "
