@@ -40,7 +40,8 @@ _MD_FENCE = re.compile(r"(`{3,})[^`]*\Z|(~{3,})")
 _MD_HEADING = re.compile(r"#{1,6}(?:[ \t]|\Z)")
 _MD_RULE = re.compile(r"(?:[-*_=][ \t]*)+\Z")
 _MD_LIST_ITEM = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?:[ \t]|\Z)")
-_MD_TABLE_RULE = re.compile(r"[-:| \t]+\Z")
+_MD_TABLE_DELIMITER = re.compile(r"[ \t]*:?-+:?[ \t]*\Z")
+_MD_THEMATIC_BREAK = re.compile(r"([-*_])[ \t]*(?:\1[ \t]*){2,}\Z")
 _MD_CELL_PIPE = re.compile(r"(?<!\\)\|")
 _MAX_MD_PASSES = 8
 _MAX_MD_PAREN_DEPTH = 32
@@ -471,13 +472,38 @@ def _index_backtick_runs(text: str) -> dict[int, list[tuple[int, int]]]:
     return runs
 
 
+def _markdown_cells(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Offsets bounding each cell of a table row, split as GFM does."""
+    while start < end and text[start] in " \t":
+        start += 1
+    while end > start and text[end - 1] in " \t":
+        end -= 1
+    pipes = [pipe.start() for pipe in _MD_CELL_PIPE.finditer(text, start, end)]
+    edges = [start - 1, *pipes, end]
+    if pipes and pipes[0] == start:
+        del edges[0]
+    if pipes and pipes[-1] == end - 1 and len(edges) > 2:
+        del edges[-1]
+    return list(zip(edges, edges[1:]))
+
+
+def _link_cell_edges(text: str, start: int, end: int, columns: int) -> list[int]:
+    """Pipes around the rendered cells that could hold a link of their own."""
+    edges = []
+    for left, right in _markdown_cells(text, start, end)[:columns]:
+        opening = text.find("[", left + 1, right)
+        if opening != -1 and text.find("](", opening, right) != -1:
+            edges.extend(at for at in (left, right) if text[at : at + 1] == "|")
+    return edges
+
+
 def _markdown_blocks(text: str) -> tuple[list[int], dict[int, int]]:
     """Offsets no code span may cross, and backtick fences as start to end."""
     breaks: list[int] = []
     fences: dict[int, int] = {}
     fence = None  # (marker, length, quote depth, start, list item column)
-    previous = None  # (start, end) of the preceding paragraph or table line
-    table = False
+    previous = None  # (start, end, depth) of the preceding paragraph or table line
+    table = None  # (columns, quote depth, indented)
     for line in _MD_LINE.finditer(text):
         start, end = line.span(1)
         quotes = _MD_QUOTES.match(text, start, end)
@@ -518,23 +544,35 @@ def _markdown_blocks(text: str) -> tuple[list[int], dict[int, int]]:
             or item
         ):
             breaks.append(previous[1])
-        if previous and "|" in body and "-" in body and _MD_TABLE_RULE.match(body):
-            if not table:
-                breaks.extend(
-                    pipe.start()
-                    for pipe in _MD_CELL_PIPE.finditer(text, previous[0], previous[1])
-                )
-            table = True
-        if table and body:
-            breaks.extend(
-                pipe.start() for pipe in _MD_CELL_PIPE.finditer(text, start, end)
+        if table and (
+            not body
+            or depth != table[1]
+            or (table[2] and indent < 4)
+            # Indented this far, a marker is still part of a row.
+            or (indent < 4 or table[2])
+            and (
+                opener
+                or item
+                or _MD_THEMATIC_BREAK.match(body)
+                or _MD_HEADING.match(body)
             )
-        table = table and bool(body) and not opener
+        ):
+            table = None
+        if table:
+            breaks.extend(_link_cell_edges(text, at, end, table[0]))
+        elif previous and "|" in body:
+            cells = _markdown_cells(text, quotes.end(), end)
+            if all(
+                _MD_TABLE_DELIMITER.match(text, left + 1, right)
+                for left, right in cells
+            ) and len(cells) == len(_markdown_cells(text, previous[0], previous[1])):
+                table = (len(cells), depth, indent >= 4)
+                breaks.extend(_link_cell_edges(text, *previous[:2], len(cells)))
         if not body or opener or rule or table or _MD_HEADING.match(content):
             breaks.append(end)
-            previous = None if not table else (start, end, depth)
+            previous = None if not table else (at, end, depth)
         else:
-            previous = (start, end, depth)
+            previous = (at, end, depth)
     breaks.sort()
     return breaks, fences
 
