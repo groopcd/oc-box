@@ -1362,6 +1362,7 @@ def rollback_release(home, *, active_release, check=False):
                 try:
                     subprocess.run(
                         [utility, "--info-dir=" + str(info.parent), str(info)],
+                        cwd="/",
                         capture_output=True,
                         text=True,
                         timeout=15,
@@ -1635,6 +1636,7 @@ def install(
             try:
                 result = subprocess.run(
                     [utility, "--info-dir=" + str(info.parent), str(info)],
+                    cwd="/",
                     capture_output=True,
                     text=True,
                     timeout=15,

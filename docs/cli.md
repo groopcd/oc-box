@@ -6393,8 +6393,9 @@ programs found there on the host.
   programs.
 - `TMPDIR`, `TEMP` and `TMP` are ignored when relative or inside a project, so
   temporary files go to the system's temporary folder instead.
-- `install.sh` applies these rules with the current folder's project and the
-  registered ones. If it cannot read a registration, such as a project path with
+- `install.sh` applies the `PATH` rules with the current folder's project and the
+  registered ones. It never uses `TMPDIR`, `TEMP` or `TMP`, and works from a
+  private folder under `~/.cache` or `/tmp`. If it cannot read a registration, such as a project path with
   non-ASCII characters, it searches only system folders.
 - A new workspace cannot be `/tmp`, `/var/tmp`, `/opt` or another system folder
   itself; choose a folder inside one, or elsewhere. Existing workspaces are

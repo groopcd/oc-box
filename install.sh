@@ -3,8 +3,8 @@
 set -eu
 
 # A project folder is writable from inside its container. Before looking up any
-# program, drop PATH entries and TMPDIR that are relative or lead into one. Only
-# shell builtins, and readlink by its full path, may be used here.
+# program, drop PATH entries that are relative or lead into one. Only shell
+# builtins, and readlink by its full path, may be used here.
 
 # Remember a project folder, unless it is a system folder or holds home.
 add_project() {
@@ -136,9 +136,8 @@ safe_path() {
     set +f
     PATH=${kept:-/usr/bin:/bin}
     export PATH
-    if [ -n "${TMPDIR-}" ] && into_project "$TMPDIR"; then
-        unset TMPDIR
-    fi
+    # An unknown or unmarked project could hold these; none of them is used.
+    unset TMPDIR TEMP TMP
     if [ -n "$ignored" ] && [ -t 2 ]; then
         printf 'oc-box: ignoring PATH folders that are relative or lead into a project:%s\n' "$ignored" >&2
     fi
@@ -146,6 +145,9 @@ safe_path() {
 
 main() {
     safe_path
+    # Version managers' shims pick a program from files in the working folder,
+    # which can be a project's. Nothing is run from there.
+    cd /
     channel=
     selected_channel=
     with_vault=true
@@ -210,13 +212,18 @@ main() {
     for tool in python3 git mktemp; do
         command -v "$tool" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$tool" >&2; exit 1; }
     done
+    base=/tmp
+    if [ -d "$home/.cache" ] && [ -w "$home/.cache" ] && ! into_project "$home/.cache"; then
+        base=$home/.cache
+    fi
+    work=$(mktemp -d "$base/oc-box-install.XXXXXXXX")
+    trap 'cd / && rm -rf -- "$work"' EXIT HUP INT TERM
+    cd "$work"
     env -i PATH="$PATH" HOME="$HOME" PYTHONNOUSERSITE=1 \
         python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "Python 3.10+ is required")'
-    work=$(mktemp -d "${TMPDIR:-/tmp}/oc-box-install.XXXXXXXX")
-    trap 'rm -rf -- "$work"' EXIT HUP INT TERM
     # There is no trusted downloaded helper yet. Keep discovery stdlib-only,
     # anonymous, bounded and consistent with the installer's channel grammar.
-    selection=$(env -i PATH="$PATH" HOME="$work" PYTHONNOUSERSITE=1 \
+    selection=$(env -i PATH="$PATH" HOME="$work" TMPDIR="$work" PYTHONNOUSERSITE=1 \
         python3 -I - "$channel" "${XDG_CONFIG_HOME-"$HOME/.config"}/oc-box/config.json" <<'PY'
 from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 import json
