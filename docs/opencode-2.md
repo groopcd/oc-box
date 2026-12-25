@@ -101,7 +101,8 @@ with the lifecycle lock and no config/auth refresh or credential forwarding.
 Host history/auth operations also use private servers with the normal host DB
 and isolated config/state roots. Native OpenCode saved/OAuth credential refresh
 and copying remain independent in every credential mode, including global vault
-mode. Existing provider credentials use supported copying into private container
+mode; a workspace restored under the current restore rules receives no saved
+login in mode `none`. Existing provider credentials use supported copying into private container
 storage, as auth files were for 1.x. The separate
 oc-box vault stays on the host. Credential export, refresh, and activation use
 supported CLI/API contracts, pipes and memfd; no host plaintext credential files.
@@ -144,7 +145,8 @@ config. Neither the vault nor the passphrase is mounted into the container.
 
 Without a host vault, V2 keeps the env-file fallback and prints concise setup
 guidance. Native OpenCode saved/OAuth credential refresh and copying remain
-independent whether the vault exists or not. It never installs crypto, initializes
+independent whether the vault exists or not (except mode `none` in workspaces
+restored under the current restore rules). It never installs crypto, initializes
 the vault, edits config, or imports JSON secrets automatically. An initialized
 empty vault still unlocks but delivers no entries and suggests
 `oc-box secrets set NAME`. A present corrupt vault, wrong passphrase, or missing

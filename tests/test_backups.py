@@ -1039,11 +1039,11 @@ class WorkspaceBackupTests(unittest.TestCase):
                     "--credential-mode MODE",
                     output.getvalue(),
                 )
-                self.assertEqual(
-                    "logins are still copied" in output.getvalue(), not standalone
-                )
+                self.assertIn("saved OpenCode logins reach it", output.getvalue())
+                self.assertIs(restored["restored_from"]["strict_credentials"], True)
+                self.assertTrue(credentials.withholds_logins(restored))
                 if asks:
-                    self.approve.assert_called_once_with(archived)
+                    self.approve.assert_called_once_with(archived, standalone)
                 else:
                     self.approve.assert_not_called()
 
@@ -2094,16 +2094,32 @@ class ApproveCredentialsTests(unittest.TestCase):
                 ours, terminal = socket.socketpair()
                 self.addCleanup(terminal.close)
                 terminal.sendall(reply)
+                standalone = not expected
                 with patch.object(
                     backups.os, "open", return_value=ours.detach()
                 ) as opened:
-                    self.assertIs(backups._approve_credentials(asked), expected)
+                    self.assertIs(
+                        backups._approve_credentials(asked, standalone), expected
+                    )
                 self.assertEqual(opened.call_args.args[0], "/dev/tty")
                 shown = terminal.recv(4096).decode()
                 for text in ("selected", "AWS_SECRET_ACCESS_KEY", "EXAMPLE_TOKEN"):
                     self.assertIn(text, shown)
+                # Approving also copies saved logins, except to standalone.
+                self.assertEqual("saved OpenCode logins" in shown, not standalone)
+                self.assertEqual("secrets in its config" in shown, not standalone)
+        ours, terminal = socket.socketpair()
+        self.addCleanup(terminal.close)
+        terminal.sendall(b"\n")
+        with patch.object(backups.os, "open", return_value=ours.detach()):
+            backups._approve_credentials(
+                {"mode": "vault", "env": [], "vault": []}, False
+            )
+        shown = terminal.recv(4096).decode()
+        self.assertIn("host environment variables: none", shown)
+        self.assertIn("nothing on OpenCode 1.x or without a vault", shown)
         with patch.object(backups.os, "open", side_effect=OSError(errno.ENXIO, "")):
-            self.assertFalse(backups._approve_credentials(asked))
+            self.assertFalse(backups._approve_credentials(asked, False))
 
 
 if __name__ == "__main__":

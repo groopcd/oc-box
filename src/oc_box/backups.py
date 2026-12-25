@@ -1235,7 +1235,7 @@ def _credential_review(manifest):
     }
 
 
-def _approve_credentials(asked):
+def _approve_credentials(asked, standalone):
     """Ask on the controlling terminal; anything but the phrase means no."""
     mode = asked["mode"]
     environment = (
@@ -1243,13 +1243,22 @@ def _approve_credentials(asked):
         if mode == "env"
         else ", ".join(asked["env"]) or "none"
     )
-    vaulted = "every entry" if mode == "vault" else ", ".join(asked["vault"]) or "none"
+    vaulted = (
+        "every entry (nothing on OpenCode 1.x or without a vault)"
+        if mode == "vault"
+        else ", ".join(asked["vault"]) or "none"
+    )
     text = (
         "The backup saved this credential policy:\n"
         f"  mode: {mode}\n"
         f"  host environment variables: {environment}\n"
         f"  vault entries: {vaulted}\n"
-        "Keeping it gives these host credentials to the restored container, whose "
+        + (
+            ""
+            if standalone
+            else "  saved OpenCode logins and secrets in its config: copied from this host\n"
+        )
+        + "Keeping it gives these host credentials to the restored container, whose "
         "files come from the backup.\n"
         f"Type {_CREDENTIAL_PHRASE} to keep it, or press Enter to forward nothing: "
     )
@@ -1829,7 +1838,7 @@ def _restore_workspace(
         policy = {"mode": "none", "env": [], "vault": []}
         asked = _asked_policy(config)
         if asked is not None and (
-            _approve_credentials(asked)
+            _approve_credentials(asked, config.get("standalone") is True)
             if interaction is None
             else getattr(interaction, "keeps_credentials", False) is True
         ):
@@ -1878,6 +1887,7 @@ def _restore_workspace(
                 "kind": manifest["kind"],
                 "devices": config["devices"],
                 "podman_args": config["podman_args"],
+                "strict_credentials": True,
             },
             "restore_incomplete": True,
             "restore_staging_project": str(project_stage),
@@ -2161,13 +2171,8 @@ def _restore_workspace(
             )
         if policy["mode"] == "none":
             print(
-                "Credential mode is none: no host environment variables or vault entries are forwarded."
-                + (
-                    ""
-                    if config.get("standalone") is True
-                    else " Saved OpenCode logins are still copied."
-                )
-                + f"\nTo enable credentials: oc-box credentials --workspace {ident} --credential-mode MODE\n"
+                "Credential mode is none: no host environment variables, vault entries or saved OpenCode logins reach it.\n"
+                f"To enable credentials: oc-box credentials --workspace {ident} --credential-mode MODE\n"
                 "MODE is vault (2.x), env, or selected with --env-secret/--vault-secret NAME."
             )
         else:

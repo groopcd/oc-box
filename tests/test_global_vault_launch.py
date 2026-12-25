@@ -555,6 +555,120 @@ class GlobalVaultLaunchTests(TestCase):
                     self.assertEqual(blob in inputs, forwarded)
                     self.assertEqual(saved in inputs, not forwarded)
 
+    def test_a_restored_workspace_gets_no_saved_login_until_one_is_chosen(self):
+        path, data = self.existing()
+        secrets = ("synthetic-saved-login", "synthetic-saved-mcp")
+        home = self.root / "data/opencode"
+        home.mkdir(parents=True)
+        (home / "auth.json").write_text(json.dumps({"saved": {"key": secrets[0]}}))
+        (home / "mcp-auth.json").write_text(json.dumps({"mcp": {"token": secrets[1]}}))
+        entry = {"id": "a", "integrationID": "b", "value": {"key": secrets[0]}}
+
+        def execute(command, **kwargs):
+            if "auth" in command and "export" in command:
+                return subprocess.CompletedProcess([], 0, json.dumps([entry]), "")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        new = {"kind": "portable", "strict_credentials": True}
+        cases = [
+            # restore record, saved mode, host logins copied
+            (new, "none", False),
+            (new, "selected", True),
+            (new, "env", True),
+            ({"kind": "portable"}, "none", True),  # restored by an earlier release
+            (None, "none", True),
+        ]
+        for release in ("1.19.5", "2.2.6"):
+            for record, mode, copied in cases:
+                with self.subTest(release=release, record=record, mode=mode):
+                    data.pop("restored_from", None)
+                    if record:
+                        data["restored_from"] = record
+                    data["opencode_version"] = release
+                    data["credentials"] = {"mode": mode, "env": [], "vault": []}
+                    box.atomic_json(path, data)
+                    with (
+                        patch.object(box, "ensure_opencode_version"),
+                        patch.object(box, "config_archive", return_value=b"fixture"),
+                        patch.object(box, "run", side_effect=execute) as run,
+                        patch.object(
+                            box.subprocess,
+                            "run",
+                            return_value=subprocess.CompletedProcess(
+                                [], 0, b"Reusing container plugin dependencies.\n", b""
+                            ),
+                        ),
+                        credentials.unlocked(data),
+                    ):
+                        box.prepare_runtime(path, data, release)
+                    sent = "".join(
+                        str(call.kwargs.get("input") or "")
+                        for call in run.call_args_list
+                    )
+                    exported = any(
+                        "export" in call.args[0] and "auth" in call.args[0]
+                        for call in run.call_args_list
+                    )
+                    self.assertEqual(secrets[0] in sent, copied)
+                    if release.startswith("1."):
+                        self.assertEqual(secrets[1] in sent, copied)
+                    else:
+                        # A withheld launch does not even read the host's logins.
+                        self.assertEqual(exported, copied)
+
+    def test_only_a_new_restore_keeps_its_vault_policy_from_env_fallback(self):
+        _, data = self.existing()
+        settings = Path(os.environ["XDG_CONFIG_HOME"]) / "oc-box/config.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text('{"pass_env":["MY_SETTING"]}')
+        vault_file = vault.vault_path()
+        cases = (
+            # release, --no-vault, vault present, vault delivered
+            ("2.2.6", False, True, True),
+            ("2.2.6", True, True, False),
+            ("1.19.5", False, True, False),
+            ("2.2.6", False, False, False),
+        )
+        for release, no_vault, has_vault, delivered in cases:
+            if not has_vault:
+                vault_file.unlink()
+            # A restore by an earlier release records no mark and keeps env.
+            for marked in (True, False):
+                with self.subTest(
+                    release=release,
+                    no_vault=no_vault,
+                    has_vault=has_vault,
+                    marked=marked,
+                ):
+                    data["restored_from"] = {"kind": "portable"}
+                    if marked:
+                        data["restored_from"]["strict_credentials"] = True
+                    data["opencode_version"] = release
+                    data["credentials"] = {"mode": "vault", "env": [], "vault": []}
+                    with (
+                        patch.dict(os.environ, {"MY_SETTING": "synthetic-setting"}),
+                        patch.object(
+                            vault,
+                            "select_all",
+                            side_effect=lambda: {"BRAVE_API_KEY": self.value},
+                        ),
+                        credentials.unlocked(data, no_vault=no_vault),
+                    ):
+                        env = box.container_env(data)
+                        mode = credentials.effective_policy(data)["mode"]
+                    fallback = "none" if marked else "env"
+                    self.assertEqual(mode, "vault" if delivered else fallback)
+                    self.assertEqual("MY_SETTING" in env, mode == "env")
+                    if delivered:
+                        self.assertEqual(env["BRAVE_API_KEY"], self.value)
+                    elif marked:
+                        self.assertNotIn("BRAVE_API_KEY", env)
+        # The same holds outside a launch.
+        data["opencode_version"] = "1.19.5"
+        for marked, mode in ((True, "none"), (False, "env")):
+            data["restored_from"] = {"strict_credentials": marked}
+            self.assertEqual(credentials.effective_policy(data)["mode"], mode)
+
     def test_dropping_overrides_removes_only_what_the_launcher_created(self):
         def stored(ident, label="oc-box auth override"):
             return {"id": ident, "label": label, "integrationID": ident, "value": {}}
