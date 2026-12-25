@@ -353,6 +353,8 @@ def _activate_browser(box, url):
         "XAUTHORITY",
         "XDG_SESSION_TYPE",
         "XDG_CURRENT_DESKTOP",
+        "KDE_SESSION_VERSION",
+        "KDE_FULL_SESSION",
     ):
         if key in os.environ:
             env[key] = os.environ[key]

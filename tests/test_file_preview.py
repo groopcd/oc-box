@@ -76,6 +76,52 @@ class LiveMountTests(unittest.TestCase):
         self.assertIn("/", points)
 
 
+class WindowsPathTests(unittest.TestCase):
+    """WSL appends Windows folders to PATH; the mount check must not search them."""
+
+    MOUNTS = [
+        ("8:32", "/", "/", "ext4", "rw"),
+        ("0:34", "/", "/mnt/c", "9p", "rw"),
+        ("0:35", "/", "/drives/d", "virtiofs", "rw"),
+        ("0:36", "/", "/usr/lib/wsl/lib", "overlay", "rw"),
+    ]
+    PATH = (
+        "/usr/bin:/mnt/c/Windows/System32:/mnt/cache/bin:relative::"
+        "/drives/d/tools/:/usr/lib/wsl/lib"
+    )
+
+    def filtered(self, release, mounts=None):
+        env = {"PATH": self.PATH, "HOME": "/home/tester"}
+        with (
+            patch.object(os, "uname", return_value=SimpleNamespace(release=release)),
+            patch.object(
+                file_preview_host,
+                "_mount_table",
+                side_effect=mounts or (lambda pid="self": self.MOUNTS),
+            ),
+        ):
+            return env, file_preview_host.without_windows_path(env)
+
+    def test_wsl_drops_only_folders_on_windows_drives(self):
+        env, result = self.filtered("6.18.0-microsoft-standard-WSL2")
+        self.assertEqual(
+            result,
+            {
+                "PATH": "/usr/bin:/mnt/cache/bin:relative::/usr/lib/wsl/lib",
+                "HOME": "/home/tester",
+            },
+        )
+        self.assertEqual(env["PATH"], self.PATH)
+
+    def test_other_systems_and_unreadable_mount_tables_keep_the_path(self):
+        env, result = self.filtered("7.2.11-300.fc45.x86_64")
+        self.assertEqual(result, env)
+        env, result = self.filtered(
+            "6.18.0-microsoft-standard-WSL2", mounts=OSError("synthetic")
+        )
+        self.assertEqual(result, env)
+
+
 class PreviewAdmissionTests(unittest.TestCase):
     def setUp(self):
         self.container_id = "a" * 64
@@ -794,6 +840,28 @@ class PreviewAdmissionTests(unittest.TestCase):
                 "txt", b"synthetic", host_mounts=("/latest",)
             )
             self.assertEqual(mounts.call_count, 3)
+
+    def test_every_mount_check_query_gets_the_filtered_path(self):
+        environments = []
+
+        def podman(*args, **kwargs):
+            environments.append(kwargs["env"]["PATH"])
+            return SimpleNamespace(returncode=1, stdout="")
+
+        with (
+            patch.object(
+                box, "maintenance_host_env", return_value={"PATH": "/a:/windows"}
+            ),
+            patch.object(
+                file_preview_host,
+                "without_windows_path",
+                side_effect=lambda env: {**env, "PATH": "/a"},
+            ),
+            patch.object(box, "podman", side_effect=podman),
+        ):
+            file_preview._inspect(box, "container", "synthetic")
+            file_preview.host_export_mounts(box, self.data, self.container_id)
+        self.assertEqual(environments, ["/a", "/a"])
 
     def test_inventory_lists_stopped_mounts_and_refuses_churn_or_external_volume(self):
         other = "e" * 64

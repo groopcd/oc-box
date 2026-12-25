@@ -54,6 +54,9 @@ _DESKTOP_ENV_KEYS = (
     "DESKTOP_SESSION",
     "XDG_DATA_DIRS",
     "DBUS_SESSION_BUS_ADDRESS",
+    # xdg-open picks its KDE helper from these; without them it tries kfmclient.
+    "KDE_SESSION_VERSION",
+    "KDE_FULL_SESSION",
 )
 
 # Fixed, constant POSIX sh launcher containing ZERO single quotes, ZERO

@@ -4075,6 +4075,8 @@ def open_web_session(box, data, connection, args):
                 "XAUTHORITY",
                 "XDG_SESSION_TYPE",
                 "XDG_CURRENT_DESKTOP",
+                "KDE_SESSION_VERSION",
+                "KDE_FULL_SESSION",
             ):
                 if key in os.environ:
                     clean[key] = os.environ[key]
