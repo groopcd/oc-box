@@ -758,8 +758,16 @@ class WebStudioFilePreviewTests(unittest.TestCase):
                     fake, {"action": "open_host", "path": "shot.png"}
                 )
                 self.assertTrue(opened["ok"], opened)
+                self.assertEqual(opened["message"], "Opened shot.png on host.")
                 mock_open.assert_called_once()
                 self.assertEqual(mock_open.call_args.args[0], "png")
+                # A viewer still running is not reported as a refusal.
+                mock_open.return_value = False
+                sent = wfp.live_file_preview(
+                    fake, {"action": "open_host", "path": "shot.png"}
+                )
+                self.assertTrue(sent["ok"], sent)
+                self.assertIn("has not reported back", sent["message"])
                 # Every reachable host path is passed to the opener, not only
                 # the project; without that inventory nothing is opened.
                 self.assertEqual(
