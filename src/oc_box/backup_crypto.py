@@ -7,6 +7,7 @@ all ciphertext checksums. No custom encryption format/primitives are used.
 """
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -61,6 +62,25 @@ def tools():
         dependencies.require("backup-info")
     except dependencies.DependencyError as exc:
         raise BackupError(str(exc)) from exc
+
+
+_LARGE_TEMPORARY = "/var/tmp"
+
+
+def scratch_directory():
+    """Where to unpack a backup's encrypted parts, which can be many gigabytes.
+
+    The default temporary directory is often held in memory (Fedora's /tmp, for
+    one), so prefer /var/tmp unless the user chose a directory. None leaves the
+    choice to tempfile.
+    """
+    if any(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")):
+        return None
+    if os.path.isdir(_LARGE_TEMPORARY) and os.access(
+        _LARGE_TEMPORARY, os.W_OK | os.X_OK
+    ):
+        return _LARGE_TEMPORARY
+    return None
 
 
 def environment():
@@ -911,7 +931,9 @@ def opened(archive_path, identities, *, reviewed_parent=None, reviewed_file=None
         ):
             raise BackupError("Reviewed backup file changed; open a new review.")
         temporary = stack.enter_context(
-            tempfile.TemporaryDirectory(prefix="oc-box-encrypted-backup-")
+            tempfile.TemporaryDirectory(
+                prefix="oc-box-encrypted-backup-", dir=scratch_directory()
+            )
         )
         directory = Path(temporary)
         seen = set()
@@ -952,6 +974,14 @@ def opened(archive_path, identities, *, reviewed_parent=None, reviewed_file=None
                     seen.add(member.name)
         except (tarfile.TarError, EOFError, ValueError, RecursionError) as exc:
             raise BackupError("Invalid or truncated backup envelope.") from exc
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                raise
+            raise BackupError(
+                f"Not enough room to unpack this backup in {directory.parent}: it "
+                f"needs about {source_info.st_size // 10**6 + 1} MB. Set TMPDIR to a "
+                "directory with that much free space and try again."
+            ) from None
         if reviewed_file is not None and _file_stamp(os.fstat(descriptor)) != tuple(
             reviewed_file
         ):

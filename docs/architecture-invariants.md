@@ -1180,7 +1180,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **`backups.py` / `backup_crypto.py` / `backup_archive.py`**: Host-only
   encrypted backup/restore using established `age` streaming encryption, no
   plaintext archive staging, fresh restore IDs, and no archived privilege
-  reactivation. Restores retain original internal project paths via
+  reactivation. Unpacked envelope components are ciphertext only and can be many
+  gigabytes, so they go to `/var/tmp` unless the user set a temporary directory. Restores retain original internal project paths via
   `container_project`; host destinations, physical identities, and resource IDs
   are fresh, not DB path edits. Workspace-only backups retain credential
   modes/policies but exclude the global host vault and outside env files.
