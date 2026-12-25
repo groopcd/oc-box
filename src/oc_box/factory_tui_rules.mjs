@@ -64,11 +64,12 @@ export function createChannel(name, { directory = DIRECTORY, timeout = 10000 } =
   })
 }
 
-// The screens are offered where an orchestrator answers, or none runs yet and
-// they can start it: not without the channel or with an older coordinator.
+// The screens open where an orchestrator answers, or none runs yet and they can
+// start it. "" then, else why not, as a code.
 export async function answers(ask) {
   const reply = await ask("orch_snapshot", {}, { timeout: 1500 })
-  return reply.ok ? Array.isArray(reply.data.runs) : reply.error === "unavailable"
+  if (reply.ok) return Array.isArray(reply.data.runs) ? "" : "channel"
+  return reply.error === "unavailable" ? "" : reply.error
 }
 
 export function capable(context) {
@@ -102,7 +103,7 @@ export const errorText = (code) => ERROR_TEXT[code] ?? "Factory could not answer
 
 export const UNCONFIRMED_TEXT = "Not confirmed: check the run before trying again. Nothing was retried."
 
-// What a refusal says, as the line menu does. Nothing was changed.
+// What a refusal says, as the command line does. Nothing was changed.
 export const REFUSED_TEXT = {
   unavailable: "Factory is not available for this workspace.",
   invalid: "Invalid Factory request.",
@@ -129,13 +130,14 @@ export const REFUSED_TEXT = {
   storage: "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
 }
 
-// Why the host's confirmation did not apply.
+// Why the host's confirmation did not apply. RUN_ID is filled in by the screen.
+const BY_COMMAND = "To apply, run 'oc-box factory show RUN_ID' on your computer: it prints the command."
 export const APPLY_TEXT = {
   declined: "Nothing was applied.",
   "confirm-paused": "Nothing was applied. Wait half a minute after a refusal, then press y again.",
-  "confirm-off": "Confirming is off in this window after three refusals. Apply from the line menu (m).",
-  "confirm-unavailable": "The confirmation could not be shown. Apply from the line menu (m).",
-  "confirm-too-large": "This result is too large to confirm here. Apply from the line menu (m).",
+  "confirm-off": `Confirming is off in this window after three refusals. ${BY_COMMAND}`,
+  "confirm-unavailable": `The confirmation could not be shown. ${BY_COMMAND}`,
+  "confirm-too-large": `This result is too large to confirm here. ${BY_COMMAND}`,
   "head-mismatch": "This run's result is not the one you read. Read the results again.",
   "not-appliable": "These changes cannot be applied now. Read the run's results.",
   "ack-required": "Confirm the flagged files and review objections before applying.",
@@ -233,7 +235,7 @@ function kindOf(line, diff) {
 }
 
 // Every row fits `width` cells, so the screen never clips or re-wraps one. Text
-// breaks between words and a diff anywhere, as in the line menu.
+// breaks between words and a diff anywhere, as in the host's confirmation.
 export function wrapRows(text, width, { diff = false } = {}) {
   const rows = []
   const limit = Math.max(8, width)
@@ -428,7 +430,7 @@ export const outputPages = (ask, runID, check) => createDocument(async (offset) 
   return reply.ok ? { ok: true, text: reply.data.text, next: reply.data.next } : reply
 })
 
-// ---- wording, as the line menu has it -------------------------------------------
+// ---- wording, as the host has it ------------------------------------------------
 
 export const GROUPS = [["needs_you", "Needs you"], ["working", "Working"], ["done", "Done"], ["failed", "Failed"]]
 export const STAGE_NAMES = { plan: "Plan", build: "Build in parallel", combine: "Combine", verify: "Verify", apply: "Apply" }
@@ -539,7 +541,7 @@ export function runRows(snapshot) {
 
 export function stateText(run) {
   let text
-  if (run.recoverable) text = "An apply to your checkout did not finish cleanly. Recover it in the menu (m)."
+  if (run.recoverable) text = "An apply to your checkout did not finish cleanly. Recover it from the project folder on your computer:"
   else if (run.state === "awaiting_plan") text = "Read the plan (p), then approve it there. Agents have not started."
   else if (run.state === "ready" && !run.result) text = "The saved results are still loading."
   else if (run.state === "ready") text = "Ready to review. Your checkout is unchanged until you apply."
@@ -598,6 +600,7 @@ export function runLines(run) {
   const add = (text, tone = "base") => lines.push({ text, tone })
   add(run.stages.map((stage) => word(STAGE_NAMES, stage.id) + (STAGE_MARKS[stage.state] ?? "")).join(" → "), "muted")
   add(stateText(run), run.recoverable ? "warn" : "base")
+  if (run.recoverable) add(`  oc-box factory recover ${name(run.id)}`, "warn")
   const detail = stageDetail(run)
   if (detail) add(detail, "muted")
   for (const warning of run.warnings) add(`! ${word(WARNING_TEXT, warning)}`, "warn")
@@ -739,7 +742,7 @@ export function clearText(runs) {
   ].join("\n")
 }
 
-// ---- what is offered, as the coordinator and the line menu decide it ------------
+// ---- what is offered, as the coordinator decides it -----------------------------
 
 export const ACTIVE_STATES = ["planning", "awaiting_plan", "preparing", "building", "combining", "verifying", "applying"]
 export const stoppable = (run) =>

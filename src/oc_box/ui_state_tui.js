@@ -108,17 +108,37 @@ export default Plugin.define({
   },
 })
 
+// Why /factory cannot show its screens: fixed, each with what to do instead.
+const FACTORY_INSTEAD = "Use 'oc-box tui' or 'oc-box factory' on your computer."
+export const FACTORY_UNAVAILABLE = {
+  command: `This OpenCode version cannot offer /factory. ${FACTORY_INSTEAD}`,
+  client: `This OpenCode version cannot show Factory's screens. ${FACTORY_INSTEAD}`,
+  off: `Factory's screens are off in this window. ${FACTORY_INSTEAD}`,
+  old: "The running Factory is from an older release. Run 'oc-box stop' on your computer " +
+    "(changes waiting to be applied carry over), then start the workspace again.",
+  unreachable: `Factory cannot be reached from this window. ${FACTORY_INSTEAD}`,
+}
+
 function setupFactoryCommand(context) {
-  // The host sets this flag for its owning launch. The frame carries no authority.
+  // The host sets this flag for its owning launch.
   if (
     process.env.OC_BOX_FACTORY_TUI !== "1" ||
     process.env.OC_BOX_CONTAINER !== "1" ||
-    !process.stdout.isTTY ||
+    !process.stdout.isTTY
+  ) return
+  const say = (message) => {
+    try {
+      context.ui.toast.show({ message, variant: "warning" })
+    } catch {
+      // Without toasts there is nowhere to say it.
+    }
+  }
+  if (
     typeof context.keymap?.layer !== "function" ||
     typeof context.ui?.router?.current !== "function" ||
     typeof context.data?.session?.get !== "function" ||
     typeof context.data?.location?.default !== "function"
-  ) return
+  ) return say(FACTORY_UNAVAILABLE.command)
 
   function selectedSession() {
     try {
@@ -133,23 +153,17 @@ function setupFactoryCommand(context) {
     }
   }
 
-  // With a run's ID, the menu opens on that run.
-  const openMenu = (id, run) => {
-    const at = /^F-[0-9a-f]{16}$/.test(run ?? "") ? `:${run}` : ""
-    process.stdout.write(`\x1b]778;oc-box-factory:v1:open:${id}${at}\x07`)
-  }
-  // The host names a channel only when the screens inside OpenCode are on. With
-  // none, or where they cannot load or reach Factory, /factory opens the menu.
+  // The host names a channel only when the screens can be served.
   const channel = process.env.OC_BOX_FACTORY_UI
   let screens
   let stopped = false
-  if (/^[0-9a-f]{32}$/.test(channel ?? "")) {
-    void import("./factory_tui.tsx").then(({ install }) => {
-      if (!stopped) screens = install(context, { name: channel, openMenu })
+  const loading = /^[0-9a-f]{32}$/.test(channel ?? "")
+    ? import("./factory_tui.tsx").then(({ install }) => {
+      if (!stopped) screens = install(context, { name: channel })
     }).catch(() => {
-      // An OpenCode release that cannot load them keeps the menu.
+      // An OpenCode release that cannot load them: /factory says so.
     })
-  }
+    : undefined
 
   try {
     // OpenCode disposes the layer when the plugin is unloaded or reloaded.
@@ -162,14 +176,15 @@ function setupFactoryCommand(context) {
         palette: true,
         slash: { name: "factory" },
         enabled: () => selectedSession() !== undefined,
-        run: () => {
+        run: async () => {
           const id = selectedSession()
           if (id === undefined) return
-          if (!screens) return openMenu(id)
-          return screens.open(id).then(
-            (shown) => { if (!shown) openMenu(id) },
-            () => { openMenu(id) },
-          )
+          if (!loading) return say(FACTORY_UNAVAILABLE.off)
+          await loading
+          if (!screens) return say(FACTORY_UNAVAILABLE.client)
+          const problem = await screens.open(id).catch(() => "channel")
+          if (!problem) return
+          say(problem === "orch-unsupported" ? FACTORY_UNAVAILABLE.old : FACTORY_UNAVAILABLE.unreachable)
         },
       }],
     }))

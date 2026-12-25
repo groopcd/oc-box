@@ -5,13 +5,13 @@ uv run --no-project --with pyte --with pillow python3 -B \\
     tests/smoke_factory_actions.py [--opencode PATH] [--captures DIR] [--keep]
 
 The same stand-ins and the same place as ``smoke_factory_screens.py``, but the
-TUI runs inside the host's real terminal relay with the line menu, the channel
+TUI runs inside the host's real terminal relay with the channel
 and the apply confirmation, as a workspace window does. Everything is done with
 keys in a stock TUI: two goals are started, one plan approved,
 questions answered, an agent messaged and stopped, a run paused, stopped,
 discarded, removed and cleared, at 80x24 and 160x50. Along the way each screen
 rule is tried: keys pressed early, after a jump, pasted, after a resize, under a
-toast and after the line menu. What happened is read back with the ``factory``
+toast. What happened is read back with the ``factory``
 command line.
 """
 
@@ -136,7 +136,7 @@ def daemon_command(config_path):
 
 def window(config_path, opencode):
     """One workspace window as the launcher builds it: the relay around OpenCode,
-    the line menu, the channel and the confirmation."""
+    the channel and the confirmation."""
     config = json.loads(Path(config_path).read_text())
     factory_orch_daemon.command = daemon_command(config_path)
     factory_orch_host.WorkspaceHost = lambda box, path, data: real.Host(config)
@@ -171,32 +171,12 @@ def window(config_path, opencode):
         os.environ["OC_BOX_FACTORY_UI"],
     )
 
-    def open_menu(session, terminal, *, deadline, cancelled):
-        # open_menu without its owner checks: a run may follow the session.
-        run = session.partition(":")[2]
-        show, ask, size, clear = factory_terminal._host_io(
-            terminal, cancelled, deadline
-        )
-        factory_terminal_orch.menu(
-            box,
-            registration,
-            data,
-            show=show,
-            ask=ask,
-            checked=lambda: True,
-            pick_models=factory_terminal._pick_models,
-            size=size,
-            clear=clear,
-            first=run or None,
-        )
-
     try:
         return terminal_ui.run_tui(
             [opencode, "--standalone"],
             env=dict(os.environ),
             cwd=config["project"],
             show_loading=False,
-            factory_open=open_menu,
             factory_requests=menu.requests,
         )
     finally:
@@ -222,10 +202,6 @@ class Window(screens.Terminal):
             self.config_path,
             opencode,
         ]
-
-    def menus(self):
-        """How often the host drew its line menu."""
-        return self.raw.count(b"goals and agents")
 
     def close(self):
         if self.process.poll() is None:
@@ -384,14 +360,13 @@ class Screens:
     def new_goal(self, lines, reviewer, start_right_away=False, first=True):
         self.press("n", settle=1)
         self.wait("ctrl+s choose models", 90)
-        menus = self.term.menus()
         self.press(PASTE.format(lines[0]), settle=0.5)
         self.press("enter", settle=0.3)
         self.press(lines[1], settle=0.5)
         self.term.capture("02-goal")
         self.check(
             "the goal takes several lines and pasted text",
-            all(self.has(line) for line in lines) and self.term.menus() == menus,
+            all(self.has(line) for line in lines),
         )
         self.press("ctrl+s", settle=1)
         self.wait("Model for the planner", 90)
@@ -516,7 +491,7 @@ def full_run(it, reviewer):
     term.factory()
     it.wait("Factory is not running here.")
     term.capture("01-not-running")
-    it.check("opening starts nothing", it.runs() is None and not term.menus())
+    it.check("opening starts nothing", it.runs() is None)
 
     it.new_goal((GREET, "Keep it tiny."), reviewer)
     term.capture("05-start")
@@ -610,21 +585,6 @@ def full_run(it, reviewer):
     it.to_last_row()
     it.wait("a approve and start the agents")
 
-    # The line menu is drawn over the screens by the host, unseen from there.
-    it.press("m", settle=1)
-    it.wait("Run: Greet from the screens", 30)
-    term.capture("11-line-menu-over-the-screens")
-    it.check("m from a run opens the host's line menu on it", term.menus() == 0)
-    it.press("enter", settle=1.5)  # back to its list
-    it.wait("goals and agents")
-    it.press("enter", settle=2)  # [Enter] Back
-    it.wait("The line menu was opened")
-    it.check("back on the screens, they count as covered", waiting())
-    term.capture("11-behind-the-menu")
-    it.press("a", settle=0.3)
-    it.check("the first key back approves nothing", waiting())
-    # Nothing is paged through again: what was read before the menu stays read.
-    it.wait("a approve and start the agents")
     it.press("a", settle=1)
     it.wait("Plan approved.")
     it.check("the plan was approved", not waiting())

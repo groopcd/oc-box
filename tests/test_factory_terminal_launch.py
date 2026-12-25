@@ -1,4 +1,4 @@
-"""Exercise the explicit host launcher boundary for the Factory menu."""
+"""Exercise the explicit host launcher boundary for /factory."""
 
 import contextlib
 import io
@@ -114,7 +114,7 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
         attach.assert_not_called()
         credentials.assert_not_called()
 
-    def test_callback_cannot_arm_a_secondary_or_non_tui_client(self):
+    def test_factory_cannot_be_offered_to_a_secondary_or_non_tui_client(self):
         native_tui = [
             box.CONTAINER_OPENCODE,
             box.container_project(self.data),
@@ -144,13 +144,13 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
                             connection,
                             arguments,
                             interactive=True,
-                            factory_open=Mock(),
+                            factory=True,
                             **options,
                         )
         finally:
             service.CONNECTION.reset(token)
 
-    def test_only_the_owner_tui_with_the_menu_can_be_given_a_channel(self):
+    def test_only_the_owner_tui_offering_factory_can_be_given_a_channel(self):
         native_tui = [
             box.CONTAINER_OPENCODE,
             box.container_project(self.data),
@@ -163,15 +163,15 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
                 patch("sys.stdin.isatty", return_value=True),
                 patch("sys.stdout.isatty", return_value=True),
             ):
-                for name, menu in (
-                    ("a" * 32, None),
-                    ("a" * 31, Mock()),
-                    ("../" + "a" * 29, Mock()),
-                    ("a" * 32 + "\n", Mock()),
-                    (1, Mock()),
+                for name, offered in (
+                    ("a" * 32, False),
+                    ("a" * 31, True),
+                    ("../" + "a" * 29, True),
+                    ("a" * 32 + "\n", True),
+                    (1, True),
                 ):
                     with (
-                        self.subTest(name=name, menu=menu is not None),
+                        self.subTest(name=name, offered=offered),
                         self.assertRaisesRegex(box.BoxError, "Factory channel"),
                     ):
                         service.client_command(
@@ -181,7 +181,7 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
                             native_tui,
                             interactive=True,
                             ui_owner=True,
-                            factory_open=menu,
+                            factory=offered,
                             factory_ui=name,
                         )
         finally:
@@ -259,9 +259,7 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             if outcome == "default-close-error":
                 raise TypeError("private synthetic error")
 
-        menu = SimpleNamespace(
-            start=start_menu, open=Mock(), close=close_menu, requests=Mock()
-        )
+        menu = SimpleNamespace(start=start_menu, close=close_menu, requests=Mock())
         saved = {"factory": False} if outcome.startswith("saved-off") else {}
         unreadable = (
             box.BoxError("private synthetic error")
@@ -311,7 +309,6 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             )
             if offered:
                 self.assertEqual(marker["OC_BOX_FACTORY_TUI"], "1")
-                self.assertIs(options["factory_open"], menu.open)
                 # The host's apply confirmation is reachable only with a channel.
                 self.assertIs(
                     options.get("factory_requests"),
@@ -319,7 +316,7 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
                 )
             else:
                 self.assertNotIn("OC_BOX_FACTORY_TUI", marker)
-                self.assertNotIn("factory_open", options)
+                self.assertNotIn("factory_requests", options)
             return 0
 
         args = box.parser().parse_args(["start", *flags])

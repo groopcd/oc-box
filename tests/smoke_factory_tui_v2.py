@@ -1,11 +1,15 @@
 """Exercise the packaged Factory command with literal keys in a private native PTY.
 
-Run with: python3 -B tests/smoke_factory_tui_v2.py --opencode /path/to/opencode
+Run with:
+uv run --no-project --with pyte python3 -B tests/smoke_factory_tui_v2.py --opencode /path/to/opencode
 """
 
 import argparse
 from pathlib import Path
+import re
 import tempfile
+
+import pyte
 
 from smoke_activity_timeline_v2 import SESSION, native_fixture, select_command
 from smoke_native_preferences_v2 import Client
@@ -13,27 +17,28 @@ from smoke_session_sync_v2 import FixtureFailure, require, seed
 from smoke_ui_state_v2 import Observer
 
 
-PREFIX = b"\x1b]778;oc-box-factory:v1:"
-OPEN = PREFIX + b"open:" + SESSION.encode() + b"\x07"
 COMMAND = "Open Factory"
+# What /factory says in a window whose host offers no channel for the screens.
+OFF = "Factory's screens are off in this window."
 
 
 class FactoryClient(Client):
+    """Also keeps the screen: a toast is drawn in pieces."""
+
     def __init__(self, *args, **kwargs):
-        self.requests = 0
-        self.opens = 0
-        self.prefix_tail = b""
-        self.open_tail = b""
+        self.screen = pyte.Screen(140, 40)
+        self.stream = pyte.ByteStream(self.screen)
         super().__init__(*args, **kwargs)
 
     def feed(self, data):
-        prefix_chunk = self.prefix_tail + data
-        self.requests += prefix_chunk.count(PREFIX)
-        self.prefix_tail = prefix_chunk[1 - len(PREFIX) :]
-        open_chunk = self.open_tail + data
-        self.opens += open_chunk.count(OPEN)
-        self.open_tail = open_chunk[1 - len(OPEN) :]
+        self.stream.feed(data)
         super().feed(data)
+
+    def says(self, sentence):
+        # The message wraps inside the toast's frame.
+        lines = (re.split("\u2503", line) for line in self.screen.display)
+        toast = " ".join(parts[-2] for parts in lines if len(parts) > 2)
+        return sentence in " ".join(toast.split())
 
 
 def exercise(binary, root):
@@ -77,14 +82,15 @@ def exercise(binary, root):
                     )
                     client.send(b"\r")
                     if allowed:
-                        client.wait(lambda: client.opens == 1, "exact palette frame")
+                        client.wait(lambda: client.says(OFF), "the palette's answer")
+                        client.wait(lambda: not client.says(OFF), "the message to go")
                         client.watch(COMMAND)
                         client.send(b"/factory")
                         client.wait(
                             lambda: client.labels[COMMAND], "Factory slash choice"
                         )
                         client.send(b"\r")
-                        client.wait(lambda: client.opens == 2, "exact slash frame")
+                        client.wait(lambda: client.says(OFF), "the slash answer")
                     client.send(b"\x1b")
                     select_command(client, "Exit the", "Exit the app")
                     client.send(b"\r", 0.6)
@@ -92,10 +98,6 @@ def exercise(binary, root):
                     raise FixtureFailure(f"{label}: {error}") from None
                 finally:
                     client.close()
-                require(
-                    client.requests == client.opens == (2 if allowed else 0),
-                    label + " emitted an unexpected Factory frame.",
-                )
             require(
                 observer.bad_posts == 0 and not observer.errors,
                 "Unexpected native mutation or observer error.",
@@ -109,7 +111,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="oc-box-factory-tui-v2-") as temporary:
         exercise(str(args.opencode.resolve()), Path(temporary))
     print(
-        "PASS: native Factory palette and slash frames, scoped refusals, no native mutation."
+        "PASS: native Factory palette and slash command, scoped refusals, no native mutation."
     )
 
 

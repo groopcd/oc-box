@@ -138,7 +138,7 @@ test("rule 1: a scroll past the end after a resize is taken back", () => {
 
 // ---- rule 2: arming -------------------------------------------------------------
 
-test("rule 2: an answer arms a moment after the last row, and again after the menu", () => {
+test("rule 2: an answer arms a moment after the last row, and again after the host's screen", () => {
   const seen = readAll()
   const done = seen.doneAt
   assert.equal(gate(undefined, 0, false), "unread")
@@ -489,7 +489,7 @@ test("the channel sends one read and takes only a well-formed reply", async () =
   const good = (request) => `${JSON.stringify({ v: 1, id: request.id, ok: true, data: { runs: [] } })}\n`
   const server = await served(good)
   try {
-    assert.equal(await answers(server.ask), true)
+    assert.equal(await answers(server.ask), "")
     assert.deepEqual(server.requests[0], { v: 1, id: 1, action: "orch_snapshot", payload: {}, generation: null })
     await server.ask("orch_stop", { run_id: "F-1" }, { generation: "g1" })
     assert.equal(server.requests[1].generation, "g1")
@@ -519,10 +519,10 @@ test("the screens are offered for an orchestrator that answers or may be started
     { ok: false, error: "channel" }, { ok: false, error: "orch-unsupported" },
     { ok: false, error: "unverified" }, { ok: true, data: { ok: true } },
   ]) {
-    assert.equal(await answers(async () => reply), false)
+    assert.equal(await answers(async () => reply), reply.ok ? "channel" : reply.error)
   }
-  assert.equal(await answers(async () => ({ ok: false, error: "unavailable" })), true)
-  assert.equal(await answers(createChannel("b".repeat(32), { directory: "/nonexistent" })), false)
+  assert.equal(await answers(async () => ({ ok: false, error: "unavailable" })), "")
+  assert.equal(await answers(createChannel("b".repeat(32), { directory: "/nonexistent" })), "channel")
   assert.ok(channelName("0".repeat(32)) && !channelName("../x") && !channelName(undefined))
   const fn = () => {}
   const context = {
@@ -565,7 +565,8 @@ const stubs = {
   }`,
 }
 
-async function factoryCommand(channel, stub) {
+// Runs /factory as OpenCode would, with `stub` as the screens: what was said.
+async function factoryCommand(channel, stub, { without } = {}) {
   const hooks = nodeModule.registerHooks({
     resolve(specifier, context, next) {
       if (specifier === "./factory_tui.tsx" && stub.fail === "import") throw new Error("cannot load")
@@ -578,9 +579,8 @@ async function factoryCommand(channel, stub) {
     },
   })
   const environment = { ...process.env }
-  const write = process.stdout.write
   const tty = process.stdout.isTTY
-  const written = []
+  const toasts = []
   const commands = []
   try {
     for (const key of Object.keys(process.env)) if (key.startsWith("OC_BOX_")) delete process.env[key]
@@ -589,80 +589,67 @@ async function factoryCommand(channel, stub) {
     globalThis.factoryScreens = stub
     process.stdout.isTTY = true
     const { default: plugin } = await import(`../src/oc_box/ui_state_tui.js?${Math.random()}`)
-    const stop = plugin.setup({
+    const context = {
       keymap: { layer: (factory) => commands.push(...factory().commands) },
-      ui: { router: { current: () => ({ type: "session", sessionID: "ses_root" }) }, toast: {} },
+      ui: {
+        router: { current: () => ({ type: "session", sessionID: "ses_root" }) },
+        toast: { show: (toast) => toasts.push(toast) },
+      },
       data: {
         session: { get: () => ({ id: "ses_root", location: { directory: "/p" }, time: { created: 1 } }) },
         location: { default: () => ({ directory: "/p" }) },
       },
-    })
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    const command = commands.find((item) => item.id === "oc-box.factory.open")
-    // Only the signal is caught: the test runner reports over stdout too. A false
-    // return, which must not reach the command's caller, is what a full pipe gives.
-    process.stdout.write = function (text, ...rest) {
-      if (typeof text !== "string" || !text.includes("oc-box-factory")) return write.call(this, text, ...rest)
-      written.push(text)
-      return false
     }
-    const returned = command.run()
-    const atOnce = [...written]
-    const value = await returned
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    return { written, atOnce, returned, value, stop }
+    if (without) delete context[without]
+    const stop = plugin.setup(context)
+    const command = commands.find((item) => item.id === "oc-box.factory.open")
+    const value = await command?.run()
+    await stop?.() // the other add-ons' timers
+    return { toasts: toasts.map((toast) => toast.message), command, value }
   } finally {
-    process.stdout.write = write
     process.stdout.isTTY = tty
     process.env = environment
     hooks.deregister()
   }
 }
 
-const FRAME = "\x1b]778;oc-box-factory:v1:open:ses_root\x07"
 const hooked = typeof nodeModule.registerHooks === "function"
+const INSTEAD = "Use 'oc-box tui' or 'oc-box factory' on your computer."
 
-test("without a channel /factory is exactly the menu signal", { skip: !hooked }, async () => {
+test("without a channel /factory says the screens are off", { skip: !hooked }, async () => {
   for (const channel of [undefined, "", "not-a-name", "../../x"]) {
-    const stub = { open: async () => true }
-    const { written, atOnce, returned } = await factoryCommand(channel, stub)
-    assert.deepEqual(written, [FRAME])
-    assert.deepEqual(atOnce, [FRAME])
-    // Sent at once, and the key is not passed on: the command returns nothing.
-    assert.equal(returned, undefined)
+    const stub = { open: async () => "" }
+    const { toasts } = await factoryCommand(channel, stub)
+    assert.deepEqual(toasts, [`Factory's screens are off in this window. ${INSTEAD}`])
     assert.equal(stub.installed, undefined)
   }
 })
 
-test("with a channel the screens open, or the menu does", { skip: !hooked }, async () => {
+test("with a channel the screens open, or /factory says why not", { skip: !hooked }, async () => {
   const name = "c".repeat(32)
-  const shown = { open: async () => true }
-  let outcome = await factoryCommand(name, shown)
-  assert.deepEqual(outcome.written, [])
-  assert.equal(outcome.value, undefined)
-  assert.equal(shown.installed.name, name)
-  // What `m` on a screen does: a run's ID makes the menu open on it.
-  for (const [run, frame] of [
-    [undefined, "ses_other"], ["F-0123456789abcdef", "ses_other:F-0123456789abcdef"],
-    ["F-123", "ses_other"], ["F-0123456789abcdef\x07", "ses_other"],
+  const shown = { open: async () => "" }
+  const opened = await factoryCommand(name, shown)
+  assert.deepEqual([opened.toasts, opened.value], [[], undefined])
+  assert.deepEqual(shown.installed, { name })
+  for (const [stub, said] of [
+    [{ open: async () => "orch-unsupported" }, /older release\. Run 'oc-box stop'/],
+    [{ open: async () => "channel" }, /cannot be reached from this window\./],
+    [{ open: async () => { throw new Error("broken") } }, /cannot be reached from this window\./],
+    [{ fail: "install" }, /This OpenCode version cannot show Factory's screens\./],
+    [{ fail: "import" }, /This OpenCode version cannot show Factory's screens\./],
   ]) {
-    const sent = []
-    const write = process.stdout.write
-    process.stdout.write = (text) => { sent.push(text); return true }
-    try {
-      shown.installed.openMenu("ses_other", run)
-    } finally {
-      process.stdout.write = write
-    }
-    assert.deepEqual(sent, [`\x1b]778;oc-box-factory:v1:open:${frame}\x07`])
-  }
-  for (const stub of [
-    { open: async () => false }, // no coordinator, an older one, or no answer
-    { open: async () => { throw new Error("broken") } },
-    { fail: "install" }, // the plugin API lacks something
-    { fail: "import" }, // an OpenCode that cannot load the screens
-  ]) {
-    outcome = await factoryCommand(name, stub)
-    assert.deepEqual(outcome.written, [FRAME], Object.keys(stub).join())
+    const { toasts } = await factoryCommand(name, stub)
+    assert.equal(toasts.length, 1, String(said))
+    assert.match(toasts[0], said)
+    assert.match(toasts[0], /on your computer/)
   }
 })
+
+test("an OpenCode that cannot take the command says so once", { skip: !hooked }, async () => {
+  for (const without of ["keymap", "data"]) {
+    const { toasts, command } = await factoryCommand(undefined, {}, { without })
+    assert.equal(command, undefined)
+    assert.deepEqual(toasts, [`This OpenCode version cannot offer /factory. ${INSTEAD}`])
+  }
+})
+

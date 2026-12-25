@@ -148,7 +148,7 @@ class HostRequestTests(unittest.TestCase):
         screen = Mock(return_value="shown")
         # Not taken in time: withdrawn, and never run afterwards.
         self.assertIsNone(requests.show(screen, wait=0.05))
-        requests.run(lambda hand: hand(None, Mock(), deadline=1, cancelled=Mock()))
+        requests.run(lambda hand: hand(Mock(), deadline=1, cancelled=Mock()))
         screen.assert_not_called()
 
         results = []
@@ -157,7 +157,7 @@ class HostRequestTests(unittest.TestCase):
         while not requests.waiting():
             time.sleep(0.01)
         self.assertIsNone(requests.show(screen))  # one is already waiting
-        requests.run(lambda hand: hand(None, Mock(), deadline=1, cancelled=Mock()))
+        requests.run(lambda hand: hand(Mock(), deadline=1, cancelled=Mock()))
         first.join(5)
         self.assertEqual(results, ["shown"])
         screen.assert_called_once()
@@ -365,7 +365,7 @@ terminal_ui._FACTORY_SEQUENCE_SECONDS = 0.1
 # The fake coordinator already answers: nothing is to be started.
 factory_terminal_orch.factory_orch_daemon.ensure = lambda *arguments: None
 # A coordinator that answers slowly, so that something can be typed ahead.
-read = factory_terminal_orch._Screen.read
+read = factory_terminal_orch._Confirm.read
 
 
 def slow(self, *arguments):
@@ -373,7 +373,7 @@ def slow(self, *arguments):
     return read(self, *arguments)
 
 
-factory_terminal_orch._Screen.read = slow
+factory_terminal_orch._Confirm.read = slow
 box = SimpleNamespace(state_root=lambda: root)
 owner = SimpleNamespace(closing=False, factory_menu_ready=lambda: True)
 menu = factory_terminal.OwnerMenu(
@@ -418,7 +418,7 @@ with FakeOrchestrator(root, WORKSPACE, "ready") as fake:
     raise SystemExit(terminal_ui.run_tui(
         [sys.executable, "-I", "-B", "-c", sys.argv[6]],
         show_loading=False, refresh=0.2,
-        factory_open=lambda *a, **k: None, factory_requests=menu.requests,
+        factory_requests=menu.requests,
     ))
 """
 

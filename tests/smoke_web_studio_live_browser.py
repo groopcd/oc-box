@@ -2318,7 +2318,7 @@ def run_browser_smoke(
                 # Preference controls come from the host's list. Saving writes the
                 # edits, and reopening Settings reads them back from the host.
                 settings = page.locator("#studio-live-settings")
-                factory = settings.get_by_label("Factory menu")
+                factory = settings.get_by_label("Factory (/factory")
                 file_open = settings.get_by_label("Host file open")
                 save_preferences = settings.get_by_role(
                     "button", name="Save workspace preferences"

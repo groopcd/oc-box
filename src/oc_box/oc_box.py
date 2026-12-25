@@ -550,14 +550,12 @@ def run_tui(command, *, file_drops=None):
             ),
             "preview_open": preview_open,
         }
-    factory_open = getattr(command, "factory_open", None)
     factory_requests = getattr(command, "factory_requests", None)
     return relay(
         command,
         env=getattr(command, "environment", None),
         **({"file_drops": file_drops} if file_drops is not None else {}),
         **preview_options,
-        **({"factory_open": factory_open} if callable(factory_open) else {}),
         **(
             {"factory_requests": factory_requests}
             if factory_requests is not None
@@ -7357,15 +7355,16 @@ def _factory_channel(path, data, owner, menu):
     )
     if channel is None:
         startup_output.line(
-            "oc-box: The Factory channel could not start; /factory still opens "
-            "the host menu.",
+            "oc-box: The Factory channel could not start, so /factory cannot show "
+            "its screens here. Use 'oc-box tui' or 'oc-box factory' instead.",
             flush=True,
         )
     return channel
 
 
 def _default_factory_menu(path, data, args, version, owner):
-    """The /factory menu for a launch that could take ``--factory``, or None.
+    """What /factory needs on the host, for a launch that could take ``--factory``,
+    or None.
 
     Nobody asked for it, so a launch it does not fit goes on without it, and
     nothing about it, these checks included, may stop the launch.
@@ -7677,11 +7676,7 @@ def launch_client(path, data, args, version, exported, owner=None):
                     interactive=True,
                     ui_owner=True,
                     file_preview=file_open,
-                    **(
-                        {"factory_open": factory_menu.open}
-                        if factory_menu is not None
-                        else {}
-                    ),
+                    **({"factory": True} if factory_menu is not None else {}),
                     **(
                         {
                             "factory_ui": factory_channel.name,
@@ -8483,14 +8478,14 @@ def parser():
         action="store_const",
         const=True,
         default=None,
-        help="require the /factory menu and refuse to start without it; it works only on the launch that starts the workspace (host terminal, OpenCode 2.x), where it is on by default",
+        help="require /factory and refuse to start without it; it works only on the launch that starts the workspace (host terminal, OpenCode 2.x), where it is on by default",
     )
     factory_choice.add_argument(
         "--no-factory",
         dest="factory",
         action="store_const",
         const=False,
-        help="start without the /factory menu this time; save that with 'oc-box preferences --factory off'",
+        help="start without /factory this time; save that with 'oc-box preferences --factory off'",
     )
     image_preview_choice = result.add_mutually_exclusive_group()
     image_preview_choice.add_argument(

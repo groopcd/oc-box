@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 // The Factory screens inside OpenCode. What they show, what may be done and how
 // it was read is in factory_tui_rules.mjs. Applying is confirmed on the host's
-// own screen; recovering stays in its line menu, which `m` opens.
+// own screen; recovering is a command on the host, which the run's screen names.
 import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show } from "solid-js"
 import {
   AGENT_OPTIONS, agentWord, allows, ANSWER_BYTES, answers, answersFor, appliable, applyRun,
@@ -20,7 +20,7 @@ const TICK_MS = 50
 const NOTE_MS = 6000
 
 // Resolves to `undefined` where the plugin API cannot carry these screens.
-export function install(context, { name, openMenu }) {
+export function install(context, { name }) {
   if (!capable(context)) return
   const ask = createChannel(name)
   const [view, setView] = createSignal({ name: "runs" })
@@ -30,7 +30,6 @@ export function install(context, { name, openMenu }) {
   // What the host drew over the screens, unseen from here; "" for nothing.
   const [away, setAway] = createSignal("")
   let back = { type: "home" }
-  let session
   const app = {
     context, ask, view, selected, setSelected, note, busy, setBusy, away, setAway,
     draft: { goal: "", models: {} }, // kept while the screens are installed
@@ -41,8 +40,6 @@ export function install(context, { name, openMenu }) {
       // Good news is not left standing while the run moves on; a problem is.
       if (tone === "good") setTimeout(() => { if (note() === said) setNote() }, NOTE_MS).unref?.()
     },
-    // With a run, the menu opens on it.
-    menu: (runID) => { setAway("line menu"); openMenu(session, runID) },
     leave: () => context.ui.router.navigate(back),
   }
   const unregister = context.ui.router.register({
@@ -50,18 +47,18 @@ export function install(context, { name, openMenu }) {
     render: () => <Screens app={app} />,
   })
   return {
-    // Whether the screens took the request; if not, the line menu opens as ever.
+    // "" where the screens took the request, else why they cannot open.
     async open(sessionID) {
-      if (!(await answers(ask))) return false
+      const problem = await answers(ask)
+      if (problem) return problem
       const route = context.ui.router.current()
       // The user went somewhere else while the channel was asked: stay there.
-      if (route.type !== "session" || route.sessionID !== sessionID) return true
+      if (route.type !== "session" || route.sessionID !== sessionID) return ""
       back = { ...route }
-      session = sessionID
       setAway("")
       app.go({ name: "runs" })
       context.ui.router.navigate({ type: "plugin", name: ROUTE })
-      return true
+      return ""
     },
     close: unregister,
   }
@@ -213,8 +210,8 @@ function Screens(props) {
 // What the channel sent could not be drawn.
 function Broken(props) {
   const app = props.app
-  useKeys(app, [["m", () => app.menu()], ["escape,q", () => app.leave()]])
-  return <Message app={app} fg={props.color.error()} text="Factory's data could not be shown. m menu · esc back" />
+  useKeys(app, [["escape,q", () => app.leave()]])
+  return <Message app={app} fg={props.color.error()} text="Factory's data could not be shown. esc back" />
 }
 
 function Runs(props) {
@@ -266,12 +263,11 @@ function Runs(props) {
     ["s", () => { if (offline()) void startFactory(app, true) }, true],
     ["c", () => { if (!offline()) clearFinished(app, snapshot()) }, true],
     ["o", () => { void models() }],
-    ["m", () => app.menu()],
     ["escape,q", () => app.leave()],
   ])
   const footer = () => (offline()
-    ? "n new goal (starts Factory) · s start it · m menu · esc back"
-    : `↑↓ · enter open · n new goal · o models${finished() ? " · c clear" : ""} · m menu · esc back`)
+    ? "n new goal (starts Factory) · s start it · esc back"
+    : `↑↓ · enter open · n new goal · o models${finished() ? " · c clear" : ""} · esc back`)
   return (
     <box flexDirection="column" flexGrow={1}>
       <Line fg={color.base()}>
@@ -393,7 +389,6 @@ function Run(props) {
     ["pagedown,space", () => scroll(page())],
     ...bound(reads, false),
     ...bound(changes, true),
-    ["m", () => app.menu(runID)],
     ["escape,q", () => app.go({ name: "runs" })],
   ])
 
@@ -415,9 +410,8 @@ function Run(props) {
     appliable(run()) && "y apply",
     discardable(run()) && "x discard",
     removable(run()) && "X remove",
-    run().recoverable ? "m menu (recover)" : "m menu",
     "esc runs",
-  ].filter(Boolean).join(" · ") : "m menu · esc runs")
+  ].filter(Boolean).join(" · ") : "esc runs")
 
   return (
     <box flexDirection="column" flexGrow={1}>
@@ -492,7 +486,11 @@ async function apply(app, { run, generation }) {
   if (!appliable(run) || app.busy()) return
   app.setAway("apply confirmation")
   app.say("Waiting for the confirmation on this computer…", "info")
-  await perform(app, () => applyRun(app.ask, run, generation), "Apply requested. The run shows the outcome.",
+  const send = async () => {
+    const outcome = await applyRun(app.ask, run, generation)
+    return outcome.ok ? outcome : { ...outcome, text: outcome.text.replace("RUN_ID", visible(run.id)) }
+  }
+  await perform(app, send, "Apply requested. The run shows the outcome.",
     (outcome) => { if (NOT_SHOWN.includes(outcome.code)) app.setAway("") })
 }
 
@@ -787,7 +785,7 @@ function Reader(props) {
   const last = () => Math.max(0, rows().length - height())
   const at = () => clampTop(top(), rows().length, height())
   const read = () => Math.min(seen()?.high ?? 0, rows().length)
-  // A dialog, anything drawn over the rows, or the line menu, which cannot be seen.
+  // A dialog, anything drawn over the rows, or the host's screen, unseen from here.
   const hidden = () => Boolean(app.away()) || app.context.keymap.mode.current() !== "base" ||
     covered(app.context.renderer, body.element(), rows().slice(at(), at() + height()).map((row) => row.text))
 
@@ -864,7 +862,6 @@ function Reader(props) {
     ["end", () => setToEnd(true)],
     // Built again from the newest data; what was read of the old text is gone.
     ["r", () => { if (stale() && !(doc.kind && readDocument(app, doc.kind, latest(), doc.id))) doc.back() }],
-    ["m", () => app.menu(doc.runID)],
     ["escape,q", () => doc.back()],
     ...(doc.actions ?? []).map((action) => [action.key, () => { void press(action) }, true]),
   ], () => setSeen(rearm(seen(), Date.now())))
@@ -901,7 +898,7 @@ function Reader(props) {
   const rowColor = (kind) => kind === "add" ? color.good() : kind === "del" ? color.error()
     : kind === "meta" ? color.info() : color.base()
   const place = () => `rows ${Math.min(at() + 1, rows().length)}–${Math.min(at() + height(), rows().length)}` +
-    ` of ${rows().length}${more() ? "+" : ""} · ↑↓ space b · m menu · esc back`
+    ` of ${rows().length}${more() ? "+" : ""} · ↑↓ space b · esc back`
   // What needs no reading is named below until the line above lists everything.
   const anytime = () => (stale() || status().lists ? "" : (doc.actions ?? []).filter((action) => action.anytime)
     .map((action) => ` · ${action.key} ${action.label}`).join(""))

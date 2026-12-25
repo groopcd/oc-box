@@ -1,5 +1,5 @@
 """The Factory screens inside OpenCode: their Node tests, and that they say what
-the line menu says."""
+the coordinator, the host's confirmation and the command line say."""
 
 import json
 import re
@@ -67,6 +67,14 @@ def runs():
     return views
 
 
+GROUPS = (
+    ("needs_you", "Needs you"),
+    ("working", "Working"),
+    ("done", "Done"),
+    ("failed", "Failed"),
+)
+
+
 def lines(text):
     return [line.rstrip() for line in text.split("\n") if line.strip()]
 
@@ -120,7 +128,7 @@ class ScreenRuleTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout[-4000:])
 
-    def test_wording_and_limits_are_the_line_menus(self):
+    def test_wording_and_limits_are_the_hosts(self):
         names = (
             "REASON_TEXT WARNING_TEXT BLOCKER_TEXT NEEDS_TEXT FLAG_WORDS DECISIONS "
             "SANDBOX_TEXT STAGE_NAMES GROUPS FINISHED_STATES DETAILS_LOST_TEXT "
@@ -142,69 +150,43 @@ class ScreenRuleTests(unittest.TestCase):
             DECISIONS=factory_terminal_orch._DECISIONS,
             SANDBOX_TEXT=factory_sandbox.REASONS,
             STAGE_NAMES=factory_terminal_orch.STAGE_NAMES,
-            GROUPS=factory_terminal_orch._GROUPS,
+            GROUPS=GROUPS,
             DIRECTORY=factory_ui_relay.DIRECTORY,
             ACTIVE_STATES=factory_orch._ACTIVE,
         )
         self.assertEqual(set(expected), set(names))
         self.assertEqual(got, json.loads(json.dumps(expected)))
 
-    def test_the_reading_screens_show_every_line_the_menu_shows(self):
-        views = [*runs(), requests()]
+    def test_the_results_screen_shows_every_line_the_confirmation_shows(self):
+        views = runs()
         screens = node(
-            "console.log(JSON.stringify(input.map((run) => ({"
-            "plan: run.plan && rules.planText(run.plan),"
-            "result: run.result && rules.resultText(run),"
-            "questions: run.requests.map((item) => rules.questionText(run, item)),"
-            "}))))",
+            "console.log(JSON.stringify(input.map((run) => "
+            "run.result && rules.resultText(run))))",
             views,
         )
-        compared = {"plan": 0, "result": 0, "question": 0}
-        for run, screen in zip(views, screens):
-            menu = []
-            if run.get("plan"):
-                plan = factory_terminal_orch._plan_text(run)
-                menu.append(("plan", plan, screen["plan"]))
-            if run.get("result"):
-                result = factory_terminal_orch._result_text(run)
-                menu.append(("result", result, screen["result"]))
-            for request, shown in zip(run["requests"], screen["questions"]):
-                asked = factory_terminal_orch._question_text(run, request)
-                menu.append(("question", asked, shown))
-            for kind, text, shown in menu:
-                compared[kind] += 1
-                with self.subTest(run=run.get("id"), kind=kind, menu=text[:80]):
-                    missing = [x for x in lines(text) if x not in lines(shown)]
-                    # The menu says the network warning twice, the screen once.
-                    if f"  | {protocol.NETWORK_WARNING}" in missing:
-                        self.assertIn(protocol.NETWORK_WARNING, lines(shown))
-                        missing.remove(f"  | {protocol.NETWORK_WARNING}")
-                    self.assertEqual(missing, [])
-                    if kind == "question":  # and adds only labels
-                        added = [x for x in lines(shown) if x not in lines(text)]
-                        self.assertEqual(
-                            [
-                                x
-                                for x in added
-                                if not re.fullmatch(
-                                    r"\d+ of \d+:|Sent with the request:", x
-                                )
-                            ],
-                            [],
-                        )
-        self.assertTrue(all(compared.values()), compared)
+        compared = 0
+        for run, shown in zip(views, screens):
+            if not run.get("result"):
+                continue
+            compared += 1
+            with self.subTest(run=run.get("id")):
+                text = factory_terminal_orch._result_text(run)
+                self.assertEqual([x for x in lines(text) if x not in lines(shown)], [])
+        self.assertTrue(compared)
 
-    def test_actions_are_offered_as_the_menu_and_the_coordinator_decide(self):
+    def test_actions_are_offered_as_the_coordinator_decides(self):
         states = protocol.RUN_STATES
         runs_ = [
             {
                 "state": state,
                 "recoverable": recoverable,
+                "result": result,
                 "plan": {"revision": 1},
                 "agents": [{"id": "t1", "role": role, "state": agent}],
             }
             for state in states
             for recoverable in (False, True)
+            for result in (None, {})
             for role in protocol.ROLES
             for agent in protocol.AGENT_STATES
         ]
@@ -236,16 +218,18 @@ class ScreenRuleTests(unittest.TestCase):
                     offered,
                     [
                         expected[0],
-                        # The screens leave out a discard that would do less than
-                        # removing: of a finished run that keeps no results.
-                        factory_terminal_orch._discardable(run)
-                        and not (protocol.removable(run) and not run.get("result")),
+                        # What the coordinator would discard, less a discard that
+                        # does less than removing: of a finished run that keeps
+                        # no results.
+                        run["state"] in (*protocol.FINISHED_STATES, "ready")
+                        and run["state"] not in ("applied", "discarded")
+                        and not run["recoverable"]
+                        and not (protocol.removable(run) and run["result"] is None),
                         protocol.removable(run),
                         run["state"] == "awaiting_plan",
                         expected[1],
                     ],
                 )
-                self.assertEqual(expected[0], factory_terminal_orch._active(run))
 
     def test_answers_and_typed_text_are_the_coordinators(self):
         shapes = requests()["requests"]
@@ -281,14 +265,14 @@ class ScreenRuleTests(unittest.TestCase):
             factory_terminal_orch.error_text("head-mismatch"),
         )
 
-    def test_refusals_say_what_the_line_menu_says(self):
+    def test_refusals_say_what_the_command_line_says(self):
         refused = node("console.log(JSON.stringify(rules.REFUSED_TEXT))")
         self.assertEqual(
             refused, {code: factory_client.ERRORS[code] for code in refused}
         )
         source = (PACKAGE / "factory_orch.py").read_text()
         raised = set(re.findall(r'FactoryError\("([a-z-]+)"\)', source))
-        # Codes of reads, and of apply and recover, which stay in the line menu.
+        # Codes of reads, and of apply and recover, which the screens do not send.
         other = {"ack-required", "head-mismatch", "not-appliable", "output-lost"}
         self.assertEqual(raised - other - set(refused), set())
 

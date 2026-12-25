@@ -251,9 +251,6 @@ UNHANDLED = re.compile(
     rb"\x1b\[[<=>][0-9;:]*[ -/]*[@-~]|\x1b\[\?[0-9;]*\$p|\x1b[P_^][^\x1b]*\x1b\\|"
     rb"\x1b\[\?u|\x1b\[[0-9;]* q|\x1b\][0-9]+;[^\x07\x1b]*(?:\x07|\x1b\\)"
 )
-FRAME = re.compile(
-    rb"\x1b\]778;oc-box-factory:v1:open:(ses[A-Za-z0-9_-]+(?::F-[0-9a-f]{16})?)\x07"
-)
 KEYS = {
     "enter": b"\r",
     "esc": b"\x1b",
@@ -419,8 +416,9 @@ class Terminal:
             self.pump(0.25 if key == "esc" else 0.1)
         self.pump(settle)
 
-    def frames(self):
-        return [match.decode() for match in FRAME.findall(self.raw)]
+    def words(self):
+        """The screen as running text: a toast wraps inside its frame."""
+        return " ".join(re.sub(r"[\u2500-\u257f]", " ", self.text()).split())
 
     def start_session(self):
         self.wait("ctrl+p", 60)
@@ -519,23 +517,10 @@ def read_ready(term, size):
         "3 flagged" in term.text() or "2 flagged" in term.text(),
         term.text(),
     )
-    run_id = re.search(r"F-[0-9a-f]{16}", term.text())[0]
-    # The menu is asked for 100 ms after the page is, before its rows counted.
-    term.press("p", "m", settle=1.5)
-    check(
-        f"{size}: m from a run names it to the host",
-        term.frames()[-1].endswith(f":{run_id}"),
-        term.frames(),
-    )
+    term.press("p", settle=1.5)
     term.wait("Plan ·")
     check(
-        f"{size}: a page seen only as the line menu came up is not read",
-        "The line menu was opened" in term.text() and "All of it" not in term.text(),
-        term.text(),
-    )
-    term.press("down", settle=1)
-    check(
-        f"{size}: it counts once a key shows the screen is back",
+        f"{size}: a page read to the end says so",
         "All of it has been on screen." in term.text(),
         term.text(),
     )
@@ -722,9 +707,9 @@ def walk(term, size, box, runs):
     term.wait("agent slots")
     term.capture("01-runs")
     check(
-        f"{size}: /factory opens the list instead of the menu",
-        not term.frames() and all(title in term.text() for title in TITLES.values()),
-        (term.frames(), term.text()),
+        f"{size}: /factory opens the list",
+        all(title in term.text() for title in TITLES.values()),
+        term.text(),
     )
     read_ready(term, size)
     read_asking(term, size, box, runs[ASKING])
@@ -763,17 +748,6 @@ def walk(term, size, box, runs):
         and "Variant of" not in term.text(),
         term.text(),
     )
-    check(
-        f"{size}: reading sent nothing to the host menu",
-        len(term.frames()) == 1,  # the one m above
-        term.frames(),
-    )
-    term.press("m", settle=1)
-    check(
-        f"{size}: m asks the host for the line menu",
-        len(term.frames()) == 2,
-        term.frames(),
-    )
     term.press("esc", settle=1)
     check(
         f"{size}: esc returns to the session",
@@ -792,8 +766,8 @@ def offline(make, channel):
         term.capture("00-not-running")
         check(
             "no coordinator: the screens open and start nothing",
-            not term.frames() and "n new goal (starts Factory)" in term.text(),
-            (term.frames(), term.text()),
+            "n new goal (starts Factory)" in term.text(),
+            term.text(),
         )
     finally:
         term.close()
@@ -833,19 +807,22 @@ def mouse_off(make, channel):
         term.close()
 
 
-def falls_back(label, make, channel):
-    """``/factory`` must write the menu signal and show no screen."""
+def says_why(label, make, channel, words):
+    """``/factory`` must say why it shows no screen, and what to use instead."""
     term = make((80, 24), channel)
     try:
         term.start_session()
         term.factory()
-        until_frames = time.monotonic() + 10
-        while not term.frames() and time.monotonic() < until_frames:
+        deadline = time.monotonic() + 10
+        while words not in term.words() and time.monotonic() < deadline:
             term.pump(0.2)
+        term.capture(f"26-{label.replace(' ', '-')}")
         check(
-            f"{label}: /factory opens the line menu as before",
-            len(term.frames()) == 1 and "agent slots" not in term.text(),
-            (term.frames(), term.text()),
+            f"{label}: /factory says why and what to use instead",
+            words in term.words()
+            and "oc-box tui" in term.words()
+            and "agent slots" not in term.text(),
+            term.text(),
         )
     finally:
         term.close()
@@ -973,8 +950,8 @@ def main(argv=None):
         relay = factory_ui_channel.Channel(
             [sys.executable, "-I", "-S", "-B", "-c", script], gateway, name
         )
-        falls_back("channel off", make, None)
-        falls_back("no relay", make, secrets.token_hex(16))
+        says_why("channel off", make, None, "screens are off in this window")
+        says_why("no relay", make, secrets.token_hex(16), "cannot be reached")
         offline(make, name)
         runs = make_runs(box, reviewer)
         mouse_off(make, name)

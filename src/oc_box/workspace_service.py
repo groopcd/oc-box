@@ -1094,7 +1094,7 @@ def client_command(
     inline_timestamps=False,
     live_history_sync_sidebar=False,
     features_sidebar=None,
-    factory_open=None,
+    factory=False,
     factory_ui=None,
     factory_requests=None,
     engine_env=None,
@@ -1209,9 +1209,8 @@ def client_command(
         and arguments[arguments.index("--server") + 1 :]
         and arguments[arguments.index("--server") + 1] == connection["url"]
     )
-    if factory_open is not None and not (
-        callable(factory_open)
-        and native_tui
+    if factory and not (
+        native_tui
         and ui_owner
         and tty
         and not force_tty
@@ -1219,7 +1218,7 @@ def client_command(
     ):
         raise box.BoxError("Factory requires the interactive private owner TUI.")
     if factory_ui is not None and not (
-        factory_open is not None
+        factory
         and isinstance(factory_ui, str)
         and re.fullmatch(r"[0-9a-f]{32}", factory_ui)
     ):
@@ -1227,7 +1226,7 @@ def client_command(
     if factory_requests is not None and factory_ui is None:
         raise box.BoxError("Invalid private workspace Factory channel.")
     if native_tui:
-        if factory_open is not None:
+        if factory:  # offer /factory
             names["OC_BOX_FACTORY_TUI"] = "1"
         if factory_ui is not None:
             names["OC_BOX_FACTORY_UI"] = factory_ui
@@ -1429,8 +1428,6 @@ def client_command(
     if preview_host_open is not None:
         result.preview_host_open = preview_host_open
         result.preview_alt_click = preview_alt_click
-    if factory_open is not None:
-        result.factory_open = factory_open
     if factory_requests is not None:
         result.factory_requests = factory_requests
     return result

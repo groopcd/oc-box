@@ -72,11 +72,6 @@ class VisibleOutput:
         return self.state == "text" and not self.decoder.getstate()[0]
 
 
-_FACTORY_PREFIX = b"\x1b]778;oc-box-factory:v1:open:"
-# A session, and the run of the Factory screens the menu was asked from.
-_FACTORY_ID = re.compile(rb"ses[A-Za-z0-9_-]{1,125}(?::F-[0-9a-f]{16})?")
-_FACTORY_OWNED_ID = re.compile(rb"ses_[0-9a-f]{32}")
-_FACTORY_FRAME_SECONDS = 1.0
 # A menu closes after this long without input; its own redraws are not input.
 _FACTORY_IDLE_SECONDS = 600.0
 # A menu that ended by itself goes on an Enter on an empty line after this pause,
@@ -97,7 +92,6 @@ _FACTORY_INPUT_SECONDS = 10.0
 _FACTORY_SEQUENCE_SECONDS = 1.0
 _FACTORY_LINE_LIMIT = 1024
 _FACTORY_IO_SLICE = 0.05
-_FACTORY_REFRESH_SECONDS = 2.0
 # What a paging prompt gets back for PageUp and PageDown. Typed text can never
 # hold an escape, so neither can be mistaken for an answer.
 FACTORY_PAGE_UP = b"\x1b[5~\n"
@@ -163,7 +157,7 @@ class _HostModes:
                 self._modify_keys = b"" if value == b"0" else value
 
     def suspend(self):
-        """Return bytes that give a host menu a quiet, empty screen."""
+        """Return bytes that give a host screen a quiet, empty terminal."""
         output = "".join(f"\x1b[?{mode}l" for mode in self._reporting).encode()
         if self._kitty_keys:
             output += b"\x1b[>0u"
@@ -172,7 +166,7 @@ class _HostModes:
         # End a synchronized update, then reset newline mode (Enter would send two
         # bytes), attributes, left and right margins, origin mode, scroll region,
         # insert mode and character set before clearing: any of them could move
-        # or cut what the menu writes.
+        # or cut what the host screen writes.
         return output + (
             b"\x1b[?2026l\x1b[20l\x1b[0m\x1b[?69l\x1b[?6l\x1b[r\x1b[4l\x1b(B\x0f"
             b"\x1b[?7h\x1b[?25h\x1b[2J\x1b[H"
@@ -192,107 +186,6 @@ class _HostModes:
         if self._hidden_cursor:
             output += b"\x1b[?25l"
         return output
-
-
-class _FactoryFrames:
-    """Recognize only fresh, top-level C0/BEL advisory frames.
-
-    Only the exact prefix and a bounded ID can wait for more bytes. Ordinary,
-    nested, malformed and stale terminal bytes pass through the existing relay
-    filters, including at EOF. Report at most one request per PTY read.
-    """
-
-    def __init__(self):
-        self._units = host_drop_input._Units()
-        self._state = "text"
-        self._osc = self._escaped = False
-        self._held = bytearray()
-        self._expires = 0.0
-
-    def _release(self):
-        data = bytes(self._held)
-        self._held.clear()
-        return data
-
-    def expire(self, now):
-        return self._release() if self._held and now >= self._expires else b""
-
-    def finish(self):
-        return self._release() + self._units.finish()
-
-    def _track(self, code):
-        if self._state == "string":
-            if (
-                code == 0x9C
-                or (self._osc and code == 7)
-                or (self._escaped and code == ord("\\"))
-            ):
-                self._state = "text"
-            self._escaped = code == 0x1B
-        elif self._state == "escape" and code in tuple(b"]PX^_"):
-            self._state = "string"
-            self._osc = code == ord("]")
-            self._escaped = False
-        elif code in (0x90, 0x98, 0x9D, 0x9E, 0x9F):
-            self._state = "string"
-            self._osc = code == 0x9D
-            self._escaped = False
-        elif code == 0x9B or (self._state == "escape" and code == ord("[")):
-            self._state = "csi"
-        elif code == 0x1B:
-            # ESC ESC is ambiguous across terminals. Never match at the second
-            # ESC, but track a control string if a terminal restarts there.
-            self._state = "escape"
-        elif code in (0x18, 0x1A):
-            self._state = "text"
-        elif self._state == "csi":
-            if code is not None and 0x40 <= code <= 0x7E:
-                self._state = "text"
-        elif self._state in ("escape", "intermediate"):
-            self._state = (
-                "intermediate" if code is not None and 0x20 <= code <= 0x2F else "text"
-            )
-
-    def feed(self, content, now):
-        output = bytearray(self.expire(now))
-        reported = False
-        for code, raw in self._units.feed(content):
-            starts = self._state == "text" and code == 0x1B
-            self._track(code)
-            if starts:
-                self._held.extend(raw)
-                self._expires = now + _FACTORY_FRAME_SECONDS
-                continue
-            if self._held:
-                size = len(self._held)
-                if size < len(_FACTORY_PREFIX):
-                    keep = raw == _FACTORY_PREFIX[size : size + 1]
-                elif code == 7:
-                    ident = bytes(self._held[len(_FACTORY_PREFIX) :])
-                    if _FACTORY_ID.fullmatch(ident) and not _FACTORY_OWNED_ID.fullmatch(
-                        ident.partition(b":")[0]
-                    ):
-                        self._held.clear()
-                        if not reported:
-                            yield bytes(output), ident.decode("ascii")
-                            output.clear()
-                            reported = True
-                        continue
-                    keep = False
-                else:
-                    keep = (
-                        size < len(_FACTORY_PREFIX) + 147
-                        and len(raw) == 1
-                        and raw
-                        in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-:"
-                    )
-                if keep:
-                    self._held.extend(raw)
-                    continue
-                output.extend(self._release())
-            output.extend(raw)
-        if output:
-            yield bytes(output), None
 
 
 class _UserInput:
@@ -505,7 +398,7 @@ class HostRequests:
                 return
             request.taken.set()
 
-        def screen(_session, terminal, *, deadline, cancelled):
+        def screen(terminal, *, deadline, cancelled):
             request.result = request.screen(
                 terminal, deadline=deadline, cancelled=cancelled
             )
@@ -547,7 +440,7 @@ class _FactoryTerminal:
         self._closed_by = self._closed_by or reason
 
     def closing_reason(self):
-        """Why ``hold`` is due, or None when the user ended the menu."""
+        """Why ``hold`` is due, or None when the user ended the screen."""
         if self._left:
             return None
         if self._closed_by is None:
@@ -558,7 +451,7 @@ class _FactoryTerminal:
         return self._closed_by
 
     def hold(self, reason):
-        """Say why the menu closed and wait for a deliberate Enter.
+        """Say why the screen closed and wait for a deliberate Enter.
 
         What the user is typing must not reach OpenCode, so it is read and
         dropped until an Enter on an empty line follows a pause.
@@ -615,7 +508,7 @@ class _FactoryTerminal:
         )
 
     def size(self):
-        """The host terminal's ``(columns, rows)``, for paging a host menu."""
+        """The host terminal's ``(columns, rows)``, for paging."""
         try:
             columns, rows = os.get_terminal_size(self._output)
         except OSError:
@@ -627,20 +520,6 @@ class _FactoryTerminal:
             raise OSError("Factory host terminal is unavailable.")
         termios.tcflush(self._input, termios.TCIFLUSH)
         self._prompt_armed = True
-
-    def _quiet(self, seconds, deadline, cancelled):
-        """True once ``seconds`` pass without input, before the handoff ends."""
-        until = time.monotonic() + seconds
-        while not self.cancelled() and not cancelled():
-            now = time.monotonic()
-            if now >= min(deadline, self._deadline):
-                break
-            wait = max(0, min(until - now, _FACTORY_IO_SLICE))
-            if select.select([self._input], [], [], wait)[0]:
-                break
-            if time.monotonic() >= until:
-                return True
-        return False
 
     def clear(self, *, deadline):
         """Draw again from the top of the screen instead of below the old copy."""
@@ -692,9 +571,7 @@ class _FactoryTerminal:
                 raise OSError("Factory host terminal is unavailable.")
             data = data[count:]
 
-    def line(
-        self, *, deadline, cancelled, prompt=None, echo=False, idle=None, paging=False
-    ):
+    def line(self, *, deadline, cancelled, prompt=None, echo=False, paging=False):
         """Read one UTF-8 line, including a normalized newline.
 
         A caller may supply the prompt here to flush typeahead immediately
@@ -704,10 +581,8 @@ class _FactoryTerminal:
         further answers. Cursor keys are ignored; with ``paging``, PageUp or
         PageDown on an empty line returns at once as that key.
 
-        ``idle`` is called about every two seconds while nothing is typed or
-        waiting, so a caller can draw its screen and prompt again. Typeahead is
-        flushed only before the first prompt. Once the menu has to end, this
-        returns None at once, and ``hold`` says why.
+        Once the screen has to end, this returns None at once, and ``hold`` says
+        why.
         """
         if self._closed_by is not None:
             return None
@@ -722,10 +597,6 @@ class _FactoryTerminal:
         invalid = False
         shown = codecs.getincrementaldecoder("utf-8")("replace")
         while True:
-            if idle is not None and not (answer or key or invalid):
-                if self._quiet(_FACTORY_REFRESH_SECONDS, deadline, cancelled):
-                    idle()
-                    continue
             if not self._ready(deadline, cancelled, reading=True):
                 self._ended(deadline)
                 break
@@ -800,15 +671,7 @@ class _FactoryTerminal:
         return None
 
 
-def _factory_open_on_host(
-    callback,
-    session_id,
-    input_fd,
-    output_fd,
-    stopped,
-    modes,
-    opening="Opening Factory\u2026",
-):
+def _factory_open_on_host(callback, input_fd, output_fd, stopped, modes, opening):
     terminal = _FactoryTerminal(
         input_fd,
         output_fd,
@@ -827,13 +690,8 @@ def _factory_open_on_host(
             termios.tcflush(input_fd, termios.TCIFLUSH)
             # Checking the session takes seconds; do not leave the screen blank.
             terminal._send(f"{opening}\r\n".encode(), float("inf"))
-            # The terminal ends the menu, through ``cancelled``, when it is idle.
-            callback(
-                session_id,
-                terminal,
-                deadline=float("inf"),
-                cancelled=terminal.cancelled,
-            )
+            # The terminal ends the screen, through ``cancelled``, when it is idle.
+            callback(terminal, deadline=float("inf"), cancelled=terminal.cancelled)
     except Exception:
         # A caller failure must not display raw errors or break the native TUI.
         terminal.abandon("error")
@@ -883,23 +741,19 @@ def run_tui(
     file_drops=None,
     preview_relay=None,
     preview_open=None,
-    factory_open=None,
     factory_requests=None,
     cwd=None,
 ):
     """Preserve terminal queries/input/resize; stop drawing at first UI text.
 
-    No background writer ever touches a running OpenCode screen. An optional
-    ``factory_open(session_id, terminal, *, deadline, cancelled)`` may display
-    a host menu while forwarding is paused. The frame is advisory; the caller
-    owns verification and any consent. The synchronous callback must honor its
-    monotonic deadline and cancellation predicate, including for non-TTY work.
-    A menu that ends without the user ending it says why and keeps the terminal
-    until a deliberate Enter, so nothing typed at it reaches the app.
-
-    With ``factory_open``, ``factory_requests`` (a ``HostRequests``) lets another
-    thread ask for a host screen. It takes the terminal the same way, and only
-    where a menu could open: a key or click shortly before, and safe to draw.
+    No background writer ever touches a running OpenCode screen. With
+    ``factory_requests`` (a ``HostRequests``), another thread can ask for a host
+    screen, shown while forwarding is paused and only where one could be meant:
+    a key or click shortly before, and safe to draw. The caller owns
+    verification and any consent. The screen must honor its monotonic deadline
+    and cancellation predicate. One that ends without the user ending it says why
+    and keeps the terminal until a deliberate Enter, so nothing typed at it
+    reaches the app.
     """
     input_fd = sys.stdin.fileno() if input_fd is None else input_fd
     output_fd = sys.stdout.fileno() if output_fd is None else output_fd
@@ -908,15 +762,11 @@ def run_tui(
         raise ValueError("Host file drops require interactive terminal input/output.")
     if preview_relay is not None and (not interactive or not callable(preview_open)):
         raise ValueError("Host preview opening requires an interactive terminal.")
-    if factory_open is not None and not callable(factory_open):
-        raise TypeError("Factory host opening requires a callback.")
-    factory_frames = (
-        _FactoryFrames()
-        if factory_open is not None and factory_terminal_available(input_fd, output_fd)
-        else None
+    factory = factory_requests is not None and factory_terminal_available(
+        input_fd, output_fd
     )
-    host_modes = None if factory_frames is None else _HostModes()
-    user_input = None if factory_frames is None else _UserInput()
+    host_modes = _HostModes() if factory else None
+    user_input = _UserInput() if factory else None
     relay_errors = ()
     if preview_relay is not None:
         if __package__:
@@ -1069,7 +919,7 @@ def run_tui(
             if file_drops is not None:
                 output = file_drops.output_bytes(output)
             output = osc52_filter.feed(output)
-            if (loading or factory_frames is not None) and detector.feed(output):
+            if (loading or factory) and detector.feed(output):
                 loading = False
             if output:
                 if host_modes is not None:
@@ -1095,18 +945,17 @@ def run_tui(
                 and (input_parser is None or input_parser.safe_to_pause())
             )
 
-        def hand_over(screen, session_id=None, **options):
+        def hand_over(screen):
             nonlocal stdin_open, repaint_due, next_factory_open, paused_for_factory
             if preview_relay is not None:
                 preview_relay.break_press()
             stdin_open = _factory_open_on_host(
                 screen,
-                session_id,
                 input_fd,
                 output_fd,
                 factory_stopped,
                 host_modes,
-                **options,
+                "Opening the apply confirmation\u2026",
             )
             shrink()
             user_input.spend()
@@ -1116,9 +965,6 @@ def run_tui(
 
         while True:
             now = time.monotonic()
-            if factory_frames is not None and (expired := factory_frames.expire(now)):
-                clear_if_drawn()
-                forward_native(expired)
             if file_drops is not None:
                 private_output = file_drops.pending_output()
                 if private_output:
@@ -1150,8 +996,6 @@ def run_tui(
                     output = b""
                 if not output:
                     clear_if_drawn()
-                    if factory_frames is not None and (last := factory_frames.finish()):
-                        forward_native(last)
                     trailing = b""
                     if preview_relay is not None:
                         trailing = preview_relay.finish_output()
@@ -1167,27 +1011,9 @@ def run_tui(
                 # boundary advances while filtering the next chunk, even when
                 # that chunk is still waiting to be written to the terminal.
                 clear_if_drawn()
-                if factory_frames is None:
-                    forward_native(output)
-                else:
-                    for ordinary, session_id in factory_frames.feed(
-                        output, time.monotonic()
-                    ):
-                        if ordinary:
-                            forward_native(ordinary)
-                        if session_id is not None and may_hand_over():
-                            hand_over(factory_open, session_id)
-            if (
-                factory_requests is not None
-                and factory_frames is not None
-                and factory_requests.waiting()
-                and may_hand_over()
-            ):
-                factory_requests.run(
-                    lambda screen: hand_over(
-                        screen, opening="Opening the apply confirmation\u2026"
-                    )
-                )
+                forward_native(output)
+            if factory and factory_requests.waiting() and may_hand_over():
+                factory_requests.run(hand_over)
             if input_fd in ready and not paused_for_factory:
                 content = os.read(input_fd, 65536)
                 if content:
