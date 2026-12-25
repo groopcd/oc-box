@@ -92,6 +92,13 @@ def policy(data, *, version=None):
     }
 
 
+def _without_vault(data):
+    """What a saved "vault" policy means where no vault can serve it."""
+    # A restored workspace runs an archive's files: never widen to host
+    # variables that neither its restore review nor a later choice named.
+    return "none" if "restored_from" in data else "env"
+
+
 def withholds_logins(data):
     """A restored workspace gets no saved host login until credentials are chosen.
 
@@ -132,7 +139,14 @@ def unlocked(data, *, version=None, no_vault=False):
     # A saved global policy on V1 uses the unchanged legacy environment. An
     # explicit V2 opt-out is launch-local, including selected-vault omissions.
     if selected["mode"] == "vault" and (major == 1 or no_vault):
-        selected["mode"] = "env"
+        selected["mode"] = _without_vault(data)
+        if selected["mode"] == "none" and major == 1:
+            startup_output.line(
+                "OpenCode 1.x has no global vault, so this restored workspace "
+                "forwards no host credentials.\nChoose env or selected with "
+                "'oc-box credentials'.",
+                file=sys.stderr,
+            )
     if no_vault:
         selected["vault"] = []
     global_vault = selected["mode"] == "vault"
@@ -155,9 +169,9 @@ def unlocked(data, *, version=None, no_vault=False):
         else:
             # Presence is metadata-only. No crypto, prompt, installation or
             # config/env migration is needed for this compatibility fallback.
-            selected["mode"] = "env"
+            selected["mode"] = _without_vault(data)
             values = {}
-            _setup_guidance(initialized=False)
+            _setup_guidance(initialized=False, fallback=selected["mode"])
     else:
         # Explicit env/selected policies retain their named-vault semantics.
         values = vault.select(names) if names else {}
@@ -192,12 +206,16 @@ def _check_global_env_budget(values):
         )
 
 
-def _setup_guidance(*, initialized):
+def _setup_guidance(*, initialized, fallback="env"):
     if initialized:
         status = "Global vault is empty; no vault credentials will be forwarded."
         commands = "oc-box doctor --feature vault; oc-box secrets set NAME"
     else:
-        status = "Global vault is not initialized; using env-file forwarding for this launch."
+        status = "Global vault is not initialized; " + (
+            "using env-file forwarding for this launch."
+            if fallback == "env"
+            else "this restored workspace forwards no host credentials."
+        )
         commands = "oc-box doctor --feature vault; oc-box secrets init; oc-box secrets set NAME"
     startup_output.line(status + "\nRecommended setup: " + commands, file=sys.stderr)
 
@@ -214,7 +232,7 @@ def effective_policy(data, *, version=None):
     else:
         selected = policy(data, version=version)
         if selected["mode"] == "vault" and _major(data, version) == 1:
-            selected["mode"] = "env"
+            selected["mode"] = _without_vault(data)
     return {
         key: list(names) if isinstance(names, list) else names
         for key, names in selected.items()
