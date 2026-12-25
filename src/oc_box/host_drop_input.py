@@ -1055,6 +1055,8 @@ MAX_OSC52_WRITE_BASE64 = 4 * ((1024 * 1024 + 2) // 3)
 MAX_KITTY_OSC52_WRITE_BASE64 = MAX_OUTPUT_CONTROL - 64
 _OSC52_SELECTION_BYTES = frozenset(b"cpsq01234567")
 _OSC52_MAX_SELECTION = 8
+# 5522 is Kitty's clipboard protocol. Its reads and writes are always stripped.
+_CLIPBOARD_SELECTORS = (b"52", b"5522")
 _OSC52_BASE64_DATA = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 )
@@ -1156,7 +1158,9 @@ class Osc52Filter:
     oversized or malformed payloads, unterminated sequences, and ESC/OSC splice
     attempts in O(1) memory without interrupting the relay.
 
-    Preserves all non-OSC-52 sequences byte-exact (SGR, OSC 0/2/8 hyperlinks,
+    Kitty's OSC 5522 clipboard protocol is stripped the same way, writes included.
+
+    Preserves all other sequences byte-exact (SGR, OSC 0/2/8 hyperlinks,
     Kitty graphics APC, keyboard CSI, DCS/PM/SOS, and UTF-8 text whose
     continuation bytes happen to equal 0x9c or 0x9d).
     """
@@ -1252,7 +1256,7 @@ class Osc52Filter:
         if code is None:
             from_osc = False
             if self._state == "header":
-                if self._sig == b"52":
+                if self._sig in _CLIPBOARD_SELECTORS:
                     self._enter_osc52()
                     return
                 output.extend(self._flush_header_bytes())
@@ -1284,7 +1288,7 @@ class Osc52Filter:
         if self._state == "header":
             if code in _OSC_IGNORED_C0:
                 self._header_dirty = True
-                if self._sig == b"52":
+                if self._sig in _CLIPBOARD_SELECTORS:
                     self._enter_osc52()
                 return
             if ord("0") <= code <= ord("9"):
@@ -1297,10 +1301,13 @@ class Osc52Filter:
                     self._sig.append(code)
                 total_digits = self._zeros + len(self._sig)
                 # Kitty reads at most 5 selector digits (e.g. "000520;" -> 52).
-                if total_digits == _OSC_SELECTOR_DIGITS and self._sig == b"52":
+                if (
+                    total_digits == _OSC_SELECTOR_DIGITS
+                    and self._sig in _CLIPBOARD_SELECTORS
+                ):
                     self._enter_osc52()
                     return
-                if len(self._sig) <= 2:
+                if len(self._sig) <= 2 or b"5522".startswith(self._sig):
                     return
                 # Three or more significant digits (e.g. 520) cannot be 52.
                 output.extend(self._flush_header_bytes())
@@ -1311,9 +1318,10 @@ class Osc52Filter:
                 self._state = "text"
                 self._prev_kind = "text"
                 return
-            if self._sig == b"52":
+            if self._sig in _CLIPBOARD_SELECTORS:
                 is_canonical = (
-                    code == ord(";")
+                    self._sig == b"52"
+                    and code == ord(";")
                     and self._held == b"\x1b]"
                     and not self._header_dirty
                     and self._zeros == 0
@@ -1373,7 +1381,9 @@ class Osc52Filter:
         self._closed = True
         pending = self._units.finish()
         output = bytearray()
-        if self._state == "osc52" or (self._state == "header" and self._sig == b"52"):
+        if self._state == "osc52" or (
+            self._state == "header" and self._sig in _CLIPBOARD_SELECTORS
+        ):
             self._emit_st_if_needed(output)
         elif self._state == "header":
             output.extend(self._flush_header_bytes())
@@ -1407,14 +1417,15 @@ class OutputFilter:
     Every literal ESC ] numeric-72 header is reserved, even inside another
     string. Kitty's five-digit selector/optional separator rules apply. Valid
     graphics base64 and keyboard CSI contain no such literal private pattern;
-    all other non-OSC-52 bytes pass unchanged.
+    all other non-clipboard bytes pass unchanged.
 
     For OSC 52 clipboard sequences, bounded canonical C0 writes up to
     ``MAX_KITTY_OSC52_WRITE_BASE64`` (strictly below ``MAX_OUTPUT_CONTROL``)
     from a clean top-level text boundary are forwarded when ``allow_writes=True``
     (default). Clipboard read queries (``?``), C1 OSC 52 sequences, leading-zero
     or obfuscated selectors, malformed/oversized writes, and splice attempts are
-    stripped in O(1) memory without raising ``ReservationError``.
+    stripped in O(1) memory without raising ``ReservationError``. So is every
+    OSC 5522 (Kitty clipboard protocol) sequence, whether it reads or writes.
 
     A blocked OSC 72 span becomes SPACE + C0 ST, not empty output: the space
     prevents numeric-header joins and ST closes known C0 string contexts.
@@ -1560,7 +1571,7 @@ class OutputFilter:
                 ):
                     self._enter_private(len(self._held) + total_digits)
                     self._discard(value, output)
-                elif self._sig == b"52":
+                elif self._sig in _CLIPBOARD_SELECTORS:
                     self._enter_osc52()
                 return
             if ord("0") <= value <= ord("9"):
@@ -1598,10 +1609,13 @@ class OutputFilter:
                 ):
                     self._enter_private(len(self._held) + total_digits)
                     return
-                if total_digits == _OSC_SELECTOR_DIGITS and self._sig == b"52":
+                if (
+                    total_digits == _OSC_SELECTOR_DIGITS
+                    and self._sig in _CLIPBOARD_SELECTORS
+                ):
                     self._enter_osc52()
                     return
-                if len(self._sig) <= 2:
+                if len(self._sig) <= 2 or b"5522".startswith(self._sig):
                     return
                 self._emit(self._flush_header_bytes(), output)
                 self._clear_header()
@@ -1615,9 +1629,10 @@ class OutputFilter:
             ):
                 self._enter_private(len(self._held) + total_digits)
                 self._discard(value, output)
-            elif self._sig == b"52":
+            elif self._sig in _CLIPBOARD_SELECTORS:
                 is_canonical = (
-                    not is_c1
+                    self._sig == b"52"
+                    and not is_c1
                     and value == ord(";")
                     and self._held == b"\x1b]"
                     and not self._header_dirty
@@ -1734,7 +1749,8 @@ class OutputFilter:
             ):
                 self._emit(_OUTPUT_NEUTRAL, output)
             elif self._state == "osc52" or (
-                self._state in ("header", "c1_header") and self._sig == b"52"
+                self._state in ("header", "c1_header")
+                and self._sig in _CLIPBOARD_SELECTORS
             ):
                 self._emit_osc52_guard(output)
             elif self._state in ("header", "c1_header"):

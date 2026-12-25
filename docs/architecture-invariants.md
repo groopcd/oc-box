@@ -17,7 +17,10 @@ Module names below refer to `src/oc_box/` unless a path prefix is given.
 - **`sync_config.py`**: Container-only config refresh with dependency-cache
   reuse.
 - **`terminal_ui.py`**: Native TUI relay and startup loading indicator. Keep
-  native OpenCode output/UI unchanged. Launcher stage progress is transient on a
+  native OpenCode output/UI unchanged, except for clipboard control sequences:
+  only bounded OSC 52 writes reach the host terminal. OSC 52 reads and every
+  Kitty OSC 5522 (clipboard protocol) sequence are stripped. Launcher stage
+  progress is transient on a
   capable TTY and has no default start/done lines in pipes or `TERM=dumb`.
   Preserve actionable warnings/prompts and one final history result per attempt,
   with interruption/unconfirmed-completion cautions on recovery. Report partial
