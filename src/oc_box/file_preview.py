@@ -148,6 +148,7 @@ def verify_roots(box, data, info, *, extra_mounts=False):
 
 
 def _inspect(box, kind, name, *, engine_env=None):
+    env = engine_env.copy() if engine_env is not None else box.maintenance_host_env()
     result = box.podman(
         *(("--remote=false",) if engine_env is not None else ()),
         kind,
@@ -157,7 +158,7 @@ def _inspect(box, kind, name, *, engine_env=None):
         check=False,
         private=True,
         timeout=5,
-        env=engine_env.copy() if engine_env is not None else box.maintenance_host_env(),
+        env=file_preview_host.without_windows_path(env),
     )
     if result.returncode or len(result.stdout) > 1024 * 1024:
         return None
@@ -377,6 +378,7 @@ def host_export_mounts(
     # `ps` and inspect share one sanitized environment. Never silently use a
     # remote server's paths as if they were local paths.
     env = engine_env.copy() if engine_env is not None else box.maintenance_host_env()
+    env = file_preview_host.without_windows_path(env)
     try:
 
         def query(*args):

@@ -6,8 +6,10 @@ import fcntl
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -94,7 +96,6 @@ _OPEN_FAILURES = frozenset(
         "mime-query-timeout",
         "mime-query-empty",
         "mime-type-rejected",
-        "opener-timeout",
         "opener-failed",
         "xdg-open-unavailable-or-untrusted",
         "xdg-mime-unavailable-or-untrusted",
@@ -496,6 +497,45 @@ def _inside(path, folder):
     return os.path.commonpath((folder, path)) == folder
 
 
+def without_windows_path(env):
+    """Drop Windows drive folders from a Podman query's PATH on WSL 2.
+
+    WSL appends them, and Podman searches every one for each optional runtime
+    it lacks, so one query took about a second and the mount check ran out of
+    time. No Podman helper can live on a Windows drive.
+    """
+    if "microsoft" not in os.uname().release.lower() or not env.get("PATH"):
+        return env
+    try:
+        mounts = sorted(
+            ((point, kind) for _, _, point, kind, _ in _mount_table()),
+            key=lambda mount: len(mount[0]),
+        )
+    except (OSError, ValueError):
+        return env
+
+    def on_windows(folder):
+        if not os.path.isabs(folder):
+            return False
+        # The latest of the longest mounts above the folder is the one in use.
+        above = [kind for point, kind in mounts if _inside(folder, point)]
+        return bool(above) and above[-1] in ("9p", "drvfs", "virtiofs")
+
+    kept = os.pathsep.join(
+        part for part in env["PATH"].split(os.pathsep) if not on_windows(part)
+    )
+    # Never change which Podman runs. An emptied PATH would also search the
+    # current folder, which a container may be able to write.
+    podman = shutil.which("podman", path=env["PATH"])
+    if (
+        not podman
+        or not os.path.isabs(podman)
+        or shutil.which("podman", path=kept) != podman
+    ):
+        return env
+    return {**env, "PATH": kept}
+
+
 def _staging_folder():
     return os.path.join(_storage_root(), _storage_name(os.geteuid()))
 
@@ -768,8 +808,11 @@ def _verify_mime(path, types, env):
         )
 
 
-def open_artifact(kind: str, data: bytes, *, host_mounts=()) -> None:
+def open_artifact(kind: str, data: bytes, *, host_mounts=()) -> bool:
     """Only call for a complete click-authorized request; open a private copy.
+
+    Returns False when the opener is still running: the desktop has the copy but
+    has not reported back.
 
     The launcher does not reap a file within a day of staging it, even when
     opener status is uncertain. A later approved open can reap expired files
@@ -819,7 +862,7 @@ def open_artifact(kind: str, data: bytes, *, host_mounts=()) -> None:
             reason="runtime-staging-write-failed",
         ) from None
     try:
-        result = subprocess.run(
+        opener = subprocess.Popen(
             (_OPENER, path),
             env=env,
             cwd="/",
@@ -829,19 +872,17 @@ def open_artifact(kind: str, data: bytes, *, host_mounts=()) -> None:
             shell=False,
             close_fds=True,
             start_new_session=True,
-            timeout=_OPEN_TIMEOUT,
-            check=False,
         )
+        status = opener.wait(timeout=_OPEN_TIMEOUT)
     except subprocess.TimeoutExpired:
-        raise PreviewError(
-            "Host PNG preview opener did not report completion.",
-            reason="opener-timeout",
-        ) from None
-    except PreviewError:
-        raise
+        # Without a desktop environment, as on WSL 2, xdg-open runs the viewer
+        # itself and returns only when it closes, so leave it running.
+        threading.Thread(target=opener.wait, daemon=True).start()
+        return False
     except (OSError, ValueError, subprocess.SubprocessError):
         raise PreviewError(
             "Host PNG preview opener is unavailable.", reason="opener-failed"
         ) from None
-    if result.returncode != 0:
+    if status != 0:
         raise PreviewError("Host PNG preview opener failed.", reason="opener-failed")
+    return True

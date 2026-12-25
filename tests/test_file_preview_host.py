@@ -7,11 +7,13 @@ import stat
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import ExitStack
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from oc_box import file_preview_host as host
@@ -440,8 +442,12 @@ class HostOpenerTests(unittest.TestCase):
         )
         self.opener_result = subprocess.CompletedProcess((OPENER,), 0)
         self.timeout_program = None
+        self.reaped = threading.Event()
         self.run_desktop = contexts.enter_context(
             patch.object(host.subprocess, "run", side_effect=self.fake_desktop)
+        )
+        contexts.enter_context(
+            patch.object(host.subprocess, "Popen", side_effect=self.fake_opener)
         )
         self.canonical, _ = png.normalize(example_png())
 
@@ -458,6 +464,22 @@ class HostOpenerTests(unittest.TestCase):
                 "synthetic private command", 5, stderr=b"synthetic private stderr"
             )
         return result
+
+    def fake_opener(self, command, **options):
+        """The opener's process, recorded with the MIME query in run_desktop."""
+        try:
+            status = self.run_desktop(command, **options).returncode
+        except subprocess.TimeoutExpired as expired:
+
+            def wait(timeout=None, expired=expired):
+                if timeout is not None:
+                    raise expired
+                self.reaped.set()
+                return 0
+
+            # No kill or terminate: a running viewer must be left alone.
+            return SimpleNamespace(wait=wait)
+        return SimpleNamespace(wait=lambda timeout=None: status)
 
     def command_pair(self):
         self.assertEqual(self.run_desktop.call_count, 2)
@@ -507,6 +529,7 @@ class HostOpenerTests(unittest.TestCase):
         mime_options = dict(mime_options)
         self.assertFalse(mime_options.pop("shell", False))
         self.assertEqual(mime_options, dict(common, stdout=subprocess.PIPE))
+        del common["timeout"], common["check"]
         self.assertEqual(
             open_options, dict(common, stdout=subprocess.DEVNULL, shell=False)
         )
@@ -843,15 +866,15 @@ class HostOpenerTests(unittest.TestCase):
             candidate.unlink()
         self.run_desktop.assert_not_called()
 
-    def test_timeout_error_remains_private_and_never_unlinks_approved_file_early(self):
+    def test_opener_still_running_is_left_alone_and_its_copy_is_kept(self):
+        self.assertIs(host.open_artifact("png", self.canonical), True)
+        next(self.spool.iterdir()).unlink()
+        self.run_desktop.reset_mock()
         self.timeout_program = OPENER
-        with self.assertRaisesRegex(
-            host.PreviewError, "did not report completion"
-        ) as error:
-            host.open_artifact("png", self.canonical)
-        self.assertNotIn("private", str(error.exception))
-        self.assertEqual(host.safe_open_failure(error.exception), "opener-timeout")
+        self.assertIs(host.open_artifact("png", self.canonical), False)
         self.command_pair()
+        # Something still waits for it, so it cannot linger as a zombie.
+        self.assertTrue(self.reaped.wait(5))
         (path,) = self.spool.iterdir()
         self.assertEqual(path.read_bytes(), self.canonical)
 
