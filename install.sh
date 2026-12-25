@@ -191,7 +191,10 @@ main() {
     env -i PATH="$PATH" HOME="$HOME" PYTHONNOUSERSITE=1 \
         python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "Python 3.10+ is required")'
     work=$(mktemp -d "${TMPDIR:-/tmp}/oc-box-install.XXXXXXXX")
-    trap 'rm -rf -- "$work"' EXIT HUP INT TERM
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     # There is no trusted downloaded helper yet. Keep discovery stdlib-only,
     # anonymous, bounded and consistent with the installer's channel grammar.
     selection=$(env -i PATH="$PATH" HOME="$work" PYTHONNOUSERSITE=1 \
