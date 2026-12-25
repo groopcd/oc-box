@@ -1,0 +1,410 @@
+"""Project folders are container-writable: nothing in them may run on the host."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from oc_box import host_environment, host_file_open_policy as layout
+from oc_box import install_ownership as ownership, installation
+from oc_box import oc_box as box
+
+APP = Path(__file__).resolve().parents[1]
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="oc-box-host-env-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.home = self.root / "home"
+        self.project = self.home / "project"
+        self.tools = self.root / "tools"
+        self.marker = self.root / "planted-code-ran"
+        for folder in (self.project / ".venv/bin", self.tools):
+            folder.mkdir(parents=True)
+
+    def plant(self, *names, folder=None):
+        folder = folder or self.project / ".venv/bin"
+        for name in names:
+            path = folder / name
+            path.write_text(f"#!/bin/sh\n: > '{self.marker}'\nexit 1\n")
+            path.chmod(0o755)
+        return folder
+
+    def register(self, project, ident="a" * 32):
+        folder = self.home / ".local/state/oc-box/workspaces" / ident
+        folder.mkdir(parents=True)
+        (folder / "workspace.json").write_text(json.dumps({"project": str(project)}))
+
+    def environment(self, path, **extra):
+        keep = {
+            name: os.environ[name]
+            for name in ("LD_LIBRARY_PATH",)
+            if name in os.environ
+        }
+        return {
+            **keep,
+            "HOME": str(self.home),
+            "PATH": str(path),
+            "OC_BOX_CONTAINER": "0",
+            "LC_ALL": "C",
+            **extra,
+        }
+
+    def chdir(self, folder):
+        previous = os.getcwd()
+        os.chdir(folder)
+        self.addCleanup(os.chdir, previous)
+
+
+class PathRuleTests(Fixture):
+    def run_sanitized(self, path, arguments=(), stream=None, **extra):
+        stream = stream or io.StringIO()
+        with (
+            patch.dict(os.environ, self.environment(path, **extra), clear=True),
+            contextlib.redirect_stderr(stream),
+        ):
+            before = dict(os.environ)
+            with host_environment.sanitized(list(arguments)):
+                inside = dict(os.environ)
+            self.assertEqual(dict(os.environ), before)
+        return inside, stream.getvalue()
+
+    def test_relative_and_current_project_entries_are_dropped(self):
+        (self.project / ".git").mkdir()
+        (self.project / "src").mkdir()
+        (self.project / "outward").symlink_to(self.tools)
+        inward = self.root / "inward"
+        inward.symlink_to(self.project / ".venv/bin")
+        self.chdir(self.project / "src")
+        kept = [self.tools, "/usr/bin"]
+        dropped = [
+            "",
+            "rel/bin",
+            "~/bin",
+            self.project / ".venv/bin",
+            self.project / "outward",
+            self.project / "src",
+            inward,
+        ]
+        inside, _ = self.run_sanitized(":".join(map(str, dropped + kept)))
+        self.assertEqual(inside["PATH"], ":".join(map(str, kept)))
+
+    def test_selected_and_registered_projects_apply_from_anywhere(self):
+        other = self.root / "selected"
+        (other / "bin").mkdir(parents=True)
+        self.register(self.project)
+        self.chdir(self.home)
+        path = f"{self.project}/.venv/bin:{other}/bin:{self.tools}"
+        for arguments in (
+            ["--project", str(other)],
+            [f"--project={other}"],
+            ["start", "--proj", str(other)],
+        ):
+            with self.subTest(arguments=arguments):
+                inside, _ = self.run_sanitized(path, arguments)
+                self.assertEqual(inside["PATH"], str(self.tools))
+        inside, _ = self.run_sanitized(path, ["start", "--", "--project", str(other)])
+        self.assertEqual(inside["PATH"], f"{other}/bin:{self.tools}")
+
+    def test_marked_folder_is_a_project_without_a_registry(self):
+        (self.project / ".oc-box-id").write_text("a" * 32)
+        self.chdir(self.home)
+        inside, _ = self.run_sanitized(f"{self.project}/.venv/bin:{self.tools}")
+        self.assertEqual(inside["PATH"], str(self.tools))
+
+    def test_damaged_registry_is_tolerated(self):
+        workspaces = self.home / ".local/state/oc-box/workspaces"
+        for name, content in (("b", "not json"), ("c", "[]"), ("d", '{"project": 1}')):
+            (workspaces / name).mkdir(parents=True)
+            (workspaces / name / "workspace.json").write_text(content)
+        (workspaces / "e" / "workspace.json").mkdir(parents=True)
+        (workspaces / "f").mkdir()
+        os.mkfifo(workspaces / "f/workspace.json")
+        (workspaces / "stray").write_text("")
+        self.register(self.project)
+        self.chdir(self.home)
+        inside, _ = self.run_sanitized(f"{self.project}/.venv/bin:{self.tools}")
+        self.assertEqual(inside["PATH"], str(self.tools))
+
+    def test_home_and_system_folders_are_not_projects(self):
+        (self.home / ".git").mkdir()
+        (self.home / "bin").mkdir()
+        path = f"{self.home}/bin:/usr/bin:/bin"
+        for folder in (self.home, self.root, Path("/"), Path("/usr"), Path("/usr/bin")):
+            with self.subTest(folder=folder):
+                self.chdir(folder)
+                inside, message = self.run_sanitized(path, stream=Terminal())
+                self.assertEqual((inside["PATH"], message), (path, ""))
+
+    def test_emptied_path_never_means_the_current_folder(self):
+        self.chdir(self.project)
+        inside, _ = self.run_sanitized(f":.:{self.project}/.venv/bin")
+        self.assertEqual(inside["PATH"], "/usr/bin:/bin")
+
+    def test_python_hooks_are_not_inherited_by_children(self):
+        names = (
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+            "PYTHONPYCACHEPREFIX",
+        )
+        inside, _ = self.run_sanitized(
+            "/usr/bin", **{name: str(self.project) for name in names}
+        )
+        self.assertFalse(set(names) & set(inside))
+
+    def test_one_line_names_ignored_folders_only_on_a_terminal(self):
+        self.chdir(self.project)
+        path = f"{self.project}/.venv/bin::{self.tools}"
+        _, message = self.run_sanitized(path, stream=Terminal())
+        self.assertEqual(
+            message,
+            "oc-box: ignoring PATH folders that are relative or inside a project: "
+            f"{self.project}/.venv/bin, .\n",
+        )
+        self.assertEqual(self.run_sanitized(path)[1], "")
+        for arguments, extra in (
+            (["completion", "bash"], {}),
+            ([], {"COMP_LINE": "oc-box "}),
+        ):
+            _, message = self.run_sanitized(path, arguments, Terminal(), **extra)
+            self.assertEqual(message, "")
+
+    def test_entrypoint_never_runs_a_planted_tool(self):
+        self.plant("podman", "git")
+        self.plant("podman", "git", folder=self.project)
+        self.chdir(self.project)
+        found = []
+
+        def lookups():
+            for name in ("podman", "git"):
+                found.append(shutil.which(name))
+                with contextlib.suppress(OSError):
+                    subprocess.run([name, "--version"], capture_output=True)
+            return 0
+
+        path = f"{self.project}/.venv/bin::{os.environ['PATH']}"
+        with (
+            patch.dict(os.environ, self.environment(path), clear=True),
+            patch.object(sys, "argv", ["oc-box", "--version"]),
+            patch.object(box, "main", side_effect=lookups),
+        ):
+            self.assertEqual(box.entrypoint(), 0)
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(
+            [item for item in found if item and item.startswith(str(self.project))]
+        )
+
+
+class InstalledLauncherTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.launcher = self.home / layout.LAUNCHER
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(
+            patch.object(installation.shutil, "which", return_value=None)
+        )
+        build = {**installation.get_version_info(APP), "commit": "0" * 40}
+        stack.enter_context(
+            patch.object(installation, "get_version_info", return_value=build)
+        )
+
+    def install(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return installation.install(APP, self.home, with_studio=False)
+
+    def run_launcher(self, *arguments, cwd, path, **extra):
+        result = subprocess.run(
+            [str(self.launcher), *arguments],
+            cwd=cwd,
+            env=self.environment(path, **extra),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertFalse(self.marker.exists(), "planted project code ran on the host")
+        return result
+
+    def test_planted_interpreter_and_tools_never_run(self):
+        self.install()
+        planted = self.plant("python3", "python", "du", "pasta", "podman", "git")
+        self.register(self.project)
+        for cwd in (self.project, self.home):
+            with self.subTest(cwd=cwd):
+                self.marker.unlink(missing_ok=True)
+                path = f"{planted}:/usr/bin:/bin"
+                version = self.run_launcher("--version", cwd=cwd, path=path)
+                self.assertEqual(version.returncode, 0, version.stderr)
+                report = self.run_launcher(
+                    "doctor", "--feature", "storage", cwd=cwd, path=path
+                )
+                self.assertIn("Dependencies on", report.stdout, report.stderr)
+
+    def test_python_variables_cannot_add_modules(self):
+        self.install()
+        plant = self.project / "plant"
+        plant.mkdir()
+        code = f"open({str(self.marker)!r}, 'w').close()\n"
+        for name in ("argparse", "json", "shlex", "contextlib", "sitecustomize"):
+            (plant / f"{name}.py").write_text(code)
+        site = (
+            plant
+            / f"lib/python{sys.version_info[0]}.{sys.version_info[1]}/site-packages"
+        )
+        site.mkdir(parents=True)
+        (site / "planted.pth").write_text(
+            f"import os; os.mknod({str(self.marker)!r})\n"
+        )
+        for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"):
+            with self.subTest(variable=name):
+                self.marker.unlink(missing_ok=True)
+                result = self.run_launcher(
+                    "--version",
+                    cwd=self.home,
+                    path="/usr/bin:/bin",
+                    **{name: str(plant)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_interpreter_falls_back_to_the_system_one_without_path(self):
+        release = self.root / "release with 'quotes'"
+        release.mkdir()
+        (release / "oc_box.py").write_text(
+            "import sys\n"
+            "print(sys.executable, sys.flags.ignore_environment, sys.dont_write_bytecode)\n"
+        )
+        wrapper = self.root / "wrapper"
+        wrapper.write_bytes(layout.launcher_bytes(release, "/nonexistent/python 3"))
+        wrapper.chmod(0o755)
+        planted = self.plant("python3")
+        result = subprocess.run(
+            [str(wrapper)],
+            cwd=planted,
+            env=self.environment(planted),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.stdout, "/usr/bin/python3 1 True\n", result.stderr)
+        self.assertFalse(self.marker.exists())
+
+    def test_recorded_interpreter_is_a_stable_base_one_outside_projects(self):
+        self.chdir(self.home)
+        system = Path("/usr/bin/python3")
+        linked = self.project / "python3"
+        copied = self.project / "copied-python3"
+        venv = self.root / "venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("")
+        for path in (copied, venv / "bin/python3"):
+            shutil.copy(os.path.realpath(sys.executable), path)
+        linked.symlink_to(os.path.realpath(sys.executable))
+        self.register(self.project)
+        environment = self.environment("/usr/bin:/bin")
+        with patch.dict(os.environ, environment, clear=True):
+            with patch.object(layout.sys, "_base_executable", str(linked)):
+                chosen = layout.recorded_interpreter()
+                self.assertFalse(chosen.startswith(str(self.project)))
+                self.assertTrue(os.path.samefile(chosen, linked))
+                if system.samefile(linked):
+                    self.assertEqual(chosen, str(system))
+            for refused in (copied, venv / "bin/python3"):
+                with (
+                    self.subTest(refused=refused),
+                    patch.object(layout.sys, "_base_executable", str(refused)),
+                ):
+                    with self.assertRaisesRegex(ValueError, "system Python"):
+                        self.install()
+                    self.assertFalse((self.home / layout.INSTALL_PATH).exists())
+
+    def test_only_exact_current_and_earlier_wrappers_verify(self):
+        release = self.install()
+        interpreter = layout.recorded_interpreter()
+        current = layout.launcher_bytes(release, interpreter)
+        self.assertEqual(self.launcher.read_bytes(), current)
+        ownership.inspect_active_installation(self.home, release)
+        for accepted in (
+            current,
+            layout.launcher_bytes(release, "/opt/other/bin/python3.11"),
+            layout.legacy_launcher_bytes(release),
+            layout.legacy_launcher_bytes(release, ""),
+        ):
+            self.launcher.write_bytes(accepted)
+            ownership.verify_active_launcher(self.home, release)
+        for refused in (
+            current.replace(b" -E -B ", b" -B "),
+            current.replace(b"unset PYTHONUSERBASE\n", b""),
+            current.replace(b'"$@"', b"$@"),
+            current + b"true\n",
+            current.replace(b"/usr/bin/python3\n", b"python3\n"),
+            layout.launcher_bytes(release, "python3"),
+            layout.launcher_bytes(release, "/usr/../usr/bin/python3"),
+            layout.launcher_bytes(release, "/tmp/a\nb"),
+            layout.launcher_bytes(release.with_name("other"), interpreter),
+            layout.legacy_launcher_bytes(release, "-E "),
+            current.replace(b"interpreter=", b"interpreter=$(id) ", 1),
+            b"#!/bin/sh\n" + b"x" * layout.LAUNCHER_LIMIT,
+        ):
+            with self.subTest(refused=refused[:80]):
+                self.launcher.write_bytes(refused)
+                with self.assertRaises(ownership.OwnershipError):
+                    ownership.verify_active_launcher(self.home, release)
+
+    def test_uninstall_checks_accept_an_earlier_installers_wrapper_only(self):
+        for name, written, recorded in (
+            ("earlier", lambda r, _: layout.legacy_launcher_bytes(r), True),
+            ("unknown", lambda r, _: b"#!/bin/sh\nexec python3 /elsewhere\n", False),
+        ):
+            with self.subTest(wrapper=name):
+                with patch.object(layout, "launcher_bytes", written):
+                    release = self.install()
+                self.assertEqual((release / ownership.INVENTORY).exists(), recorded)
+                if recorded:
+                    ownership.inspect_active_installation(self.home, release)
+                    ownership.review_installation(release, home=self.home)
+                else:
+                    with self.assertRaises(ownership.OwnershipError):
+                        ownership.inspect_active_installation(self.home, release)
+
+    def test_rollback_writes_the_wrapper_the_target_release_can_verify(self):
+        earlier = self.install()
+        policy = earlier / "host_file_open_policy.py"
+        source = policy.read_bytes()
+        self.assertIn(layout.LAUNCHER_MARK, source)
+        policy.write_bytes(source.replace(layout.LAUNCHER_MARK, b"\n"))
+        newer = self.install()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            installation.rollback_release(self.home, active_release=newer)
+        self.assertEqual(
+            self.launcher.read_bytes(), layout.legacy_launcher_bytes(earlier)
+        )
+        self.assertIn("looks python3 up on PATH", output.getvalue())
+        ownership.verify_active_launcher(self.home, earlier)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            installation.rollback_release(self.home, active_release=earlier)
+        self.assertEqual(
+            self.launcher.read_bytes(),
+            layout.launcher_bytes(newer, layout.recorded_interpreter()),
+        )
+        self.assertNotIn("PATH", output.getvalue())
+        ownership.verify_active_launcher(self.home, newer)
+
+
+if __name__ == "__main__":
+    unittest.main()

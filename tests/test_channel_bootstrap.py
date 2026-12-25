@@ -240,7 +240,7 @@ class ChannelBootstrapTests(unittest.TestCase):
             ),
         )
 
-    def run_bootstrap(self, *args, xdg=True):
+    def run_bootstrap(self, *args, xdg=True, cwd=None, first=None):
         self.api_spec.write_text(json.dumps(self.discovery))
         env = {
             **os.environ,
@@ -249,6 +249,8 @@ class ChannelBootstrapTests(unittest.TestCase):
             "PATH": str(self.binary) + ":" + os.environ["PATH"],
             "TMPDIR": str(self.root),
         }
+        if first:
+            env["PATH"] = first + ":" + env["PATH"]
         if xdg:
             env["XDG_CONFIG_HOME"] = str(self.config)
         else:
@@ -256,6 +258,7 @@ class ChannelBootstrapTests(unittest.TestCase):
         result = subprocess.run(
             ["sh", str(APP / "install.sh"), *args],
             check=False,
+            cwd=cwd,
             env=env,
             capture_output=True,
             text=True,
@@ -263,6 +266,23 @@ class ChannelBootstrapTests(unittest.TestCase):
         )
         self.assertEqual(list(self.root.glob("oc-box-install.*")), [])
         return result
+
+    def test_tools_planted_in_the_current_project_are_never_run(self):
+        project = self.root / "project"
+        planted = project / ".venv/bin"
+        planted.mkdir(parents=True)
+        (project / ".git").mkdir()
+        (project / "sub").mkdir()
+        marker = self.root / "planted-code-ran"
+        for name in ("id", "python3", "git", "mktemp", "env", "rm", "uname"):
+            (planted / name).write_text(f"#!/bin/sh\n: > '{marker}'\nexit 1\n")
+            (planted / name).chmod(0o755)
+        result = self.run_bootstrap(cwd=project / "sub", first=f"{planted}::.")
+        self.assertFalse(marker.exists(), "planted project code ran on the host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(
+            str(project), json.loads(self.installed.read_text())["env"]["PATH"]
+        )
 
     def records(self, path):
         return (

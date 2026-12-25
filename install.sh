@@ -2,7 +2,68 @@
 # GPL-3.0-or-later. Public bootstrap: no sudo, tokens, global Git config, or hooks.
 set -eu
 
+# A project folder is writable from inside its container. Before looking up any
+# program, drop PATH entries that are relative or inside the current project.
+# Only shell builtins may be used here.
+real_folder() {
+    (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
+safe_path() {
+    home=$(real_folder "$HOME")
+    current=$(pwd -P 2>/dev/null) || current=
+    project=$current
+    folder=$current
+    while [ -n "$folder" ]; do
+        if [ -e "$folder/.git" ] || [ -e "$folder/.oc-box-id" ]; then
+            case $home/ in "$folder"/*) ;; *) project=$folder ;; esac
+        fi
+        folder=${folder%/*}
+    done
+    # Home, its ancestors and system folders are never projects.
+    case $home/ in "${project%/}"/*) project= ;; esac
+    case $project in
+        /bin|/sbin|/etc|/opt|/var|/usr|/usr/bin|/usr/sbin|/usr/local|/usr/local/bin)
+            project= ;;
+    esac
+    kept=
+    ignored=
+    saved_ifs=$IFS
+    set -f
+    IFS=:
+    for entry in $PATH; do
+        inside=false
+        case $entry in
+            /*) prefix=$entry ;;
+            *) prefix=; inside=true ;;
+        esac
+        while [ -n "$prefix" ]; do
+            real=$(real_folder "$prefix")
+            if [ -n "$project" ]; then
+                case $real/ in "$project"/*) inside=true ;; esac
+            fi
+            if [ -e "$real/.oc-box-id" ]; then
+                case $home/ in "$real"/*) ;; *) inside=true ;; esac
+            fi
+            prefix=${prefix%/*}
+        done
+        if [ "$inside" = true ]; then
+            ignored="$ignored ${entry:-.}"
+        else
+            kept="$kept${kept:+:}$entry"
+        fi
+    done
+    IFS=$saved_ifs
+    set +f
+    PATH=${kept:-/usr/bin:/bin}
+    export PATH
+    if [ -n "$ignored" ] && [ -t 2 ]; then
+        printf 'oc-box: ignoring PATH folders that are relative or inside a project:%s\n' "$ignored" >&2
+    fi
+}
+
 main() {
+    safe_path
     channel=
     selected_channel=
     with_vault=true

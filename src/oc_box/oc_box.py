@@ -51,6 +51,7 @@ if __package__:
         history_sync_policy,
         history_sync_engine,
         history_sync_reporting,
+        host_environment,
         lifecycle_output,
         log_config,
         native_tabs,
@@ -80,6 +81,7 @@ else:
     import history_sync_policy
     import history_sync_engine
     import history_sync_reporting
+    import host_environment
     import lifecycle_output
     import log_config
     import native_tabs
@@ -11446,6 +11448,12 @@ def _help_requested(arguments):
 
 def entrypoint():
     arguments = sys.argv[1:]
+    # Before anything can run a program: project folders are container-writable.
+    with host_environment.sanitized(arguments):
+        return _entrypoint(arguments)
+
+
+def _entrypoint(arguments):
     if arguments and arguments[0] == "--uninstall":
         # Uninstall never resolves a workspace or touches the activity journal.
         return main(arguments)
