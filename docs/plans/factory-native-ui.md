@@ -2,11 +2,12 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 25 December 2026: phases 1 (design and prototype), 2 (host channel), 3
-(read screens), 4 (actions from the screens) and 5 (apply through the host's
-confirmation) are built, and **passed on a real host** at `ed30484`. Phase 6
-(channel on by default, line menu removed) is built and not yet run on a host.
-The branch has `devel` `3ba1b6f` merged. Nothing here is released.
+Status, 25 December 2026: all six phases are built and **passed on a real
+host**: design and prototype, host channel, read screens, actions from the
+screens, apply through the host's confirmation (`ed30484`), and the channel on by
+default with the line menu removed (`4ef1d2f`). Later small fixes and the last
+`devel` merges were checked by tests and hosted checks only. First released in
+the development build after `v2.1.429.dev0`.
 
 ## Decided
 
@@ -392,8 +393,8 @@ menu removed, both `smoke_factory_*.py` scripts passed on 2.2.6, 2.3.2, 2.4.6,
 
 ### Not verified
 
-- A real oc-box workspace on a host after `ed30484` (phases 1 to 5 passed there):
-  phase 6 has not run on one.
+- A real oc-box workspace on a host after `4ef1d2f` (all six phases passed
+  there).
 - An enforcing host other than these two VMs, and hardware devices.
 - A socket file stays in the container's `/run` if the container stops under an
   open window. It is never reused.
