@@ -280,8 +280,11 @@ def open_menu(
 ):
     """Treat a native menu request as advisory; admit work only from host input.
 
-    ``start`` starts the coordinator when a choice here needs it.
+    ``session`` may carry a run after a colon, from the screens inside OpenCode:
+    the orchestrator's menu then opens on it. ``start`` starts the coordinator
+    when a choice here needs it.
     """
+    session, _, run = session.partition(":")
     workspace_id = data["id"]
     state_root = box.state_root()
 
@@ -355,7 +358,8 @@ def open_menu(
                 if error.code != "orch-unsupported":
                     raise
                 orchestrates, older = False, True
-            view = first = None
+            view = None
+            first = run if factory_client.RUN_ID.fullmatch(run) else None
             if not orchestrates:
                 view = factory_client.snapshot(workspace_id, state_root=state_root)
                 if view is None and not older:

@@ -78,8 +78,8 @@ export function capable(context) {
     typeof context.ui.dialog?.select === "function" &&
     typeof context.ui.dialog.set === "function" &&
     typeof context.ui.dialog.prompt === "function" &&
-    // Without it nothing could tell whether text to approve is covered.
-    typeof context.renderer?.hitTest === "function" &&
+    // Without it nothing could tell whether text to approve was on screen.
+    typeof context.renderer?.currentRenderBuffer?.getRealCharBytes === "function" &&
     typeof context.keymap?.layer === "function" &&
     typeof context.keymap.mode?.current === "function"
 }
@@ -293,43 +293,40 @@ export function cover(high, top, height, total) {
   return Math.min(total, Math.max(high, top + height))
 }
 
-// What was read of one text. A resize wraps it anew, so it starts over; rows
-// count only after they stayed up with nothing drawn over them. `doneAt` is when
-// the last row of the whole text counted.
+// What was read of one text. Another width wraps it anew, so it starts over; a
+// change of height alone does not, the rows being the same. Rows count only after
+// they stayed up with nothing drawn over them. `doneAt` is when the last row of
+// the whole text counted.
 export function track(seen, { top, width, height, total, epoch = 0, now, more, covered }) {
-  const layout = `${width}x${height}:${epoch}`
-  if (seen?.layout !== layout) return { layout, high: 0, top, total, since: now }
-  // Rows that have only now arrived must stay up like any others.
-  if (top !== seen.top || total !== seen.total) {
+  const layout = `${width}:${epoch}`
+  if (seen?.layout !== layout) return { layout, high: 0, top, height, total, since: now }
+  // Rows that have only now come into view must stay up like any others.
+  if (top !== seen.top || height !== seen.height || total !== seen.total) {
     const doneAt = total === seen.total ? seen.doneAt : undefined
-    return { layout, high: seen.high, top, total, since: now, doneAt }
+    return { layout, high: seen.high, top, height, total, since: now, doneAt }
   }
   if (now - seen.since < DWELL_MS) return seen
   const high = cover(seen.high, top, height, total)
   if (high !== seen.high && covered()) return { ...seen, since: now, blocked: true }
   const done = !more && total > 0 && high >= total
   if (high === seen.high && done === (seen.doneAt !== undefined)) return seen
-  return { layout, high, top, total, since: seen.since, doneAt: done ? seen.doneAt ?? now : undefined }
+  return { layout, high, top, height, total, since: seen.since, doneAt: done ? seen.doneAt ?? now : undefined }
 }
 
 // After the screen was out of sight, rows must stay up and the delay runs again.
 export const rearm = (seen, now) =>
   seen && { ...seen, since: now, doneAt: seen.doneAt === undefined ? undefined : now }
 
-// Whether anything is drawn over `box`: a dialog, a toast, another add-on. The
-// renderer says what is on top at each cell. Unknown counts as covered.
-export function covered(renderer, box) {
-  if (typeof renderer?.hitTest !== "function" || !box) return true
-  const own = new Set()
-  const walk = (node) => {
-    own.add(node.num)
-    for (const child of node.getChildren?.() ?? []) walk(child)
-  }
-  walk(box)
-  for (let y = box.y; y < box.y + box.height; y++) {
-    for (let x = box.x; x < box.x + box.width; x++) {
-      if (!own.has(renderer.hitTest(x, y))) return true
-    }
+// Whether what is on screen in `box` differs from `rows`: a dialog, a toast or
+// another add-on drawn there changes the characters. Read from the last frame the
+// renderer drew, which works with the mouse on or off. Unknown counts as covered.
+export function covered(renderer, box, rows) {
+  const frame = renderer?.currentRenderBuffer
+  if (typeof frame?.getRealCharBytes !== "function" || !box) return true
+  const lines = new TextDecoder().decode(frame.getRealCharBytes(true)).split("\n")
+  for (let i = 0; i < box.height; i++) {
+    const shown = (lines[box.y + i] ?? "").slice(box.x).trimEnd()
+    if (shown !== (rows[i] ?? "").trimEnd()) return true
   }
   return false
 }
@@ -571,9 +568,13 @@ const blocks = (items) => items.flatMap((item, index) => [
   quote(exact(item)),
 ])
 
-const wantedShort = (request, wanted) => (request.kind === "network" || request.resources.length < 2
-  ? wanted.replaceAll("\n", " ")
-  : `${name(request.resources[0])} (and ${request.resources.length - 1} more)`)
+// One line about what is asked, with line ends and further resources marked.
+const preview = (text) => exact(text).replaceAll("\n", " \u23ce ")
+const wantedShort = (request, wanted) => {
+  if (request.kind === "network") return wanted
+  const more = request.resources.length - 1
+  return `${preview(request.resources[0] ?? "")}${more > 0 ? ` (and ${more} more)` : ""}`
+}
 
 // What stands in the way of applying, as `[severe, text]`.
 export function blockerNotes(run) {

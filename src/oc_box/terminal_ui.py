@@ -73,7 +73,8 @@ class VisibleOutput:
 
 
 _FACTORY_PREFIX = b"\x1b]778;oc-box-factory:v1:open:"
-_FACTORY_ID = re.compile(rb"ses[A-Za-z0-9_-]{1,125}")
+# A session, and the run of the Factory screens the menu was asked from.
+_FACTORY_ID = re.compile(rb"ses[A-Za-z0-9_-]{1,125}(?::F-[0-9a-f]{16})?")
 _FACTORY_OWNED_ID = re.compile(rb"ses_[0-9a-f]{32}")
 _FACTORY_FRAME_SECONDS = 1.0
 # A menu closes after this long without input; its own redraws are not input.
@@ -266,7 +267,7 @@ class _FactoryFrames:
                 elif code == 7:
                     ident = bytes(self._held[len(_FACTORY_PREFIX) :])
                     if _FACTORY_ID.fullmatch(ident) and not _FACTORY_OWNED_ID.fullmatch(
-                        ident
+                        ident.partition(b":")[0]
                     ):
                         self._held.clear()
                         if not reported:
@@ -277,10 +278,10 @@ class _FactoryFrames:
                     keep = False
                 else:
                     keep = (
-                        size < len(_FACTORY_PREFIX) + 128
+                        size < len(_FACTORY_PREFIX) + 147
                         and len(raw) == 1
                         and raw
-                        in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+                        in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-:"
                     )
                 if keep:
                     self._held.extend(raw)

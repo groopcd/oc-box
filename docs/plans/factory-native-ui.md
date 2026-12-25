@@ -69,8 +69,8 @@ even loaded.
 | Reader of one question | `o` allow once, `R` allow for this run, `d` deny, with an optional reply |
 | Reader of the start and clear screens | `s` start, `c` remove the listed runs |
 
-`m` opens the line menu from any of them except the goal text; `esc` goes back.
-Recover is only in the menu.
+`m` opens the line menu from any of them except the goal text, on the run it
+was asked from; `esc` goes back. Recover is only in the menu.
 
 Each change is sent once, with the generation of what was read, and is never
 resent: without a reply the screen says that it is not confirmed. A change that
@@ -86,8 +86,9 @@ guard against a hostile process in the container (see Security).
 
 1. **Nothing approved unseen.** A row counts once it has stayed on screen for
    150 ms, follows rows already counted and has nothing drawn over the text.
-   Jumping to the end adds nothing. A resize or new text starts over. For paged
-   replies, "read" requires the last page.
+   Jumping to the end adds nothing. New text, or a width that wraps it anew,
+   starts over; a change of height alone does not, the rows being the same. For
+   paged replies, "read" requires the last page.
 2. **Arming delay** of 1 s after the last row. A request that cannot be shown
    whole can only be denied (the coordinator enforces this too). Denying allows
    nothing and needs no reading.
@@ -102,10 +103,12 @@ guard against a hostile process in the container (see Security).
    typed `yes`. A pasted character triggers no key.
 6. Chrome lines are one row and truncated, so they never push text out of view.
 
-**What can cover the text.** A dialog, a toast from anyone or another add-on's
-popup is found by asking the renderer what is on top at each cell of the text
-(`context.renderer.hitTest`); where OpenCode has no such call, the screens are
-not offered. The host's line menu is drawn over the terminal where the plugin
+**What can cover the text.** Before rows count, the screen compares the
+renderer's last drawn frame (`context.renderer.currentRenderBuffer`) with the
+rows it means to show: a dialog, a toast from anyone or another add-on's popup
+changes characters there. This works with the mouse off, where OpenCode's hit
+test finds nothing. Where a release has no such frame, the screens are not
+offered. The host's line menu is drawn over the terminal where the plugin
 cannot see it: `m` counts as covering until the next key reaches the screen, and
 that key approves nothing. The host's apply confirmation counts as covering
 the same way. Not seen: anything drawn outside OpenCode's renderer, such as a

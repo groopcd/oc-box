@@ -133,7 +133,11 @@ function setupFactoryCommand(context) {
     }
   }
 
-  const openMenu = (id) => { process.stdout.write(`\x1b]778;oc-box-factory:v1:open:${id}\x07`) }
+  // With a run's ID, the menu opens on that run.
+  const openMenu = (id, run) => {
+    const at = /^F-[0-9a-f]{16}$/.test(run ?? "") ? `:${run}` : ""
+    process.stdout.write(`\x1b]778;oc-box-factory:v1:open:${id}${at}\x07`)
+  }
   // The host names a channel only when the screens inside OpenCode are on. With
   // none, or where they cannot load or reach Factory, /factory opens the menu.
   const channel = process.env.OC_BOX_FACTORY_UI

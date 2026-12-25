@@ -44,12 +44,26 @@ class FactoryFramesTests(unittest.TestCase):
                     [ident for _, ident in events if ident], ["ses_Synthetic123"]
                 )
 
+    def test_a_run_may_follow_the_session(self):
+        parser = terminal_ui._FactoryFrames()
+        ident = b"ses_" + b"x" * 121 + b":F-0123456789abcdef"
+        events = list(parser.feed(PREFIX + ident + b"\a", 5))
+        self.assertEqual(events, [(b"", ident.decode())])
+
     def test_noncanonical_nested_and_oversized_bytes_are_preserved(self):
         cases = {
             "factory-owned id": PREFIX + b"ses_" + b"a" * 32 + b"\a",
             "empty": PREFIX + b"\a",
             "wrong session": PREFIX + b"user123\a",
             "extra field": PREFIX + b"ses_abc:more\a",
+            "factory-owned id with a run": PREFIX
+            + b"ses_"
+            + b"a" * 32
+            + b":F-"
+            + b"0" * 16
+            + b"\a",
+            "short run": PREFIX + b"ses_abc:F-0123\a",
+            "two runs": PREFIX + b"ses_abc:F-0123456789abcdef:F-0123456789abcdef\a",
             "terminal-control payload": PREFIX + b"ses_abc\x1b[Z\a",
             "incorrect terminator": FRAME[:-1] + b"\x1b\\",
             "raw C1 OSC": b"\x9d" + FRAME[2:],

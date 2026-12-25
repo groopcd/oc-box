@@ -41,7 +41,8 @@ export function install(context, { name, openMenu }) {
       // Good news is not left standing while the run moves on; a problem is.
       if (tone === "good") setTimeout(() => { if (note() === said) setNote() }, NOTE_MS).unref?.()
     },
-    menu: () => { setAway("line menu"); openMenu(session) },
+    // With a run, the menu opens on it.
+    menu: (runID) => { setAway("line menu"); openMenu(session, runID) },
     leave: () => context.ui.router.navigate(back),
   }
   const unregister = context.ui.router.register({
@@ -375,7 +376,7 @@ function Run(props) {
     ["pagedown,space", () => scroll(page())],
     ...bound(reads, false),
     ...bound(changes, true),
-    ["m", () => app.menu()],
+    ["m", () => app.menu(runID)],
     ["escape,q", () => app.go({ name: "runs" })],
   ])
 
@@ -593,18 +594,24 @@ async function readModels(app, moved) {
   return modelList(reply.data.models)
 }
 
+const modelOptions = (models) => models.map((item) => ({
+  title: item.label || item.model, value: item.id,
+  description: item.supported ? item.model : `${item.model} · not usable`,
+}))
+
+// A long list leaves variants out: they are asked for per model.
+async function variantsFor(app, item) {
+  const own = await app.ask("orch_models", { model: item.id })
+  return own.ok ? variantsOf(own.data.models, item.id) : item.variants
+}
+
 // A model and then its variant; `undefined` when left without choosing.
 async function pickModel(app, title, models, current = "") {
   const [base, variant = ""] = current.split("#")
-  const id = await choose(app, title, models.map((item) => ({
-    title: item.label || item.model, value: item.id,
-    description: item.supported ? item.model : `${item.model} · not usable`,
-  })), { current: base || undefined, search: true })
+  const id = await choose(app, title, modelOptions(models), { current: base || undefined, search: true })
   const item = models.find((entry) => entry.id === id)
   if (!item) return
-  // A long list leaves variants out: they are asked for per model.
-  const own = await app.ask("orch_models", { model: id })
-  const variants = own.ok ? variantsOf(own.data.models, id) : item.variants
+  const variants = await variantsFor(app, item)
   if (!variants.length) return id
   const picked = await choose(app, `Variant of ${item.label || item.model}`,
     [{ title: "Model default", value: "" }, ...variants.map((value) => ({ title: visible(value), value }))],
@@ -642,18 +649,20 @@ async function chooseRun(app, goal, moved) {
     doc: {
       title: "Start this run?",
       load: still(startText(inputs)),
-      back: () => app.go({ name: "goal" }),
+      // While it is being sent, the goal is not opened again.
+      back: () => app.go({ name: app.busy() ? "runs" : "goal" }),
       actions: [{
         key: "s",
         label: "start",
-        run: () => perform(app, () => startRun(app.ask, inputs), "Run started.", (outcome) => {
-          if (outcome.ok) {
-            app.draft.goal = ""
-            app.setSelected(outcome.data.run_id)
-            return app.go({ name: "run", runID: outcome.data.run_id })
-          }
+        run: () => perform(app, async () => {
+          const outcome = await startRun(app.ask, inputs)
           // It may have started: typing the goal again is a deliberate second start.
-          if (outcome.uncertain) app.draft.goal = ""
+          // Settled here, as the user may have left the screen.
+          if (outcome.ok || outcome.uncertain) app.draft.goal = ""
+          if (outcome.ok) app.setSelected(outcome.data.run_id)
+          return outcome
+        }, "Run started.", (outcome) => {
+          if (outcome.ok) return app.go({ name: "run", runID: outcome.data.run_id })
           app.go({ name: outcome.uncertain ? "runs" : "goal" })
         }),
       }],
@@ -753,6 +762,8 @@ function Reader(props) {
   const [seen, setSeen] = createSignal()
   const [latest, setLatest] = createSignal()
   const [now, setNow] = createSignal(Date.now())
+  // `end` on a text still arriving: the rest is loaded first.
+  const [toEnd, setToEnd] = createSignal(false)
   const stale = () => latest() !== undefined && doc.changed(latest())
   const rows = createMemo(() => wrap(text(), body.size().width, { diff: doc.diff, epoch: epoch() }))
   const height = () => body.size().height
@@ -761,7 +772,7 @@ function Reader(props) {
   const read = () => Math.min(seen()?.high ?? 0, rows().length)
   // A dialog, anything drawn over the rows, or the line menu, which cannot be seen.
   const hidden = () => Boolean(app.away()) || app.context.keymap.mode.current() !== "base" ||
-    covered(app.context.renderer, body.element())
+    covered(app.context.renderer, body.element(), rows().slice(at(), at() + height()).map((row) => row.text))
 
   const load = async () => {
     const failed = await source.load()
@@ -781,7 +792,11 @@ function Reader(props) {
     }))
     // The next page is asked for as its place comes near; a text that is still
     // being written is asked again now and then.
-    const near = at() + 2 * height() >= rows().length
+    if (toEnd() && !more()) {
+      setTop(last())
+      setToEnd(false)
+    }
+    const near = toEnd() || at() + 2 * height() >= rows().length
     if (busy || !(more() || doc.tail) || !near || time - asked < (error() || !more() ? POLL_MS : 0)) return
     busy = true
     asked = time
@@ -821,7 +836,7 @@ function Reader(props) {
     }
   }
 
-  const scroll = (to) => setTop(Math.max(0, Math.min(last(), to)))
+  const scroll = (to) => { setToEnd(false); setTop(Math.max(0, Math.min(last(), to))) }
   const page = () => Math.max(1, height() - 1)
   useKeys(app, [
     ["up,k", () => scroll(at() - 1)],
@@ -829,10 +844,10 @@ function Reader(props) {
     ["pageup,b", () => scroll(at() - page())],
     ["pagedown,space", () => scroll(at() + page())],
     ["home", () => scroll(0)],
-    ["end", () => scroll(last())],
+    ["end", () => setToEnd(true)],
     // Built again from the newest data; what was read of the old text is gone.
     ["r", () => { if (stale() && !(doc.kind && readDocument(app, doc.kind, latest(), doc.id))) doc.back() }],
-    ["m", () => app.menu()],
+    ["m", () => app.menu(doc.runID)],
     ["escape,q", () => doc.back()],
     ...(doc.actions ?? []).map((action) => [action.key, () => { void press(action) }, true]),
   ], () => setSeen(rearm(seen(), Date.now())))
@@ -843,6 +858,7 @@ function Reader(props) {
     if (stale()) return { text: "This has changed since you opened it. r reads the new one.", tone: color.warn() }
     if (app.note()) return { text: app.note().text, tone: color[app.note().tone]() }
     if (error()) return { text: errorText(error()), tone: color.error() }
+    if (toEnd() && more()) return { text: "Loading the rest…", tone: color.info() }
     if (app.away()) {
       return { text: `The ${app.away()} was opened: nothing counts until you press a key here.`, tone: color.warn() }
     }
@@ -917,8 +933,15 @@ async function pickOutput(app, reply) {
   if (check !== undefined) readDocument(app, "output", reply, check)
 }
 
-// The models a run can use, and then one model's variants. Nothing is chosen.
+// The models a run can use. Nothing is chosen here: picking one says its variants.
 async function showModels(app, moved) {
   const models = await readModels(app, moved)
-  if (models) await pickModel(app, "Factory models", models)
+  if (!models) return
+  const id = await choose(app, "Factory models · chosen when a run starts", modelOptions(models), { search: true })
+  const item = models.find((entry) => entry.id === id)
+  if (!item) return
+  const variants = await variantsFor(app, item)
+  if (moved()) return
+  const listed = variants.length ? `variants ${variants.map(visible).join(", ")}` : "no variants"
+  app.say(`${item.label || item.model}: ${listed}. n starts a run and chooses.`)
 }

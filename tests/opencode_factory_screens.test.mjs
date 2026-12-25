@@ -73,7 +73,7 @@ test("rule 1: only rows that stayed up, in order and uncovered, count", () => {
   empty = track(empty, at(1000))
   assert.equal(empty.high, 0)
   assert.equal(track(empty, at(1000 + DWELL_MS)).high, 20)
-  // A resize, and dropped transcript entries, start over.
+  // Another width, and dropped transcript entries, start over.
   assert.equal(track(readAll(), at(2000, { width: 60 })).high, 0)
   assert.equal(track(readAll(), at(2000, { epoch: 1 })).high, 0)
 })
@@ -90,13 +90,43 @@ test("rule 1: all of it means every row, and the last page", () => {
   assert.equal(track(seen, at(700, { top: 30, total: 60 })).doneAt, undefined)
 })
 
-test("rule 1: the renderer says whether anything is drawn over the rows", () => {
-  const box = { num: 1, x: 0, y: 0, width: 6, height: 3, getChildren: () => [{ num: 2, getChildren: () => [{ num: 3 }] }] }
-  const renderer = (top) => ({ hitTest: (x, y) => (x === 5 && y === 2 ? top : 1 + (x % 3)) })
-  assert.equal(covered(renderer(2), box), false)
-  assert.equal(covered(renderer(9), box), true) // one cell of a toast
-  assert.equal(covered({}, box), true) // unknown counts as covered
-  assert.equal(covered(renderer(2), undefined), true)
+// A renderer whose last frame shows `screen`, mouse or not.
+const drawn = (...screen) => ({
+  currentRenderBuffer: { getRealCharBytes: () => new TextEncoder().encode(screen.join("\n")) },
+})
+
+test("rule 1: a row counts only if the drawn frame shows it", () => {
+  const box = { x: 1, y: 1, width: 20, height: 3 }
+  const rows = ["+echo one", "  | 漢字 🎉 é"]
+  const clean = [" Title               ", " +echo one", "   | 漢字 🎉 é      ", "", " status"]
+  assert.equal(covered(drawn(...clean), box, rows), false)
+  const over = (line, text) => clean.map((shown, i) => (i === line ? text : shown))
+  assert.equal(covered(drawn(...over(1, " +echo on┃ toast")), box, rows), true) // over the text
+  assert.equal(covered(drawn(...over(1, " +echo one       ┃ toast")), box, rows), true) // beside it
+  assert.equal(covered(drawn(...over(2, "   | 漢字    é")), box, rows), true) // blanked out
+  assert.equal(covered(drawn(...over(3, "   popup")), box, rows), true) // below the last row
+  assert.equal(covered(drawn(...over(0, "toast")), box, rows), false) // outside the text
+  assert.equal(covered(drawn(), box, rows), true) // nothing drawn
+  assert.equal(covered({}, box, rows), true) // unknown counts as covered
+  assert.equal(covered(drawn(...clean), undefined, rows), true)
+  // A hit test is not asked: with the mouse off it finds nothing anywhere.
+  assert.equal(covered({ ...drawn(...clean), hitTest: () => 0 }, box, rows), false)
+})
+
+test("rule 1: a taller or shorter window keeps what was read, another width does not", () => {
+  const seen = readAll()
+  const shorter = track(seen, at(1000, { top: 30, height: 19 }))
+  assert.deepEqual([shorter.high, shorter.doneAt], [seen.high, seen.doneAt])
+  assert.equal(track(shorter, at(1001, { top: 30 })).high, seen.high)
+  let partly = track(undefined, at(0))
+  partly = track(partly, at(DWELL_MS))
+  assert.equal(partly.high, 20)
+  // Rows that a taller window adds must stay up before they count.
+  const taller = track(partly, at(500, { height: 30 }))
+  assert.equal(taller.high, 20)
+  assert.equal(track(taller, at(501, { height: 30 })).high, 20)
+  assert.equal(track(taller, at(500 + DWELL_MS, { height: 30 })).high, 30)
+  assert.equal(track(partly, at(500, { width: 79 })).high, 0)
 })
 
 test("rule 1: a scroll past the end after a resize is taken back", () => {
@@ -174,6 +204,8 @@ test("rule 3: several resources cannot pass for one, and the request's words are
   assert.match(questionText(run, { ...request, patterns: ["a *", "b *"] }),
     /would also allow:\n1 of 2:\n {2}\| a \*\n2 of 2:\n {2}\| b \*/)
   assert.match(questionTitle(run, { ...request, resources: ["a", "b"] }), /: a \(and 1 more\)$/)
+  // A one-line preview marks where lines end, so two commands do not read as one.
+  assert.match(questionTitle(run, { ...request, resources: ["echo one\nsleep 1"] }), /: echo one \u23ce sleep 1$/)
 })
 
 // ---- rule 4: written out --------------------------------------------------------
@@ -483,7 +515,7 @@ test("the screens are offered for an orchestrator that answers or may be started
   const context = {
     ui: { router: { register: fn, navigate: fn, current: fn }, dialog: { select: fn, set: fn, prompt: fn } },
     keymap: { layer: fn, mode: { current: fn } },
-    renderer: { hitTest: fn },
+    renderer: { currentRenderBuffer: { getRealCharBytes: fn } },
   }
   assert.ok(capable(context))
   for (const missing of [
@@ -596,7 +628,21 @@ test("with a channel the screens open, or the menu does", { skip: !hooked }, asy
   assert.deepEqual(outcome.written, [])
   assert.equal(outcome.value, undefined)
   assert.equal(shown.installed.name, name)
-  shown.installed.openMenu("ses_other") // what `m` on a screen does
+  // What `m` on a screen does: a run's ID makes the menu open on it.
+  for (const [run, frame] of [
+    [undefined, "ses_other"], ["F-0123456789abcdef", "ses_other:F-0123456789abcdef"],
+    ["F-123", "ses_other"], ["F-0123456789abcdef\x07", "ses_other"],
+  ]) {
+    const sent = []
+    const write = process.stdout.write
+    process.stdout.write = (text) => { sent.push(text); return true }
+    try {
+      shown.installed.openMenu("ses_other", run)
+    } finally {
+      process.stdout.write = write
+    }
+    assert.deepEqual(sent, [`\x1b]778;oc-box-factory:v1:open:${frame}\x07`])
+  }
   for (const stub of [
     { open: async () => false }, // no coordinator, an older one, or no answer
     { open: async () => { throw new Error("broken") } },

@@ -136,7 +136,19 @@ def window(config_path, opencode):
     registration, data = box.find_workspace()
     owner = SimpleNamespace(closing=False, factory_menu_ready=lambda: True)
     menu = factory_terminal.OwnerMenu(box, registration, data, owner)
-    gateway = factory_ui_gateway.Gateway(
+    unconfirmed = Path(os.environ["SMOKE_UNCONFIRMED"])
+
+    class Gateway(factory_ui_gateway.Gateway):
+        """While asked to, takes a start and never says what became of it."""
+
+        def answer(self, line):
+            if unconfirmed.exists() and b'"orch_start"' in line:
+                time.sleep(3)
+                reply = {"v": 1, "id": json.loads(line)["id"], "ok": False}
+                return (json.dumps({**reply, "error": "unverified"}) + "\n").encode()
+            return super().answer(line)
+
+    gateway = Gateway(
         real.WORKSPACE,
         state_root=box.state_root(),
         ready=owner.factory_menu_ready,
@@ -151,6 +163,8 @@ def window(config_path, opencode):
     )
 
     def open_menu(session, terminal, *, deadline, cancelled):
+        # open_menu without its owner checks: a run may follow the session.
+        run = session.partition(":")[2]
         show, ask, size, clear = factory_terminal._host_io(
             terminal, cancelled, deadline
         )
@@ -164,6 +178,7 @@ def window(config_path, opencode):
             pick_models=factory_terminal._pick_models,
             size=size,
             clear=clear,
+            first=run or None,
         )
 
     try:
@@ -182,9 +197,12 @@ def window(config_path, opencode):
 class Window(screens.Terminal):
     """The terminal of such a window."""
 
-    def __init__(self, config_path, *arguments):
+    def __init__(self, config_path, *arguments, **options):
         self.config_path = config_path
-        super().__init__(*arguments)
+        super().__init__(*arguments, **options)
+
+    def environment(self):
+        return {"SMOKE_UNCONFIRMED": str(self.root / "unconfirmed")}
 
     def command(self, opencode):
         return [
@@ -585,17 +603,18 @@ def full_run(it, reviewer):
 
     # The line menu is drawn over the screens by the host, unseen from there.
     it.press("m", settle=1)
-    it.wait("goals and agents", 30)
+    it.wait("Run: Greet from the screens", 30)
     term.capture("11-line-menu-over-the-screens")
-    it.check("m draws the host's line menu", term.menus() == 1)
+    it.check("m from a run opens the host's line menu on it", term.menus() == 0)
+    it.press("enter", settle=1.5)  # back to its list
+    it.wait("goals and agents")
     it.press("enter", settle=2)  # [Enter] Back
     it.wait("The line menu was opened")
     it.check("back on the screens, they count as covered", waiting())
     term.capture("11-behind-the-menu")
     it.press("a", settle=0.3)
     it.check("the first key back approves nothing", waiting())
-    it.press("home", settle=0.8)
-    it.to_last_row()
+    # Nothing is paged through again: what was read before the menu stays read.
     it.wait("a approve and start the agents")
     it.press("a", settle=1)
     it.wait("Plan approved.")
@@ -732,6 +751,23 @@ def stop_and_tidy(it, reviewer, applied):
     """A second goal started right away, stopped, discarded and removed; the
     applied one is cleared."""
     term = it.term
+    it.new_goal((WAIT, "Nothing else."), reviewer, start_right_away=True, first=False)
+    it.to_last_row()
+    it.wait_status("s start")
+    (term.root / "unconfirmed").touch()
+    it.press("s", settle=0.5)
+    it.wait("Sending…")
+    it.press("esc", settle=1)
+    it.wait("Not confirmed:")
+    (term.root / "unconfirmed").unlink()
+    it.press("n", settle=1)
+    it.wait("ctrl+s choose models")
+    it.check(
+        "an unconfirmed start empties the goal, though esc left while it was sent",
+        "Wait until the screens stop me." not in term.text(),
+    )
+    term.capture("24-goal-after-unconfirmed")
+    it.press("esc", settle=1)
     before = it.runs()
     it.new_goal((WAIT, "Nothing else."), reviewer, start_right_away=True, first=False)
     it.to_last_row()
@@ -905,6 +941,8 @@ def main(argv=None):
                 model_port,
                 secrets.token_hex(16),
                 args.captures,
+                # The larger size runs with the mouse off in cli.json.
+                mouse=size == screens.SIZES[0],
             )
             it = Screens(term, label, box)
             try:

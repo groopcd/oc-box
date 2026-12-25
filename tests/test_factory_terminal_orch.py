@@ -926,6 +926,46 @@ class OwnerRoutingTests(unittest.TestCase):
             self.assertEqual(replies, [])
             self.assertEqual(fake.calls, [])
 
+    def test_the_screens_signal_opens_their_run(self):
+        connection = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
+        owner = SimpleNamespace(ready=True, closing=False, connection=connection)
+        written, replies = [], ["", ""]  # back to the list, then out
+
+        class Terminal:
+            def write(self, text, *, deadline):
+                written.append(text)
+
+            def line(self, *, deadline, cancelled, prompt=None, echo=False, **_):
+                written.append(prompt)
+                return (replies.pop(0) + "\n").encode()
+
+        @contextmanager
+        def attach(*args, **kwargs):
+            yield SimpleNamespace(peer_pid=legacy.os.getpid(), connection=connection)
+
+        with (
+            self.fake("mockup") as fake,
+            patch.object(legacy.workspace_service, "_attach_control", attach),
+            patch.object(legacy.factory_mcp, "_native_source", return_value=None),
+            patch.object(legacy.factory_mcp, "_native_root", return_value=True) as root,
+        ):
+            legacy.open_menu(
+                self.box,
+                Path("workspace.json"),
+                {"id": WORKSPACE},
+                owner,
+                f"ses_native_root:{fake.run_ids[0]}",
+                Terminal(),
+                deadline=legacy.monotonic() + 30,
+                cancelled=lambda: False,
+            )
+            text = "".join(written)
+            # The run's screen comes first, the list only once it is left.
+            self.assertLess(text.index("\nRun: "), text.index("goals and agents"))
+            self.assertEqual(root.call_args.args[-1], "ses_native_root")
+            self.assertEqual(replies, [])
+            self.assertEqual(fake.calls, [])
+
     def test_an_earlier_windows_coordinator_is_reached_and_not_the_workflows(self):
         connection = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
         owner = SimpleNamespace(ready=True, closing=False, connection=connection)

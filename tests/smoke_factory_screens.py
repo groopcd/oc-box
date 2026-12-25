@@ -251,7 +251,9 @@ UNHANDLED = re.compile(
     rb"\x1b\[[<=>][0-9;:]*[ -/]*[@-~]|\x1b\[\?[0-9;]*\$p|\x1b[P_^][^\x1b]*\x1b\\|"
     rb"\x1b\[\?u|\x1b\[[0-9;]* q|\x1b\][0-9]+;[^\x07\x1b]*(?:\x07|\x1b\\)"
 )
-FRAME = re.compile(rb"\x1b\]778;oc-box-factory:v1:open:(ses[A-Za-z0-9_-]+)\x07")
+FRAME = re.compile(
+    rb"\x1b\]778;oc-box-factory:v1:open:(ses[A-Za-z0-9_-]+(?::F-[0-9a-f]{16})?)\x07"
+)
 KEYS = {
     "enter": b"\r",
     "esc": b"\x1b",
@@ -277,7 +279,9 @@ NAMED = {
 class Terminal:
     """OpenCode in a pseudo-terminal, with a private HOME and ``--standalone``."""
 
-    def __init__(self, opencode, project, size, model_port, channel, captures):
+    def __init__(
+        self, opencode, project, size, model_port, channel, captures, mouse=True
+    ):
         self.columns, self.rows = size
         self.captures, self.raw = captures, b""
         self.screen = pyte.Screen(*size)
@@ -286,7 +290,8 @@ class Terminal:
         for name in ("home", "config/opencode", "data", "state", "cache"):
             (self.root / name).mkdir(parents=True)
         config = self.root / "config/opencode"
-        (config / "cli.json").write_text(json.dumps({"animations": False}))
+        settings = {"animations": False, **({} if mouse else {"mouse": False})}
+        (config / "cli.json").write_text(json.dumps(settings))
         package = config / "plugins/oc-box-ui-state"
         package.mkdir(parents=True)
         for name, content in ui_state.package_sources(ROOT / "src/oc_box").items():
@@ -315,6 +320,7 @@ class Terminal:
             "OC_BOX_CONTAINER": "1",
             "OC_BOX_FACTORY_TUI": "1",
             **({"OC_BOX_FACTORY_UI": channel} if channel else {}),
+            **self.environment(),
             **{
                 f"XDG_{n.upper()}_HOME": str(self.root / n)
                 for n in ("config", "data", "state", "cache")
@@ -340,6 +346,9 @@ class Terminal:
 
     def command(self, opencode):
         return [opencode, "--standalone"]
+
+    def environment(self):
+        return {}
 
     def quiet_pressure(self, addon):
         """No resource warning from this machine's load in the middle of a check."""
@@ -510,8 +519,14 @@ def read_ready(term, size):
         "3 flagged" in term.text() or "2 flagged" in term.text(),
         term.text(),
     )
+    run_id = re.search(r"F-[0-9a-f]{16}", term.text())[0]
     # The menu is asked for 100 ms after the page is, before its rows counted.
     term.press("p", "m", settle=1.5)
+    check(
+        f"{size}: m from a run names it to the host",
+        term.frames()[-1].endswith(f":{run_id}"),
+        term.frames(),
+    )
     term.wait("Plan ·")
     check(
         f"{size}: a page seen only as the line menu came up is not read",
@@ -571,18 +586,22 @@ def read_ready(term, size):
     )
     term.press("home", settle=1)
     first = seen(term)
-    term.press("end", settle=1.5)
+    term.press("end", settle=3)
     term.capture("07-diff-jumped-to-end")
     jumped = seen(term)
+    footer = re.search(r"rows \d+–(\d+) of (\d+) ·", term.text())
     check(
-        f"{size}: jumping to the end reads nothing in between",
-        jumped and jumped[0] == first[0] and jumped[1] >= first[1],
-        (first, jumped, term.text()),
+        f"{size}: one End reaches the end of a text that was still arriving",
+        footer
+        and footer[1] == footer[2]
+        and int(footer[2]) > 1000
+        and "self.assertFalse(check(" in term.text(),
+        term.text(),
     )
     check(
-        f"{size}: the next page was loaded as its place came near",
-        jumped and jumped[1] > 1000,
-        jumped,
+        f"{size}: jumping to the end reads nothing in between",
+        jumped and jumped[0] == first[0],
+        (first, jumped, term.text()),
     )
     term.press("home", settle=1)
     shown = []
@@ -736,11 +755,14 @@ def walk(term, size, box, runs):
     term.press("o", settle=1.5)
     term.wait("Factory models", 90)
     term.capture("20-models")
-    term.press("enter", settle=1.5)
-    term.wait("Variant of")
+    term.press("enter", settle=2)
     term.capture("21-variants")
-    term.press("esc", settle=1)
-    term.wait("agent slots")
+    check(
+        f"{size}: picking a model says its variants and changes nothing",
+        "variants low, medium, high. n starts a run" in term.text()
+        and "Variant of" not in term.text(),
+        term.text(),
+    )
     check(
         f"{size}: reading sent nothing to the host menu",
         len(term.frames()) == 1,  # the one m above
@@ -772,6 +794,40 @@ def offline(make, channel):
             "no coordinator: the screens open and start nothing",
             not term.frames() and "n new goal (starts Factory)" in term.text(),
             (term.frames(), term.text()),
+        )
+    finally:
+        term.close()
+
+
+def mouse_off(make, channel):
+    """With the mouse off in cli.json rows still count, and a toast still blocks."""
+    term = make((80, 24), channel, mouse=False)
+    try:
+        term.start_session()
+        term.factory()
+        term.wait("agent slots")
+        open_run(term, TITLES[READY])
+        term.press("r", settle=1.5)
+        term.wait("Results ·")
+        page_through(term)
+        term.capture("24-mouse-off-read")
+        check(
+            "mouse off: a text read to the end counts",
+            "All of it has been on screen." in term.text(),
+            term.text(),
+        )
+        term.press("esc", settle=0.5)
+        term.press("d", settle=2)
+        term.wait("rows seen")
+        first = seen(term)
+        (term.root / "notice").touch()
+        term.wait("From another add-on.", 10)
+        term.press("pagedown", settle=0.8)
+        term.capture("25-mouse-off-under-a-toast")
+        check(
+            "mouse off: rows under a toast are not counted",
+            "something covers the text" in term.text() and seen(term)[0] == first[0],
+            (first, term.text()),
         )
     finally:
         term.close()
@@ -891,9 +947,15 @@ def main(argv=None):
     ]
     factory_orch_host.WorkspaceHost = lambda box, path, data: real.Host(config)
 
-    def make(size, channel):
+    def make(size, channel, **options):
         return Terminal(
-            args.opencode, project, size, model_port, channel, args.captures
+            args.opencode,
+            project,
+            size,
+            model_port,
+            channel,
+            args.captures,
+            **options,
         )
 
     relay, runs = None, {}
@@ -915,6 +977,7 @@ def main(argv=None):
         falls_back("no relay", make, secrets.token_hex(16))
         offline(make, name)
         runs = make_runs(box, reviewer)
+        mouse_off(make, name)
         for size in SIZES:
             label = "x".join(map(str, size))
             term = make(size, name)
