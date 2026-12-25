@@ -971,6 +971,13 @@ and apply `--cpus`, `--memory`, and `--pids-limit` overrides. It refuses explici
 limit changes if an owned container already exists, even when stopped; use
 `reset` for that case.
 
+Session data read from a container is held in host memory and limited: at most
+512 MiB per session export, less on hosts short of free memory, and 16 MiB per
+session listing. When a container returns more, oc-box stops the command,
+copies nothing from that reply and stops the sync with a fixed message. Sessions
+not yet reached are left for a later sync, and the conversations stay in the
+workspace.
+
 Ordinary manual `sync` retains runtime preparation and native service startup,
 including configured integrations and native scheduling behavior. It is not the
 isolated, non-executing post-stop reader used by automatic timeout recovery.

@@ -9,6 +9,7 @@ from contextvars import ContextVar
 import csv
 import errno
 import fcntl
+import functools
 import glob
 import gzip
 import hashlib
@@ -1519,6 +1520,37 @@ def _run_npm_with_details(invoke, command, options, stage, step, *, live):
     return result
 
 
+_OVERSIZED_OUTPUT = (
+    "Session data from the container exceeds oc-box's size limit; "
+    "it was not copied to the host."
+)
+_LIMITED_ERROR_BYTES = 4 * 1024 * 1024
+
+
+def _capture_limited(invoke, command, limit, *, input="", **options):
+    """Capture a container's output, stopping the command once it passes limit."""
+    if invoke is subprocess.run:
+        invoke = functools.partial(
+            history_recovery.run_admitted, gate=contextlib.nullcontext
+        )
+    try:
+        result = invoke(
+            command,
+            input=input.encode("utf-8"),
+            output_limits=(limit, _LIMITED_ERROR_BYTES),
+            **options,
+        )
+    except history_recovery.RecoveryError as exc:
+        if exc.reason == "output-limit":
+            raise BoxError(_OVERSIZED_OUTPUT) from None
+        if exc.reason == "deadline" and "action_deadline" not in options:
+            raise subprocess.TimeoutExpired(command, options["timeout"]) from None
+        raise
+    result.stdout = result.stdout.decode("utf-8")
+    result.stderr = result.stderr.decode("utf-8", errors="replace")
+    return result
+
+
 def run(
     argv,
     *,
@@ -1528,6 +1560,7 @@ def run(
     preparation=None,
     detail_step=None,
     action_deadline=None,
+    output_limit=None,
     **kwargs,
 ):
     remaining = history_recovery.remaining()
@@ -1636,7 +1669,9 @@ def run(
                 kwargs["input"] = stdin_prefix.decode("utf-8") + (existing_input or "")
             else:
                 kwargs["input"] = bytes(stdin_prefix) + (existing_input or b"")
-        if capture:
+        if capture and output_limit is not None:
+            result = _capture_limited(invoke, command, output_limit, **kwargs)
+        elif capture:
             # `podman exec -i` reads its stdin, so a captured call given no
             # input would take what the user is typing into the window.
             if (
@@ -5365,6 +5400,7 @@ def run_v2_history(data, action, **settings):
             check=False,
             private=True,
             timeout=180,
+            output_limit=opencode_v2_io.history_worker_payload_limit(action),
         )
     except BoxError as error:
         if source_is_live and isinstance(error.__cause__, subprocess.TimeoutExpired):
@@ -5412,6 +5448,7 @@ def list_container_sessions(data):
         ),
         capture=True,
         timeout=60,
+        output_limit=opencode_v2_io.history_worker_payload_limit("sessions"),
     )
     return json.loads(result.stdout or "[]")
 
@@ -5862,6 +5899,7 @@ with tempfile.TemporaryFile() as output:
         ),
         capture=True,
         timeout=60,
+        output_limit=opencode_v2_io.history_worker_payload_limit("export"),
     )
     return json.loads(result.stdout)
 

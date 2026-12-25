@@ -297,6 +297,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
   native imports; CLI conflict success is not proof of synchronization.
+- **Container output is bounded:** every session export or listing read from a
+  container is captured with the history worker's payload limits
+  (`run(..., output_limit=...)`) and refused past them with a fixed message.
+  Never capture it through an unbounded file or `memfd`.
 - **No in-container background service (V2):** only `serve --service` resumes
   claimed sessions, and it cannot see that another server on the same database
   is still running them. The copied config sets `disabled: true` in

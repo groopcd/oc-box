@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -370,6 +371,58 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertEqual(sorted(names), sorted(listed))
                     for name, value in expected.items():
                         self.assertEqual(call.kwargs["env"][name], value)
+
+    def test_session_data_from_the_container_is_captured_up_to_a_limit(self):
+        # A container can answer with output that never ends.
+        flood = [
+            sys.executable,
+            "-c",
+            "import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)",
+        ]
+        v2 = {**self.data, "opencode_version": "2.5.1"}
+        routes = {
+            "v2 export": lambda: box.run_v2_history(v2, "export", session="ses_one"),
+            "v2 listing": lambda: box.list_container_sessions(v2),
+            "v1 export": lambda: box.export_container_session(self.data, "ses_one"),
+            "v1 listing": lambda: box.list_container_sessions(self.data),
+        }
+        for name, route in routes.items():
+            with (
+                self.subTest(route=name),
+                patch.object(box, "exec_command", return_value=flood),
+                patch.object(
+                    box.opencode_v2_io,
+                    "history_worker_payload_limit",
+                    return_value=1024 * 1024,
+                ),
+                self.assertRaisesRegex(box.BoxError, "exceeds oc-box's size limit"),
+            ):
+                route()
+
+    def test_limited_capture_keeps_ordinary_results_and_timeouts(self):
+        program = (
+            "import sys; sys.stdout.write(sys.stdin.read() + 'out');"
+            " sys.stderr.write('err'); sys.exit(3)"
+        )
+        result = box.run(
+            [sys.executable, "-c", program],
+            input="in-",
+            capture=True,
+            check=False,
+            timeout=30,
+            output_limit=6,
+        )
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr), (3, "in-out", "err")
+        )
+        with self.assertRaises(box.BoxError) as raised:
+            box.run(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                capture=True,
+                timeout=0.2,
+                output_limit=6,
+            )
+        self.assertIsInstance(raised.exception.__cause__, subprocess.TimeoutExpired)
 
     def test_unreadable_project_is_reported_before_opencode_starts(self):
         self.data["ready"] = True
