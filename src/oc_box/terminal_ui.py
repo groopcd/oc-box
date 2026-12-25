@@ -123,6 +123,11 @@ class _HostModes:
         self._hidden_cursor = self._no_wrap = self._kitty_keys = False
         self._newline = False
         self._modify_keys = b""
+        self._alternate = None
+        self._other = set()  # application cursor keys and synchronized update
+        # Each screen has its own kitty keyboard stack: main, then alternate.
+        self._kitty_depth = [0, 0]
+        self._kitty_flags = [False, False]
 
     def feed(self, content):
         data = self._tail + content
@@ -142,6 +147,12 @@ class _HostModes:
                     self._hidden_cursor = not enabled
                 elif mode == 7:
                     self._no_wrap = not enabled
+                elif mode in (47, 1047, 1049):
+                    if not enabled:
+                        self._kitty_depth[1], self._kitty_flags[1] = 0, False
+                    self._alternate = mode if enabled else None
+                elif mode in (1, 2026):
+                    (self._other.add if enabled else self._other.discard)(mode)
                 elif mode in _REPORTING_MODES:
                     # Mouse modes replace each other, so keep the latest last.
                     self._reporting.pop(mode, None)
@@ -149,8 +160,18 @@ class _HostModes:
                         self._reporting[mode] = None
         elif not prefix and final in (b"h", b"l") and b"20" in parameters.split(b";"):
             self._newline = final == b"h"
-        elif prefix in (b">", b"=") and final == b"u":
-            self._kitty_keys = True
+        elif prefix in (b">", b"=", b"<") and final == b"u":
+            screen = self._alternate is not None
+            if prefix == b"<":
+                count = int(parameters) if parameters.isdigit() else 1
+                self._kitty_depth[screen] = max(0, self._kitty_depth[screen] - count)
+            else:
+                self._kitty_keys = True
+                if prefix == b">":
+                    self._kitty_depth[screen] += 1
+                else:
+                    flags = parameters.partition(b";")[0]
+                    self._kitty_flags[screen] = flags not in (b"", b"0")
         elif prefix == b">" and final == b"m":
             resource, _, value = parameters.partition(b";")
             if resource == b"4":
@@ -171,6 +192,40 @@ class _HostModes:
             b"\x1b[?2026l\x1b[20l\x1b[0m\x1b[?69l\x1b[?6l\x1b[r\x1b[4l\x1b(B\x0f"
             b"\x1b[?7h\x1b[?25h\x1b[2J\x1b[H"
         )
+
+    def _keyboard_off(self, screen):
+        depth = self._kitty_depth[screen]
+        if depth:
+            return b"\x1b[<%du" % depth
+        return b"\x1b[=0u" if self._kitty_flags[screen] else b""
+
+    def restore(self):
+        """Return bytes undoing what an app left on, as when it was killed.
+
+        Nothing is written after an app that switched its own modes off: leaving
+        an alternate screen or keyboard stack it never entered would disturb
+        the user's terminal.
+        """
+        alternate = self._alternate
+        output = "".join(f"\x1b[?{mode}l" for mode in self._reporting).encode()
+        output += "".join(f"\x1b[?{mode}l" for mode in sorted(self._other)).encode()
+        if 1 in self._other:
+            output += b"\x1b>"
+        if self._modify_keys:
+            output += b"\x1b[>4;0m"
+        if self._no_wrap:
+            output += b"\x1b[?7h"
+        if self._newline:
+            output += b"\x1b[20l"
+        if alternate is not None:
+            # Cursor shape and scroll region, then the screen and its keyboard.
+            output += self._keyboard_off(1) + b"\x1b[0 q\x1b[r"
+            output += f"\x1b[?{alternate}l".encode()
+        output += self._keyboard_off(0)
+        if self._hidden_cursor:
+            output += b"\x1b[?25h"
+        # CAN ends a sequence cut off by the app's death.
+        return b"\x18\x1b[0m" + output if output else b""
 
     def resume(self):
         output = b"\x1b[0m\x1b[2J\x1b[H"
@@ -765,7 +820,7 @@ def run_tui(
     factory = factory_requests is not None and factory_terminal_available(
         input_fd, output_fd
     )
-    host_modes = _HostModes() if factory else None
+    host_modes = _HostModes() if interactive else None
     user_input = _UserInput() if factory else None
     relay_errors = ()
     if preview_relay is not None:
@@ -922,9 +977,10 @@ def run_tui(
             if (loading or factory) and detector.feed(output):
                 loading = False
             if output:
-                if host_modes is not None:
+                if factory:
                     # Some terminals answer ENQ with text that looks typed.
                     output = output.replace(b"\x05", b"")
+                if host_modes is not None:
                     host_modes.feed(output)
                 write_all(output_fd, output)
 
@@ -1079,6 +1135,12 @@ def run_tui(
         if file_drops is not None:
             try:
                 write_all(output_fd, file_drops.stop())
+            except OSError:
+                pass
+        if host_modes is not None:
+            # A stopped or killed app cannot switch its own modes off.
+            try:
+                write_all(output_fd, host_modes.restore())
             except OSError:
                 pass
         if preview_framing_failed:

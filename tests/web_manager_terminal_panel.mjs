@@ -565,10 +565,13 @@ test("only focused trusted keyboard or IME input can send one bounded copied fra
   assert.deepEqual(f.calls[1].args, [Uint8Array.of(3, 10, 0x61)]);
   assert.notEqual(f.calls[1].args[0], bytes);
   f.key(bytes);
-  assert.match(f.notices()[1], /No new update was queued/);
+  assert.equal(f.calls.length, 2); // Held behind the pending frame, not refused.
+  assert.equal(f.notices()[1], "");
+  await f.respond(true);
+  assert.deepEqual(f.calls[2].args, [Uint8Array.of(7, 7, 7)]);
   await f.respond(true);
   entry.submit(event, bytes);
-  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls.length, 3);
   const max = new Uint8Array(64 * 1024).fill(0x61);
   f.key(max, { type: "beforeinput", inputType: "insertCompositionText" });
   assert.equal(f.calls.at(-1).args[0].byteLength, max.byteLength);
@@ -577,7 +580,7 @@ test("only focused trusted keyboard or IME input can send one bounded copied fra
   assert.equal(screen.textContent, "");
   assert.ok(f.calls[0].options.signal.aborted);
   f.key(bytes);
-  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls.length, 4);
   assert.equal(f.find("button", detach).disabled, false);
 });
 
