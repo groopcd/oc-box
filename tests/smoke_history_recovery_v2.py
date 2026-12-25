@@ -487,9 +487,10 @@ def expect_schedule_refusal(callback):
     try:
         callback()
     except box.BoxError as error:
+        category = getattr(error, "history_reader_category", None)
         require(
             str(error) == "History reader refused (schedule-present).",
-            "Schedule guard returned a different fixed refusal.",
+            f"Schedule guard returned a different fixed refusal ({category}).",
         )
         return
     raise FixtureFailure("History reader accepted durable scheduler state.")
