@@ -5968,10 +5968,27 @@ workspace IDs; changing it does not migrate old resources automatically.
 
 ‘XDG_CONFIG_HOME’, ‘XDG_DATA_HOME’, ‘XDG_STATE_HOME’, ‘XDG_CACHE_HOME’
 and ‘XDG_RUNTIME_DIR’ are used only when they name an absolute folder
-outside your projects, including the current folder's.  Otherwise
-‘oc-box’, the installer and the programs they run use the default
-folders, and ‘oc-box’ names the ignored settings on a terminal.  Such
-entries are also left out of ‘XDG_CONFIG_DIRS’ and ‘XDG_DATA_DIRS’.
+outside your projects, and so are ‘CONTAINERS_CONF’,
+‘CONTAINERS_CONF_OVERRIDE’, ‘CONTAINERS_REGISTRIES_CONF’,
+‘CONTAINERS_STORAGE_CONF’, ‘CONTAINERS_STORAGE_CONF_OVERRIDE’ and
+‘REGISTRY_AUTH_FILE’.  A project here is a registered one, one named
+with ‘--project’, or a folder holding ‘.oc-box-id’ or ‘.git’.  Otherwise
+‘oc-box’, the installer and the programs they run use their defaults,
+and ‘oc-box’ names the ignored settings on a terminal.  Such entries are
+also left out of ‘XDG_CONFIG_DIRS’, ‘XDG_DATA_DIRS’ and
+‘LD_LIBRARY_PATH’.  A relative or empty ‘HOME’ is replaced by your
+account's home folder.  ‘oc-box’ refuses to run with a relative or
+in-project ‘OC_BOX_STATE_HOME’, or when the Podman configuration under
+‘~/.config/containers’ is inside a project.
+
+If workspaces seem to be missing, an earlier release may have kept their
+records in a folder that is no longer used:
+‘$XDG_STATE_HOME/oc-box/workspaces’ with ‘XDG_STATE_HOME’ inside a
+project, or ‘workspaces’ in the folder you ran ‘oc-box’ from with an
+empty ‘OC_BOX_STATE_HOME’.  Such a folder was writable from a container,
+so look at each ‘workspace.json’ (project path, ‘podman_args’, devices)
+before you move its directory to ‘~/.local/state/oc-box/workspaces/’, or
+remove it and create the workspace again.
 
 ‘XDG_CONFIG_HOME’ selects the source global OpenCode/oc-box
 configuration; default ‘~/.config’.  ‘XDG_DATA_HOME’ selects the normal
@@ -6009,6 +6026,20 @@ localhost URLs are mapped to the host-service name.  The default
 ‘TERM’ defaults to ‘xterm-256color’.  Host PATH, shell startup scripts,
 proxy variables, engine sockets, and SSH agents are not forwarded by
 default.
+
+**Proxies.** Containers are created with ‘--http-proxy=false’, so Podman
+does not copy your proxy variables into them.  If the container needs
+your proxy, list the names in ‘pass_env’, for example ‘["HTTPS_PROXY",
+"http_proxy", "NO_PROXY"]’.  The lowercase proxy names are accepted as
+well, because ‘apt’ and ‘curl’ read ‘http_proxy’ only in lowercase.
+Listed proxies also reach the package downloads made while a new
+container is set up.  ‘pass_env’ is ignored with a global vault,
+‘selected’ or ‘none’ credentials, and vault entries and ‘--env’ cannot
+name proxy variables.  In those cases ‘--podman-arg=--http-proxy’
+restores Podman's own forwarding: every host proxy variable, including
+any password in it, is stored in the container configuration.  A
+container created by an earlier release keeps the proxy variables it
+received until it is recreated.
 
 Separate password creation minimums can be saved in the same JSON
 object:
@@ -6965,13 +6996,13 @@ Node: Sessions and recovery311799
 Node: Devices and host permissions318485
 Node: Resource reports320842
 Node: Configuration and environment323182
-Node: Files339520
-Node: Exit status350430
-Node: Examples351838
-Node: Troubleshooting354006
-Node: Installation and manuals366673
-Node: Authors and license377257
-Node: See also377864
+Node: Files341521
+Node: Exit status352431
+Node: Examples353839
+Node: Troubleshooting356007
+Node: Installation and manuals368674
+Node: Authors and license379258
+Node: See also379865
 
 End Tag Table
 

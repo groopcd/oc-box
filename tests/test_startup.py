@@ -573,6 +573,7 @@ class StartupOutputTests(unittest.TestCase):
                     "project": str(root),
                     "container": "box-example",
                     "distro": "alpine",
+                    "home": "/home/example",
                 }
                 path = root / "workspace.json"
                 info = {
