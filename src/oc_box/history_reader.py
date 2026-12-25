@@ -2398,6 +2398,25 @@ def copy_history_source(home, root, deadline):
             raise Refusal("deadline")
 
     try:
+        # An earlier refusal can choose this route before the store's files were
+        # ever checked, so apply the same rules to them here.
+        for folder, category in (
+            (source, "database-unsafe"),
+            (source / "blobs", "blob-state"),
+        ):
+            with _native_directory(folder, deadline, category):
+                pass
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            with contextlib.suppress(FileNotFoundError):
+                info = database.with_name(database.name + suffix).lstat()
+                if (
+                    suffix == "-journal"
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or info.st_nlink != 1
+                    or info.st_mode & 0o022
+                ):
+                    raise Refusal("database-unsafe")
         # A killed helper can leave an earlier copy. The workspace lock means
         # none is in use.
         for stale in Path(root).parent.glob("oc-box-history-*/copy"):
