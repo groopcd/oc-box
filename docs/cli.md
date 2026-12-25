@@ -723,7 +723,7 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--live-history-sync` | `on`: run paced background history sync during owning V2 launches |
 | `--live-history-sync-sidebar` | `on`: show live history sync status in the right sidebar when live sync is enabled |
 | `--features-sidebar` | `on`: show active oc-box features in the right sidebar on native V2 TUI clients |
-| `--factory` | `on`: offer the `/factory` menu on launches that start the workspace |
+| `--factory` | `on`: offer `/factory` on launches that start the workspace |
 | `--startup-logo ascii\|graphics` | `graphics`: cube PNG where supported; otherwise `[/]` |
 
 The symlink preference can be saved independently, even while clipboard
@@ -2048,7 +2048,7 @@ The syntax is `oc-box factory ACTION`. Each action accepts `--project PATH` or
 current directory. Run the commands in a host terminal, not inside the
 workspace. You can follow and steer orchestrator runs from these commands, the
 Factory tab in Studio, the Factory tab in the dashboard (`oc-box tui`) and the
-`/factory` terminal menu.
+`/factory` screens inside OpenCode.
 
 ### factory — requirements
 
@@ -2102,10 +2102,10 @@ a terminal, finish it with Ctrl-D. The text of `message` (2000 bytes) and of
 `answer --reply` (1000 bytes) is read the same way.
 
 In Studio, open the Factory tab, describe the goal, choose a model and press
-**Start agents**. In the dashboard, open Factory (key `8`) and press `n`. For the
-`/factory` menu, use the OpenCode 2.x terminal of the `oc-box start` that started
-the workspace (see `--factory`); the menu asks
-you to type a one-time code before anything starts.
+**Start agents**. In the dashboard, open Factory (key `8`) and press `n`. In the
+OpenCode 2.x terminal of the `oc-box start` that started the workspace, use
+`/factory` (see `--factory`) and press `n`: write the goal, choose a model for
+each role, then read the last screen and press `s`.
 
 A workspace keeps at most four unfinished runs, including runs whose changes wait
 to be applied, and at most 12 runs in total; a finished run is dropped to make
@@ -2144,7 +2144,7 @@ characters, such as zero-width or direction override characters, offers only
 do not fit, it offers `once` and `deny`. Four questions are shown at once; others
 wait their turn.
 
-In Studio, the dashboard and the `/factory` menu you allow, approve and apply
+In Studio, the dashboard and the `/factory` screens you allow, approve and apply
 what has been shown to you. Allowing and approving a plan need the whole request
 or plan to have been on screen. Applying needs the flagged files and reviewers'
 objections on screen, and in the dashboard the whole results window. Buttons in
@@ -2153,7 +2153,9 @@ change, so a repeated key or a double click cannot act on unread text.
 
 These prompts are not a security boundary: an agent with a shell could change its
 own permission rules. The sandbox is the boundary, and neither `auto` nor
-`start` widens it.
+`start` widens it. Plan approvals and answers given in the `/factory` screens can
+also be forged by other programs in the workspace; see
+`factory — the /factory screens`.
 
 ### factory — websites and notes
 
@@ -2226,32 +2228,48 @@ while an agent works, not while it waits for your answer: 15 minutes for the
 planner and each reviewer, 45 for a builder or the resolver, and 15 for each
 installation or check command.
 
-### factory — the `/factory` menu
+### factory — the `/factory` screens
 
-The run list and a run's screen keep themselves current: about every two seconds,
-while nothing is typed, they are read again and drawn anew if something changed.
-A screen that asks for a code, a `yes` or an answer is never redrawn.
+`/factory`, or **Open Factory** in the command palette, shows Factory as screens
+of the running OpenCode terminal. `esc` goes back.
 
-The menu closes after ten minutes without input; its own redraws are not input.
-When it ends that way, or because the workspace or OpenCode is stopping, it
-cannot read what you typed or it fails, it says why and stays: what you type is
-discarded, and an Enter on an empty line after a short pause returns you to
-OpenCode. While the workspace is stopping it waits at most 15 seconds.
+| Screen | Keys |
+| --- | --- |
+| Runs, grouped by what they need | arrows and `enter` open a run; `n` new goal; `o` models; `c` clear finished runs; `s` start Factory when it is not running |
+| New goal, several lines of text | `ctrl+s`, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions |
+| One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `s` stop an agent or the run; `y` apply; `x` discard; `X` remove |
+| A question | `o` allow once, `R` allow for this run, `d` deny, with an optional reply |
 
-A new goal asks for a model in two steps: the model, listed once, and then its
-variant if it has any, where Enter takes the model's default. Type a number, text
-to search for, or a full `provider/model#variant`. More than 20 models, or more
-than fit the terminal, are shown in pages: turn them with PageDown and PageUp, or
-type `n` and `p` if your terminal keeps those keys for scrolling. The review and
-implementation workflows choose models the same way.
+A plan or a question is approved or allowed only after all of it has been on
+screen, a second after the last row. Jumping to the end does not count, nor do
+rows under a dialog or a toast. Stop, discard and remove use a list that starts
+on keeping what there is. A finished run that keeps no results is only removed.
 
-`[x] Discard` removes what a ready, failed or stopped run keeps, after you type a
-`DISCARD` code. While an apply can still be recovered it is offered only once you
-have recovered it.
+**Apply** is confirmed on your computer, not inside the workspace: `y` pauses
+OpenCode, and the host's own screen shows the results, the changes to flagged
+files and the reviewers' objections, then asks for a random code. Nothing is
+applied without it. That screen appears only shortly after a key or click in that
+terminal, not for 30 seconds after you leave it without applying, and not at all
+in that window after three times. It closes after ten minutes without input, or
+when the workspace or OpenCode is stopping, and then says why and waits for an
+Enter on an empty line, discarding what is typed meanwhile. After a Factory
+restart the reviewers' notes and check output are gone; it says so and offers the
+whole diff there.
 
-`[r] Remove` takes a finished run off the list after you type a `DELETE` code.
-`[c] Clear finished runs`, on the run list, does that for all of them after a
-`CLEAR` code, like `clear-finished`.
+An apply that did not finish is recovered on your computer. The run's screen
+shows the command, `oc-box factory recover RUN_ID`, to run in the project folder.
+
+Any program in the workspace, outside the agents' sandboxes, can use what these
+screens use: read runs, start them, **approve plans and answer permission and
+network questions**, message, stop, discard and remove. It can also draw a
+look-alike over your terminal. It cannot confirm an apply. Set
+`OC_BOX_FACTORY_CHANNEL=0` before `oc-box start` to turn this channel off; then
+`/factory` says that its screens are off, and you use the dashboard or the host
+commands.
+
+`/factory` also says so, and what to use instead, when the installed OpenCode
+cannot show the screens, when Factory cannot be reached, or when the running
+Factory is from an older release.
 
 ### factory — checks, reviews and apply
 
@@ -2357,12 +2375,9 @@ starting, `reset` or `backup`. It exits:
 So read the plan, findings and check output you care about before you quit
 OpenCode. The changes are kept, but those details end with the coordinator.
 
-If it ends while the `/factory` menu waits for you to read or type, as one from
-before an upgrade can, what you choose next starts a new one. A new goal you
-confirm starts there. A clear, remove or discard is sent only if every run it
-names still shows the state and result you saw, so one whose results were on
-screen may need a second try. No other change to a run is sent. When nothing is
-sent, the menu says that Factory restarted; check the run and try again.
+If it ends while the apply confirmation waits for you to read or type, as one
+from before an upgrade can, nothing is sent: the confirmation says that Factory
+restarted. Check the run and try again.
 
 If the window closed without a normal quit, a coordinator that still holds runs
 serves only the orchestrator. In a new window the review and implementation
@@ -2386,8 +2401,8 @@ the result says so. Runs that were working are marked interrupted, and nothing
 resumes by itself.
 
 The screens list saved runs while Factory is stopped, and start it only when you
-ask: `g` or a new goal in the dashboard, a new goal, saved run or review workflow
-in the `/factory` menu, or **Start Factory** in Studio.
+ask: `g` or a new goal in the dashboard, `n` or `s` on the `/factory` screens, or
+**Start Factory** in Studio.
 
 ### factory — models, sign-ins and spending
 
@@ -2495,7 +2510,11 @@ oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD \
 oc-box factory status --workspace WORKSPACE_ID --json
 ```
 
-The Factory tabs and terminal menu load the enabled chat models from the active
+`/factory` does not show these workflows. Use the Factory tabs or the host
+commands. They need a running coordinator, from `oc-box factory serve` or from
+`s` on the `/factory` screen while Factory is not running.
+
+The Factory tabs load the enabled chat models from the active
 workspace. Pick one default model for the run, with optional overrides per role.
 At the host CLI, `--model` sets the default for all roles; `--coder` and
 `--reviewer` can override it for one run. A model may include `#variant`. If you
@@ -2634,18 +2653,6 @@ printf '%s\n' 'FROM docker.io/library/debian:stable-slim' \
   > factory-image/Containerfile
 podman build -t localhost/factory-python-tests:local factory-image
 ```
-
-In an ordinary conversation in the OpenCode 2.x terminal of the `oc-box start`
-that started the workspace, use `/factory` or **Open Factory** in the command
-palette (see `--factory`). The host menu first lists orchestrator runs; choose the review
-and implementation workflows from there to list, inspect or cancel their runs,
-pause or resume the queue, and start a review or a Python implementation after
-you confirm its inputs. Choose a run by its list number or ID. The menu closes
-after ten minutes without input. If the menu had to start a coordinator, its window asks it to
-exit when OpenCode exits: unfinished reviews and implementations are then
-interrupted and unapproved patches are discarded. See
-`factory — closing, quitting and stopping` for a coordinator that stays for
-orchestrator runs.
 
 For model-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP
 bridge from the host. A bridge without commits is read-only. Passing both full
@@ -5422,42 +5429,29 @@ oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 
 ### --factory
 
-Offer the Factory menu in the OpenCode terminal: use `/factory` or **Open
-Factory** in its command palette. It is **on by default** for every launch that
-can offer it: an owning, foreground `oc-box start` with a stable OpenCode 2.x
-TUI, run on the host and not supervised by Studio. Elsewhere the launch goes on
-without it, and a problem with the menu never stops a default launch.
+Offer `/factory` in the OpenCode terminal, also as **Open Factory** in its
+command palette. It is **on by default** for every launch that can offer it: an
+owning, foreground `oc-box start` with a stable OpenCode 2.x TUI, run on the host
+and not supervised by Studio. Elsewhere the launch goes on without it, and a
+problem with it never stops a default launch.
 
 `--factory` asks for it explicitly: it overrides a saved choice and refuses to
-launch where the menu cannot be offered, for example on a workspace that is
-already running. It applies to this launch only and saves nothing. To keep the
-menu off (or on) without a flag, save the choice for the workspace:
+launch where `/factory` cannot be offered, for example on a workspace that is
+already running. It applies to this launch only and saves nothing. To keep it off
+(or on) without a flag, save the choice for the workspace:
 
 ```sh
 oc-box preferences --project ~/devel/demo --factory off
 ```
 
-No coordinator starts at launch, so `oc-box factory serve` still works while the
-menu has not been used. The menu starts one when you choose something that needs
-it: a new goal, a saved run or the review and implementation workflows. Opening
-the menu starts nothing, and starting a run requires a host confirmation of the
-exact inputs, a typed one-time code. See
-`factory — closing, quitting and stopping` for what happens to runs at exit.
-The menu uses the native TUI command capability. If the installed native client
-does not provide it, use the Factory tab or the host `oc-box factory` commands.
-
-Any process in the workspace container can write the terminal sequence that asks
-for this menu, so the host opens it only within ten seconds after you press a key
-or click in that terminal, and once for each. What the terminal sends by itself,
-such as replies to queries, focus changes or mouse movement, does not count. A
-process could still open it just after your own key press, interrupting what you
-type; the menu runs on the host, reads only what you type at it and starts
-nothing by itself. If it does not open on a very slow machine, try again.
+No coordinator starts at launch, and opening the screens starts nothing: only a
+new goal or `s` does. See `factory — the /factory screens` for what they need and
+what programs in the workspace can do through them.
 
 ### --no-factory
 
-Start without the `/factory` menu this time, whatever the saved choice. Only
-`start` accepts it. Use `oc-box preferences --factory off` to save the choice.
+Start without `/factory` this time, whatever the saved choice. Only `start`
+accepts it. Use `oc-box preferences --factory off` to save the choice.
 
 ### --features-sidebar
 
@@ -6203,6 +6197,9 @@ rewritten to `host.containers.internal`. OAuth redirect URIs and shell commands
 are not rewritten. Container localhost remains local to the container.
 
 ### Environment variables
+
+`OC_BOX_FACTORY_CHANNEL=0` turns off the channel behind the `/factory` screens
+for a launch; see `factory — the /factory screens`.
 
 `OC_BOX_STATE_HOME` overrides the host workspace registry root. Otherwise it is
 `$XDG_STATE_HOME/oc-box`, defaulting to `~/.local/state/oc-box`. Use the same

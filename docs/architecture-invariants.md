@@ -338,39 +338,42 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   rechecks the target before displaying the bounded assistant text. A failed
   read does not change run state and neither the registry nor status caches findings.
   Browsing or an idle Factory coordinator does not hold a native workspace lease.
-- **Factory terminal menu:** Every owning V2 TUI launch offers it unless
+- **`/factory` in a window:** Every owning V2 TUI launch offers it unless
   `--no-factory` or the saved `factory` preference turns it off; `--factory`
   asks for it and fails loudly. A default launch skips it where it cannot work
   and never fails on its account. No coordinator starts at launch: opening the
-  menu starts nothing, and only a choice in it (new goal, saved run or review
-  workflows) starts one scoped to that owner. Any process in the container can
-  write the signal that opens the menu, so the relay honours it once, within ten
-  seconds of a key press or mouse click, and it must never do more than show a
-  host menu: every change needs input typed there. Never count what a terminal
-  sends by itself, some of it on request of the guest (query replies, reports,
-  focus, motion), and keep `ENQ` out of the output, whose answerback looks typed.
-  A slow relay is not an idle terminal: end an unfinished sequence only after the
-  input was seen idle. Only the run list and a run's
-  screen are redrawn, and only while nothing is typed; never redraw a prompt
-  that asks for consent. The native palette and slash action send
-  only an advisory session ID through the terminal relay. The host revalidates
-  the private owner and ordinary session, captures a fresh host confirmation
-  for the exact commits and models, then submits one generation-bound request.
-  Guest output and host confirmation input are separated during the prompt.
-  The relay tracks the input and display modes the guest enabled, turns input
-  reporting off for the host menu, restores the same modes, and forces a repaint.
-  Escape sequences in an answer still reject it; do not relax that to hide a
-  mode that was left on. The idle limit counts from the last input, not from
-  redraws. A menu the user did not end says why and holds the terminal until an
-  Enter on an empty line after a pause, discarding what is typed meanwhile:
-  never return to the app under someone who is typing. `suspend` must reset
-  whatever makes Enter send something else, and that screen must stay leavable. Ask only a coordinator this launch started to exit
-  (`orch_shutdown`), and do so before waiting for workspace clients, since its
-  workers hold owner leases. It refuses while a run is unfinished; never force it.
+  screens starts nothing, and only `n` or `s` on them starts one scoped to that
+  owner. `/factory` always answers: it opens the screens, or says with a fixed
+  message why it cannot and what to use instead (channel off, this OpenCode
+  cannot show or offer it, an older release's coordinator, no answer). Ask only a
+  coordinator this launch started to exit (`orch_shutdown`), and do so before
+  waiting for workspace clients, since its workers hold owner leases. It refuses
+  while a run is unfinished; never force it.
+- **The host's apply confirmation (`factory_terminal_orch.py`,
+  `terminal_ui.py`):** The only host screen; no terminal output can ask for it.
+  - The relay takes a channel request only within ten seconds of a key press or
+    click, when it is safe to draw over, and drops one untaken after five
+    seconds. Never count what a terminal sends by itself, some of it on request
+    of the guest (query replies, reports, focus, motion), and keep `ENQ` out of
+    the output, whose answerback looks typed. A slow relay is not an idle
+    terminal: end an unfinished sequence only after the input was seen idle.
+  - The terminal has no scrollback there, so nothing unread may leave the screen
+    before a question: every row written since the last reply is counted, and
+    Enter is waited for before one would scroll away. Test what is on screen at
+    each prompt on an emulated terminal, not what was written.
+  - `suspend` turns input reporting off and resets whatever would move or cut
+    text (margins, origin and insert mode, scroll region, character set) or make
+    Enter send something else; `resume` restores the app's modes and forces a
+    repaint. Escape sequences in an answer still reject it; do not relax that to
+    hide a mode that was left on.
+  - The idle limit counts from the last input. A screen the user did not end says
+    why and holds the terminal until an Enter on an empty line after a pause,
+    discarding what is typed meanwhile: never return to the app under someone who
+    is typing.
 - **Factory host channel (`factory_ui_gateway.py`, `factory_ui_channel.py`,
-  `factory_ui_relay.py`):** For the Factory screens inside OpenCode; off unless
-  the host sets `OC_BOX_FACTORY_CHANNEL=1`, and only for the owning window that
-  offers `/factory`. See [the design](plans/factory-native-ui.md).
+  `factory_ui_relay.py`):** For the Factory screens inside OpenCode; only for the
+  owning window that offers `/factory`, unless `OC_BOX_FACTORY_CHANNEL=0`. See
+  [the design](plans/factory-native-ui.md).
   - Any process in the container can use it. By decision, that includes starting
     runs, approving plans and answering permission and network requests. Apply
     is the exception: only the host's own screen may send `orch_apply`. Never
@@ -562,12 +565,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     normal quit stops the container, so it ends the coordinator too.
   - A coordinator outlives an upgrade and keeps running its release, holding
     that release's use lock. Views are validated by exact keys: a change of
-    shape must consider a newer client meeting an older coordinator. The terminal
-    menu can wait longer than such a coordinator lasts: it then starts one after
-    a choice, never from its own refresh, and sends a change confirmed against the
-    old generation only when that change just removes runs still in the state,
-    and at the result head, that were shown: a coordinator that could not save
-    may be followed by one that loads older state.
+    shape must consider a newer client meeting an older coordinator. The apply
+    confirmation can wait longer than such a coordinator lasts: it starts one to
+    go on reading, and sends nothing if the generation is no longer the one its
+    results came from: a coordinator that could not save may be followed by one
+    that loads older state.
   - Nothing resumes after a restart: `applying` becomes `uncertain`, other active
     runs `failed/interrupted`. A reopened result is marked `details_lost`; say so
     rather than show it as complete. Saved results not read yet are
@@ -588,9 +590,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     `artifact` or another head. Any other error is retried, each time later, up
     to an hour apart; a waiting screen brings the next try forward a little.
 - **Factory screens approve only what was shown (`tui_orch.py`,
-  `factory_terminal_orch.py`, `web_manager_orch_panels.mjs`):** Untrusted text
-  is drawn as text, never markup or control sequences, and cannot start a menu
-  row of its own.
+  `factory_tui.tsx`, `factory_tui_rules.mjs`, `factory_terminal_orch.py`,
+  `web_manager_orch_panels.mjs`):** Untrusted text is drawn as text, never markup
+  or control sequences, and cannot start a row of its own.
+  - In `factory_tui.tsx` a row counts only once the renderer's drawn frame showed
+    it, so no text there may wrap by itself.
   - Allowing and approving a plan need the whole text to have been on screen.
     Applying needs the same of the flagged files and objections (the dashboard
     requires its whole results window). Skipped rows stay unread.
@@ -598,10 +602,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     appear or change. Studio never focuses one, and ignores key repeat and
     double clicks on it.
   - Apply stays confirmable with more than 100 flagged files: they are summed by
-    folder and listed most pressing first, and the diff shows every file.
+    folder and listed most pressing first, and the diff shows every file. Files
+    whose content the diff leaves out are counted even when the list is cut.
   - No screen starts Factory to look: a stopped one is listed from its saved
-    facts, and only `g`, a choice in the `/factory` menu, Start Factory or a new
-    goal starts it.
+    facts or said to be stopped, and only `g`, `n` or `s` on the `/factory`
+    screens, Start Factory or a new goal starts it.
 - **Factory engine starts:** Browsing never starts the coordinator, a workspace
   or the vault: `runs`, `status`, screen refreshes and tab visits only read.
   Listing models starts an engine, so only a goal form in use or `agent-models`
