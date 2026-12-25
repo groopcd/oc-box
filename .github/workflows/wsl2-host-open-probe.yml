@@ -1,0 +1,46 @@
+name: WSL2 host-open probe (test branch only)
+
+on:
+  push:
+    branches: [test/host-open-desktop-wsl2]
+    paths: [.github/workflows/wsl2-host-open-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Windows side
+        run: |
+          wsl.exe --version
+          "windows-terminal: $([bool](Get-Command wt.exe -ErrorAction SilentlyContinue))"
+          "session: $((Get-Process -Id $PID).SessionId) interactive: $([Environment]::UserInteractive)"
+
+      - name: Import SHA-256-verified Ubuntu 26.04.1 rootfs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tarball = Join-Path $env:RUNNER_TEMP 'ubuntu.tar.gz'
+          Invoke-WebRequest -Uri 'https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-amd64.tar.gz' -OutFile $tarball
+          $sha = (Get-FileHash -Path $tarball -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne 'a496a960472ce474a59590b8987d3a1135d3cbef1991f3b1abe8cacfea8bf85a') { throw "rootfs mismatch: $sha" }
+          wsl.exe --import probe (Join-Path $env:RUNNER_TEMP 'distro') $tarball --version 2
+
+      - name: WSLg as seen from the distro
+        run: |
+          wsl.exe -d probe -u root -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd systemd-sysv dbus-user-session x11-apps x11-utils xdg-utils >/dev/null && useradd -m -s /bin/bash tester && printf "[boot]\nsystemd=true\n[user]\ndefault=tester\n" > /etc/wsl.conf'
+          wsl.exe --terminate probe
+          wsl.exe -d probe -u root -- bash -c 'loginctl enable-linger tester; sleep 5'
+          wsl.exe -d probe -u tester -- bash -c 'echo "kernel=$(uname -r)"; env | grep -E "^(DISPLAY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|WSL2_GUI_APPS_ENABLED|WT_SESSION)=" ; echo "--- wslg"; ls -la /mnt/wslg 2>&1 | head -20; echo "--- perms"; stat -c "%a %U %F %n" /mnt/wslg/runtime-dir /run/user/1000 "$XDG_RUNTIME_DIR" 2>&1; ls -la "$XDG_RUNTIME_DIR" /tmp/.X11-unix 2>&1 | head -30'
+          wsl.exe -d probe -u tester -- bash -c 'xclock -title ocbox-probe >/tmp/xclock.log 2>&1 & sleep 8; echo "--- windows"; xwininfo -root -tree 2>&1 | grep -iE "probe|error|unable" | head; echo "--- xclock"; cat /tmp/xclock.log | head; kill %1 2>/dev/null; true'
+          wsl.exe -d probe -u root -- bash -c 'echo "--- wslg logs"; tail -n 25 /mnt/wslg/weston.log 2>&1 | cut -c1-200'
+          exit 0
+
+      - name: Remove distro
+        if: always()
+        run: wsl.exe --unregister probe
