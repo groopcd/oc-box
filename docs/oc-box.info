@@ -4174,15 +4174,18 @@ reconcile saved optional-feature preferences with that release.  With
 ‘--check’, preview the rollback target without modifying the
 installation.  Leaves the just-deactivated release intact as the new
 rollback target so running ‘--rollback’ again toggles back.  Does not
-roll back workspace or session state.  Because the retained release
-keeps its original install receipt, automatic updates and automated
-‘--uninstall’ pause until you run ‘oc-box upgrade’ or ‘oc-box upgrade
---force’.  Mutually exclusive with ‘--force’, ‘--prune’, ‘--stable’,
-‘--devel’, ‘--vault’, ‘--without-vault’, ‘--tui’, ‘--without-tui’,
-‘--studio’, ‘--without-studio’, and ‘--auto-update’.  Python-package
-installations should pin or reinstall an earlier version through ‘pipx’,
-‘uv tool’, or ‘pip’ instead.  Example: ‘oc-box upgrade --rollback
---check’ or ‘oc-box upgrade --rollback’.
+roll back workspace or session state.  A release from before the wrapper
+recorded its Python interpreter gets its earlier wrapper back, which
+looks ‘python3’ up on ‘PATH’; upgrade again, and until then keep project
+folders off ‘PATH’.  Because the retained release keeps its original
+install receipt, automatic updates and automated ‘--uninstall’ pause
+until you run ‘oc-box upgrade’ or ‘oc-box upgrade --force’.  Mutually
+exclusive with ‘--force’, ‘--prune’, ‘--stable’, ‘--devel’, ‘--vault’,
+‘--without-vault’, ‘--tui’, ‘--without-tui’, ‘--studio’,
+‘--without-studio’, and ‘--auto-update’.  Python-package installations
+should pin or reinstall an earlier version through ‘pipx’, ‘uv tool’, or
+‘pip’ instead.  Example: ‘oc-box upgrade --rollback --check’ or ‘oc-box
+upgrade --rollback’.
 
 5.51 -prune
 ===========
@@ -6054,6 +6057,34 @@ it, plus its private profile/config.  OpenCode's existing Bubblewrap
 plugin is disabled only for this launch; Podman is the environment
 boundary.  No OpenCode fork is installed.
 
+11.3 Host programs and project folders
+======================================
+
+A project folder is writable from inside its container, so oc-box does
+not run programs found there on the host.
+
+- The wrapper of a GitHub installation starts the Python interpreter
+recorded at installation by its absolute path, or ‘/usr/bin/python3’ if
+that one is gone.  It does not search ‘PATH’ and ignores ‘PYTHONPATH’,
+‘PYTHONHOME’ and the other Python variables.  The installer refuses an
+interpreter from a virtual environment or a project folder; run it again
+with a system Python.  - Before looking up any program, ‘oc-box’ removes
+‘PATH’ entries that are relative or empty, or lie in the current
+folder's project, the ‘--project’ folder or a registered workspace's
+project.  ‘/’, your home folder, its parents and system folders are not
+treated as projects.  When standard error is a terminal, one line names
+the ignored folders.  - ‘PYTHONPATH’, ‘PYTHONHOME’, ‘PYTHONSTARTUP’,
+‘PYTHONUSERBASE’ and ‘PYTHONPYCACHEPREFIX’ are not passed on to host
+programs.  - ‘install.sh’ applies the ‘PATH’ rule to the current
+folder's project.
+
+These rules cannot protect the names your own shell looks up.  With a
+project folder first on ‘PATH’ (an activated in-project ‘.venv’,
+‘direnv’), a file planted there as ‘oc-box’, ‘sh’, ‘curl’ or ‘git’ runs
+on the host when you type that name.  Keep project folders off your host
+‘PATH’.  A ‘pipx’, ‘uv’ or ‘pip’ installation also starts through that
+tool's own launcher, which honors the shell's Python variables.
+
 
 File: oc-box.info,  Node: Files,  Next: Exit status,  Prev: Configuration and environment,  Up: Top
 
@@ -6849,19 +6880,19 @@ Node: Synopsis930
 Node: Description6776
 Node: Commands12756
 Node: Options202688
-Node: Lifecycle and persistence301244
-Node: Distribution images303663
-Node: Sessions and recovery309319
-Node: Devices and host permissions316005
-Node: Resource reports318362
-Node: Configuration and environment320702
-Node: Files332594
-Node: Exit status343504
-Node: Examples344912
-Node: Troubleshooting347080
-Node: Installation and manuals359747
-Node: Authors and license370331
-Node: See also370938
+Node: Lifecycle and persistence301453
+Node: Distribution images303872
+Node: Sessions and recovery309528
+Node: Devices and host permissions316214
+Node: Resource reports318571
+Node: Configuration and environment320911
+Node: Files334445
+Node: Exit status345355
+Node: Examples346763
+Node: Troubleshooting348931
+Node: Installation and manuals361598
+Node: Authors and license372182
+Node: See also372789
 
 End Tag Table
 

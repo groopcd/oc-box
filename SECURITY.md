@@ -485,6 +485,38 @@ lifecycle fixture. These do not accept the unfinished dashboard restore/storage
 block or become a new-source host pass merely because a channel port preserves
 core workspace behavior.
 
+## Project folders and host programs
+
+Everything in a project folder is writable from inside its container, so a file
+there must not run on the host. A shell that puts such a folder first on `PATH`
+(an activated in-project `.venv`, `direnv`) would otherwise run whatever the
+container planted under a familiar name.
+
+- The GitHub-installed launcher wrapper starts the base Python interpreter
+  recorded at installation by its absolute path, falling back only to
+  `/usr/bin/python3`. It never searches `PATH`, runs with `-E` and unsets
+  `PYTHONUSERBASE`, so the shell's Python variables cannot add modules. The
+  installer refuses an interpreter from a virtual environment or a project.
+- Before looking up any program, `oc-box` drops `PATH` entries that are
+  relative or empty, or lie in the current folder's project, the `--project`
+  folder or a registered workspace's project. Host children do not inherit
+  `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE` or
+  `PYTHONPYCACHEPREFIX`. `install.sh` applies the `PATH` rule to the current
+  folder's project.
+
+**What this cannot protect:** your shell looks commands up before `oc-box`
+starts. With a project folder first on `PATH`, a planted `oc-box`, `sh`, `curl`,
+`git` or any other name you type runs on the host, so keep project folders off
+your host `PATH`. A `pipx`, `uv` or `pip` installation starts through that
+tool's own launcher, which honors the shell's Python variables. Other variables
+that a project's shell hooks set (`LD_*`, `GIT_*`, `XDG_*`, `TMPDIR`,
+`CONTAINERS_CONF`) still apply, and so does code that you source from a project,
+such as a virtual environment's `activate` script.
+
+GitHub installations from releases without these rules keep the earlier wrapper
+until upgraded. Run that upgrade from your home folder with no activated
+environment. Rolling back to such a release restores its wrapper.
+
 ## Host-side operations
 
 V1 `oc-box terminal` and V2 `oc-box terminal --maintenance` open a maintenance
