@@ -820,7 +820,7 @@ def says_why(label, make, channel, words):
         check(
             f"{label}: /factory says why and what to use instead",
             words in term.words()
-            and "oc-box tui" in term.words()
+            and "on your computer." in term.words()
             and "agent slots" not in term.text(),
             term.text(),
         )
