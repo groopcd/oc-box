@@ -68,6 +68,11 @@ from smoke_session_sync_v2 import (
 from oc_box import host_archive_service, runtime_safeguard
 
 
+# A routing hint needs two complete activity pairs, so four native CLI calls.
+# Production allows 30 s; a busy machine cannot always fit them into 3 s.
+HINT_WAIT_SECONDS = 15
+
+
 class SubagentProvider(BackgroundProvider):
     """Native shell canary, ten background children, and a settled parent."""
 
@@ -681,7 +686,11 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                 ):
                     try:
                         workspace_service.wait_history(
-                            box, data, old.endpoint, timeout=3, interval=0.1
+                            box,
+                            data,
+                            old.endpoint,
+                            timeout=HINT_WAIT_SECONDS,
+                            interval=0.1,
                         )
                     except box.HistoryWaitTimeout as error:
                         foreground_hint = (
@@ -1036,7 +1045,11 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
             ):
                 try:
                     workspace_service.wait_history(
-                        box, data, reader.connection, timeout=3, interval=0.1
+                        box,
+                        data,
+                        reader.connection,
+                        timeout=HINT_WAIT_SECONDS,
+                        interval=0.1,
                     )
                 except box.HistoryWaitTimeout as error:
                     recovery_hint = error.recovery_eligible
