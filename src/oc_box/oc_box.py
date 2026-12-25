@@ -2786,11 +2786,11 @@ def container_create_args(data, project, *, conversion=None, slot_volume=None):
         f"{LABEL}={data['id']}",
         "--label",
         "io.oc-box.managed=true",
+        "--http-proxy=false",
         *(
             (
                 "--pull=never",
                 "--restart=no",
-                "--http-proxy=false",
                 "--env-host=false",
                 "--label",
                 f"io.oc-box.entrypoint-conversion={conversion}",
@@ -2986,19 +2986,36 @@ def install_baseline(data, *, guarded=None):
     verified_standalone = (
         not guarded and is_standalone(data) and data.get("verify_runtime") is True
     )
+    # Package and tool downloads need the same proxies as later launches.
+    proxies = (
+        {
+            key: value
+            for key, value in container_env(data).items()
+            if key in _PROXY_NAMES
+        }
+        if _PROXY_NAMES & os.environ.keys()
+        else {}
+    )
+    options = [
+        "--env",
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        *(part for key in proxies for part in ("--env", key)),
+    ]
 
     def command(*args, **kwargs):
         if not guarded:
+            environment = maintenance_host_env() if verified_standalone else None
+            if proxies:
+                environment = {**(environment or os.environ), **proxies}
             return podman(
                 *(("--remote=false",) if verified_standalone else ()),
                 "exec",
                 "--workdir",
                 "/",
-                "--env",
-                "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                *options,
                 *args[1:],
                 **kwargs,
-                **({"env": maintenance_host_env()} if verified_standalone else {}),
+                **({} if environment is None else {"env": environment}),
             )
         pinned = guarded.engine_env
         invocation = ContainerCommand(
@@ -3008,11 +3025,10 @@ def install_baseline(data, *, guarded=None):
                 "exec",
                 "--workdir",
                 "/",
-                "--env",
-                "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                *options,
                 *args[1:],
             ],
-            pinned.copy() if pinned is not None else os.environ.copy(),
+            {**(pinned if pinned is not None else os.environ), **proxies},
         )
         invocation.guarded_spawn = True
         return run(invocation, **kwargs)
@@ -3420,6 +3436,14 @@ def container_build_plugin(release="1.0.0"):
 """
 
 
+# Podman is told not to copy these into containers; only the user's selection does.
+_PROXY_NAMES = frozenset(
+    name
+    for kind in ("http", "https", "ftp", "all", "no")
+    for name in (kind + "_proxy", kind.upper() + "_PROXY")
+)
+
+
 def container_env(data):
     home = data["home"]
     mode = credentials.effective_policy(data)["mode"]
@@ -3475,8 +3499,8 @@ def container_env(data):
         if not global_vault and settings.is_file():
             extra = read_json(settings).get("pass_env", [])
             for key in extra:
-                if not isinstance(key, str) or not re.fullmatch(
-                    r"[A-Z_][A-Z_0-9]*", key
+                if not isinstance(key, str) or not (
+                    re.fullmatch(r"[A-Z_][A-Z_0-9]*", key) or key in _PROXY_NAMES
                 ):
                     raise BoxError("Invalid pass_env entry in oc-box/config.json")
                 if key in os.environ:

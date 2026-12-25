@@ -2465,6 +2465,8 @@ Under legacy env forwarding, variables ending \fB_API_KEY\fR or \fB_TOKEN\fR, pl
 .PP
 Save that as \fB~/\:.config/\:oc\-box/\:config.json\fR (or its XDG equivalent). Only values present in the host environment are copied. Forwarded HTTP localhost URLs are mapped to the host\-service name. The default \fBLEMONADE_BASE_URL\fR is \fBhttp:/\:/\:host.containers.internal:13305/\:api/\:v1\fR (not set for standalone workspaces or credential mode \fBnone\fR). \fBTERM\fR defaults to \fBxterm\-256color\fR\&. Host PATH, shell startup scripts, proxy variables, engine sockets, and SSH agents are not forwarded by default.
 .PP
+**Proxies.** Containers are created with \fB\-\-http\-proxy=false\fR, so Podman does not copy your proxy variables into them. If the container needs your proxy, list the names in \fBpass_env\fR, for example \fB["HTTPS_PROXY", "http_proxy", "NO_PROXY"]\fR\&. The lowercase proxy names are accepted as well, because \fBapt\fR and \fBcurl\fR read \fBhttp_proxy\fR only in lowercase. Listed proxies also reach the package downloads made while a new container is set up. \fBpass_env\fR is ignored with a global vault, \fBselected\fR or \fBnone\fR credentials, and vault entries and \fB\-\-env\fR cannot name proxy variables. In those cases \fB\-\-podman\-arg=\-\-http\-proxy\fR restores Podman's own forwarding: every host proxy variable, including any password in it, is stored in the container configuration. A container created by an earlier release keeps the proxy variables it received until it is recreated.
+.PP
 Separate password creation minimums can be saved in the same JSON object:
 .PP
 .nf

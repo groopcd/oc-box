@@ -6905,6 +6905,20 @@ localhost URLs are mapped to the host-service name.  The default
 defaults to ‘xterm-256color’.  Host PATH, shell startup scripts, proxy
 variables, engine sockets, and SSH agents are not forwarded by default.
 
+**Proxies.** Containers are created with ‘--http-proxy=false’, so Podman
+does not copy your proxy variables into them.  If the container needs
+your proxy, list the names in ‘pass_env’, for example ‘["HTTPS_PROXY",
+"http_proxy", "NO_PROXY"]’.  The lowercase proxy names are accepted as
+well, because ‘apt’ and ‘curl’ read ‘http_proxy’ only in lowercase.
+Listed proxies also reach the package downloads made while a new
+container is set up.  ‘pass_env’ is ignored with a global vault,
+‘selected’ or ‘none’ credentials, and vault entries and ‘--env’ cannot
+name proxy variables.  In those cases ‘--podman-arg=--http-proxy’
+restores Podman's own forwarding: every host proxy variable, including
+any password in it, is stored in the container configuration.  A
+container created by an earlier release keeps the proxy variables it
+received until it is recreated.
+
 Separate password creation minimums can be saved in the same JSON
 object:
 
@@ -7866,13 +7880,13 @@ Node: Sessions and recovery360672
 Node: Devices and host permissions367642
 Node: Resource reports369999
 Node: Configuration and environment372361
-Node: Files388638
-Node: Exit status399636
-Node: Examples401044
-Node: Troubleshooting403212
-Node: Installation and manuals415883
-Node: Authors and license426674
-Node: See also427281
+Node: Files389540
+Node: Exit status400538
+Node: Examples401946
+Node: Troubleshooting404114
+Node: Installation and manuals416785
+Node: Authors and license427576
+Node: See also428183
 
 End Tag Table
 

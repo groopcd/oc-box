@@ -2541,6 +2541,8 @@ Under legacy env forwarding, variables ending @code{_API_KEY} or @code{_TOKEN}, 
 
 Save that as @code{~/.config/oc-box/config.json} (or its XDG equivalent). Only values present in the host environment are copied. Forwarded HTTP localhost URLs are mapped to the host-service name. The default @code{LEMONADE_BASE_URL} is @code{http://host.containers.internal:13305/api/v1} (not set for standalone workspaces or credential mode @code{none}). @code{TERM} defaults to @code{xterm-256color}. Host PATH, shell startup scripts, proxy variables, engine sockets, and SSH agents are not forwarded by default.
 
+**Proxies.** Containers are created with @code{--http-proxy=false}, so Podman does not copy your proxy variables into them. If the container needs your proxy, list the names in @code{pass_env}, for example @code{["HTTPS_PROXY", "http_proxy", "NO_PROXY"]}. The lowercase proxy names are accepted as well, because @code{apt} and @code{curl} read @code{http_proxy} only in lowercase. Listed proxies also reach the package downloads made while a new container is set up. @code{pass_env} is ignored with a global vault, @code{selected} or @code{none} credentials, and vault entries and @code{--env} cannot name proxy variables. In those cases @code{--podman-arg=--http-proxy} restores Podman's own forwarding: every host proxy variable, including any password in it, is stored in the container configuration. A container created by an earlier release keeps the proxy variables it received until it is recreated.
+
 Separate password creation minimums can be saved in the same JSON object:
 
 @example

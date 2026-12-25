@@ -6256,6 +6256,18 @@ workspaces or credential mode `none`). `TERM` defaults to
 `xterm-256color`. Host PATH, shell startup scripts, proxy variables, engine
 sockets, and SSH agents are not forwarded by default.
 
+**Proxies.** Containers are created with `--http-proxy=false`, so Podman does not
+copy your proxy variables into them. If the container needs your proxy, list the
+names in `pass_env`, for example `["HTTPS_PROXY", "http_proxy", "NO_PROXY"]`.
+The lowercase proxy names are accepted as well, because `apt` and `curl` read
+`http_proxy` only in lowercase. Listed proxies also reach the package downloads
+made while a new container is set up. `pass_env` is ignored with a global vault,
+`selected` or `none` credentials, and vault entries and `--env` cannot name proxy
+variables. In those cases `--podman-arg=--http-proxy` restores Podman's own
+forwarding: every host proxy variable, including any password in it, is stored in
+the container configuration. A container created by an earlier release keeps the
+proxy variables it received until it is recreated.
+
 Separate password creation minimums can be saved in the same JSON object:
 
 ```json

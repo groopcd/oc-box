@@ -329,6 +329,48 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("--privileged", command)
         self.assertNotIn(f"{Path.home()}:{Path.home()}:rw", volumes)
 
+    def test_new_containers_do_not_inherit_host_proxies(self):
+        for extra in ({}, {"restored_from": "a" * 12}):
+            args = box.container_create_args({**self.data, **extra}, self.project)
+            self.assertEqual(args.count("--http-proxy=false"), 1)
+        # Podman takes the last value, so an explicit argument still opts in.
+        args = box.container_create_args(
+            {**self.data, "podman_args": ["--http-proxy"]}, self.project
+        )
+        self.assertLess(args.index("--http-proxy=false"), args.index("--http-proxy"))
+
+    def test_only_listed_proxies_reach_the_container_and_its_setup(self):
+        settings = Path(os.environ["XDG_CONFIG_HOME"]) / "oc-box/config.json"
+        settings.parent.mkdir(parents=True)
+        proxy = "http://localhost:3128/synthetic"
+        mapped = "http://host.containers.internal:3128/synthetic"
+        host = {"HTTPS_PROXY": proxy, "http_proxy": proxy, "NO_PROXY": "example.com"}
+        for listed in ([], ["HTTPS_PROXY", "http_proxy"]):
+            settings.write_text(json.dumps({"pass_env": listed}))
+            with (
+                self.subTest(listed=listed),
+                patch.dict(os.environ, host),
+                patch.object(box, "podman") as podman,
+            ):
+                env = box.container_env(self.data)
+                box.install_baseline(self.data)
+                expected = {name: mapped for name in listed}
+                self.assertEqual(
+                    {key: env[key] for key in box._PROXY_NAMES & env.keys()},
+                    expected,
+                )
+                self.assertEqual(len(podman.call_args_list), 2)
+                for call in podman.call_args_list:
+                    self.assertNotIn("synthetic", " ".join(call.args))
+                    names = [
+                        call.args[index + 1]
+                        for index, part in enumerate(call.args)
+                        if part == "--env" and "=" not in call.args[index + 1]
+                    ]
+                    self.assertEqual(sorted(names), sorted(listed))
+                    for name, value in expected.items():
+                        self.assertEqual(call.kwargs["env"][name], value)
+
     def test_unreadable_project_is_reported_before_opencode_starts(self):
         self.data["ready"] = True
         info = {
