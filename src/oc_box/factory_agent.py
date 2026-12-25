@@ -1091,6 +1091,10 @@ class Agent:
         finally:
             os.close(descriptor)
 
+    def take_spent(self):
+        """See ``ModelRelay.take_spent``."""
+        return self._relay.take_spent() if self._relay else ""
+
     def spend(self):
         """What this agent and its run have used of their budgets."""
         return {"agent": self.budget.snapshot(), "run": self.run_budget.snapshot()}

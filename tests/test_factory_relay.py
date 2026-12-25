@@ -724,6 +724,23 @@ class BudgetTests(UpstreamTests):
         self.assertEqual(budget.exhausted, "requests")
         self.assertEqual(served.stats["refused"], {"budget-requests": 2})
 
+    def test_only_the_refused_agent_learns_which_limit_it_hit(self):
+        run = relay.Budget(requests=1, tokens=10**6)
+        first = self.served([relay.Budget(), run], name="first.sock")
+        path = self.path
+        second = self.served([relay.Budget(), run], name="second.sock")
+        own = self.served([relay.Budget(tokens=999), relay.Budget()], name="own.sock")
+        own_path = self.path
+        self.reply = CHAT_REPLY
+        self.assertEqual(self.post(socket_path=path)[0].status, 200)
+        self.assertEqual(self.post(socket_path=path)[0].status, 402)
+        self.assertEqual(self.post(socket_path=own_path)[0].status, 402)
+        # The run's budget is spent, but the second agent was refused nothing.
+        self.assertEqual(second.take_spent(), "")
+        self.assertEqual(first.take_spent(), "run-requests")
+        self.assertEqual(first.take_spent(), "")
+        self.assertEqual(own.take_spent(), "tokens")
+
     def test_reported_tokens_are_charged_for_every_format(self):
         anthropic = events(
             {

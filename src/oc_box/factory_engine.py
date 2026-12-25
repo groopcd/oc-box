@@ -668,6 +668,7 @@ class Member:
         self.session = None
         self.lock = threading.Lock()  # sending a prompt against seeing the turn end
         self.prompts = []  # message IDs sent
+        self.ended = (None, "")  # the last idle message and the limit it hit
         self.seen = set()
         self.parts = set()  # reported (message, part)
         self.requests = ()
@@ -1262,7 +1263,8 @@ class Engine:
             if self._api(member, "GET", base + "/inbox").get("data"):
                 return  # more input waits: the turn is not over
             member.reported = key
-            agent = member.agent
+            if page[0]["id"] != member.ended[0]:  # a later report repeats it
+                member.ended = (page[0]["id"], member.agent.take_spent())
             reply = []
             for message in page:  # newest first
                 if message.get("type") == "user":
@@ -1279,7 +1281,7 @@ class Engine:
                 sent=sent,
                 outcome=str(page[0].get("outcome")),
                 reply="\n".join(reply)[-_REPLY_LIMIT:],
-                spent=agent.budget.exhausted or agent.run_budget.exhausted,
+                spent=member.ended[1],
             )
 
     def _report(self, member, page):

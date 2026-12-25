@@ -136,6 +136,8 @@ With the factory_note tool you can tell another agent (for example to: t2), all 
 
 You have no network access except the model. A request to another HTTPS site asks the user and may be refused.
 
+{budget}
+
 Overall goal:
 {goal}
 
@@ -265,8 +267,8 @@ class _Skipped(_Cancelled):
 
 
 class _Fail(Exception):
-    def __init__(self, reason):
-        self.reason = reason
+    def __init__(self, reason, limit=""):
+        self.reason, self.limit = reason, limit
         super().__init__(reason)
 
 
@@ -363,6 +365,7 @@ class Run:
         self.revision = 0
         self.cancelled = self.approved = self.link_lost = False
         self.failure = self.failed_stage = None
+        self.limit = ""  # whose budget ran out; names a task, so never saved
         self.link = None
         self.identity = self.stop_baseline = None
         self.verify = False  # stored results to check again after a restart
@@ -846,7 +849,9 @@ class Orchestrator:
                     break
                 self.changed.wait(0.5)
         if idle["outcome"] != "succeeded":
-            raise _Fail("budget" if idle["spent"] else "agent")
+            if idle["spent"]:
+                raise _Fail("budget", _limit_text(agent, idle["spent"]))
+            raise _Fail("agent")
         return idle["reply"]
 
     def _finish(self, run, agent, *, collect):
@@ -899,7 +904,7 @@ class Orchestrator:
         except _Cancelled:
             pass
         except _Fail as failure:
-            self._fail(run, failure.reason)
+            self._fail(run, failure.reason, failure.limit)
         except protocol.EngineError as error:
             self._explain(run, error)
             self._fail(run, _reason(error))
@@ -930,9 +935,10 @@ class Orchestrator:
                 stage = protocol.STAGES[_STAGE_OF[run.state]]
                 run.details[stage] = protocol.clip(text, protocol.DETAIL_BYTES)
 
-    def _fail(self, run, reason):
+    def _fail(self, run, reason, limit=""):
         with self.lock:
             if not (run.cancelled or self.closing):
+                run.limit = limit or run.limit  # a builder's is already there
                 self._end(run, "failed", reason)
 
     def _phases(self, run):
@@ -1109,14 +1115,14 @@ class Orchestrator:
         except _Cancelled:
             pass
         except _Fail as failure:
-            self._builder_failed(run, agent, failure.reason)
+            self._builder_failed(run, agent, failure.reason, failure.limit)
         except protocol.EngineError as error:
             self._explain(run, error)
             self._builder_failed(run, agent, _reason(error))
         except Exception:
             self._builder_failed(run, agent, "engine")
 
-    def _builder_failed(self, run, agent, reason):
+    def _builder_failed(self, run, agent, reason, limit=""):
         with self.lock:
             if agent.skipped:
                 self._discard_agent(run, agent)
@@ -1124,7 +1130,7 @@ class Orchestrator:
             if run.cancelled or self.closing or run.failure:
                 return
             agent.state = "failed"
-            run.failure = reason
+            run.failure, run.limit = reason, limit
             self._touch(run)
 
     def _builder_prompt(self, run, agent):
@@ -1141,6 +1147,7 @@ class Orchestrator:
             task=task["goal"],
             paths=", ".join(task["paths"]) or "as needed",
             others=others or "none",
+            budget=factory_orch_stages.spending_note(),
         )
 
     def _stage_agent(self, run, ident, role, prompt, source, access, again):
@@ -1169,8 +1176,10 @@ class Orchestrator:
             if again is not None and (follow_up := again(reply)):
                 reply = self._turn(run, agent, follow_up)
             self._finish(run, agent, collect=access == "build")
-        except Exception:
+        except Exception as error:
             with self.lock:
+                if isinstance(error, _Fail):
+                    run.limit = error.limit  # shown if the run ends for it
                 if agent.state not in protocol.FINISHED_AGENT_STATES:
                     agent.state = "failed"
                     self._touch(run)
@@ -1228,7 +1237,7 @@ class Orchestrator:
                     "sent": event["sent"],
                     "outcome": str(event.get("outcome")),
                     "reply": str(event.get("reply", "")),
-                    "spent": bool(event.get("spent")),
+                    "spent": str(event.get("spent") or ""),
                 }
                 self.changed.notify_all()
             elif kind == "requests" and isinstance(event.get("requests"), list):
@@ -2587,6 +2596,8 @@ def _summary(run, unloaded):
         # Why the model could not be used, where that is known.
         if detail := run.details.get(protocol.STAGES[run.failed_stage]):
             return detail
+    if state == "failed" and run.reason == "budget" and run.limit:
+        return run.limit
     if state in ("failed", "uncertain"):
         return protocol.REASON_TEXT[run.reason or "uncertain"]
     if state == "ready" and run.checkout_blocked:
@@ -2670,12 +2681,29 @@ def _run_row(run, summary):
         "state": run.state,
         "reason": run.reason,
         "paused": run.paused,
-        "summary": _line(summary, protocol.SUMMARY_BYTES, shown=True),
+        # Prose, as the agent list shows a name that a summary may repeat.
+        "summary": protocol.clip(
+            summary, protocol.SUMMARY_BYTES, prose=True, shown=True
+        ),
         "attention": len(run.requests) or int(run.state in ("awaiting_plan", "ready")),
         "revision": run.revision,
         "created_at": run.created_at,
         "recoverable": _recoverable(run),
     }
+
+
+def _limit_text(agent, spent):
+    """Whose limit ran out and which kind, from the engine's word for it."""
+    kind = "requests" if spent.endswith("requests") else "tokens"
+    if spent.startswith("run-"):
+        who = "The run"
+    elif agent.id in protocol.TASK_IDS:  # the resolver has the builder role too
+        # Cut before the words around it, so that they always fit a summary.
+        name = protocol.clip(agent.name, protocol.NAME_BYTES, prose=True)
+        who = f"The builder '{name or agent.id}'"
+    else:
+        who = f"The {agent.name.lower()}"
+    return f"{who} used up its {kind}."
 
 
 def _agent_name(agent_id):

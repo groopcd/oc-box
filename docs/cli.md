@@ -2448,7 +2448,10 @@ Each agent may make at most 100 model requests or use about 3 million tokens, an
 each run 300 requests or 8 million tokens. Every request reserves at least the
 model's largest reply before it is sent, so a limit can be reached before that
 much is used. A spent limit fails the run, or counts as a missing review when a
-reviewer spends it. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be
+reviewer spends it. A run that fails this way says whose limit it was, an agent's
+or the run's, and whether requests or tokens ran out; after the coordinator
+restarts it says only that a limit was reached. Builders, the resolver and
+reviewers are told these numbers. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be
 unfinished at once, and your provider bills or counts every request. Watch your
 provider's usage page.
 
