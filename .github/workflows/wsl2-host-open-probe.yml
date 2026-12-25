@@ -3,10 +3,6 @@ name: WSL2 host-open test (test branch only)
 on:
   push:
     branches: [test/host-open-desktop-wsl2]
-    paths:
-      - .github/workflows/wsl2-host-open-probe.yml
-      - .github/host-open-test/**
-      - src/oc_box/file_preview_host.py
 
 permissions:
   contents: read
