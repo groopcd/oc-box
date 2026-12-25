@@ -113,7 +113,7 @@ jobs:
           policy=$(mktemp -d "$RUNNER_TEMP/linkedin-policy.XXXXXXXX")
           git archive "$GITHUB_WORKFLOW_SHA" -- tools/check_release_artwork.sh \
             tools/release-artwork-requirements.lock tools/audit_release_python.sh \
-            tools/check_security_scan.py | tar -x -C "$policy"
+            tools/release-audit-requirements.txt tools/check_security_scan.py | tar -x -C "$policy"
           bash "$policy/tools/check_release_artwork.sh" "$RUNNER_TEMP/linkedin-tools"
       - name: Generate preview without posting
         env:
@@ -168,7 +168,7 @@ jobs:
           policy=$(mktemp -d "$RUNNER_TEMP/linkedin-policy.XXXXXXXX")
           git archive "$GITHUB_WORKFLOW_SHA" -- tools/check_release_artwork.sh \
             tools/release-artwork-requirements.lock tools/audit_release_python.sh \
-            tools/check_security_scan.py | tar -x -C "$policy"
+            tools/release-audit-requirements.txt tools/check_security_scan.py | tar -x -C "$policy"
           bash "$policy/tools/check_release_artwork.sh" "$RUNNER_TEMP/linkedin-tools"
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 

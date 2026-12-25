@@ -38,7 +38,10 @@ commit timestamp so `src/_oc_box_build.py` emits deterministic `.whl` and
 members, and zeroed gzip header metadata). Package installation checks may
 resolve independently; this
 is not a lockfile for end-user installs. The regular source matrix still checks
-Python 3.10. Optional card rendering uses a separate hash-pinned environment in
+Python 3.10. The scanner itself is installed into a separate environment from
+`tools/release-audit-requirements.txt`, with pinned wheel hashes and no dependency
+resolution. Review changes to this tooling lock before using it in a gate.
+Optional card rendering uses a separate hash-pinned environment in
 the LinkedIn workflow. Its dependency audit must pass before any rendering tests
 or artwork generation run. Pillow is absent from both the package build and
 the ordinary oc-box installation. Workflow top-level permissions stay
