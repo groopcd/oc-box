@@ -380,15 +380,10 @@ def _checked_stock_reply(
             mime
             not in ("text/html", "text/html; charset=utf-8", "text/html;charset=utf-8")
             or not body.lstrip().lower().startswith((b"<!doctype html", b"<html"))
-            or (not stock_entry and len(body) > native._MAX_BODY)
-            or (
-                stock_entry
-                and (
-                    not entry_csp_ok
-                    or headers.get("x-content-type-options") != ["nosniff"]
-                    or cache != ["no-cache"]
-                )
-            )
+            or not stock_entry
+            or not entry_csp_ok
+            or headers.get("x-content-type-options") != ["nosniff"]
+            or cache != ["no-cache"]
         ):
             native._refuse()
     elif mime != "application/json":

@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from bisect import bisect_left
 from html import escape, unescape
 from html.parser import HTMLParser
 from types import MappingProxyType
@@ -33,6 +34,14 @@ _DESKTOP_ENTRY = re.compile(r"\[\s*(?:kde\s+)?desktop\s+entry\s*\]", re.IGNORECA
 _MD_BACKSLASH_ESCAPE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 _MD_SAFE_FRAGMENT = re.compile(r"#[A-Za-z0-9._~-]*")
 _MD_CONTAINER_LEAD = re.compile(r"^[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*")
+_MD_LINE = re.compile(r"([^\r\n]*)(?:\r\n?|\n|\Z)")
+_MD_QUOTES = re.compile(r"(?:[ \t]*>)*[ \t]*")
+_MD_FENCE = re.compile(r"(`{3,})[^`]*\Z|(~{3,})")
+_MD_HEADING = re.compile(r"#{1,6}(?:[ \t]|\Z)")
+_MD_RULE = re.compile(r"(?:[-*_=][ \t]*)+\Z")
+_MD_LIST_ITEM = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?:[ \t]|\Z)")
+_MD_TABLE_RULE = re.compile(r"[-:| \t]+\Z")
+_MD_CELL_PIPE = re.compile(r"(?<!\\)\|")
 _MAX_MD_PASSES = 8
 _MAX_MD_PAREN_DEPTH = 32
 
@@ -462,12 +471,102 @@ def _index_backtick_runs(text: str) -> dict[int, list[tuple[int, int]]]:
     return runs
 
 
+def _markdown_blocks(text: str) -> tuple[list[int], dict[int, int]]:
+    """Offsets no code span may cross, and backtick fences as start to end."""
+    breaks: list[int] = []
+    fences: dict[int, int] = {}
+    fence = None  # (marker, length, quote depth, start, list item column)
+    previous = None  # (start, end) of the preceding paragraph or table line
+    table = False
+    for line in _MD_LINE.finditer(text):
+        start, end = line.span(1)
+        quotes = _MD_QUOTES.match(text, start, end)
+        body = text[quotes.end() : end]
+        depth = quotes[0].count(">")
+        indent = len(quotes[0]) - len(quotes[0].rstrip(" \t"))
+        if fence is not None and depth >= fence[2] and (not body or indent >= fence[4]):
+            closer = body.rstrip(" \t")
+            if (
+                depth == fence[2]
+                and indent <= fence[4] + 3 + bool(depth)
+                and len(closer) >= fence[1]
+                and closer == fence[0] * len(closer)
+            ):
+                if fence[0] == "`":
+                    fences[fence[3]] = quotes.end() + len(closer)
+                fence = None
+            breaks.append(end)
+            previous = None
+            continue
+        fence = None
+        lead = start + _MD_CONTAINER_LEAD.match(text[start:end]).end()
+        content = text[lead:end]
+        item = _MD_LIST_ITEM.match(body)
+        at = lead if item else quotes.end()
+        opener = _MD_FENCE.match(text, at, end)
+        if opener and indent <= 3 + bool(depth):
+            marks = opener[1] or opener[2]
+            fence = (marks[0], len(marks), depth, at, at - quotes.end())
+        rule = _MD_RULE.match(body)
+        # A line that starts its own block ends the paragraph before it.
+        if previous and (
+            not body
+            or opener
+            or rule
+            or depth > previous[2]
+            or _MD_HEADING.match(body)
+            or item
+        ):
+            breaks.append(previous[1])
+        if previous and "|" in body and "-" in body and _MD_TABLE_RULE.match(body):
+            if not table:
+                breaks.extend(
+                    pipe.start()
+                    for pipe in _MD_CELL_PIPE.finditer(text, previous[0], previous[1])
+                )
+            table = True
+        if table and body:
+            breaks.extend(
+                pipe.start() for pipe in _MD_CELL_PIPE.finditer(text, start, end)
+            )
+        table = table and bool(body) and not opener
+        if not body or opener or rule or table or _MD_HEADING.match(content):
+            breaks.append(end)
+            previous = None if not table else (start, end, depth)
+        else:
+            previous = (start, end, depth)
+    breaks.sort()
+    return breaks, fences
+
+
 def _sanitize_markdown_links(text: str) -> str:
-    """Iterative strictly-O(N) sanitizer neutralizing all Markdown images and unsafe links."""
+    """Neutralize all Markdown images and unsafe links outside code."""
+    spans: dict[int, int] = {}
+    output = _rewrite_markdown_links(text, spans, None)
+    if not spans:
+        return output
+    # Renderers pair backticks within one block only. Narrow the whole-text
+    # pairing to that, so this never skips anything the pairing did not.
+    breaks, fences = _markdown_blocks(text)
+    code = {
+        start: end
+        for start, end in spans.items()
+        if fences.get(start) == end
+        or bisect_left(breaks, start) == bisect_left(breaks, end)
+    }
+    if len(code) == len(spans):
+        return output
+    return _rewrite_markdown_links(text, None, code)
+
+
+def _rewrite_markdown_links(
+    text: str, spans: dict[int, int] | None, code: dict[int, int] | None
+) -> str:
+    """One strictly-O(N) pass that records code spans, or copies only those given."""
     if "![" not in text and "](" not in text:
         return text
     no_quote_eof = {'"': -1, "'": -1}
-    bt_runs = _index_backtick_runs(text) if "`" in text else {}
+    bt_runs = _index_backtick_runs(text) if code is None and "`" in text else {}
     bt_cursor: dict[int, int] = {}
     tokens: list[str] = []
     markers: list[tuple[int, bool]] = []
@@ -489,9 +588,14 @@ def _sanitize_markdown_links(text: str) -> str:
             while cur < len(positions) and positions[cur][0] < run_end:
                 cur += 1
             bt_cursor[ticks] = cur
-            if cur < len(positions):
+            close_end = None
+            if code is not None:
+                close_end = code.get(index)
+            elif cur < len(positions):
                 close_end = positions[cur][1]
                 bt_cursor[ticks] = cur + 1
+                spans[index] = close_end
+            if close_end is not None:
                 tokens.append(text[index:close_end])
                 index = close_end
             else:

@@ -4836,6 +4836,31 @@ function _b64ToBlob(b64, mime) {
   return new Blob([bytes], { type: mime || "application/octet-stream" });
 }
 
+const MAX_PREVIEW_LINES = 5000;
+const MAX_PREVIEW_NODES = 25000;
+const _PREVIEW_OVERFLOW = Symbol("preview-overflow");
+
+// Renders the longest halving of the text that stays within the node budget.
+function _boundedMarkdown(document, text) {
+  let shown = text;
+  for (;;) {
+    let left = MAX_PREVIEW_NODES;
+    const spend = () => { if (left-- <= 0) throw _PREVIEW_OVERFLOW; };
+    const counted = {
+      createElement: tag => { spend(); return document.createElement(tag); },
+      createTextNode: value => { spend(); return document.createTextNode(value); },
+    };
+    try {
+      return { node: renderMarkdown(counted, shown), shown };
+    } catch (error) {
+      if (error !== _PREVIEW_OVERFLOW) throw error;
+    }
+    const half = Math.floor(shown.length / 2);
+    const cut = shown.lastIndexOf("\n", half);
+    shown = shown.slice(0, cut > 0 ? cut : half);
+  }
+}
+
 export function mountLiveFilePreview({ document, mainEl, alive, runLive, listenerOptions }) {
   const win = document.defaultView;
   let activeBlobUrl = null;
@@ -4884,7 +4909,14 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
     hostNote.textContent = typeof note === "string" ? note : "";
     hostNote.hidden = !hostNote.textContent;
   };
-  dialog.append(head, statusBar, hostNote, body);
+  const cutNote = document.createElement("p");
+  cutNote.className = "studio-fp-note studio-fp-truncated";
+  cutNote.hidden = true;
+  const showCutNote = shown => {
+    cutNote.textContent = shown ? `Preview truncated: showing ${shown}.` : "";
+    cutNote.hidden = !shown;
+  };
+  dialog.append(head, statusBar, hostNote, cutNote, body);
   modal.append(dialog);
   mainEl.append(modal);
 
@@ -4902,6 +4934,7 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
     statusBar.hidden = true;
     statusBar.textContent = "";
     showHostNote("");
+    showCutNote("");
     actions.replaceChildren();
     body.replaceChildren();
   }
@@ -4930,12 +4963,22 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
     }
   }
 
+  function previewLines(text) {
+    return String(text ?? "").replace(/\r\n?/gu, "\n").split("\n");
+  }
+
   function renderCodeLines(text, highlightLine = null) {
     const ol = document.createElement("ol");
     ol.className = "studio-fp-code";
-    const lines = String(text ?? "").replace(/\r\n?/gu, "\n").split("\n");
+    const lines = previewLines(text);
+    // A highlighted line past the limit moves the shown window around it.
+    const start = highlightLine > MAX_PREVIEW_LINES && highlightLine <= lines.length
+      ? Math.min(highlightLine - MAX_PREVIEW_LINES / 2 - 1, lines.length - MAX_PREVIEW_LINES)
+      : 0;
+    const end = Math.min(lines.length, start + MAX_PREVIEW_LINES);
+    showCutNote(end - start < lines.length ? `lines ${start + 1}–${end} of ${lines.length}` : "");
     let targetEl = null;
-    for (let i = 0; i < lines.length; i++) {
+    for (let i = start; i < end; i++) {
       const li = document.createElement("li");
       li.className = "studio-fp-line";
       const ln = document.createElement("span");
@@ -4983,6 +5026,7 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
     metaEl.textContent = "Loading…";
     setStatus("");
     showHostNote("");
+    showCutNote("");
     actions.replaceChildren();
     body.replaceChildren(_liveEl(document, "p", "studio-fp-loading", "Loading workspace file…"));
     modal.hidden = false;
@@ -5080,12 +5124,22 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
       stage.append(img);
       body.replaceChildren(stage);
     } else if (res.kind === "markdown") {
-      let mode = "rendered";
+      // Only the source view can highlight a requested line.
+      let mode = res.line ? "source" : "rendered";
       const drawMd = () => {
         if (mode === "rendered") {
+          const lines = previewLines(res.text);
+          const head = lines.slice(0, MAX_PREVIEW_LINES).join("\n");
+          const { node, shown } = _boundedMarkdown(document, head);
+          const count = shown.split("\n").length;
+          if (shown.length < head.length && !head.startsWith(`${shown}\n`)) {
+            showCutNote(`the start of the file, up to part of line ${count} of ${lines.length}`);
+          } else {
+            showCutNote(count < lines.length ? `lines 1–${count} of ${lines.length}` : "");
+          }
           const wrap = document.createElement("div");
           wrap.className = "studio-fp-md";
-          wrap.append(renderMarkdown(document, res.text || ""));
+          wrap.append(node);
           body.replaceChildren(wrap);
         } else {
           const { ol, targetEl } = renderCodeLines(res.text || "", res.line || null);
@@ -5093,7 +5147,7 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
           targetEl?.scrollIntoView?.({ block: "center" });
         }
       };
-      const toggleBtn = makeBtn("Source", btn => {
+      const toggleBtn = makeBtn(mode === "rendered" ? "Source" : "Rendered", btn => {
         mode = mode === "rendered" ? "source" : "rendered";
         btn.textContent = mode === "rendered" ? "Source" : "Rendered";
         drawMd();
@@ -5109,6 +5163,7 @@ export function mountLiveFilePreview({ document, mainEl, alive, runLive, listene
           frame.setAttribute("sandbox", "");
           frame.title = `Sanitized preview of ${res.name}`;
           frame.srcdoc = res.sanitizedHtml;
+          showCutNote("");
           body.replaceChildren(frame);
         } else {
           const { ol, targetEl } = renderCodeLines(res.text || "", res.line || null);
