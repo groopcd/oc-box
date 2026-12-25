@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -17,6 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import backups, backup_crypto as crypto, oc_box as box, vault
+from oc_box import credentials, tui_operation_io
 from oc_box import workspace_preferences as preferences
 from oc_box import tui_operations
 
@@ -97,6 +99,10 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.environment = contextlib.ExitStack()
         self.addCleanup(self.environment.close)
         self.environment.enter_context(patch.object(box, "check_backend"))
+        # Never prompt on the terminal running the tests.
+        self.approve = self.environment.enter_context(
+            patch.object(backups, "_approve_credentials", return_value=False)
+        )
         self.environment.enter_context(
             patch.object(backups, "command", side_effect=self.podman)
         )
@@ -987,7 +993,77 @@ class WorkspaceBackupTests(unittest.TestCase):
         )
         self.assertTrue((home / ".local/share/opencode/opencode.db").exists())
 
+    def test_an_archived_policy_is_never_installed_without_approval(self):
+        def policy(mode, env=(), vaulted=()):
+            return {"mode": mode, "env": list(env), "vault": list(vaulted)}
+
+        named = policy("selected", ["AWS_SECRET_ACCESS_KEY"], ["EXAMPLE_TOKEN"])
+        cases = (
+            # release, standalone, archived, kept without approval, asks
+            ("2.2.6", False, named, None, True),
+            ("2.2.6", False, policy("env"), None, True),
+            ("2.2.6", True, policy("env"), None, True),
+            ("2.2.6", True, policy("vault"), None, True),
+            # A crafted 1.x release must not turn "env" into a stored policy.
+            ("1.19.5", False, policy("env"), None, False),
+            ("2.2.6", False, policy("vault"), policy("vault"), False),
+            ("2.2.6", False, policy("selected"), policy("selected"), False),
+            ("2.2.6", False, policy("none"), policy("none"), False),
+        )
+        for index, (release, standalone, archived, kept, asks) in enumerate(cases):
+            with self.subTest(release=release, standalone=standalone, saved=archived):
+                self.approve.reset_mock()
+                self.data.update(
+                    opencode_version=release,
+                    standalone=standalone,
+                    credentials=archived,
+                )
+                box.atomic_json(self.path, self.data)
+                self.archive = self.root / f"unapproved-{index}.ocbox"
+                self.backup(portable=True)
+                _, restored = self.restore(self.root / f"unapproved-{index}")
+                self.assertEqual(restored.get("credentials"), kept)
+                if asks:
+                    self.approve.assert_called_once_with(archived)
+                else:
+                    self.approve.assert_not_called()
+
+    def test_dashboard_restore_keeps_the_archived_policy_only_on_request(self):
+        self.backup(portable=True)
+        for keeps in (False, True):
+            with self.subTest(keeps=keeps):
+                reviews = []
+                interaction = SimpleNamespace(
+                    stage=lambda _: None,
+                    dispatched=lambda: None,
+                    inspection=lambda _: None,
+                    review=lambda value: reviews.append(value) or True,
+                )
+                if keeps:
+                    interaction.keeps_credentials = True
+                destination = self.root / f"dashboard-{keeps}"
+                args = argparse.Namespace(
+                    project=destination,
+                    file=self.archive,
+                    identity=[self.identity],
+                    host=False,
+                )
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    backups.restore_backup(box, args, interaction=interaction)
+                shown = tui_operation_io.metadata(reviews[0])
+                self.assertEqual(shown["credential_mode"], "selected")
+                self.assertEqual(shown["credential_env"], [])
+                self.assertEqual(shown["credential_vault"], ["EXAMPLE_TOKEN"])
+                _, restored = box.find_workspace(destination)
+                self.assertEqual(
+                    restored.get("credentials"),
+                    self.data["credentials"] if keeps else None,
+                )
+                self.assertEqual("was not applied" in output.getvalue(), not keeps)
+        self.approve.assert_not_called()
+
     def test_credential_modes_roundtrip_without_vault_probe_or_unlock(self):
+        self.approve.return_value = True
         policies = (
             ("2.2.6", {"mode": "env", "env": [], "vault": []}),
             ("2.2.6", {"mode": "selected", "env": [], "vault": ["EXAMPLE_TOKEN"]}),
@@ -1050,10 +1126,11 @@ class WorkspaceBackupTests(unittest.TestCase):
                         _, restored = self.restore(
                             self.root / f"policy-restored-{index}-{portable}"
                         )
-                        self.assertEqual(restored["credentials"], expected)
+                        self.assertEqual(credentials.policy(restored), expected)
                         self.assertEqual(restored["opencode_version"], release)
 
     def test_full_real_encrypted_roundtrip_preserves_project_home_and_session_ids(self):
+        self.approve.return_value = True
         preferences.set_preferences(
             self.path,
             self.data["id"],
@@ -1977,6 +2054,35 @@ class BackupCliTests(unittest.TestCase):
                 box.main(["backup", "--output", "/tmp/synthetic.ocbox"])
         for sig, previous in old.items():
             self.assertEqual(signal.getsignal(sig), previous)
+
+
+class ApproveCredentialsTests(unittest.TestCase):
+    def test_only_the_typed_phrase_on_the_terminal_approves(self):
+        asked = {
+            "mode": "selected",
+            "env": ["AWS_SECRET_ACCESS_KEY"],
+            "vault": ["EXAMPLE_TOKEN"],
+        }
+        for reply, expected in (
+            (b"keep-credentials\n", True),
+            (b"\n", False),
+            (b"yes\n", False),
+            (b"keep-credentials not\n", False),
+        ):
+            with self.subTest(reply=reply):
+                ours, terminal = socket.socketpair()
+                self.addCleanup(terminal.close)
+                terminal.sendall(reply)
+                with patch.object(
+                    backups.os, "open", return_value=ours.detach()
+                ) as opened:
+                    self.assertIs(backups._approve_credentials(asked), expected)
+                self.assertEqual(opened.call_args.args[0], "/dev/tty")
+                shown = terminal.recv(4096).decode()
+                for text in ("selected", "AWS_SECRET_ACCESS_KEY", "EXAMPLE_TOKEN"):
+                    self.assertIn(text, shown)
+        with patch.object(backups.os, "open", side_effect=OSError(errno.ENXIO, "")):
+            self.assertFalse(backups._approve_credentials(asked))
 
 
 if __name__ == "__main__":

@@ -3707,7 +3707,8 @@ the host global database, or arbitrary paths outside those components.
 Without `--host`, neither mode captures the host-wide vault or host config.
 Env files inside the selected project are project data and are
 included; host env files outside it are not read.
-Workspace credential modes/policies are retained. A full workspace
+Workspace credential modes/policies are recorded; see
+[restore](#restore) for when they are applied again. A full workspace
 backup can include config/auth values already persisted inside the workspace,
 even though normal vault forwarding itself does not write them to config.
 
@@ -3900,11 +3901,29 @@ Restored project and staging roots are kept private (0700), even if the original
 root had broader permissions; permissions of ordinary files/subdirectories remain.
 
 The workspace restore does not unlock a vault or by itself install archived
-host settings. Workspace credential modes/policies are retained, with selections
-stored as names only. A restored default/global V2 workspace uses the restoring
+host settings. A restored default/global V2 workspace uses the restoring
 host's current vault. Restore archived host settings explicitly as described
 below, or provide matching host env/vault values before normal startup.
 Outside env files are excluded.
+
+**Archived credential policy.** A backup stores the workspace's credential mode
+and selected names (never values). The restored container's files come from the
+archive, so restore does not install a policy that could hand them host
+credentials unless you approve it. It shows the mode and names on your terminal;
+type `keep-credentials` to keep them. Anything else, or no controlling terminal,
+gives the restored workspace the default policy, and restore says so. The
+dashboard's restore review shows the same names and has a field for the same
+phrase. Policies that forward nothing (`none`, or `selected` without names) are
+kept without asking, as is global `vault` mode on a host-linked workspace, which
+is already the default there.
+
+The default is the one a new workspace of that kind gets: `none` for standalone
+workspaces; otherwise the global vault on 2.x, and automatic `_API_KEY`/`_TOKEN`
+and `pass_env` forwarding on 1.x or when the host has no vault. That can still be
+more than an archived `selected` policy named. Restore only archives you trust,
+and run `oc-box credentials` before the first start to choose less, for example
+`--credential-mode none --clear-credentials`.
+
 Copied auth/config and secrets stored in project/home/OS are part of
 the encrypted payload and remain present after restore. A failed operation
 cleans only its verified new project/volume/container/registry and preserves
