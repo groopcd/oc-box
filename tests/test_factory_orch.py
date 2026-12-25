@@ -1313,10 +1313,119 @@ class RemovingRunsTests(OrchestratorCase):
         self.start_coordinator()
         self.assertEqual(self.listed(), {ready, doubtful, unnamed})
 
-    def test_clearing_with_no_run_still_removes_old_programs(self):
-        reply = self.call("orch_clear", run_ids=[])
-        self.assertEqual(reply, {"ok": True, "removed": 0})
+    def test_clearing_with_nothing_to_remove_prunes_old_programs_once(self):
+        ready = self.ready()
+        output = self.command("clear-finished", confirm=True)
+        self.assertIn("No finished run to remove.", output)
+        self.assertIn("Removed 0 finished runs.", output)
         self.until(lambda: self.engines.called("prune"))
+        writers = len(self.orchestrator._writers)
+        for named in ([], ["F-" + "0" * 16], [ready]):
+            reply = self.call("orch_clear", run_ids=named)
+            self.assertEqual(reply, {"ok": True, "removed": 0})
+        self.assertEqual(len(self.orchestrator._writers), writers)
+        self.assertEqual(len(self.engines.called("prune")), 1)
+        self.shut_down()
+        self.start_coordinator()  # another one, which may once more
+        self.call("orch_clear", run_ids=[])
+        self.until(lambda: len(self.engines.called("prune")) == 2)
+
+    def test_after_a_clear_that_removed_runs_an_empty_one_starts_nothing(self):
+        self.call("orch_clear", run_ids=[self.discarded()])
+        self.until(lambda: self.engines.called("prune"))
+        writers = len(self.orchestrator._writers)
+        self.call("orch_clear", run_ids=[])
+        self.assertEqual(len(self.orchestrator._writers), writers)
+        # A run removed later prunes again, as before.
+        self.call("orch_clear", run_ids=[self.discarded()])
+        self.until(lambda: len(self.engines.called("prune")) == 2)
+
+    def held_removals(self, outcome=True):
+        """Removals that hang, as with an engine the container has stopped."""
+        release, pending = threading.Event(), []
+
+        def remove(link, args):
+            pending.append(link)
+            release.wait(30)
+            return {"removed": outcome}
+
+        self.engines.override["remove"] = remove
+        self.addCleanup(release.set)
+        return release, pending
+
+    def test_one_run_is_not_removed_again_while_it_is_being_removed(self):
+        run_id = self.start(approval="ask")
+        self.in_state(run_id, "awaiting_plan")
+        self.call("orch_stop", run_id=run_id)
+        release, pending = self.held_removals()
+        self.call("orch_discard", run_id=run_id)
+        self.until(lambda: pending)
+        for _ in range(20):
+            self.refused("not-stoppable", "orch_discard", run_id=run_id)
+        self.assertEqual(len(pending), 1)
+        release.set()
+        self.until(lambda: self.orchestrator.runs[run_id].removed)
+        self.refused("not-stoppable", "orch_discard", run_id=run_id)
+        self.assertEqual(len(pending), 1)
+
+    def test_a_removal_that_failed_may_be_asked_for_again(self):
+        run_id = self.ready()
+        release, pending = self.held_removals(outcome=False)
+        release.set()
+        for attempt in (1, 2):
+            self.until(lambda: not self.orchestrator.runs[run_id].removing)
+            self.call("orch_discard", run_id=run_id)
+            self.until(lambda: len(pending) == attempt)
+
+    def test_discarding_what_is_already_gone_starts_no_engine(self):
+        self.engines.override["remove"] = lambda link, args: {"removed": True}
+        failed = self.apply_run(self.ready(), "failed")
+        self.shut_down()
+        self.start_coordinator()  # which removes what the failed run left
+        self.until(lambda: self.orchestrator.runs[failed].removed)
+        removals = len(self.engines.called("remove"))
+        self.call("orch_discard", run_id=failed)
+        self.assertEqual(self.view(failed)["state"], "discarded")
+        time.sleep(0.2)
+        self.assertEqual(len(self.engines.called("remove")), removals)
+        self.refused("not-stoppable", "orch_discard", run_id=failed)
+        applied = self.apply_run(self.ready(), "applied")
+        self.until(lambda: self.orchestrator.runs[applied].removed)
+        removals = len(self.engines.called("remove"))
+        self.refused("not-stoppable", "orch_discard", run_id=applied)
+        self.assertEqual(len(self.engines.called("remove")), removals)
+
+    def test_a_leftover_waiting_for_a_slot_does_not_hold_up_reloading(self):
+        failed = self.apply_run(self.ready(), "failed")
+        busy = [self.ready(), self.ready()]
+        ready = self.ready()
+        release, pending = self.held_removals()
+        for run_id in busy:
+            self.call("orch_discard", run_id=run_id)
+        self.until(lambda: len(pending) == factory_orch._REMOVALS)
+        runs = self.orchestrator.runs
+        with self.orchestrator.lock:
+            runs[failed].leftover = True  # as a restart leaves it
+        time.sleep(0.5)  # many ticks: it must not be picked
+        with self.orchestrator.lock:
+            runs[ready].verify = True  # its results are to be read again
+        self.until(lambda: self.engines.called("stage-describe"))
+        self.assertEqual(len(pending), factory_orch._REMOVALS)
+        self.assertTrue(runs[failed].leftover)  # it still waits its turn
+        release.set()
+        self.until(lambda: len(pending) == len(busy) + 1)
+        self.until(lambda: not runs[failed].removing)
+
+    def test_only_a_few_removals_run_at_once(self):
+        runs = [self.ready() for _ in range(4)]
+        release, pending = self.held_removals()
+        for run_id in runs:
+            self.call("orch_discard", run_id=run_id)
+        self.until(lambda: len(pending) == factory_orch._REMOVALS)
+        time.sleep(0.3)
+        self.assertEqual(len(pending), factory_orch._REMOVALS)
+        release.set()
+        self.until(lambda: len(pending) == len(runs))
 
     def test_the_command_line_removes_only_when_confirmed(self):
         ready, gone, other = self.ready(), self.discarded(), self.discarded()
@@ -1361,6 +1470,12 @@ class RemovingRunsTests(OrchestratorCase):
             with self.subTest(action=action):
                 first = self.command(action, **options).splitlines()[0]
                 self.assertEqual(first.count(run_id), 1, first)
+
+    def test_the_advice_about_an_older_coordinator_works_while_runs_wait(self):
+        self.ready()
+        self.refused("shutdown-ready", "orch_shutdown")
+        advice = factory_client.ERRORS["orch-outdated"]
+        self.assertEqual(re.search("'(oc-box [a-z ]+)'", advice)[1], "oc-box stop")
 
     def test_an_older_coordinator_is_named_as_such(self):
         gone = self.discarded()

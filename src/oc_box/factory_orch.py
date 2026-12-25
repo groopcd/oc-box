@@ -107,6 +107,7 @@ _DENIED = (
 )
 _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
 _PENDING = 64  # requests kept per run
+_REMOVALS = 2  # engines removing results or old programs at once
 _STARTS = 1024  # remembered start keys
 _CHANGE_TICKS = 5
 _RELOAD_SECONDS = 30  # before a failed reload is tried again, doubling each time
@@ -366,6 +367,7 @@ class Run:
         self.wanted = 0  # higher: a user waits for these results
         self.restored = False  # saved by an earlier coordinator
         self.removed = False  # the engine confirmed the run's folder is gone
+        self.removing = False  # an engine is removing it now
         self.leftover = False  # an earlier coordinator may have left the folder
 
 
@@ -393,6 +395,8 @@ class Orchestrator:
         self._catalog_at = self._catalog_failed = 0.0
         self._catalog_loading = False
         self._drivers, self._writers, self._closers = [], [], []
+        self._removals = threading.BoundedSemaphore(_REMOVALS)
+        self._pruned = False  # old program folders were asked to go
         self._links = set()
         self._noted = collections.deque()  # (when, step and cause) journalled
         self._noting = threading.Lock()
@@ -1984,12 +1988,18 @@ class Orchestrator:
                 raise FactoryError("not-stoppable")
             if _recoverable(run):
                 raise FactoryError("recover-first")
+            # Each removal starts an engine: one at a time for a run, and none
+            # once its folder is gone.
+            if run.removing or (run.removed and run.state in ("applied", "discarded")):
+                raise FactoryError("not-stoppable")
             run.result, run.diff, run.outputs = None, "", {}
             run.verify = False
             if run.state != "applied":
                 run.state, run.reason = "discarded", None
             self._touch(run)
-        self._writer(self._remove_results, run, True)
+            remove = run.removing = not run.removed
+        if remove:
+            self._writer(self._remove_results, run, True)
         return {"ok": True}
 
     def _orch_delete(self, run_id):
@@ -2002,11 +2012,14 @@ class Orchestrator:
 
     def _orch_clear(self, run_ids):
         """Remove those of ``run_ids`` that are still removable, and then the old
-        engine program folders."""
+        engine program folders. With none to remove, those folders are pruned
+        only if this coordinator has not tried yet: each try starts an engine."""
         with self.lock:
             runs = [self.runs.get(run_id) for run_id in run_ids]
             runs = [run for run in runs if run is not None and _removable(run)]
-            self._forget(runs, programs=True)
+            programs = bool(runs) or not self._pruned
+            self._pruned = True
+            self._forget(runs, programs=programs)
         return {"ok": True, "removed": len(runs)}
 
     def _forget(self, runs, *, programs=False):
@@ -2026,8 +2039,9 @@ class Orchestrator:
             return
         link = None
         try:
-            link, _ = self._engine("tidy", "tool")
-            link.call("prune", {}, 300)
+            with self._removals:
+                link, _ = self._engine("tidy", "tool")
+                link.call("prune", {}, 300)
         except Exception:
             pass  # best effort: they stay private in the workspace home
         finally:
@@ -2044,6 +2058,17 @@ class Orchestrator:
     def _remove_results(self, run, for_good=False):
         """Best effort: what is left stays private in the workspace.
         ``for_good``: the user removed the run."""
+        with self._removals:
+            self._remove(run, for_good)
+
+    def _remove_leftover(self, run):
+        """``_verify_next`` took its removal slot."""
+        try:
+            self._remove(run, False)
+        finally:
+            self._removals.release()
+
+    def _remove(self, run, for_good):
         link = None
         try:
             link, _ = self._engine(run.id, "tool")
@@ -2055,6 +2080,8 @@ class Orchestrator:
         finally:
             if link is not None:
                 self._discard_link(link)
+            with self.lock:
+                run.removing = False
 
     def _orch_apply(self, run_id, head, ack_flags, ack_findings):
         with self.lock:
@@ -2266,10 +2293,13 @@ class Orchestrator:
                 work = self._verify_stored
             else:
                 run = next((r for r in self.runs.values() if r.leftover), None)
-                if run is None:
+                # Never one that would wait for a removal slot: this single
+                # thread also reloads results.
+                if run is None or not self._removals.acquire(blocking=False):
                     return None
                 run.leftover = False  # tried once; what stays is private
-                work = self._remove_results
+                run.removing = True
+                work = self._remove_leftover
         thread = threading.Thread(target=work, args=(run,), daemon=True)
         thread.start()
         return thread

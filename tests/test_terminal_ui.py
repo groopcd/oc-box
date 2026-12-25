@@ -20,87 +20,6 @@ from oc_box import file_preview_host, host_drop_input, terminal_ui
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
-PREFIX = b"\x1b]778;oc-box-factory:v1:open:"
-FRAME = PREFIX + b"ses_Synthetic123\a"
-
-
-class FactoryFramesTests(unittest.TestCase):
-    def test_exact_split_frame_preserves_other_controls(self):
-        before = b"\x1b[32m\x1b]0;title\a\x1bPqdata\x1b\\" + "🗝".encode()
-        after = b"\x1b[0m\x1b[?25hordinary\x1b]8;;https://example.test\x1b\\"
-        stream = before + FRAME + after
-        for split in range(len(stream) + 1):
-            with self.subTest(split=split):
-                parser = terminal_ui._FactoryFrames()
-                events = [
-                    *parser.feed(stream[:split], 5),
-                    *parser.feed(stream[split:], 5.2),
-                ]
-                self.assertEqual(
-                    b"".join(text for text, _ in events) + parser.finish(),
-                    before + after,
-                )
-                self.assertEqual(
-                    [ident for _, ident in events if ident], ["ses_Synthetic123"]
-                )
-
-    def test_noncanonical_nested_and_oversized_bytes_are_preserved(self):
-        cases = {
-            "factory-owned id": PREFIX + b"ses_" + b"a" * 32 + b"\a",
-            "empty": PREFIX + b"\a",
-            "wrong session": PREFIX + b"user123\a",
-            "extra field": PREFIX + b"ses_abc:more\a",
-            "terminal-control payload": PREFIX + b"ses_abc\x1b[Z\a",
-            "incorrect terminator": FRAME[:-1] + b"\x1b\\",
-            "raw C1 OSC": b"\x9d" + FRAME[2:],
-            "encoded C1 OSC": b"\xc2\x9d" + FRAME[2:],
-            "embedded OSC": b"\x1b]2;" + FRAME,
-            "embedded encoded C1 string": b"\xc2\x90q" + FRAME + b"\xc2\x9c",
-            "embedded APC": b"\x1b_Gnot-a-frame" + FRAME + b"\x1b\\",
-            "unfinished CSI": b"\x1b[31" + FRAME,
-            "ambiguous ESC": b"\x1b" + FRAME,
-            "unicode after ESC": b"\x1b" + "🗝".encode(),
-            "oversized ID": PREFIX + b"ses_" + b"x" * 1024 + b"\a",
-        }
-        for name, stream in cases.items():
-            with self.subTest(name=name):
-                parser = terminal_ui._FactoryFrames()
-                events = [
-                    event
-                    for value in stream
-                    for event in parser.feed(bytes((value,)), 5)
-                ]
-                self.assertEqual(
-                    b"".join(text for text, _ in events) + parser.finish(), stream
-                )
-                self.assertFalse(any(ident for _, ident in events))
-
-    def test_stale_eof_and_same_read_burst(self):
-        parser = terminal_ui._FactoryFrames()
-        hold = FRAME[:-2]
-        self.assertEqual(list(parser.feed(hold, 5)), [])
-        self.assertEqual(parser.expire(5.9), b"")
-        self.assertEqual(parser.expire(6), hold)
-        self.assertEqual(list(parser.feed(FRAME[-2:], 6.1)), [(FRAME[-2:], None)])
-        self.assertEqual(
-            list(parser.feed(FRAME + FRAME + b"end", 6.2)),
-            [(b"", "ses_Synthetic123"), (b"end", None)],
-        )
-        self.assertEqual(list(parser.feed(hold, 7)), [])
-        self.assertEqual(parser.finish(), hold)
-
-    def test_host_input_requires_a_frame_boundary(self):
-        parser = host_drop_input.PasteInput(lambda _: None, reserve_osc72=True)
-        for begin, end in (
-            (b"\x1b[200~fragment", b"\x1b[201~"),
-            (b"\x1b]72;t=", b"unknown\a"),
-            (b"\xe8", b"\xa1\x8c"),
-        ):
-            self.assertTrue(parser.safe_to_pause())
-            parser.feed(begin)
-            self.assertFalse(parser.safe_to_pause())
-            parser.feed(end)
-            self.assertTrue(parser.safe_to_pause())
 
 
 class FactoryTerminalTests(unittest.TestCase):
@@ -323,22 +242,6 @@ class FactoryLineKeyTests(unittest.TestCase):
             with self.subTest(control=control):
                 self.assertIsNone(self.line(control, b"yes\r"))
 
-    def test_idle_runs_only_while_nothing_is_typed(self):
-        calls = []
-
-        def idle():
-            calls.append(time.monotonic())
-            if len(calls) == 2:
-                os.write(self.master, b"a")  # typing starts, then pauses
-
-        with patch.object(terminal_ui, "_FACTORY_REFRESH_SECONDS", 0.1):
-            timer = threading.Timer(1.0, os.write, (self.master, b"b\r"))
-            timer.start()
-            self.addCleanup(timer.join)
-            self.assertEqual(self.line(idle=idle), b"ab\n")
-        self.assertEqual(len(calls), 2)
-        self.assertGreaterEqual(calls[1] - calls[0], 0.1)
-
 
 class FactoryClosingTests(unittest.TestCase):
     """A menu that ends by itself must not let typing through to the app."""
@@ -376,17 +279,14 @@ class FactoryClosingTests(unittest.TestCase):
             prompt="> ", deadline=float("inf"), cancelled=terminal.cancelled, **options
         )
 
-    def test_the_idle_limit_counts_from_input_and_not_from_redraws(self):
+    def test_the_idle_limit_counts_from_input(self):
         self.typing(*[(0.25, b"a")] * 6, (0.25, b"\r"))
         terminal = self.terminal(idle=0.6)
         self.assertEqual(self.read(terminal), b"aaaaaa\n")  # 1.75 s in all
         self.assertIsNone(terminal.closing_reason())
-        redraws = []
         started = time.monotonic()
-        with patch.object(terminal_ui, "_FACTORY_REFRESH_SECONDS", 0.1):
-            self.assertIsNone(self.read(terminal, idle=lambda: redraws.append(1)))
+        self.assertIsNone(self.read(terminal))
         self.assertLess(time.monotonic() - started, 1.5)
-        self.assertGreater(len(redraws), 2)
         self.assertEqual(terminal.closing_reason(), "idle")
 
     def test_each_way_of_ending_is_told_apart(self):
@@ -440,6 +340,31 @@ class FactoryClosingTests(unittest.TestCase):
                 self.assertLess(time.monotonic() - started, 2)
 
 
+# A host screen is asked for from another thread, as the channel does: here when
+# the app's stand-in signals. It is asked again until it has been shown.
+ASKING = r"""
+import signal, threading
+from oc_box import terminal_ui
+
+def asking(screen):
+    requests, wanted, shown = terminal_ui.HostRequests(), threading.Event(), []
+    signal.signal(signal.SIGUSR1, lambda *_: wanted.set())
+
+    def once(terminal, **options):
+        shown.append(True)
+        screen(terminal, **options)
+
+    def ask():
+        wanted.wait()
+        while not shown:
+            requests.show(once)
+
+    threading.Thread(target=ask, daemon=True).start()
+    return requests
+"""
+ASK = "os.kill(os.getppid(), signal.SIGUSR1)"
+CONTROLS = b"\x1b[?2004h\x1b]778;other\a text"
+
 DRIVER = r"""
 import fcntl, os, select, sys, termios
 from oc_box import file_preview_host, host_drop, terminal_ui
@@ -450,8 +375,7 @@ fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 assert terminal_ui.factory_terminal_available(0, 1)
 control = int(sys.argv[2])
 
-def open_menu(session_id, terminal, *, deadline, cancelled):
-    assert session_id == 'ses_Synthetic123'
+def host_screen(terminal, *, deadline, cancelled):
     assert not cancelled()
     assert terminal.line(deadline=deadline, cancelled=cancelled) is None
     for i, expected in enumerate((b'first\n', b'second\n')):
@@ -476,19 +400,21 @@ with patch.object(host_drop.sharing, 'protected_paths', return_value=()):
     drops = host_drop.Relay(None, {}, None, profile='kitty')
 raise SystemExit(terminal_ui.run_tui(
     [sys.executable, '-I', '-B', '-c', sys.argv[1]],
-    show_loading=False, file_drops=drops,
+    show_loading=False, refresh=0.1, file_drops=drops,
     preview_relay=file_preview_host.Relay(), preview_open=preview_open,
-    factory_open=open_menu,
+    factory_requests=asking(host_screen),
 ))
 """
 
 GUEST = rf"""
-import os, tty
+import os, signal, time, tty
 tty.setraw(0)
 os.write(1, {file_preview_host.PREFIX!r} + b'ready\a')
 os.write(1, b'\x1b]72;fake-drop\a\x1b]52;;?\a\x1b[32mREADY;')
-assert os.read(0, 1) == b'\r'  # the user asks for the menu
-os.write(1, {FRAME!r} + b'GUEST-SUFFIX\r\n')
+assert os.read(0, 1) == b'\r'  # the user asks for the screen
+{ASK}
+time.sleep(1)  # while the screen is up, nothing of the app's is shown
+os.write(1, b'GUEST-SUFFIX\r\n')
 seen = b''
 while b'DONE' not in seen:
     seen += os.read(0, 4096)
@@ -507,7 +433,7 @@ class FactoryNativeRelayTests(unittest.TestCase):
             self.addCleanup(os.close, fd)
         original = termios.tcgetattr(slave)
         process = subprocess.Popen(
-            [sys.executable, "-B", "-c", DRIVER, GUEST, str(control_read)],
+            [sys.executable, "-B", "-c", ASKING + DRIVER, GUEST, str(control_read)],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -550,7 +476,6 @@ class FactoryNativeRelayTests(unittest.TestCase):
             self.assertTrue(os.get_blocking(slave))
             self.assertIn(b"\x1b[32m", output)
             for stripped in (
-                FRAME,
                 file_preview_host.PREFIX,
                 b"fake-drop",
                 b"\x1b]52;",
@@ -573,7 +498,7 @@ from oc_box import terminal_ui
 os.setsid()
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-def open_menu(session_id, terminal, *, deadline, cancelled):
+def host_screen(terminal, *, deadline, cancelled):
     answer = terminal.line(
         prompt='CHOICE: ', deadline=deadline, cancelled=cancelled, echo=True
     )
@@ -581,7 +506,7 @@ def open_menu(session_id, terminal, *, deadline, cancelled):
 
 raise SystemExit(terminal_ui.run_tui(
     [sys.executable, '-I', '-B', '-c', sys.argv[1]],
-    show_loading=False, factory_open=open_menu,
+    show_loading=False, refresh=0.1, factory_requests=asking(host_screen),
 ))
 """
         enabled = (
@@ -596,15 +521,13 @@ def resized(*_):
     os.write(1, b'SIZE %d;' % sizes[-1])
 signal.signal(signal.SIGWINCH, resized)
 os.write(1, b'APP-SCREEN' + {enabled!r})
-# A frame nobody asked for, then replies the guest itself can provoke, then one
-# that follows a click.
-os.write(1, {FRAME!r} + b'UNASKED;')
+# Asked for while nobody has typed; only replies the guest itself can provoke
+# follow, and then a click.
+{ASK}
+os.write(1, b'UNASKED;')
 while not os.read(0, 4096).endswith(b'R'):
     pass
-os.write(1, {FRAME!r} + b'ANSWERED;\x05')
-while not os.read(0, 4096).endswith(b'M'):
-    pass
-os.write(1, {FRAME!r})
+os.write(1, b'ANSWERED;\x05')
 while len(sizes) < 2:
     signal.pause()
 """
@@ -613,7 +536,7 @@ while len(sizes) < 2:
             self.addCleanup(os.close, fd)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         process = subprocess.Popen(
-            [sys.executable, "-B", "-c", driver, guest],
+            [sys.executable, "-B", "-c", ASKING + driver, guest],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -632,6 +555,7 @@ while len(sizes) < 2:
             expect(b"UNASKED;")
             os.write(master, b"\x1b[?62;22c\x1b[I\x1b[12;40R")
             expect(b"ANSWERED;")
+            time.sleep(0.5)  # the relay has had its chances to take the request
             self.assertNotIn(b"CHOICE", output)
             self.assertNotIn(b"\x05", output)  # no answerback to mistake for typing
             os.write(master, b"\x1b[<0;10;5M")
@@ -673,23 +597,24 @@ from oc_box import terminal_ui
 os.setsid()
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-def open_menu(session_id, terminal, *, deadline, cancelled):
+def host_screen(terminal, *, deadline, cancelled):
     terminal.write('OPENED', deadline=deadline)
 
 raise SystemExit(terminal_ui.run_tui(
     [sys.executable, '-I', '-B', '-c', sys.argv[1]],
-    show_loading=False, factory_open=open_menu,
+    show_loading=False, factory_requests=asking(host_screen),
 ))
 """
         queries = 20000
         guest = rf"""
-import os, select, time, tty
+import os, select, signal, time, tty
 tty.setraw(0)
 os.write(1, b'\x1b[6n' * {queries} + b'ASKED;')
 time.sleep(2.5)
 while select.select([0], [], [], 1.5)[0]:
     os.read(0, 4096)
-os.write(1, {FRAME!r} + b'SENT;')
+{ASK}
+os.write(1, b'SENT;')
 time.sleep(1.5)
 os.write(1, b'END;')
 """
@@ -697,7 +622,7 @@ os.write(1, b'END;')
         for fd in (master, slave):
             self.addCleanup(os.close, fd)
         process = subprocess.Popen(
-            [sys.executable, "-B", "-c", driver, guest],
+            [sys.executable, "-B", "-c", ASKING + driver, guest],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -734,20 +659,20 @@ os.setsid()
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 terminal_ui._FACTORY_IDLE_SECONDS = 1.5
 
-def open_menu(session_id, terminal, *, deadline, cancelled):
+def host_screen(terminal, *, deadline, cancelled):
     terminal.line(prompt='CHOICE: ', deadline=deadline, cancelled=cancelled, echo=True)
 
 raise SystemExit(terminal_ui.run_tui(
     [sys.executable, '-I', '-B', '-c', sys.argv[1]],
-    show_loading=False, factory_open=open_menu,
+    show_loading=False, refresh=0.1, factory_requests=asking(host_screen),
 ))
 """
         guest = rf"""
-import os, tty
+import os, signal, tty
 tty.setraw(0)
 os.write(1, b'READY;')
 assert os.read(0, 1) == b'\r'
-os.write(1, {FRAME!r})
+{ASK}
 got = b''
 while not got.endswith(b'DONE'):
     got += os.read(0, 4096)
@@ -757,7 +682,7 @@ os.write(1, b'GOT %r;' % got)
         for fd in (master, slave):
             self.addCleanup(os.close, fd)
         process = subprocess.Popen(
-            [sys.executable, "-B", "-c", driver, guest],
+            [sys.executable, "-B", "-c", ASKING + driver, guest],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -775,9 +700,10 @@ os.write(1, b'GOT %r;' % got)
         try:
             expect(b"READY;")
             os.write(master, b"\r")
-            expect("Opening Factory\u2026".encode())
+            opening = "Opening the apply confirmation\u2026".encode()
+            expect(opening)
             expect(b"CHOICE: ")
-            self.assertLess(output.index(b"Opening Factory"), output.index(b"CHOICE"))
+            self.assertLess(output.index(opening), output.index(b"CHOICE"))
             os.write(master, b"DISC")
             expect(b"Press Enter to return to OpenCode.")
             self.assertIn(b"Factory closed: nothing was typed for", output)
@@ -807,15 +733,21 @@ os.write(1, b'GOT %r;' % got)
         self.assertNotIn(b"?25l", modes.resume())
         self.assertNotIn(b"u", modes.resume())
 
-    def test_pipe_is_transparent_even_with_callback(self):
+    def test_a_host_menu_starts_without_margins_or_an_origin(self):
+        modes = terminal_ui._HostModes()
+        modes.feed(b"\x1b[?69h\x1b[5;30s\x1b[3;9r\x1b[?6h\x1b[4h")
+        before, cleared, _ = modes.suspend().partition(b"\x1b[2J")
+        self.assertTrue(cleared)
+        for reset in (b"\x1b[?69l", b"\x1b[?6l", b"\x1b[r", b"\x1b[4l"):
+            self.assertIn(reset, before)
+
+    def test_pipe_is_transparent_even_with_a_request_handle(self):
         code = f"""
 import sys
 from oc_box import terminal_ui
-def refuse(*args, **kwargs):
-    raise SystemExit(99)
 raise SystemExit(terminal_ui.run_tui(
-    [sys.executable, '-I', '-c', {f"import os; os.write(1, {FRAME!r})"!r}],
-    factory_open=refuse,
+    [sys.executable, '-I', '-c', {f"import os; os.write(1, {CONTROLS!r})"!r}],
+    factory_requests=terminal_ui.HostRequests(),
 ))
 """
         result = subprocess.run(
@@ -826,5 +758,5 @@ raise SystemExit(terminal_ui.run_tui(
             env={**os.environ, "PYTHONPATH": str(SOURCE)},
         )
         self.assertEqual(
-            (result.returncode, result.stdout, result.stderr), (0, FRAME, b"")
+            (result.returncode, result.stdout, result.stderr), (0, CONTROLS, b"")
         )

@@ -550,13 +550,17 @@ def run_tui(command, *, file_drops=None):
             ),
             "preview_open": preview_open,
         }
-    factory_open = getattr(command, "factory_open", None)
+    factory_requests = getattr(command, "factory_requests", None)
     return relay(
         command,
         env=getattr(command, "environment", None),
         **({"file_drops": file_drops} if file_drops is not None else {}),
         **preview_options,
-        **({"factory_open": factory_open} if callable(factory_open) else {}),
+        **(
+            {"factory_requests": factory_requests}
+            if factory_requests is not None
+            else {}
+        ),
     )
 
 
@@ -7330,8 +7334,37 @@ def _inside_container():
     )
 
 
+def _factory_channel(path, data, owner, menu):
+    """The channel for the Factory screens inside OpenCode, unless turned off."""
+    try:
+        if __package__:
+            from . import factory_ui_channel
+        else:
+            import factory_ui_channel
+    except ImportError:
+        return None
+    if not factory_ui_channel.enabled():
+        return None
+    channel = factory_ui_channel.open_for_owner(
+        sys.modules[__name__],
+        path,
+        data,
+        owner,
+        start=menu._ensure,
+        confirm_apply=menu.confirm_apply,
+    )
+    if channel is None:
+        startup_output.line(
+            "oc-box: The Factory channel could not start, so /factory cannot show "
+            "its screens here. Use 'oc-box tui' or 'oc-box factory' instead.",
+            flush=True,
+        )
+    return channel
+
+
 def _default_factory_menu(path, data, args, version, owner):
-    """The /factory menu for a launch that could take ``--factory``, or None.
+    """What /factory needs on the host, for a launch that could take ``--factory``,
+    or None.
 
     Nobody asked for it, so a launch it does not fit goes on without it, and
     nothing about it, these checks included, may stop the launch.
@@ -7548,6 +7581,7 @@ def launch_client(path, data, args, version, exported, owner=None):
         owner.set_live_history_sync(live_sync is not None)
     live_sync_stop = None
     factory_menu = None
+    factory_channel = None
     try:
         if args.command == "web":
             assert owner is not None
@@ -7588,6 +7622,8 @@ def launch_client(path, data, args, version, exported, owner=None):
                     ) from None
             else:
                 factory_menu = _default_factory_menu(path, data, args, version, owner)
+            if factory_menu is not None:
+                factory_channel = _factory_channel(path, data, owner, factory_menu)
             if not lifecycle_output.concise():
                 startup_output.line(
                     "oc-box: Opening OpenCode; plugins and MCP servers may need time to initialize.",
@@ -7640,9 +7676,13 @@ def launch_client(path, data, args, version, exported, owner=None):
                     interactive=True,
                     ui_owner=True,
                     file_preview=file_open,
+                    **({"factory": True} if factory_menu is not None else {}),
                     **(
-                        {"factory_open": factory_menu.open}
-                        if factory_menu is not None
+                        {
+                            "factory_ui": factory_channel.name,
+                            "factory_requests": factory_menu.requests,
+                        }
+                        if factory_channel is not None
                         else {}
                     ),
                     **({"activity_timeline": True} if activity_timeline else {}),
@@ -7687,6 +7727,8 @@ def launch_client(path, data, args, version, exported, owner=None):
         earlier_failure = sys.exc_info()[0] is not None
         try:
             try:
+                if factory_channel is not None:
+                    factory_channel.close()
                 # A running workflow holds an owner lease, so stop it first.
                 if factory_menu is not None:
                     factory_menu.close()
@@ -8436,14 +8478,14 @@ def parser():
         action="store_const",
         const=True,
         default=None,
-        help="require the /factory menu and refuse to start without it; it works only on the launch that starts the workspace (host terminal, OpenCode 2.x), where it is on by default",
+        help="require /factory and refuse to start without it; it works only on the launch that starts the workspace (host terminal, OpenCode 2.x), where it is on by default",
     )
     factory_choice.add_argument(
         "--no-factory",
         dest="factory",
         action="store_const",
         const=False,
-        help="start without the /factory menu this time; save that with 'oc-box preferences --factory off'",
+        help="start without /factory this time; save that with 'oc-box preferences --factory off'",
     )
     image_preview_choice = result.add_mutually_exclusive_group()
     image_preview_choice.add_argument(

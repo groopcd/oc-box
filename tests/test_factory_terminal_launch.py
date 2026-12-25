@@ -1,4 +1,4 @@
-"""Exercise the explicit host launcher boundary for the Factory menu."""
+"""Exercise the explicit host launcher boundary for /factory."""
 
 import contextlib
 import io
@@ -114,7 +114,7 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
         attach.assert_not_called()
         credentials.assert_not_called()
 
-    def test_callback_cannot_arm_a_secondary_or_non_tui_client(self):
+    def test_factory_cannot_be_offered_to_a_secondary_or_non_tui_client(self):
         native_tui = [
             box.CONTAINER_OPENCODE,
             box.container_project(self.data),
@@ -144,8 +144,45 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
                             connection,
                             arguments,
                             interactive=True,
-                            factory_open=Mock(),
+                            factory=True,
                             **options,
+                        )
+        finally:
+            service.CONNECTION.reset(token)
+
+    def test_only_the_owner_tui_offering_factory_can_be_given_a_channel(self):
+        native_tui = [
+            box.CONTAINER_OPENCODE,
+            box.container_project(self.data),
+            "--server",
+            self.connection["url"],
+        ]
+        token = service.CONNECTION.set(self.connection)
+        try:
+            with (
+                patch("sys.stdin.isatty", return_value=True),
+                patch("sys.stdout.isatty", return_value=True),
+            ):
+                for name, offered in (
+                    ("a" * 32, False),
+                    ("a" * 31, True),
+                    ("../" + "a" * 29, True),
+                    ("a" * 32 + "\n", True),
+                    (1, True),
+                ):
+                    with (
+                        self.subTest(name=name, offered=offered),
+                        self.assertRaisesRegex(box.BoxError, "Factory channel"),
+                    ):
+                        service.client_command(
+                            box,
+                            self.data,
+                            self.connection,
+                            native_tui,
+                            interactive=True,
+                            ui_owner=True,
+                            factory=offered,
+                            factory_ui=name,
                         )
         finally:
             service.CONNECTION.reset(token)
@@ -155,6 +192,20 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
         without = ["publish", "relay", "wait", "history"]
         for outcome, events in (
             ("success", offered),
+            # With the channel to the screens inside OpenCode: it gets its own
+            # name and is closed before the menu that may stop the coordinator.
+            (
+                "channel",
+                [
+                    "publish",
+                    "start",
+                    "relay",
+                    "channel-close",
+                    "close",
+                    "wait",
+                    "history",
+                ],
+            ),
             ("start-error", ["publish", "start", "close", "wait"]),
             ("wait-error", ["publish", "start", "relay", "close", "wait"]),
             ("v1", []),
@@ -208,7 +259,7 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             if outcome == "default-close-error":
                 raise TypeError("private synthetic error")
 
-        menu = SimpleNamespace(start=start_menu, open=Mock(), close=close_menu)
+        menu = SimpleNamespace(start=start_menu, close=close_menu, requests=Mock())
         saved = {"factory": False} if outcome.startswith("saved-off") else {}
         unreadable = (
             box.BoxError("private synthetic error")
@@ -217,6 +268,7 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
         )
         flags = {
             "success": ["--factory"],
+            "channel": ["--factory"],
             "start-error": ["--factory"],
             "wait-error": ["--factory"],
             "v1": ["--factory"],
@@ -226,12 +278,22 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
         }.get(outcome, [])
         offered = outcome in (
             "success",
+            "channel",
             "wait-error",
             "saved-off-asked-for",
         ) or outcome in ("default", "default-close-error")
         owner.publish = publish_session
         owner.wait_clients = wait_until_clients_exit
         constructor = Mock(return_value=menu)
+        channel = SimpleNamespace(
+            name="7" * 32, close=lambda: events.append("channel-close")
+        )
+        open_channel = box._factory_channel
+
+        def factory_channel(*arguments):
+            if outcome == "channel":
+                return channel
+            return open_channel(*arguments)  # turned off below
 
         def relay(command, **options):
             events.append("relay")
@@ -241,12 +303,20 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
             self.assertNotIn("OPENAI_API_KEY", options["env"])
             self.assertNotIn("OC_BOX_FACTORY_TUI", options["env"])
             self.assertNotIn(self.connection["password"], " ".join(command))
+            self.assertEqual(
+                marker.get("OC_BOX_FACTORY_UI"),
+                channel.name if outcome == "channel" else None,
+            )
             if offered:
                 self.assertEqual(marker["OC_BOX_FACTORY_TUI"], "1")
-                self.assertIs(options["factory_open"], menu.open)
+                # The host's apply confirmation is reachable only with a channel.
+                self.assertIs(
+                    options.get("factory_requests"),
+                    menu.requests if outcome == "channel" else None,
+                )
             else:
                 self.assertNotIn("OC_BOX_FACTORY_TUI", marker)
-                self.assertNotIn("factory_open", options)
+                self.assertNotIn("factory_requests", options)
             return 0
 
         args = box.parser().parse_args(["start", *flags])
@@ -260,8 +330,14 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
                 ),
                 patch.dict(
                     os.environ,
-                    {"OPENAI_API_KEY": "synthetic-key", "OC_BOX_FACTORY_TUI": "1"},
+                    {
+                        "OPENAI_API_KEY": "synthetic-key",
+                        "OC_BOX_FACTORY_TUI": "1",
+                        "OC_BOX_FACTORY_UI": "8" * 32,
+                        "OC_BOX_FACTORY_CHANNEL": "0",
+                    },
                 ),
+                patch.object(box, "_factory_channel", side_effect=factory_channel),
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
                 patch("sys.stdin.isatty", return_value=True),

@@ -1,0 +1,5 @@
+{
+  "name": "oc-box-factory-native-prototype",
+  "type": "module",
+  "exports": { "./tui": "./tui.tsx" }
+}

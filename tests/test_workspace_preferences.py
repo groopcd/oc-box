@@ -1417,18 +1417,18 @@ class WorkspacePreferenceCliTests(_WorkspaceFixture):
         box = self.box()
         with patch.dict(os.environ, {}, clear=True):
             self.assertIn(
-                "Factory menu preference: enabled (default).", self.invoke(box)
+                "/factory command preference: enabled (default).", self.invoke(box)
             )
             self.assertIn(
-                "Saved Factory menu preference: disabled.",
+                "Saved /factory command preference: disabled.",
                 self.invoke(box, "--factory", "off"),
             )
             self.assertIs(preferences.read(self.path, WORKSPACE)["factory"], False)
             self.assertIn(
-                "Factory menu preference: disabled (saved).", self.invoke(box)
+                "/factory command preference: disabled (saved).", self.invoke(box)
             )
             self.assertRegex(
-                self.invoke(box, "--table"), r"Factory menu[^\n]*disabled[^\n]*saved"
+                self.invoke(box, "--table"), r"/factory command[^\n]*disabled[^\n]*saved"
             )
             saved = json.loads(self.invoke(box, "--factory", "on", "--json"))
             self.assertIs(saved["factory"], True)

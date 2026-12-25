@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from oc_box import factory_agent, factory_relay, factory_result
+from oc_box import factory_agent, factory_relay, factory_result, factory_terminal_orch
 from oc_box import factory_engine_stages as engine_stages
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_orch_stages as stages
@@ -728,6 +728,24 @@ class VerifyTests(SeamFixture):
             {"path": ".opencode/plugins/x.js", "category": "opencode"},
         )
         self.assertEqual(ctx.result["flags_total"], 121)
+
+    def test_a_cut_list_of_flags_keeps_the_files_the_diff_cannot_show(self):
+        # A hundred and ten scripts that no folder can sum up, ahead of two files
+        # whose content is left out.
+        files = {f"{number:03}.sh": "#\n" for number in range(110)}
+        files.update({"a.bin": "\0", "b.bin": "\0"})
+        ctx = self.context(files)
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        flags = ctx.result["flags"]
+        self.assertEqual(len(flags), 100)
+        self.assertEqual(
+            flags[-1], {"path": "(2 more files)", "category": "not-shown"}
+        )
+        self.assertEqual(ctx.result["flags_total"], 112)
+        listed, changes = factory_terminal_orch.flagged_changes(ctx.result, ctx.diff)
+        self.assertIn("cannot show the content of these", listed)
+        self.assertIn("  ! (2 more files)", listed)
+        self.assertEqual(changes, ctx.diff.removesuffix("\n"))
 
     def test_new_files_git_status_will_not_show_are_flagged(self):
         (self.project / ".gitignore").write_text("vendor/\n.env*\n")

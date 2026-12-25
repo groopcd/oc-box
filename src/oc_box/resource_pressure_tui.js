@@ -190,6 +190,8 @@ export function install(context, read = readStatus) {
   let nextNotice = 0
 
   function toast(message, variant) {
+    // The Factory screens count no row as read while this covers it.
+    globalThis[Symbol.for("oc-box.toast-until")] = Date.now() + 5500
     try { context.ui.toast.show({ title: "Resource status", message, variant, duration: 5000 }) } catch {
       // Optional presentation cannot affect the native client's operation.
     }

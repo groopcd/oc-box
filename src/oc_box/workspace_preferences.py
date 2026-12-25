@@ -74,7 +74,7 @@ INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
     "Live history sync sidebar preference must be a boolean."
 )
 INVALID_FEATURES_SIDEBAR = "Features sidebar preference must be a boolean."
-INVALID_FACTORY = "Factory menu preference must be a boolean."
+INVALID_FACTORY = "Factory preference must be a boolean."
 PODMAN_ARGS_OPEN_WARNING = (
     "Affects only workspaces created with --podman-arg. oc-box checks container "
     "mounts, but a deliberately hostile container can hide one unless the strict "
@@ -247,13 +247,13 @@ PREFERENCES = (
     ),
     Preference(
         "factory",
-        "Factory menu",
+        "/factory command",
         DEFAULT_FACTORY,
-        help="save whether future launches that start the workspace offer the /factory menu (default: on; --factory and --no-factory override it for one launch)",
-        note="The /factory menu changes on the next launch that starts the workspace.",
+        help="save whether future launches that start the workspace offer /factory (default: on; --factory and --no-factory override it for one launch)",
+        note="Whether /factory is offered changes on the next launch that starts the workspace.",
         invalid=INVALID_FACTORY,
-        control_label="Factory menu (/factory in the terminal)",
-        saved_label="Factory menu",
+        control_label="Factory (/factory in the terminal)",
+        saved_label="/factory command",
     ),
     Preference(
         "startup_logo",

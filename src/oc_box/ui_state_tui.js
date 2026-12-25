@@ -7,7 +7,7 @@ export default Plugin.define({
   id: "oc-box.ui-state.tui",
   setup(context) {
     const stopReporter = setupReporter(context)
-    setupFactoryCommand(context)
+    const stopFactory = setupFactoryCommand(context)
     const runtimeState = {}
     const runtimeListeners = new Set()
     const setRuntime = (key, value) => {
@@ -61,7 +61,8 @@ export default Plugin.define({
       )
       : undefined
     if (!process.env.OC_BOX_FILE_PREVIEW_ROOTS) {
-      return stopActivity || stopInline || stopPressure || stopHistorySync || stopFeaturesSidebar ? async () => {
+      return stopActivity || stopInline || stopPressure || stopHistorySync || stopFeaturesSidebar || stopFactory ? async () => {
+        stopFactory?.()
         stopActivity?.()
         stopInline?.()
         stopPressure?.()
@@ -95,6 +96,7 @@ export default Plugin.define({
     })
     return async () => {
       stopped = true
+      stopFactory?.()
       stopPreview?.()
       stopActivity?.()
       stopInline?.()
@@ -106,17 +108,37 @@ export default Plugin.define({
   },
 })
 
+// Why /factory cannot show its screens: fixed, each with what to do instead.
+const FACTORY_INSTEAD = "\nUse 'oc-box tui' or 'oc-box factory' on your computer."
+const FACTORY_UNAVAILABLE = {
+  command: `This OpenCode version cannot offer /factory.${FACTORY_INSTEAD}`,
+  client: `This OpenCode version cannot show Factory's screens.${FACTORY_INSTEAD}`,
+  off: `Factory's screens are off in this window.${FACTORY_INSTEAD}`,
+  old: "The running Factory is from an older release.\nRun 'oc-box stop' on your computer, then start the " +
+    "workspace again. Changes waiting to be applied carry over.",
+  unreachable: `Factory cannot be reached from this window.${FACTORY_INSTEAD}`,
+}
+
 function setupFactoryCommand(context) {
-  // The host sets this flag for its owning launch. The frame carries no authority.
+  // The host sets this flag for its owning launch.
   if (
     process.env.OC_BOX_FACTORY_TUI !== "1" ||
     process.env.OC_BOX_CONTAINER !== "1" ||
-    !process.stdout.isTTY ||
+    !process.stdout.isTTY
+  ) return
+  const say = (message) => {
+    try {
+      context.ui.toast.show({ message, variant: "warning" })
+    } catch {
+      // Without toasts there is nowhere to say it.
+    }
+  }
+  if (
     typeof context.keymap?.layer !== "function" ||
     typeof context.ui?.router?.current !== "function" ||
     typeof context.data?.session?.get !== "function" ||
     typeof context.data?.location?.default !== "function"
-  ) return
+  ) return say(FACTORY_UNAVAILABLE.command)
 
   function selectedSession() {
     try {
@@ -131,6 +153,18 @@ function setupFactoryCommand(context) {
     }
   }
 
+  // The host names a channel only when the screens can be served.
+  const channel = process.env.OC_BOX_FACTORY_UI
+  let screens
+  let stopped = false
+  const loading = /^[0-9a-f]{32}$/.test(channel ?? "")
+    ? import("./factory_tui.tsx").then(({ install }) => {
+      if (!stopped) screens = install(context, { name: channel })
+    }).catch(() => {
+      // An OpenCode release that cannot load them: /factory says so.
+    })
+    : undefined
+
   try {
     // OpenCode disposes the layer when the plugin is unloaded or reloaded.
     context.keymap.layer(() => ({
@@ -142,14 +176,26 @@ function setupFactoryCommand(context) {
         palette: true,
         slash: { name: "factory" },
         enabled: () => selectedSession() !== undefined,
-        run: () => {
+        run: async () => {
           const id = selectedSession()
-          if (id !== undefined) process.stdout.write(`\x1b]778;oc-box-factory:v1:open:${id}\x07`)
+          if (id === undefined) return
+          if (!loading) return say(FACTORY_UNAVAILABLE.off)
+          await loading
+          if (!screens) return say(FACTORY_UNAVAILABLE.client)
+          const problem = await screens.open(id).catch(() => "channel")
+          if (!problem) return
+          say(problem === "orch-unsupported" ? FACTORY_UNAVAILABLE.old : FACTORY_UNAVAILABLE.unreachable)
         },
       }],
     }))
   } catch {
     // An incompatible command API must not disable the other add-ons.
+  }
+  if (channel !== undefined) {
+    return () => {
+      stopped = true
+      screens?.close()
+    }
   }
 }
 

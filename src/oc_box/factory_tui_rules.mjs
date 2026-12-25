@@ -1,0 +1,838 @@
+// The Factory screens inside OpenCode: everything that needs no OpenCode, so it
+// runs under `node --test`. What they read and change goes over the channel to
+// the host, which refuses what it does not offer.
+
+import { randomUUID } from "node:crypto"
+import { connect } from "node:net"
+
+export const DIRECTORY = "/run/oc-box-factory-ui" // as factory_ui_relay.py
+export const REPLY_LIMIT = 600 * 1024
+export const DWELL_MS = 150 // how long rows must stay up before they count
+export const ARM_MS = 1000 // after the last row, before a key may allow anything
+export const WRITE_TIMEOUT = 60000 // starting Factory takes a while
+export const APPLY_TIMEOUT = 4 * 60 * 60 * 1000 // the user reads and types on the host
+export const GOAL_BYTES = 4000
+export const ANSWER_BYTES = 1000
+export const MESSAGE_BYTES = 2000
+export const TRANSCRIPT_SHOWN = 512 * 1024 // characters kept of one agent's entries
+
+export const channelName = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value)
+
+// ---- the channel ----------------------------------------------------------------
+
+function parseReply(buffer, id) {
+  try {
+    const reply = JSON.parse(buffer.subarray(0, buffer.indexOf(10)).toString("utf8"))
+    if (reply?.v !== 1 || reply.id !== id) return broken
+    if (reply.ok === true && reply.data && typeof reply.data === "object") return reply
+    if (reply.ok === false && /^[a-z-]{1,40}$/.test(reply.error)) return reply
+  } catch {
+    // A broken reply reads as no channel.
+  }
+  return broken
+}
+
+const broken = Object.freeze({ ok: false, error: "channel" })
+
+// One request per connection; nothing is sent twice.
+export function createChannel(name, { directory = DIRECTORY, timeout = 10000 } = {}) {
+  let sequence = 0
+  return (action, payload = {}, options = {}) => new Promise((resolve) => {
+    const id = sequence = (sequence % 0x7ffffffe) + 1
+    const chunks = []
+    let size = 0
+    let settled = false
+    const socket = connect(`${directory}/${name}.sock`)
+    const done = (reply) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      resolve(reply)
+    }
+    const timer = setTimeout(() => done(broken), options.timeout ?? timeout)
+    socket.on("error", () => done(broken))
+    socket.on("end", () => done(broken))
+    socket.on("data", (chunk) => {
+      size += chunk.length
+      if (size > REPLY_LIMIT) return done(broken)
+      chunks.push(chunk)
+      if (chunk.includes(10)) done(parseReply(Buffer.concat(chunks), id))
+    })
+    const generation = options.generation ?? null
+    socket.write(`${JSON.stringify({ v: 1, id, action, payload, generation })}\n`)
+  })
+}
+
+// The screens open where an orchestrator answers, or none runs yet and they can
+// start it. "" then, else why not, as a code.
+export async function answers(ask) {
+  const reply = await ask("orch_snapshot", {}, { timeout: 1500 })
+  if (reply.ok) return Array.isArray(reply.data.runs) ? "" : "channel"
+  return reply.error === "unavailable" ? "" : reply.error
+}
+
+export function capable(context) {
+  return typeof context?.ui?.router?.register === "function" &&
+    typeof context.ui.router.navigate === "function" &&
+    typeof context.ui.router.current === "function" &&
+    typeof context.ui.dialog?.select === "function" &&
+    typeof context.ui.dialog.set === "function" &&
+    typeof context.ui.dialog.prompt === "function" &&
+    // Without it nothing could tell whether text to approve was on screen.
+    typeof context.renderer?.currentRenderBuffer?.getRealCharBytes === "function" &&
+    typeof context.keymap?.layer === "function" &&
+    typeof context.keymap.mode?.current === "function"
+}
+
+export const ERROR_TEXT = {
+  channel: "Factory cannot be reached from here.",
+  unavailable: "Factory is not running for this workspace.",
+  unverified: "Factory's reply could not be verified.",
+  "rate-limited": "Too many requests; trying again.",
+  "results-loading": "The run's saved results are still loading.",
+  changed: "This has changed since you opened it.",
+  "not-found": "That run is no longer listed.",
+  "output-lost": "That check's output was not kept after a restart.",
+  "orch-unsupported": "This Factory coordinator cannot show runs here.",
+}
+
+export const errorText = (code) => ERROR_TEXT[code] ?? "Factory could not answer."
+
+// ---- changes --------------------------------------------------------------------
+
+export const UNCONFIRMED_TEXT = "Not confirmed: check the run before trying again. Nothing was retried."
+
+// What a refusal says, as the command line does. Nothing was changed.
+export const REFUSED_TEXT = {
+  unavailable: "Factory is not available for this workspace.",
+  invalid: "Invalid Factory request.",
+  "request-conflict": "This Factory start request key already belongs to different inputs.",
+  "receipt-expired": "This Factory start receipt is no longer available. Check the run list before starting another run.",
+  "receipt-capacity": "This Factory coordinator has reached its start receipt limit. Check the run list before starting another run.",
+  "orch-limit": "Factory has as many unfinished or unrecovered runs as it allows. Finish, stop, recover or discard one first.",
+  "orch-project-model": "The project's config defines or changes the chosen model's endpoint or key, so Factory will not use it. Choose a model from your own setup.",
+  "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
+  "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
+  "orch-outdated": "The running Factory coordinator is from an older release. Run 'oc-box stop' (it interrupts working runs; runs waiting to be applied carry over), open the workspace again and retry. With no run unfinished, 'oc-box factory shutdown' is enough.",
+  "orch-restarted": "Factory restarted while you were deciding, so nothing was sent. Check the run and try again.",
+  "owner-required": "Open the workspace with 'oc-box start' first.",
+  "workspace-stopped": "The workspace container is not running.",
+  "not-found": "No matching Factory run was found in this workspace.",
+  "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
+  "request-gone": "That question no longer waits for an answer.",
+  "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
+  "agent-finished": "That agent has already finished.",
+  "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
+  "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
+  "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
+  "results-loading": "The run's saved results are still loading. Try again in a moment.",
+  storage: "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
+}
+
+// Why the host's confirmation did not apply. RUN_ID is filled in by the screen.
+const BY_COMMAND = "To apply, run 'oc-box factory show RUN_ID' on your computer: it prints the command."
+export const APPLY_TEXT = {
+  declined: "Nothing was applied.",
+  "confirm-paused": "Nothing was applied. Wait half a minute after a refusal, then press y again.",
+  "confirm-off": `Confirming is off in this window after three refusals. ${BY_COMMAND}`,
+  "confirm-unavailable": `The confirmation could not be shown. ${BY_COMMAND}`,
+  "confirm-too-large": `This result is too large to confirm here. ${BY_COMMAND}`,
+  "head-mismatch": "This run's result is not the one you read. Read the results again.",
+  "not-appliable": "These changes cannot be applied now. Read the run's results.",
+  "ack-required": "Confirm the flagged files and review objections before applying.",
+}
+// The host answers an apply once its confirmation is gone, so the next key may
+// act. With no answer it may still be up.
+export const confirmationGone = (outcome) => outcome.code !== "channel"
+
+export function refusedText(code) {
+  if (code === "rate-limited") return "Too many changes at once. Nothing was changed."
+  return APPLY_TEXT[code] ?? REFUSED_TEXT[code] ?? "Factory refused that. Nothing was changed."
+}
+
+// One change, sent once. Never repeated, whatever becomes of it.
+export async function write(ask, action, payload, generation, timeout = WRITE_TIMEOUT) {
+  const reply = await ask(action, payload, { generation, timeout })
+  if (reply.ok) return { ok: true, data: reply.data }
+  // No reply, or one that cannot be trusted: the change may have been made.
+  const uncertain = reply.error === "channel" || reply.error === "unverified"
+  const text = uncertain ? UNCONFIRMED_TEXT : refusedText(reply.error)
+  return { ok: false, code: reply.error, uncertain, text }
+}
+
+// The screens never apply: the host shows its own confirmation and applies the
+// head named here, if the user types its code there.
+export const applyRun = (ask, run, generation) =>
+  write(ask, "apply", { run_id: run.id, head: run.result.head }, generation, APPLY_TIMEOUT)
+
+// The snapshot, starting Factory where none runs. Only ever called for a key that
+// says it starts it.
+export async function ensureFactory(ask) {
+  const reply = await ask("orch_snapshot")
+  if (reply.ok || reply.error !== "unavailable") return reply
+  const started = await ask("start", {}, { timeout: WRITE_TIMEOUT })
+  return started.ok ? ask("orch_snapshot") : started
+}
+
+export async function startRun(ask, inputs, id = randomUUID().replaceAll("-", "")) {
+  const snapshot = await ensureFactory(ask)
+  if (!snapshot.ok) return { ok: false, text: refusedText(snapshot.error) } // the run was not sent
+  const { generation } = snapshot.data
+  return write(ask, "orch_start", { request_key: `${generation}.${id}`, ...inputs }, generation)
+}
+
+const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u
+
+// As factory_orch_protocol.normalize, so that what is shown is what is sent.
+export function normalize(value) {
+  const tidy = String(value ?? "").replaceAll("\r\n", "\n").replaceAll("\r", "\n").replaceAll("\t", "    ")
+  return [...tidy].filter((char) => char === "\n" || !UNPRINTABLE.test(char)).join("")
+}
+
+export const textProblem = (text, limit) =>
+  (!text.trim() ? "empty" : Buffer.byteLength(text) > limit ? "long" : "")
+
+// ---- untrusted text -------------------------------------------------------------
+
+// What factory_text.visible writes out. The host has already done this; here it is
+// a second pass that changes nothing in text escaped there.
+const UNREADABLE = /[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800\uFFFC\u{16FE4}\u{1D159}]/u
+// The code points Python's bidirectional classes R, AL and AN cover.
+const RIGHT_TO_LEFT = /[\u{5BE}-\u{605}\u{608}\u{60B}\u{60D}\u{61B}-\u{669}\u{66B}-\u{6DD}\u{6E5}-\u{6E6}\u{6EE}-\u{6EF}\u{6FA}-\u{7F5}\u{7FA}-\u{8E2}\u{200F}\u{FB1D}-\u{FB28}\u{FB2A}-\u{FD3D}\u{FD50}-\u{FDC7}\u{FDF0}-\u{FDFC}\u{FE70}-\u{FEFC}\u{10800}-\u{1091B}\u{10920}-\u{10B35}\u{10B40}-\u{10FF6}\u{1E800}-\u{1EEBB}]/u
+
+export function visible(value, { prose = false } = {}) {
+  const text = String(value ?? "").replaceAll("\t", "    ")
+  if (/^[\x20-\x7e\n]*$/.test(text)) return text
+  let out = ""
+  for (const char of text) {
+    const readable = char === "\n" || char === " " ||
+      (!UNREADABLE.test(char) && (prose || !RIGHT_TO_LEFT.test(char)))
+    out += readable
+      ? char
+      : `\u27e6U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}\u27e7`
+  }
+  return out
+}
+
+const exact = (value) => visible(value)
+const words = (value) => visible(value, { prose: true })
+const one = (value) => words(value).replaceAll("\n", " ")
+const name = (value) => exact(value).replaceAll("\n", " ")
+// Multi-line text is indented, so it cannot pose as a line of the screen.
+const quote = (value) => words(value).split("\n").map((line) => `  | ${line}`).join("\n")
+
+// ---- rows, paging and what was read ----------------------------------------------
+
+// Anything beyond ASCII counts as two cells: wrapping early is safe, late is not.
+const cells = (char) => (char.codePointAt(0) < 0x80 ? 1 : 2)
+
+function kindOf(line, diff) {
+  if (!diff) return "text"
+  if (/^(diff |index |--- |\+\+\+ |@@)/.test(line)) return "meta"
+  if (line.startsWith("+")) return "add"
+  if (line.startsWith("-")) return "del"
+  return "text"
+}
+
+// Every row fits `width` cells, so the screen never clips or re-wraps one. Text
+// breaks between words and a diff anywhere, as in the host's confirmation.
+export function wrapRows(text, width, { diff = false } = {}) {
+  const rows = []
+  const limit = Math.max(8, width)
+  for (const line of words(text).split("\n")) {
+    const kind = kindOf(line, diff)
+    if (line.length <= limit && /^[\x20-\x7e]*$/.test(line)) {
+      rows.push({ text: line, kind })
+      continue
+    }
+    let row = ""
+    let used = 0
+    let start = 0 // cells the row begins with
+    const next = () => {
+      rows.push({ text: row, kind })
+      row = "\u21b3 "
+      used = start = 3
+    }
+    for (const piece of diff ? [line] : line.split(/( +)/)) {
+      // A word that fits a row of its own is not split.
+      if (!diff && used > start && piece[0] !== " ") {
+        const size = [...piece].reduce((sum, char) => sum + cells(char), 0)
+        if (used + size > limit && 3 + size <= limit) next()
+      }
+      for (const char of piece) {
+        if (used + cells(char) > limit) next()
+        row += char
+        used += cells(char)
+      }
+    }
+    rows.push({ text: row, kind })
+  }
+  return rows
+}
+
+// The rows of a text that only grows: what was wrapped is kept. A diff can be
+// 8 MiB, and it arrives in pages.
+export function createWrapper() {
+  let done = { key: "", text: "", rows: [] }
+  return (text, width, { diff = false, epoch = 0 } = {}) => {
+    const key = `${width}:${diff}:${epoch}`
+    const grown = key === done.key && done.text !== "" && text.startsWith(done.text) &&
+      (text.length === done.text.length || text[done.text.length] === "\n")
+    if (!grown) {
+      done = { key, text, rows: text ? wrapRows(text, width, { diff }) : [] }
+    } else if (text.length > done.text.length) {
+      const added = wrapRows(text.slice(done.text.length + 1), width, { diff })
+      done = { key, text, rows: done.rows.concat(added) }
+    }
+    return done.rows
+  }
+}
+
+export const clampTop = (top, total, height) => Math.max(0, Math.min(top, total - height))
+
+// Rows 0..high-1 have been on screen. A jump past unseen rows adds nothing.
+export function cover(high, top, height, total) {
+  if (height <= 0 || top > high) return high
+  return Math.min(total, Math.max(high, top + height))
+}
+
+// What was read of one text. Another width wraps it anew, so it starts over; a
+// change of height alone does not, the rows being the same. Rows count only after
+// they stayed up with nothing drawn over them. `doneAt` is when the last row of
+// the whole text counted.
+export function track(seen, { top, width, height, total, epoch = 0, now, more, covered }) {
+  const layout = `${width}:${epoch}`
+  if (seen?.layout !== layout) return { layout, high: 0, top, height, total, since: now }
+  // Rows that have only now come into view must stay up like any others.
+  if (top !== seen.top || height !== seen.height || total !== seen.total) {
+    const doneAt = total === seen.total ? seen.doneAt : undefined
+    return { layout, high: seen.high, top, height, total, since: now, doneAt }
+  }
+  if (now - seen.since < DWELL_MS) return seen
+  const high = cover(seen.high, top, height, total)
+  if (high !== seen.high && covered()) return { ...seen, since: now, blocked: true }
+  const done = !more && total > 0 && high >= total
+  if (high === seen.high && done === (seen.doneAt !== undefined)) return seen
+  return { layout, high, top, height, total, since: seen.since, doneAt: done ? seen.doneAt ?? now : undefined }
+}
+
+// After the screen was out of sight, rows must stay up and the delay runs again.
+export const rearm = (seen, now) =>
+  seen && { ...seen, since: now, doneAt: seen.doneAt === undefined ? undefined : now }
+
+// Whether what is on screen in `box` differs from `rows`: a dialog, a toast or
+// another add-on drawn there changes the characters. Read from the last frame the
+// renderer drew, which works with the mouse on or off. Unknown counts as covered.
+export function covered(renderer, box, rows) {
+  const frame = renderer?.currentRenderBuffer
+  if (typeof frame?.getRealCharBytes !== "function" || !box) return true
+  const lines = new TextDecoder().decode(frame.getRealCharBytes(true)).split("\n")
+  for (let i = 0; i < box.height; i++) {
+    const shown = (lines[box.y + i] ?? "").slice(box.x).trimEnd()
+    if (shown !== (rows[i] ?? "").trimEnd()) return true
+  }
+  return false
+}
+
+// "open" only once all of an unchanged text was read, and a moment has passed.
+export function gate(seen, now, stale) {
+  if (stale) return "stale"
+  if (seen?.doneAt === undefined) return "unread"
+  return now - seen.doneAt >= ARM_MS ? "open" : "arming"
+}
+
+// `anytime` is for the answer that allows nothing.
+export const allows = (action, state) => (action.anytime ? state !== "stale" : state === "open")
+
+// A text that arrives in pages. Until the last one, a line still being received
+// is held back, so rows already shown never change.
+export function joinPages(pages, more) {
+  const text = pages.join("")
+  if (!more) return text.replace(/\n$/, "")
+  return text.slice(0, Math.max(0, text.lastIndexOf("\n")))
+}
+
+export function createDocument(fetch) {
+  const pages = []
+  let next = 0
+  let shown = ""
+  let loading
+  return {
+    text: () => shown,
+    more: () => next !== null,
+    epoch: () => 0,
+    load() {
+      if (next === null) return Promise.resolve()
+      loading ??= fetch(next).then((reply) => {
+        loading = undefined
+        if (!reply.ok) return reply.error
+        pages.push(reply.text)
+        next = reply.next
+        shown = joinPages(pages, next !== null)
+      })
+      return loading
+    },
+  }
+}
+
+// An agent's entries so far; `load` asks for the ones after the last one seen.
+// Past `limit` the oldest are dropped, and `epoch` says that rows have moved.
+export function createTranscript(ask, runID, agentID, { limit = TRANSCRIPT_SHOWN } = {}) {
+  let blocks = []
+  let size = 0
+  let shown = ""
+  let epoch = 0
+  let next = 0
+  let more = true
+  let loading
+  const add = (entries) => {
+    const added = entries.map((entry) => transcriptText([entry]))
+    blocks.push(...added)
+    size += added.reduce((sum, block) => sum + block.length + 2, 0)
+    next = entries.at(-1).seq + 1
+    if (size <= limit) {
+      shown = [...(shown ? [shown] : []), ...added].join("\n\n")
+      return
+    }
+    // Down to three quarters, so that it is not done again at once.
+    let drop = 0
+    while (drop < blocks.length - 1 && size > limit * 0.75) size -= blocks[drop++].length + 2
+    blocks = blocks.slice(drop)
+    shown = ["(earlier entries are left out)", ...blocks].join("\n\n")
+    epoch += 1
+  }
+  return {
+    text: () => shown,
+    more: () => more,
+    epoch: () => epoch,
+    load() {
+      loading ??= ask("orch_transcript", { run_id: runID, agent_id: agentID, offset: next }).then((reply) => {
+        loading = undefined
+        if (!reply.ok) return reply.error
+        if (reply.data.entries.length) add(reply.data.entries)
+        more = reply.data.next !== null
+      })
+      return loading
+    },
+  }
+}
+
+// Pages of the result that was opened; another's are never mixed in.
+export const diffPages = (ask, runID, head) => createDocument(async (offset) => {
+  const reply = await ask("orch_diff", { run_id: runID, offset })
+  if (!reply.ok) return reply
+  if (reply.data.head !== head) return { ok: false, error: "changed" }
+  return { ok: true, text: reply.data.text, next: reply.data.next }
+})
+
+export const outputPages = (ask, runID, check) => createDocument(async (offset) => {
+  const reply = await ask("orch_output", { run_id: runID, check, offset })
+  return reply.ok ? { ok: true, text: reply.data.text, next: reply.data.next } : reply
+})
+
+// ---- wording, as the host has it ------------------------------------------------
+
+export const GROUPS = [["needs_you", "Needs you"], ["working", "Working"], ["done", "Done"], ["failed", "Failed"]]
+export const STAGE_NAMES = { plan: "Plan", build: "Build in parallel", combine: "Combine", verify: "Verify", apply: "Apply" }
+const STAGE_MARKS = { done: " ✓", active: " ●", failed: " ✗", waiting: "" }
+export const FINISHED_STATES = ["applied", "discarded", "failed", "stopped", "uncertain"]
+export const REASON_TEXT = {
+  plan: "The planner did not return a usable plan.",
+  model: "The chosen model could not be used.",
+  sandbox: "The agent sandbox could not start.",
+  server: "An agent's OpenCode server stopped.",
+  agent: "An agent did not finish its turn.",
+  blocked: "A builder reported that it is blocked and made no changes.",
+  "no-changes": "The builders made no changes.",
+  conflicts: "The builders' changes could not be combined.",
+  checks: "A check failed on the combined changes.",
+  artifact: "The results are missing or too large to verify.",
+  deadline: "The time limit was reached.",
+  interrupted: "The run was interrupted.",
+  container: "The workspace container stopped or changed.",
+  engine: "The run engine stopped unexpectedly.",
+  uncertain: "The outcome could not be confirmed. Check your checkout.",
+  budget: "The model spending limit of an agent or of the run was reached.",
+  project: "Factory needs the project to be a Git repository with that commit.",
+}
+export const WARNING_TEXT = {
+  uncommitted: "Agents do not see the uncommitted changes in your checkout.",
+  prepare: "Installing dependencies failed; packages may be missing.",
+  skipped: "A task was skipped because its agent was stopped.",
+}
+export const BLOCKER_TEXT = {
+  checks: "A check failed.",
+  review: "A review is missing or unreadable.",
+  state: "The run is not ready to apply.",
+  checkout: "Your checkout no longer fits: HEAD moved, a merge or rebase is in progress, or you changed the same files.",
+}
+export const NEEDS_TEXT = {
+  flags: "Confirm the flagged files.",
+  findings: "Confirm the reviewers' objections.",
+}
+export const FLAG_WORDS = {
+  symlink: "symbolic link",
+  submodule: "submodule",
+  opencode: "OpenCode setting",
+  "git-hook": "Git hook",
+  ci: "CI workflow",
+  tooling: "developer tooling",
+  build: "build file",
+  script: "script",
+  executable: "executable",
+  "ignore-rules": "changes ignore rules",
+  "not-shown": "not shown in the diff",
+  ignored: "hidden by your ignore rules",
+}
+export const DECISIONS = {
+  pending: "pending",
+  approve: "approves",
+  "changes-requested": "requests changes",
+  invalid: "unreadable review",
+}
+export const DETAILS_LOST_TEXT = "Review and check details were not kept after a restart; read the diff."
+export const NETWORK_WARNING = "The agent can send data to this site."
+// A request that cannot be shown whole says so in its message.
+export const HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
+export const HIDDEN_PATTERNS_NOTICE =
+  "Not all that 'run' would allow can be shown; answer 'once' or 'deny'."
+export const SANDBOX_TEXT = {
+  platform: "The agent sandbox needs Linux on x86_64.",
+  kernel: "The agent sandbox needs Linux 7.1 or later.",
+  landlock: "The agent sandbox needs Landlock ABI 9 or later to be enabled.",
+  userns: "The agent sandbox needs unprivileged user namespaces in this container.",
+  mounts: "The agent sandbox could not set up its private mounts.",
+  network: "The agent sandbox could not set up its private network.",
+  seccomp: "The agent sandbox could not install its system call filter.",
+  layout: "The agent folder overlaps the project or another protected folder.",
+  setup: "The agent sandbox could not be set up.",
+}
+const PERMISSIONS = { ask: "ask each time", auto: "auto (network still asks)" }
+const word = (table, key) => table[key] ?? name(key)
+const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1)
+export const counted = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`
+// A title is not saved: a run that has none but its ID was read back after a
+// restart, which keeps no transcripts.
+export const restored = (run) => run.title === run.id
+export const agentWord = (agent) => (agent.group === "needs_you" ? "needs you" : name(agent.state))
+
+export function commandText(argv) {
+  return argv.map((arg, index) => {
+    const text = name(arg)
+    if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(text) && (index || !text.includes("="))) return text
+    if (!text.includes("'")) return `'${text}'`
+    return `"${text.replace(/(["$`]|\\(?=[\\"$`]|$))/g, "\\$1")}"`
+  }).join(" ")
+}
+
+export const runTitle = (run) => one(run.title) || name(run.id)
+
+// The runs in the list's order, each with the group heading it starts.
+export function runRows(snapshot) {
+  return GROUPS.flatMap(([group, heading]) => snapshot.runs.filter((run) => run.group === group)
+    .map((run, index) => ({
+      id: run.id,
+      heading: index ? "" : heading,
+      title: runTitle(run),
+      detail: [run.paused && "paused", one(run.summary), run.recoverable && "recovery needed"]
+        .filter(Boolean).join(" · "),
+    })))
+}
+
+export function stateText(run) {
+  let text
+  if (run.recoverable) text = "An apply to your checkout did not finish cleanly. Recover it from the project folder on your computer:"
+  else if (run.state === "awaiting_plan") text = "Read the plan (p), then approve it there. Agents have not started."
+  else if (run.state === "ready" && !run.result) text = "The saved results are still loading."
+  else if (run.state === "ready") text = "Ready to review. Your checkout is unchanged until you apply."
+  else if (run.state === "applying") text = "Applying to your checkout. Wait for the outcome."
+  else if (run.state === "applied") text = "Applied to your checkout as uncommitted changes."
+  else if (run.state === "discarded") text = "Discarded."
+  else if (FINISHED_STATES.includes(run.state)) text = REASON_TEXT[run.reason] ?? `${capital(name(run.state))}.`
+  else text = "Your checkout is unchanged until you apply."
+  return run.paused ? `${text} Paused: nothing new starts; running turns finish.` : text
+}
+
+export function stageDetail(run) {
+  const stage = run.stages.find((item) => item.state === "active" || item.state === "failed") ?? run.stages.at(-1)
+  if (!stage?.detail || (stage.state === "active" && (stage.id === "plan" || stage.id === "build"))) return ""
+  return `${word(STAGE_NAMES, stage.id)}: ${one(stage.detail)}`
+}
+
+const asks = (run, request) => {
+  const agent = run.agents.find((item) => item.id === request.agent_id)
+  const label = agent ? name(agent.name) : name(request.agent_id)
+  const who = agent?.role === "builder" ? `${label} agent` : label
+  if (request.kind === "network") return [`${who} asks to reach`, exact(request.host)]
+  const action = name(request.action)
+  const verb = action === "bash" || action === "shell" ? "run" : `use ${action || "a tool"} on`
+  return [`${who} asks to ${verb}`, request.resources.map(exact).join("\n")]
+}
+
+// One block for each, numbered when there is more than one: a resource of
+// several lines cannot pass for several, nor the other way round.
+const blocks = (items) => items.flatMap((item, index) => [
+  ...(items.length > 1 ? [`${index + 1} of ${items.length}:`] : []),
+  quote(exact(item)),
+])
+
+// One line about what is asked, with line ends and further resources marked.
+const preview = (text) => exact(text).replaceAll("\n", " \u23ce ")
+const wantedShort = (request, wanted) => {
+  if (request.kind === "network") return wanted
+  const more = request.resources.length - 1
+  return `${preview(request.resources[0] ?? "")}${more > 0 ? ` (and ${more} more)` : ""}`
+}
+
+// What stands in the way of applying, as `[severe, text]`.
+export function blockerNotes(run) {
+  const notes = run.result.apply.blockers.map((blocker) => {
+    if (blocker !== "checkout") return [true, `Blocked: ${word(BLOCKER_TEXT, blocker)}`]
+    if (run.recoverable) return [false, "Recover the unfinished apply before applying."]
+    return [false, `The last apply was refused. ${BLOCKER_TEXT.checkout} Fix that and apply again.`]
+  })
+  return [...notes, ...run.result.apply.needs.map((need) => [false, word(NEEDS_TEXT, need)])]
+}
+
+// The run screen: short rows with a tone, the most urgent first.
+export function runLines(run) {
+  const lines = []
+  const add = (text, tone = "base") => lines.push({ text, tone })
+  add(run.stages.map((stage) => word(STAGE_NAMES, stage.id) + (STAGE_MARKS[stage.state] ?? "")).join(" → "), "muted")
+  add(stateText(run), run.recoverable ? "warn" : "base")
+  if (run.recoverable) add(`  oc-box factory recover ${name(run.id)}`, "warn")
+  const detail = stageDetail(run)
+  if (detail) add(detail, "muted")
+  for (const warning of run.warnings) add(`! ${word(WARNING_TEXT, warning)}`, "warn")
+  if (run.requests.length) {
+    add("")
+    add("Waiting for you (w reads and answers)", "warn")
+    for (const request of run.requests) {
+      const [heading, wanted] = asks(run, request)
+      add(`  ${heading}: ${wantedShort(request, wanted)}`, "warn")
+    }
+  }
+  if (run.agents.length) {
+    add("")
+    add("Agents", "muted")
+    const column = Math.min(20, Math.max(...run.agents.map((agent) => name(agent.name).length)))
+    for (const agent of run.agents) {
+      add(`${name(agent.name).padEnd(column)}  ${agentWord(agent).padEnd(10)} ${one(agent.latest)}`,
+        agent.group === "needs_you" ? "warn" : agent.state === "failed" ? "error" : "base")
+    }
+  }
+  const result = run.result
+  if (result) {
+    add("")
+    add(`Changes · ${counted(result.files_total, "file")} · ${result.flags_total} flagged · ` +
+      (result.checks.map((check) => `${name(check.name)} ${name(check.state)}`).join(", ") || "no checks"))
+    for (const review of result.reviews) add(`Reviewer ${name(review.agent_id).slice(1)}: ${word(DECISIONS, review.decision)}`)
+    if (run.state === "ready") {
+      for (const [severe, text] of blockerNotes(run)) add(text, severe ? "error" : "warn")
+    }
+  }
+  add("")
+  add(`Permissions: ${word(PERMISSIONS, run.permissions)} · up to ${counted(run.max_agents, "agent")}` +
+    (run.truncated ? " · some details are left out" : ""), "muted")
+  return lines
+}
+
+export function planText(plan) {
+  const lines = [`Plan · revision ${plan.revision}`]
+  if (plan.summary) lines.push(quote(plan.summary))
+  plan.tasks.forEach((task, index) => {
+    lines.push("", `${index + 1}. ${one(task.name)}`, quote(task.goal))
+    if (task.paths.length) lines.push(`  Paths: ${task.paths.map(name).join(", ")}`)
+  })
+  lines.push("", "Checks, run offline on the combined changes")
+  lines.push(...plan.checks.map((check) => `  ${name(check.name)}: ${commandText(check.argv)}`))
+  if (!plan.checks.length) lines.push("  None: the result will not be tested.")
+  if (plan.prepare.length) {
+    lines.push("", "Prepare, reaching package registries only")
+    lines.push(...plan.prepare.map((argv) => `  ${commandText(argv)}`))
+  }
+  return lines.join("\n")
+}
+
+export function resultText(run) {
+  const result = run.result
+  const lines = [`Changes · ${counted(result.files_total, "file")}`]
+  for (const file of result.files) {
+    const delta = file.added === null || file.removed === null ? "binary" : `+${file.added} -${file.removed}`
+    lines.push(`  ${name(file.status)} ${name(file.path)}  ${delta}`)
+  }
+  if (result.files_total > result.files.length) lines.push(`  … ${result.files_total - result.files.length} more`)
+  if (result.flags.length) {
+    lines.push("", "Flagged files · read these before applying")
+    lines.push(...result.flags.map((flag) => `  ! ${name(flag.path)} · ${word(FLAG_WORDS, flag.category)}`))
+    if (result.flags_total > result.flags.length) lines.push(`  … ${result.flags_total - result.flags.length} more`)
+  }
+  if (result.conflicts.length) lines.push("", "Conflicts", ...result.conflicts.map((path) => `  ${name(path)}`))
+  lines.push("", "Checks")
+  if (result.details_lost) lines.push(`  ${DETAILS_LOST_TEXT}`)
+  if (!result.checks.length) lines.push("  Not tested: there are no checks.")
+  for (const check of result.checks) {
+    lines.push(`  ${name(check.name)}: ${name(check.state)}` +
+      (check.baseline === "not-run" ? "" : ` · on the base commit: ${name(check.baseline)}`))
+  }
+  lines.push("", "Reviews")
+  for (const review of result.reviews) {
+    lines.push(`  Reviewer ${name(review.agent_id).slice(1)}: ${word(DECISIONS, review.decision)}`)
+    if (review.notes) lines.push(quote(review.notes))
+    for (const finding of review.findings) {
+      lines.push(`    ${name(finding.path)}${finding.line ? `:${finding.line}` : ""}`, quote(finding.text))
+    }
+  }
+  if (run.state === "ready") lines.push("", ...blockerNotes(run).map(([, text]) => text))
+  return lines.join("\n")
+}
+
+// The answers a request can take, as factory_orch_protocol.request_answers.
+export function answersFor(request) {
+  const message = request.kind === "permission" ? request.message : ""
+  if (message === HIDDEN_NOTICE) return ["deny"]
+  return message === HIDDEN_PATTERNS_NOTICE ? ["once", "deny"] : ["once", "run", "deny"]
+}
+
+export function questionTitle(run, request) {
+  const [heading, wanted] = asks(run, request)
+  return `${heading}: ${wantedShort(request, wanted)}`
+}
+
+export function questionText(run, request) {
+  const [heading, wanted] = asks(run, request)
+  const allowed = answersFor(request)
+  const limited = allowed.length < 3
+  const network = request.kind === "network"
+  const lines = limited ? [`! ${one(request.message)}`] : []
+  lines.push(`${heading}:`, ...(network ? [quote(wanted)] : blocks(request.resources)))
+  if (request.message && !limited && !(network && request.message === NETWORK_WARNING)) {
+    lines.push("Sent with the request:", quote(request.message))
+  }
+  if (!request.held) lines.push("It was refused for now. Allowing lets it retry.")
+  if (network) {
+    lines.push(NETWORK_WARNING, "Once: this agent until it finishes. For this run: every builder.")
+  } else if (allowed.includes("run")) {
+    lines.push("For this run would also allow:",
+      ...blocks(request.patterns.length ? request.patterns : request.resources))
+  }
+  return lines.join("\n")
+}
+
+export function startText(inputs) {
+  return [
+    "Goal:",
+    quote(inputs.goal),
+    `Planner: ${name(inputs.planner_model)}`,
+    `Builders: ${name(inputs.builder_model)}`,
+    `Reviewers: ${name(inputs.reviewer_model)}`,
+    `Up to ${counted(inputs.max_agents, "agent")} · permissions: ${word(PERMISSIONS, inputs.permissions)} · ` +
+      (inputs.approval === "start"
+        ? "agents start without asking you to approve the plan"
+        : "you approve the plan first"),
+    "Agents work on copies of your committed files. The goal and code go to these providers.",
+  ].join("\n")
+}
+
+export function clearText(runs) {
+  return [
+    ...runs.map((run) => `  ${runTitle(run)} · ${name(run.state)}`),
+    "They are removed from the list for good, with old Factory program folders nothing uses. " +
+      "Your checkout is not changed.",
+  ].join("\n")
+}
+
+// ---- what is offered, as the coordinator decides it -----------------------------
+
+export const ACTIVE_STATES = ["planning", "awaiting_plan", "preparing", "building", "combining", "verifying", "applying"]
+export const stoppable = (run) =>
+  !FINISHED_STATES.includes(run.state) && run.state !== "ready" && run.state !== "applying"
+// The agents that can still be messaged or stopped.
+export const builders = (run) => (ACTIVE_STATES.includes(run.state)
+  ? run.agents.filter((agent) => agent.role === "builder" &&
+    !["done", "failed", "stopped", "finishing"].includes(agent.state))
+  : [])
+export const approvable = (run) => run.state === "awaiting_plan" && Boolean(run.plan)
+export const appliable = (run) =>
+  run.state === "ready" && Boolean(run.result?.apply.allowed) && !run.recoverable
+// A finished run that keeps no results is only removed: discarding would do less.
+export const discardable = (run) =>
+  ["ready", "failed", "stopped", "uncertain"].includes(run.state) && !run.recoverable &&
+    !(removable(run) && !run.result)
+export const removable = (run) =>
+  ["applied", "discarded", "failed", "stopped"].includes(run.state) && !run.recoverable
+
+// Every list starts on the entry that changes nothing, or changes the least.
+export const confirmOptions = (keep, act, description) =>
+  [{ title: keep, value: "keep" }, { title: act, value: "act", description }]
+
+export const stopOptions = (run) => [
+  { title: "Nothing, keep it running", value: "keep" },
+  { title: "The whole run", value: "run", description: "Ends its agents and removes its results" },
+  ...builders(run).map((agent) => ({
+    title: `Only the ${name(agent.name)} agent`, value: `agent:${agent.id}`, description: "Its task is skipped",
+  })),
+]
+
+export const APPROVAL_OPTIONS = [
+  { title: "Approve the plan first", value: "ask" },
+  { title: "Start right away", value: "start", description: "Agents start without showing you the plan" },
+]
+export const PERMISSION_OPTIONS = [
+  { title: "Ask each time", value: "ask" },
+  { title: "Auto", value: "auto", description: "Network still asks" },
+]
+export const AGENT_OPTIONS = [1, 2, 3, 4].map((count) => ({ title: String(count), value: count }))
+
+export const notesText = (notes) => notes.map((note) =>
+  `${name(note.from)} → ${name(note.to)} · ${name(note.kind)} · ${name(note.delivery)}\n${quote(note.text)}`)
+  .join("\n\n") || "No notes yet."
+
+export function transcriptText(entries) {
+  return entries.map((entry) => `${name(entry.kind)}\n${quote(entry.text)}`).join("\n\n")
+}
+
+export function headerText(snapshot) {
+  const need = snapshot.attention === 1 ? "needs" : "need"
+  return `${snapshot.attention} ${need} you · ${snapshot.slots.used}/${snapshot.slots.total} agent slots`
+}
+
+export const unavailableText = (snapshot) =>
+  snapshot.unavailable === null ? "" : SANDBOX_TEXT[snapshot.unavailable] ?? SANDBOX_TEXT.setup
+
+// The list's models, each with its usable variants; a long list leaves them out.
+export function modelList(models) {
+  return models.filter((item) => !item.model.includes("#")).map((item) => ({
+    model: name(item.model),
+    id: item.model,
+    label: one(item.label),
+    supported: item.supported,
+    variants: variantsOf(models, item.model),
+  }))
+}
+
+export const variantsOf = (models, model) => models
+  .filter((item) => item.supported !== false && item.model.startsWith(`${model}#`))
+  .map((item) => item.model.slice(model.length + 1))
+
+export const checksWithOutput = (run) => (run.result && !run.result.details_lost
+  ? run.result.checks.filter((check) => ["passed", "failed", "timeout"].includes(check.state))
+    .sort((a, b) => (a.state === "passed") - (b.state === "passed"))
+  : [])
+
+// What a text read earlier was built from, of an `orch_run` reply: once it
+// differs, the text is old and nothing may be answered from it.
+export const binding = {
+  // A plan that waits is bound to its coordinator too: the approval names both.
+  plan: ({ run, generation }) =>
+    JSON.stringify([run.plan?.revision, run.state === "awaiting_plan" && generation]),
+  result: ({ run }) => String(run.result?.head),
+  diff: ({ run }) => String(run.result?.head),
+  output: ({ run }) => String(run.result?.head),
+  notes: ({ run }) => String(run.notes.at(-1)?.seq ?? 0),
+  question: ({ run, generation }, id) => {
+    const request = run.requests.find((item) => item.id === id)
+    return request ? JSON.stringify([generation, { ...request, created_at: 0 }]) : ""
+  },
+}

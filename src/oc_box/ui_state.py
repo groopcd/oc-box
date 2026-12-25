@@ -47,6 +47,8 @@ INLINE_TIMESTAMP_RESOURCES = (
     "activity_timeline_events.mjs",
 )
 RESOURCE_PRESSURE_RESOURCES = ("resource_pressure_tui.js",)
+# Loaded only where the host names a Factory channel.
+FACTORY_SCREEN_RESOURCES = ("factory_tui.tsx", "factory_tui_rules.mjs")
 HISTORY_SYNC_RESOURCES = (
     "history_sync_tui.tsx",
     "history_sync_status.mjs",
@@ -105,6 +107,7 @@ def package_sources(package, *, include_addons=False, inline_timestamps=False):
         (True, RESOURCE_PRESSURE_RESOURCES),
         (True, HISTORY_SYNC_RESOURCES),
         (True, FEATURES_SIDEBAR_RESOURCES),
+        (True, FACTORY_SCREEN_RESOURCES),
     ):
         if not selected:
             continue

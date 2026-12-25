@@ -1801,10 +1801,21 @@ def _listed(flags):
     entries = [(p, c, 1, _runs_by_itself(p, c)) for p, c in flags]
     entries = _summed_up(entries, lambda entry: os.path.dirname(entry[0]))
     entries = _summed_up(entries, _top_folder)
-    return [
+    entries.sort(key=order)
+    rows = [
         (path if count == 1 else f"{path}/ ({count} files)", category)
-        for path, category, count, _ in sorted(entries, key=order)[:_FLAG_LIMIT]
+        for path, category, count, _ in entries[:_FLAG_LIMIT]
     ]
+    # What the diff leaves out ranks last, and a cut must not take the warning
+    # about it along: the files that would be cut are counted on the last line.
+    if any(category == "not-shown" for _, category, _, _ in entries[_FLAG_LIMIT:]):
+        cut = sum(
+            count
+            for _, category, count, _ in entries[_FLAG_LIMIT - 1 :]
+            if category == "not-shown"
+        )
+        rows[-1] = (f"({cut} more file{'s' * (cut > 1)})", "not-shown")
+    return rows
 
 
 def _section(path, old, new, hunks, note=""):
