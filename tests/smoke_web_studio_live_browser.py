@@ -2216,9 +2216,9 @@ def run_browser_smoke(
                     timeout=15_000,
                 )
                 preview_modal = page.locator("#studio-file-preview-modal")
-                expect(preview_modal.locator(".studio-fp-note")).to_contain_text(
-                    "needs a desktop session"
-                )
+                expect(
+                    preview_modal.locator(".studio-fp-note:not(.studio-fp-truncated)")
+                ).to_contain_text("needs a desktop session")
                 expect(
                     preview_modal.get_by_role("button", name="Open on Host")
                 ).to_have_count(0)

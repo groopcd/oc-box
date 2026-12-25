@@ -567,9 +567,7 @@ class RunTests(OrchestratorCase):
             self.in_state(self.start(), "ready")
         for reviewer in ("r1", "r2"):
             prompt = self.engines.called("prompt", reviewer)[0]["text"]
-            self.assertIn(
-                '"builder_reports": {"t1": "Removed the old flag."}', prompt
-            )
+            self.assertIn('"builder_reports": {"t1": "Removed the old flag."}', prompt)
 
     def test_slots_bound_agents_per_run_and_per_workspace(self):
         self.engines.plan = plan(tasks=4)
@@ -1523,7 +1521,8 @@ class RemovingRunsTests(OrchestratorCase):
         failed = self.apply_run(self.ready(), "failed")
         self.shut_down()
         self.start_coordinator()  # which removes what the failed run left
-        self.until(lambda: self.orchestrator.runs[failed].removed)
+        run = self.orchestrator.runs[failed]
+        self.until(lambda: run.removed and not run.removing)
         removals = len(self.engines.called("remove"))
         self.call("orch_discard", run_id=failed)
         self.assertEqual(self.view(failed)["state"], "discarded")
