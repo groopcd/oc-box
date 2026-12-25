@@ -180,8 +180,9 @@ class HostRequestTests(unittest.TestCase):
 class _Emulated:
     """A host terminal as its user sees it: what is on screen at each prompt."""
 
-    def __init__(self, columns, rows):
+    def __init__(self, columns, rows, answers=()):
         self.columns, self.rows = columns, rows
+        self.answers = dict(answers)  # text in a prompt: the reply to it
         self.screen = pyte.Screen(columns, rows)
         self.stream = pyte.Stream(self.screen)
         self.written, self.asked = [], []  # rows, and (prompt, screen rows)
@@ -201,6 +202,7 @@ class _Emulated:
         said = " ".join(prompt.replace("\u21b3", " ").split())
         self.asked.append((said, [line.rstrip() for line in self.screen.display]))
         reply = "yes" if "yes to" in said else ""  # reads everything, applies none
+        reply = next((v for k, v in self.answers.items() if k in said), reply)
         self.stream.feed(reply + "\r\n")
         return (reply + "\n").encode()
 
@@ -252,19 +254,57 @@ class VisibleTests(unittest.TestCase):
                             )
                             self.check(box, fake, run, size)
 
-    def check(self, box, fake, run, size):
-        terminal = _Emulated(*size)
+    def test_after_a_restart_the_diff_can_be_read_where_it_is_confirmed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with FakeOrchestrator(root, WORKSPACE, "ready") as fake:
+                run = fake._runs[0]
+                run.diff = _section("src/core.py", "+rewritten = True")
+                view = run.view["result"]
+                view["details_lost"] = True
+                view["apply"].update(allowed=True, needs=["findings"], blockers=[])
+                view["reviews"][1].update(
+                    decision="changes-requested", findings=[], notes=""
+                )
+                box = SimpleNamespace(state_root=lambda: root)
+                for size in ((40, 24), (80, 24)):
+                    with self.subTest(size=size):
+                        terminal = self.ask(
+                            box, fake, run, size, {"[d] Read the whole diff": "d"}
+                        )
+                        seen = terminal.seen_before("despite the reviewers")
+                        self.assertIn("+rewritten = True", seen)
+                        offer = next(
+                            screen
+                            for said, screen in terminal.asked
+                            if "[d] Read the whole diff" in said
+                        )
+                        said = " ".join(" ".join(offer).replace("\u21b3", " ").split())
+                        self.assertIn("Kept: the diff", said)
+                        self.assertIn("Lost: the reviewers' notes", said)
+                        stopped = self.ask(
+                            box, fake, run, size, {"[d] Read the whole diff": "q"}
+                        )
+                        prompts = [said for said, _ in stopped.asked]
+                        self.assertFalse(any("yes to" in said for said in prompts))
+                        self.assertIn(
+                            "Nothing was applied.",
+                            " ".join(row for _, s in stopped.asked for row in s),
+                        )
+
+    def ask(self, box, fake, run, size, answers=()):
+        """One confirmation on an emulated terminal; nothing is applied."""
+        terminal = _Emulated(*size, answers)
         show, ask, measure, clear = factory_terminal._host_io(
             terminal, lambda: False, time.monotonic() + 60
         )
-        result = run.view["result"]
         self.assertIsNone(
             factory_terminal_orch.confirm(
                 box,
                 None,
                 {"id": WORKSPACE},
                 run.view["id"],
-                result["head"],
+                run.view["result"]["head"],
                 fake.generation,
                 show=show,
                 ask=ask,
@@ -273,6 +313,12 @@ class VisibleTests(unittest.TestCase):
                 checked=lambda: True,
             )
         )
+        self.assertFalse([1 for action, _ in fake.calls if action == "orch_apply"])
+        return terminal
+
+    def check(self, box, fake, run, size):
+        terminal = self.ask(box, fake, run, size)
+        result = run.view["result"]
         listed, changes = factory_terminal_orch.flagged_changes(result, run.diff)
 
         def rows(text, *, diff=False):

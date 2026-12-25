@@ -1814,7 +1814,7 @@ def _listed(flags):
             for _, category, count, _ in entries[_FLAG_LIMIT - 1 :]
             if category == "not-shown"
         )
-        rows[-1] = (f"({cut} more files)", "not-shown")
+        rows[-1] = (f"({cut} more file{'s' * (cut > 1)})", "not-shown")
     return rows
 
 

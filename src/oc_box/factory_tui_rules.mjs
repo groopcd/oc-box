@@ -506,6 +506,11 @@ export const SANDBOX_TEXT = {
 }
 const PERMISSIONS = { ask: "ask each time", auto: "auto (network still asks)" }
 const word = (table, key) => table[key] ?? name(key)
+const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1)
+export const counted = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`
+// A title is not saved: a run that has none but its ID was read back after a
+// restart, which keeps no transcripts.
+export const restored = (run) => run.title === run.id
 export const agentWord = (agent) => (agent.group === "needs_you" ? "needs you" : name(agent.state))
 
 export function commandText(argv) {
@@ -540,7 +545,7 @@ export function stateText(run) {
   else if (run.state === "applying") text = "Applying to your checkout. Wait for the outcome."
   else if (run.state === "applied") text = "Applied to your checkout as uncommitted changes."
   else if (run.state === "discarded") text = "Discarded."
-  else if (FINISHED_STATES.includes(run.state)) text = REASON_TEXT[run.reason] ?? `${name(run.state)}.`
+  else if (FINISHED_STATES.includes(run.state)) text = REASON_TEXT[run.reason] ?? `${capital(name(run.state))}.`
   else text = "Your checkout is unchanged until you apply."
   return run.paused ? `${text} Paused: nothing new starts; running turns finish.` : text
 }
@@ -615,7 +620,7 @@ export function runLines(run) {
   const result = run.result
   if (result) {
     add("")
-    add(`Changes · ${result.files_total} files · ${result.flags_total} flagged · ` +
+    add(`Changes · ${counted(result.files_total, "file")} · ${result.flags_total} flagged · ` +
       (result.checks.map((check) => `${name(check.name)} ${name(check.state)}`).join(", ") || "no checks"))
     for (const review of result.reviews) add(`Reviewer ${name(review.agent_id).slice(1)}: ${word(DECISIONS, review.decision)}`)
     if (run.state === "ready") {
@@ -623,7 +628,7 @@ export function runLines(run) {
     }
   }
   add("")
-  add(`Permissions: ${word(PERMISSIONS, run.permissions)} · up to ${run.max_agents} agents` +
+  add(`Permissions: ${word(PERMISSIONS, run.permissions)} · up to ${counted(run.max_agents, "agent")}` +
     (run.truncated ? " · some details are left out" : ""), "muted")
   return lines
 }
@@ -647,7 +652,7 @@ export function planText(plan) {
 
 export function resultText(run) {
   const result = run.result
-  const lines = [`Changes · ${result.files_total} files`]
+  const lines = [`Changes · ${counted(result.files_total, "file")}`]
   for (const file of result.files) {
     const delta = file.added === null || file.removed === null ? "binary" : `+${file.added} -${file.removed}`
     lines.push(`  ${name(file.status)} ${name(file.path)}  ${delta}`)
@@ -717,7 +722,7 @@ export function startText(inputs) {
     `Planner: ${name(inputs.planner_model)}`,
     `Builders: ${name(inputs.builder_model)}`,
     `Reviewers: ${name(inputs.reviewer_model)}`,
-    `Up to ${inputs.max_agents} agents · permissions: ${word(PERMISSIONS, inputs.permissions)} · ` +
+    `Up to ${counted(inputs.max_agents, "agent")} · permissions: ${word(PERMISSIONS, inputs.permissions)} · ` +
       (inputs.approval === "start"
         ? "agents start without asking you to approve the plan"
         : "you approve the plan first"),
@@ -746,8 +751,10 @@ export const builders = (run) => (ACTIVE_STATES.includes(run.state)
 export const approvable = (run) => run.state === "awaiting_plan" && Boolean(run.plan)
 export const appliable = (run) =>
   run.state === "ready" && Boolean(run.result?.apply.allowed) && !run.recoverable
+// A finished run that keeps no results is only removed: discarding would do less.
 export const discardable = (run) =>
-  ["ready", "failed", "stopped", "uncertain"].includes(run.state) && !run.recoverable
+  ["ready", "failed", "stopped", "uncertain"].includes(run.state) && !run.recoverable &&
+    !(removable(run) && !run.result)
 export const removable = (run) =>
   ["applied", "discarded", "failed", "stopped"].includes(run.state) && !run.recoverable
 
@@ -782,7 +789,8 @@ export function transcriptText(entries) {
 }
 
 export function headerText(snapshot) {
-  return `${snapshot.attention} need you · ${snapshot.slots.used}/${snapshot.slots.total} agent slots`
+  const need = snapshot.attention === 1 ? "needs" : "need"
+  return `${snapshot.attention} ${need} you · ${snapshot.slots.used}/${snapshot.slots.total} agent slots`
 }
 
 export const unavailableText = (snapshot) =>

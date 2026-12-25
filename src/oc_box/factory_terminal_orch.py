@@ -219,6 +219,9 @@ def state_text(run, recover):
 
 def _discardable(run):
     """Whether something may be discarded without losing a way to recover."""
+    # A finished run that keeps no results is only removed: discarding would do less.
+    if protocol.removable({"recoverable": False, **run}) and not run.get("result"):
+        return False
     return run["state"] in ("ready", "failed", "stopped", "uncertain") and not run.get(
         "recoverable"
     )
@@ -415,6 +418,9 @@ class _Screen:
             return False
         if result["details_lost"]:  # again, next to what is confirmed
             self.show(f"\n{protocol.DETAILS_LOST_TEXT}\n")
+        if result["details_lost"] and evidence is not None and not self.offer_diff(run):
+            self.note("Nothing was applied.")
+            return False
         acknowledged = {"flags": False, "findings": False}
         for need, prompt in (
             ("flags", "confirm you checked the flagged files"),
@@ -1165,7 +1171,8 @@ def _review_lines(review):
 
 def _result_text(run):
     result = run["result"]
-    lines = [f"\nChanges · {result['files_total']} files"]
+    plural = "" if result["files_total"] == 1 else "s"
+    lines = [f"\nChanges · {result['files_total']} file{plural}"]
     for item in result["files"]:
         delta = (
             "binary"
@@ -1286,7 +1293,9 @@ def flagged_changes(result, diff):
 def _objections_text(result):
     lines = ["\nThe reviewers' objections"]
     if result["details_lost"]:
-        lines.append(f"  {protocol.DETAILS_LOST_TEXT}")
+        lines.append(
+            "  What they objected to was not kept after a restart, only the verdicts."
+        )
     for review in result["reviews"]:
         if review["decision"] == "changes-requested":
             lines.extend(_review_lines(review))
@@ -1322,22 +1331,44 @@ class _Confirm(_Screen):
 
     def evidence(self, run, need):
         """What an acknowledgement is about, read through."""
-        result = run["result"]
         if need == "findings":
-            return self.read_through(_objections_text(result))
+            return self.read_through(_objections_text(run["result"]))
+        diff = self.diff_text(run)
+        if diff is None:
+            return False
+        listed, changes = flagged_changes(run["result"], diff)
+        return self.read_through(listed) and self.read_through(changes, diff=True)
+
+    def offer_diff(self, run):
+        """After a restart the diff is all there is to judge the changes by, so
+        it can be read here. False if the user stopped."""
+        reply = self.ask(
+            "\nFactory restarted since these changes were made. Kept: the diff, each\n"
+            "reviewer's verdict and whether checks passed. Lost: the reviewers' notes\n"
+            "and findings, and what the checks printed.\n"
+            "[d] Read the whole diff here  [Enter] Go on without  [q] Stop: "
+        )
+        if reply != "d":
+            return reply == ""
+        diff = self.diff_text(run)
+        return diff is not None and self.read_through(
+            diff.removesuffix("\n"), diff=True
+        )
+
+    def diff_text(self, run):
+        """The whole diff of the result being confirmed; None where unreadable."""
         parts, offset = [], 0
         try:
             while offset is not None:
                 data = self.read("orch_diff", {"run_id": run["id"], "offset": offset})
-                if data["head"] != result["head"]:
+                if data["head"] != run["result"]["head"]:
                     raise factory_client.FactoryError("head-mismatch")
                 parts.append(data["text"])
                 offset = data["next"]
         except factory_client.FactoryError as error:
             self.note(error_text(error.code))
-            return False
-        listed, changes = flagged_changes(result, "".join(parts))
-        return self.read_through(listed) and self.read_through(changes, diff=True)
+            return None
+        return "".join(parts)
 
 
 def confirm(box, path, data, run_id, head, generation, **host):

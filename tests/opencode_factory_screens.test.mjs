@@ -11,7 +11,8 @@ import {
   AGENT_OPTIONS, allows, answers, answersFor, appliable, APPLY_TIMEOUT, applyRun, APPROVAL_OPTIONS,
   approvable, ARM_MS, binding, builders, NOT_SHOWN, refusedText,
   capable, channelName, checksWithOutput, clampTop, clearText, confirmOptions, cover, covered,
-  createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, DWELL_MS,
+  counted, createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, DWELL_MS,
+  headerText, restored,
   ensureFactory, gate, HIDDEN_NOTICE, HIDDEN_PATTERNS_NOTICE, joinPages, modelList, normalize,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, removable, resultText, runLines,
   runRows, startRun, startText, stateText, stoppable, stopOptions, textProblem, track,
@@ -287,6 +288,15 @@ test("rule 6: no text on a screen wraps by itself", () => {
   for (const tag of texts) assert.match(tag, /wrapMode="none"/)
 })
 
+test("counts, states and lost titles are worded as they are", () => {
+  assert.equal(stateText({ state: "stopped", reason: null, paused: false }), "Stopped.")
+  assert.deepEqual([counted(1, "file"), counted(2, "file"), counted(0, "agent")], ["1 file", "2 files", "0 agents"])
+  const slots = { used: 0, total: 4 }
+  assert.equal(headerText({ attention: 1, slots }), "1 needs you · 0/4 agent slots")
+  assert.equal(headerText({ attention: 2, slots }), "2 need you · 0/4 agent slots")
+  assert.ok(restored({ id: "F-1", title: "F-1" }) && !restored({ id: "F-1", title: "Greet" }))
+})
+
 // ---- what is offered, and how a change is sent ----------------------------------
 
 test("actions are offered only where the coordinator would take them", () => {
@@ -298,6 +308,9 @@ test("actions are offered only where the coordinator would take them", () => {
   assert.ok(discardable(of("ready")) && !discardable(of("building")) && !discardable(of("applied")))
   assert.ok(!discardable(of("ready", { recoverable: true })))
   assert.ok(removable(of("applied")) && !removable(of("ready")) && !removable(of("uncertain")))
+  // A finished run that keeps nothing is only removed; an uncertain one stays.
+  assert.ok(!discardable(of("stopped", { result: null })) && removable(of("stopped")))
+  assert.ok(discardable(of("failed", { result: {} })) && discardable(of("uncertain", { result: null })))
   assert.deepEqual(builders(of("building")), [agent])
   assert.deepEqual(builders(of("ready")), [])
   for (const state of ["done", "failed", "stopped", "finishing"]) {

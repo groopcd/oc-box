@@ -5,11 +5,11 @@
 import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show } from "solid-js"
 import {
   AGENT_OPTIONS, agentWord, allows, ANSWER_BYTES, answers, answersFor, appliable, applyRun,
-  APPROVAL_OPTIONS, approvable, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText, confirmOptions, covered,
+  APPROVAL_OPTIONS, approvable, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText, confirmOptions, counted, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
   errorText, gate, GOAL_BYTES, headerText, MESSAGE_BYTES, modelList, normalize, NOT_SHOWN, notesText,
   outputPages,
-  PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, resultText,
+  PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
   unavailableText, variantsOf, visible, wrapRows, write,
 } from "./factory_tui_rules.mjs"
@@ -89,10 +89,25 @@ function Line(props) {
   )
 }
 
+// What is said to the user goes on to further rows: cut short, it would lose its
+// end. It is wrapped here, so that no text wraps by itself.
+function Message(props) {
+  const rows = createMemo(() => wrapRows(props.text, props.app.width()))
+  return (
+    <For each={rows()}>
+      {(row) => (
+        <box height={1} flexShrink={0}>
+          <text wrapMode="none" fg={props.fg}>{row.text}</text>
+        </box>
+      )}
+    </For>
+  )
+}
+
 function Note(props) {
   return (
     <Show when={props.app.note()}>
-      <Line fg={props.color[props.app.note()?.tone ?? "base"]()}>{props.app.note()?.text}</Line>
+      <Message app={props.app} text={props.app.note()?.text} fg={props.color[props.app.note()?.tone ?? "base"]()} />
     </Show>
   )
 }
@@ -173,8 +188,10 @@ function Screens(props) {
   const app = props.app
   const color = colors(app.context)
   const view = () => app.view()
+  const root = measured()
+  app.width = () => Math.max(0, root.size().width - 2) || 1000 // until measured
   return (
-    <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
+    <box ref={root.ref} flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
       <ErrorBoundary fallback={() => <Broken app={app} color={color} />}>
         <Show when={view().name === "runs"}>
           <Runs app={app} color={color} />
@@ -197,7 +214,7 @@ function Screens(props) {
 function Broken(props) {
   const app = props.app
   useKeys(app, [["m", () => app.menu()], ["escape,q", () => app.leave()]])
-  return <Line fg={props.color.error()}>Factory's data could not be shown. m menu · esc back</Line>
+  return <Message app={app} fg={props.color.error()} text="Factory's data could not be shown. m menu · esc back" />
 }
 
 function Runs(props) {
@@ -261,13 +278,13 @@ function Runs(props) {
         <b>Factory</b>{snapshot() && !offline() ? ` · ${headerText(snapshot())}` : ""}
       </Line>
       <Show when={snapshot() && unavailableText(snapshot())}>
-        <Line fg={color.warn()}>{unavailableText(snapshot())}</Line>
+        <Message app={app} fg={color.warn()} text={unavailableText(snapshot())} />
       </Show>
       <Show when={offline()}>
-        <Line fg={color.warn()}>Factory is not running here. Saved runs show once it starts.</Line>
+        <Message app={app} fg={color.warn()} text="Factory is not running here. Saved runs show once it starts." />
       </Show>
       <Show when={error() && !offline()}>
-        <Line fg={color.error()}>{errorText(error())}</Line>
+        <Message app={app} fg={color.error()} text={errorText(error())} />
       </Show>
       <Note app={app} color={color} />
       <box ref={body.ref} flexDirection="column" flexGrow={1} flexBasis={0} overflow="hidden" marginTop={1}>
@@ -285,7 +302,7 @@ function Runs(props) {
           )}
         </For>
       </box>
-      <Line fg={color.muted()}>{footer()}</Line>
+      <Message app={app} fg={color.muted()} text={footer()} />
     </box>
   )
 }
@@ -391,7 +408,7 @@ function Run(props) {
   ].filter(Boolean).join(" · ") : "")
   const hidden = () => rows().length - body.size().height - start()
   const offered = () => (run() ? [
-    hidden() > 0 && `${hidden()} more rows (↓)`,
+    hidden() > 0 && `${counted(hidden(), "more row")} (↓)`,
     stoppable(run()) && (run().paused ? "z resume" : "z pause"),
     builders(run()).length && "g message",
     stoppable(run()) && "s stop",
@@ -407,7 +424,7 @@ function Run(props) {
       <Line fg={color.base()}><b>{run() ? runTitle(run()) : visible(runID)}</b></Line>
       <Line fg={color.muted()}>{visible(runID)}{run() ? ` · ${visible(run().state.replaceAll("_", " "))}` : ""}</Line>
       <Show when={error()}>
-        <Line fg={color.error()}>{errorText(error())}</Line>
+        <Message app={app} fg={color.error()} text={errorText(error())} />
       </Show>
       <Note app={app} color={color} />
       <box ref={body.ref} flexDirection="column" flexGrow={1} flexBasis={0} overflow="hidden" marginTop={1}>
@@ -419,8 +436,8 @@ function Run(props) {
           )}
         </For>
       </box>
-      <Line fg={color.muted()}>{shown()}</Line>
-      <Line fg={color.muted()}>{offered()}</Line>
+      <Message app={app} fg={color.muted()} text={shown()} />
+      <Message app={app} fg={color.muted()} text={offered()} />
     </box>
   )
 }
@@ -661,7 +678,7 @@ async function chooseRun(app, goal, moved) {
           if (outcome.ok || outcome.uncertain) app.draft.goal = ""
           if (outcome.ok) app.setSelected(outcome.data.run_id)
           return outcome
-        }, "Run started.", (outcome) => {
+        }, "", (outcome) => { // the run's own screen says that it started
           if (outcome.ok) return app.go({ name: "run", runID: outcome.data.run_id })
           app.go({ name: outcome.uncertain ? "runs" : "goal" })
         }),
@@ -862,10 +879,12 @@ function Reader(props) {
     if (app.away()) {
       return { text: `The ${app.away()} was opened: nothing counts until you press a key here.`, tone: color.warn() }
     }
-    if (!more() && !text()) return { text: doc.tail ? "Nothing yet." : "There is nothing to show.", tone: color.muted() }
+    if (!more() && !text()) {
+      return { text: doc.empty ?? (doc.tail ? "Nothing yet." : "There is nothing to show."), tone: color.muted() }
+    }
     const state = gate(seen(), now(), false)
     if (state === "unread") {
-      const count = `${read()} of ${rows().length}${more() ? "+" : ""} rows seen`
+      const count = `${read()} of ${rows().length}${more() ? "+" : ""} ${rows().length === 1 ? "row" : "rows"} seen`
       if (seen()?.blocked) return { text: `${count} · something covers the text`, tone: color.warn() }
       return doc.actions?.length ? { text: `Read to the end first: ${count}`, tone: color.warn() }
         : { text: count, tone: color.muted() }
@@ -877,11 +896,14 @@ function Reader(props) {
     if (state === "arming") {
       return { text: `Unlocking in ${((ARM_MS - (now() - seen().doneAt)) / 1000).toFixed(1)} s`, tone: color.warn() }
     }
-    return { text: listed(), tone: color.good() }
+    return { text: listed(), tone: color.good(), lists: true }
   }
   const rowColor = (kind) => kind === "add" ? color.good() : kind === "del" ? color.error()
     : kind === "meta" ? color.info() : color.base()
-  const anytime = () => (stale() ? "" : (doc.actions ?? []).filter((action) => action.anytime)
+  const place = () => `rows ${Math.min(at() + 1, rows().length)}–${Math.min(at() + height(), rows().length)}` +
+    ` of ${rows().length}${more() ? "+" : ""} · ↑↓ space b · m menu · esc back`
+  // What needs no reading is named below until the line above lists everything.
+  const anytime = () => (stale() || status().lists ? "" : (doc.actions ?? []).filter((action) => action.anytime)
     .map((action) => ` · ${action.key} ${action.label}`).join(""))
 
   return (
@@ -896,10 +918,8 @@ function Reader(props) {
           )}
         </For>
       </box>
-      <Line fg={status().tone}>{status().text}</Line>
-      <Line fg={color.muted()}>
-        rows {Math.min(at() + 1, rows().length)}–{Math.min(at() + height(), rows().length)} of {rows().length}{more() ? "+" : ""} · ↑↓ space b · m menu · esc back{anytime()}
-      </Line>
+      <Message app={app} fg={status().tone} text={status().text} />
+      <Message app={app} fg={color.muted()} text={place() + anytime()} />
     </box>
   )
 }
@@ -917,6 +937,7 @@ async function pickTranscript(app, run) {
       runID: run.id,
       title: `Transcript · ${visible(agent.name)}`,
       tail: true,
+      empty: restored(run) ? "Transcripts are not kept after a restart, so this one is gone." : undefined,
       load: () => createTranscript(app.ask, run.id, agent.id),
       changed: () => false,
       back: () => app.go({ name: "run", runID: run.id }),

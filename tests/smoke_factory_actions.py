@@ -53,16 +53,23 @@ screens.KEYS["ctrl+s"] = b"\x13"
 
 GREET = "Add a greeting from the screens."
 WAIT = "Wait until the screens stop me."
-TITLES = {GREET: "Greet from the screens", WAIT: "Wait to be stopped"}
+QUICK = "Write one file from the screens."
+TITLES = {
+    GREET: "Greet from the screens",
+    WAIT: "Wait to be stopped",
+    QUICK: "Write one file",
+}
 # Long enough that a plan cannot fit on either screen.
 STEPS = "".join(f"- step {n}\n" for n in range(1, 61))
 TASKS = {
     GREET: (("Module", f"Add hello.py.\n{STEPS}"), ("Tests", f"Test it.\n{STEPS}")),
     WAIT: (("Sleeper", "Wait."), ("Dreamer", "Wait too.")),
+    QUICK: (("Writer", "Write a file."), ("Second", "Write another.")),
 }
 CHECKS = {
     GREET: [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}],
     WAIT: [],
+    QUICK: [],
 }
 WORKFLOW = "name: greet\non: [push]\njobs: {}\n"
 # A flagged script too long for one screen.
@@ -85,6 +92,8 @@ def script(goal, task):
     write, shell = real._write, real._shell
     if goal == WAIT:
         return [shell("sleep 600")]
+    if goal == QUICK:
+        return [write(f"{task}.txt", "done\n")]
     if task == "t1":
         return [
             shell("rm -rf build"),
@@ -424,7 +433,7 @@ class Screens:
             )
 
     def started(self, before):
-        self.wait("Run started.", 90)
+        self.wait("esc runs", 90)  # the run's own screen
         new = sorted(set(self.runs()) - set(before))
         self.check("one run was started", len(new) == 1, new)
         return new[0]
@@ -805,26 +814,9 @@ def stop_and_tidy(it, reviewer, applied):
     it.press("down", "enter", settle=1)
     it.wait("Stop requested.")
     it.check("the run is stopped", it.run(run_id)["state"] == "stopped")
-    it.wait("x discard")
-    term.capture("20-stopped")
-
-    it.press("x", settle=1)
-    it.wait("Keep it")
-    term.capture("17-discard-list")
-    it.press("enter", settle=1)
-    it.check("Enter alone discards nothing", it.run(run_id)["state"] == "stopped")
-    it.press("x", settle=1)
-    it.wait("Keep it")
-    it.press("disc", "enter", settle=1)
-    it.check("nor does typed text and Enter", it.run(run_id)["state"] == "stopped")
-    it.press("x", settle=1)
-    it.wait("Keep it")
-    it.press("down", "enter", settle=1)
-    it.wait("Discarded. Your checkout is not changed.")
-    it.check("the run is discarded", it.run(run_id)["state"] == "discarded")
-    term.capture("18-discarded")
     it.wait("X remove")
-
+    it.check("a stopped run keeps nothing to discard", not it.has("x discard"))
+    term.capture("20-stopped")
     it.press("X", settle=1)
     it.wait("Keep it")
     it.press("enter", settle=1)
@@ -834,6 +826,33 @@ def stop_and_tidy(it, reviewer, applied):
     it.press("down", "enter", settle=1)
     it.wait("Removed from the list.")
     it.check("the run is removed", run_id not in it.runs())
+
+    # A ready run's results can be discarded, and then its record removed.
+    run_id = real.start_run(it.box, QUICK, "--agents", "1", "--approval", "start")
+    real.wait_for(it.box, run_id, lambda r: r["state"] == "ready")
+    it.wait("Changes ready to review", 90)
+    screens.open_run(term, TITLES[QUICK])
+    it.wait("x discard")
+    it.press("x", settle=1)
+    it.wait("Keep it")
+    term.capture("17-discard-list")
+    it.press("enter", settle=1)
+    it.check("Enter alone discards nothing", it.run(run_id)["state"] == "ready")
+    it.press("x", settle=1)
+    it.wait("Keep it")
+    it.press("disc", "enter", settle=1)
+    it.check("nor does typed text and Enter", it.run(run_id)["state"] == "ready")
+    it.press("x", settle=1)
+    it.wait("Keep it")
+    it.press("down", "enter", settle=1)
+    it.wait("Discarded. Your checkout is not changed.")
+    it.check("the run is discarded", it.run(run_id)["state"] == "discarded")
+    term.capture("18-discarded")
+    it.wait("X remove")
+    it.press("X", settle=1)
+    it.wait("Keep it")
+    it.press("down", "enter", settle=1)
+    it.wait("Removed from the list.")
 
     it.wait("c clear")
     it.press("c", settle=0.1)
