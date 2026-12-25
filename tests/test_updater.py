@@ -125,6 +125,32 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("protocol.https.allow=always", execute.call_args.args[0])
         self.assertNotIn("--depth", execute.call_args.args[0])
 
+    def test_public_git_isolates_parent_repository_but_allows_downloaded_repo(self):
+        work = self.root / "work"
+        work.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(work, target_is_directory=True)
+        updater.git(["init", "--quiet"], self.root)
+        for directory in (work, alias):
+            with self.subTest(directory=directory.name):
+                with self.assertRaises(updater.UpdateError):
+                    updater.git(["rev-parse", "--show-toplevel"], directory)
+
+        source = work / "source"
+        updater.git(["init", "--quiet", str(source)], work)
+        self.assertEqual(
+            updater.git(["-C", str(source), "rev-parse", "--show-toplevel"], work),
+            str(source.resolve()),
+        )
+
+    def test_public_git_refuses_a_path_that_cannot_be_used_as_a_ceiling(self):
+        work = self.root / f"one{os.pathsep}two"
+        work.mkdir()
+        with patch.object(updater.subprocess, "run") as execute:
+            with self.assertRaisesRegex(updater.UpdateError, "TMPDIR"):
+                updater.git(["ls-remote", updater.UPSTREAM], work)
+            execute.assert_not_called()
+
     def test_network_failure_does_not_change_existing_installation(self):
         # Exercise the fetch path even when the checkout has advanced past
         # the historical 1.7 sample releases used by the other tests.

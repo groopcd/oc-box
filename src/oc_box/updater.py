@@ -112,11 +112,19 @@ def public_git_env(temporary):
     # A positive allowlist prevents inherited credential helpers, token vars,
     # Git overrides, proxies, loader hooks, or project config from influencing
     # this anonymous fetch. The temporary HOME has no auth/config files.
+    work = Path(temporary).resolve()
+    if os.pathsep in str(work):
+        raise UpdateError(
+            "Git cannot isolate this temporary directory; use a different TMPDIR."
+        )
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(temporary),
         "XDG_CONFIG_HOME": str(Path(temporary) / "config"),
         "LANG": "C.UTF-8",
+        # Git looks past the current directory unless its parent is a ceiling.
+        # The work directory is also a ceiling for commands run in its children.
+        "GIT_CEILING_DIRECTORIES": os.pathsep.join((str(work.parent), str(work))),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
