@@ -283,42 +283,52 @@ class TestH03Osc52ClipboardStripping(unittest.TestCase):
                     out = self._run_chunked(factory, seq)
                     self.assertEqual(out, b"AB")
 
-    def test_kitty_osc5522_clipboard_reads_and_writes_are_always_stripped(self):
-        bodies = (
-            b";type=read;dGV4dC9wbGFpbg==",
-            b";type=write",
-            b";type=wdata:mime=dGV4dC9wbGFpbg==;ZXZpbA==",
-            b"",
-        )
-        headers = (
-            b"\x1b]5522",
-            b"\x1b]05522",
-            b"\x1b]0005522",
-            # Kitty stops after five digits, so these are still 5522.
-            b"\x1b]055229",
-            b"\x1b]\x0055\x0022",
-            b"\x1b]5522\x00",
-            b"\x9d5522",
-            b"\xc2\x9d5522",
-        )
+    def test_kitty_clipboard_and_file_transfer_strings_are_always_stripped(self):
+        bodies = {
+            b"5113": (
+                b";ac=send;id=a",
+                b";ac=receive;id=a",
+                b";ac=data;d=ZXZpbA==",
+                b"",
+            ),
+            b"5522": (
+                b";type=read;dGV4dC9wbGFpbg==",
+                b";type=write",
+                b";type=wdata:mime=dGV4dC9wbGFpbg==;ZXZpbA==",
+                b"",
+            ),
+        }
         for factory in (host_drop_input.Osc52Filter, host_drop_input.OutputFilter):
-            for header in headers:
-                for body in bodies:
-                    for term in (b"\x07", b"\x1b\\"):
-                        seq = b"PRE" + header + body + term + b"POST"
-                        with self.subTest(cls=factory.__name__, seq=seq):
-                            self.assertEqual(
-                                self._run_chunked(factory, seq), b"PREPOST"
-                            )
-            wrapped = b"\x1bPtmux;\x1b\x1b]5522;type=read;Ljs=\x07\x1b\\"
-            with self.subTest(cls=factory.__name__, wrapped=True):
-                self.assertNotIn(b"5522", self._run_chunked(factory, wrapped))
-            with self.subTest(cls=factory.__name__, truncated=True):
-                out = self._run_chunked(factory, b"PRE\x1b]5522;type=read;YWJj")
-                self.assertEqual(out, b"PRE")
+            for code, variants in bodies.items():
+                headers = (
+                    b"\x1b]" + code,
+                    b"\x1b]0" + code,
+                    b"\x1b]000" + code,
+                    # Kitty stops after five digits, so this is the same code.
+                    b"\x1b]0" + code + b"9",
+                    b"\x1b]\x00" + code[:2] + b"\x00" + code[2:],
+                    b"\x1b]" + code + b"\x00",
+                    b"\x9d" + code,
+                    b"\xc2\x9d" + code,
+                )
+                for header in headers:
+                    for body in variants:
+                        for term in (b"\x07", b"\x1b\\"):
+                            seq = b"PRE" + header + body + term + b"POST"
+                            with self.subTest(cls=factory.__name__, seq=seq):
+                                self.assertEqual(
+                                    self._run_chunked(factory, seq), b"PREPOST"
+                                )
+                wrapped = b"\x1bPtmux;\x1b\x1b]" + code + b";x\x07\x1b\\"
+                with self.subTest(cls=factory.__name__, code=code, wrapped=True):
+                    self.assertNotIn(code, self._run_chunked(factory, wrapped))
+                with self.subTest(cls=factory.__name__, code=code, truncated=True):
+                    out = self._run_chunked(factory, b"PRE\x1b]" + code + b";YWJj")
+                    self.assertEqual(out, b"PRE")
             # Other selectors, OSC 52 writes and near misses stay byte-exact.
             benign = (
-                b"\x1b]5;0;red\x07\x1b]55;x\x07\x1b]552;x\x07\x1b]5523;x\x07"
+                b"\x1b]5;0;red\x07\x1b]51;x\x07\x1b]511;x\x07\x1b]5112;x\x07"
+                b"\x1b]51130;x\x07\x1b]55;x\x07\x1b]552;x\x07\x1b]5523;x\x07"
                 b"\x1b]55220;x\x07\x1b]5520\x07\x1b]52;c;YWJj\x07"
             )
             with self.subTest(cls=factory.__name__, benign=True):

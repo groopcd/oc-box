@@ -19,9 +19,9 @@ Module names below refer to `src/oc_box/` unless a path prefix is given.
 - **`terminal_ui.py`**: Native TUI relay and startup loading indicator. Keep
   native OpenCode output/UI unchanged, except for clipboard control sequences:
   only bounded OSC 52 writes reach the host terminal. OSC 52 reads and every
-  Kitty OSC 5522 (clipboard protocol) sequence are stripped. Device control
-  strings are an allowlist: the XTGETTCAP queries and Sixel images native
-  OpenCode sends. Everything else goes, including Kitty remote control and
+  Kitty OSC 5113 (file transfer) and OSC 5522 (clipboard protocol) sequence are
+  stripped. Device control strings are an allowlist: the XTGETTCAP queries and
+  Sixel images native OpenCode sends. Everything else goes, including Kitty remote control and
   tmux/screen passthrough, and 8-bit DCS introducers are replaced; never add a
   DCS form whose body could carry another control sequence. Launcher stage
   progress is transient on a
