@@ -236,7 +236,10 @@ class ScreenRuleTests(unittest.TestCase):
                     offered,
                     [
                         expected[0],
-                        factory_terminal_orch._discardable(run),
+                        # The screens leave out a discard that would do less than
+                        # removing: of a finished run that keeps no results.
+                        factory_terminal_orch._discardable(run)
+                        and not (protocol.removable(run) and not run.get("result")),
                         protocol.removable(run),
                         run["state"] == "awaiting_plan",
                         expected[1],

@@ -68,6 +68,7 @@ APPLY_REFUSALS = (
     "storage",
     "not-found",
     "ack-required",
+    "orch-restarted",
     "unverified",
 )
 # (burst, per second)

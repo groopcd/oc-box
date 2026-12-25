@@ -1471,6 +1471,12 @@ class RemovingRunsTests(OrchestratorCase):
                 first = self.command(action, **options).splitlines()[0]
                 self.assertEqual(first.count(run_id), 1, first)
 
+    def test_the_advice_about_an_older_coordinator_works_while_runs_wait(self):
+        self.ready()
+        self.refused("shutdown-ready", "orch_shutdown")
+        advice = factory_client.ERRORS["orch-outdated"]
+        self.assertEqual(re.search("'(oc-box [a-z ]+)'", advice)[1], "oc-box stop")
+
     def test_an_older_coordinator_is_named_as_such(self):
         gone = self.discarded()
         older = tuple(

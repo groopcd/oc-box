@@ -2357,6 +2357,13 @@ starting, `reset` or `backup`. It exits:
 So read the plan, findings and check output you care about before you quit
 OpenCode. The changes are kept, but those details end with the coordinator.
 
+If it ends while the `/factory` menu waits for you to read or type, as one from
+before an upgrade can, what you choose next starts a new one. A new goal you
+confirm starts there. A clear, remove or discard is sent only if every run it
+names still shows the state and result you saw, so one whose results were on
+screen may need a second try. No other change to a run is sent. When nothing is
+sent, the menu says that Factory restarted; check the run and try again.
+
 If the window closed without a normal quit, a coordinator that still holds runs
 serves only the orchestrator. In a new window the review and implementation
 workflows, `factory serve` and `factory bridge` are unavailable until it ends.
@@ -2366,8 +2373,9 @@ let the others finish or end one with `stop-run`, or end everything with
 `oc-box stop`.
 
 Upgrading does not restart a running coordinator, which keeps running the old
-code until it ends. Before relying on the new version, apply or discard the
-waiting runs and run `oc-box factory shutdown`, or run `oc-box stop`.
+code until it ends. Before relying on the new version, run `oc-box stop`: it
+interrupts working runs, and runs waiting to be applied carry over. With no run
+unfinished, `oc-box factory shutdown` is enough.
 
 Once the coordinator has ended, `runs` lists the saved runs, by ID, without
 starting anything. With the workspace open, `show RUN_ID` starts a coordinator

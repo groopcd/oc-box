@@ -188,6 +188,11 @@ def _active(run):
     return run["state"] not in (*protocol.FINISHED_STATES, "ready", "applying")
 
 
+def _standing(run):
+    """What a removal is confirmed against; a list row shows no result."""
+    return run["state"], (run.get("result") or {}).get("head")
+
+
 def state_text(run, recover):
     """What the run's state means for the checkout. ``recover`` names the key."""
     state = run["state"]
@@ -219,9 +224,6 @@ def state_text(run, recover):
 
 def _discardable(run):
     """Whether something may be discarded without losing a way to recover."""
-    # A finished run that keeps no results is only removed: discarding would do less.
-    if protocol.removable({"recoverable": False, **run}) and not run.get("result"):
-        return False
     return run["state"] in ("ready", "failed", "stopped", "uncertain") and not run.get(
         "recoverable"
     )
@@ -274,6 +276,7 @@ class _Screen:
         self.size, self.clear = size, clear
         self.notes = []  # outcomes for the top of the next screen
         self.refusal = None  # why the last change was not made
+        self.idle = False  # reading for the screen itself, not for a choice
 
     def fitted(self, text):
         """Escaped and wrapped, so untrusted text cannot pose as a menu row."""
@@ -345,16 +348,44 @@ class _Screen:
                     self.data["id"], action, payload, state_root=self.box.state_root()
                 )
             except factory_client.FactoryError as error:
+                # A coordinator whose window has closed, as after an upgrade,
+                # exits a minute after it was last asked, which reading a screen
+                # or typing can outlast.
+                if error.code == "unavailable" and attempt == 1 and not self.idle:
+                    factory_orch_daemon.ensure(self.box, self.path, self.data)
+                    continue
                 # Refused before anything was read: ask again shortly.
                 if error.code != "results-loading" or attempt == _LOAD_TRIES:
                     raise
                 time.sleep(0.5)
 
-    def send(self, action, payload, generation):
-        """One change the user just confirmed at the host terminal; never resent."""
+    def unchanged(self, shown):
+        """Whether a run is still in the state, and at the result, it was shown."""
+        try:
+            run = self.read("orch_run", {"run_id": shown["id"]})["run"]
+        except factory_client.FactoryError:
+            return False
+        return _standing(run) == _standing(shown)
+
+    def send(self, action, payload, generation, removes=()):
+        """One change the user just confirmed at the host terminal; never resent.
+
+        ``removes`` holds the runs a removal names, as they were shown.
+        """
         if not self.checked():
             raise factory_client.FactoryError("unavailable")
         factory_orch_daemon.ensure(self.box, self.path, self.data)
+        try:
+            current = self.read("orch_snapshot")["generation"]
+        except factory_client.FactoryError:
+            raise factory_client.FactoryError("unavailable") from None  # not sent
+        if current != generation:
+            # The coordinator that was on screen has exited, so this went to none.
+            # The new one may have loaded older state, where removing a run could
+            # lose changes the prompt never mentioned.
+            if not removes or not all(map(self.unchanged, removes)):
+                raise factory_client.FactoryError("orch-restarted")
+            generation = current
         return factory_client.orch(
             self.data["id"],
             action,
@@ -363,10 +394,10 @@ class _Screen:
             generation=generation,
         )
 
-    def change(self, action, payload, generation, done):
+    def change(self, action, payload, generation, done, removes=()):
         """Send it and note what happened; True once it was accepted."""
         try:
-            self.send(action, payload, generation)
+            self.send(action, payload, generation, removes)
         except factory_client.FactoryError as error:
             self.refusal = error.code
             self.note(
@@ -477,10 +508,13 @@ class _Menu(_Screen):
 
         def idle():
             nonlocal drawn, state
+            self.idle = True
             try:
                 text, prompt, latest = screen()
             except factory_client.FactoryError:
                 return  # the screen stays; the next choice says what is wrong
+            finally:
+                self.idle = False
             state = latest
             if (self.size(), text, prompt) != drawn:
                 drawn = (self.size(), text, prompt)
@@ -727,7 +761,9 @@ class _Menu(_Screen):
         if not _discardable(self.read("orch_run", {"run_id": run["id"]})["run"]):
             self.note("The run changed. Nothing was discarded.")
             return
-        self.change("orch_discard", {"run_id": run["id"]}, generation, "Discarded.")
+        self.change(
+            "orch_discard", {"run_id": run["id"]}, generation, "Discarded.", [run]
+        )
 
     def remove(self, run, generation):
         challenge = "DELETE " + secrets.token_hex(3)
@@ -742,7 +778,11 @@ class _Menu(_Screen):
             self.note("The code did not match. Nothing was removed.")
             return None
         self.change(
-            "orch_delete", {"run_id": run["id"]}, generation, "Removed from the list."
+            "orch_delete",
+            {"run_id": run["id"]},
+            generation,
+            "Removed from the list.",
+            [run],
         )
         return _REMOVED  # back to the list: this screen has nothing left to show
 
@@ -767,6 +807,7 @@ class _Menu(_Screen):
             {"run_ids": [row["id"] for row in rows]},
             snapshot["generation"],
             "Finished runs removed.",
+            rows,
         )
 
     def results(self, run, generation=None):
