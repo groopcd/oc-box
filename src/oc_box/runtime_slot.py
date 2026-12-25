@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from contextlib import suppress
 import ctypes
-import errno
 import hashlib
 import json
 import os

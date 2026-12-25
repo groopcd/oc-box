@@ -28,7 +28,7 @@ def require(ok, message):
 
 def require_native_digest(binary, version, sha256=None):
     require(
-        web_studio_compat.is_supported_named_native_version(version),
+        web_studio_compat.is_supported_studio_version(version),
         "Use a canonical stable OpenCode 2.x release.",
     )
     pinned = _NATIVE_PINS.get(version)

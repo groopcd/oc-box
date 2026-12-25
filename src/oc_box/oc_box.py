@@ -5901,7 +5901,13 @@ with tempfile.TemporaryFile() as output:
         timeout=60,
         output_limit=opencode_v2_io.history_worker_payload_limit("export"),
     )
-    return json.loads(result.stdout)
+    exported = json.loads(result.stdout)
+    validate_session_export(exported, ident)
+    # The export's shape selects the checks above. The 2.x checks ignore message
+    # parts, which a 1.x host would still import.
+    if opencode_compat.native(exported):
+        raise BoxError("Invalid session export.")
+    return exported
 
 
 _DEFAULT_EXPORT_CONTAINER_SESSION = export_container_session
@@ -10827,6 +10833,12 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         if args.resume:
             raise BoxError("No workspace/session exists here to resume.")
         project = validate_project(args.project)
+        if host_environment.shared_folder(project):
+            raise BoxError(
+                "Choose a dedicated project directory, not a shared temporary or "
+                "system folder such as /tmp, /var/tmp or /opt. A folder inside one "
+                "of those is fine."
+            )
         creating_standalone = bool(getattr(args, "_create_standalone", False))
         version = getattr(args, "_opencode_release", None)
         if version is None:

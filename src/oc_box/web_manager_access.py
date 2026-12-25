@@ -41,7 +41,6 @@ class Capability(Enum):
     WORKSPACE_PREFERENCES = "workspace-preferences"
     SESSION_ARCHIVE = "session-archive"
     SESSION_DELETE = "session-delete"
-    WORKSPACE_REMOVE = "workspace-remove"
 
 
 def _origin(pattern, value):

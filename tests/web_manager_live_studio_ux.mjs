@@ -4,6 +4,7 @@ import {
   NEW_CHAT_DRAFT_ID,
   createLiveComposerView,
   createLiveTranscriptView,
+  mountLiveFilePreview,
   mountLiveStudioPanels,
   mountLiveStudioShell,
   mountSessionSidebar,
@@ -1229,4 +1230,66 @@ test("Settings builds preferences from the host description, saves only edits an
   } finally {
     ac.abort();
   }
+});
+
+test("File preview bounds what it renders, says so outside the scroll area and opens line links as source", async () => {
+  const doc = fakeDocument();
+  let created = 0;
+  const createElement = doc.createElement;
+  const createTextNode = doc.createTextNode;
+  doc.createElement = tag => { created++; return createElement(tag); };
+  doc.createTextNode = text => { created++; return createTextNode(text); };
+  let reply;
+  const preview = mountLiveFilePreview({
+    document: doc,
+    mainEl: doc.createElement("main"),
+    alive: () => true,
+    runLive: async () => reply,
+  });
+  const find = selector => preview.modal.querySelectorAll(selector);
+  const note = () => find(".studio-fp-truncated")[0];
+  const show = async (kind, text, line = null) => {
+    reply = { ok: true, kind, relPath: "big.md", name: "big.md", text, line, size: text.length };
+    created = 0;
+    await preview.open("big.md", line);
+    return find(".studio-fp-line");
+  };
+  const many = "x\n".repeat(128 * 1024);
+  const total = 128 * 1024 + 1;
+
+  let rows = await show("code", many);
+  assert.equal(rows.length, 5000);
+  assert.equal(note().textContent, `Preview truncated: showing lines 1–5000 of ${total}.`);
+  assert.equal(note().parentNode, find(".studio-fp-body")[0].parentNode);
+
+  for (const kind of ["code", "markdown"]) {
+    for (const line of [2, 5001, 70000, total]) {
+      rows = await show(kind, many, line);
+      assert.equal(rows.length, 5000);
+      const marked = rows.filter(row => row.classList.contains("is-highlight"));
+      assert.equal(marked.length, 1);
+      assert.equal(marked[0].children[0].textContent, String(line));
+    }
+  }
+
+  // Plain lines, markup-heavy lines and one markup-heavy line.
+  for (const [text, shown] of [
+    [many, /^Preview truncated: showing lines 1–\d+ of 131073\.$/u],
+    ["`a` ".repeat(8).concat("\n").repeat(8000), /showing lines 1–\d+ of 8001\.$/u],
+    ["*a* ".repeat(64 * 1024), /showing the start of the file, up to part of line 1 of 1\.$/u],
+  ]) {
+    await show("markdown", text);
+    assert.equal(find(".studio-fp-md").length, 1);
+    assert.ok(find(".studio-fp-md")[0].textContent.length > 0);
+    assert.match(note().textContent, shown);
+    // Halved attempts stop at the budget, so even the work stays bounded.
+    assert.ok(created < 6 * 25000, `created ${created}`);
+  }
+
+  rows = await show("markdown", "# Title\n\nbody");
+  assert.equal(rows.length, 0);
+  assert.equal(note().hidden, true);
+  rows = await show("code", "a\nb");
+  assert.equal(rows.length, 2);
+  assert.equal(note().hidden, true);
 });

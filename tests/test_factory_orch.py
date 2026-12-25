@@ -9,6 +9,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -91,6 +92,7 @@ class Engines:
         self.agents = {}  # (run, agent): [link, open args, prompts, finished]
         self.hold = set()  # agents whose turns end only when the test says
         self.override = {}
+        self.replies = {}  # agent: its final answer, if not "done"
         self.plan = plan()
 
     def __call__(self, command, data, *, on_event=None, on_exit=None, on_notes=None):
@@ -163,7 +165,7 @@ class Engines:
         key = (run, agent) if run else self.keys(agent)[-1]
         if sent is None:
             sent = self.agents[key][2]
-        reply = "done"
+        reply = self.replies.get(agent, "done")
         if agent == "planner":
             reply = f"```json\n{json.dumps(self.plan)}\n```"
         self.emit(
@@ -504,7 +506,9 @@ class RunTests(OrchestratorCase):
         run = self.in_state(run_id, "awaiting_plan")
         self.assertEqual(run["base"], BASE)
         self.assertEqual(run["title"], "Do the thing")
-        self.assertEqual(run["plan"]["prepare"], [["uv", "sync", "--frozen"]])
+        self.assertEqual(
+            run["plan"]["prepare"], factory_orch.prepare_commands(["uv.lock"])
+        )
         self.assertEqual(self.engines.called("open", "t1"), [])
         planner = self.engines.called("open", "planner")[0]
         self.assertEqual(planner["rules"], factory_orch.session_rules("read-only"))
@@ -550,6 +554,22 @@ class RunTests(OrchestratorCase):
         self.assertEqual(self.applied, [(BASE, HEAD)])
         self.assertIn(("remove", {}), self.engines.ops)
         self.until(lambda: not self.host.leases)
+
+    def test_a_builders_final_answer_reaches_the_reviewers(self):
+        stages = factory_orch.factory_orch_stages
+        self.engines.replies = {"t1": "Removed the old flag.", "t2": ""}
+
+        def reviewing(ctx):
+            stages._run_reviews(ctx, result(), DIFF)
+            return self.combine(ctx)
+
+        with patch.object(stages, "run_combine_and_verify", reviewing):
+            self.in_state(self.start(), "ready")
+        for reviewer in ("r1", "r2"):
+            prompt = self.engines.called("prompt", reviewer)[0]["text"]
+            self.assertIn(
+                '"builder_reports": {"t1": "Removed the old flag."}', prompt
+            )
 
     def test_slots_bound_agents_per_run_and_per_workspace(self):
         self.engines.plan = plan(tasks=4)
@@ -749,6 +769,89 @@ class RunTests(OrchestratorCase):
             self.engines.hold.add("planner")
             run_id = self.start()
             self.assertEqual(self.in_state(run_id, "failed")["reason"], "deadline")
+
+    def fail_turn(self, run_id, agent, spent):
+        # The counter, not the log: it is what the event must answer to.
+        self.until(lambda: self.engines.agents.get((run_id, agent), [0, 0, 0])[2])
+        self.engines.idle(agent, run=run_id, outcome="failed", spent=spent)
+
+    def failed_as(self, run_id):
+        run = self.in_state(run_id, "failed")
+        return run["reason"], run["summary"]
+
+    def test_a_spent_budget_says_whose_limit_and_which_kind(self):
+        self.engines.hold.add("planner")
+        for spent, words in (
+            ("tokens", "The planner used up its tokens."),
+            ("run-requests", "The run used up its requests."),
+        ):
+            with self.subTest(spent=spent):
+                run_id = self.start()
+                self.fail_turn(run_id, "planner", spent)
+                self.assertEqual(self.failed_as(run_id), ("budget", words))
+
+    def test_a_failure_without_a_refusal_is_not_blamed_on_a_budget(self):
+        run_id = self.building()
+        self.fail_turn(run_id, "t1", "")
+        self.assertEqual(
+            self.failed_as(run_id), ("agent", protocol.REASON_TEXT["agent"])
+        )
+
+    def test_the_first_builders_limit_is_named_and_no_task_name_is_saved(self):
+        self.engines.plan["tasks"][0]["name"] = "SECRET-TASK-NAME"
+        run_id = self.building()
+        prompt = self.engines.called("prompt", "t1")[-1]["text"]
+        self.assertIn(factory_orch.factory_orch_stages.spending_note(), prompt)
+        self.fail_turn(run_id, "t1", "requests")
+        self.until(
+            lambda: self.view(run_id)["agents"][1]["state"] in ("failed", "stopped")
+        )
+        self.engines.idle("t2", run=run_id, outcome="failed", spent="run-tokens")
+        words = "The builder 'SECRET-TASK-NAME' used up its requests."
+        self.assertEqual(self.failed_as(run_id), ("budget", words))
+        self.shut_down()
+        directory = self.registration.parent / "factory"
+        data = (directory / protocol.STATE_FILE).read_text()
+        self.assertNotIn("SECRET-TASK-NAME", data)
+        # Older releases refuse a file with any other key.
+        saved = json.loads(data)
+        self.assertEqual(set(saved), {"version", "runs"})
+        self.assertEqual(set(saved["runs"][0]), set(factory_orch._SAVED))
+        self.start_coordinator()
+        self.assertEqual(
+            self.failed_as(run_id), ("budget", protocol.REASON_TEXT["budget"])
+        )
+
+    def test_a_long_right_to_left_name_leaves_the_kind_of_limit(self):
+        name = "\u05d0" * (protocol.NAME_BYTES // 2)
+        self.engines.plan["tasks"][0]["name"] = name
+        run_id = self.building()
+        self.fail_turn(run_id, "t1", "requests")
+        self.assertEqual(
+            self.failed_as(run_id),
+            ("budget", f"The builder '{name}' used up its requests."),
+        )
+
+    def test_a_resolvers_spent_budget_fails_the_run_for_budget(self):
+        stages = factory_orch.factory_orch_stages
+
+        def combine(ctx):
+            try:
+                stages._resolve(ctx, ["a"])
+            except stages._End as end:
+                return end.outcome
+            return self.combine(ctx)
+
+        patcher = patch.object(stages, "run_combine_and_verify", combine)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.engines.hold.add("resolver")
+        run_id = self.building()
+        self.finish_builders(run_id)
+        self.fail_turn(run_id, "resolver", "tokens")
+        self.assertEqual(
+            self.failed_as(run_id), ("budget", "The resolver used up its tokens.")
+        )
 
     def test_a_model_refused_for_the_projects_config_is_named_at_start(self):
         def models(link, args):
@@ -2291,7 +2394,56 @@ class WindowClosedTests(StoredResultsCase):
                 self.window = True
 
 
+class PrepareCommandTests(unittest.TestCase):
+    def test_uv_installs_all_extras_and_falls_back_when_that_fails(self):
+        [argv] = factory_orch.prepare_commands(["uv.lock", "requirements.txt"])
+        full, plain = "sync --frozen --all-extras", "sync --frozen"
+        self.assertEqual(argv, ["sh", "-c", f"uv {full} || uv {plain}"])
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root, "calls")
+            uv = Path(root, "uv")
+            uv.write_text(
+                '#!/bin/sh\necho "$*" >>"$CALLS"\n'
+                'case "$*" in *--all-extras) exit "$FULL";; esac\nexit "$PLAIN"\n'
+            )
+            uv.chmod(0o755)
+            for full_status, plain_status, calls, status in (
+                (0, 0, [full], 0),
+                (2, 0, [full, plain], 0),
+                (2, 1, [full, plain], 1),
+            ):
+                with self.subTest(full=full_status, plain=plain_status):
+                    log.write_text("")
+                    env = {
+                        "PATH": f"{root}{os.pathsep}{os.defpath}",
+                        "CALLS": str(log),
+                        "FULL": str(full_status),
+                        "PLAIN": str(plain_status),
+                    }
+                    done = subprocess.run(argv, env=env, check=False)
+                    self.assertEqual(done.returncode, status)
+                    self.assertEqual(log.read_text().splitlines(), calls)
+
+
 class CommandLineTests(unittest.TestCase):
+    def test_show_says_whose_limit_stopped_a_run(self):
+        run = collections.defaultdict(
+            lambda: None,
+            id="F-" + "0" * 16,
+            state="failed",
+            reason="budget",
+            summary="The run used up its tokens.",
+            warnings=[],
+            agents=[],
+            requests=[],
+            notes=[],
+            stages=[],
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        self.assertIn("Reason: The run used up its tokens.", output.getvalue())
+
     def test_show_quotes_commands_so_their_words_can_be_told_apart(self):
         run = collections.defaultdict(
             lambda: None,

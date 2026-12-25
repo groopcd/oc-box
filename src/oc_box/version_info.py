@@ -42,6 +42,7 @@ def get_version_info(root):
         def git(*args):
             return subprocess.run(
                 ["git", "-C", str(root), *args],
+                cwd="/",
                 capture_output=True,
                 text=True,
                 check=True,

@@ -125,6 +125,32 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("protocol.https.allow=always", execute.call_args.args[0])
         self.assertNotIn("--depth", execute.call_args.args[0])
 
+    def test_public_git_isolates_parent_repository_but_allows_downloaded_repo(self):
+        work = self.root / "work"
+        work.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(work, target_is_directory=True)
+        updater.git(["init", "--quiet"], self.root)
+        for directory in (work, alias):
+            with self.subTest(directory=directory.name):
+                with self.assertRaises(updater.UpdateError):
+                    updater.git(["rev-parse", "--show-toplevel"], directory)
+
+        source = work / "source"
+        updater.git(["init", "--quiet", str(source)], work)
+        self.assertEqual(
+            updater.git(["-C", str(source), "rev-parse", "--show-toplevel"], work),
+            str(source.resolve()),
+        )
+
+    def test_public_git_refuses_a_path_that_cannot_be_used_as_a_ceiling(self):
+        work = self.root / f"one{os.pathsep}two"
+        work.mkdir()
+        with patch.object(updater.subprocess, "run") as execute:
+            with self.assertRaisesRegex(updater.UpdateError, "TMPDIR"):
+                updater.git(["ls-remote", updater.UPSTREAM], work)
+            execute.assert_not_called()
+
     def test_network_failure_does_not_change_existing_installation(self):
         # Exercise the fetch path even when the checkout has advanced past
         # the historical 1.7 sample releases used by the other tests.
@@ -730,15 +756,28 @@ class UpdateTests(unittest.TestCase):
                 timeout=30,
             ).stdout.strip()
 
+        run = subprocess.run
+        installs = []
+
+        def spy(command, *args, **kwargs):
+            if str(command[-1]).endswith("install.py") or any(
+                str(item).endswith("/install.py") for item in command
+            ):
+                installs.append(command)
+            return run(command, *args, **kwargs)
+
         with (
             patch.object(active.os, "geteuid", return_value=1000),
             patch.object(
                 active, "editable_source_root", return_value=None, create=True
             ),
             patch.object(active, "git", side_effect=transport),
+            patch.object(subprocess, "run", side_effect=spy),
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             second = active.upgrade(APP)
+        if not legacy_updater:
+            self.assertEqual(installs[0][1:4], ["-E", "-s", "-B"])
         self.assertIn("Installed oc-box: 0.1.1+g", output.getvalue())
         self.assertIn("Installed oc-box: " + VERSION_SERIES + ".1+g", output.getvalue())
         self.assertIsNotNone(second)

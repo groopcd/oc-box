@@ -357,7 +357,6 @@ class _Possession:
         *,
         grant_seconds=None,
         auto_panels=False,
-        live_operations=False,
         factory_enabled=False,
     ):
         self._owner, self._allocation = owner, allocation
@@ -365,7 +364,6 @@ class _Possession:
         self._read_only_chat = bool(read_only_chat)
         self._send_only_chat = bool(send_only_chat)
         self._auto_panels_enabled = bool(auto_panels)
-        self._live_ops_enabled = bool(live_operations)
         self._factory_enabled = factory_enabled
         self._chat_requires_read_grant = self._read_only_chat or self._send_only_chat
         self._chat_key = self._chat_proof = self._chat = self._chat_active = None
@@ -2441,7 +2439,6 @@ def bind_possession(
             _send_only_chat,
             grant_seconds=_grant_seconds,
             auto_panels=_auto_panels,
-            live_operations=_live_operations,
             factory_enabled=factory_enabled,
         )
         return state

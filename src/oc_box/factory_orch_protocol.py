@@ -105,13 +105,11 @@ PLAN_REPLY_BYTES = 128 * 1024
 # ---- run limits ---------------------------------------------------------------
 STATE_FILE = "orch-v1.json"
 STATE_LIMIT = 64 * 1024
-DIFF_LIMIT = 8 * 1024 * 1024
 INLINE_DIFF_LIMIT = 128 * 1024
 OUTPUT_TAIL = 64 * 1024
 TRANSCRIPT_LIMIT = 256 * 1024  # per agent, in coordinator memory
 ROLE_SECONDS = {"planner": 15 * 60, "builder": 45 * 60, "reviewer": 15 * 60}
 STEP_SECONDS = 15 * 60  # each prepare or check command
-HOST_HOLD_SECONDS = 120
 IDLE_SECONDS = 30 * 60
 GRACE_SECONDS = 60  # without its window, after the last run: time to read it
 PING_SECONDS = 60

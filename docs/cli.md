@@ -2184,11 +2184,12 @@ anything the agent can read, including your code.
 Package registries are not open to working agents either, unless you allow them
 like any other host. Dependencies are installed before a builder or a check copy
 starts working, from the public Python and npm registries, by fixed rules for
-files in the project's top folder: `uv.lock` uses `uv sync --frozen`, otherwise
-`requirements.txt` is installed into a virtual environment, and
-`package-lock.json` uses `npm ci --ignore-scripts`. Private registries and other
-package managers are not set up. If installation fails, the run continues with a
-warning.
+files in the project's top folder: `uv.lock` uses
+`uv sync --frozen --all-extras`, so checks can import optional extras, and
+`uv sync --frozen` if that fails (for example when extras conflict). Otherwise
+`requirements.txt` is installed into a virtual environment. `package-lock.json`
+uses `npm ci --ignore-scripts`. Private registries and other package managers are
+not set up. If installation fails, the run continues with a warning.
 
 Builders can send short notes through the coordinator: a finding, a changed
 interface, a blocker or a question, to one task, all builders or the coordinator.
@@ -2454,7 +2455,10 @@ Each agent may make at most 100 model requests or use about 3 million tokens, an
 each run 300 requests or 8 million tokens. Every request reserves at least the
 model's largest reply before it is sent, so a limit can be reached before that
 much is used. A spent limit fails the run, or counts as a missing review when a
-reviewer spends it. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be
+reviewer spends it. A run that fails this way says whose limit it was, an agent's
+or the run's, and whether requests or tokens ran out; after the coordinator
+restarts it says only that a limit was reached. Builders, the resolver and
+reviewers are told these numbers. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be
 unfinished at once, and your provider bills or counts every request. Watch your
 provider's usage page.
 
@@ -6454,15 +6458,21 @@ programs found there on the host.
   programs.
 - `TMPDIR`, `TEMP` and `TMP` are ignored when relative or inside a project, so
   temporary files go to the system's temporary folder instead.
-- `install.sh` applies these rules with the current folder's project and the
-  registered ones.
+- `install.sh` applies the `PATH` rules with the current folder's project and the
+  registered ones. It never uses `TMPDIR`, `TEMP` or `TMP`, and works from a
+  private folder under `~/.cache` or `/tmp`. If it cannot read a registration, such as a project path with
+  non-ASCII characters, it searches only system folders.
+- A new workspace cannot be `/tmp`, `/var/tmp`, `/opt` or another system folder
+  itself; choose a folder inside one, or elsewhere. Existing workspaces are
+  unaffected.
 
 These rules cannot protect the names your own shell looks up. With a project
 folder first on `PATH` (an activated in-project `.venv`, `direnv`), a file
 planted there as `oc-box`, `sh`, `curl` or `git` runs on the host when you type
 that name. Keep project folders off your host `PATH`, and never use
 `~/.local/bin` as a project. A `pipx`, `uv` or `pip` installation also starts
-through that tool's own launcher, which honors the shell's Python variables. The
+through that tool's own launcher, which honors the shell's Python variables. Do
+not make a workspace around the Python installation that installed oc-box. The
 security notes list what else stays open.
 
 ## Files

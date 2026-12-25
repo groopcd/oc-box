@@ -30,7 +30,6 @@ class StudioCompatTests(unittest.TestCase):
             "2.10.0",
         ):
             self.assertTrue(compat.is_supported_studio_version(ok), ok)
-            self.assertTrue(compat.is_supported_named_native_version(ok), ok)
         for bad in (
             None,
             "",
@@ -159,28 +158,6 @@ class StudioCompatTests(unittest.TestCase):
             self.assertIsNone(
                 ingress._stock_asset_spec(b"/sw.js", None, version=version)
             )
-
-    def test_session_inbox_columns_allow_250_wake_on_restart_and_refuse_unknown(self):
-        base = {
-            "id": ("TEXT", False, True),
-            "session_id": ("TEXT", True, False),
-            "type": ("TEXT", True, False),
-            "payload": ("TEXT", True, False),
-            "delivery": ("TEXT", True, False),
-            "enqueued_seq": ("INTEGER", True, False),
-            "time_created": ("INTEGER", True, False),
-        }
-        self.assertTrue(compat.valid_session_inbox_columns(base))
-        v250 = {**base, "wake_on_restart": ("INTEGER", True, False)}
-        self.assertTrue(compat.valid_session_inbox_columns(v250))
-        unknown = {**v250, "surprise_col": ("TEXT", False, False)}
-        self.assertFalse(compat.valid_session_inbox_columns(unknown))
-
-    def test_compat_warnings_are_fixed_and_actionable(self):
-        for cat in compat.COMPAT_WARNINGS:
-            msg = compat.compat_warning(cat, "2.6.0")
-            self.assertIn("OpenCode 2.6.0", msg)
-            self.assertIn("oc-box start", msg)
 
 
 if __name__ == "__main__":

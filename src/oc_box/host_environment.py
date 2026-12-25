@@ -36,6 +36,11 @@ _SYSTEM_FOLDERS = frozenset(
         "/usr/local/bin",
     )
 )
+# No new workspace at one of these: the filter never treats a system folder as a
+# project, and temporary work falls back to the temporary ones.
+_SHARED_FOLDERS = _SYSTEM_FOLDERS | {"/tmp", "/var/tmp"}
+# The launcher wrapper's Python options, for running oc-box's own code again.
+ISOLATED = ("-E", "-s", "-B")
 _REGISTRY_LIMIT = 1024 * 1024
 _LINK_LIMIT = 40
 # Fixed names that oc-box, podman or a browser launch looks up on PATH.
@@ -78,9 +83,45 @@ _HOST_TOOLS = (
     "xclip",
     "xdg-open",
     "xdg-mime",
+    "xdg-settings",
     "gio",
+    "gvfs-open",
+    "gnome-open",
+    "kfmclient",
+    "kfm",
+    "konqueror",
     "x-www-browser",
     "sensible-browser",
+    "www-browser",
+    "firefox",
+    "mozilla-firefox",
+    "mozilla-firebird",
+    "firebird",
+    "iceweasel",
+    "iceape",
+    "seamonkey",
+    "mozilla",
+    "netscape",
+    "galeon",
+    "epiphany",
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "chrome",
+    "opera",
+    "microsoft-edge",
+    "links",
+    "elinks",
+    "lynx",
+    "w3m",
+    "getenforce",
+    "getsebool",
+    "pipx",
+    "uv",
+    "pigz",
+    "unpigz",
+    "xz",
+    "zstd",
     "opencode",
 )
 _NAMED_LIMIT = 3
@@ -93,6 +134,11 @@ def _home():
 def _can_be_project(folder, home):
     # Home and its ancestors are never mounted, and hold the user's own tools.
     return folder not in _SYSTEM_FOLDERS and not Path(home).is_relative_to(folder)
+
+
+def shared_folder(project):
+    """Whether a resolved folder is too widely shared to become a workspace."""
+    return str(project) in {os.path.realpath(folder) for folder in _SHARED_FOLDERS}
 
 
 def _argument_projects(arguments):

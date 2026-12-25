@@ -49,15 +49,15 @@ class LogFeedbackTests(FastAsyncioTestCase):
                             self.assertEqual(self.feedback(app), expected)
                             # The one-row compact header and tall input both
                             # expose the actual composited clear-cell location.
-                            offset = field._clear_offset
-                            self.assertIsNotNone(offset)
-                            self.assertEqual(field._clear_region.width, 2)
+                            region = field._clear_region
+                            self.assertIsNotNone(region)
+                            self.assertEqual(region.width, 2)
                             with (
                                 patch.object(app.backend, "collect") as collect,
                                 patch.object(app.backend, "logs") as logs,
                                 patch.object(app, "connect_sessions") as connect,
                             ):
-                                await pilot.click(field, offset=tuple(offset))
+                                await pilot.click(field, offset=tuple(region.offset))
                                 await pilot.pause(0.2)
                             self.assertEqual((field.value, app.log_query), ("", ""))
                             self.assertEqual(self.feedback(app), "2 log entries")

@@ -43,6 +43,15 @@ class TextTests(unittest.TestCase):
         run = subprocess.run(["sh", "-c", shown], capture_output=True)
         self.assertEqual(run.returncode, 127)
 
+    def test_a_spent_budget_is_shown_in_the_runs_own_words(self):
+        run = {
+            "state": "failed",
+            "reason": "budget",
+            "paused": False,
+            "summary": "The run used up its tokens.",
+        }
+        self.assertEqual(factory_terminal_orch.state_text(run, "(R)"), run["summary"])
+
     def test_long_lines_wrap_between_words(self):
         rows = factory_terminal_orch._rows
         self.assertEqual(

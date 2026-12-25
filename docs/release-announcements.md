@@ -130,7 +130,7 @@ The branded card contains the release version, selected channel, key features
 and drawn workspace/pipeline artwork. Devel text and cards explicitly say
 experimental; they do not present incomplete acceptance as a stable recommendation.
 No generative AI service is involved. Rendering uses the separate
-`tools/release-artwork-requirements.lock` in a throwaway Actions virtual
+`tools/release-artwork-requirements.txt` in a throwaway Actions virtual
 environment. Both preview and announcement require the artwork dependency audit
 and rendering tests to pass. Package publication has its own independent build
 environment and audit.

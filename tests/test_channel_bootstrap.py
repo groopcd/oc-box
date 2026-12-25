@@ -241,7 +241,7 @@ class ChannelBootstrapTests(unittest.TestCase):
         )
 
     def run_bootstrap(
-        self, *args, xdg=True, cwd=None, first=None, tmpdir=None, state=None
+        self, *args, xdg=True, cwd=None, first=None, tmpdir=None, state=None, extra=None
     ):
         """xdg is True for the fixture's folder, False for unset, or a value."""
         self.api_spec.write_text(json.dumps(self.discovery))
@@ -256,6 +256,7 @@ class ChannelBootstrapTests(unittest.TestCase):
             env["PATH"] = first + ":" + env["PATH"]
         if state:
             env["OC_BOX_STATE_HOME"] = str(state)
+        env.update(extra or {})
         if xdg is False:
             env.pop("XDG_CONFIG_HOME", None)
         else:
@@ -269,8 +270,28 @@ class ChannelBootstrapTests(unittest.TestCase):
             text=True,
             timeout=30,
         )
-        self.assertEqual(list(self.root.glob("oc-box-install.*")), [])
+        for parent in (self.root, self.home / ".cache"):
+            self.assertEqual(list(parent.glob("oc-box-install.*")), [])
         return result
+
+    def test_signal_to_shell_stops_bootstrap_even_when_git_succeeds(self):
+        for name, status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+            with self.subTest(signal=name):
+                self.git_log.unlink(missing_ok=True)
+                self.executable(
+                    "git",
+                    f"#!{sys.executable} -I\n"
+                    "import json, os, signal, sys\n"
+                    f"with open({str(self.git_log)!r}, 'a') as log:\n"
+                    "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "if 'clone' in sys.argv[1:]:\n"
+                    f"    os.kill(os.getppid(), signal.SIG{name})\n",
+                )
+                result = self.run_bootstrap()
+                self.assertEqual(result.returncode, status, result.stderr)
+                (clone,) = self.records(self.git_log)
+                self.assertIn("clone", clone)
+                self.assertFalse(self.installed.exists())
 
     def test_tools_planted_in_the_current_project_are_never_run(self):
         project = self.root / "project"
@@ -289,18 +310,58 @@ class ChannelBootstrapTests(unittest.TestCase):
             str(project), json.loads(self.installed.read_text())["env"]["PATH"]
         )
 
-    def test_download_never_lands_in_a_project_tmpdir(self):
-        project = self.root / "project"
-        (project / ".git").mkdir(parents=True)
-        (project / "tmp").mkdir()
-        result = self.run_bootstrap(cwd=project, tmpdir=project / "tmp")
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def clone_target(self):
         (clone,) = [
             call["argv"]
             for call in self.records(self.git_log)
             if "clone" in call["argv"]
         ]
-        self.assertNotIn(str(project), clone[-1])
+        self.git_log.unlink()
+        return Path(clone[-1])
+
+    def test_temporary_variables_are_ignored(self):
+        # Nothing marks this folder, as when a registration cannot be read.
+        unknown = self.root / "unknown-project"
+        unknown.mkdir()
+        cache = self.home / ".cache"
+        cache.mkdir()
+        hostile = {name: str(unknown) for name in ("TMPDIR", "TEMP", "TMP")}
+        result = self.run_bootstrap(tmpdir=unknown, extra=hostile)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.clone_target().parent.parent, cache)
+        environment = json.loads(self.installed.read_text())["env"]
+        self.assertFalse(set(hostile) & set(environment))
+
+        # A cache folder that leads into a project is not used either.
+        cache.rmdir()
+        (unknown / ".oc-box-id").write_text("a" * 32)
+        cache.symlink_to(unknown)
+        result = self.run_bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.clone_target().parent.parent, Path("/tmp"))
+
+    def test_version_manager_shims_never_read_the_current_folder(self):
+        project, shims = self.root / "project", self.root / "shims"
+        marker = self.root / "planted-code-ran"
+        for folder in (project / "sub", shims, self.home / ".cache"):
+            folder.mkdir(parents=True)
+        (project / ".tool-versions").write_text("python path:./planted\n")
+        for name in ("id", "python3", "git", "mktemp", "env", "rm"):
+            (shims / name).write_text(
+                "#!/bin/sh\n"
+                "dir=$(pwd -P)\n"
+                'while [ -n "$dir" ]; do\n'
+                f"    if [ -e \"$dir/.tool-versions\" ]; then : > '{marker}'; fi\n"
+                "    dir=${dir%/*}\n"
+                "done\n"
+                "PATH=${PATH#*:}\n"
+                "export PATH\n"
+                f'exec {name} "$@"\n'
+            )
+            (shims / name).chmod(0o755)
+        result = self.run_bootstrap(cwd=project / "sub", first=str(shims))
+        self.assertFalse(marker.exists(), "a shim read the project's files")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_tools_leading_into_any_oc_box_project_are_never_run(self):
         marker = self.root / "planted-code-ran"

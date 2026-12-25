@@ -40,7 +40,6 @@ DEFAULT_FACTORY = True
 DEFAULT_HOST_FILE_OPEN_PODMAN_ARGS = True
 DEFAULT_HOST_FILE_OPEN_STRICT = False
 DEFAULT_STARTUP_LOGO = "graphics"
-STARTUP_LOGOS = ("ascii", "graphics")
 WEB_THEMES = ("navy", "slate", "contrast")
 WEB_DEFAULTS = {
     "auto_refresh": True,

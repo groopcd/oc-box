@@ -537,8 +537,18 @@ container planted under a familiar name.
   downloads and other temporary work stay out of container-writable folders.
 - oc-box and OpenCode configuration is never read through an empty or relative
   `XDG_CONFIG_HOME`, which would resolve inside the current project.
-- `install.sh` applies the same rules with the current folder's project and the
-  registered ones.
+- `install.sh` applies the same `PATH` rules with the current folder's project
+  and the registered ones. It never uses `TMPDIR`, `TEMP` or `TMP`, and runs
+  programs from `/` or a private folder it creates, so that a version manager's
+  shim cannot choose one from a project's files. If it cannot read a
+  registration, such as a project path with non-ASCII characters, it searches
+  only system folders.
+- A new workspace cannot be `/tmp`, `/var/tmp`, `/opt` or another system folder
+  itself. A folder inside one of those is fine, and existing workspaces are
+  unaffected.
+
+**Keep these out of workspace mounts:** `~/.local/bin`, the Python installation
+that oc-box recorded, and shared system or temporary folders.
 
 What stays open:
 
@@ -555,8 +565,12 @@ What stays open:
   as a virtual environment's `activate` script.
 - Writable `--podman-arg` mounts are not treated as projects. Neither is another
   folder that only has `.git`, which oc-box never mounted.
-- `install.sh` cannot read a registered path that JSON escapes (non-ASCII,
-  quotes, backslashes); it then relies on the `.oc-box-id` marker.
+- The wrapper keeps starting the interpreter recorded at installation. If its
+  folder later becomes a workspace, or part of one, that container can replace
+  it, so do not make a project around a Python installation such as `~/.pyenv`
+  or a conda folder.
+- An existing workspace at `/opt` or another system folder keeps working, but
+  the `PATH` rules do not treat that folder as a project. Move the project.
 
 GitHub installations of releases without these rules keep the earlier wrapper
 until upgraded. Run that upgrade from your home folder with no activated

@@ -17,7 +17,14 @@ Module names below refer to `src/oc_box/` unless a path prefix is given.
 - **`sync_config.py`**: Container-only config refresh with dependency-cache
   reuse.
 - **`terminal_ui.py`**: Native TUI relay and startup loading indicator. Keep
-  native OpenCode output/UI unchanged. Launcher stage progress is transient on a
+  native OpenCode output/UI unchanged, except for clipboard control sequences:
+  only bounded OSC 52 writes reach the host terminal. OSC 52 reads and every
+  Kitty OSC 5113 (file transfer) and OSC 5522 (clipboard protocol) sequence are
+  stripped. Device control strings are an allowlist: the XTGETTCAP queries and
+  Sixel images native OpenCode sends. Everything else goes, including Kitty remote control and
+  tmux/screen passthrough, and 8-bit DCS introducers are replaced; never add a
+  DCS form whose body could carry another control sequence. Launcher stage
+  progress is transient on a
   capable TTY and has no default start/done lines in pipes or `TERM=dumb`.
   Preserve actionable warnings/prompts and one final history result per attempt,
   with interruption/unconfirmed-completion cautions on recovery. Report partial
@@ -297,6 +304,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
   native imports; CLI conflict success is not proof of synchronization.
+  Container exports are untrusted: before any archive or host import, require
+  unique message/part IDs and parts that belong to their message and session,
+  and refuse a 2.x-shaped export from a 1.x workspace. A 1.x host imports
+  `part.messageID` as given, so it could otherwise add text to an existing host
+  message.
 - **Container output is bounded:** every session export or listing read from a
   container is captured with the history worker's payload limits
   (`run(..., output_limit=...)`) and refused past them with a fixed message.
@@ -1237,7 +1249,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `entrypoint()` or the installer looks anything up; `install.sh` has the shell
   equivalent, using only builtins and `readlink` by full path. Both follow one
   link at a time: a link inside a project counts even when it points outside.
-  Add any new fixed tool name to `_HOST_TOOLS`. A new release under an earlier
+  Add any new fixed tool name to `_HOST_TOOLS`. Run oc-box's own code again with
+  `host_environment.ISOLATED`, and refuse new workspaces with `shared_folder`. A new release under an earlier
   wrapper warns and never rewrites it, because the private vault/TUI packages
   belong to the installing interpreter. Verification accepts byte-exact wrappers
   only: the current template or an earlier one. Rollback reads `LAUNCHER_MARK` in the target release and

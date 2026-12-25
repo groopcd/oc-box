@@ -50,8 +50,11 @@ def _words(run):
     """The shared fixed wording for one run, so the browser holds no copy of it."""
     result = run["result"] or {}
     apply = result.get("apply", {})
+    reason = protocol.REASON_TEXT.get(run["reason"], "")
+    if run["reason"] == "budget":
+        reason = run["summary"]  # names whose limit it was
     return {
-        "reason": protocol.REASON_TEXT.get(run["reason"], ""),
+        "reason": reason,
         "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]],
         "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
         "network": protocol.NETWORK_WARNING,
