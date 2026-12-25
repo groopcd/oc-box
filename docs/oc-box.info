@@ -1044,6 +1044,13 @@ can save and apply ‘--cpus’, ‘--memory’, and ‘--pids-limit’ override
 It refuses explicit limit changes if an owned container already exists,
 even when stopped; use ‘reset’ for that case.
 
+Session data read from a container is held in host memory and limited:
+at most 512 MiB per session export, less on hosts short of free memory,
+and 16 MiB per session listing.  When a container returns more, oc-box
+stops the command, copies nothing from that reply and stops the sync
+with a fixed message.  Sessions not yet reached are left for a later
+sync, and the conversations stay in the workspace.
+
 Ordinary manual ‘sync’ retains runtime preparation and native service
 startup, including configured integrations and native scheduling
 behavior.  It is not the isolated, non-executing post-stop reader used
@@ -6958,20 +6965,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options204718
-Node: Lifecycle and persistence303724
-Node: Distribution images306143
-Node: Sessions and recovery311799
-Node: Devices and host permissions318485
-Node: Resource reports320842
-Node: Configuration and environment323182
-Node: Files339520
-Node: Exit status350430
-Node: Examples351838
-Node: Troubleshooting354006
-Node: Installation and manuals366673
-Node: Authors and license377257
-Node: See also377864
+Node: Options205122
+Node: Lifecycle and persistence304128
+Node: Distribution images306547
+Node: Sessions and recovery312203
+Node: Devices and host permissions318889
+Node: Resource reports321246
+Node: Configuration and environment323586
+Node: Files339924
+Node: Exit status350834
+Node: Examples352242
+Node: Troubleshooting354410
+Node: Installation and manuals367077
+Node: Authors and license377661
+Node: See also378268
 
 End Tag Table
 
