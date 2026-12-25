@@ -135,7 +135,9 @@ class Terminal:
     def resize(self, columns, rows):
         self.columns, self.rows = columns, rows
         self.screen.resize(rows, columns)
-        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        fcntl.ioctl(
+            self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0)
+        )
         os.killpg(self.process.pid, signal.SIGWINCH)
         self.pump(1)
 
@@ -343,7 +345,8 @@ def main():
     print(version)
     for columns, rows in ((80, 24), (160, 50)):
         with tempfile.TemporaryDirectory(
-            prefix="factory-proto-", dir="/tmp/opencode"
+            prefix="factory-proto-",
+            dir="/tmp/opencode" if Path("/tmp/opencode").is_dir() else None,
         ) as root:
             term = Terminal(Path(root), output, columns, rows)
             try:
