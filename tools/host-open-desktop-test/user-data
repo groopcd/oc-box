@@ -1,0 +1,31 @@
+#cloud-config
+users:
+  - name: tester
+    groups: wheel
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: true
+    ssh_authorized_keys:
+      - REPLACE_WITH_TEST_PUBLIC_KEY
+growpart:
+  mode: auto
+  devices: ['/']
+write_files:
+  - path: /etc/sddm.conf.d/autologin.conf
+    content: |
+      [Autologin]
+      User=tester
+      Session=plasma
+  - path: /etc/plasmalogin.conf.d/autologin.conf
+    content: |
+      [Autologin]
+      User=tester
+      Session=plasma
+  - path: /etc/xdg/kscreenlockerrc
+    content: |
+      [Daemon]
+      Autolock=false
+      LockOnResume=false
+runcmd:
+  - [sh, -c, "dnf -y install --setopt=install_weak_deps=False plasma-desktop plasma-workspace konsole kate kwrite gwenview sddm firefox dolphin xdg-utils xdg-desktop-portal-kde podman passt fuse-overlayfs git python3 uv kde-cli-tools shared-mime-info dejavu-sans-mono-fonts google-noto-sans-fonts mesa-dri-drivers > /var/log/desktop-install.log 2>&1; echo $? > /var/log/desktop-install.rc"]
+  - [sh, -c, "systemctl enable sddm.service && systemctl set-default graphical.target && systemctl isolate graphical.target"]
