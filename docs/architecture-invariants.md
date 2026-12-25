@@ -777,7 +777,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   project, so the wrapper (`host_file_open_policy.launcher_bytes`) names a
   recorded base interpreter absolutely, falls back only to `/usr/bin/python3`,
   and never searches `PATH`. `host_environment` drops relative and project
-  `PATH` entries and Python hook variables before `entrypoint()` or the
+  `PATH` entries, temporary-folder variables and Python hook variables before `entrypoint()` or the
   installer looks anything up; `install.sh` has the shell equivalent, using only
   builtins. Verification accepts byte-exact wrappers only: the current template
   or an earlier one. Rollback reads `LAUNCHER_MARK` in the target release and

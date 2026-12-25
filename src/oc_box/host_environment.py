@@ -9,6 +9,8 @@ import sys
 
 _MARKER = ".oc-box-id"
 _DEFAULT_PATH = "/usr/bin:/bin"
+# In the order tempfile reads them.
+_TEMPORARY_VARIABLES = ("TMPDIR", "TEMP", "TMP")
 _PYTHON_VARIABLES = (
     "PYTHONPATH",
     "PYTHONHOME",
@@ -130,10 +132,15 @@ def sanitize(arguments=()):
     """Clean this process and its children; return the PATH folders dropped."""
     for name in _PYTHON_VARIABLES:
         os.environ.pop(name, None)
+    roots = project_roots(arguments)
+    for name in _TEMPORARY_VARIABLES:
+        folder = os.environ.get(name)
+        # A relative one can move into a project with the working folder.
+        if folder and (not os.path.isabs(folder) or inside_project(folder, roots)):
+            del os.environ[name]
     value = os.environ.get("PATH")
     if value is None:
         return []
-    roots = project_roots(arguments)
     kept, dropped = [], []
     for entry in value.split(os.pathsep):
         if os.path.isabs(entry) and not inside_project(entry, roots):
@@ -161,7 +168,8 @@ def _announce(dropped):
 @contextlib.contextmanager
 def sanitized(arguments):
     """Apply sanitize() for the duration of one command."""
-    saved = {name: os.environ.get(name) for name in ("PATH", *_PYTHON_VARIABLES)}
+    names = ("PATH", *_TEMPORARY_VARIABLES, *_PYTHON_VARIABLES)
+    saved = {name: os.environ.get(name) for name in names}
     try:
         dropped = sanitize(arguments)
         completing = "COMP_LINE" in os.environ or arguments[:1] == ["completion"]

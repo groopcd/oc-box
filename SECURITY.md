@@ -503,13 +503,15 @@ container planted under a familiar name.
   `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE` or
   `PYTHONPYCACHEPREFIX`. `install.sh` applies the `PATH` rule to the current
   folder's project.
+- `TMPDIR`, `TEMP` and `TMP` are dropped when relative or inside a project, so
+  downloads and other temporary work stay out of container-writable folders.
 
 **What this cannot protect:** your shell looks commands up before `oc-box`
 starts. With a project folder first on `PATH`, a planted `oc-box`, `sh`, `curl`,
 `git` or any other name you type runs on the host, so keep project folders off
 your host `PATH`. A `pipx`, `uv` or `pip` installation starts through that
 tool's own launcher, which honors the shell's Python variables. Other variables
-that a project's shell hooks set (`LD_*`, `GIT_*`, `XDG_*`, `TMPDIR`,
+that a project's shell hooks set (`LD_*`, `GIT_*`, `XDG_*`,
 `CONTAINERS_CONF`) still apply, and so does code that you source from a project,
 such as a virtual environment's `activate` script.
 

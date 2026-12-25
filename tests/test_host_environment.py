@@ -168,6 +168,39 @@ class PathRuleTests(Fixture):
         )
         self.assertFalse(set(names) & set(inside))
 
+    def test_temporary_folders_inside_a_project_are_not_used(self):
+        (self.project / "tmp").mkdir()
+        outside = str(self.tools)
+        inward = self.root / "inward"
+        inward.symlink_to(self.project / "tmp")
+        self.chdir(self.project)
+        for name in ("TMPDIR", "TEMP", "TMP"):
+            for folder in (str(self.project / "tmp"), str(inward), "tmp", "."):
+                with self.subTest(name=name, folder=folder):
+                    inside, _ = self.run_sanitized("/usr/bin", **{name: folder})
+                    self.assertNotIn(name, inside)
+            inside, _ = self.run_sanitized("/usr/bin", **{name: outside})
+            self.assertEqual(inside[name], outside)
+
+    def test_entrypoint_temporary_files_stay_out_of_the_project(self):
+        self.chdir(self.project)
+        created = []
+
+        def work():
+            with tempfile.TemporaryDirectory() as folder:
+                created.append(Path(folder).resolve())
+            return 0
+
+        environment = self.environment("/usr/bin", TMPDIR=str(self.project))
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(tempfile, "tempdir", None),
+            patch.object(sys, "argv", ["oc-box", "--version"]),
+            patch.object(box, "main", side_effect=work),
+        ):
+            self.assertEqual(box.entrypoint(), 0)
+        self.assertFalse(created[0].is_relative_to(self.project))
+
     def test_one_line_names_ignored_folders_only_on_a_terminal(self):
         self.chdir(self.project)
         path = f"{self.project}/.venv/bin::{self.tools}"
