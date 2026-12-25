@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 import math
 import select
-import socket
 import ssl
 import struct
 from threading import Event, Lock, local

@@ -21,7 +21,6 @@ if __package__:
     from .update_channels import (
         ChannelError,
         available_releases,
-        load_settings,
         mutate_settings,
         parse_version,
         remember_channel,
@@ -37,7 +36,6 @@ else:
     from update_channels import (
         ChannelError,
         available_releases,
-        load_settings,
         mutate_settings,
         parse_version,
         remember_channel,
