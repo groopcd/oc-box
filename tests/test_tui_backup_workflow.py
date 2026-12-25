@@ -274,6 +274,44 @@ class PrivateEditorTests(FastAsyncioTestCase):
             self.assertEqual(result, [True])
             app._private_interaction = False
 
+    async def test_archived_credentials_need_their_phrase_and_default_to_unused(
+        self,
+    ):
+        app = DashboardApp(DemoBackend(), demo=True)
+        async with app.run_test(size=(110, 40)) as pilot:
+            await self.begin(app, pilot)
+            app._private_interaction = True
+            metadata = {
+                "format": "workspace",
+                "credential_mode": "selected",
+                "credential_env": ["AWS_SECRET_ACCESS_KEY"],
+                "credential_vault": [],
+            }
+            for typed, allowed, keeps in (
+                ("", True, False),
+                ("keep-cred", False, False),
+                ("keep-credentials", True, True),
+            ):
+                with self.subTest(typed=typed):
+                    result = []
+                    review = MetadataReview(metadata)
+                    await app.push_screen(review, result.append)
+                    await pilot.pause()
+                    review.query_one(
+                        "#metadata-credential-confirmation", Input
+                    ).value = typed
+                    await pilot.pause()
+                    approve = review.query_one("#metadata-approve", Button)
+                    self.assertEqual(approve.disabled, not allowed)
+                    if not allowed:
+                        review.action_cancel_private_input()
+                    else:
+                        approve.press()
+                    await pilot.pause()
+                    self.assertEqual(result, [allowed])
+                    self.assertIs(review.keeps_credentials, keeps)
+            app._private_interaction = False
+
     async def test_metadata_cancel_private_input_alias_declines_once_never_approves(
         self,
     ):

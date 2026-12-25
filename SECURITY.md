@@ -619,12 +619,20 @@ ciphertext is staged on disk; keys and captured tool errors use anonymous memfd
 storage. No provider credentials are forwarded, vault unlocked, container code
 executed, or OpenCode config/auth refreshed for backup/info/restore. The complete
 project, private home, OS, and registry may contain credentials, so backups and their
-decryption keys must be handled as sensitive data. The separate host vault is
-not included; its encrypted file needs an independent backup. Outside host env
-files are excluded, while env files inside the project are project data.
-Workspace credential modes/policies are preserved, with selections as names
-only. Restored default/global V2 uses the restoring host's current vault, not the
-old host vault or privileges. A full workspace backup may contain config/auth
+decryption keys must be handled as sensitive data. Without `--host`, the separate
+host vault is not included; its encrypted file needs an independent backup.
+`backup --host` adds the host oc-box config, the encrypted vault, the native
+OpenCode config and any native `auth.json`/`mcp-auth.json`, so protect such an
+archive as a credential store. Outside host env files are excluded, while env
+files inside the project are project data.
+Workspace credential modes/policies are recorded, with selections as names
+only. Because the restored files come from the archive, restore applies a policy
+that can forward host credentials only after you approve its mode and names on
+your terminal or in the dashboard review; otherwise the default for new
+workspaces applies. That default may still forward vault or `_API_KEY`/`_TOKEN`
+values, so restore only archives you trust. Restored default/global V2 uses the restoring host's current vault, not the
+old host vault or privileges, unless you explicitly restore host settings with
+`restore --host`. A full workspace backup may contain config/auth
 values already persisted inside it; forwarded credentials are readable by the
 agent/tools and may have been saved independently of the vault transport.
 
