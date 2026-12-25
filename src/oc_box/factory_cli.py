@@ -502,6 +502,8 @@ def _print_result(protocol, run, result):
         print("  " + protocol.DETAILS_LOST_TEXT)
     for review in result["reviews"]:
         print(f"  Review {review['agent_id']}: {review['decision']}")
+        if review["notes"]:
+            print(f"    {_indent(review['notes'])}")
         for finding in review["findings"]:
             print(
                 f"    {finding['path']}:{finding['line'] or ''} "

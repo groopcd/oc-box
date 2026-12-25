@@ -396,8 +396,10 @@ def _run_reviews(ctx, result, diff):
                 again=functools.partial(again, unread),
             )
             review.update(_settle_review(unread, reply, change_set))
-        except Exception:
+        except Exception as error:
             review["decision"] = "invalid"  # blocks apply
+            if limit := getattr(error, "limit", ""):  # only a spent budget has one
+                review["notes"] = limit
         _stop_if_cancelled(ctx)
         ctx.publish(result, diff)
 
