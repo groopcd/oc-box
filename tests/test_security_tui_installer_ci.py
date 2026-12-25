@@ -822,6 +822,33 @@ class M10bBootstrapUvHardeningTests(unittest.TestCase):
 @unittest.skipIf(release_python_deps is None, "tomllib requires Python 3.11+")
 class M10cReleaseBuildLockfileTests(unittest.TestCase):
     @unittest.skipIf(sys.version_info < (3, 11), "release tool uses stdlib tomllib")
+    def test_python_audit_installs_only_hash_pinned_scanner_dependencies(self):
+        lock = "tools/release-audit-requirements.txt"
+        packages = release_python_deps.parse_lockfile(APP / lock)
+        self.assertIn("pip-audit", packages)
+        self.assertIn("pip", packages)
+        self.assertNotIn("pillow", packages)
+        helper = (APP / "tools/audit_release_python.sh").read_text()
+        install = helper.split("-m pip --isolated install", 1)[1].split(
+            "-m pip_audit", 1
+        )[0]
+        self.assertIn("PIP_CONFIG_FILE=/dev/null", helper)
+        self.assertIn("--index-url https://pypi.org/simple", install)
+        self.assertIn("--require-hashes", install)
+        self.assertIn("--only-binary=:all:", install)
+        self.assertIn(f"--no-deps -r {lock}", install)
+        self.assertIn("-m pip --isolated check", install)
+
+        workflow = (APP / ".github/workflows/linkedin.yml").read_text()
+        for name in ("inspect", "artwork"):
+            with self.subTest(job=name):
+                job = _job_block(workflow, name)
+                archive = job.split('git archive "$GITHUB_WORKFLOW_SHA"', 1)[1].split(
+                    "|", 1
+                )[0]
+                self.assertIn(lock, archive)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "release tool uses stdlib tomllib")
     def test_committed_lockfile_matches_manifest_and_publish_workflow_enforces_hashes(
         self,
     ):
