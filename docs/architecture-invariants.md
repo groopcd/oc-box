@@ -968,7 +968,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   exact native press and release and the independent stationary host gesture.
   A drag-state refusal may warn on a verified release, never substitute it
   for a matching native press. Child output must not independently grant file
-  opens. Validate mount/descriptor boundaries, bound each read and transfer, and
+  opens. On WSL 2 the mount check's Podman queries skip `PATH` folders on
+  Windows drives; searching them made each query about a second and overran
+  Studio's deadline. An opener still running after the wait is left running and
+  reported as unconfirmed, never killed or refused: without a desktop
+  environment `xdg-open` returns only when the viewer closes. Validate
+  mount/descriptor boundaries, bound each read and transfer, and
   open only verified private PNG/text/Markdown/static HTML copies. Avoid
   clipboard coupling, active HTML, arbitrary protocol dispatch, and mainline
   patches. Native PTY evidence is not physical Yakuake/Podman acceptance.
