@@ -31,7 +31,6 @@ else:
 
 _REVIEW_SECONDS = 45
 _PROBE_SECONDS = 15
-_SEND_OBSERVER_SECONDS = 90
 _ROW_LIMIT = 16 * 1024
 _ARCHIVE_OPS = (Operation.SESSION_ARCHIVE, Operation.SESSION_UNARCHIVE)
 _ARCHIVE_WARNING = (
@@ -210,8 +209,6 @@ class _SessionPeer:
         password,
         live,
         deadline,
-        *,
-        observe_reviewed_send=False,
     ):
         if (
             tunnel._native_identity is not identity
@@ -222,15 +219,12 @@ class _SessionPeer:
         tunnel.open()  # Spend the sealed handoff; no second socket.
         auth = base64.b64encode(("opencode:" + password).encode("ascii"))
         self._hidden = (password, auth.decode("ascii"))
-        self._authorization = (
+        self._headers = (
             b" HTTP/1.1\r\nHost: "
             + identity.endpoint.removeprefix("http://").encode("ascii")
             + b"\r\nAuthorization: Basic "
             + auth
             + b"\r\n"
-        )
-        self._headers = (
-            self._authorization
             + b"Accept: application/json\r\nAccept-Encoding: identity\r\n"
             + b"Connection: keep-alive\r\n"
         )
@@ -239,22 +233,6 @@ class _SessionPeer:
         self.directory = directory
         self.deadline, self._live, self._tunnel = deadline, live, tunnel
         self.patch_attempted = False
-        self._events_started = False
-        self._observer_reads = (
-            frozenset(
-                b"GET " + path + self._headers + b"\r\n"
-                for path in (
-                    b"/api/info",
-                    b"/api/location",
-                    b"/api/session/active",
-                    self._route,
-                    self._route + b"/inbox",
-                    self._route + b"/message?limit=40&order=asc",
-                )
-            )
-            if observe_reviewed_send
-            else None
-        )
 
     def _require(self):
         if monotonic() >= self.deadline or not self._live() or self._tunnel.ended:
@@ -273,11 +251,6 @@ class _SessionPeer:
             tunnel.open()
             while not tunnel.ready:
                 self._step()
-        if self._events_started or (
-            self._observer_reads is not None
-            and (patch or wire not in self._observer_reads)
-        ):
-            raise _TargetError()
         if patch:
             if self.patch_attempted:
                 raise _TargetError()
@@ -325,21 +298,6 @@ class _SessionPeer:
         return self._exchange(
             b"GET " + path + self._headers + b"\r\n", limit=limit, raw=raw
         )
-
-    def _start_send_events(self):
-        """Open the fixed live Send feed as this connection's last request."""
-        self._require()
-        if self.patch_attempted or self._events_started:
-            raise _TargetError()
-        self._events_started = True
-        request = (
-            b"GET /api/event?types=session.inbox.enqueued&types=session.execution.succeeded"
-            + self._authorization
-            + b"Accept: text/event-stream\r\nAccept-Encoding: identity\r\n"
-            + b"Connection: close\r\n\r\n"
-        )
-        if not self._tunnel.send(request):
-            raise _TargetError()
 
     def snapshot(self):
         def location():
@@ -412,37 +370,17 @@ class _SessionPeer:
 
 
 @contextmanager
-def _borrow_paired(
-    source, lease, session_id, *, deadline, live, use, observe_reviewed_send=False
-):
+def _borrow_paired(source, lease, session_id, *, deadline, live, use):
     """Borrow the same paired owner without minting or refreshing any login."""
     if __package__:
         from .web_manager_native_pair import _Counted
     else:
         from web_manager_native_pair import _Counted
 
-    if (
-        _source_binding(source) is not lease
-        or type(observe_reviewed_send) is not bool
-        or (
-            observe_reviewed_send
-            and (
-                type(source) is not _paired_type()
-                or use is not None
-                or source._workspace_only is not True
-                or source._selected is None
-                or session_id != source._selected.session
-                or not source.reviewed_send_ready()
-            )
-        )
-    ):
+    if _source_binding(source) is not lease:
         raise _TargetError()
     coord, owner = source._coordinator, lease.owner
-    deadline = min(
-        deadline,
-        monotonic()
-        + (_SEND_OBSERVER_SECONDS if observe_reviewed_send else _PROBE_SECONDS),
-    )
+    deadline = min(deadline, monotonic() + _PROBE_SECONDS)
     counted = _Counted()
 
     def running():
@@ -464,11 +402,10 @@ def _borrow_paired(
     if not current(deadline):
         raise _TargetError()
     activity = None
-    slot = "_send_observer" if observe_reviewed_send else "_mint_count"
     if use is None:
         if not source.mint_retired:
             raise _TargetError()
-        setattr(source, slot, counted)
+        source._mint_count = counted
     else:
         activity = coord._workers.admit(use, wake=counted.wake)
         if activity is None:
@@ -489,7 +426,6 @@ def _borrow_paired(
                 owner.ready.password,
                 running,
                 deadline,
-                observe_reviewed_send=observe_reviewed_send,
             ),
             current,
         )
@@ -500,9 +436,9 @@ def _borrow_paired(
             if activity is not None:
                 retired = coord._workers.complete(use, activity, confirmed=retired)
             elif retired:
-                retired = getattr(source, slot) is counted
+                retired = source._mint_count is counted
                 if retired:
-                    setattr(source, slot, None)
+                    source._mint_count = None
             if not retired:
                 coord.fence()
         if not retired:
