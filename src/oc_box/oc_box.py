@@ -5795,7 +5795,13 @@ with tempfile.TemporaryFile() as output:
         capture=True,
         timeout=60,
     )
-    return json.loads(result.stdout)
+    exported = json.loads(result.stdout)
+    validate_session_export(exported, ident)
+    # The export's shape selects the checks above. The 2.x checks ignore message
+    # parts, which a 1.x host would still import.
+    if opencode_compat.native(exported):
+        raise BoxError("Invalid session export.")
+    return exported
 
 
 _DEFAULT_EXPORT_CONTAINER_SESSION = export_container_session

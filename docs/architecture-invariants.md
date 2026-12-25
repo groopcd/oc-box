@@ -297,6 +297,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
   native imports; CLI conflict success is not proof of synchronization.
+  Container exports are untrusted: before any archive or host import, require
+  unique message/part IDs and parts that belong to their message and session,
+  and refuse a 2.x-shaped export from a 1.x workspace. A 1.x host imports
+  `part.messageID` as given, so it could otherwise add text to an existing host
+  message.
 - **No in-container background service (V2):** only `serve --service` resumes
   claimed sessions, and it cannot see that another server on the same database
   is still running them. The copied config sets `disabled: true` in
