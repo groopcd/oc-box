@@ -1161,6 +1161,115 @@ class ConfigArchiveHardeningTests(unittest.TestCase):
                 )
 
 
+class SeededConfigSecretTests(unittest.TestCase):
+    """No typed-in secret is copied for --seed-config or credential mode none."""
+
+    CONFIG = {
+        "provider": {
+            "example": {
+                "env": ["EXAMPLE_API_KEY"],
+                "options": {
+                    "apiKey": "LITERAL-api-key",
+                    "secretAccessKey": "LITERAL-access-key",
+                    "region": "eu-west-1",
+                    "headers": {
+                        "Authorization": "Bearer LITERAL-bearer",
+                        "x-mixed": "LITERAL-part-{env:SUFFIX}",
+                        "x-ref": "Bearer {env:EXAMPLE_TOKEN}",
+                    },
+                },
+                "models": {"m": {"headers": {"x-key": "LITERAL-model-header"}}},
+            }
+        },
+        "providers": {
+            "second": {"settings": {"apiKey": "{env:SECOND_API_KEY}", "maxTokens": 9}}
+        },
+        "mcp": {
+            "remote": {
+                "type": "remote",
+                "url": "https://mcp.example.com",
+                "headers": {"X-Api-Key": "LITERAL-mcp-header"},
+                "oauth": {"clientId": "public", "clientSecret": "LITERAL-oauth"},
+            },
+            "local": {
+                "type": "local",
+                "command": ["server"],
+                "environment": {
+                    "SERVICE_TOKEN": "LITERAL-mcp-token",
+                    "DATABASE_URL": "postgres://user:LITERAL-password@db.example.com/x",
+                    "LOG_LEVEL": "debug",
+                },
+            },
+        },
+        "permission": {"bash": {"cat *secret": "deny"}},
+        "plugin": ["opencode-sandbox"],
+    }
+
+    def copy_config(self, data, **options):
+        with tempfile.TemporaryDirectory(prefix="oc-box-seed-") as tmp:
+            source = Path(tmp) / "opencode"
+            source.mkdir()
+            (source / "opencode.json").write_text(json.dumps(self.CONFIG))
+            (source / ".env").write_text("KEY=LITERAL-env-file")
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                content = box.config_archive(
+                    {"id": "e" * 32, "home": "/home/example", **data}, **options
+                )
+        with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
+            return {
+                member.name: archive.extractfile(member).read().decode()
+                for member in archive
+                if member.isfile()
+            }
+
+    def test_seeded_and_none_mode_copies_hold_no_literal_secret(self):
+        none = {"mode": "none", "env": [], "vault": []}
+        for release, data, options in (
+            ("1.19.5", {"standalone": True}, {"seed_host_config": True}),
+            ("2.5.1", {"standalone": True}, {"seed_host_config": True}),
+            (
+                "2.5.1",
+                {"standalone": True, "credentials": {**none, "mode": "env"}},
+                {"seed_host_config": True},
+            ),
+            ("1.19.5", {"credentials": none}, {}),
+            ("2.5.1", {"credentials": none}, {}),
+        ):
+            with self.subTest(release=release, data=data):
+                files = self.copy_config(
+                    {**data, "opencode_version": release}, **options
+                )
+                self.assertNotIn(".env", files)
+                self.assertNotIn("LITERAL", "".join(files.values()))
+                copied = json.loads(files["opencode.json"])
+                provider = copied["provider"]["example"]
+                self.assertEqual(provider["env"], ["EXAMPLE_API_KEY"])
+                self.assertEqual(provider["options"]["region"], "eu-west-1")
+                self.assertEqual(
+                    provider["options"]["headers"],
+                    {"x-ref": "Bearer {env:EXAMPLE_TOKEN}"},
+                )
+                self.assertEqual(
+                    copied["providers"]["second"]["settings"],
+                    {"apiKey": "{env:SECOND_API_KEY}", "maxTokens": 9},
+                )
+                self.assertEqual(
+                    copied["mcp"]["remote"]["oauth"], {"clientId": "public"}
+                )
+                self.assertEqual(
+                    copied["mcp"]["local"]["environment"], {"LOG_LEVEL": "debug"}
+                )
+                self.assertEqual(copied["permission"], self.CONFIG["permission"])
+                if release.startswith("2"):
+                    self.assertIn("oc-box-v1-provider-config.json", files)
+
+    def test_other_credential_modes_copy_the_config_unchanged(self):
+        files = self.copy_config({"opencode_version": "1.19.5"})
+        self.assertIn(".env", files)
+        provider = json.loads(files["opencode.json"])["provider"]["example"]
+        self.assertEqual(provider, self.CONFIG["provider"]["example"])
+
+
 class WorkspaceMarkerReaderTests(unittest.TestCase):
     """M-04a: read_workspace_marker uses O_NOFOLLOW, O_NONBLOCK, nlink==1, and <=64 byte bound."""
 

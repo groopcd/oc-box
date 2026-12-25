@@ -1397,7 +1397,7 @@ oc-box credentials --workspace WORKSPACE_ID --credential-mode selected \
 
 Requires the registered project/marker and exclusive workspace lock. Exit its launcher before configuration; changes take effect on the next launch without reset or session import. Selectors default to the current directory; no new workspace is created here. Start a new environment normally once to register it, exit, then configure **overrides** if needed. Default global vault use already works on that first V2 launch without this command. Use only selectors and credential options; session, device, resource, deletion, or update options are refused.
 
-In @code{none} mode (the default for standalone workspaces), oc-box forwards no host environment credentials or vault entries and never unlocks the host vault; only non-secret terminal display preferences (@code{COLORTERM}, @code{LANG}) and fixed container runtime settings pass through. Like @code{vault} mode, @code{none} mode refuses nonempty per-name @code{--env-secret} or @code{--vault-secret} selections; pass @code{--clear-credentials} when switching from named selections.
+In @code{none} mode (the default for standalone workspaces), oc-box forwards no host environment credentials or vault entries and never unlocks the host vault; only non-secret terminal display preferences (@code{COLORTERM}, @code{LANG}) and fixed container runtime settings pass through. Like @code{vault} mode, @code{none} mode refuses nonempty per-name @code{--env-secret} or @code{--vault-secret} selections; pass @code{--clear-credentials} when switching from named selections. Secrets typed into the host OpenCode configuration are [not copied](#configuration-and-environment) either.
 
 In @code{vault} mode on V2, all current global encrypted entries are selected dynamically each time a new owner starts. No automatic list of names is frozen or saved in the registry. Adding/removing entries affects the next new owner, not a running service or attached clients. When a host vault is present, global mode replaces ambient automatic @code{_TOKEN}/@code{_API_KEY} and custom @code{pass_env} forwarding; fixed runtime and noncredential routing preferences remain. Global delivery is limited to 1 MiB of combined UTF-8 environment names/values including separators. Larger valid vaults remain stored unchanged, but a global launch fails before setup/reset deletion; use selected mode with fewer entries. Nonempty per-name env/vault selections are refused in this mode. To switch an existing selection to global use, clear it explicitly:
 
@@ -1814,7 +1814,7 @@ oc-box reset --project ~/devel/demo --no-verify-runtime
 
 @section --seed-config
 
-With @code{create --standalone} only, make a one-time initial copy of host @code{~/.config/opencode} into the new standalone container's private home during creation. Files whose names look like auth, credential, token, secret, env or private-key files are skipped. Later launches do not re-sync host configuration automatically.
+With @code{create --standalone} only, make a one-time initial copy of host @code{~/.config/opencode} into the new standalone container's private home during creation. Secrets typed into that configuration are left out, as described under [secrets in copied configuration](#configuration-and-environment). Later launches do not re-sync host configuration automatically.
 
 @section --no-start
 
@@ -2508,6 +2508,21 @@ oc-box --status --workspace WORKSPACE_ID --json > workspace-status.json
 @chapter Configuration and environment
 
 On launch, global OpenCode configuration, agents, skills, local plugins, and MCP settings are copied into private storage; they are not host mounts. Project configuration runs natively inside the container. Removed host plugins are removed from the copy. Container dependency caches and generated SDK locks are reused when host dependency inputs and runtime version are unchanged. Cold plugin resolution has its own timed setup stage before the TUI opens. Standalone workspaces copy no host configuration or auth, except the one-time [@code{create --standalone --seed-config}](#--seed-config) copy.
+
+**Secrets in copied configuration.** With credential mode @code{none}, and always for @code{--seed-config}, secrets typed into the host configuration are not copied:
+
+@itemize @bullet
+@item
+API keys, tokens, passwords, client secrets and similar settings in @code{opencode.json(c)} and @code{config.json};
+@item
+HTTP header values;
+@item
+MCP, LSP and formatter environment variables with secret-looking names or a password in a URL;
+@item
+files whose names look like auth, credential, token, secret, env or private-key files.
+@end itemize
+
+@code{@{env:NAME@}} and @code{@{file:PATH@}} references are kept, as are permission rules. Everything else is copied as written, so a key inside a command argument, a URL or another file still reaches the container. A host-linked workspace is updated on its next launch. A standalone workspace keeps what it was seeded with. Saved OpenCode logins are copied as before.
 
 The generated profile selects Bash and enables native formatting when not configured, plus native LSP on 1.x only. The V2 container-only Build helper auto-allows final tool permission asks, preserving denies passed to the hook. The existing final Build wildcard still overrides copied ordinary global/Build tool permission rules, including their configured denies, as before. Plan/subagent and plain host permissions are unchanged. V1 behavior is unchanged. Other copied plugins may have independent checks. Changes to host config are copied at the next owning launch; native V2 reload inside the container does not fetch new host config or vault values. Host-only executables must be installed inside the container. Native OpenCode saved/OAuth credential refresh and copying remain independent in every credential mode, including global vault mode; refreshed container auth is not written back to host auth. Global vault entries are environment variables, not replacements for structured OAuth refresh-token records. Existing copied/container config/auth secrets remain independent; changing credential mode does not revoke them.
 

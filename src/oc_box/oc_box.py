@@ -4019,8 +4019,50 @@ def _config_archive_paths(source):
         available.extend(reversed(directories))
 
 
+_CONFIG_REFERENCE = re.compile(r"\{(?:env|file):[^{}]*\}")
+_SECRET_SETTING = re.compile(
+    r"(?:apikey|accesskey|accesskeyid|privatekey|secret|token|password|passwd"
+    r"|passphrase|credentials?|authorization|cookie)$"
+)
+_SECRET_VARIABLE = re.compile(
+    r"KEY|TOKEN|SECRET|PASS|PWD|CRED|AUTH|COOKIE|DSN|(?:^|_)PAT(?:_|$)", re.I
+)
+
+
+def _holds_literal(value):
+    """False for a string that only names where OpenCode finds the value."""
+    rest, references = _CONFIG_REFERENCE.subn("", value)
+    scheme = r"\s*(?:(?:Bearer|Basic|Token)\s*)?[\s:]*"
+    return bool(value) and not (references and re.fullmatch(scheme, rest, re.I))
+
+
+def _without_literal_secrets(value, section=None):
+    """Drop keys, headers and secret variables typed into host OpenCode config."""
+    if isinstance(value, list):
+        return [_without_literal_secrets(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for name, item in value.items():
+        # Permission patterns are rules, not settings; never weaken a denial.
+        if name in ("permission", "permissions"):
+            result[name] = item
+            continue
+        if isinstance(item, str) and _holds_literal(item):
+            if section == "headers":
+                continue
+            if section in ("env", "environment") and (
+                _SECRET_VARIABLE.search(name) or re.search(r"://[^/\s]*:[^/\s]*@", item)
+            ):
+                continue
+            if _SECRET_SETTING.search(re.sub("[-_]", "", name.lower())):
+                continue
+        result[name] = _without_literal_secrets(item, name)
+    return result
+
+
 def _is_standalone_seed_secret_file(relative):
-    """Exclude host auth/credential/env files when seeding standalone config."""
+    """Exclude host auth/credential/env files when no host secret may be copied."""
     parts = [part.lower() for part in relative.parts]
     if any(part in ("secrets", "auth", "tokens", "credentials") for part in parts):
         return True
@@ -4114,6 +4156,8 @@ def config_archive(
     """Snapshot user config as bytes. Extracted only inside the container."""
     is_isolated = is_standalone(data) if standalone is None else bool(standalone)
     include_host = (not is_isolated) or bool(seed_host_config)
+    # A standalone seed and credential mode "none" copy no typed-in secret.
+    strip_secrets = is_isolated or credentials.effective_policy(data)["mode"] == "none"
     source = _config_home() / "opencode"
     source_resolved = source.resolve() if include_host and source.is_dir() else None
     release = data.get("opencode_version", "1.0.0")
@@ -4186,7 +4230,7 @@ def config_archive(
                 )
         for file in sorted(candidates):
             relative = file.relative_to(source)
-            if is_isolated and _is_standalone_seed_secret_file(relative):
+            if strip_secrets and _is_standalone_seed_secret_file(relative):
                 continue
             loaded = _read_config_file_nofollow(source_resolved, relative)
             if loaded is None:
@@ -4244,7 +4288,7 @@ def config_archive(
                 (image_preview and relative.parts[0] == "cli.json")
                 or relative == Path("AGENTS.md")
                 or (file.name.startswith("service") and file.suffix == ".json")
-                or (is_isolated and _is_standalone_seed_secret_file(relative))
+                or (strip_secrets and _is_standalone_seed_secret_file(relative))
                 or (
                     v2
                     and (local_plugins or sandbox_version)
@@ -4272,6 +4316,8 @@ def config_archive(
                 "opencode.jsonc",
             ):
                 parsed = parse_jsonc(content.decode())
+                if strip_secrets:
+                    parsed = _without_literal_secrets(parsed)
                 config = parsed if is_isolated else rewrite_config(parsed)
                 if v2:
                     plugin_compat.rewrite_plugins(
@@ -4398,6 +4444,8 @@ def config_archive(
             provider_raw = {
                 key: merged[key] for key in ("provider", "providers") if key in merged
             }
+            if strip_secrets:
+                provider_raw = _without_literal_secrets(provider_raw)
             provider_config = (
                 provider_raw if is_isolated else rewrite_config(provider_raw)
             )

@@ -3977,7 +3977,8 @@ host vault; only non-secret terminal display preferences (‘COLORTERM’,
 ‘LANG’) and fixed container runtime settings pass through.  Like ‘vault’
 mode, ‘none’ mode refuses nonempty per-name ‘--env-secret’ or
 ‘--vault-secret’ selections; pass ‘--clear-credentials’ when switching
-from named selections.
+from named selections.  Secrets typed into the host OpenCode
+configuration are [not copied](#configuration-and-environment) either.
 
 In ‘vault’ mode on V2, all current global encrypted entries are selected
 dynamically each time a new owner starts.  No automatic list of names is
@@ -4989,8 +4990,9 @@ OpenCode 1.x.
 
 With ‘create --standalone’ only, make a one-time initial copy of host
 ‘~/.config/opencode’ into the new standalone container's private home
-during creation.  Files whose names look like auth, credential, token,
-secret, env or private-key files are skipped.  Later launches do not
+during creation.  Secrets typed into that configuration are left out, as
+described under [secrets in copied
+configuration](#configuration-and-environment).  Later launches do not
 re-sync host configuration automatically.
 
 5.47 -no-start
@@ -6777,6 +6779,25 @@ timed setup stage before the TUI opens.  Standalone workspaces copy no
 host configuration or auth, except the one-time [‘create --standalone
 --seed-config’](#-seed-config) copy.
 
+**Secrets in copied configuration.** With credential mode ‘none’, and
+always for ‘--seed-config’, secrets typed into the host configuration
+are not copied:
+
+   • API keys, tokens, passwords, client secrets and similar settings in
+     ‘opencode.json(c)’ and ‘config.json’;
+   • HTTP header values;
+   • MCP, LSP and formatter environment variables with secret-looking
+     names or a password in a URL;
+   • files whose names look like auth, credential, token, secret, env or
+     private-key files.
+
+‘{env:NAME}’ and ‘{file:PATH}’ references are kept, as are permission
+rules.  Everything else is copied as written, so a key inside a command
+argument, a URL or another file still reaches the container.  A
+host-linked workspace is updated on its next launch.  A standalone
+workspace keeps what it was seeded with.  Saved OpenCode logins are
+copied as before.
+
 The generated profile selects Bash and enables native formatting when
 not configured, plus native LSP on 1.x only.  The V2 container-only
 Build helper auto-allows final tool permission asks, preserving denies
@@ -7873,20 +7894,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options249849
-Node: Lifecycle and persistence352359
-Node: Distribution images355013
-Node: Sessions and recovery360672
-Node: Devices and host permissions367642
-Node: Resource reports369999
-Node: Configuration and environment372361
-Node: Files389540
-Node: Exit status400538
-Node: Examples401946
-Node: Troubleshooting404114
-Node: Installation and manuals416785
-Node: Authors and license427576
-Node: See also428183
+Node: Options249958
+Node: Lifecycle and persistence352507
+Node: Distribution images355161
+Node: Sessions and recovery360820
+Node: Devices and host permissions367790
+Node: Resource reports370147
+Node: Configuration and environment372509
+Node: Files390581
+Node: Exit status401579
+Node: Examples402987
+Node: Troubleshooting405155
+Node: Installation and manuals417826
+Node: Authors and license428617
+Node: See also429224
 
 End Tag Table
 
