@@ -6,6 +6,7 @@ import fcntl
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import threading
@@ -520,8 +521,19 @@ def without_windows_path(env):
         above = [kind for point, kind in mounts if _inside(folder, point)]
         return bool(above) and above[-1] in ("9p", "drvfs", "virtiofs")
 
-    kept = [part for part in env["PATH"].split(os.pathsep) if not on_windows(part)]
-    return {**env, "PATH": os.pathsep.join(kept)}
+    kept = os.pathsep.join(
+        part for part in env["PATH"].split(os.pathsep) if not on_windows(part)
+    )
+    # Never change which Podman runs. An emptied PATH would also search the
+    # current folder, which a container may be able to write.
+    podman = shutil.which("podman", path=env["PATH"])
+    if (
+        not podman
+        or not os.path.isabs(podman)
+        or shutil.which("podman", path=kept) != podman
+    ):
+        return env
+    return {**env, "PATH": kept}
 
 
 def _staging_folder():

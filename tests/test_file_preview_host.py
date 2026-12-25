@@ -7,6 +7,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import ExitStack
@@ -441,6 +442,7 @@ class HostOpenerTests(unittest.TestCase):
         )
         self.opener_result = subprocess.CompletedProcess((OPENER,), 0)
         self.timeout_program = None
+        self.reaped = threading.Event()
         self.run_desktop = contexts.enter_context(
             patch.object(host.subprocess, "run", side_effect=self.fake_desktop)
         )
@@ -472,6 +474,7 @@ class HostOpenerTests(unittest.TestCase):
             def wait(timeout=None, expired=expired):
                 if timeout is not None:
                     raise expired
+                self.reaped.set()
                 return 0
 
             # No kill or terminate: a running viewer must be left alone.
@@ -870,6 +873,8 @@ class HostOpenerTests(unittest.TestCase):
         self.timeout_program = OPENER
         self.assertIs(host.open_artifact("png", self.canonical), False)
         self.command_pair()
+        # Something still waits for it, so it cannot linger as a zombie.
+        self.assertTrue(self.reaped.wait(5))
         (path,) = self.spool.iterdir()
         self.assertEqual(path.read_bytes(), self.canonical)
 

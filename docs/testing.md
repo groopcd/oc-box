@@ -561,6 +561,31 @@ desktop input; identify that scope separately from a physical-desktop run.
 The older scoped Yakuake reports above are not evidence for the new installer
 default.
 
+#### Host file opening on real desktops (2026-12-25)
+
+A disposable run opened a text file, a PNG and an HTML page from a synthetic
+model reply, in an ordinary and a `--podman-arg` workspace, by terminal click
+and by Studio **Open on Host**. Input was scripted; nobody sat at either system.
+
+- **Linux:** Fedora 45 KDE Plasma (Wayland) QEMU guest, direct Konsole, Firefox,
+  Podman `6.1.3`, OpenCode `2.6.7`. At `4a56420` all six Ctrl-clicks reached
+  Kate, Gwenview or Firefox, but `oc-box web` opened no browser. With the KDE
+  session variables passed to the browser, all six Studio opens passed. At
+  `c798ef0`, three Ctrl-clicks and one Studio open passed again and
+  `oc-box web` opened Firefox itself.
+- **WSL 2:** GitHub `windows-2025` runner, Windows Terminal (Alt-click), Edge,
+  WSLg `1.0.79`, an imported Ubuntu 26.04 base image, Podman `5.7.0`, Mousepad,
+  Ristretto and NetSurf. At `4a56420` nothing opened: the mount check overran
+  Studio's deadline, and the type query failed on a system without `file`. With
+  `src/` as in `ea810f6` and `file` installed, all 12 opened; Studio reported
+  each as sent but not confirmed.
+
+Not covered: a physical desktop, Yakuake, the installation defaults above, an
+Ubuntu from the Microsoft Store with its own default applications, Windows
+applications as handlers through `wslview`, and browser launch from
+`oc-box web` on WSL 2. The harness is on the unmerged
+`test/host-open-desktop-wsl2` branch.
+
 ### Experimental browser attachment adapter
 
 `tests/test_web_attachments.py`, `tests/web_attachments_browser.mjs` and
