@@ -240,7 +240,9 @@ class ChannelBootstrapTests(unittest.TestCase):
             ),
         )
 
-    def run_bootstrap(self, *args, xdg=True, cwd=None, first=None, tmpdir=None):
+    def run_bootstrap(
+        self, *args, xdg=True, cwd=None, first=None, tmpdir=None, state=None
+    ):
         self.api_spec.write_text(json.dumps(self.discovery))
         env = {
             **os.environ,
@@ -251,6 +253,8 @@ class ChannelBootstrapTests(unittest.TestCase):
         }
         if first:
             env["PATH"] = first + ":" + env["PATH"]
+        if state:
+            env["OC_BOX_STATE_HOME"] = str(state)
         if xdg:
             env["XDG_CONFIG_HOME"] = str(self.config)
         else:
@@ -296,6 +300,37 @@ class ChannelBootstrapTests(unittest.TestCase):
             if "clone" in call["argv"]
         ]
         self.assertNotIn(str(project), clone[-1])
+
+    def test_tools_leading_into_any_oc_box_project_are_never_run(self):
+        marker = self.root / "planted-code-ran"
+        registered, marked = self.root / "registered", self.root / "marked"
+        linked, alias = self.root / "linked", self.root / "alias"
+        record = self.root / "registry/workspaces" / ("a" * 32)
+        for folder in (registered / "bin", marked / "bin", linked, record):
+            folder.mkdir(parents=True)
+        (self.root / "elsewhere").mkdir()
+        # The container can delete the marker; the registration remains.
+        (record / "workspace.json").write_text(
+            json.dumps({"version": 2, "project": str(registered)}, indent=2) + "\n"
+        )
+        (marked / ".oc-box-id").write_text("b" * 32)
+        for folder in (registered / "bin", marked / "bin"):
+            for name in ("id", "python3", "git", "mktemp", "env", "rm"):
+                (folder / name).write_text(f"#!/bin/sh\n: > '{marker}'\nexit 1\n")
+                (folder / name).chmod(0o755)
+        (linked / "python3").symlink_to(registered / "bin/python3")
+        (registered / "out").symlink_to(marked / "bin")
+        alias.symlink_to(registered / "out")
+        for entry in (registered / "bin", marked / "bin", linked, alias):
+            with self.subTest(entry=entry.name):
+                marker.unlink(missing_ok=True)
+                result = self.run_bootstrap(
+                    cwd=self.root / "elsewhere",
+                    first=str(entry),
+                    state=self.root / "registry",
+                )
+                self.assertFalse(marker.exists(), "planted project code ran")
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def records(self, path):
         return (

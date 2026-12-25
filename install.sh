@@ -3,55 +3,108 @@
 set -eu
 
 # A project folder is writable from inside its container. Before looking up any
-# program, drop PATH entries and TMPDIR when relative or inside the current
-# project. Only shell builtins may be used here.
-real_folder() {
-    (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+# program, drop PATH entries and TMPDIR that are relative or lead into one. Only
+# shell builtins, and readlink by its full path, may be used here.
+
+# Remember a project folder, unless it is a system folder or holds home.
+add_project() {
+    case $1 in
+        ''|/|/bin|/sbin|/etc|/opt|/var|/usr|/usr/bin|/usr/sbin|/usr/local|/usr/local/bin)
+            return ;;
+    esac
+    case $home/ in "$1"/*) return ;; esac
+    projects="$projects$1$newline"
 }
 
-# Whether a folder is relative, or any folder on the way to it is in a project.
-unsafe_folder() {
+# Whether reading a path passes through a project, following one link at a time.
+into_project() {
     case $1 in
-        /*) prefix=$1 ;;
+        /*) rest=${1#/} ;;
         *) return 0 ;;
     esac
-    while [ -n "$prefix" ]; do
-        real=$(real_folder "$prefix")
-        if [ -n "$project" ]; then
-            case $real/ in "$project"/*) return 0 ;; esac
+    at=
+    links=0
+    while [ -n "$rest" ]; do
+        part=${rest%%/*}
+        case $rest in
+            */*) rest=${rest#*/} ;;
+            *) rest= ;;
+        esac
+        case $part in
+            ''|.) continue ;;
+            ..) at=${at%/*}; continue ;;
+        esac
+        at=$at/$part
+        case $projects in *"$newline$at$newline"*) return 0 ;; esac
+        if [ -e "$at/.oc-box-id" ]; then
+            case $home/ in "$at"/*) ;; *) return 0 ;; esac
         fi
-        if [ -e "$real/.oc-box-id" ]; then
-            case $home/ in "$real"/*) ;; *) return 0 ;; esac
+        if [ -L "$at" ] && [ -n "$readlink" ]; then
+            links=$((links + 1))
+            [ "$links" -le 40 ] || return 0
+            link=$("$readlink" "$at") || return 0
+            case $link in
+                /*) rest=${link#/}${rest:+/$rest}; at= ;;
+                *) rest=$link${rest:+/$rest}; at=${at%/*} ;;
+            esac
         fi
-        prefix=${prefix%/*}
     done
     return 1
 }
 
 safe_path() {
-    home=$(real_folder "$HOME")
+    newline='
+'
+    readlink=
+    for candidate in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink; do
+        if [ -x "$candidate" ]; then
+            readlink=$candidate
+            break
+        fi
+    done
+    home=$(CDPATH= cd -P -- "$HOME" 2>/dev/null && pwd -P) || home=$HOME
+    projects=$newline
     current=$(pwd -P 2>/dev/null) || current=
-    project=$current
-    folder=$current
+    add_project "$current"
+    folder=${current%/*}
     while [ -n "$folder" ]; do
         if [ -e "$folder/.git" ] || [ -e "$folder/.oc-box-id" ]; then
-            case $home/ in "$folder"/*) ;; *) project=$folder ;; esac
+            add_project "$folder"
         fi
         folder=${folder%/*}
     done
-    # Home, its ancestors and system folders are never projects.
-    case $home/ in "${project%/}"/*) project= ;; esac
-    case $project in
-        /bin|/sbin|/etc|/opt|/var|/usr|/usr/bin|/usr/sbin|/usr/local|/usr/local/bin)
-            project= ;;
-    esac
+    # Registered projects, as oc-box writes them. A path that JSON escapes is not
+    # matched here and relies on its .oc-box-id marker.
+    state=${OC_BOX_STATE_HOME-"${XDG_STATE_HOME-"$HOME/.local/state"}/oc-box"}
+    for record in "$state"/workspaces/*/workspace.json; do
+        [ -f "$record" ] && [ -r "$record" ] || continue
+        while IFS= read -r line || [ -n "$line" ]; do
+            case $line in
+                '  "project": "'*)
+                    line=${line#'  "project": "'}
+                    line=${line%,}
+                    add_project "${line%\"}"
+                    break ;;
+            esac
+        done < "$record"
+    done
     kept=
     ignored=
     saved_ifs=$IFS
     set -f
     IFS=:
     for entry in $PATH; do
-        if unsafe_folder "$entry"; then
+        unsafe=false
+        if into_project "$entry"; then
+            unsafe=true
+        else
+            for tool in id env rm mktemp python3 git; do
+                if [ -L "$entry/$tool" ] && into_project "$entry/$tool"; then
+                    unsafe=true
+                fi
+            done
+        fi
+        if [ "$unsafe" = true ]; then
             ignored="$ignored ${entry:-.}"
         else
             kept="$kept${kept:+:}$entry"
@@ -61,11 +114,11 @@ safe_path() {
     set +f
     PATH=${kept:-/usr/bin:/bin}
     export PATH
-    if [ -n "${TMPDIR-}" ] && unsafe_folder "$TMPDIR"; then
+    if [ -n "${TMPDIR-}" ] && into_project "$TMPDIR"; then
         unset TMPDIR
     fi
     if [ -n "$ignored" ] && [ -t 2 ]; then
-        printf 'oc-box: ignoring PATH folders that are relative or inside a project:%s\n' "$ignored" >&2
+        printf 'oc-box: ignoring PATH folders that are relative or lead into a project:%s\n' "$ignored" >&2
     fi
 }
 

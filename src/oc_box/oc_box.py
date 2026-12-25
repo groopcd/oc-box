@@ -11713,6 +11713,20 @@ def _entrypoint(arguments):
         return result
 
 
+def _warn_legacy_launcher():
+    if sys.argv[1:2] == ["completion"] or not host_environment.warns():
+        return
+    if __package__:
+        from . import host_file_open_policy
+    else:
+        import host_file_open_policy
+
+    # An installed release is <home>/.local/share/oc-box/releases/<name>.
+    warning = host_file_open_policy.legacy_launcher_warning(PACKAGE.parents[4], PACKAGE)
+    if warning:
+        print(f"oc-box: {warning}", file=sys.stderr)
+
+
 def _installed_entrypoint():
     if (
         __package__
@@ -11724,6 +11738,7 @@ def _installed_entrypoint():
 
     try:
         with installed_runtime_use(PACKAGE):
+            _warn_legacy_launcher()
             return entrypoint()
     except OwnershipError as exc:
         print(f"oc-box: {exc}", file=sys.stderr)

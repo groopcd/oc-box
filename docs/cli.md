@@ -4569,7 +4569,8 @@ release intact as the new rollback target so running `--rollback` again toggles
 back. Does not roll back workspace or session state. A release from before the
 wrapper recorded its Python interpreter gets its earlier wrapper back, which
 looks `python3` up on `PATH`; upgrade again, and until then keep project folders
-off `PATH`. Because the retained
+off `PATH`. If that release then rolls forward again, the newer one prints the
+command that replaces the wrapper. Because the retained
 release keeps its original install receipt, automatic updates and automated
 `--uninstall` pause until you run `oc-box upgrade` or `oc-box upgrade --force`.
 Mutually exclusive with `--force`, `--prune`, `--stable`, `--devel`, `--vault`,
@@ -6376,27 +6377,32 @@ programs found there on the host.
 
 - The wrapper of a GitHub installation starts the Python interpreter recorded at
   installation by its absolute path, or `/usr/bin/python3` if that one is gone.
-  It does not search `PATH` and ignores `PYTHONPATH`, `PYTHONHOME` and the other
-  Python variables. The installer refuses an interpreter from a virtual
-  environment or a project folder; run it again with a system Python.
+  It does not search `PATH`, and it ignores `PYTHONPATH`, the other Python
+  variables and your user site-packages. The installer refuses an interpreter
+  from a virtual environment or a project folder; run it again with a system
+  Python.
 - Before looking up any program, `oc-box` removes `PATH` entries that are
-  relative or empty, or lie in the current folder's project, the `--project`
-  folder or a registered workspace's project. `/`, your home folder, its parents
-  and system folders are not treated as projects. When standard error is a
-  terminal, one line names the ignored folders.
-- `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE` and
-  `PYTHONPYCACHEPREFIX` are not passed on to host programs.
+  relative or empty, that lead into a project at any link on the way, or where a
+  tool it runs (`python3`, `podman`, `git`, `age`, `xdg-open` and similar) does.
+  Projects are the current folder's project, the `--project` folder, registered
+  workspaces and folders holding `.oc-box-id`. `/`, your home folder, its
+  parents and system folders are not treated as projects. When standard error is
+  a terminal, one line names the ignored folders.
+- `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`,
+  `PYTHONPYCACHEPREFIX` and `__PYVENV_LAUNCHER__` are not passed on to host
+  programs.
 - `TMPDIR`, `TEMP` and `TMP` are ignored when relative or inside a project, so
   temporary files go to the system's temporary folder instead.
-- `install.sh` applies the `PATH` and `TMPDIR` rules to the current folder's
-  project.
+- `install.sh` applies these rules with the current folder's project and the
+  registered ones.
 
 These rules cannot protect the names your own shell looks up. With a project
 folder first on `PATH` (an activated in-project `.venv`, `direnv`), a file
 planted there as `oc-box`, `sh`, `curl` or `git` runs on the host when you type
-that name. Keep project folders off your host `PATH`. A `pipx`, `uv` or `pip`
-installation also starts through that tool's own launcher, which honors the
-shell's Python variables.
+that name. Keep project folders off your host `PATH`, and never use
+`~/.local/bin` as a project. A `pipx`, `uv` or `pip` installation also starts
+through that tool's own launcher, which honors the shell's Python variables. The
+security notes list what else stays open.
 
 ## Files
 

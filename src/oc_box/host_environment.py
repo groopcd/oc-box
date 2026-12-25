@@ -17,6 +17,8 @@ _PYTHON_VARIABLES = (
     "PYTHONSTARTUP",
     "PYTHONUSERBASE",
     "PYTHONPYCACHEPREFIX",
+    # Redirects even python -I to another environment's site-packages.
+    "__PYVENV_LAUNCHER__",
 )
 # A shell left in one of these does not turn the system's programs into a project.
 _SYSTEM_FOLDERS = frozenset(
@@ -35,6 +37,52 @@ _SYSTEM_FOLDERS = frozenset(
     )
 )
 _REGISTRY_LIMIT = 1024 * 1024
+_LINK_LIMIT = 40
+# Fixed names that oc-box, podman or a browser launch looks up on PATH.
+_HOST_TOOLS = (
+    "python",
+    "python3",
+    "sh",
+    "bash",
+    "env",
+    "podman",
+    "crun",
+    "runc",
+    "conmon",
+    "pasta",
+    "slirp4netns",
+    "netavark",
+    "aardvark-dns",
+    "fuse-overlayfs",
+    "catatonit",
+    "newuidmap",
+    "newgidmap",
+    "git",
+    "ssh",
+    "ssh-keygen",
+    "age",
+    "age-keygen",
+    "openssl",
+    "certutil",
+    "mkcert",
+    "curl",
+    "mktemp",
+    "du",
+    "tar",
+    "gzip",
+    "install-info",
+    "journalctl",
+    "systemctl",
+    "wl-copy",
+    "wl-paste",
+    "xclip",
+    "xdg-open",
+    "xdg-mime",
+    "gio",
+    "x-www-browser",
+    "sensible-browser",
+    "opencode",
+)
 _NAMED_LIMIT = 3
 
 
@@ -52,8 +100,8 @@ def _argument_projects(arguments):
         if argument == "--":
             return
         flag, equals, value = argument.partition("=")
-        # argparse also accepts abbreviations of --project.
-        if len(flag) > 3 and "--project".startswith(flag):
+        # argparse also accepts abbreviations of --project, down to --p.
+        if len(flag) > 2 and "--project".startswith(flag):
             if not equals:
                 value = next(iter(arguments[index + 1 : index + 2]), "")
             yield os.path.expanduser(value)
@@ -114,18 +162,58 @@ def project_roots(arguments=()):
     return roots
 
 
+def _steps(path):
+    """Each location that reading an absolute path passes, one link at a time.
+
+    Ends with None when there are too many links to tell.
+    """
+    pending = list(Path(path).parts[1:])
+    current = "/"
+    links = 0
+    while pending:
+        part = pending.pop(0)
+        if part == "..":
+            current = os.path.dirname(current)
+            continue
+        current = os.path.join(current, part)
+        yield current
+        try:
+            target = os.readlink(current)
+        except OSError:
+            continue
+        links += 1
+        if links > _LINK_LIMIT:
+            yield None
+            return
+        if os.path.isabs(target):
+            current, parts = "/", Path(target).parts[1:]
+        else:
+            current, parts = os.path.dirname(current), Path(target).parts
+        pending[:0] = parts
+
+
 def inside_project(path, roots):
-    """Whether path, or any folder on the way to it, lies in a project."""
+    """Whether reading an absolute path passes through a project at any step.
+
+    A link inside a project counts even while it points outside, because the
+    container can change where it points.
+    """
     home = _home()
-    # Each prefix, so that neither an aliased project folder nor a link inside
-    # it that currently points outside counts as safe.
-    for prefix in (Path(path), *Path(path).parents):
-        real = os.path.realpath(prefix)
-        if not roots.isdisjoint((real, *map(str, Path(real).parents))):
+    for step in _steps(path):
+        if step is None or step in roots:
             return True
-        if os.path.lexists(os.path.join(real, _MARKER)) and _can_be_project(real, home):
+        if os.path.lexists(os.path.join(step, _MARKER)) and _can_be_project(step, home):
             return True
     return False
+
+
+def _safe_entry(entry, roots):
+    if not os.path.isabs(entry) or inside_project(entry, roots):
+        return False
+    return not any(
+        os.path.islink(tool) and inside_project(tool, roots)
+        for tool in (os.path.join(entry, name) for name in _HOST_TOOLS)
+    )
 
 
 def sanitize(arguments=()):
@@ -143,13 +231,18 @@ def sanitize(arguments=()):
         return []
     kept, dropped = [], []
     for entry in value.split(os.pathsep):
-        if os.path.isabs(entry) and not inside_project(entry, roots):
+        if _safe_entry(entry, roots):
             kept.append(entry)
         else:
             dropped.append(entry or ".")
     # An empty PATH would mean the current folder.
     os.environ["PATH"] = os.pathsep.join(kept) or _DEFAULT_PATH
     return list(dict.fromkeys(dropped))
+
+
+def warns():
+    """Whether a note on stderr reaches a person rather than a script or shell."""
+    return "COMP_LINE" not in os.environ and bool(sys.stderr and sys.stderr.isatty())
 
 
 def _announce(dropped):
@@ -160,7 +253,8 @@ def _announce(dropped):
     if len(dropped) > _NAMED_LIMIT:
         names += f" and {len(dropped) - _NAMED_LIMIT} more"
     print(
-        "oc-box: ignoring PATH folders that are relative or inside a project: " + names,
+        "oc-box: ignoring PATH folders that are relative or lead into a project: "
+        + names,
         file=sys.stderr,
     )
 
@@ -172,8 +266,7 @@ def sanitized(arguments):
     saved = {name: os.environ.get(name) for name in names}
     try:
         dropped = sanitize(arguments)
-        completing = "COMP_LINE" in os.environ or arguments[:1] == ["completion"]
-        if dropped and not completing and sys.stderr and sys.stderr.isatty():
+        if dropped and arguments[:1] != ["completion"] and warns():
             _announce(dropped)
         yield
     finally:

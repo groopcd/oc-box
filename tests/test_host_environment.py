@@ -5,6 +5,8 @@ import io
 import json
 import os
 from pathlib import Path
+import pty
+import shlex
 import shutil
 import subprocess
 import sys
@@ -113,12 +115,50 @@ class PathRuleTests(Fixture):
             ["--project", str(other)],
             [f"--project={other}"],
             ["start", "--proj", str(other)],
+            # argparse accepts --p where no other option starts that way.
+            ["share", "file", "--p", str(other)],
+            [f"--p={other}"],
         ):
             with self.subTest(arguments=arguments):
                 inside, _ = self.run_sanitized(path, arguments)
                 self.assertEqual(inside["PATH"], str(self.tools))
         inside, _ = self.run_sanitized(path, ["start", "--", "--project", str(other)])
         self.assertEqual(inside["PATH"], f"{other}/bin:{self.tools}")
+
+    def test_every_link_on_the_way_is_checked(self):
+        self.register(self.project)
+        self.chdir(self.home)
+        # outside -> a link inside the project -> a system folder
+        (self.project / "through").symlink_to("/usr/bin")
+        (self.root / "alias").symlink_to(self.project / "through")
+        (self.root / "relative").symlink_to("home/project/through")
+        (self.root / "chain").symlink_to(self.root / "alias")
+        (self.root / "loop").symlink_to(self.root / "loop")
+        refused = [self.root / name for name in ("alias", "relative", "chain", "loop")]
+        inside, _ = self.run_sanitized(":".join(map(str, [*refused, self.tools])))
+        self.assertEqual(inside["PATH"], str(self.tools))
+
+    def test_folder_whose_tool_leads_into_a_project_is_dropped(self):
+        self.register(self.project)
+        self.chdir(self.home)
+        (self.project / "python3").symlink_to("/usr/bin/python3")
+        cases = {
+            "python3": self.project / "python3",
+            "podman": self.project / "not-there-yet",
+            "git": self.project / ".venv/bin/git",
+            "age": self.project / "age",
+            "xdg-open": self.project / "xdg-open",
+        }
+        for name, target in cases.items():
+            with self.subTest(tool=name):
+                folder = self.root / f"with-{name}"
+                folder.mkdir()
+                (folder / name).symlink_to(target)
+                inside, _ = self.run_sanitized(f"{folder}:{self.tools}")
+                self.assertEqual(inside["PATH"], str(self.tools))
+        (self.tools / "python3").symlink_to("/usr/bin/python3")
+        inside, _ = self.run_sanitized(f"{self.tools}:/usr/bin")
+        self.assertEqual(inside["PATH"], f"{self.tools}:/usr/bin")
 
     def test_marked_folder_is_a_project_without_a_registry(self):
         (self.project / ".oc-box-id").write_text("a" * 32)
@@ -162,6 +202,7 @@ class PathRuleTests(Fixture):
             "PYTHONSTARTUP",
             "PYTHONUSERBASE",
             "PYTHONPYCACHEPREFIX",
+            "__PYVENV_LAUNCHER__",
         )
         inside, _ = self.run_sanitized(
             "/usr/bin", **{name: str(self.project) for name in names}
@@ -207,7 +248,7 @@ class PathRuleTests(Fixture):
         _, message = self.run_sanitized(path, stream=Terminal())
         self.assertEqual(
             message,
-            "oc-box: ignoring PATH folders that are relative or inside a project: "
+            "oc-box: ignoring PATH folders that are relative or lead into a project: "
             f"{self.project}/.venv/bin, .\n",
         )
         self.assertEqual(self.run_sanitized(path)[1], "")
@@ -315,12 +356,92 @@ class InstalledLauncherTests(Fixture):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_user_site_and_venv_launcher_cannot_add_modules(self):
+        self.install()
+        version = f"lib/python{sys.version_info[0]}.{sys.version_info[1]}"
+        code = f"import os; os.mknod({str(self.marker)!r})\n"
+        user = self.home / ".local" / version / "site-packages"
+        fake = self.project / "venv"
+        for folder in (user, fake / version / "site-packages", fake / "bin"):
+            folder.mkdir(parents=True, exist_ok=True)
+        (fake / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (fake / "bin/python3").symlink_to(os.path.realpath(sys.executable))
+        for name, site, extra in (
+            ("user site", user, {}),
+            (
+                "venv launcher",
+                fake / version / "site-packages",
+                {"__PYVENV_LAUNCHER__": str(fake / "bin/python3")},
+            ),
+        ):
+            with self.subTest(source=name):
+                (site / "planted.pth").write_text(code)
+                self.marker.unlink(missing_ok=True)
+                result = self.run_launcher(
+                    "--version", cwd=self.home, path="/usr/bin:/bin", **extra
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (site / "planted.pth").unlink()
+
+    def test_interpreter_alias_through_a_project_is_not_recorded(self):
+        real = self.tools / "real-python"
+        shutil.copy(os.path.realpath(sys.executable), real)
+        (self.project / "link").symlink_to(real)
+        (self.tools / "alias").symlink_to(self.project / "link")
+        self.register(self.project)
+        self.chdir(self.home)
+        environment = self.environment("/usr/bin:/bin")
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(layout.sys, "_base_executable", str(self.tools / "alias")),
+        ):
+            self.assertEqual(layout.recorded_interpreter(), str(real))
+
+    def run_on_terminal(self):
+        primary, secondary = pty.openpty()
+        try:
+            result = subprocess.run(
+                [str(self.launcher), "--version"],
+                cwd=self.home,
+                env=self.environment("/usr/bin:/bin"),
+                stdout=subprocess.DEVNULL,
+                stderr=secondary,
+                timeout=30,
+            )
+        finally:
+            os.close(secondary)
+        output = b""
+        with contextlib.suppress(OSError):
+            while chunk := os.read(primary, 4096):
+                output += chunk
+        os.close(primary)
+        self.assertEqual(result.returncode, 0, output)
+        return output.decode().replace("\r\n", "\n")
+
+    def test_earlier_wrapper_is_reported_with_the_command_that_replaces_it(self):
+        release = self.install()
+        self.assertEqual(self.run_on_terminal(), "")
+        # What an older launcher's rollback writes for this release.
+        for options in ("-B ", ""):
+            self.launcher.write_bytes(layout.legacy_launcher_bytes(release, options))
+            warning = self.run_on_terminal()
+            self.assertIn("looks python3 up on PATH", warning)
+            command = shlex.split(warning.strip().split("Rewrite it with: ")[1])
+            self.assertTrue(os.path.isabs(command[0]), command)
+            self.assertEqual(
+                command[1:],
+                ["-E", "-s", "-B", str(release / "oc_box.py"), "upgrade", "--force"],
+            )
+        quiet = self.run_launcher("--version", cwd=self.home, path="/usr/bin:/bin")
+        self.assertEqual(quiet.stderr, "")
+
     def test_missing_interpreter_falls_back_to_the_system_one_without_path(self):
         release = self.root / "release with 'quotes'"
         release.mkdir()
         (release / "oc_box.py").write_text(
             "import sys\n"
-            "print(sys.executable, sys.flags.ignore_environment, sys.dont_write_bytecode)\n"
+            "print(sys.executable, sys.flags.ignore_environment,\n"
+            "      sys.flags.no_user_site, sys.dont_write_bytecode)\n"
         )
         wrapper = self.root / "wrapper"
         wrapper.write_bytes(layout.launcher_bytes(release, "/nonexistent/python 3"))
@@ -334,7 +455,7 @@ class InstalledLauncherTests(Fixture):
             text=True,
             timeout=30,
         )
-        self.assertEqual(result.stdout, "/usr/bin/python3 1 True\n", result.stderr)
+        self.assertEqual(result.stdout, "/usr/bin/python3 1 1 True\n", result.stderr)
         self.assertFalse(self.marker.exists())
 
     def test_recorded_interpreter_is_a_stable_base_one_outside_projects(self):
@@ -381,8 +502,9 @@ class InstalledLauncherTests(Fixture):
             self.launcher.write_bytes(accepted)
             ownership.verify_active_launcher(self.home, release)
         for refused in (
-            current.replace(b" -E -B ", b" -B "),
-            current.replace(b"unset PYTHONUSERBASE\n", b""),
+            current.replace(b" -E -s -B ", b" -E -B "),
+            current.replace(b" -E -s -B ", b" -s -B "),
+            current.replace(b"unset __PYVENV_LAUNCHER__\n", b""),
             current.replace(b'"$@"', b"$@"),
             current + b"true\n",
             current.replace(b"/usr/bin/python3\n", b"python3\n"),
