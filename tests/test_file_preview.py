@@ -95,6 +95,9 @@ class WindowsPathTests(unittest.TestCase):
         with (
             patch.object(os, "uname", return_value=SimpleNamespace(release=release)),
             patch.object(
+                file_preview_host.shutil, "which", return_value="/usr/bin/podman"
+            ),
+            patch.object(
                 file_preview_host,
                 "_mount_table",
                 side_effect=mounts or (lambda pid="self": self.MOUNTS),
@@ -120,6 +123,43 @@ class WindowsPathTests(unittest.TestCase):
             "6.18.0-microsoft-standard-WSL2", mounts=OSError("synthetic")
         )
         self.assertEqual(result, env)
+
+
+    def test_the_path_is_only_filtered_when_the_same_podman_still_runs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            linux, windows = root / "linux", root / "windows"
+            linux.mkdir()
+            windows.mkdir()
+            mounts = [
+                ("8:32", "/", "/", "ext4", "rw"),
+                ("0:34", "/", str(windows), "9p", "rw"),
+            ]
+            release = SimpleNamespace(release="6.18.0-microsoft-standard-WSL2")
+            for installed, path, expected in (
+                ((linux,), f"{windows}:{linux}", str(linux)),
+                ((windows,), f"{windows}:{linux}", None),
+                ((windows, linux), f"{windows}:{linux}", None),
+                ((windows,), str(windows), None),
+                ((windows,), f"{windows}:", None),
+                ((), f"{windows}:{linux}", None),
+            ):
+                for folder in (linux, windows):
+                    program = folder / "podman"
+                    program.unlink(missing_ok=True)
+                    if folder in installed:
+                        program.write_text("#!/bin/sh\n")
+                        program.chmod(0o755)
+                with (
+                    self.subTest(installed=installed, path=path),
+                    patch.object(os, "uname", return_value=release),
+                    patch.object(
+                        file_preview_host, "_mount_table", return_value=mounts
+                    ),
+                ):
+                    result = file_preview_host.without_windows_path({"PATH": path})
+                    # None: left exactly as it was, never emptied.
+                    self.assertEqual(result, {"PATH": expected or path})
 
 
 class PreviewAdmissionTests(unittest.TestCase):
