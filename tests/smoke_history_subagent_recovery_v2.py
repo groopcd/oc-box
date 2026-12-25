@@ -68,6 +68,11 @@ from smoke_session_sync_v2 import (
 from oc_box import host_archive_service, runtime_safeguard
 
 
+# A routing hint needs two complete activity pairs, so four native CLI calls.
+# Production allows 30 s; a busy machine cannot always fit them into 3 s.
+HINT_WAIT_SECONDS = 15
+
+
 class SubagentProvider(BackgroundProvider):
     """Native shell canary, ten background children, and a settled parent."""
 
@@ -528,6 +533,7 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
     host_env["OC_BOX_STATE_HOME"] = str(root / "registry")
     host_env.update(PRIVATE_PROVIDER_TOKEN=CANARY, OPENCODE_AUTH_CONTENT=CANARY)
     activations, shell_starts = root / "plugin-starts", root / "shell-starts"
+    imports = root / "plugin-imports"
     shell_script = root / "shell-canary.py"
     shell_script.write_text(
         "from pathlib import Path\n"
@@ -541,7 +547,10 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
     )
     (plugin / "index.js").write_text(
         "import {appendFileSync} from 'node:fs';\n"
-        "export default {id:'fixture.subagent-reader',async setup(){"
+        + "appendFileSync("
+        + json.dumps(str(imports))
+        + ",'i');\n"
+        + "export default {id:'fixture.subagent-reader',async setup(){"
         + "appendFileSync("
         + json.dumps(str(activations))
         + ",'x');}};\n"
@@ -657,7 +666,8 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                 len(child_ids) == children
                 and provider.requests == children + 2
                 and shell_starts.read_bytes() == b"x"
-                and activations.exists(),
+                and activations.exists()
+                and imports.exists(),
                 "Native provider, subagent or execution canaries were not proven.",
             )
             if foreground:
@@ -681,7 +691,11 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                 ):
                     try:
                         workspace_service.wait_history(
-                            box, data, old.endpoint, timeout=3, interval=0.1
+                            box,
+                            data,
+                            old.endpoint,
+                            timeout=HINT_WAIT_SECONDS,
+                            interval=0.1,
                         )
                     except box.HistoryWaitTimeout as error:
                         foreground_hint = (
@@ -893,6 +907,7 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
             shell_starts.read_bytes(),
             activations.read_bytes(),
         )
+        imported = imports.read_bytes()
 
         def no_execution():
             require(
@@ -906,15 +921,23 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                 and provider.errors == destination_provider.errors == 0,
                 "Reader or guards executed a provider, shell or user plugin.",
             )
+            require(
+                imports.read_bytes() == imported,
+                "Reader or guards imported the user plugin.",
+            )
 
         local.history_only = True
         # Compare original rows from BEFORE the first genuine standalone host
         # export, so a premature resume cannot be hidden by a late baseline.
         destination_exports = {}
         history_reader._check_database(host_db, version=release)
-        destination_fence = history_reader.fence_environment(
-            destination_env, version=release
-        )
+        # Use the environment production builds, with its private config home.
+        # Native ranks a config file's policies above inline content, so the
+        # inline deny alone does not stop the allow in this fixture's user config.
+        with patch.dict(os.environ, destination_env, clear=True):
+            destination_fence = history_reader.fence_environment(
+                box.private_host_env(path, data), version=release
+            )
         for ident in destination_ids:
             # Native's own export may omit an unfinished foreground tail. This
             # is a destination preservation sentinel, not checked archival of
@@ -1036,7 +1059,11 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
             ):
                 try:
                     workspace_service.wait_history(
-                        box, data, reader.connection, timeout=3, interval=0.1
+                        box,
+                        data,
+                        reader.connection,
+                        timeout=HINT_WAIT_SECONDS,
+                        interval=0.1,
                     )
                 except box.HistoryWaitTimeout as error:
                     recovery_hint = error.recovery_eligible
