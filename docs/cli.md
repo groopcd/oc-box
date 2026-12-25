@@ -3824,6 +3824,9 @@ oc-box backup-info /backup/demo.ocbox --identity ~/.config/backup-age-key.txt
 ```
 
 Inspection stages only encrypted envelope components while checking them.
+Opening any backup unpacks those components first, which needs about as much
+free space as the backup file. They go to `/var/tmp`, because the default
+temporary directory is often held in memory, or to `TMPDIR` if you set it.
 It authenticates the manifest and binds component ciphertext to it; restore
 also verifies every age data stream through its final authentication chunk.
 Wrong keys, corruption, missing/extra components, unsupported versions, or unsafe
@@ -3836,10 +3839,11 @@ Streaming failures identify the producer/consumer exit code and a fixed category
 tool stderr is never printed. Full image load also needs Podman's host temporary
 image space (normally `/var/tmp`), in addition to destination image/private-home
 storage. Backup/restore subprocesses honor an explicit `TMPDIR` so host temporary
-image files and encrypted-component staging can use a suitable filesystem:
+image files and encrypted-component staging can use a suitable filesystem when
+`/var/tmp` is too small:
 
 ```sh
-TMPDIR=/var/tmp oc-box restore /backup/demo.ocbox --project ~/devel/demo-restored \
+TMPDIR=/mnt/scratch oc-box restore /backup/demo.ocbox --project ~/devel/demo-restored \
   --identity ~/.config/backup-age-key.txt
 ```
 

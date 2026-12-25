@@ -271,6 +271,15 @@ class ComposerTests(fixture.GuestOwnerFixture, unittest.TestCase):
                     self.assertEqual(used, [])
                     self.assertEqual(post(detail + "/agent", {"agent": "plan"}), ack)
                     self.assertEqual(post(detail + "/model", {"model": new_model}), ack)
+                    # Choices past the write budget are refused without a request.
+                    writes = state._composer_gate.writes
+                    state._composer_gate.writes = composer.CHOICE_USES
+                    count = len(backend.requests)
+                    self.assertEqual(
+                        post(detail + "/agent", {"agent": "plan"}), composer.REFUSED
+                    )
+                    self.assertEqual(len(backend.requests), count)
+                    state._composer_gate.writes = writes
                     self.assertEqual(
                         post(detail + "/model", {"model": old_model}),
                         composer.UNCONFIRMED,

@@ -2686,19 +2686,12 @@ class Owner:
         self._named_control = None
         self._guest_stop_token = guest_stop_token
         self._guest_proof = None
-        self._retained_studio = None
         self._engine_env = None
         self._live_worker_token = None
 
     def __enter__(self):
         box = self.box
         _require_runtime_release(self.data.get("opencode_version"))
-        if self._retained_studio is not None:
-            self._retained_studio._require_held()
-            if self._retained_studio._resident_requested:
-                raise box.BoxError(
-                    "Studio retains the prepared resident attempt; ordinary startup is unavailable."
-                )
         # The caller owns the lifecycle lock. A refused connection is stale;
         # a live controller must never be replaced by a new server.
         named = self._named_stop_token is not None
@@ -2966,9 +2959,7 @@ class Owner:
             self.thread.start()
             return self
         except BaseException:
-            if self._retained_studio is None:
-                self.shutdown()
-            # The explicit scope owns even a partially prepared retained owner.
+            self.shutdown()
             raise
 
     def set_live_history_sync(self, enabled):
@@ -2989,8 +2980,6 @@ class Owner:
         if self._guest_proof is not None:
             try:
                 self._guest_proof.before_publish()
-                if self._retained_studio is not None:
-                    self._retained_studio._pin_publication(self)
             except (
                 self.box.BoxError,
                 OSError,
@@ -3019,7 +3008,6 @@ class Owner:
                 and not self.closing
                 and self._named_stop_token is None
                 and self._guest_stop_token is None
-                and self._retained_studio is None
                 and self.bound
                 and self.listener is not None
                 and self.child is not None
@@ -3246,10 +3234,6 @@ class Owner:
             )
 
     def wait_clients(self):
-        if self._retained_studio is not None:
-            raise self.box.BoxError(
-                "Studio retains this workspace owner; use its explicit foreground release."
-            )
         assert self.child is not None
         if self._guest_stop_token is not None or self._guest_proof is not None:
             raise self.box.BoxError("Studio guest requires its original work fence.")
@@ -3276,12 +3260,11 @@ class Owner:
                 self.condition.wait(timeout=0.2)
             self.closing = True
 
-    def shutdown(self, *, _studio_scope=None):
+    def shutdown(self):
         if self._guest_proof is not None and self._guest_proof._resident_claimed:
             raise self.box.BoxError(
                 "Studio guest requires its original resident custody."
             )
-        studio = self._retained_studio
         if (
             self._guest_proof is not None
             and not self._guest_proof.studio_release_ready()
@@ -3289,19 +3272,11 @@ class Owner:
             raise self.box.BoxError(
                 "Studio browser cleanup is not verified; retain the original workspace owner."
             )
-        if (studio is not None and not studio._may_shutdown(self, _studio_scope)) or (
-            studio is None and _studio_scope is not None
-        ):
-            raise self.box.BoxError(
-                "Studio retains this workspace owner; use its explicit foreground release."
-            )
         self.closing = True
         guest_retired = True
         if self._guest_proof is not None:
             self._guest_proof.retire()
-        if studio is not None:
-            studio._retire_controller()
-        elif self.listener:
+        if self.listener:
             self.listener.close()
             if hasattr(self, "thread"):
                 self.thread.join(timeout=2)
@@ -3313,10 +3288,7 @@ class Owner:
                 try:
                     self._guest_proof.retire_worker(self.child)
                 except (OSError, ValueError, subprocess.SubprocessError):
-                    if studio is not None:
-                        raise self.box.BoxError(
-                            "Studio guest native owner retirement could not be verified."
-                        ) from None
+                    pass
                 else:
                     guest_retired = True
             else:

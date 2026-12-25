@@ -95,34 +95,12 @@ _CATALOG_ETAG_PATHS = frozenset(
     )
 )
 _CATALOG_VARY = "accept-encoding, authorization, x-opencode-directory, origin"
-_STOCK_MODEL_NOOP = (
-    b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-)
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _Scope:
     owner: guest.GuestOwnerProof
     identity: guest.GuestOwnerIdentity
-
-
-@dataclass(slots=True, eq=False, repr=False)
-class _NativeSendTarget:
-    scope: object
-    profile: object
-    project: str
-    review: object
-
-
-@dataclass(slots=True, eq=False, repr=False)
-class _NativeTurn(_NativeSendTarget):
-    text_digest: bytes
-    delivery: str
-    baseline: tuple | None = None
-    replay: tuple[int, bytes] | None = None
-    ident: str | None = None
-    dispatched: bool = False
-    retired: bool | None = None
 
 
 class _Counted:
@@ -492,71 +470,6 @@ def _checked_selected(fetch, site, profile, project=None):
     return session_view.check_detail(raw, profile, project)
 
 
-def _reviewed_model_matches(row, review):
-    return (
-        row["id"] == review.root
-        and not {"subpath", "revert", "fork"} & row.keys()
-        and studio_send._default_model_ref(
-            row.get("model"),
-            {"id": review.model_id, "providerID": review.provider_id},
-            require_variant=True,
-        )
-    )
-
-
-def _reviewed_catalogs(get, profile, review):
-    """True for an exact match, False for a cold catalog, None for a mismatch."""
-
-    def rows(kind):
-        value = get(
-            composer.target(profile, kind).decode("ascii"), composer.LIMITS[kind]
-        )
-        if (
-            type(value) is not dict
-            or value.keys() != {"location", "data"}
-            or value["location"] != {"directory": profile.directory}
-        ):
-            native._refuse()
-        entries = composer._rows(value["data"], composer._MAX_ROWS[kind])
-        if any(type(row) is not dict for row in entries):
-            native._refuse()
-        return entries
-
-    providers = rows("provider")
-    # Stock 2.4.1 initially returns an empty catalog while settling. It must
-    # eventually expose only the provider allowed by the fixed Studio policy.
-    if not providers:
-        return False
-    if (
-        len(providers) != 1
-        or providers[0].get("id") != review.provider_id
-        or providers[0].get("canonical", review.provider_id) != review.provider_id
-        or providers[0].get("activation") not in {"auto", "enabled"}
-    ):
-        return None
-    models = rows("model")
-    if not models:
-        return False
-    seen = set()
-    selected = None
-    for row in models:
-        model = composer._token(row.get("id"))
-        if row.get("providerID") != review.provider_id or model in seen:
-            return None
-        seen.add(model)
-        if model == review.model_id:
-            selected = row
-    if (
-        selected is None
-        or selected.get("modelID") != review.model_id
-        or selected.get("enabled") is not True
-        or selected.get("type", "chat") != "chat"
-        or selected.get("status") not in {"active", "alpha", "beta"}
-    ):
-        return None
-    return True
-
-
 class OriginalPairTransport:
     """Keep this exact handle, even if bind fails with uncertain mint cleanup.
 
@@ -578,12 +491,10 @@ class OriginalPairTransport:
         ):
             native._refuse()
         self._owner, self._allocation, self._pair = owner, allocation, pair
-        self._resident_lease = self._resident_ready = None
         self._attached_scope = _Scope(owner, owner.identity) if attached else None
         self._history_key = secrets.token_bytes(32) if attached else None
         self._binding = self._minted = self._redeemed = False
         self._mint_count = self._state = self._listening = None
-        self._send_observer = None
         self._coordinator = None
         self._checked_pairing = None
         self._document_enabled = False
@@ -594,10 +505,6 @@ class OriginalPairTransport:
         self._stock_mount = False
         self._stock_events = False
         self._selected = self._selected_project = None
-        self._native_send_review = self._native_turn = None
-        self._native_send_ready = None
-        self._workspace_only = False
-        self._native_turn_verified = False
         self._stock_cookie_digest = None
         self._asset_cookie_digest = None
         self._reserve_ttl = 30
@@ -605,18 +512,7 @@ class OriginalPairTransport:
     @property
     def mint_retired(self):
         """All foreground borrows must close before the owner can drain."""
-        return self._mint_count is None and self._send_observer is None
-
-    def reviewed_send_ready(self):
-        """Only the fixed original mint can record a ready native Send lane."""
-        review = self._native_send_review
-        return (
-            review is not None
-            and self._native_send_ready is review
-            and self._resident_lease is not None
-            and self._resident_lease.owner.native_send_review is review
-            and self._mint_count is None
-        )
+        return self._mint_count is None
 
     def _retain_coordinator(self, coordinator):
         # A failed mint can still leave this exact activated pair and its
@@ -624,11 +520,6 @@ class OriginalPairTransport:
         self._coordinator = coordinator
 
     def _relay_scope(self, identity):
-        lease = self._resident_lease
-        if lease is not None:
-            if identity is not self._resident_ready or identity is not lease.identity:
-                native._refuse()
-            return lease
         if self._attached_scope is not None:
             if identity is not self._attached_scope.identity:
                 native._refuse()
@@ -832,7 +723,6 @@ class OriginalPairTransport:
         self._before_mount_enabled = before_mount
         self._stock_mount = stock_mount
         self._stock_events = stock_events
-        self._workspace_only = workspace_only
         if stock_session is not None:
             self._selected = session_view.selected_session(
                 self._pair.native.origin,
@@ -1323,49 +1213,9 @@ class OriginalPairTransport:
             return result
         return attempt
 
-    def _choice_send_slot(self, attempt):
-        state = self._state
-        with state._lock:
-            gate, composer_gate = state._send_gate, state._composer_gate
-            if (
-                not state._live()
-                or state._chat_send_blocked
-                or (gate is not None and gate.unconfirmed)
-                or (
-                    composer_gate is not None
-                    and (composer_gate.uncertain or composer_gate.choosing is not None)
-                )
-            ):
-                return False
-            if type(attempt) is possession._ChatAttempt:
-                return (
-                    state._chat_active is attempt
-                    and state._chat is attempt.admission
-                    and attempt.text is not None
-                    and (gate is None or gate.active is None)
-                )
-            return (
-                type(attempt) is possession._StockSendAttempt
-                and not state._chat_write_active()
-                and gate is not None
-                and gate.active is attempt
-                and gate.dispatched is None
-            )
-
-    def _check_send_lane(self, scope, attempt):
-        if self._native_send_review is not None:
-            if (
-                scope is not self._resident_lease
-                or scope.owner.native_send_review is not self._native_send_review
-                or not self.reviewed_send_ready()
-                or not self._choice_send_slot(attempt)
-            ):
-                native._refuse()
-            return
-        # Preserve the prior providerless stock seam.
+    def _check_send_lane(self, scope):
         if not (
             type(scope) is _Scope
-            and self._resident_lease is None
             and scope.owner is self._owner
             and (
                 type(scope.owner) is guest.GuestOwnerProof
@@ -1373,409 +1223,6 @@ class OriginalPairTransport:
             )
         ):
             native._refuse()
-
-    def _begin_native_turn(self, scope, attempt, workers, use):
-        stock = type(attempt) is possession._StockSendAttempt
-        target = attempt if stock else attempt.admission.proof
-        review = self._native_send_review
-        turn = _NativeTurn(
-            scope,
-            target.profile,
-            target.project,
-            review,
-            studio_send._text_digest(attempt.prompt.text if stock else attempt.text),
-            attempt.prompt.delivery if stock else "queue",
-        )
-        state = self._state
-
-        def retired(confirmed):
-            with state._lock:
-                if self._native_turn is turn:
-                    if confirmed is True and not turn.dispatched:
-                        self._native_turn = None
-                    else:
-                        turn.retired = confirmed is True
-            return confirmed is True
-
-        with state._lock:
-            if self._native_turn is not None or not workers.on_retirement(use, retired):
-                native._refuse()
-            self._native_turn = turn
-            self._native_turn_verified = False
-        return turn
-
-    @contextmanager
-    def _native_turn_reader(
-        self, turn, cookie, workers, use, deadline, current, *, peer=None
-    ):
-        site = self._pair.native
-
-        def checked(limit):
-            return (
-                monotonic() < limit
-                and turn.scope is self._resident_lease
-                and turn.scope.owner.native_send_review is turn.review
-                and current(limit)
-            )
-
-        def verify():
-            if not checked(deadline):
-                native._refuse()
-
-        def raw(path, limit, accept=None):
-            return self._exchange(
-                turn.scope,
-                _wire(
-                    site,
-                    "GET",
-                    path,
-                    **_upstream_cred(self, cookie),
-                    accept=accept,
-                ),
-                deadline,
-                lambda: workers.current(use),
-                checked,
-                workers=workers,
-                use=use,
-                reply_limit=native._MAX_HEAD + 4 + limit,
-            )
-
-        def get(path, limit=studio_send._MAX_REPLY, *, raw=False):
-            verify()
-            return peer.query(path, limit=limit, raw=raw)
-
-        def log(after):
-            limit = 4096 if after == studio_send._LOG_PROBE else studio_send._TURN_BYTES
-            root = turn.profile.session
-            reply = raw(
-                studio_send._log_path(root, after),
-                limit,
-                "text/event-stream",
-            )
-            return studio_send._turn_log(reply, site.origin, root, after)
-
-        # Successful JSON reads share one existing bounded keep-alive peer.
-        # Finite SSE and the scoped 404 retain separate counted EOF exchanges.
-        if peer is not None:
-            get("/api/info")
-            yield raw, get, log
-            return
-        counted = _Counted()
-        activity = workers.admit(use, wake=counted.wake)
-        if activity is None:
-            native._refuse()
-
-        try:
-            tunnel = counted.process.start(
-                turn.scope, deadline=deadline, current=checked
-            )
-            peer = ChatPeer(
-                tunnel,
-                site,
-                cookie,
-                deadline,
-                check=verify,
-                current=verify,
-                identity=turn.scope.identity,
-                **_token_auth_option(self),
-            )
-            peer.open()
-            get("/api/info")
-            yield raw, get, log
-        finally:
-            retired = False
-            try:
-                retired = counted.process.retire() is True
-            finally:
-                retired = workers.complete(use, activity, confirmed=retired)
-            if not retired:
-                native._refuse()
-
-    @staticmethod
-    def _native_turn_target(turn, get, *, catalog=False):
-        profile = turn.profile
-        root = conversation._data(get(profile.detail.decode("ascii")))
-        session_view._session_row(root, profile, project=turn.project)
-        if not _reviewed_model_matches(root, turn.review) or (
-            catalog and _reviewed_catalogs(get, profile, turn.review) is not True
-        ):
-            native._refuse()
-        return root
-
-    @staticmethod
-    def _native_turn_quiet(turn, get):
-        active = conversation._data(get("/api/session/active"))
-        if (
-            type(active) is not dict
-            or turn.profile.session in active
-            or any(
-                not conversation._session_id(ident) or value != {"type": "running"}
-                for ident, value in active.items()
-            )
-            or conversation._data(get(turn.profile.detail.decode("ascii") + "/inbox"))
-            != []
-        ):
-            native._refuse()
-
-    @staticmethod
-    def _native_turn_rows(turn, get):
-        route = turn.profile.detail.decode("ascii") + "/message"
-        return studio_send._durable_turn_rows(
-            route, lambda path, limit: get(path, limit, raw=True)
-        )
-
-    def _native_turn_baseline(self, turn, reader, prompt=None):
-        raw, get, log = reader
-        profile = turn.profile
-        route = profile.detail.decode("ascii") + "/message"
-        high, _ = log(studio_send._LOG_PROBE)
-        root = self._native_turn_target(turn, get, catalog=True)
-        self._native_turn_quiet(turn, get)
-        if prompt is not None:
-            if prompt.delivery == "steer" and root.get("agent") != prompt.agent:
-                native._refuse()
-            proposed = prompt.ident
-            studio_send._message_absent(
-                raw(route + "/" + proposed, 4096),
-                self._pair.native.origin,
-                profile.session,
-                proposed,
-            )
-
-        rows = self._native_turn_rows(turn, get)
-        if len(rows) > studio_send._TURN_ROWS - 3:
-            native._refuse()
-        if rows:
-            row = rows[-1]
-            times = root["time"]
-            if (
-                type(row) is not dict
-                or not conversation._message_id(row.get("id"))
-                or row.get("type") != "idle"
-                or row.get("outcome") != "succeeded"
-                or not conversation._timestamp(
-                    created := row.get("time", {}).get("created")
-                )
-                or root.get("outcome") != "succeeded"
-                or not conversation._timestamp(idle := times.get("idle"))
-                or not conversation._timestamp(busy := times.get("busy"))
-                or busy > idle
-                or created > idle
-            ):
-                native._refuse()
-        elif "busy" in root["time"] or "idle" in root["time"] or "outcome" in root:
-            native._refuse()
-        after = high - 1 if high else None
-        if self._native_turn_target(turn, get) != root:
-            native._refuse()
-        again, anchor = log(after)
-        if again != high:
-            native._refuse()
-        if anchor:
-            if len(anchor) != 1 or (
-                not rows and anchor[0]["type"] != "session.created"
-            ):
-                native._refuse()
-            anchor_digest = studio_send._proof_digest(anchor[0])
-        else:
-            # Stock 2.4.1 runs Bus with persist=false: event_sequence advances
-            # while the event table stays empty. Anchor the verified watermark
-            # and verify settlement against the durable message and session rows.
-            after = high
-            anchor_digest = None
-        turn.baseline = (
-            after,
-            anchor_digest,
-            len(rows),
-            studio_send._proof_digest(rows),
-        )
-        return root
-
-    def _recheck_native_enqueue(self, turn, get, baseline):
-        # Called inside the same workspace admission used by the manager's
-        # native archive writer. This is a readback, not a native compare-and-set.
-        self._native_turn_quiet(turn, get)
-        if self._native_turn_target(turn, get) != baseline:
-            native._refuse()
-
-    def _observe_native_turn(
-        self, scope, proof, workers, use, deadline, current, *, peer
-    ):
-        """Gather private evidence on the already admitted transcript peer."""
-        state = self._state
-        with state._lock:
-            turn = self._native_turn
-            if (
-                turn is None
-                or turn.retired is not True
-                or (ident := turn.ident) is None
-                or turn.scope is not scope
-                or turn.review is not self._native_send_review
-                or turn.profile is not proof.profile
-                or turn.project != proof.project
-                or state._chat_send_blocked
-                or state._send_gate.unconfirmed
-            ):
-                return None
-        try:
-            with self._native_turn_reader(
-                turn, proof.cookie, workers, use, deadline, current, peer=peer
-            ) as (_, get, log):
-                verified = self._verify_native_turn(turn, get, log)
-        except Exception:
-            verified = None  # Keep the fence; a later explicit read can recheck.
-        return turn, ident, verified
-
-    def _native_turn_status(self, scope, attempt, deadline, evidence):
-        """Publish only after the caller confirmed counted transcript retirement."""
-        state = self._state
-        proof = attempt.admission.proof
-        with state._lock:
-            review = self._native_send_review
-            if (
-                monotonic() >= deadline
-                or not state._live()
-                or state._chat_active is not attempt
-                or state._chat is not attempt.admission
-                or not state._chat_reads_current()
-                or scope is not self._resident_lease
-                or review is None
-                or scope.owner.native_send_review is not review
-                or proof.profile is not self._selected
-                or proof.project != self._selected_project
-                or state._chat_send_blocked
-                or state._send_gate.unconfirmed
-            ):
-                return "unconfirmed"
-            turn = self._native_turn
-            if turn is None:
-                return "verified" if self._native_turn_verified else "none"
-            if turn.retired is None:
-                return "pending"
-            if (
-                turn.retired is not True
-                or turn.ident is None
-                or turn.scope is not scope
-                or turn.review is not review
-                or turn.profile is not proof.profile
-                or turn.project != proof.project
-            ):
-                return "unconfirmed"
-            if evidence is None or evidence[0] is not turn:
-                return "pending"
-            _, ident, verified = evidence
-            if ident != turn.ident or verified is None:
-                return "unconfirmed"
-            if verified is not True:
-                return "pending"
-            self._native_turn = None
-            self._native_turn_verified = True
-            return "verified"
-
-    def _verify_native_turn(self, turn, get, log):
-        after, anchor, prior_count, prior_digest = turn.baseline
-        high, events = log(after)
-        model = {"id": turn.review.model_id, "providerID": turn.review.provider_id}
-        if anchor is not None:
-            if not events or studio_send._proof_digest(events[0]) != anchor:
-                native._refuse()
-            if turn.replay is not None:
-                count, digest = turn.replay
-                if (
-                    len(events) < count
-                    or studio_send._proof_digest(events[:count]) != digest
-                ):
-                    native._refuse()
-            turn.replay = (len(events), studio_send._proof_digest(events))
-            settled = studio_send._settled_turn(
-                events[1:], turn.ident, turn.text_digest, turn.delivery, model
-            )
-            if settled is None:
-                return False
-            assistant, idle = settled
-            root = self._native_turn_target(turn, get)
-            rows = self._native_turn_rows(turn, get)
-            suffix = studio_send._new_turn_rows(rows, prior_count, prior_digest)
-        else:
-            if events or high < after:
-                native._refuse()
-            if high == after:
-                return False
-            root = self._native_turn_target(turn, get)
-            rows = self._native_turn_rows(turn, get)
-            if len(rows) - prior_count < 3 or rows[-1].get("type") != "idle":
-                return False
-            active = conversation._data(get("/api/session/active"))
-            if type(active) is not dict or any(
-                not conversation._session_id(ident) or value != {"type": "running"}
-                for ident, value in active.items()
-            ):
-                native._refuse()
-            inbox = conversation._data(
-                get(turn.profile.detail.decode("ascii") + "/inbox")
-            )
-            if type(inbox) is not list:
-                native._refuse()
-            if turn.profile.session in active or inbox != []:
-                return False
-            suffix = studio_send._new_turn_rows(rows, prior_count, prior_digest)
-            assistants = [row["id"] for row in suffix if row["type"] == "assistant"]
-            if len(assistants) != 1:
-                native._refuse()
-            assistant, idle = assistants[0], suffix[-1]["id"]
-        if (
-            [row["id"] for row in suffix if row["type"] == "user"] != [turn.ident]
-            or [row["id"] for row in suffix if row["type"] == "idle"] != [idle]
-            or any(
-                row["type"] not in {"user", "assistant", "idle", "system", "compaction"}
-                for row in suffix
-            )
-            or suffix[-1]["id"] != idle
-        ):
-            native._refuse()
-        by_id = {row["id"]: index for index, row in enumerate(suffix)}
-        if assistant not in by_id or by_id[turn.ident] >= by_id[assistant]:
-            native._refuse()
-        user, reply, terminal = (
-            suffix[by_id[turn.ident]],
-            suffix[by_id[assistant]],
-            suffix[-1],
-        )
-        if (
-            type(text := user.get("text")) is not str
-            or studio_send._text_digest(text) != turn.text_digest
-            or any(user.get(key, []) != [] for key in ("files", "agents", "skills"))
-            or reply["type"] != "assistant"
-            or not studio_send._default_model_ref(reply.get("model"), model)
-            or reply.get("finish") != "stop"
-            or "error" in reply
-            or type(parts := reply.get("content")) is not list
-            or not any(
-                type(part) is dict
-                and part.get("type") == "text"
-                and type(part.get("text")) is str
-                and part["text"].strip()
-                for part in parts
-            )
-            or not conversation._timestamp(reply.get("time", {}).get("completed"))
-            or terminal.get("outcome") != "succeeded"
-            or root.get("outcome") != "succeeded"
-            or not conversation._timestamp(
-                ended := terminal.get("time", {}).get("created")
-            )
-            or not conversation._timestamp(idle_time := root["time"].get("idle"))
-            or not conversation._timestamp(busy := root["time"].get("busy"))
-            or busy > idle_time
-            or ended > idle_time
-        ):
-            native._refuse()
-        self._native_turn_quiet(turn, get)
-        if (
-            self._native_turn_target(turn, get) != root
-            or log(studio_send._LOG_PROBE)[0] != high
-        ):
-            native._refuse()
-        return True
 
     def _read_chat(self, attempt, *, deadline, current):
         if attempt.text is not None:
@@ -1791,10 +1238,7 @@ class OriginalPairTransport:
         scope = self._relay_scope(self._listening._scope)
         proof = attempt.admission.proof
         if (
-            (
-                scope is not self._resident_lease
-                and not (type(scope) is _Scope and owners._is_attached(scope.owner))
-            )
+            not (type(scope) is _Scope and owners._is_attached(scope.owner))
             or registration is None
             or registration[0] is not coordinator._manager
             or getattr(exchange, "identity", None) is not attempt.exchange
@@ -1804,19 +1248,16 @@ class OriginalPairTransport:
         ):
             return "refused" if attempt.text is not None else None
         workers, use = coordinator._workers, registration[2]
-        turn = None
         if attempt.text is not None:
             try:
-                self._check_send_lane(scope, attempt)
-                if self._native_send_review is not None:
-                    turn = self._begin_native_turn(scope, attempt, workers, use)
+                self._check_send_lane(scope)
             except Exception:
                 return "refused"
         counted = _Counted()
         activity = workers.admit(use, wake=counted.wake)
         if activity is None:
             return "refused" if attempt.text is not None else None
-        peer = result = ack_id = evidence = None
+        peer = result = None
         retired = False
 
         def cheap():
@@ -2220,58 +1661,27 @@ class OriginalPairTransport:
                             broker.set_session(target_session)
                         else:
                             broker._session_id = target_session
-                if result is not None and self._native_send_review is not None:
-                    evidence = self._observe_native_turn(
-                        scope,
-                        proof,
-                        workers,
-                        use,
-                        deadline,
-                        lambda _: cheap() and current(),
-                        peer=peer,
-                    )
             else:
                 body = studio_send._native_body(attempt.text)
-                if turn is None:
-                    send_scope = studio_send.SendScope(
-                        ident.workspace_id,
-                        ident.generation,
-                        ident.container_id,
-                        ident.endpoint,
-                        profile.directory,
-                        ident.version,
-                        target_session,
-                        0,
-                        attempt.admission,
-                    )
-                    route = studio_send._preflight(
-                        get, send_scope, live_attached=is_attached
-                    )
-                else:
-                    with self._native_turn_reader(
-                        turn,
-                        proof.cookie,
-                        workers,
-                        use,
-                        deadline,
-                        lambda _: current(),
-                        peer=peer,
-                    ) as reader:
-                        baseline = self._native_turn_baseline(turn, reader)
-                    route = target_detail + "/prompt"
+                send_scope = studio_send.SendScope(
+                    ident.workspace_id,
+                    ident.generation,
+                    ident.container_id,
+                    ident.endpoint,
+                    profile.directory,
+                    ident.version,
+                    target_session,
+                    0,
+                    attempt.admission,
+                )
+                route = studio_send._preflight(
+                    get, send_scope, live_attached=is_attached
+                )
                 with workspace_control.admission(
                     self._owner.owner.path,
                     timeout=min(2.0, studio_send._remaining(deadline)),
                 ):
                     checked()
-                    if turn is not None:
-                        self._recheck_native_enqueue(turn, get, baseline)
-                        checked()
-                    if (
-                        turn is not None
-                        and scope.owner.native_send_review is not turn.review
-                    ):
-                        native._refuse()
                     if (
                         live_panels_allowed
                         and target_has_revert
@@ -2280,23 +1690,16 @@ class OriginalPairTransport:
                         self._owner.commit_staged_revert(target_session)
                         checked()
                     reply = peer.query(route, body=body)
-                ack_id = studio_send._acknowledged(reply, target_session, attempt.text)
+                studio_send._acknowledged(reply, target_session, attempt.text)
                 result = "queued"
         except Exception:
             pass
         finally:
-            if turn is not None and peer is not None:
-                turn.dispatched = peer.post_attempted
             try:
                 retired = counted.process.retire() is True
             finally:
                 retired = workers.complete(use, activity, confirmed=retired)
         if retired is True and result is not None and current():
-            if turn is not None:
-                turn.ident = ack_id
-            elif attempt.text is None and self._native_send_review is not None:
-                status = self._native_turn_status(scope, attempt, deadline, evidence)
-                result = {**result, "turnStatus": status}
             return result
         if question_action or queue_kind == 18:
             return {
@@ -2452,32 +1855,19 @@ class OriginalPairTransport:
                 use=use,
                 reply_limit=native._MAX_HEAD + 4 + limit,
                 dispatched=dispatched,
-                admit_effect=dispatched is not None
-                and self._resident_lease is not None,
             )
 
         started = False
-        turn = None
-        raw = None
 
         def mark_dispatch():
             nonlocal started
             with state._lock:
-                if (
-                    gate.active is not attempt
-                    or gate.dispatched is not None
-                    or (
-                        turn is not None
-                        and scope.owner.native_send_review is not turn.review
-                    )
-                ):
+                if gate.active is not attempt or gate.dispatched is not None:
                     native._refuse()
                 gate.dispatched = attempt
             started = True
-            if turn is not None:
-                turn.dispatched = True
 
-        def send_prompt(before_dispatch=mark_dispatch):
+        def send_prompt():
             return exchange_one(
                 send.request(
                     site,
@@ -2487,67 +1877,39 @@ class OriginalPairTransport:
                     **_token_auth_option(self),
                 ),
                 send.MAX_REPLY,
-                before_dispatch,
+                mark_dispatch,
             )
 
         try:
-            self._check_send_lane(scope, attempt)
-            if self._native_send_review is not None:
-                model = {
-                    "id": self._native_send_review.model_id,
-                    "providerID": self._native_send_review.provider_id,
-                }
-                if not studio_send._default_model_ref(
-                    send.parse(prompt.raw).model, model, id_key="modelID"
-                ):
-                    native._refuse()
-                workers = coordinator._workers
-                turn = self._begin_native_turn(scope, attempt, workers, use)
-                with self._native_turn_reader(
-                    turn, cookie, workers, use, deadline, checked
-                ) as reader:
-                    baseline = self._native_turn_baseline(turn, reader, prompt=prompt)
-
-                    def verify_and_dispatch():
-                        self._recheck_native_enqueue(turn, reader[1], baseline)
-                        if not checked(deadline):
-                            native._refuse()
-                        mark_dispatch()
-
-                    # The existing counted reader stays live through the
-                    # final comparison, under the stock POST admission.
-                    raw = send_prompt(verify_and_dispatch)
-            else:
-                _identity(
-                    exchange_one(
-                        _wire(
-                            site,
-                            "GET",
-                            "/api/info",
-                            **_upstream_cred(self, cookie),
-                        ),
-                        native._MAX_BODY,
-                    ),
-                    scope,
-                )
-                profile = attempt.profile
-                limit = profile.reads[profile.detail].max_body
-                detail = exchange_one(
+            self._check_send_lane(scope)
+            _identity(
+                exchange_one(
                     _wire(
                         site,
                         "GET",
-                        profile.detail.decode("ascii"),
+                        "/api/info",
                         **_upstream_cred(self, cookie),
                     ),
-                    limit,
-                )
-                _checked_stock_reply(detail, site, html=False, session_limit=limit)
-                session_view.check_detail(detail, profile, attempt.project)
-                _, _, body = native._reply(detail, max_body=limit)
-                send.check_target(native.named_native_json(body)["data"], prompt)
+                    native._MAX_BODY,
+                ),
+                scope,
+            )
             profile = attempt.profile
-            if raw is None:
-                raw = send_prompt()
+            limit = profile.reads[profile.detail].max_body
+            detail = exchange_one(
+                _wire(
+                    site,
+                    "GET",
+                    profile.detail.decode("ascii"),
+                    **_upstream_cred(self, cookie),
+                ),
+                limit,
+            )
+            _checked_stock_reply(detail, site, html=False, session_limit=limit)
+            session_view.check_detail(detail, profile, attempt.project)
+            _, _, body = native._reply(detail, max_body=limit)
+            send.check_target(native.named_native_json(body)["data"], prompt)
+            raw = send_prompt()
             _checked_stock_reply(raw, site, html=False, session_limit=send.MAX_REPLY)
             send.check_ack(raw, profile.session, prompt)
             if any(
@@ -2555,10 +1917,6 @@ class OriginalPairTransport:
                 for value in _hidden_credentials(self, cookie)
             ):
                 native._refuse()
-            if turn is not None:
-                # The parsed ACK checked this exact echoed ID; the turn still
-                # needs a new enqueue and delivery above the native baseline.
-                turn.ident = prompt.ident
             return possession._StockReply(attempt, raw)
         except Exception:
             # Only a checked acknowledgement and exact worker retirement can
@@ -2570,100 +1928,6 @@ class OriginalPairTransport:
             return possession._StockReply(
                 attempt, send.UNCONFIRMED if started else send.REFUSED
             )
-
-    def _stock_model_noop(
-        self, scope, attempt, cookie, workers, use, deadline, current
-    ):
-        state = self._state
-        review = self._native_send_review
-        profile = attempt.profile
-        choice = attempt.choice
-        if (
-            review is None
-            or scope is not self._resident_lease
-            or scope.owner.native_send_review is not review
-            or review.root != profile.session
-            or profile is not self._selected
-            or attempt.project != self._selected_project
-            or attempt.kind != "model"
-            or attempt.path != composer.target(profile, "model", mutation=True)
-            or type(choice) is not composer.Choice
-            or choice.kind != "model"
-        ):
-            native._refuse()
-        model = {"id": review.model_id, "providerID": review.provider_id}
-        parsed = composer.choice(choice.raw, "model")
-        if (
-            parsed.value.keys() != {"id", "providerID"}
-            or parsed.value != choice.value
-            or not studio_send._default_model_ref(parsed.value, model)
-        ):
-            native._refuse()
-
-        with state._lock:
-            chat = state._chat
-        if type(chat) is not possession._ChatAdmission:
-            native._refuse()
-
-        def exact(limit):
-            if not current(limit):
-                return False
-            with state._lock:
-                gate = state._send_gate
-                return (
-                    state._live()
-                    and state._return_current(attempt)
-                    and getattr(state, "_chat_requires_read_grant", False) is True
-                    and state._chat is chat
-                    and chat.document.response is attempt.response
-                    and chat.document.pairing is attempt.pairing
-                    and chat.proof.profile is profile
-                    and chat.proof.project == attempt.project
-                    and hmac.compare_digest(cookie, chat.proof.cookie)
-                    and state._chat_reads_current()
-                    and gate is not None
-                    and gate.active is None
-                    and gate.dispatched is None
-                    and not gate.unconfirmed
-                    and not state._chat_send_blocked
-                    and not state._chat_write_active()
-                    and not state._composer_gate.uncertain
-                    and self._native_turn is None
-                    and scope.owner.native_send_review is review
-                )
-
-        if not exact(deadline):
-            native._refuse()
-        target = _NativeSendTarget(scope, profile, attempt.project, review)
-        with self._native_turn_reader(
-            target, cookie, workers, use, deadline, exact
-        ) as (_, get, _):
-            location = {
-                "directory": profile.directory,
-                "project": {
-                    "id": attempt.project,
-                    "directory": profile.directory,
-                    "canonical": profile.directory,
-                },
-            }
-            if get("/api/location") != location:
-                native._refuse()
-            before = self._native_turn_target(target, get, catalog=True)
-            self._native_turn_quiet(target, get)
-            times = before["time"]
-            if "busy" in times and (
-                not conversation._timestamp(times["busy"])
-                or not conversation._timestamp(times.get("idle"))
-                or times["busy"] > times["idle"]
-            ):
-                native._refuse()
-            if self._native_turn_target(target, get) != before:
-                native._refuse()
-        if not exact(deadline):
-            native._refuse()
-        # Native returns 204 without publishing a model event for this same
-        # provider/ID/default. This acknowledgement never sends its setter.
-        return _STOCK_MODEL_NOOP
 
     def _composer_stock(self, attempt, cookie, *, deadline, current):
         state = self._state
@@ -2706,26 +1970,12 @@ class OriginalPairTransport:
                 gate.used[kind] = uses + 1
             else:
                 if gate.uncertain:
-                    return possession._StockReply(
-                        attempt,
-                        composer.REFUSED
-                        if self._native_send_review is not None
-                        else composer.UNCONFIRMED,
-                    )
+                    return possession._StockReply(attempt, composer.UNCONFIRMED)
                 if gate.writes >= composer.CHOICE_USES or (
                     state._send_gate is not None and state._send_gate.unconfirmed
                 ):
                     return possession._StockReply(attempt, composer.REFUSED)
                 gate.writes += 1
-
-        if choice is not None and self._native_send_review is not None:
-            try:
-                raw = self._stock_model_noop(
-                    scope, attempt, cookie, coordinator._workers, use, deadline, checked
-                )
-            except Exception:
-                raw = composer.REFUSED
-            return possession._StockReply(attempt, raw)
 
         def exchange_one(wire, limit, dispatched=None):
             return self._exchange(
@@ -2738,8 +1988,6 @@ class OriginalPairTransport:
                 use=use,
                 reply_limit=native._MAX_HEAD + 4 + limit,
                 dispatched=dispatched,
-                admit_effect=dispatched is not None
-                and self._resident_lease is not None,
             )
 
         def get(path, limit=native._MAX_BODY):
@@ -2935,7 +2183,6 @@ class OriginalPairTransport:
         use=None,
         reply_limit=_REPLY_LIMIT,
         dispatched=None,
-        admit_effect=False,
     ):
         counted = _Counted()
         if workers is None:
@@ -2968,19 +2215,7 @@ class OriginalPairTransport:
                 if not peer.send(request):
                     native._refuse()
 
-            if admit_effect:
-                if scope is not self._resident_lease or scope is None:
-                    native._refuse()
-                with workspace_control.admission(
-                    self._owner.owner.path, timeout=min(2.0, left())
-                ):
-                    send()
-                    while peer._queued_data is not None:
-                        if peer.ended:
-                            native._refuse()
-                        peer.advance(milliseconds=min(25, int(left() * 1000)))
-            else:
-                send()
+            send()
             reply = bytearray()
             while True:
                 left()

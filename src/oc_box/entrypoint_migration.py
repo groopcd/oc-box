@@ -1,6 +1,5 @@
 """Replace a stopped legacy container without replacing or initializing its home."""
 
-from datetime import datetime
 import hashlib
 import json
 import os
@@ -37,10 +36,6 @@ _MANAGED = "io.oc-box.managed"
 _GRACEFUL = "studio-graceful-init"
 _HEX = re.compile(r"[0-9a-f]{64}")
 _NONCE = re.compile(r"[0-9a-f]{32}")
-_GENERATION = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-    r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})"
-)
 _OPTIONS = (
     "NetworkMode",
     "UsernsMode",
@@ -141,18 +136,6 @@ def _stopped(info, statuses):
         and state["Pid"] == 0
         and state.get("ConmonPid", 0) == 0
     )
-
-
-def _generation(value):
-    _require(type(value) is str and _GENERATION.fullmatch(value) is not None)
-    normalized = re.sub(
-        r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value, count=1
-    )
-    instant = datetime.fromisoformat(
-        normalized.removesuffix("Z") + ("+00:00" if normalized.endswith("Z") else "")
-    )
-    _require(instant.year > 1 and instant.tzinfo is not None)
-    return instant
 
 
 def _stamp(value):

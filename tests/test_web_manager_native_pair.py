@@ -1,9 +1,9 @@
 """Original owner and OGD v3 over synthetic TCP and real local worker pipes."""
 
 import base64
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from contextvars import Context
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from hashlib import sha256
 import hmac
 import json
@@ -12,11 +12,11 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-from threading import Event, Lock, Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from time import monotonic
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import quote_plus
 
 from oc_box import web_guest_duplex_exec as duplex
@@ -29,9 +29,7 @@ from oc_box import web_manager_operations as operations
 from oc_box import web_manager_possession as possession
 from oc_box import web_manager_reads as reads
 from oc_box import web_manager_reservations as ports
-from oc_box import web_manager_stock_composer as composer
 from oc_box import web_manager_stock_send as stock_send
-from oc_box import web_manager_stock_session as stock_session
 from oc_box import web_native_pair as native
 from oc_box import workspace_control
 from oc_box import workspace_preferences as preferences
@@ -68,15 +66,6 @@ _EVENT_REPLY = (
         for part in (_CONNECTED[:17], _CONNECTED[17:])
     )
 )
-
-
-# The send review lane has no producer since the resident path was removed; these
-# stand-ins keep its remaining checks covered.
-@dataclass(frozen=True)
-class NativeSendReview:
-    root: str
-    provider_id: str
-    model_id: str
 
 
 class NativeCacheHeaderTests(unittest.TestCase):
@@ -195,67 +184,14 @@ class NativeCacheHeaderTests(unittest.TestCase):
                 native_events._check_head(response, origin)
 
 
-class ReviewedNativeTurnStatusTests(unittest.TestCase):
-    def test_reserved_turn_clears_previous_status_even_if_it_never_dispatches(self):
-        transport = object.__new__(pair_transport.OriginalPairTransport)
-        transport._native_send_review = object()
-        transport._native_turn = None
-        transport._native_turn_verified = True
-        proof = SimpleNamespace(profile=object(), project="project")
-        transport._selected, transport._selected_project = proof.profile, proof.project
-        use = object()
-        scope = transport._resident_lease = SimpleNamespace(
-            owner=SimpleNamespace(native_send_review=transport._native_send_review)
-        )
-        attempt = possession._ChatAttempt(
-            SimpleNamespace(proof=proof), object(), "Synthetic prompt"
-        )
-        transport._state = SimpleNamespace(
-            _lock=Lock(),
-            _chat_send_blocked=False,
-            _send_gate=stock_send.Gate(),
-            _live=lambda: True,
-            _chat_reads_current=lambda: True,
-            _chat=attempt.admission,
-            _chat_active=attempt,
-        )
-        workers = Mock()
-        workers.on_retirement.side_effect = [False, True]
-
-        def status():
-            return transport._native_turn_status(scope, attempt, monotonic() + 1, None)
-
-        with self.assertRaises(native.NativePairError):
-            transport._begin_native_turn(scope, attempt, workers, use)
-        self.assertEqual(status(), "verified")
-
-        transport._begin_native_turn(scope, attempt, workers, use)
-        self.assertEqual(status(), "pending")
-        retired_use, retire = workers.on_retirement.call_args.args
-        self.assertIs(retired_use, use)
-        self.assertTrue(retire(True))
-        self.assertEqual(status(), "none")
-
+class AttachedTranscriptReadTests(unittest.TestCase):
     def test_chat_borrows_one_json_peer_and_publishes_only_after_exact_retirement(self):
-        cases = {
-            "confirmed": "verified",
-            "relay-not-retired": None,
-            "count-not-retired": None,
-            "read-grant-revoked": "unconfirmed",
-            "native-review-lost": "unconfirmed",
-            "different-ack": "unconfirmed",
-            "incomplete-turn": "pending",
-            "ambiguous-proof": "unconfirmed",
-        }
-        for case, expected in cases.items():
+        for case in ("confirmed", "relay-not-retired", "count-not-retired"):
             with self.subTest(case=case):
                 transport = object.__new__(pair_transport.OriginalPairTransport)
-                review = transport._native_send_review = object()
-                transport._native_turn_verified = False
-                owner = transport._owner = SimpleNamespace(native_send_review=review)
-                scope = transport._resident_lease = SimpleNamespace(
-                    owner=owner,
-                    identity=SimpleNamespace(endpoint="http://127.0.0.1:49876"),
+                owner = transport._owner = SimpleNamespace()
+                scope = transport._attached_scope = pair_transport._Scope(
+                    owner, SimpleNamespace(endpoint="http://127.0.0.1:49876")
                 )
                 profile = SimpleNamespace(
                     session="ses_reviewed",
@@ -272,26 +208,13 @@ class ReviewedNativeTurnStatusTests(unittest.TestCase):
                     profile,
                     proof.project,
                 )
-                turn = transport._native_turn = pair_transport._NativeTurn(
-                    scope,
-                    profile,
-                    proof.project,
-                    review,
-                    b"digest",
-                    "queue",
-                    ident="msg_ack",
-                    dispatched=True,
-                    retired=True,
-                )
                 manager, use, activity = object(), object(), object()
                 native_site = SimpleNamespace(
                     origin="https://127.0.0.1:49876", authority="127.0.0.1:49876"
                 )
                 transport._pair = SimpleNamespace(manager=manager, native=native_site)
                 transport._listening = SimpleNamespace(_scope=scope.identity)
-                transport._resident_ready = scope.identity
                 events = []
-                approved = [True]
                 workers = Mock()
                 workers.admit.return_value = activity
                 coordinator = SimpleNamespace(
@@ -303,54 +226,16 @@ class ReviewedNativeTurnStatusTests(unittest.TestCase):
                     _workers=workers,
                     _worker_current=lambda *_: True,
                 )
-                transport._state = SimpleNamespace(
-                    coordinator=coordinator,
-                    _lock=Lock(),
-                    _chat_send_blocked=False,
-                    _send_gate=stock_send.Gate(),
-                    _live=lambda: True,
-                    _chat=attempt.admission,
-                    _chat_active=attempt,
-                    _chat_reads_current=lambda: approved[0],
-                )
-                body = b'data: {"type":"log.synced","aggregateID":"ses_reviewed","seq":3}\n\n'
-                transport._exchange = Mock(
-                    return_value=(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
-                        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-                        + body
-                    )
-                )
-
-                def verify(candidate, get, log):
-                    self.assertIs(candidate, turn)
-                    get("/api/session/active")
-                    self.assertEqual(
-                        log(pair_transport.studio_send._LOG_PROBE), (3, [])
-                    )
-                    events.append("proof")
-                    if case == "ambiguous-proof":
-                        raise native.NativePairError()
-                    return case != "incomplete-turn"
+                transport._state = SimpleNamespace(coordinator=coordinator)
 
                 def retire():
-                    self.assertIs(transport._native_turn, turn)
-                    self.assertFalse(transport._native_turn_verified)
                     events.append("retire")
                     return case != "relay-not-retired"
 
                 def complete(worker, token, *, confirmed):
                     self.assertIs(worker, use)
                     self.assertIs(token, activity)
-                    self.assertIs(transport._native_turn, turn)
-                    self.assertFalse(transport._native_turn_verified)
                     events.append("complete")
-                    if case == "read-grant-revoked":
-                        approved[0] = False
-                    if case == "native-review-lost":
-                        owner.native_send_review = None
-                    if case == "different-ack":
-                        turn.ident = "msg_replaced"
                     return confirmed and case != "count-not-retired"
 
                 def transcript(get, *_, **__):
@@ -358,7 +243,6 @@ class ReviewedNativeTurnStatusTests(unittest.TestCase):
                     return {"messages": []}
 
                 workers.complete.side_effect = complete
-                transport._verify_native_turn = verify
                 process = SimpleNamespace(start=Mock(), retire=retire)
                 counted = SimpleNamespace(
                     process=process, cancelled=Event(), wake=Mock()
@@ -379,6 +263,9 @@ class ReviewedNativeTurnStatusTests(unittest.TestCase):
                         "_conversation",
                         side_effect=transcript,
                     ),
+                    patch.object(
+                        pair_transport.owners, "_is_attached", return_value=True
+                    ),
                 ):
                     result = transport._run_chat(
                         attempt, deadline=monotonic() + 3, current=lambda: True
@@ -388,187 +275,177 @@ class ReviewedNativeTurnStatusTests(unittest.TestCase):
                 create_peer.assert_called_once()
                 auth.assert_called_once_with(owner)
                 workers.admit.assert_called_once()
-                transport._exchange.assert_called_once()
-                log_call = transport._exchange.call_args
-                self.assertIs(log_call.args[0], scope)
-                self.assertIs(log_call.kwargs["workers"], workers)
-                self.assertIs(log_call.kwargs["use"], use)
-                self.assertIn(b"&follow=false HTTP/1.1\r\n", log_call.args[1])
-                self.assertIn(b"Connection: close\r\n", log_call.args[1])
                 self.assertEqual(
                     [call.args[0] for call in peer.query.call_args_list],
-                    ["/fixture/transcript", "/api/info", "/api/session/active"],
+                    ["/fixture/transcript"],
                 )
-                self.assertEqual(events, ["proof", "retire", "complete"])
+                self.assertEqual(events, ["retire", "complete"])
                 self.assertEqual(
-                    result,
-                    None
-                    if expected is None
-                    else {"messages": [], "turnStatus": expected},
-                )
-                self.assertIs(
-                    transport._native_turn, None if expected == "verified" else turn
+                    result, {"messages": []} if case == "confirmed" else None
                 )
 
 
-class ReviewedStockModelNoopTests(unittest.TestCase):
-    def test_only_the_current_reviewed_default_gets_a_read_backed_204(self):
-        project, directory = "project", "/work/project"
-        site = SimpleNamespace(origin="https://127.0.0.1:49876")
-        profile = stock_session.selected_session(site.origin, "ses_reviewed", directory)
-        review = SimpleNamespace(
-            root=profile.session, provider_id="approved", model_id="exact"
-        )
-        model = {"id": review.model_id, "providerID": review.provider_id}
-        root = {
-            "id": profile.session,
-            "projectID": project,
-            "location": {"directory": directory},
-            "time": {"created": 1, "updated": 2},
-            "model": {**model, "variant": "default"},
-        }
-        response, pairing, entry, worker = object(), object(), object(), object()
-        document = SimpleNamespace(response=response, pairing=pairing)
-        proof = SimpleNamespace(profile=profile, project=project, cookie=_COOKIE)
-        chat = possession._ChatAdmission(document, object(), proof, b"")
-        scope = SimpleNamespace(
-            owner=SimpleNamespace(native_send_review=review),
-            identity=SimpleNamespace(version=composer.VERSION),
-        )
+class AttachedChatSendTests(unittest.TestCase):
+    """The live send lane: one admitted POST, "queued" only when acknowledged."""
+
+    text = "hello from Studio"
+    detail = "/api/session/ses_reviewed"
+
+    def send(
+        self,
+        *,
+        revert=False,
+        panels=False,
+        delivery="queue",
+        current=True,
+        archived=False,
+    ):
         transport = object.__new__(pair_transport.OriginalPairTransport)
-        transport._resident_lease = scope
-        transport._native_send_review = review
-        transport._selected, transport._selected_project = profile, project
-        transport._stock_cookie_digest = sha256(_COOKIE.encode("ascii")).digest()
-        transport._listening = SimpleNamespace(_scope=scope)
-        transport._relay_scope = Mock(return_value=scope)
-        transport._paired_for = Mock(return_value=pairing)
-        transport._exchange = Mock(
-            side_effect=AssertionError("unexpected outbound setter")
+        commit = Mock()
+        owner = transport._owner = SimpleNamespace(
+            owner=SimpleNamespace(path=Path("/synthetic/workspace.json")),
+            commit_staged_revert=commit,
         )
-        coordinator = SimpleNamespace(
-            _workers=object(), _worker_current=lambda *_: True
+        scope = transport._attached_scope = pair_transport._Scope(
+            owner,
+            SimpleNamespace(
+                workspace_id="1" * 32,
+                generation="2" * 32,
+                container_id="3" * 64,
+                endpoint="http://127.0.0.1:49876",
+                version="2.6.7",
+            ),
         )
-        transport._native_worker = Mock(return_value=(coordinator, worker, site))
-        target = composer.target(profile, "model", mutation=True)
+        profile = SimpleNamespace(
+            session="ses_reviewed",
+            directory="/work/project",
+            detail=self.detail.encode("ascii"),
+        )
+        proof = SimpleNamespace(profile=profile, project="project", cookie=_COOKIE)
+        attempt = possession._ChatAttempt(
+            SimpleNamespace(proof=proof), object(), self.text
+        )
+        transport._selected, transport._selected_project = profile, proof.project
+        manager, use = object(), object()
+        transport._pair = SimpleNamespace(
+            manager=manager,
+            native=SimpleNamespace(
+                origin="https://127.0.0.1:49876", authority="127.0.0.1:49876"
+            ),
+        )
+        transport._listening = SimpleNamespace(_scope=scope.identity)
+        workers = Mock()
+        workers.complete.side_effect = lambda *_, confirmed: confirmed
+        transport._state = SimpleNamespace(
+            coordinator=SimpleNamespace(
+                _active=SimpleNamespace(
+                    registration=(manager, None, use),
+                    exchange=SimpleNamespace(identity=attempt.exchange),
+                ),
+                _manager=manager,
+                _workers=workers,
+                _worker_current=lambda *_: True,
+            ),
+            _auto_panels_enabled=panels,
+        )
+        posted = []
 
-        for case in (
-            "match",
-            "changed-choice",
-            "named-variant",
-            "alias",
-            "staged-revert",
-            "pending",
-            "native-pending",
-            "unsettled",
-            "uncertain",
-            "revoked",
-            "revoked-after-read",
-            "changed-root",
-        ):
-            with self.subTest(case=case):
-                reply_root = json.loads(json.dumps(root))
-                chosen = dict(model)
-                if case == "changed-choice":
-                    chosen["id"] = "other"
-                if case == "named-variant":
-                    chosen["variant"] = "high"
-                if case == "staged-revert":
-                    reply_root["revert"] = {"messageID": "msg_existing"}
-                if case == "unsettled":
-                    reply_root["time"].update(busy=2, idle=1)
-                picked = composer.choice(
-                    json.dumps({"model": chosen}).encode("ascii"), "model"
-                )
-                attempt = possession._StockComposerAttempt(
-                    response,
-                    pairing,
-                    object(),
-                    entry,
-                    target,
-                    profile,
-                    project,
-                    "model",
-                    picked,
-                )
-                approved = [case != "revoked"]
-                state = transport._state = SimpleNamespace(
-                    _lock=Lock(),
-                    _stock_entry=entry,
-                    _chat=chat,
-                    _chat_requires_read_grant=True,
-                    _live=lambda: True,
-                    _return_current=lambda candidate: candidate is attempt,
-                    _chat_reads_current=lambda: approved[0],
-                    _chat_write_active=lambda: False,
-                    _chat_send_blocked=False,
-                    _send_gate=stock_send.Gate(),
-                    _composer_gate=composer.Gate(),
-                )
-                state._composer_gate.choosing = attempt
-                state._send_gate.unconfirmed = case == "uncertain"
-                transport._native_turn = object() if case == "pending" else None
-                native_reads = {
-                    "/api/location": {
-                        "directory": directory,
-                        "project": {
-                            "directory": directory,
-                            "canonical": directory,
-                            "id": project,
-                        },
-                    },
-                    profile.detail.decode("ascii"): {"data": reply_root},
-                    composer.target(profile, "provider").decode("ascii"): {
-                        "location": {"directory": directory},
-                        "data": [
-                            {"id": review.provider_id, "activation": "enabled"},
-                        ],
-                    },
-                    composer.target(profile, "model").decode("ascii"): {
-                        "location": {"directory": directory},
-                        "data": [
-                            {
-                                **model,
-                                "modelID": "aliased"
-                                if case == "alias"
-                                else review.model_id,
-                                "enabled": True,
-                                "status": "active",
-                            }
-                        ],
-                    },
-                    "/api/session/active": {"data": {}},
-                    profile.detail.decode("ascii") + "/inbox": {
-                        "data": [{"id": "msg_pending"}]
-                        if case == "native-pending"
-                        else []
-                    },
+        def query(path, *, body=None, **_):
+            if body is None:
+                staged = {"revert": {"messageID": "msg_staged"}} if revert else {}
+                when = {"archived": 1} if archived else {}
+                return {"data": {"time": when, **staged}}
+            posted.append((path, body, list(commit.call_args_list)))
+            return {
+                "data": {
+                    "id": "msg_reply",
+                    "sessionID": profile.session,
+                    "time": {"created": 1},
+                    "type": "user",
+                    "payload": {"text": self.text},
+                    "delivery": delivery,
                 }
+            }
 
-                @contextmanager
-                def reader(_, cookie, workers, use, deadline, current):
-                    self.assertTrue(current(deadline))
+        def preflight(get, send_scope, *, live_attached):
+            self.assertTrue(live_attached)
+            self.assertEqual(send_scope.session_id, profile.session)
+            get(self.detail)
+            return self.detail + "/prompt"
 
-                    def get(path, limit=None):
-                        value = json.loads(json.dumps(native_reads[path]))
-                        if case == "changed-root" and path.endswith("/inbox"):
-                            reply_root["time"]["updated"] = 3
-                        return value
+        peer = Mock(post_attempted=False)
 
-                    yield None, get, None
-                    if case == "revoked-after-read":
-                        approved[0] = False
+        def recorded_query(path, **options):
+            if options.get("body") is not None:
+                peer.post_attempted = True
+            return query(path, **options)
 
-                with patch.object(transport, "_native_turn_reader", reader):
-                    result = transport._composer_stock(
-                        attempt, _COOKIE, deadline=monotonic() + 1, current=lambda: True
-                    )
-                self.assertIs(result.attempt, attempt)
-                if case == "match":
-                    composer.check_ack(result.raw, site)
-                else:
-                    self.assertEqual(result.raw, composer.REFUSED)
-                transport._exchange.assert_not_called()
+        peer.query.side_effect = recorded_query
+        counted = SimpleNamespace(
+            process=SimpleNamespace(start=Mock(), retire=lambda: True),
+            cancelled=Event(),
+            wake=Mock(),
+        )
+        admission = MagicMock()
+        with (
+            patch.object(pair_transport, "_Counted", return_value=counted),
+            patch.object(pair_transport, "ChatPeer", return_value=peer),
+            patch.object(pair_transport, "_auth", return_value=(_PASSWORD, _BASIC)),
+            patch.object(pair_transport.owners, "_is_attached", return_value=True),
+            patch.object(pair_transport.studio_send, "_preflight", preflight),
+            patch.object(
+                pair_transport.workspace_control, "admission", return_value=admission
+            ) as admit,
+        ):
+            result = transport._run_chat(
+                attempt, deadline=monotonic() + 3, current=lambda: current
+            )
+        return result, posted, commit, admit, admission
+
+    def test_an_acknowledged_message_is_posted_once_under_admission(self):
+        result, posted, commit, admit, admission = self.send()
+        self.assertEqual(result, "queued")
+        self.assertEqual(
+            [(path, body) for path, body, _ in posted],
+            [
+                (
+                    self.detail + "/prompt",
+                    pair_transport.studio_send._native_body(self.text),
+                )
+            ],
+        )
+        admit.assert_called_once()
+        self.assertEqual(admit.call_args.args[0], Path("/synthetic/workspace.json"))
+        admission.__enter__.assert_called_once()
+        commit.assert_not_called()
+
+    def test_an_unmatched_reply_after_the_post_is_unconfirmed(self):
+        result, posted, *_ = self.send(delivery="steer")
+        self.assertEqual(result, "unconfirmed")
+        self.assertEqual(len(posted), 1)
+
+    def test_a_stale_request_posts_nothing(self):
+        result, posted, commit, *_ = self.send(current=False, revert=True, panels=True)
+        self.assertEqual(result, "refused")
+        self.assertEqual(posted, [])
+        commit.assert_not_called()
+
+    def test_an_archived_session_takes_no_message(self):
+        result, posted, *_ = self.send(archived=True)
+        self.assertEqual(result, "refused")
+        self.assertEqual(posted, [])
+
+    def test_a_staged_revert_is_committed_before_the_post_only_with_panels(self):
+        for panels, revert, expected in (
+            (True, True, 1),
+            (True, False, 0),
+            (False, True, 0),
+        ):
+            with self.subTest(panels=panels, revert=revert):
+                result, posted, commit, *_ = self.send(panels=panels, revert=revert)
+                self.assertEqual(result, "queued")
+                self.assertEqual(commit.call_count, expected)
+                self.assertEqual(len(posted[0][2]), expected)
 
 
 def json_reply(value):
@@ -577,301 +454,6 @@ def json_reply(value):
         f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
     ).encode() + body
-
-
-class ReviewedWorkspaceEnqueueTests(unittest.TestCase):
-    def test_native_mint_evidence_is_specific_to_original_review_and_retirement(self):
-        transport = object.__new__(pair_transport.OriginalPairTransport)
-        review = NativeSendReview("ses_reviewed", "approved", "reviewed")
-        transport._native_send_review = review
-        transport._native_send_ready = None
-        transport._mint_count = transport._send_observer = None
-        owner = SimpleNamespace(native_send_review=review)
-        transport._resident_lease = SimpleNamespace(owner=owner)
-        self.assertFalse(transport.reviewed_send_ready())
-        transport._native_send_ready = review
-        self.assertTrue(transport.reviewed_send_ready())
-        transport._send_observer = object()
-        self.assertTrue(transport.reviewed_send_ready())
-        self.assertFalse(transport.mint_retired)
-        transport._mint_count = object()
-        self.assertFalse(transport.reviewed_send_ready())
-        transport._mint_count = transport._send_observer = None
-        owner.native_send_review = NativeSendReview(
-            "ses_reviewed", "approved", "reviewed"
-        )
-        self.assertFalse(transport.reviewed_send_ready())
-
-    def test_provider_and_model_snapshots_require_the_exact_scoped_choice(self):
-        profile = stock_session.selected_session(
-            "http://127.0.0.1:49876", "ses_reviewed", "/work/project"
-        )
-        review = NativeSendReview(profile.session, "approved", "reviewed")
-        providers = [{"id": "approved", "activation": "enabled"}]
-        models = [
-            {
-                "id": "reviewed",
-                "providerID": "approved",
-                "modelID": "reviewed",
-                "status": "active",
-                "enabled": True,
-            }
-        ]
-        for case, provider_rows, model_rows, expected in (
-            ("stock", providers, models, True),
-            ("cold-provider", [], models, False),
-            ("cold-model", providers, [], False),
-            ("another-provider", providers + [{"id": "other"}], models, None),
-            ("alias", [{**providers[0], "canonical": "other"}], models, None),
-            ("another-model", providers, [{**models[0], "id": "other"}], None),
-            ("upstream-alias", providers, [{**models[0], "modelID": "other"}], None),
-            ("model-disabled", providers, [{**models[0], "enabled": False}], None),
-            ("duplicate-model", providers, models * 2, None),
-        ):
-            with self.subTest(case=case):
-
-                def get(path, limit):
-                    kind = "provider" if path.startswith("/api/provider?") else "model"
-                    self.assertEqual(
-                        path,
-                        pair_transport.composer.target(profile, kind).decode("ascii"),
-                    )
-                    self.assertEqual(limit, pair_transport.composer.LIMITS[kind])
-                    return {
-                        "location": {"directory": profile.directory},
-                        "data": provider_rows if kind == "provider" else model_rows,
-                    }
-
-                self.assertIs(
-                    pair_transport._reviewed_catalogs(get, profile, review), expected
-                )
-
-    def test_both_composers_recheck_under_admission_before_any_queue_write(self):
-        for workspace_only in (False, True):
-            for surface in ("Chat", "Original"):
-                for drift in (None, "providerID", "id", "active", "archived"):
-                    with self.subTest(
-                        workspace_only=workspace_only, surface=surface, drift=drift
-                    ):
-                        self.check_enqueue(workspace_only, surface, drift)
-
-    def check_enqueue(self, workspace_only, surface, drift):
-        site = SimpleNamespace(
-            origin="https://127.0.0.1:49876", authority="127.0.0.1:49876"
-        )
-        profile = stock_session.selected_session(
-            site.origin, "ses_reviewed", "/work/project"
-        )
-        cookie = native._cookie_name(site.authority) + "=" + _COOKIE
-        detail = profile.detail.decode("ascii")
-        review = NativeSendReview(profile.session, "approved", "reviewed")
-        root = {
-            "id": profile.session,
-            "projectID": "project",
-            "location": {"directory": profile.directory},
-            "time": {"created": 1, "updated": 1},
-            "model": {
-                "id": review.model_id,
-                "providerID": review.provider_id,
-                "variant": "default",
-            },
-        }
-        live_root = json.loads(json.dumps(root))
-        if drift in {"providerID", "id"}:
-            live_root["model"][drift] = "different"
-        elif drift == "archived":
-            live_root["time"]["archived"] = 2
-        ack_id = "msg_" + "1" * 26
-        text = f"synthetic {surface} draft"
-        payload = {"text": text}
-        ack = {
-            "data": {
-                "id": ack_id,
-                "sessionID": profile.session,
-                "type": "user",
-                "time": {"created": 2},
-                "payload": payload,
-                "delivery": "queue",
-            }
-        }
-        posted = []
-        reads = []
-        in_admission = False
-
-        @contextmanager
-        def admission(path, *, timeout):
-            nonlocal in_admission
-            self.assertEqual(path, Path("/synthetic/workspace"))
-            self.assertFalse(in_admission)
-            in_admission = True
-            try:
-                yield
-            finally:
-                in_admission = False
-
-        def query(path, *, body=None):
-            self.assertTrue(in_admission)
-            if body is not None:
-                self.assertEqual(path, detail + "/prompt")
-                self.assertEqual(
-                    json.loads(body),
-                    {"text": text, "delivery": "queue", "resume": True},
-                )
-                peer.post_attempted = True
-                posted.append(body)
-                return ack
-            reads.append(path)
-            return {
-                detail: {"data": live_root},
-                detail + "/inbox": {"data": []},
-                "/api/session/active": {
-                    "data": {profile.session: {"type": "running"}}
-                    if drift == "active"
-                    else {}
-                },
-            }[path]
-
-        transport = object.__new__(pair_transport.OriginalPairTransport)
-        owner = transport._owner = SimpleNamespace(
-            native_send_review=review,
-            owner=SimpleNamespace(path=Path("/synthetic/workspace")),
-        )
-        identity = SimpleNamespace(version="2.4.1")
-        transport._resident_lease = SimpleNamespace(owner=owner, identity=identity)
-        transport._resident_ready = identity
-        transport._listening = SimpleNamespace(_scope=identity)
-        transport._workspace_only = workspace_only
-        transport._native_send_review = review
-        transport._native_send_ready = review
-        transport._mint_count = None
-        transport._native_turn = None
-        transport._selected, transport._selected_project = profile, "project"
-        transport._stock_cookie_digest = sha256(cookie.encode("ascii")).digest()
-        manager, use, exchange = object(), object(), object()
-        response, pairing, entry = object(), object(), object()
-        transport._pair = SimpleNamespace(manager=manager, native=site)
-        transport._paired_for = Mock(return_value=pairing)
-        workers = Mock()
-        coordinator = SimpleNamespace(
-            _active=SimpleNamespace(
-                registration=(manager, None, use),
-                exchange=SimpleNamespace(identity=exchange),
-            ),
-            _manager=manager,
-            _workers=workers,
-            _worker_current=lambda *_: True,
-        )
-        transport._native_worker = Mock(return_value=(coordinator, use, site))
-        state = transport._state = SimpleNamespace(
-            coordinator=coordinator,
-            _lock=Lock(),
-            _live=lambda: True,
-            _chat_send_blocked=False,
-            _send_gate=stock_send.Gate(),
-            _composer_gate=None,
-            _stock_entry=entry,
-        )
-        state._chat_write_active = lambda: state._chat_active is not None
-        peer = Mock(post_attempted=False)
-        peer.query.side_effect = query
-        transport._native_turn_baseline = Mock(return_value=root)
-
-        @contextmanager
-        def reader(turn, *_args, **_kwargs):
-            self.assertIs(turn.review, review)
-            self.assertIs(turn.profile, profile)
-            yield None, query, None
-
-        transport._native_turn_reader = reader
-        if surface == "Chat":
-            proof = SimpleNamespace(profile=profile, project="project", cookie=cookie)
-            state._chat = SimpleNamespace(proof=proof)
-            attempt = state._chat_active = possession._ChatAttempt(
-                state._chat, exchange, text
-            )
-            with (
-                patch.object(pair_transport, "ChatPeer", return_value=peer),
-                patch.object(pair_transport, "_Counted") as counted,
-                patch.object(pair_transport.workspace_control, "admission", admission),
-            ):
-                counted.return_value.cancelled = Event()
-                workers.complete.return_value = True
-                result = transport._run_chat(
-                    attempt, deadline=monotonic() + 2, current=lambda: True
-                )
-            self.assertEqual(result, "queued" if drift is None else "refused")
-        else:
-            prompt = stock_send.parse(
-                json.dumps(
-                    {
-                        "id": ack_id,
-                        "text": text,
-                        "files": [],
-                        "agents": [],
-                        "skills": [],
-                        "delivery": "queue",
-                        "metadata": {
-                            "displayText": text,
-                            "comments": [],
-                            "attachments": [],
-                            "agent": "build",
-                            "model": {
-                                "providerID": review.provider_id,
-                                "modelID": review.model_id,
-                            },
-                        },
-                    }
-                ).encode()
-            )
-            payload["metadata"] = prompt.metadata()
-            attempt = state._send_gate.active = possession._StockSendAttempt(
-                response,
-                pairing,
-                exchange,
-                entry,
-                stock_send.target(profile),
-                profile,
-                "project",
-                prompt,
-            )
-            state._chat_active = None
-            state._return_current = lambda candidate: candidate is attempt
-
-            def forward(_scope, wire, *_args, dispatched, admit_effect, **_kwargs):
-                self.assertTrue(admit_effect)
-                with admission(owner.owner.path, timeout=1):
-                    dispatched()
-                    self.assertEqual(wire.partition(b"\r\n\r\n")[2], prompt.raw)
-                    posted.append(wire)
-                return json_reply(ack)
-
-            transport._exchange = Mock(side_effect=forward)
-            with patch.object(
-                pair_transport, "_auth", return_value=(_PASSWORD, _BASIC)
-            ):
-                result = transport._send_stock(
-                    attempt, cookie, deadline=monotonic() + 2, current=lambda: True
-                )
-                replay = transport._send_stock(
-                    attempt, cookie, deadline=monotonic() + 2, current=lambda: True
-                )
-            self.assertEqual(
-                result.raw, json_reply(ack) if drift is None else stock_send.REFUSED
-            )
-            self.assertEqual(replay.raw, stock_send.USED)
-        self.assertEqual(len(posted), int(drift is None))
-        expected_reads = ["/api/session/active"]
-        if drift != "active":
-            expected_reads.extend((detail + "/inbox", detail))
-        self.assertEqual(reads, expected_reads)
-        turn = transport._native_turn
-        self.assertIsNone(turn.retired)
-        self.assertEqual(turn.ident, ack_id if drift is None else None)
-        workers.on_retirement.assert_called_once()
-        retired_use, retire = workers.on_retirement.call_args.args
-        self.assertIs(retired_use, use)
-        self.assertTrue(retire(True))
-        self.assertIs(transport._native_turn, turn if drift is None else None)
 
 
 class FixtureBackend:

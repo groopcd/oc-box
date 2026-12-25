@@ -69,11 +69,6 @@ def seal(fd: int) -> None:
     _seal_fcntl(fd, _F_ADD_SEALS, _IMMUTABLE_SEALS)
 
 
-def seal_size(fd: int) -> None:
-    """Prevent resizing while still allowing writes within the existing size."""
-    _seal_fcntl(fd, _F_ADD_SEALS, _RESIZE_SEALS)
-
-
 def is_sealed(fd: int, *, exact: bool = False) -> bool:
     """Check all four required seals, optionally rejecting any extra seals."""
     seals = _seal_fcntl(fd, _F_GET_SEALS)
