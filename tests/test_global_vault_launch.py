@@ -569,19 +569,21 @@ class GlobalVaultLaunchTests(TestCase):
                 return subprocess.CompletedProcess([], 0, json.dumps([entry]), "")
             return subprocess.CompletedProcess([], 0, "", "")
 
+        new = {"kind": "portable", "strict_credentials": True}
         cases = [
-            # restored, saved mode, host logins copied
-            (True, "none", False),
-            (True, "selected", True),
-            (True, "env", True),
-            (False, "none", True),
+            # restore record, saved mode, host logins copied
+            (new, "none", False),
+            (new, "selected", True),
+            (new, "env", True),
+            ({"kind": "portable"}, "none", True),  # restored by an earlier release
+            (None, "none", True),
         ]
         for release in ("1.19.5", "2.2.6"):
-            for restored, mode, copied in cases:
-                with self.subTest(release=release, restored=restored, mode=mode):
+            for record, mode, copied in cases:
+                with self.subTest(release=release, record=record, mode=mode):
                     data.pop("restored_from", None)
-                    if restored:
-                        data["restored_from"] = {"kind": "portable"}
+                    if record:
+                        data["restored_from"] = record
                     data["opencode_version"] = release
                     data["credentials"] = {"mode": mode, "env": [], "vault": []}
                     box.atomic_json(path, data)
@@ -614,9 +616,8 @@ class GlobalVaultLaunchTests(TestCase):
                         # A withheld launch does not even read the host's logins.
                         self.assertEqual(exported, copied)
 
-    def test_a_restored_vault_policy_never_falls_back_to_the_environment(self):
+    def test_only_a_new_restore_keeps_its_vault_policy_from_env_fallback(self):
         _, data = self.existing()
-        data["restored_from"] = {"kind": "portable"}
         settings = Path(os.environ["XDG_CONFIG_HOME"]) / "oc-box/config.json"
         settings.parent.mkdir(parents=True, exist_ok=True)
         settings.write_text('{"pass_env":["MY_SETTING"]}')
@@ -629,30 +630,44 @@ class GlobalVaultLaunchTests(TestCase):
             ("2.2.6", False, False, False),
         )
         for release, no_vault, has_vault, delivered in cases:
-            with self.subTest(release=release, no_vault=no_vault, has_vault=has_vault):
-                if not has_vault:
-                    vault_file.unlink()
-                data["opencode_version"] = release
-                data["credentials"] = {"mode": "vault", "env": [], "vault": []}
-                with (
-                    patch.dict(os.environ, {"MY_SETTING": "synthetic-setting"}),
-                    patch.object(
-                        vault,
-                        "select_all",
-                        side_effect=lambda: {"BRAVE_API_KEY": self.value},
-                    ),
-                    credentials.unlocked(data, no_vault=no_vault),
+            if not has_vault:
+                vault_file.unlink()
+            # A restore by an earlier release records no mark and keeps env.
+            for marked in (True, False):
+                with self.subTest(
+                    release=release,
+                    no_vault=no_vault,
+                    has_vault=has_vault,
+                    marked=marked,
                 ):
-                    env = box.container_env(data)
-                    mode = credentials.effective_policy(data)["mode"]
-                self.assertEqual(mode, "vault" if delivered else "none")
-                self.assertNotIn("MY_SETTING", env)
-                self.assertEqual(
-                    env.get("BRAVE_API_KEY"), self.value if delivered else None
-                )
+                    data["restored_from"] = {"kind": "portable"}
+                    if marked:
+                        data["restored_from"]["strict_credentials"] = True
+                    data["opencode_version"] = release
+                    data["credentials"] = {"mode": "vault", "env": [], "vault": []}
+                    with (
+                        patch.dict(os.environ, {"MY_SETTING": "synthetic-setting"}),
+                        patch.object(
+                            vault,
+                            "select_all",
+                            side_effect=lambda: {"BRAVE_API_KEY": self.value},
+                        ),
+                        credentials.unlocked(data, no_vault=no_vault),
+                    ):
+                        env = box.container_env(data)
+                        mode = credentials.effective_policy(data)["mode"]
+                    fallback = "none" if marked else "env"
+                    self.assertEqual(mode, "vault" if delivered else fallback)
+                    self.assertEqual("MY_SETTING" in env, mode == "env")
+                    if delivered:
+                        self.assertEqual(env["BRAVE_API_KEY"], self.value)
+                    elif marked:
+                        self.assertNotIn("BRAVE_API_KEY", env)
         # The same holds outside a launch.
         data["opencode_version"] = "1.19.5"
-        self.assertEqual(credentials.effective_policy(data)["mode"], "none")
+        for marked, mode in ((True, "none"), (False, "env")):
+            data["restored_from"] = {"strict_credentials": marked}
+            self.assertEqual(credentials.effective_policy(data)["mode"], mode)
 
     def test_dropping_overrides_removes_only_what_the_launcher_created(self):
         def stored(ident, label="oc-box auth override"):

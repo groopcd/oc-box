@@ -103,7 +103,8 @@ Default V2 global-vault mode supplies every current entry on a new owner and
 replaces automatic ambient token/API-key and `pass_env` forwarding when a vault
 is present, including legacy `OPENCODE_AUTH_CONTENT` overrides. Native saved/OAuth
 refresh/copy is independent: vault env entries do not replace structured OAuth
-records. A restored workspace gets no saved login while its mode is `none`. Explicit env policies and V2 without a vault retain their documented
+records. A workspace restored under the current rules gets no saved login while
+its mode is `none`. Explicit env policies and V2 without a vault retain their documented
 fallback behavior.
 
 Delivered credentials are readable by the agent/tools. Copied auth/config may

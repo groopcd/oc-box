@@ -2137,6 +2137,7 @@ def _restore_workspace(
                 "kind": manifest["kind"],
                 "devices": config["devices"],
                 "podman_args": config["podman_args"],
+                "strict_credentials": True,
             },
             "restore_incomplete": True,
             "restore_staging_project": str(project_stage),
