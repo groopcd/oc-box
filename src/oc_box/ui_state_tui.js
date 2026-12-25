@@ -109,14 +109,14 @@ export default Plugin.define({
 })
 
 // Why /factory cannot show its screens: fixed, each with what to do instead.
-const FACTORY_INSTEAD = "Use 'oc-box tui' or 'oc-box factory' on your computer."
-export const FACTORY_UNAVAILABLE = {
-  command: `This OpenCode version cannot offer /factory. ${FACTORY_INSTEAD}`,
-  client: `This OpenCode version cannot show Factory's screens. ${FACTORY_INSTEAD}`,
-  off: `Factory's screens are off in this window. ${FACTORY_INSTEAD}`,
-  old: "The running Factory is from an older release. Run 'oc-box stop' on your computer " +
-    "(changes waiting to be applied carry over), then start the workspace again.",
-  unreachable: `Factory cannot be reached from this window. ${FACTORY_INSTEAD}`,
+const FACTORY_INSTEAD = "\nUse 'oc-box tui' or 'oc-box factory' on your computer."
+const FACTORY_UNAVAILABLE = {
+  command: `This OpenCode version cannot offer /factory.${FACTORY_INSTEAD}`,
+  client: `This OpenCode version cannot show Factory's screens.${FACTORY_INSTEAD}`,
+  off: `Factory's screens are off in this window.${FACTORY_INSTEAD}`,
+  old: "The running Factory is from an older release.\nRun 'oc-box stop' on your computer, then start the " +
+    "workspace again. Changes waiting to be applied carry over.",
+  unreachable: `Factory cannot be reached from this window.${FACTORY_INSTEAD}`,
 }
 
 function setupFactoryCommand(context) {

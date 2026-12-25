@@ -118,6 +118,7 @@ PAUSE = 6  # seconds the window waits after a refusal, shortened for the smoke
 # What the host's confirmation asks, as it arrives at the terminal.
 READ = rb"\[Enter\] Read the results  \[q\] Stop: "
 MORE = rb"\[Enter\] More \(\d+ lines\)  \[q\] Stop: "
+CONTINUE = rb"\[Enter\] Continue: "  # before unread rows would scroll away
 FLAGS = rb"confirm you checked the flagged files: "
 FINDINGS = rb"apply despite the reviewers' objections: "
 CODE = rb"Type (APPLY [0-9a-f]{6}) to apply: "
@@ -255,9 +256,9 @@ class Screens:
                 self.term.capture(name)
 
         while True:
-            match = self.host(MORE, FLAGS, FINDINGS, CODE)
+            match = self.host(MORE, CONTINUE, FLAGS, FINDINGS, CODE)
             take("31-confirm-summary")
-            if match.re.pattern == MORE:
+            if match.re.pattern in (MORE, CONTINUE):
                 pages += 1
                 if b"Their changes follow." in self.term.raw[asked:]:
                     take("32-confirm-flagged-changes")
@@ -607,10 +608,17 @@ def full_run(it, reviewer):
             it.press(PASTE.format("Say hello\rtwice."), settle=1.5)
             it.check(
                 "a pasted newline sends nothing",
-                it.has("Submit") and it.has("twice.") and not it.has("Message sent."),
+                # Releases before 2.4 name the button in lower case.
+                "submit" in term.text().lower()
+                and it.has("twice.")
+                and not it.has("Message sent."),
             )
             it.press("enter", settle=1)
             it.wait("Message sent.")
+            sent = [
+                n["text"] for n in it.run(run_id)["notes"] if n["kind"] == "message"
+            ]
+            it.check("both pasted lines are sent", sent == ["Say hello\ntwice."], sent)
             it.press("z", settle=1)
             it.wait("Paused.")
             it.check("z pauses", it.run(run_id)["paused"])

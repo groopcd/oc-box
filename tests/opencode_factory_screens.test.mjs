@@ -614,13 +614,13 @@ async function factoryCommand(channel, stub, { without } = {}) {
 }
 
 const hooked = typeof nodeModule.registerHooks === "function"
-const INSTEAD = "Use 'oc-box tui' or 'oc-box factory' on your computer."
+const INSTEAD = "\nUse 'oc-box tui' or 'oc-box factory' on your computer."
 
 test("without a channel /factory says the screens are off", { skip: !hooked }, async () => {
   for (const channel of [undefined, "", "not-a-name", "../../x"]) {
     const stub = { open: async () => "" }
     const { toasts } = await factoryCommand(channel, stub)
-    assert.deepEqual(toasts, [`Factory's screens are off in this window. ${INSTEAD}`])
+    assert.deepEqual(toasts, [`Factory's screens are off in this window.${INSTEAD}`])
     assert.equal(stub.installed, undefined)
   }
 })
@@ -632,7 +632,7 @@ test("with a channel the screens open, or /factory says why not", { skip: !hooke
   assert.deepEqual([opened.toasts, opened.value], [[], undefined])
   assert.deepEqual(shown.installed, { name })
   for (const [stub, said] of [
-    [{ open: async () => "orch-unsupported" }, /older release\. Run 'oc-box stop'/],
+    [{ open: async () => "orch-unsupported" }, /older release\.\nRun 'oc-box stop'/],
     [{ open: async () => "channel" }, /cannot be reached from this window\./],
     [{ open: async () => { throw new Error("broken") } }, /cannot be reached from this window\./],
     [{ fail: "install" }, /This OpenCode version cannot show Factory's screens\./],
@@ -649,7 +649,7 @@ test("an OpenCode that cannot take the command says so once", { skip: !hooked },
   for (const without of ["keymap", "data"]) {
     const { toasts, command } = await factoryCommand(undefined, {}, { without })
     assert.equal(command, undefined)
-    assert.deepEqual(toasts, [`This OpenCode version cannot offer /factory. ${INSTEAD}`])
+    assert.deepEqual(toasts, [`This OpenCode version cannot offer /factory.${INSTEAD}`])
   }
 })
 
