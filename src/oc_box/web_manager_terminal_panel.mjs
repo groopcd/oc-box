@@ -627,7 +627,7 @@ export function createManagerTerminalPanel(mount, {
     }
     dock.append(screenMount, grip, preview);
     const intro = element(document, "p", "",
-      "This requests control of the host-selected existing session terminal. Approve on the host. " +
+      "This requests control of the host-selected existing session terminal. " +
       (singleLifetime ? "This workspace run permits one attachment, with no detach or reconnect. " : "") +
       "Do not enter passwords or other secrets here.");
     if (reattachMode) {
