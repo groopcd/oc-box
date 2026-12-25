@@ -914,11 +914,19 @@ class OwnerHookTests(unittest.TestCase):
             )
         return channel, output.getvalue()
 
-    def test_nothing_is_started_by_default(self):
+    def test_it_is_opened_by_default_and_not_when_turned_off(self):
         with patch.object(workspace_service, "history_worker_command") as command:
-            for environment in ({}, {factory_ui_channel.ENABLE: "0"}):
-                self.assertEqual(self.open(**environment), (None, ""))
+            self.assertEqual(
+                self.open(**{factory_ui_channel.ENABLE: "0"}), (None, "")
+            )
         command.assert_not_called()
+        with patch.object(
+            workspace_service,
+            "history_worker_command",
+            side_effect=box.BoxError("stop here"),
+        ) as command:
+            self.open()
+        command.assert_called_once()
 
     def test_a_relay_that_cannot_start_is_only_reported(self):
         with patch.object(

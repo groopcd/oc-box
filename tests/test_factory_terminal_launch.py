@@ -295,7 +295,7 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
         def factory_channel(*arguments):
             if outcome == "channel":
                 return channel
-            return open_channel(*arguments)  # off unless enabled
+            return open_channel(*arguments)  # turned off below
 
         def relay(command, **options):
             events.append("relay")
@@ -337,7 +337,7 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
                         "OPENAI_API_KEY": "synthetic-key",
                         "OC_BOX_FACTORY_TUI": "1",
                         "OC_BOX_FACTORY_UI": "8" * 32,
-                        "OC_BOX_FACTORY_CHANNEL": "",
+                        "OC_BOX_FACTORY_CHANNEL": "0",
                     },
                 ),
                 patch.object(box, "_factory_channel", side_effect=factory_channel),

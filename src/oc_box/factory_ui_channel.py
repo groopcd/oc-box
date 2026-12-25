@@ -5,8 +5,8 @@ way the history worker is started, and gives each of its lines to the
 ``factory_ui_gateway``. The host listens on nothing and hands the relay no
 credential. The channel lives as long as the window.
 
-Off unless ``OC_BOX_FACTORY_CHANNEL=1``: then ``/factory`` shows the screens of
-``factory_tui.tsx``.
+On in a window that offers ``/factory``, so that it shows the screens of
+``factory_tui.tsx``; ``OC_BOX_FACTORY_CHANNEL=0`` turns just the channel off.
 """
 
 import contextlib
@@ -131,4 +131,4 @@ def open_for_owner(box, path, data, owner, *, start, confirm_apply=None):
 
 
 def enabled():
-    return os.environ.get(ENABLE) == "1"
+    return os.environ.get(ENABLE) != "0"

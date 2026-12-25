@@ -7337,7 +7337,7 @@ def _inside_container():
 
 
 def _factory_channel(path, data, owner, menu):
-    """The channel for the Factory screens inside OpenCode: off unless enabled."""
+    """The channel for the Factory screens inside OpenCode, unless turned off."""
     try:
         if __package__:
             from . import factory_ui_channel
