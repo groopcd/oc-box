@@ -54,29 +54,16 @@ class UnixHTTP(http.client.HTTPConnection):
 
 
 class RouteTests(unittest.TestCase):
-    def test_oauth_and_other_sign_ins_are_refused_with_fixed_reasons(self):
-        def build(provider, credential):
-            return relay.ModelRoute.from_credential(
-                provider,
-                "fixture-model",
-                "openai-chat",
-                "https://api.example.invalid/v1",
-                credential,
-            )
-
-        self.assertEqual(build("openai", {"type": "api", "key": KEY}).key, KEY)
-        for provider, credential, code in (
-            ("openai", {"type": "oauth", "access": "a", "refresh": "r"}, "oauth"),
-            ("github-copilot", {"type": "api", "key": KEY}, "oauth"),
-            ("github-copilot-enterprise", {"type": "api", "key": KEY}, "oauth"),
-            ("openai", {"type": "wellknown", "key": KEY}, "credential"),
-            ("openai", {"type": "api"}, "credential"),
-            ("openai", {"type": "api", "key": "two words"}, "credential"),
+    def test_oauth_providers_and_invalid_keys_are_refused_with_fixed_reasons(self):
+        for provider, key, code in (
+            ("github-copilot", KEY, "oauth"),
+            ("github-copilot-enterprise", KEY, "oauth"),
             ("openai", None, "credential"),
+            ("openai", "two words", "credential"),
         ):
-            with self.subTest(provider=provider, credential=credential):
+            with self.subTest(provider=provider, key=key):
                 with self.assertRaises(relay.RouteError) as raised:
-                    build(provider, credential)
+                    route(provider=provider, key=key)
                 self.assertEqual(raised.exception.code, code)
                 self.assertNotIn(KEY, str(raised.exception))
 

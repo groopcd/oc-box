@@ -283,16 +283,6 @@ class ModelRoute:
                 send[name] = value
         return send
 
-    @classmethod
-    def from_credential(cls, provider, model, api, base_url, credential, **limits):
-        """Accept a native ``{"type": "api", "key": ...}`` record and nothing else."""
-        kind = credential.get("type") if isinstance(credential, dict) else None
-        if provider in OAUTH_PROVIDERS or kind == "oauth":
-            raise RouteError("oauth")
-        if kind != "api":
-            raise RouteError("credential")
-        return cls(provider, model, api, base_url, credential.get("key"), **limits)
-
 
 # ---- GitHub Copilot -----------------------------------------------------------
 def copilot_origin(url, enterprise=""):
