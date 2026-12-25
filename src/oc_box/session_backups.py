@@ -555,7 +555,9 @@ def _load(
 
     with (
         _parent(path) as (parent, name),
-        tempfile.TemporaryDirectory(prefix="oc-box-encrypted-sessions-") as temporary,
+        tempfile.TemporaryDirectory(
+            prefix="oc-box-encrypted-sessions-", dir=crypto.scratch_directory()
+        ) as temporary,
     ):
         directory = Path(temporary)
         try:
@@ -834,7 +836,8 @@ def backup(
         created = False
         try:
             with tempfile.TemporaryDirectory(
-                prefix="oc-box-encrypted-sessions-"
+                prefix="oc-box-encrypted-sessions-",
+                dir=_crypto_module().scratch_directory(),
             ) as temporary:
                 directory = Path(temporary)
                 _stage_tree(directory, payload, review, recipients, minimum)

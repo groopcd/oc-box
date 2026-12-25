@@ -3064,6 +3064,9 @@ oc-box backup-info /backup/demo.ocbox --identity ~/.config/backup-age-key.txt
 ```
 
 Inspection stages only encrypted envelope components while checking them.
+Opening any backup unpacks those components first, which needs about as much
+free space as the backup file. They go to `/var/tmp`, because the default
+temporary directory is often held in memory, or to `TMPDIR` if you set it.
 It authenticates the manifest and binds component ciphertext to it; restore
 also verifies every age data stream through its final authentication chunk.
 Wrong keys, corruption, missing/extra components, unsupported versions, or unsafe
@@ -3082,7 +3085,7 @@ image files and encrypted-component staging can use a suitable filesystem when
 directory), which is removed afterwards, also after an interruption:
 
 ```sh
-TMPDIR=/var/tmp oc-box restore /backup/demo.ocbox --project ~/devel/demo-restored \
+TMPDIR=/mnt/scratch oc-box restore /backup/demo.ocbox --project ~/devel/demo-restored \
   --identity ~/.config/backup-age-key.txt
 ```
 
