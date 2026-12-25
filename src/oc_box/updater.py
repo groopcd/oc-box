@@ -15,7 +15,7 @@ import tempfile
 from urllib.parse import unquote, urlparse
 
 if __package__:
-    from . import dependencies, install_ownership
+    from . import dependencies, host_environment, install_ownership
     from .installation import _lock_file, atomic_file
     from .version_info import get_version_info
     from .update_channels import (
@@ -30,6 +30,7 @@ if __package__:
     )
 else:
     import dependencies
+    import host_environment
     import install_ownership
     from installation import _lock_file, atomic_file
     from version_info import get_version_info
@@ -951,7 +952,7 @@ def _github_upgrade(
             subprocess.run(
                 [
                     sys.executable,
-                    "-B",
+                    *host_environment.ISOLATED,
                     str(source / "install.py"),
                     *extra,
                     *internal,
@@ -1167,7 +1168,12 @@ def _start_updated(release, arguments, use_stamp):
         try:
             os.execve(
                 sys.executable,
-                [sys.executable, "-B", str(release / "oc_box.py"), *arguments],
+                [
+                    sys.executable,
+                    *host_environment.ISOLATED,
+                    str(release / "oc_box.py"),
+                    *arguments,
+                ],
                 env,
             )
         finally:

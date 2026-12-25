@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import shlex
 import shutil
 import subprocess
@@ -14,8 +15,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from oc_box import host_environment, host_file_open_policy as layout
-from oc_box import install_ownership as ownership, installation
+from oc_box import (
+    factory_orch_daemon,
+    host_environment,
+    host_file_open_policy as layout,
+)
+from oc_box import install, install_ownership as ownership, installation, updater
+from oc_box import version_info
 from oc_box import oc_box as box
 
 APP = Path(__file__).resolve().parents[1]
@@ -148,6 +154,10 @@ class PathRuleTests(Fixture):
             "git": self.project / ".venv/bin/git",
             "age": self.project / "age",
             "xdg-open": self.project / "xdg-open",
+            "xdg-settings": self.project / "xdg-settings",
+            "firefox": self.project / "firefox",
+            "getenforce": self.project / "getenforce",
+            "uv": self.project / "uv",
         }
         for name, target in cases.items():
             with self.subTest(tool=name):
@@ -283,6 +293,110 @@ class PathRuleTests(Fixture):
         self.assertFalse(
             [item for item in found if item and item.startswith(str(self.project))]
         )
+
+    def test_shared_folders_cannot_become_new_workspaces(self):
+        for folder in ("/tmp", "/var/tmp", "/opt", "/usr/local"):
+            with self.subTest(folder=folder):
+                self.assertTrue(
+                    host_environment.shared_folder(os.path.realpath(folder))
+                )
+                self.assertFalse(host_environment.shared_folder(f"{folder}/project"))
+        state = self.root / "state"
+        create = [
+            "create",
+            "--standalone",
+            "--project",
+            str(self.project),
+            "--distro",
+            "debian",
+            "--opencode-version",
+            "2.5.1",
+        ]
+        with (
+            patch.dict(os.environ, {"OC_BOX_CONTAINER": "1"}),
+            patch.object(box, "state_root", return_value=state),
+            patch.object(box, "check_backend"),
+            patch.object(host_environment, "_SHARED_FOLDERS", {str(self.project)}),
+            patch.object(box, "create_workspace") as created,
+        ):
+            with self.assertRaisesRegex(box.BoxError, "dedicated project directory"):
+                box.main(create)
+            created.assert_not_called()
+            # Workspaces that already exist go through the same validation.
+            self.assertEqual(box.validate_project(self.project), self.project)
+
+    def shell_path(self, path, show='"$PATH"', **extra):
+        """PATH after install.sh's own filter, run without the rest of it."""
+        script = (APP / "install.sh").read_text()
+        functions = re.findall(
+            r"^(?:add_project|into_project|safe_path)\(\) \{\n.*?^\}\n",
+            script,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertEqual(len(functions), 3)
+        result = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                "set -eu\n" + "".join(functions) + f"safe_path\nprintf %s {show}",
+            ],
+            cwd=self.home,
+            env={**self.environment(path), **extra},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_installer_filter_reads_a_literal_tilde_state_folder(self):
+        workspaces = self.home / "state/workspaces" / ("a" * 32)
+        workspaces.mkdir(parents=True)
+        (workspaces / "workspace.json").write_text(
+            json.dumps({"project": str(self.project)}, indent=2) + "\n"
+        )
+        path = f"{self.project}/.venv/bin:{self.tools}"
+        self.assertEqual(
+            self.shell_path(path, OC_BOX_STATE_HOME="~/state"), str(self.tools)
+        )
+
+    def test_installer_filter_uses_system_folders_when_it_cannot_read_a_project(self):
+        system = {
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+            "/run/current-system/sw/bin",
+        }
+        for name, content in (
+            ("non-ascii", json.dumps({"project": "/x/projét"}, indent=2)),
+            ("quoted", json.dumps({"project": '/x/a "b"'}, indent=2)),
+            ("compact", '{"project": "/x"}'),
+            ("not-a-file", None),
+        ):
+            with self.subTest(record=name):
+                state = self.root / name
+                record = state / "workspaces" / ("a" * 32) / "workspace.json"
+                record.parent.mkdir(parents=True)
+                if content is None:
+                    record.mkdir()
+                else:
+                    record.write_text(content + "\n")
+                kept = self.shell_path(
+                    f"{self.project}/.venv/bin:{self.tools}",
+                    OC_BOX_STATE_HOME=str(state),
+                )
+                self.assertLessEqual(set(kept.split(":")), system)
+                temporary = self.shell_path(
+                    "/usr/bin",
+                    '"${TMPDIR-none} ${TEMP-none} ${TMP-none}"',
+                    OC_BOX_STATE_HOME=str(state),
+                    TMPDIR=str(self.project),
+                    TEMP=str(self.project),
+                    TMP=str(self.project),
+                )
+                self.assertEqual(temporary, "none none none")
 
 
 class InstalledLauncherTests(Fixture):
@@ -421,19 +535,81 @@ class InstalledLauncherTests(Fixture):
     def test_earlier_wrapper_is_reported_with_the_command_that_replaces_it(self):
         release = self.install()
         self.assertEqual(self.run_on_terminal(), "")
+        version = f"lib/python{sys.version_info[0]}.{sys.version_info[1]}"
+        fake = self.project / "venv"
+        (fake / version / "site-packages").mkdir(parents=True)
+        (fake / "bin").mkdir()
+        (fake / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (fake / "bin/python3").symlink_to(os.path.realpath(sys.executable))
+        (fake / version / "site-packages/planted.pth").write_text(
+            f"import os; os.mknod({str(self.marker)!r})\n"
+        )
         # What an older launcher's rollback writes for this release.
         for options in ("-B ", ""):
             self.launcher.write_bytes(layout.legacy_launcher_bytes(release, options))
             warning = self.run_on_terminal()
             self.assertIn("looks python3 up on PATH", warning)
             command = shlex.split(warning.strip().split("Rewrite it with: ")[1])
-            self.assertTrue(os.path.isabs(command[0]), command)
+            self.assertEqual(command[:3], ["/usr/bin/env", "-u", "__PYVENV_LAUNCHER__"])
+            self.assertTrue(os.path.isabs(command[3]), command)
             self.assertEqual(
-                command[1:],
+                command[4:],
                 ["-E", "-s", "-B", str(release / "oc_box.py"), "upgrade", "--force"],
             )
+        # The same command with a harmless argument, in a poisoned shell.
+        repair = subprocess.run(
+            [*command[:-2], "--version"],
+            env=self.environment(
+                "/usr/bin:/bin", __PYVENV_LAUNCHER__=str(fake / "bin/python3")
+            ),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(repair.returncode, 0, repair.stderr)
+        self.assertFalse(self.marker.exists(), "planted project code ran")
         quiet = self.run_launcher("--version", cwd=self.home, path="/usr/bin:/bin")
         self.assertEqual(quiet.stderr, "")
+
+    def test_installer_tools_do_not_run_from_the_callers_folder(self):
+        shims = self.root / "shims"
+        shims.mkdir()
+        (self.project / ".tool-versions").write_text("git path:./planted\n")
+        ran = self.root / "shim-ran"
+        for name in ("git", "install-info"):
+            (shims / name).write_text(
+                "#!/bin/sh\n"
+                f": >> '{ran}'\n"
+                f"if [ -e .tool-versions ]; then : > '{self.marker}'; fi\n"
+                "exit 1\n"
+            )
+            (shims / name).chmod(0o755)
+        self.chdir(self.project)
+        which = {"install-info": str(shims / "install-info")}.get
+        with (
+            patch.dict(os.environ, {"PATH": f"{shims}:/usr/bin:/bin"}),
+            patch.object(
+                installation.shutil, "which", side_effect=lambda name, **_: which(name)
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            version_info.get_version_info(APP)
+            install._verified_bootstrap_checkout("1.0.0", "0" * 40)
+            self.assertTrue(ran.exists())
+            self.install()
+            installation.rollback_release(self.home, active_release=self.install())
+        self.assertFalse(self.marker.exists(), "a shim read the project's files")
+
+    def test_running_oc_box_again_keeps_the_wrappers_isolation(self):
+        release = self.install()
+        stamp = ownership.inspect_active_installation(self.home, release).use_lock
+        with patch.object(updater.os, "execve") as execve:
+            updater._start_updated(release, ["start"], stamp)
+        self.assertEqual(
+            execve.call_args.args[1][1:],
+            ["-E", "-s", "-B", str(release / "oc_box.py"), "start"],
+        )
+        self.assertEqual(factory_orch_daemon.command("a" * 32)[1:4], ["-E", "-s", "-B"])
 
     def test_missing_interpreter_falls_back_to_the_system_one_without_path(self):
         release = self.root / "release with 'quotes'"

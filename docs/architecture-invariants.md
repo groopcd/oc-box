@@ -1230,7 +1230,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `entrypoint()` or the installer looks anything up; `install.sh` has the shell
   equivalent, using only builtins and `readlink` by full path. Both follow one
   link at a time: a link inside a project counts even when it points outside.
-  Add any new fixed tool name to `_HOST_TOOLS`. A new release under an earlier
+  Add any new fixed tool name to `_HOST_TOOLS`. Run oc-box's own code again with
+  `host_environment.ISOLATED`, and refuse new workspaces with `shared_folder`. A new release under an earlier
   wrapper warns and never rewrites it, because the private vault/TUI packages
   belong to the installing interpreter. Verification accepts byte-exact wrappers
   only: the current template or an earlier one. Rollback reads `LAUNCHER_MARK` in the target release and

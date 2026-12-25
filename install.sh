@@ -3,8 +3,8 @@
 set -eu
 
 # A project folder is writable from inside its container. Before looking up any
-# program, drop PATH entries and TMPDIR that are relative or lead into one. Only
-# shell builtins, and readlink by its full path, may be used here.
+# program, drop PATH entries that are relative or lead into one. Only shell
+# builtins, and readlink by its full path, may be used here.
 
 # Remember a project folder, unless it is a system folder or holds home.
 add_project() {
@@ -73,21 +73,43 @@ safe_path() {
         fi
         folder=${folder%/*}
     done
-    # Registered projects, as oc-box writes them. A path that JSON escapes is not
-    # matched here and relies on its .oc-box-id marker.
+    # Registered projects, as oc-box writes them.
+    unread=false
     state=${OC_BOX_STATE_HOME-"${XDG_STATE_HOME-"$HOME/.local/state"}/oc-box"}
+    case $state in
+        '~') state=$HOME ;;
+        '~/'*) state=$HOME/${state#??} ;;
+        '~'*) unread=true ;;
+    esac
+    if [ -e "$state/workspaces" ] && [ ! -r "$state/workspaces" ]; then
+        unread=true
+    fi
     for record in "$state"/workspaces/*/workspace.json; do
-        [ -f "$record" ] && [ -r "$record" ] || continue
-        while IFS= read -r line || [ -n "$line" ]; do
-            case $line in
-                '  "project": "'*)
-                    line=${line#'  "project": "'}
-                    line=${line%,}
-                    add_project "${line%\"}"
-                    break ;;
-            esac
-        done < "$record"
+        [ -e "$record" ] || continue
+        found=false
+        if [ -f "$record" ] && [ -r "$record" ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+                case $line in
+                    '  "project": "'*)
+                        line=${line#'  "project": "'}
+                        line=${line%,}
+                        case $line in
+                            *\\*) ;; # JSON escapes, which are not decoded here
+                            *) add_project "${line%\"}"; found=true ;;
+                        esac
+                        break ;;
+                esac
+            done < "$record"
+        fi
+        [ "$found" = true ] || unread=true
     done
+    # With a project unknown, no folder of the user's can be trusted.
+    if [ "$unread" = true ]; then
+        PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin
+        if [ -t 2 ]; then
+            printf '%s\n' 'oc-box: cannot read every workspace registration; searching only system folders.' >&2
+        fi
+    fi
     kept=
     ignored=
     saved_ifs=$IFS
@@ -114,9 +136,8 @@ safe_path() {
     set +f
     PATH=${kept:-/usr/bin:/bin}
     export PATH
-    if [ -n "${TMPDIR-}" ] && into_project "$TMPDIR"; then
-        unset TMPDIR
-    fi
+    # An unknown or unmarked project could hold these; none of them is used.
+    unset TMPDIR TEMP TMP
     if [ -n "$ignored" ] && [ -t 2 ]; then
         printf 'oc-box: ignoring PATH folders that are relative or lead into a project:%s\n' "$ignored" >&2
     fi
@@ -124,6 +145,9 @@ safe_path() {
 
 main() {
     safe_path
+    # Version managers' shims pick a program from files in the working folder,
+    # which can be a project's. Nothing is run from there.
+    cd /
     channel=
     selected_channel=
     with_vault=true
@@ -188,13 +212,18 @@ main() {
     for tool in python3 git mktemp; do
         command -v "$tool" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$tool" >&2; exit 1; }
     done
+    base=/tmp
+    if [ -d "$home/.cache" ] && [ -w "$home/.cache" ] && ! into_project "$home/.cache"; then
+        base=$home/.cache
+    fi
+    work=$(mktemp -d "$base/oc-box-install.XXXXXXXX")
+    trap 'cd / && rm -rf -- "$work"' EXIT HUP INT TERM
+    cd "$work"
     env -i PATH="$PATH" HOME="$HOME" PYTHONNOUSERSITE=1 \
         python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "Python 3.10+ is required")'
-    work=$(mktemp -d "${TMPDIR:-/tmp}/oc-box-install.XXXXXXXX")
-    trap 'rm -rf -- "$work"' EXIT HUP INT TERM
     # There is no trusted downloaded helper yet. Keep discovery stdlib-only,
     # anonymous, bounded and consistent with the installer's channel grammar.
-    selection=$(env -i PATH="$PATH" HOME="$work" PYTHONNOUSERSITE=1 \
+    selection=$(env -i PATH="$PATH" HOME="$work" TMPDIR="$work" PYTHONNOUSERSITE=1 \
         python3 -I - "$channel" "${XDG_CONFIG_HOME-"$HOME/.config"}/oc-box/config.json" <<'PY'
 from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 import json
