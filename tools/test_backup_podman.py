@@ -15,6 +15,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
@@ -90,12 +91,13 @@ def run(root, image):
                 ),
             )
             destination = root / ("restored-" + kind)
-            backups.restore_backup(
-                box,
-                argparse.Namespace(
-                    project=destination, file=output, identity=[identity]
-                ),
-            )
+            with patch.object(backups, "_approve_credentials", return_value=False):
+                backups.restore_backup(
+                    box,
+                    argparse.Namespace(
+                        project=destination, file=output, identity=[identity]
+                    ),
+                )
             restored_path, restored = box.find_workspace(destination)
             assert restored_path is not None and restored is not None
             ids.append(restored["id"])
