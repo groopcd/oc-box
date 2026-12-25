@@ -1203,7 +1203,9 @@ class Orchestrator:
             for review in result["reviews"]:
                 agent = run.agents.get(review["agent_id"])
                 if agent is not None and review["decision"] in _REVIEW_WORDS:
-                    agent.latest = _REVIEW_WORDS[review["decision"]]
+                    # A review nobody wrote says why, where that is known.
+                    why = review["decision"] == "invalid" and review["notes"]
+                    agent.latest = why or _REVIEW_WORDS[review["decision"]]
             self._touch(run)
 
     def _output(self, run, name, text):
@@ -2701,6 +2703,8 @@ def _limit_text(agent, spent):
         # Cut before the words around it, so that they always fit a summary.
         name = protocol.clip(agent.name, protocol.NAME_BYTES, prose=True)
         who = f"The builder '{name or agent.id}'"
+    elif agent.role == "reviewer":
+        who = agent.name
     else:
         who = f"The {agent.name.lower()}"
     return f"{who} used up its {kind}."

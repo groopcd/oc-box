@@ -853,6 +853,44 @@ class RunTests(OrchestratorCase):
             self.failed_as(run_id), ("budget", "The resolver used up its tokens.")
         )
 
+    def test_a_reviewers_spent_budget_is_explained_where_apply_is_blocked(self):
+        stages = factory_orch.factory_orch_stages
+
+        def reviewing(ctx):
+            view = result()
+            for review in view["reviews"]:
+                review["decision"] = "pending"
+            stages._run_reviews(ctx, view, DIFF)
+            view["apply"] = {"allowed": False, "needs": [], "blockers": ["review"]}
+            ctx.publish(view, DIFF)
+            return protocol.Outcome("ready", None, HEAD)
+
+        patcher = patch.object(stages, "run_combine_and_verify", reviewing)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.engines.hold |= {"r1", "r2"}
+        run_id = self.building()
+        self.finish_builders(run_id)
+        self.fail_turn(run_id, "r1", "tokens")
+        self.fail_turn(run_id, "r2", "run-requests")
+        run = self.in_state(run_id, "ready")
+        words = ["Reviewer 1 used up its tokens.", "The run used up its requests."]
+        reviews = run["result"]["reviews"]
+        self.assertEqual([r["notes"] for r in reviews], words)
+        latest = {a["id"]: a["latest"] for a in run["agents"]}
+        self.assertEqual([latest["r1"], latest["r2"]], words)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        for text in words:
+            self.assertIn(f"    {text}", output.getvalue())
+        self.shut_down()
+        state = self.registration.parent / "factory" / protocol.STATE_FILE
+        self.assertEqual(
+            json.loads(state.read_text())["runs"][0]["reviews"],
+            [{"agent_id": a, "decision": "invalid"} for a in ("r1", "r2")],
+        )
+
     def test_a_model_refused_for_the_projects_config_is_named_at_start(self):
         def models(link, args):
             item = {"label": "M", "variants": [], "supported": False}
