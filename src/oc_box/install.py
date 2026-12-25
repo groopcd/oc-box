@@ -36,6 +36,8 @@ def _verified_bootstrap_checkout(version, commit):
     def git(*args):
         return subprocess.run(
             ["git", "-C", str(root), "-c", "core.fsmonitor=false", *args],
+            # A version manager's shim would pick git from the caller's folder.
+            cwd="/",
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,

@@ -16,7 +16,8 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import host_environment, host_file_open_policy as layout
-from oc_box import install_ownership as ownership, installation, updater
+from oc_box import install, install_ownership as ownership, installation, updater
+from oc_box import version_info
 from oc_box import oc_box as box
 
 APP = Path(__file__).resolve().parents[1]
@@ -320,7 +321,7 @@ class PathRuleTests(Fixture):
             # Workspaces that already exist go through the same validation.
             self.assertEqual(box.validate_project(self.project), self.project)
 
-    def shell_path(self, path, **extra):
+    def shell_path(self, path, show='"$PATH"', **extra):
         """PATH after install.sh's own filter, run without the rest of it."""
         script = (APP / "install.sh").read_text()
         functions = re.findall(
@@ -333,7 +334,7 @@ class PathRuleTests(Fixture):
             [
                 "/bin/sh",
                 "-c",
-                "set -eu\n" + "".join(functions) + 'safe_path\nprintf %s "$PATH"',
+                "set -eu\n" + "".join(functions) + f"safe_path\nprintf %s {show}",
             ],
             cwd=self.home,
             env={**self.environment(path), **extra},
@@ -383,6 +384,15 @@ class PathRuleTests(Fixture):
                     OC_BOX_STATE_HOME=str(state),
                 )
                 self.assertLessEqual(set(kept.split(":")), system)
+                temporary = self.shell_path(
+                    "/usr/bin",
+                    '"${TMPDIR-none} ${TEMP-none} ${TMP-none}"',
+                    OC_BOX_STATE_HOME=str(state),
+                    TMPDIR=str(self.project),
+                    TEMP=str(self.project),
+                    TMP=str(self.project),
+                )
+                self.assertEqual(temporary, "none none none")
 
 
 class InstalledLauncherTests(Fixture):
@@ -556,6 +566,35 @@ class InstalledLauncherTests(Fixture):
         self.assertFalse(self.marker.exists(), "planted project code ran")
         quiet = self.run_launcher("--version", cwd=self.home, path="/usr/bin:/bin")
         self.assertEqual(quiet.stderr, "")
+
+    def test_installer_tools_do_not_run_from_the_callers_folder(self):
+        shims = self.root / "shims"
+        shims.mkdir()
+        (self.project / ".tool-versions").write_text("git path:./planted\n")
+        ran = self.root / "shim-ran"
+        for name in ("git", "install-info"):
+            (shims / name).write_text(
+                "#!/bin/sh\n"
+                f": >> '{ran}'\n"
+                f"if [ -e .tool-versions ]; then : > '{self.marker}'; fi\n"
+                "exit 1\n"
+            )
+            (shims / name).chmod(0o755)
+        self.chdir(self.project)
+        which = {"install-info": str(shims / "install-info")}.get
+        with (
+            patch.dict(os.environ, {"PATH": f"{shims}:/usr/bin:/bin"}),
+            patch.object(
+                installation.shutil, "which", side_effect=lambda name, **_: which(name)
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            version_info.get_version_info(APP)
+            install._verified_bootstrap_checkout("1.0.0", "0" * 40)
+            self.assertTrue(ran.exists())
+            self.install()
+            installation.rollback_release(self.home, active_release=self.install())
+        self.assertFalse(self.marker.exists(), "a shim read the project's files")
 
     def test_running_oc_box_again_keeps_the_wrappers_isolation(self):
         release = self.install()

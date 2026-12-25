@@ -6081,12 +6081,14 @@ When standard error is a terminal, one line names the ignored folders.
 ‘PYTHONPYCACHEPREFIX’ and ‘__PYVENV_LAUNCHER__’ are not passed on to
 host programs.  - ‘TMPDIR’, ‘TEMP’ and ‘TMP’ are ignored when relative
 or inside a project, so temporary files go to the system's temporary
-folder instead.  - ‘install.sh’ applies these rules with the current
-folder's project and the registered ones.  If it cannot read a
-registration, such as a project path with non-ASCII characters, it
-searches only system folders.  - A new workspace cannot be ‘/tmp’,
-‘/var/tmp’, ‘/opt’ or another system folder itself; choose a folder
-inside one, or elsewhere.  Existing workspaces are unaffected.
+folder instead.  - ‘install.sh’ applies the ‘PATH’ rules with the
+current folder's project and the registered ones.  It never uses
+‘TMPDIR’, ‘TEMP’ or ‘TMP’, and works from a private folder under
+‘~/.cache’ or ‘/tmp’.  If it cannot read a registration, such as a
+project path with non-ASCII characters, it searches only system folders.
+- A new workspace cannot be ‘/tmp’, ‘/var/tmp’, ‘/opt’ or another system
+folder itself; choose a folder inside one, or elsewhere.  Existing
+workspaces are unaffected.
 
 These rules cannot protect the names your own shell looks up.  With a
 project folder first on ‘PATH’ (an activated in-project ‘.venv’,
@@ -6899,13 +6901,13 @@ Node: Sessions and recovery309630
 Node: Devices and host permissions316316
 Node: Resource reports318673
 Node: Configuration and environment321013
-Node: Files335410
-Node: Exit status346320
-Node: Examples347728
-Node: Troubleshooting349896
-Node: Installation and manuals362563
-Node: Authors and license373147
-Node: See also373754
+Node: Files335540
+Node: Exit status346450
+Node: Examples347858
+Node: Troubleshooting350026
+Node: Installation and manuals362693
+Node: Authors and license373277
+Node: See also373884
 
 End Tag Table
 
