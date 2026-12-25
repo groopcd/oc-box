@@ -490,7 +490,10 @@ class FlatRemovalTests(unittest.TestCase):
         self.assertTrue(race.exception.changed)
         self.assertIsNone(race.exception.retained)
         self.assertEqual(self.launcher.read_bytes(), b"user replacement")
-        self.assertEqual(saved.read_bytes(), layout.launcher_bytes(release))
+        self.assertEqual(
+            saved.read_bytes(),
+            layout.launcher_bytes(release, layout.recorded_interpreter()),
+        )
         self.assertTrue(release.is_dir())
         self.assertEqual(self.stages(), [])
 
@@ -514,7 +517,7 @@ class FlatRemovalTests(unittest.TestCase):
         self.assertEqual(self.stages(), [race.exception.retained])
         self.assertEqual(
             (race.exception.retained / "0-oc-box").read_bytes(),
-            layout.launcher_bytes(release),
+            layout.launcher_bytes(release, layout.recorded_interpreter()),
         )
         self.assertEqual(self.launcher.read_bytes(), b"concurrent replacement")
         self.assertTrue(release.is_dir())
@@ -545,7 +548,10 @@ class FlatRemovalTests(unittest.TestCase):
         self.assertIn("launcher was restored", str(stopped.exception))
         self.assertIn("inventory no longer verifies", str(stopped.exception))
         self.assertIn("Reinstall with the verified installer", str(stopped.exception))
-        self.assertEqual(self.launcher.read_bytes(), layout.launcher_bytes(release))
+        self.assertEqual(
+            self.launcher.read_bytes(),
+            layout.launcher_bytes(release, layout.recorded_interpreter()),
+        )
         self.assertEqual((release / ownership.INVENTORY).read_bytes(), original_receipt)
         with self.assertRaises(ownership.OwnershipError):
             self.review(release)
@@ -575,7 +581,10 @@ class FlatRemovalTests(unittest.TestCase):
             "Synchronization of the installation lock was not confirmed",
             str(stopped.exception),
         )
-        self.assertEqual(self.launcher.read_bytes(), layout.launcher_bytes(release))
+        self.assertEqual(
+            self.launcher.read_bytes(),
+            layout.launcher_bytes(release, layout.recorded_interpreter()),
+        )
         self.assertEqual(lock.stat().st_mode, before.st_mode)
         self.assertEqual(lock.stat().st_ino, before.st_ino)
         self.assertNotEqual(lock.stat().st_ctime_ns, before.st_ctime_ns)

@@ -160,7 +160,10 @@ class HostFileOpenPolicyTests(unittest.TestCase):
             "Ctrl-click host file opening is on for supported native TUIs", note
         )
         self.assertIn("--no-host-file-open", note)
-        self.assertEqual(self.binary.read_bytes(), policy.launcher_bytes(release))
+        self.assertEqual(
+            self.binary.read_bytes(),
+            policy.launcher_bytes(release, policy.recorded_interpreter()),
+        )
         self.assertEqual((self.target / "current").resolve(), release)
         self.assertEqual(
             (release / "host_file_open_policy.py").read_bytes(),
@@ -453,7 +456,10 @@ class HostFileOpenPolicyTests(unittest.TestCase):
 
         with patch.object(installation, "atomic_file", side_effect=legacy_arrives):
             release, note = self.install()
-        self.assertEqual(self.binary.read_bytes(), policy.launcher_bytes(release))
+        self.assertEqual(
+            self.binary.read_bytes(),
+            policy.launcher_bytes(release, policy.recorded_interpreter()),
+        )
         self.assertFalse(self.enabled(release))
         self.assertNotIn("--no-host-file-open", note)
 
@@ -486,7 +492,10 @@ class HostFileOpenPolicyTests(unittest.TestCase):
 
         with patch.object(policy.os, "link", side_effect=receipt_link_failed):
             release, note = self.install()
-        self.assertEqual(self.binary.read_bytes(), policy.launcher_bytes(release))
+        self.assertEqual(
+            self.binary.read_bytes(),
+            policy.launcher_bytes(release, policy.recorded_interpreter()),
+        )
         self.assertFalse(self.enabled(release))
         self.assertNotIn("--no-host-file-open", note)
         self.assertEqual(list(self.target.glob(policy.RECEIPT + "*")), [])

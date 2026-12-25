@@ -23,6 +23,7 @@ CORE_RUNTIME_FILES = (
     "agent_skill.py",
     "agent_skill.md",
     "dependencies.py",
+    "host_environment.py",
     "private_memory.py",
     "opencode_compat.py",
     "opencode_v2_io.py",
@@ -1206,6 +1207,20 @@ def rollback_release(home, *, active_release, check=False):
                             "The previous oc-box release changed before rollback; nothing was changed."
                         )
                     _stamp2, verified_build, present_links, assets = verified
+                    policy = "host_file_open_policy.py"
+                    if policy in present_links:
+                        loaded = _read_verified_file(
+                            cand_fd,
+                            policy,
+                            root_dev=target_dev,
+                            uid=uid,
+                            max_bytes=_MAX_ROLLBACK_ASSET_BYTES,
+                        )
+                        if loaded is None:
+                            raise ValueError(
+                                "The previous oc-box release changed before rollback; nothing was changed."
+                            )
+                        assets[policy] = loaded[1]
                     return chosen, verified_build, present_links, assets
                 finally:
                     os.close(cand_fd)
@@ -1240,13 +1255,23 @@ def rollback_release(home, *, active_release, check=False):
             chosen, chosen_build, present_links, assets = _select_and_verify(
                 read_assets=True
             )
+            # An older release refuses to update over a wrapper it does not know.
+            recorded = host_file_open_policy.LAUNCHER_MARK in assets.get(
+                "host_file_open_policy.py", b""
+            )
+            wrapper = (
+                host_file_open_policy.launcher_bytes(
+                    chosen, host_file_open_policy.recorded_interpreter()
+                )
+                if recorded
+                else host_file_open_policy.legacy_launcher_bytes(chosen)
+            )
             man = home / ".local/share/man/man1/oc-box.1"
             info = home / ".local/share/info/oc-box.info"
             completion = home / ".local/share/bash-completion/completions/oc-box"
             atomic_file(man, assets["docs/oc-box.1"])
             atomic_file(info, assets["docs/oc-box.info"])
             atomic_file(completion, assets["completions/oc-box"])
-            wrapper = host_file_open_policy.launcher_bytes(chosen)
             current = target / "current"
             _activate_link(
                 target / ".current-next",
@@ -1343,6 +1368,12 @@ def rollback_release(home, *, active_release, check=False):
                     )
                 except (OSError, subprocess.TimeoutExpired):
                     pass
+            if not recorded:
+                print(
+                    "Note: the restored release uses the earlier launcher, which "
+                    "looks python3 up on PATH. Until you upgrade, run oc-box only "
+                    "with no project folder on PATH."
+                )
             return chosen, chosen_build
     finally:
         os.close(target_fd)
@@ -1384,6 +1415,7 @@ def install(
         if not path.is_file() or path.is_symlink():
             raise ValueError(f"Missing or nonregular installation file: {path.name}")
     build = get_version_info(source)
+    interpreter = host_file_open_policy.recorded_interpreter()
     fresh = (
         host_file_open_policy.fresh_locations(home)
         if expected_active is None
@@ -1517,7 +1549,13 @@ def install(
             binary = home / host_file_open_policy.LAUNCHER
             # A running launcher keeps this exact immutable release path. It
             # never lazy-loads modules from a half-updated or newer directory.
-            wrapper = host_file_open_policy.launcher_bytes(release)
+            wrapper = host_file_open_policy.launcher_bytes(release, interpreter)
+            # An automatic update is checked afterwards by the release that
+            # started it, which only knows the wrapper it was installed with.
+            earlier_wrapper = (
+                expected_active is not None
+                and binary.read_bytes().startswith(b"#!/bin/sh\nexec python3 ")
+            )
             current = target / "current"
             # Read before activation; this includes what earlier releases linked.
             present = sorted(entry.name for entry in target.iterdir())
@@ -1584,6 +1622,12 @@ def install(
         finally:
             if not activated:
                 shutil.rmtree(release)
+        if earlier_wrapper:
+            print(
+                "Note: this release changes the installed launcher. The older version "
+                "that started the update may report that it could not verify it; the "
+                "new version starts on your next launch."
+            )
         utility = shutil.which("install-info") or shutil.which(
             "install-info", path="/usr/sbin:/sbin"
         )

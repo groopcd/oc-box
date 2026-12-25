@@ -412,11 +412,10 @@ def verify_active_launcher(home, release):
                     layout._entry(pinned, "build-info.json"), mode=0o644
                 )
         with layout._directory(home / layout.LAUNCHER.parent) as bin_fd:
-            wrapper = layout.launcher_bytes(release)
-            old = wrapper.replace(b"exec python3 -B ", b"exec python3 ", 1)
-            if bin_fd is None or not any(
-                layout._matches_file(bin_fd, layout.LAUNCHER.name, content, mode=0o755)
-                for content in (wrapper, old)
+            content = None if bin_fd is None else layout.read_launcher(bin_fd)
+            if content is None or not (
+                layout.launcher_matches(release, content)
+                or content == layout.legacy_launcher_bytes(release, "")
             ):
                 raise ValueError()
     except (OSError, ValueError):
@@ -749,11 +748,10 @@ def _snapshot(
             info = _inspect(parent, path.name, mount)
             add(parent, path, info, output=True)
             if relative == layout.LAUNCHER:
-                wrapper = layout.launcher_bytes(release)
-                if (
-                    _read_file(parent, path.name, mount, info, len(wrapper), mode=0o755)
-                    != wrapper
-                ):
+                wrapper = _read_file(
+                    parent, path.name, mount, info, layout.LAUNCHER_LIMIT, mode=0o755
+                )
+                if not layout.launcher_matches(release, wrapper):
                     raise OwnershipError(
                         "The launcher does not match the pinned release."
                     )
