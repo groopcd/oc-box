@@ -351,6 +351,77 @@ test("exact surface retirement redocks the same viewport and keeps the in-flight
   assert.deepEqual(f.calls.map(call => call.kind), ["resize", "send"]);
 });
 
+const text = value => new TextEncoder().encode(value);
+const sent = f => f.calls.map(call => new TextDecoder().decode(call.args[0]));
+const next = async f => { f.calls.at(-1).resolve(true); await new Promise(setImmediate); };
+
+test("keys typed during a delivery are all sent once, in order", async () => {
+  const f = fixture();
+  f.open();
+  const refused = [];
+  const results = [..."echo ok"].map(key =>
+    f.flow.input(f.dockLease, f.gesture(f.dock, "input"), text(key), issue => refused.push(issue)));
+  assert.deepEqual(sent(f), ["e"]);
+  await next(f);
+  assert.deepEqual(sent(f), ["e", "cho ok"]); // Waiting text shares one delivery.
+  assert.equal(f.flow.view().operation, "input");
+  await next(f);
+  assert.equal(f.flow.view().operation, null);
+  assert.deepEqual(await Promise.all(results), Array(7).fill(true));
+  assert.deepEqual(refused, []);
+  assert.equal(sent(f).join(""), "echo ok");
+});
+
+test("control keys that wait keep their own delivery", async () => {
+  const f = fixture();
+  f.open();
+  for (const key of ["a", "\x1b", "j", "k", "\r", "l"]) {
+    f.flow.input(f.dockLease, f.gesture(f.dock, "input"), text(key));
+  }
+  while (f.flow.view().operation !== null) await next(f);
+  assert.deepEqual(sent(f), ["a", "\x1b", "jk", "\r", "l"]);
+});
+
+test("waiting keys are dropped, never sent, after a failed delivery or a move", async () => {
+  const failed = fixture();
+  failed.open();
+  const first = failed.flow.input(failed.dockLease, failed.gesture(failed.dock, "input"), text("a"));
+  failed.flow.input(failed.dockLease, failed.gesture(failed.dock, "input"), text("b"));
+  failed.calls[0].resolve(false);
+  assert.equal(await first, false);
+  assert.deepEqual(sent(failed), ["a"]);
+  assert.equal(failed.flow.lease(), null);
+
+  const moved = fixture();
+  const { proof, lease } = moved.popout();
+  const delivering = moved.flow.input(lease, moved.gesture(proof, "input"), text("a"));
+  moved.flow.input(lease, moved.gesture(proof, "input"), text("b"));
+  assert.ok(moved.flow.returnToDock(lease, moved.gesture(proof, "return")));
+  await next(moved);
+  assert.equal(await delivering, true);
+  assert.deepEqual(sent(moved), ["a"]);
+  assert.equal(moved.flow.view().operation, null);
+});
+
+test("the waiting keys are bounded and a pending resize still refuses input", async () => {
+  const f = fixture();
+  f.open();
+  const refused = [];
+  const type = bytes => f.flow.input(
+    f.dockLease, f.gesture(f.dock, "input"), bytes, issue => refused.push(issue));
+  type(text("a"));
+  type(new Uint8Array(64 * 1024).fill(0x61));
+  assert.equal(type(text("b")), false);
+  assert.deepEqual(refused, ["busy"]);
+
+  const resizing = fixture();
+  resizing.open();
+  assert.ok(resizing.flow.resizeDock(resizing.dockLease, resizing.gesture(resizing.dock, "dock-resize"), 100, 30));
+  assert.equal(resizing.flow.input(
+    resizing.dockLease, resizing.gesture(resizing.dock, "input"), text("a")), false);
+  assert.deepEqual(resizing.calls.map(call => call.kind), ["resize"]);
+});
+
 test("return never replays input already submitted by the old surface", async () => {
   const f = fixture();
   const { proof, lease } = f.popout();
