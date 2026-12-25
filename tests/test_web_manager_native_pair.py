@@ -46,11 +46,18 @@ _PASSWORD = "a" * 42 + "A"  # Synthetic guest readiness record.
 _BASIC = "Basic " + base64.b64encode(("opencode:" + _PASSWORD).encode()).decode()
 _COOKIE = "r" * 10 + "." + "s" * 43
 _ENTRY = b'<!doctype html><html><script type="module" src="/fixture-module.js"></script></html>'
-_ENTRY_REPLY = (
-    b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-    + f"Content-Length: {len(_ENTRY)}\r\nConnection: close\r\n\r\n".encode("ascii")
-    + _ENTRY
-)
+
+
+def _entry_reply(body):
+    return (
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+        "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n"
+        f"Content-Security-Policy: {pair_transport._ENTRY_CSP}\r\n"
+        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    ).encode("ascii") + body
+
+
+_ENTRY_REPLY = _entry_reply(_ENTRY)
 _CONNECTED = b'data: {"id":"evt_synthetic","type":"server.connected","data":{}}\n\n'
 _EVENT_REPLY = (
     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -138,7 +145,39 @@ class NativeCacheHeaderTests(unittest.TestCase):
                             request_path=path,
                         )
 
-    def test_native_event_headers_still_require_identity_framing(self):
+    def test_native_html_requires_the_entry_policy_chunked_or_not(self):
+        site = SimpleNamespace(origin="http://127.0.0.1:39141")
+        self.assertTrue(
+            pair_transport._checked_stock_reply(_ENTRY_REPLY, site, html=True)
+        )
+        policy = f"Content-Security-Policy: {pair_transport._ENTRY_CSP}\r\n".encode()
+        bare = _ENTRY_REPLY.replace(policy, b"")
+        head, _, body = bare.partition(b"\r\n\r\n")
+        chunked = (
+            head.replace(
+                f"Content-Length: {len(body)}".encode(), b"Transfer-Encoding: chunked"
+            )
+            + f"\r\n\r\n{len(body):x}\r\n".encode()
+            + body
+            + b"\r\n0\r\n\r\n"
+        )
+        plain = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        for label, raw in (
+            ("unchunked", bare),
+            ("chunked", chunked),
+            ("no hardening headers", plain),
+            (
+                "weak policy",
+                _ENTRY_REPLY.replace(policy, b"Content-Security-Policy: x\r\n"),
+            ),
+        ):
+            with self.subTest(case=label), self.assertRaises(native.NativePairError):
+                pair_transport._checked_stock_reply(raw, site, html=True)
+
         origin = "http://127.0.0.1:39141"
         head = _EVENT_REPLY.partition(b"\r\n\r\n")[0]
         current = head + (
@@ -1174,14 +1213,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             entry = (
                 b'<!doctype html><html><p id="stock-entry">Synthetic entry</p></html>'
             )
-            reply = (
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                + f"Content-Length: {len(entry)}\r\nConnection: close\r\n\r\n".encode(
-                    "ascii"
-                )
-                + entry
-            )
-            backend, transport, pair, _, _ = self.pair(stack, entry=reply)
+            backend, transport, pair, _, _ = self.pair(stack, entry=_entry_reply(entry))
             state = transport.bind(
                 before_mount=True,
                 stock_mount=True,
