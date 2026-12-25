@@ -275,6 +275,7 @@ class RunAgent:
         self.id, self.role, self.name, self.model = ident, role, name, model
         self.state, self.task, self.latest = state, task, ""
         self.changes, self.changes_total = [], 0
+        self.report = ""  # a builder's final answer, for the reviewers
         self.ready = False  # its first prompt is in; later text is steered
         self.sent = self.sending = 0
         self.inbox = []  # (label, note) waiting for the first prompt
@@ -1035,14 +1036,16 @@ class Orchestrator:
             raise _Fail(run.failure)
         self._wait(run, lambda: not run.paused)
 
-        results = [(a.id, a.name) for a in builders if a.state == "done"]
+        done = [a for a in builders if a.state == "done"]
+        results = [(a.id, a.name) for a in done]
+        reports = {a.id: a.report for a in done}
         if not results:
             raise _Fail("no-changes")
         with self.lock:
             run.state = "combining"
             self._touch(run)
         outcome = factory_orch_stages.run_combine_and_verify(
-            _Stages(self, run, link, results)
+            _Stages(self, run, link, results, reports)
         )
         with self.lock:
             self._check(run)
@@ -1087,7 +1090,7 @@ class Orchestrator:
                 self._check(run, agent)
                 if run.state == "preparing":
                     run.state = "building"
-            self._turn(run, agent, self._builder_prompt(run, agent))
+            agent.report = self._turn(run, agent, self._builder_prompt(run, agent))
             finished = self._finish(run, agent, collect=True)
             commits = finished.get("commits")
             if not commits and agent.blocker:
@@ -2435,7 +2438,7 @@ class Orchestrator:
 class _Stages:
     """The coordinator's side of the combine and apply stage seam."""
 
-    def __init__(self, orchestrator, run, link, results=()):
+    def __init__(self, orchestrator, run, link, results=(), reports=None):
         self._orchestrator, self._run, self._link = orchestrator, run, link
         self.run_id, self.base, self.head = run.id, run.base, run.head
         self.goal = run.goal
@@ -2443,6 +2446,7 @@ class _Stages:
         self.tasks, self.checks = plan["tasks"], plan["checks"]
         self.prepare = plan["prepare"]
         self.results = list(results)
+        self.reports = dict(reports or {})  # untrusted: builder ID to final answer
         self.sent = set()
         self.refusal = None  # why the engine refused the apply
 

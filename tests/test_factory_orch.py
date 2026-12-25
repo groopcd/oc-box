@@ -92,6 +92,7 @@ class Engines:
         self.agents = {}  # (run, agent): [link, open args, prompts, finished]
         self.hold = set()  # agents whose turns end only when the test says
         self.override = {}
+        self.replies = {}  # agent: its final answer, if not "done"
         self.plan = plan()
 
     def __call__(self, command, data, *, on_event=None, on_exit=None, on_notes=None):
@@ -164,7 +165,7 @@ class Engines:
         key = (run, agent) if run else self.keys(agent)[-1]
         if sent is None:
             sent = self.agents[key][2]
-        reply = "done"
+        reply = self.replies.get(agent, "done")
         if agent == "planner":
             reply = f"```json\n{json.dumps(self.plan)}\n```"
         self.emit(
@@ -553,6 +554,22 @@ class RunTests(OrchestratorCase):
         self.assertEqual(self.applied, [(BASE, HEAD)])
         self.assertIn(("remove", {}), self.engines.ops)
         self.until(lambda: not self.host.leases)
+
+    def test_a_builders_final_answer_reaches_the_reviewers(self):
+        stages = factory_orch.factory_orch_stages
+        self.engines.replies = {"t1": "Removed the old flag.", "t2": ""}
+
+        def reviewing(ctx):
+            stages._run_reviews(ctx, result(), DIFF)
+            return self.combine(ctx)
+
+        with patch.object(stages, "run_combine_and_verify", reviewing):
+            self.in_state(self.start(), "ready")
+        for reviewer in ("r1", "r2"):
+            prompt = self.engines.called("prompt", reviewer)[0]["text"]
+            self.assertIn(
+                '"builder_reports": {"t1": "Removed the old flag."}', prompt
+            )
 
     def test_slots_bound_agents_per_run_and_per_workspace(self):
         self.engines.plan = plan(tasks=4)
