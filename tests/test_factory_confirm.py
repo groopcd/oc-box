@@ -263,6 +263,7 @@ while True:
 
 READ = rb"\[Enter\] Read the results  \[q\] Stop: "
 MORE = rb"\[Enter\] More \(\d+ lines\)  \[q\] Stop: "
+CONTINUE = rb"\[Enter\] Continue: "
 FLAGS = rb"confirm you checked the flagged files: "
 FINDINGS = rb"apply despite the reviewers' objections: "
 CODE = rb"Type (APPLY [0-9a-f]{6}) to apply: "
@@ -403,7 +404,7 @@ class _Window:
     def read_until(self, pattern):
         """Press Enter through the pages up to the prompt ``pattern``."""
         while True:
-            match = self.prompt(pattern, MORE, READ)
+            match = self.prompt(pattern, MORE, CONTINUE, READ)
             if match.re.pattern == pattern:
                 return match
             self.type(b"\r")
@@ -474,10 +475,7 @@ class ConfirmationTests(unittest.TestCase):
         window.read_until(FLAGS)
         window.type(b"yes\r")
         # A burst answers one prompt at most: the rest is dropped unread.
-        window.prompt(FINDINGS, MORE)
-        while window.output.rfind(b"objections: ") < 0:
-            window.type(b"\r")
-            window.prompt(FINDINGS, MORE)
+        window.read_until(FINDINGS)
         window.type(b"yes\rAPPLY 000000\ryes\r")
         window.read_until(CODE)
         window.pump(1)
@@ -506,7 +504,7 @@ class ConfirmationTests(unittest.TestCase):
         window.read_until(FLAGS)
         # A pasted block of answers answers the one prompt on screen.
         window.type(b"yes\ryes\ryes\r" + code + b"\r")
-        window.prompt(FINDINGS, MORE)
+        window.prompt(FINDINGS, MORE, CONTINUE)
         window.pump(1)
         self.assertEqual(window.applies(), [])
         window.type(b"\x03")  # Ctrl-C leaves at once
