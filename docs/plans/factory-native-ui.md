@@ -136,7 +136,8 @@ TUI plugin ── unix socket ── factory_ui_relay ══ pipes of podman exe
 ```
 
 - On for the owning window that offers `/factory`, unless the host has
-  `OC_BOX_FACTORY_CHANNEL=0`. Its TUI gets `OC_BOX_FACTORY_UI=<name>`.
+  `OC_BOX_FACTORY_CHANNEL` set to anything but `1`. Its TUI gets
+  `OC_BOX_FACTORY_UI=<name>`.
 - The relay is stdlib Python sent with `history_worker_command`. It copies lines
   and decides nothing; **the host treats every byte from it as hostile**.
 - The host listens on nothing and gives it no credential. No mount, no network

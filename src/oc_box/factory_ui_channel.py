@@ -6,7 +6,8 @@ way the history worker is started, and gives each of its lines to the
 credential. The channel lives as long as the window.
 
 On in a window that offers ``/factory``, so that it shows the screens of
-``factory_tui.tsx``; ``OC_BOX_FACTORY_CHANNEL=0`` turns just the channel off.
+``factory_tui.tsx``; setting ``OC_BOX_FACTORY_CHANNEL`` to anything but ``1``
+turns just the channel off.
 """
 
 import contextlib
@@ -131,4 +132,5 @@ def open_for_owner(box, path, data, owner, *, start, confirm_apply=None):
 
 
 def enabled():
-    return os.environ.get(ENABLE) != "0"
+    # A value meant to turn it off must not leave it on, however it is spelt.
+    return os.environ.get(ENABLE, "1") == "1"

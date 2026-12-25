@@ -2516,13 +2516,22 @@ An apply that did not finish is recovered on your computer.  The run's
 screen shows the command, ‘oc-box factory recover RUN_ID’, to run in the
 project folder.
 
-Any program in the workspace, outside the agents' sandboxes, can use
-what these screens use: read runs, start them, **approve plans and
+**This is on by default, even if you never use Factory.** While a window
+that offers ‘/factory’ is open, any program in the workspace, outside
+the agents' sandboxes, can use what these screens use.  It can start
+Factory and paid runs on your host, read runs, **approve plans and
 answer permission and network questions**, message, stop, discard and
-remove.  It can also draw a look-alike over your terminal.  It cannot
-confirm an apply.  Set ‘OC_BOX_FACTORY_CHANNEL=0’ before ‘oc-box start’
-to turn this channel off; then ‘/factory’ says that its screens are off,
-and you use the dashboard or the host commands.
+remove finished runs.  Its runs keep the workspace running until they
+end; one that waits for you or is paused does not end by itself, and
+‘oc-box stop’ ends it.  It can also draw a look-alike over your
+terminal.  It cannot apply changes.
+
+To turn this off, save ‘oc-box preferences --factory off’ for the
+workspace, or start once with ‘--no-factory’; there is then no
+‘/factory’.  To turn off only the channel, set ‘OC_BOX_FACTORY_CHANNEL’
+to any value but ‘1’, such as ‘0’, before ‘oc-box start’; ‘/factory’
+then says that its screens are off, and you use the dashboard or the
+host commands.
 
 ‘/factory’ also says so, and what to use instead, when the installed
 OpenCode cannot show the screens, when Factory cannot be reached, or
@@ -6844,8 +6853,9 @@ the container.
 11.1 Environment variables
 ==========================
 
-‘OC_BOX_FACTORY_CHANNEL=0’ turns off the channel behind the ‘/factory’
-screens for a launch; see ‘factory — the /factory screens’.
+‘OC_BOX_FACTORY_CHANNEL’, set to any value but ‘1’ (such as ‘0’), turns
+off the channel behind the ‘/factory’ screens for a launch; see ‘factory
+— the /factory screens’.
 
 ‘OC_BOX_STATE_HOME’ overrides the host workspace registry root.
 Otherwise it is ‘$XDG_STATE_HOME/oc-box’, defaulting to
@@ -7808,20 +7818,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options249347
-Node: Lifecycle and persistence351546
-Node: Distribution images354200
-Node: Sessions and recovery359859
-Node: Devices and host permissions366829
-Node: Resource reports369186
-Node: Configuration and environment371548
-Node: Files385477
-Node: Exit status396475
-Node: Examples397883
-Node: Troubleshooting400051
-Node: Installation and manuals412722
-Node: Authors and license423513
-Node: See also424120
+Node: Options249849
+Node: Lifecycle and persistence352048
+Node: Distribution images354702
+Node: Sessions and recovery360361
+Node: Devices and host permissions367331
+Node: Resource reports369688
+Node: Configuration and environment372050
+Node: Files386026
+Node: Exit status397024
+Node: Examples398432
+Node: Troubleshooting400600
+Node: Installation and manuals413271
+Node: Authors and license424062
+Node: See also424669
 
 End Tag Table
 

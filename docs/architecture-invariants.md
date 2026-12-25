@@ -372,7 +372,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     is typing.
 - **Factory host channel (`factory_ui_gateway.py`, `factory_ui_channel.py`,
   `factory_ui_relay.py`):** For the Factory screens inside OpenCode; only for the
-  owning window that offers `/factory`, unless `OC_BOX_FACTORY_CHANNEL=0`. See
+  owning window that offers `/factory`, unless `OC_BOX_FACTORY_CHANNEL` is set to
+  anything but `1`: an unrecognised value must turn it off. See
   [the design](plans/factory-native-ui.md).
   - Any process in the container can use it. By decision, that includes starting
     runs, approving plans and answering permission and network requests. Apply

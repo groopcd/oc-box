@@ -2259,13 +2259,20 @@ whole diff there.
 An apply that did not finish is recovered on your computer. The run's screen
 shows the command, `oc-box factory recover RUN_ID`, to run in the project folder.
 
-Any program in the workspace, outside the agents' sandboxes, can use what these
-screens use: read runs, start them, **approve plans and answer permission and
-network questions**, message, stop, discard and remove. It can also draw a
-look-alike over your terminal. It cannot confirm an apply. Set
-`OC_BOX_FACTORY_CHANNEL=0` before `oc-box start` to turn this channel off; then
-`/factory` says that its screens are off, and you use the dashboard or the host
-commands.
+**This is on by default, even if you never use Factory.** While a window that
+offers `/factory` is open, any program in the workspace, outside the agents'
+sandboxes, can use what these screens use. It can start Factory and paid runs on
+your host, read runs, **approve plans and answer permission and network
+questions**, message, stop, discard and remove finished runs. Its runs keep the
+workspace running until they end; one that waits for you or is paused does not
+end by itself, and `oc-box stop` ends it. It can also draw a look-alike over your
+terminal. It cannot apply changes.
+
+To turn this off, save `oc-box preferences --factory off` for the workspace, or
+start once with `--no-factory`; there is then no `/factory`. To turn off only the
+channel, set `OC_BOX_FACTORY_CHANNEL` to any value but `1`, such as `0`, before
+`oc-box start`; `/factory` then says that its screens are off, and you use the
+dashboard or the host commands.
 
 `/factory` also says so, and what to use instead, when the installed OpenCode
 cannot show the screens, when Factory cannot be reached, or when the running
@@ -6198,8 +6205,9 @@ are not rewritten. Container localhost remains local to the container.
 
 ### Environment variables
 
-`OC_BOX_FACTORY_CHANNEL=0` turns off the channel behind the `/factory` screens
-for a launch; see `factory — the /factory screens`.
+`OC_BOX_FACTORY_CHANNEL`, set to any value but `1` (such as `0`), turns off the
+channel behind the `/factory` screens for a launch; see
+`factory — the /factory screens`.
 
 `OC_BOX_STATE_HOME` overrides the host workspace registry root. Otherwise it is
 `$XDG_STATE_HOME/oc-box`, defaulting to `~/.local/state/oc-box`. Use the same

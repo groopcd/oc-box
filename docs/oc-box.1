@@ -778,7 +778,9 @@ A plan or a question is approved or allowed only after all of it has been on scr
 .PP
 An apply that did not finish is recovered on your computer. The run's screen shows the command, \fBoc\-box factory recover RUN_ID\fR, to run in the project folder.
 .PP
-Any program in the workspace, outside the agents' sandboxes, can use what these screens use: read runs, start them, **approve plans and answer permission and network questions**, message, stop, discard and remove. It can also draw a look\-alike over your terminal. It cannot confirm an apply. Set \fBOC_BOX_FACTORY_CHANNEL=0\fR before \fBoc\-box start\fR to turn this channel off; then \fB/\:factory\fR says that its screens are off, and you use the dashboard or the host commands.
+**This is on by default, even if you never use Factory.** While a window that offers \fB/\:factory\fR is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission and network questions**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and \fBoc\-box stop\fR ends it. It can also draw a look\-alike over your terminal. It cannot apply changes.
+.PP
+To turn this off, save \fBoc\-box preferences \-\-factory off\fR for the workspace, or start once with \fB\-\-no\-factory\fR; there is then no \fB/\:factory\fR\&. To turn off only the channel, set \fBOC_BOX_FACTORY_CHANNEL\fR to any value but \fB1\fR, such as \fB0\fR, before \fBoc\-box start\fR; \fB/\:factory\fR then says that its screens are off, and you use the dashboard or the host commands.
 .PP
 \fB/\:factory\fR also says so, and what to use instead, when the installed OpenCode cannot show the screens, when Factory cannot be reached, or when the running Factory is from an older release.
 .SS factory — checks, reviews and apply
@@ -2443,7 +2445,7 @@ The container Build\-only allow\-all default is not native V2 client\-wide autoa
 HTTP endpoint keys in global config using localhost, 127.0.0.1, or ::1 are rewritten to \fBhost.containers.internal\fR\&. OAuth redirect URIs and shell commands are not rewritten. Container localhost remains local to the container.
 .SS Environment variables
 .PP
-\fBOC_BOX_FACTORY_CHANNEL=0\fR turns off the channel behind the \fB/\:factory\fR screens for a launch; see \fBfactory — the /\:factory screens\fR\&.
+\fBOC_BOX_FACTORY_CHANNEL\fR, set to any value but \fB1\fR (such as \fB0\fR), turns off the channel behind the \fB/\:factory\fR screens for a launch; see \fBfactory — the /\:factory screens\fR\&.
 .PP
 \fBOC_BOX_STATE_HOME\fR overrides the host workspace registry root. Otherwise it is \fB$XDG_STATE_HOME/\:oc\-box\fR, defaulting to \fB~/\:.local/\:state/\:oc\-box\fR\&. Use the same registry when looking up existing workspace IDs; changing it does not migrate old resources automatically.
 .PP
