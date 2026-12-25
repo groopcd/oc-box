@@ -1039,7 +1039,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "https://uploads.github.com/repos/groopcd/oc-box/releases/",
             github_release_job,
         )
-        self.assertIn("-F draft=false", github_release_job)
+        self.assertIn('"-F", "draft=false"', github_release_job)
         self.assertIn("--require-listed", github_release_job)
         self.assertIn("sleeps=(2 3 5 5)", github_release_job)
         self.assertIn("for attempt in 1 2 3 4 5; do", github_release_job)
@@ -1359,6 +1359,12 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "            print(json.dumps([[state['release'], *state.get('extra_releases', [])]]))\n"
             "    else:\n"
             "        print(json.dumps([[state['release'], *state.get('extra_releases', [])]]))\n"
+            "elif method == 'GET' and endpoint.endswith('/assets?per_page=100'):\n"
+            "    assert '--paginate' in args and '--slurp' in args\n"
+            "    pages = [state['release']['assets']]\n"
+            "    if state['case'] == 'unexpected-asset-on-later-page':\n"
+            "        pages.append([{'name': 'unreviewed.txt'}])\n"
+            "    print(json.dumps(pages))\n"
             "elif method == 'GET':\n"
             "    print(json.dumps(state['release']))\n"
             "elif method == 'POST':\n"
@@ -1379,6 +1385,8 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "    state['release']['published_at'] = '2026-11-13T00:00:00Z'\n"
             "    if state.get('drop_asset_on_patch'):\n"
             "        state['release']['assets'] = state['release']['assets'][:-1]\n"
+            "    if state['case'] == 'unexpected-asset-after-patch':\n"
+            "        state['release']['assets'].append({'name': 'unreviewed.txt'})\n"
             "    state_path.write_text(json.dumps(state))\n"
             "    print(json.dumps(state['release']))\n"
             "else:\n"
@@ -1496,6 +1504,42 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                 [],
             ),
             (
+                "unexpected-existing-attachment",
+                [asset_record(self.dist / "SHA256SUMS", name="unreviewed.txt")],
+                False,
+                False,
+                False,
+                [],
+                1,
+                False,
+                [],
+                [],
+            ),
+            (
+                "unexpected-asset-on-later-page",
+                [],
+                False,
+                False,
+                False,
+                [],
+                1,
+                False,
+                all_names,
+                [],
+            ),
+            (
+                "unexpected-asset-after-patch",
+                [],
+                False,
+                False,
+                False,
+                [],
+                1,
+                False,
+                all_names,
+                [],
+            ),
+            (
                 "missing-asset-after-patch",
                 [],
                 False,
@@ -1549,6 +1593,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                 state_file.write_text(
                     json.dumps(
                         {
+                            "case": label,
                             "release": rel,
                             "mutable_on_patch": mutable_on_patch,
                             "drop_asset_on_patch": drop_on_patch,
@@ -1619,8 +1664,18 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                     sleep_log.read_text().splitlines() if sleep_log.exists() else []
                 )
                 self.assertEqual(sleeps, expected_sleeps)
-                patched = any(line.startswith("PATCH ") for line in calls)
-                if ok or mutable_on_patch:
+                patch_calls = [
+                    index
+                    for index, line in enumerate(calls)
+                    if line.startswith("PATCH ")
+                ]
+                patched = bool(patch_calls)
+                if patched:
+                    self.assertEqual(len(patch_calls), 1)
+                    self.assertTrue(
+                        calls[patch_calls[0] - 1].endswith("/assets?per_page=100")
+                    )
+                if ok or mutable_on_patch or label == "unexpected-asset-after-patch":
                     self.assertTrue(patched)
                     self.assertEqual(
                         json.loads(state_file.read_text())["release"]["draft"], False
