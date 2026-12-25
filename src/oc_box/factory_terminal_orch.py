@@ -277,11 +277,56 @@ class _Screen:
         # Prose mode keeps right-to-left letters where the coordinator kept them.
         return "\n".join(_rows(visible(str(text), prose=True), self.size()[0]))
 
+    unread, redrawing = 0, False  # rows written since the last reply
+    below = "[Enter] Continue: "
+
+    def _tall(self, text):
+        return len(self.fitted(text).split("\n"))
+
     def show(self, text):
-        return self._show(self.fitted(text))
+        """Write ``text``, waiting for Enter before anything not yet answered to
+        would leave the screen: the menu has no scrollback."""
+        if self.redrawing:  # a screen drawn again while its question waits
+            self._show(self.fitted(text))
+            return
+        *lines, rest = self.fitted(text).split("\n")
+        lines = [line + "\n" for line in lines] + ([rest] if rest else [])
+        room = max(1, self.size()[1] - self._tall(self.below))
+        # What fits one screen is not split over two.
+        if self.unread + len(lines) > room >= len(lines):
+            self._continue()
+        while lines:
+            if self.unread >= room:
+                self._continue()
+            part, lines = lines[: room - self.unread], lines[room - self.unread :]
+            self.unread += len(part)
+            self._show("".join(part))
+
+    def _continue(self):
+        self._ask(self.fitted(self.below), paging=True)
+        self.unread = 0
 
     def ask(self, prompt, **options):
-        return self._ask(self.fitted(prompt), **options)
+        """Ask with everything not yet answered to still on the screen above."""
+        height = self.size()[1]
+        if self._tall(prompt) > height:  # only the question itself has to stay
+            head, newline, prompt = prompt.rpartition("\n")
+            self.show(head + newline)
+        if self.unread + self._tall(prompt) > height:
+            self._continue()
+        if idle := options.get("idle"):
+
+            def redraw():
+                self.redrawing = True
+                try:
+                    idle()
+                finally:
+                    self.redrawing = False
+
+            options["idle"] = redraw
+        reply = self._ask(self.fitted(prompt), **options)
+        self.unread = 0
+        return reply
 
     def note(self, text):
         self.notes.append(text)

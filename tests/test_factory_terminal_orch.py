@@ -26,6 +26,8 @@ def challenge(prompt):
     pattern = r"Type ((?:START|APPLY|DISCARD|DELETE|CLEAR) [0-9a-f]{6})"
     return re.search(pattern, prompt)[1]
 
+CONTINUE = factory_terminal_orch._Menu.below
+
 
 class Idle:
     """Time passing with nothing typed, after ``change`` happened elsewhere."""
@@ -59,6 +61,8 @@ class _MenuCase(unittest.TestCase):
         self.watched = []  # prompts whose screen may be drawn again
 
         def ask(prompt, **options):
+            if prompt == CONTINUE:  # a pause for reading, not a question
+                return ""
             self.prompts.append(prompt)
             if "idle" in options:
                 self.watched.append(prompt)
@@ -168,7 +172,7 @@ class OrchestratorMenuTests(_MenuCase):
             shown, typed = [], ["1", "q", "1"]
 
             def ask(prompt, **options):
-                if "More (" in prompt:
+                if "More (" in prompt or prompt == CONTINUE:
                     return ""
                 if "Leave it waiting" in prompt:
                     return "d"
@@ -703,6 +707,8 @@ class PageKeyTests(_MenuCase):
             shown, turns, typed = [], [], [run.view["id"], "q", "", ""]
 
             def ask(prompt, **options):
+                if prompt == CONTINUE:
+                    return ""
                 if "More (" not in prompt:
                     return typed.pop(0) if typed else None
                 self.assertTrue(options["paging"])
