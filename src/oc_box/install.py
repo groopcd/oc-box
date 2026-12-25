@@ -9,10 +9,12 @@ import subprocess
 import sys
 
 if __package__:
+    from .host_environment import sanitized
     from .installation import install
     from .paths import source_root
     from .version_info import get_version_info, public_version
 else:
+    from host_environment import sanitized
     from installation import install
     from paths import source_root
     from version_info import get_version_info, public_version
@@ -34,6 +36,8 @@ def _verified_bootstrap_checkout(version, commit):
     def git(*args):
         return subprocess.run(
             ["git", "-C", str(root), "-c", "core.fsmonitor=false", *args],
+            # A version manager's shim would pick git from the caller's folder.
+            cwd="/",
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
@@ -59,6 +63,12 @@ def _verified_bootstrap_checkout(version, commit):
 
 
 def main(argv=None):
+    # git and install-info are looked up below, possibly for an older updater.
+    with sanitized(sys.argv[1:] if argv is None else argv):
+        return _main(argv)
+
+
+def _main(argv):
     try:
         parser = argparse.ArgumentParser(description=__doc__)
         vault_group = parser.add_mutually_exclusive_group()

@@ -51,6 +51,7 @@ if __package__:
         history_sync_policy,
         history_sync_engine,
         history_sync_reporting,
+        host_environment,
         lifecycle_output,
         log_config,
         native_tabs,
@@ -79,6 +80,7 @@ else:
     import history_sync_policy
     import history_sync_engine
     import history_sync_reporting
+    import host_environment
     import lifecycle_output
     import log_config
     import native_tabs
@@ -10719,6 +10721,12 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         if args.resume:
             raise BoxError("No workspace/session exists here to resume.")
         project = validate_project(args.project)
+        if host_environment.shared_folder(project):
+            raise BoxError(
+                "Choose a dedicated project directory, not a shared temporary or "
+                "system folder such as /tmp, /var/tmp or /opt. A folder inside one "
+                "of those is fine."
+            )
         creating_standalone = bool(getattr(args, "_create_standalone", False))
         version = getattr(args, "_opencode_release", None)
         if version is None:
@@ -11567,6 +11575,12 @@ def _help_requested(arguments):
 
 def entrypoint():
     arguments = sys.argv[1:]
+    # Before anything can run a program: project folders are container-writable.
+    with host_environment.sanitized(arguments):
+        return _entrypoint(arguments)
+
+
+def _entrypoint(arguments):
     if arguments and arguments[0] == "--uninstall":
         # Uninstall never resolves a workspace or touches the activity journal.
         return main(arguments)
@@ -11705,6 +11719,20 @@ def entrypoint():
         return result
 
 
+def _warn_legacy_launcher():
+    if sys.argv[1:2] == ["completion"] or not host_environment.warns():
+        return
+    if __package__:
+        from . import host_file_open_policy
+    else:
+        import host_file_open_policy
+
+    # An installed release is <home>/.local/share/oc-box/releases/<name>.
+    warning = host_file_open_policy.legacy_launcher_warning(PACKAGE.parents[4], PACKAGE)
+    if warning:
+        print(f"oc-box: {warning}", file=sys.stderr)
+
+
 def _installed_entrypoint():
     if (
         __package__
@@ -11716,6 +11744,7 @@ def _installed_entrypoint():
 
     try:
         with installed_runtime_use(PACKAGE):
+            _warn_legacy_launcher()
             return entrypoint()
     except OwnershipError as exc:
         print(f"oc-box: {exc}", file=sys.stderr)

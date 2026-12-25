@@ -421,7 +421,10 @@ class FlatOwnershipTests(unittest.TestCase):
             self.review(self.source)
         with patch.object(ownership, "record_inventory", return_value=False):
             legacy = self.install()
-        self.assertEqual(self.launcher.read_bytes(), layout.launcher_bytes(legacy))
+        self.assertEqual(
+            self.launcher.read_bytes(),
+            layout.launcher_bytes(legacy, layout.recorded_interpreter()),
+        )
         with self.assertRaisesRegex(
             ownership.OwnershipError, "no verified uninstall inventory"
         ):

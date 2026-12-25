@@ -2,7 +2,152 @@
 # GPL-3.0-or-later. Public bootstrap: no sudo, tokens, global Git config, or hooks.
 set -eu
 
+# A project folder is writable from inside its container. Before looking up any
+# program, drop PATH entries that are relative or lead into one. Only shell
+# builtins, and readlink by its full path, may be used here.
+
+# Remember a project folder, unless it is a system folder or holds home.
+add_project() {
+    case $1 in
+        ''|/|/bin|/sbin|/etc|/opt|/var|/usr|/usr/bin|/usr/sbin|/usr/local|/usr/local/bin)
+            return ;;
+    esac
+    case $home/ in "$1"/*) return ;; esac
+    projects="$projects$1$newline"
+}
+
+# Whether reading a path passes through a project, following one link at a time.
+into_project() {
+    case $1 in
+        /*) rest=${1#/} ;;
+        *) return 0 ;;
+    esac
+    at=
+    links=0
+    while [ -n "$rest" ]; do
+        part=${rest%%/*}
+        case $rest in
+            */*) rest=${rest#*/} ;;
+            *) rest= ;;
+        esac
+        case $part in
+            ''|.) continue ;;
+            ..) at=${at%/*}; continue ;;
+        esac
+        at=$at/$part
+        case $projects in *"$newline$at$newline"*) return 0 ;; esac
+        if [ -e "$at/.oc-box-id" ]; then
+            case $home/ in "$at"/*) ;; *) return 0 ;; esac
+        fi
+        if [ -L "$at" ] && [ -n "$readlink" ]; then
+            links=$((links + 1))
+            [ "$links" -le 40 ] || return 0
+            link=$("$readlink" "$at") || return 0
+            case $link in
+                /*) rest=${link#/}${rest:+/$rest}; at= ;;
+                *) rest=$link${rest:+/$rest}; at=${at%/*} ;;
+            esac
+        fi
+    done
+    return 1
+}
+
+safe_path() {
+    newline='
+'
+    readlink=
+    for candidate in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink; do
+        if [ -x "$candidate" ]; then
+            readlink=$candidate
+            break
+        fi
+    done
+    home=$(CDPATH= cd -P -- "$HOME" 2>/dev/null && pwd -P) || home=$HOME
+    projects=$newline
+    current=$(pwd -P 2>/dev/null) || current=
+    add_project "$current"
+    folder=${current%/*}
+    while [ -n "$folder" ]; do
+        if [ -e "$folder/.git" ] || [ -e "$folder/.oc-box-id" ]; then
+            add_project "$folder"
+        fi
+        folder=${folder%/*}
+    done
+    # Registered projects, as oc-box writes them.
+    unread=false
+    state=${OC_BOX_STATE_HOME-"${XDG_STATE_HOME-"$HOME/.local/state"}/oc-box"}
+    case $state in
+        '~') state=$HOME ;;
+        '~/'*) state=$HOME/${state#??} ;;
+        '~'*) unread=true ;;
+    esac
+    if [ -e "$state/workspaces" ] && [ ! -r "$state/workspaces" ]; then
+        unread=true
+    fi
+    for record in "$state"/workspaces/*/workspace.json; do
+        [ -e "$record" ] || continue
+        found=false
+        if [ -f "$record" ] && [ -r "$record" ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+                case $line in
+                    '  "project": "'*)
+                        line=${line#'  "project": "'}
+                        line=${line%,}
+                        case $line in
+                            *\\*) ;; # JSON escapes, which are not decoded here
+                            *) add_project "${line%\"}"; found=true ;;
+                        esac
+                        break ;;
+                esac
+            done < "$record"
+        fi
+        [ "$found" = true ] || unread=true
+    done
+    # With a project unknown, no folder of the user's can be trusted.
+    if [ "$unread" = true ]; then
+        PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin
+        if [ -t 2 ]; then
+            printf '%s\n' 'oc-box: cannot read every workspace registration; searching only system folders.' >&2
+        fi
+    fi
+    kept=
+    ignored=
+    saved_ifs=$IFS
+    set -f
+    IFS=:
+    for entry in $PATH; do
+        unsafe=false
+        if into_project "$entry"; then
+            unsafe=true
+        else
+            for tool in id env rm mktemp python3 git; do
+                if [ -L "$entry/$tool" ] && into_project "$entry/$tool"; then
+                    unsafe=true
+                fi
+            done
+        fi
+        if [ "$unsafe" = true ]; then
+            ignored="$ignored ${entry:-.}"
+        else
+            kept="$kept${kept:+:}$entry"
+        fi
+    done
+    IFS=$saved_ifs
+    set +f
+    PATH=${kept:-/usr/bin:/bin}
+    export PATH
+    # An unknown or unmarked project could hold these; none of them is used.
+    unset TMPDIR TEMP TMP
+    if [ -n "$ignored" ] && [ -t 2 ]; then
+        printf 'oc-box: ignoring PATH folders that are relative or lead into a project:%s\n' "$ignored" >&2
+    fi
+}
+
 main() {
+    safe_path
+    # Version managers' shims pick a program from files in the working folder,
+    # which can be a project's. Nothing is run from there.
+    cd /
     channel=
     selected_channel=
     with_vault=true
@@ -67,13 +212,18 @@ main() {
     for tool in python3 git mktemp; do
         command -v "$tool" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$tool" >&2; exit 1; }
     done
+    base=/tmp
+    if [ -d "$home/.cache" ] && [ -w "$home/.cache" ] && ! into_project "$home/.cache"; then
+        base=$home/.cache
+    fi
+    work=$(mktemp -d "$base/oc-box-install.XXXXXXXX")
+    trap 'cd / && rm -rf -- "$work"' EXIT HUP INT TERM
+    cd "$work"
     env -i PATH="$PATH" HOME="$HOME" PYTHONNOUSERSITE=1 \
         python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "Python 3.10+ is required")'
-    work=$(mktemp -d "${TMPDIR:-/tmp}/oc-box-install.XXXXXXXX")
-    trap 'rm -rf -- "$work"' EXIT HUP INT TERM
     # There is no trusted downloaded helper yet. Keep discovery stdlib-only,
     # anonymous, bounded and consistent with the installer's channel grammar.
-    selection=$(env -i PATH="$PATH" HOME="$work" PYTHONNOUSERSITE=1 \
+    selection=$(env -i PATH="$PATH" HOME="$work" TMPDIR="$work" PYTHONNOUSERSITE=1 \
         python3 -I - "$channel" "${XDG_CONFIG_HOME-"$HOME/.config"}/oc-box/config.json" <<'PY'
 from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 import json

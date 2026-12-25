@@ -240,15 +240,22 @@ class ChannelBootstrapTests(unittest.TestCase):
             ),
         )
 
-    def run_bootstrap(self, *args, xdg=True):
+    def run_bootstrap(
+        self, *args, xdg=True, cwd=None, first=None, tmpdir=None, state=None, extra=None
+    ):
         self.api_spec.write_text(json.dumps(self.discovery))
         env = {
             **os.environ,
             **HOSTILE,
             "HOME": str(self.home),
             "PATH": str(self.binary) + ":" + os.environ["PATH"],
-            "TMPDIR": str(self.root),
+            "TMPDIR": str(tmpdir or self.root),
         }
+        if first:
+            env["PATH"] = first + ":" + env["PATH"]
+        if state:
+            env["OC_BOX_STATE_HOME"] = str(state)
+        env.update(extra or {})
         if xdg:
             env["XDG_CONFIG_HOME"] = str(self.config)
         else:
@@ -256,13 +263,116 @@ class ChannelBootstrapTests(unittest.TestCase):
         result = subprocess.run(
             ["sh", str(APP / "install.sh"), *args],
             check=False,
+            cwd=cwd,
             env=env,
             capture_output=True,
             text=True,
             timeout=30,
         )
-        self.assertEqual(list(self.root.glob("oc-box-install.*")), [])
+        for parent in (self.root, self.home / ".cache"):
+            self.assertEqual(list(parent.glob("oc-box-install.*")), [])
         return result
+
+    def test_tools_planted_in_the_current_project_are_never_run(self):
+        project = self.root / "project"
+        planted = project / ".venv/bin"
+        planted.mkdir(parents=True)
+        (project / ".git").mkdir()
+        (project / "sub").mkdir()
+        marker = self.root / "planted-code-ran"
+        for name in ("id", "python3", "git", "mktemp", "env", "rm", "uname"):
+            (planted / name).write_text(f"#!/bin/sh\n: > '{marker}'\nexit 1\n")
+            (planted / name).chmod(0o755)
+        result = self.run_bootstrap(cwd=project / "sub", first=f"{planted}::.")
+        self.assertFalse(marker.exists(), "planted project code ran on the host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(
+            str(project), json.loads(self.installed.read_text())["env"]["PATH"]
+        )
+
+    def clone_target(self):
+        (clone,) = [
+            call["argv"]
+            for call in self.records(self.git_log)
+            if "clone" in call["argv"]
+        ]
+        self.git_log.unlink()
+        return Path(clone[-1])
+
+    def test_temporary_variables_are_ignored(self):
+        # Nothing marks this folder, as when a registration cannot be read.
+        unknown = self.root / "unknown-project"
+        unknown.mkdir()
+        cache = self.home / ".cache"
+        cache.mkdir()
+        hostile = {name: str(unknown) for name in ("TMPDIR", "TEMP", "TMP")}
+        result = self.run_bootstrap(tmpdir=unknown, extra=hostile)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.clone_target().parent.parent, cache)
+        environment = json.loads(self.installed.read_text())["env"]
+        self.assertFalse(set(hostile) & set(environment))
+
+        # A cache folder that leads into a project is not used either.
+        cache.rmdir()
+        (unknown / ".oc-box-id").write_text("a" * 32)
+        cache.symlink_to(unknown)
+        result = self.run_bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.clone_target().parent.parent, Path("/tmp"))
+
+    def test_version_manager_shims_never_read_the_current_folder(self):
+        project, shims = self.root / "project", self.root / "shims"
+        marker = self.root / "planted-code-ran"
+        for folder in (project / "sub", shims, self.home / ".cache"):
+            folder.mkdir(parents=True)
+        (project / ".tool-versions").write_text("python path:./planted\n")
+        for name in ("id", "python3", "git", "mktemp", "env", "rm"):
+            (shims / name).write_text(
+                "#!/bin/sh\n"
+                "dir=$(pwd -P)\n"
+                'while [ -n "$dir" ]; do\n'
+                f"    if [ -e \"$dir/.tool-versions\" ]; then : > '{marker}'; fi\n"
+                "    dir=${dir%/*}\n"
+                "done\n"
+                "PATH=${PATH#*:}\n"
+                "export PATH\n"
+                f'exec {name} "$@"\n'
+            )
+            (shims / name).chmod(0o755)
+        result = self.run_bootstrap(cwd=project / "sub", first=str(shims))
+        self.assertFalse(marker.exists(), "a shim read the project's files")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tools_leading_into_any_oc_box_project_are_never_run(self):
+        marker = self.root / "planted-code-ran"
+        registered, marked = self.root / "registered", self.root / "marked"
+        linked, alias = self.root / "linked", self.root / "alias"
+        record = self.root / "registry/workspaces" / ("a" * 32)
+        for folder in (registered / "bin", marked / "bin", linked, record):
+            folder.mkdir(parents=True)
+        (self.root / "elsewhere").mkdir()
+        # The container can delete the marker; the registration remains.
+        (record / "workspace.json").write_text(
+            json.dumps({"version": 2, "project": str(registered)}, indent=2) + "\n"
+        )
+        (marked / ".oc-box-id").write_text("b" * 32)
+        for folder in (registered / "bin", marked / "bin"):
+            for name in ("id", "python3", "git", "mktemp", "env", "rm"):
+                (folder / name).write_text(f"#!/bin/sh\n: > '{marker}'\nexit 1\n")
+                (folder / name).chmod(0o755)
+        (linked / "python3").symlink_to(registered / "bin/python3")
+        (registered / "out").symlink_to(marked / "bin")
+        alias.symlink_to(registered / "out")
+        for entry in (registered / "bin", marked / "bin", linked, alias):
+            with self.subTest(entry=entry.name):
+                marker.unlink(missing_ok=True)
+                result = self.run_bootstrap(
+                    cwd=self.root / "elsewhere",
+                    first=str(entry),
+                    state=self.root / "registry",
+                )
+                self.assertFalse(marker.exists(), "planted project code ran")
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def records(self, path):
         return (

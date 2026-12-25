@@ -14,6 +14,12 @@ from pathlib import Path
 import secrets
 import shlex
 import stat
+import sys
+
+if __package__:
+    from . import host_environment
+else:
+    import host_environment
 
 
 RECEIPT = ".host-file-open-v1"
@@ -41,15 +47,134 @@ _XDG_PATHS = (
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _OFF = (OSError, ValueError, RuntimeError, TypeError)
+_SYSTEM_PYTHON = "/usr/bin/python3"
+# Rollback looks for this line in a retained release to learn which wrapper that
+# release can verify. Change it whenever launcher_bytes changes its form.
+LAUNCHER_FORM = 2
+LAUNCHER_MARK = b"\nLAUNCHER_FORM = 2\n"
+LAUNCHER_LIMIT = 16 * 1024
 
 
-def launcher_bytes(release):
-    """The exact shell wrapper written on activation."""
+def launcher_bytes(release, interpreter):
+    """The exact shell wrapper written on activation.
+
+    It never looks a program up on PATH: a project folder there is writable from
+    inside its container. -E, -s and unset keep the shell's Python variables and
+    the user site-packages from adding modules.
+    """
     return (
-        "#!/bin/sh\nexec python3 -B "
+        "#!/bin/sh\ninterpreter="
+        + shlex.quote(interpreter)
+        + '\n[ -x "$interpreter" ] || interpreter='
+        + _SYSTEM_PYTHON
+        + '\nunset __PYVENV_LAUNCHER__\nexec "$interpreter" -E -s -B '
         + shlex.quote(str(release / "oc_box.py"))
         + ' "$@"\n'
     ).encode()
+
+
+def legacy_launcher_bytes(release, options="-B "):
+    """The wrapper that releases before the recorded interpreter expect."""
+    return (
+        "#!/bin/sh\nexec python3 "
+        + options
+        + shlex.quote(str(release / "oc_box.py"))
+        + ' "$@"\n'
+    ).encode()
+
+
+def _recordable(path):
+    return (
+        path.startswith("/") and os.path.normpath(path) == path and path.isprintable()
+    )
+
+
+def recorded_interpreter():
+    """The base interpreter running now, by a path likely to survive updates."""
+    running = getattr(sys, "_base_executable", None) or sys.executable
+    roots = host_environment.project_roots()
+    for path in (
+        _SYSTEM_PYTHON,
+        "/usr/local/bin/python3",
+        running,
+        os.path.realpath(running),
+    ):
+        try:
+            same = os.path.samefile(path, running)
+        except OSError:
+            continue
+        if (
+            same
+            and _recordable(path)
+            and not any(
+                os.path.lexists(folder / "pyvenv.cfg")
+                for folder in Path(path).parents[:2]
+            )
+            and not host_environment.inside_project(path, roots)
+        ):
+            return path
+    raise ValueError(
+        "The launcher cannot record a Python interpreter from a virtual environment "
+        "or a project folder. Run this again with a system Python, from outside "
+        "any project."
+    )
+
+
+def _current_form(release, content):
+    lines = content.split(b"\n", 2)
+    if len(lines) != 3 or not lines[1].startswith(b"interpreter="):
+        return False
+    try:
+        words = shlex.split(lines[1].decode().removeprefix("interpreter="))
+    except ValueError:
+        return False
+    return (
+        len(words) == 1
+        and _recordable(words[0])
+        and content == launcher_bytes(release, words[0])
+    )
+
+
+def launcher_matches(release, content):
+    """Whether content is exactly a wrapper for release that may be verified."""
+    return content == legacy_launcher_bytes(release) or _current_form(release, content)
+
+
+def legacy_launcher_warning(home, release):
+    """How to replace an earlier wrapper that still starts release, else None.
+
+    Rewriting it here could record another interpreter than the one the private
+    vault and TUI packages were installed for; an upgrade installs both again.
+    """
+    try:
+        with _directory(home / LAUNCHER.parent) as bin_fd:
+            content = None if bin_fd is None else read_launcher(bin_fd)
+    except _OFF:
+        return None
+    if content not in (
+        legacy_launcher_bytes(release),
+        legacy_launcher_bytes(release, ""),
+    ):
+        return None
+    try:
+        interpreter = recorded_interpreter()
+    except _OFF:
+        interpreter = _SYSTEM_PYTHON
+    # By absolute paths, so that running it looks nothing up on PATH either, and
+    # with the wrapper's protections.
+    command = [
+        "/usr/bin/env",
+        "-u",
+        "__PYVENV_LAUNCHER__",
+        interpreter,
+        *host_environment.ISOLATED,
+        str(release / "oc_box.py"),
+    ]
+    return (
+        "the installed launcher looks python3 up on PATH, as after a rollback by "
+        "an earlier release. Rewrite it with: "
+        + shlex.join([*command, "upgrade", "--force"])
+    )
 
 
 def _absolute(path):
@@ -235,20 +360,28 @@ def still_fresh(locations, root_identity, held_lock, *, initial=False, auxiliary
         return False
 
 
-def _matches_file(fd, name, expected, *, mode):
+def _read_trusted(fd, name, *, mode, limit):
     # Precheck the entry so a malformed receipt is not opened as a special
     # device. The opened file must then satisfy the same conditions.
     before = _trusted_file(_entry(fd, name), mode=mode)
-    if before.st_size != len(expected):
-        return False
+    if before.st_size > limit:
+        return None
     raw = os.open(name, _READ_FLAGS, dir_fd=fd)
     with os.fdopen(raw, "rb") as stream:
         opened = _trusted_file(os.fstat(stream.fileno()), mode=mode)
-        return (
-            _identity(opened) == _identity(before)
-            and opened.st_size == len(expected)
-            and stream.read(len(expected) + 1) == expected
-        )
+        if _identity(opened) != _identity(before) or opened.st_size != before.st_size:
+            return None
+        content = stream.read(before.st_size + 1)
+    return content if len(content) == before.st_size else None
+
+
+def _matches_file(fd, name, expected, *, mode):
+    return _read_trusted(fd, name, mode=mode, limit=len(expected)) == expected
+
+
+def read_launcher(bin_fd):
+    """The installed wrapper's bytes, or None if too large or replaced."""
+    return _read_trusted(bin_fd, LAUNCHER.name, mode=0o755, limit=LAUNCHER_LIMIT)
 
 
 def _active(home, fd, package):
@@ -274,7 +407,8 @@ def _active(home, fd, package):
     with _directory(home / LAUNCHER.parent) as bin_fd:
         if bin_fd is None:
             return False
-        return _matches_file(bin_fd, LAUNCHER.name, launcher_bytes(package), mode=0o755)
+        content = read_launcher(bin_fd)
+        return content is not None and launcher_matches(package, content)
 
 
 def _receipt(locations, root_identity, lock_identity):
