@@ -577,8 +577,9 @@ and by Studio **Open on Host**. Input was scripted; nobody sat at either system.
   WSLg `1.0.79`, an imported Ubuntu 26.04 base image, Podman `5.7.0`, Mousepad,
   Ristretto and NetSurf. At `4a56420` nothing opened: the mount check overran
   Studio's deadline, and the type query failed on a system without `file`. With
-  `src/` as in `ea810f6` and `file` installed, all 12 opened; Studio reported
-  each as sent but not confirmed.
+  `src/` as in `d220c74` and `file` installed, all 12 opened; Studio reported
+  each as sent but not confirmed. The Linux guest was not rerun after
+  `d220c74`, which changes only the WSL 2 `PATH` filter.
 
 Not covered: a physical desktop, Yakuake, the installation defaults above, an
 Ubuntu from the Microsoft Store with its own default applications, Windows
