@@ -704,6 +704,17 @@ def local_cleanup_unverified(error):
     )
 
 
+def _stopped_by_budget(error):
+    """True when box.run marked a command that the time budget stopped."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if getattr(error, "history_budget_expired", False) is True:
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return False
+
+
 def journal_reason(reason):
     """Keep detailed console reasons compatible with older journal writers."""
     if reason == "snapshot-timeout":
@@ -1232,6 +1243,13 @@ def _recover(
             category = "control-state"
         elif isinstance(exc, box.HistoryPending):
             category = "snapshot-incomplete"
+        elif _stopped_by_budget(exc) and reader_reason in (
+            None,
+            "active-query",
+            "host-database-probe",
+            "startup-failed",
+        ):
+            category = "deadline"
         elif (
             isinstance(reader_reason, str)
             and reader_reason in history_reader.CATEGORIES
