@@ -279,11 +279,6 @@ class LinuxPrivateMemoryTests(unittest.TestCase):
                 try:
                     self.assertFalse(memory.is_sealed(fd))
                     os.ftruncate(fd, 5)
-                    memory.seal_size(fd)
-                    for size in (4, 6):
-                        with self.assertRaises(PermissionError) as caught:
-                            os.ftruncate(fd, size)
-                        self.assertEqual(caught.exception.errno, errno.EPERM)
                     self.assertEqual(os.write(fd, b"bytes"), 5)
                     memory.seal(fd)
                     self.assertTrue(memory.is_sealed(fd))

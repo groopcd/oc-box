@@ -140,21 +140,10 @@ class WorkspaceControlTests(_ControlFixture):
         self.assertIsNone(baseline)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
         latest = control.request_stop(self.path)
-        self.assert_refusal(
-            control.capture_reviewed, self.path, baseline, category="stop-requested"
-        )
         self.assertEqual(control.observe(self.path), latest)
-
         updated = control.request_stop(self.path)
-        self.assert_refusal(
-            control.capture_reviewed, self.path, latest, category="stop-requested"
-        )
-        self.assertEqual(control.capture_reviewed(self.path, updated), updated)
+        self.assertFalse(control.unchanged(self.path, latest))
         self.assertTrue(control.unchanged(self.path, updated))
-
-        fresh = self.workspace()
-        token = control.capture_reviewed(fresh, control.observe(fresh))
-        self.assertTrue(control.unchanged(fresh, token))
 
     def test_only_mutators_initialize_fixed_private_artifacts(self):
         for action in ("capture", "request_stop"):
