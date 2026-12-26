@@ -24,7 +24,7 @@ from oc_box import (
     factory_orch_stages,
     factory_setup,
 )
-from test_factory_orch import Engines, OrchestratorCase, WORKSPACE, plan
+from test_factory_orch import Engines, OrchestratorCase
 
 HOSTILE = {
     "python": [

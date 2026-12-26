@@ -179,7 +179,11 @@ _WHAT = {
     "system": "system package",
     "service": "local service",
 }
-_ASKER = {"planner": "the run's supervisor", "you": "the user", "coordinator": "Factory"}
+_ASKER = {
+    "planner": "the run's supervisor",
+    "you": "the user",
+    "coordinator": "Factory",
+}
 # How an approved system package's installation ended, for those not installed.
 _NOT_INSTALLED = {
     "not-found": "The distribution's repositories have no such package.",
@@ -1978,7 +1982,9 @@ class Orchestrator:
             state = self._install(run, ask)
             if state != "installed":
                 return f"Not installed: {_NOT_INSTALLED[state]}"
-            return f"Installed into the workspace container: {names}. You can use it now."
+            return (
+                f"Installed into the workspace container: {names}. You can use it now."
+            )
         if ask.kind == "service":
             host, port = factory_needs.service(ask.names[0])
             try:
@@ -2567,9 +2573,7 @@ class Orchestrator:
                 if answer == "deny":
                     self._refuse(run, agent, request.ask, "you", message)
                 else:
-                    self._writer(
-                        self._grant, run, agent, request.ask, "you", message
-                    )
+                    self._writer(self._grant, run, agent, request.ask, "you", message)
             else:
                 run.requests.remove(request)
                 if answer == "deny":

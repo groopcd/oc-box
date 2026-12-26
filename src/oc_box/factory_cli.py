@@ -311,7 +311,9 @@ def _print_run(protocol, run):
         elif request["kind"] in protocol.ASKED_KINDS:
             words = protocol.REQUEST_WORDS.get(request["action"], "asks for something")
             named = ", ".join(request["resources"])
-            print(f"Question {request['id']} from {request['agent_id']}: {words}: {named}")
+            print(
+                f"Question {request['id']} from {request['agent_id']}: {words}: {named}"
+            )
             print("  Reason: " + request["message"])
             if warning := protocol.REQUEST_WARNINGS.get(request["action"]):
                 print("  " + warning)

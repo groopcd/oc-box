@@ -771,34 +771,32 @@ _RESULT = _object(
     }
 )
 
-_RUN_FIELDS = (
-    {
-        **_ROW,
-        "source": _choice(SOURCES),
-        "base": _base,  # "HEAD" until the commit is known
-        "approval": _choice(APPROVALS),
-        "permissions": _choice(PERMISSIONS),
-        "max_agents": _int(MIN_AGENTS, MAX_AGENTS),
-        "models": _object({role: _match(MODEL) for role in ROLES}),
-        "warnings": _list(_choice(WARNINGS), len(WARNINGS), unique=True),
-        "truncated": _bool,
-        "stages": _list(
-            _object(
-                {
-                    "id": _choice(STAGES),
-                    "state": _choice(STAGE_STATES),
-                    "detail": _text(DETAIL_BYTES),
-                }
-            ),
-            len(STAGES),
+_RUN_FIELDS = {
+    **_ROW,
+    "source": _choice(SOURCES),
+    "base": _base,  # "HEAD" until the commit is known
+    "approval": _choice(APPROVALS),
+    "permissions": _choice(PERMISSIONS),
+    "max_agents": _int(MIN_AGENTS, MAX_AGENTS),
+    "models": _object({role: _match(MODEL) for role in ROLES}),
+    "warnings": _list(_choice(WARNINGS), len(WARNINGS), unique=True),
+    "truncated": _bool,
+    "stages": _list(
+        _object(
+            {
+                "id": _choice(STAGES),
+                "state": _choice(STAGE_STATES),
+                "detail": _text(DETAIL_BYTES),
+            }
         ),
-        "plan": _null_or(_PLAN_VIEW),
-        "agents": _list(_AGENT, RUN_AGENTS, unique=("id",)),
-        "requests": _list(_PENDING, PENDING_REQUESTS, unique=("id",)),
-        "notes": _list(_NOTE, NOTES_SHOWN, unique=("seq",)),
-        "result": _null_or(_RESULT),
-    }
-)
+        len(STAGES),
+    ),
+    "plan": _null_or(_PLAN_VIEW),
+    "agents": _list(_AGENT, RUN_AGENTS, unique=("id",)),
+    "requests": _list(_PENDING, PENDING_REQUESTS, unique=("id",)),
+    "notes": _list(_NOTE, NOTES_SHOWN, unique=("seq",)),
+    "result": _null_or(_RESULT),
+}
 
 
 def _viewed_run(value):
@@ -813,6 +811,7 @@ def _viewed_run(value):
             and tuple(stage["id"] for stage in run["stages"]) == STAGES
         ),
     )(value)
+
 
 _NEXT = _null_or(_int(1))
 _TEXT_PAGE = _text(PAGE_BYTES, lines=True)
@@ -959,9 +958,7 @@ def _shown_checks(checks):
             **check,
             "name": visible(check["name"], raw=True),
             "argv": shown(check["argv"]),
-            **(
-                {"replaced": shown(check["replaced"])} if "replaced" in check else {}
-            ),
+            **({"replaced": shown(check["replaced"])} if "replaced" in check else {}),
         }
         for check in checks
     ]
@@ -1101,7 +1098,9 @@ _VERDICT = _object(
         "decision": _choice(("approve", "refuse", "suggest")),
         "message": _text(VERDICT_BYTES, lines=True),
     },
-    lambda verdict: verdict["decision"] == "approve" or bool(verdict["message"].strip()),
+    lambda verdict: (
+        verdict["decision"] == "approve" or bool(verdict["message"].strip())
+    ),
 )
 
 

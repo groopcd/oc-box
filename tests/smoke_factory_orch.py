@@ -1131,8 +1131,11 @@ def drive_package(box, config, project, *, open_network):
     )
     check(
         f"{label}: reviewers are told what was added",
-        any(f"python {PACKAGE}" in r["prompt"] for r in Model.seen
-            if r["prompt"].startswith("Review the combined")),
+        any(
+            f"python {PACKAGE}" in r["prompt"]
+            for r in Model.seen
+            if r["prompt"].startswith("Review the combined")
+        ),
     )
     offered = {
         role: {
