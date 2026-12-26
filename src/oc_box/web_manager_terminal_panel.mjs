@@ -522,7 +522,7 @@ export function createManagerTerminalPanel(mount, {
     const [rowField, rows] = reattachMode ? [null, null] : dimension(document, "Rows", rowsDefault, maxRows);
     const status = element(document, "p");
     status.setAttribute("role", "status");
-    const actionStatus = element(document, "p");
+    const actionStatus = element(document, "p", "workspace-manager-terminal-action-status");
     actionStatus.setAttribute("role", "status");
     const windowNotice = element(document, "p", "workspace-manager-terminal-window-status");
     windowNotice.setAttribute("role", "status");

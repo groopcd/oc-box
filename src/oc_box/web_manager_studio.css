@@ -1670,6 +1670,15 @@ input[type="checkbox"] {
   display: none;
 }
 
+/* Its text must not change the terminal's height: a resize drops typed keys. */
+#studio-terminal[data-reattach="true"] > .workspace-manager-card > p.workspace-manager-terminal-action-status {
+  display: block;
+  height: 2.8em;
+  line-height: 1.4;
+  margin: 0;
+  overflow: auto;
+}
+
 #studio-terminal > .workspace-manager-card > * {
   min-width: 0;
   max-width: 100%;
