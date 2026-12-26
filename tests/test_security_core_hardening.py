@@ -26,6 +26,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from oc_box import (
+    host_environment,
     native_preflight,
     oc_box as box,
     resource_monitor,
@@ -53,6 +54,7 @@ class OpenWebSessionIsolationTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"KDE_SESSION_VERSION": "6"}),
+            patch.object(host_environment, "_windows_bridge", ["/mnt/c/Windows"]),
             patch.object(service, "Gateway", return_value=fake_gateway),
             patch.object(service, "api", return_value={"code": "pair1234"}),
             patch.object(service.subprocess, "run") as run_mock,
@@ -73,6 +75,7 @@ class OpenWebSessionIsolationTests(unittest.TestCase):
             kwargs.get("input"), "http://127.0.0.1:43210/auth/connect/pair1234"
         )
         self.assertEqual(kwargs["env"].get("KDE_SESSION_VERSION"), "6")
+        self.assertTrue(kwargs["env"]["PATH"].endswith("/mnt/c/Windows"))
 
     def test_isolated_host_python_never_imports_malicious_cwd_webbrowser_py(self):
         with tempfile.TemporaryDirectory(prefix="oc-box-c01e-") as tmp:

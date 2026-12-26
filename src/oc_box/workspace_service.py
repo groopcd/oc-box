@@ -4032,6 +4032,10 @@ def open_web_session(box, data, connection, args):
         if not args.no_open:
             # Browser activation is explicit, but must not inherit decrypted
             # vault values or provider tokens from the launching host shell.
+            if __package__:
+                from . import host_environment
+            else:
+                import host_environment
             clean = box.maintenance_host_env()
             for key in (
                 "DISPLAY",
@@ -4055,7 +4059,7 @@ def open_web_session(box, data, connection, args):
                 input=link,
                 text=True,
                 cwd="/",
-                env=clean,
+                env=host_environment.with_windows_bridge(clean),
                 check=False,
                 timeout=15,
                 stdout=subprocess.DEVNULL,
