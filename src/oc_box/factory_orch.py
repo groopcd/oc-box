@@ -108,6 +108,15 @@ _DENIED = (
     "classify",
 )
 _UNAVAILABLE_TO_AGENTS = ("question", "generate_*", "classify")
+_PLANNER_TOOLS = (  # reading and the web
+    "read",
+    "glob",
+    "grep",
+    "external_directory",
+    "skill",
+    "webfetch",
+    "websearch",
+)
 _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
 _PENDING = 64  # requests kept per run
 _REMOVALS = 2  # engines removing results or old programs at once
@@ -207,15 +216,28 @@ def session_rules(kind, general=None):
 
     Builders follow the rules of the workspace's ``general`` subagent, so their
     own subagents inherit them. With ``ask``, a shell command is confirmed even
-    where those rules allow it. Without the rules, stricter ones apply.
-    Reviewers only read.
+    where those rules allow it. The planner, also as the run's supervisor, only
+    reads and uses the web as far as those rules allow: everything else is
+    denied, so no MCP or plugin tool is allowed whatever they say. Without the
+    rules, stricter ones apply. Reviewers only read.
     """
 
     def rule(action, effect):
         return {"action": action, "resource": "*", "effect": effect}
 
+    if general and kind == "planner":
+        return [rule("*", "deny")] + [
+            {
+                **item,
+                "action": action,
+                "effect": "deny" if item["effect"] == "ask" else item["effect"],
+            }
+            for item in general
+            for action in _PLANNER_TOOLS
+            if wildcard(action, item["action"])
+        ]
     if general and kind != "read-only":
-        effects = {"auto": {"ask": "allow"}, "planner": {"ask": "deny"}}.get(kind, {})
+        effects = {"auto": {"ask": "allow"}}.get(kind, {})
         rules = [
             {**item, "effect": effects.get(item["effect"], item["effect"])}
             for item in general
@@ -229,10 +251,7 @@ def session_rules(kind, general=None):
                 if item["effect"] == "allow" and wildcard("shell", item["action"]):
                     confirmed.append({**item, "action": "shell", "effect": "ask"})
             rules = confirmed
-        if kind == "planner":
-            rules += [rule("edit", "deny"), rule("shell", "deny")]
-        else:
-            rules += [rule("factory_note", "allow"), rule("factory_request", "allow")]
+        rules += [rule("factory_note", "allow"), rule("factory_request", "allow")]
         # Nobody answers free questions, and only the run's model is relayed.
         return rules + [rule(action, "deny") for action in _UNAVAILABLE_TO_AGENTS]
     if kind in ("read-only", "planner"):
@@ -966,7 +985,7 @@ class Orchestrator:
         if self.ask_websites and args.get("network"):
             args["network"] = "ask"
         if args.get("setup"):
-            args["keyed"] = run.keyed
+            args["keyed"] = run.keyed if args.get("mcp", True) else []
         return self._link(run).call(
             "open",
             {"agent": agent.id, "ref": agent.model, "base": run.base, **args},
@@ -1184,6 +1203,7 @@ class Orchestrator:
             rules=session_rules("planner", general),
             project_config=True,
             setup=True,
+            mcp=False,
         )
         self._report_setup(run, planner, opened)
         base = opened.get("commit")

@@ -60,6 +60,31 @@ class BuildTests(SetupFixture):
         self.assertEqual(set(setup.config), {"websearch"})
         self.assertNotIn("SYNTHETIC-KEY", json.dumps(setup.config))
 
+    def test_a_setup_without_mcp_has_no_server_relay_key_or_script(self):
+        (self.directory / "server.py").write_text("print()\n")
+        servers = {
+            "remote": {"type": "remote", "url": "https://example.test/mcp"},
+            "local": {
+                "type": "local",
+                "command": ["python3", str(self.directory / "server.py")],
+                "environment": {"TOOL_KEY": "SYNTHETIC-KEY"},
+            },
+            "unlisted": {
+                "type": "local",
+                "command": ["x"],
+                "environment": {"TOOL_KEY": "SYNTHETIC-KEY"},
+            },
+        }
+        full = self.build({"mcp": {"servers": servers}}, keyed=["local"])
+        self.assertTrue(full.config["mcp"] and full.relayed and full.left_out)
+        self.assertTrue([name for name in full.files if "/server-" in name])
+        bare = self.build({"mcp": {"servers": servers}}, keyed=["local"], mcp=False)
+        self.assertNotIn("mcp", bare.config)
+        self.assertEqual((bare.servers, bare.relayed, bare.left_out), ([], [], []))
+        self.assertEqual(set(bare.files), {"config/opencode/AGENTS.md"})
+        self.assertNotIn("SYNTHETIC-KEY", json.dumps(bare.config))
+        self.assertEqual(bare.folders, full.folders)  # the rest stays
+
     def test_folders_are_read_in_place_and_instructions_copied(self):
         setup = self.build({})
         self.assertEqual(setup.folders, [str(self.directory / "plugins")])

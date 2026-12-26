@@ -22,6 +22,7 @@ from oc_box import (
     factory_orch_host,
     factory_orch_protocol as protocol,
     factory_orch_stages,
+    factory_setup,
 )
 from test_factory_orch import Engines, OrchestratorCase, WORKSPACE, plan
 
@@ -354,6 +355,20 @@ class EngineRequestTests(unittest.TestCase):
             for _ in range(factory_needs.PER_AGENT)
         )
         self.assertEqual(accepted, factory_needs.PER_RUN - factory_needs.PER_AGENT)
+
+    def test_a_setup_without_mcp_is_made_apart_from_the_full_one(self):
+        made = []
+
+        def load(workspace, neutral, *, home, project, keyed, mcp):
+            made.append(mcp)
+            return factory_setup.Setup()
+
+        self.engine.workspace = object()
+        with patch.object(self.engine, "_neutral", return_value="/n"):
+            with patch.object(factory_setup, "load", load):
+                for mcp in (False, True, True, False):
+                    self.engine._workspace_setup(frozenset(), mcp)
+        self.assertEqual(made, [False, True, False])
 
     def test_an_install_takes_only_valid_names_and_nothing_after_the_stop(self):
         with patch.object(

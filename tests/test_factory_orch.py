@@ -554,6 +554,51 @@ class SubagentRuleTests(OrchestratorCase):
             factory_orch.session_rules("read-only"),
         )
 
+    def test_the_planner_gets_no_mcp_or_plugin_tools(self):
+        def rule(action, effect="allow", resource="*"):
+            return {"action": action, "resource": resource, "effect": effect}
+
+        general = [
+            rule("*"),
+            rule("github_*"),
+            rule("read", "ask", "*.env"),
+            rule("webfetch", "deny", "https://blocked.example/*"),
+        ]
+        planner = factory_orch.session_rules("planner", general)
+        for action in (
+            "github_create_issue",
+            "exa_search",
+            "plugin_tool",
+            "execute",
+            "subagent",
+            "factory_note",
+            "factory_request",
+            "edit",
+            "shell",
+            "question",
+        ):
+            self.assertEqual(self.effect(planner, action), "deny", action)
+        for action in ("read", "glob", "grep", "webfetch", "websearch", "skill"):
+            self.assertEqual(self.effect(planner, action), "allow", action)
+        # The subagent's refusals and questions still refuse.
+        self.assertEqual(self.effect(planner, "read", "app/.env"), "deny")
+        self.assertEqual(
+            self.effect(planner, "webfetch", "https://blocked.example/x"), "deny"
+        )
+        for permissions in ("ask", "auto"):
+            builder = factory_orch.session_rules(permissions, general)
+            self.assertEqual(self.effect(builder, "github_create_issue"), "allow")
+
+    def test_only_the_planner_is_opened_without_mcp_servers(self):
+        factory_orch_daemon.tool_servers(self.registration, allow=["files"])
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        planner = self.engines.called("open", "planner")[0]
+        self.assertEqual((planner.get("mcp"), planner["keyed"]), (False, []))
+        builder = self.engines.called("open", "t1")[0]
+        self.assertNotIn("mcp", builder)
+        self.assertEqual(builder["keyed"], ["files"])
+
     def test_auto_runs_commands_but_keeps_refusals(self):
         builder = self.rules("auto")["t1"]
         self.assertEqual(self.effect(builder, "shell", "ls"), "allow")
@@ -2595,9 +2640,9 @@ class ReopenTests(StoredResultsCase):
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
 
         self.ready()
-        for agent in ("planner", "t1"):
+        for agent, keyed in (("planner", []), ("t1", ["search"])):
             (opened,) = self.engines.called("open", agent)
-            self.assertEqual(opened["keyed"], ["search"], agent)
+            self.assertEqual(opened["keyed"], keyed, agent)
 
     def test_a_damaged_list_of_servers_gives_agents_no_keys(self):
         saved = self.registration.parent / "factory" / protocol.TOOL_SERVERS_FILE

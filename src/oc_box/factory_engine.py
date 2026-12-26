@@ -903,7 +903,7 @@ class Engine:
         self.old_home = None
         self.workspace = None
         self.setup, self._loading = None, threading.Lock()
-        self._keyed = frozenset()  # what ``setup`` was made with
+        self._made_with = None  # the arguments of ``setup``
         self.routes = {}  # model reference: (route, variant entry)
         self.services = factory_relay.Services()  # enabled for the run
         self.host_networks = (
@@ -995,9 +995,9 @@ class Engine:
         os.makedirs(neutral, 0o700, exist_ok=True)
         return neutral
 
-    def _workspace_setup(self, keyed):
+    def _workspace_setup(self, keyed, mcp):
         with self._loading:
-            if self.setup is None or keyed != self._keyed:
+            if self.setup is None or (keyed, mcp) != self._made_with:
                 if self.workspace is None:
                     raise Fault("server")
                 try:
@@ -1007,10 +1007,11 @@ class Engine:
                         home=self.home,
                         project=self.project,
                         keyed=keyed,
+                        mcp=mcp,
                     )
                 except (AttributeError, KeyError, TypeError, ValueError, OSError):
                     raise Fault("server") from None
-                self._keyed = keyed
+                self._made_with = keyed, mcp
             return self.setup
 
     def _await_servers(self, agent, names):
@@ -1086,7 +1087,8 @@ class Engine:
         (``[host, port]``) enabled for the run; ``"ask"`` gives HTTPS to the
         approved ``hosts`` and asks about others; otherwise there is none.
         ``setup`` true gives the workspace's OpenCode setup, with the local MCP
-        servers named in ``keyed`` allowed their environment variables.
+        servers named in ``keyed`` allowed their environment variables, or with
+        ``mcp`` false none of its MCP servers.
         """
         network = args.get("network")
         if network and network is not True and network != "ask":
@@ -1106,7 +1108,10 @@ class Engine:
         variant = args["ref"].partition("#")[2] or None
         directory = os.path.join(os.path.realpath(self.root), self.run_id, ident)
         config, env, forward = {}, {}, {}
-        setup = self._workspace_setup(frozenset(keyed)) if args.get("setup") else None
+        setup = None
+        if args.get("setup"):
+            mcp = args.get("mcp") is not False
+            setup = self._workspace_setup(frozenset(keyed), mcp)
         relayed = setup.relayed if setup else []
         token = secrets.token_urlsafe(32)  # opens the MCP relay, not a server
         if setup:

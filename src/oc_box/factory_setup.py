@@ -339,11 +339,14 @@ class _Builder:
         return {"type": "local", **kept, "command": words}
 
 
-def build(documents, statuses, *, directory, home, project, signed_in=(), keyed=()):
+def build(
+    documents, statuses, *, directory, home, project, signed_in=(), keyed=(), mcp=True
+):
     """A ``Setup`` from the server's configuration files and MCP statuses.
 
     ``signed_in`` names the MCP servers with a stored sign-in, ``keyed`` the local
-    ones the user allows their environment variables.
+    ones the user allows their environment variables. With ``mcp`` false there is
+    no server, nor its script or key.
     """
     builder = _Builder(
         os.path.realpath(directory),
@@ -381,7 +384,7 @@ def build(documents, statuses, *, directory, home, project, signed_in=(), keyed=
             for name, value in agents.items()
         }
     listed = {}
-    for name, server in servers.items():
+    for name, server in servers.items() if mcp else ():
         result = builder.server(name, server, statuses.get(name))
         if isinstance(result, str):
             setup.left_out.append(f"MCP server {name}: {result}")
@@ -429,22 +432,25 @@ def _signed_in(workspace, neutral, documents):
     return set()
 
 
-def load(workspace, neutral, *, home, project, keyed=()):
+def load(workspace, neutral, *, home, project, keyed=(), mcp=True):
     """The setup, as the workspace server reports it for a folder of its own."""
     documents = workspace.get("/api/config", location=neutral, kind=list)
     documents = [d for d in documents if isinstance(d, dict)]
-    statuses = {}
-    with contextlib.suppress(AttributeError, KeyError, TypeError):
-        for server in workspace.get("/api/mcp", location=True)["data"]:
-            statuses[server["name"]] = server["status"]["status"]
+    statuses, signed_in = {}, set()
+    if mcp:
+        with contextlib.suppress(AttributeError, KeyError, TypeError):
+            for server in workspace.get("/api/mcp", location=True)["data"]:
+                statuses[server["name"]] = server["status"]["status"]
+        signed_in = _signed_in(workspace, neutral, documents)
     return build(
         documents,
         statuses,
         directory=os.path.join(home, ".config", "opencode"),
         home=home,
         project=project,
-        signed_in=_signed_in(workspace, neutral, documents),
+        signed_in=signed_in,
         keyed=keyed,
+        mcp=mcp,
     )
 
 
