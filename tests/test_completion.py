@@ -80,6 +80,8 @@ fi
             set(self.complete("factory", "app")), {"approve-plan", "apply"}
         )
         self.assertEqual(self.complete("factory", "goal", "--approval", "s"), ["start"])
+        self.assertEqual(self.complete("factory", "tool"), ["tool-keys"])
+        self.assertEqual(self.complete("factory", "tool-keys", "--a"), ["--allow"])
         self.assertEqual(self.complete("factory", "goal", "--base", ""), [])
         self.assertEqual(self.complete("factory", "goal", "--reviewer", ""), [])
         self.assertEqual(
