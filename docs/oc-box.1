@@ -2457,7 +2457,7 @@ On launch, global OpenCode configuration, agents, skills, local plugins, and MCP
 .PP
 **Secrets in copied configuration.** With a saved credential mode of \fBnone\fR, and always for \fB\-\-seed\-config\fR, secrets typed into the host configuration are not copied. The saved mode decides: a \fBvault\fR workspace with no vault to use still receives the configuration as written. These are left out:
 .IP "\(bu" 2
-API keys, tokens, passwords, client secrets and similar settings in \fBopencode.json(c)\fR and \fBconfig.json\fR;
+API keys, tokens, passwords, client secrets and similar settings in \fBopencode.json(c)\fR and \fBconfig.json\fR, and every value inside a \fBsecrets\fR, \fBtokens\fR, \fBcredentials\fR or \fBapiKeys\fR block;
 .IP "\(bu" 2
 HTTP header values;
 .IP "\(bu" 2

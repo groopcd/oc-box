@@ -4061,11 +4061,17 @@ def _config_archive_paths(source):
 
 _CONFIG_REFERENCE = re.compile(r"\{(?:env|file):[^{}]*\}")
 _SECRET_SETTING = re.compile(
-    r"(?:apikey|accesskey|accesskeyid|privatekey|secret|token|password|passwd"
-    r"|passphrase|credentials?|authorization|cookie)$"
+    r"(?:(?:api|access|secret|private|service|servicerole|app|application|master"
+    r"|admin|encryption|signing|session|auth|license|subscription)keys?"
+    r"|accesskeyid|secret|token|password|passwd|passphrase|credentials?"
+    r"|authorization|bearer|cookie|jwt|dsn|connectionstring)$|^pat$"
 )
+# Below one of these every value counts, whatever it is called.
+_SECRET_GROUP = re.compile(r"(?:secrets|tokens|credentials|apikeys|secretkeys)$")
 _SECRET_VARIABLE = re.compile(
-    r"KEY|TOKEN|SECRET|PASS|PWD|CRED|AUTH|COOKIE|DSN|(?:^|_)PAT(?:_|$)", re.I
+    r"KEY|TOKEN|SECRET|PASS|PWD|CRED|AUTH|COOKIE|DSN|JWT|BEARER|CONNECTION"
+    r"|(?:^|_)PAT(?:_|$)",
+    re.I,
 )
 
 
@@ -4076,10 +4082,25 @@ def _holds_literal(value):
     return bool(value) and not (references and re.fullmatch(scheme, rest, re.I))
 
 
-def _without_literal_secrets(value, section=None):
+def _setting_group(name, outer):
+    """How the values below a setting are treated."""
+    if outer == "secrets" or _SECRET_GROUP.search(name):
+        return "secrets"
+    if name.endswith("headers"):
+        return "headers"
+    return "env" if name in ("env", "environment", "envvars") else None
+
+
+def _without_literal_secrets(value, group=None):
     """Drop keys, headers and secret variables typed into host OpenCode config."""
     if isinstance(value, list):
-        return [_without_literal_secrets(item) for item in value]
+        return [
+            _without_literal_secrets(item, group)
+            for item in value
+            if not (
+                group == "secrets" and isinstance(item, str) and _holds_literal(item)
+            )
+        ]
     if not isinstance(value, dict):
         return value
     result = {}
@@ -4088,16 +4109,17 @@ def _without_literal_secrets(value, section=None):
         if name in ("permission", "permissions"):
             result[name] = item
             continue
+        plain = re.sub(r"[-_. ]", "", name.lower())
         if isinstance(item, str) and _holds_literal(item):
-            if section == "headers":
+            if group in ("headers", "secrets"):
                 continue
-            if section in ("env", "environment") and (
+            if group == "env" and (
                 _SECRET_VARIABLE.search(name) or re.search(r"://[^/\s]*:[^/\s]*@", item)
             ):
                 continue
-            if _SECRET_SETTING.search(re.sub("[-_]", "", name.lower())):
+            if _SECRET_SETTING.search(plain):
                 continue
-        result[name] = _without_literal_secrets(item, name)
+        result[name] = _without_literal_secrets(item, _setting_group(plain, group))
     return result
 
 
@@ -4110,20 +4132,34 @@ def _is_standalone_seed_secret_file(relative):
     return (
         name
         in (
-            "auth.json",
-            "mcp-auth.json",
-            "credentials.json",
             ".env",
             ".npmrc",
             ".netrc",
+            ".pypirc",
+            "keys.json",
+            "keys.yaml",
+            "keys.yml",
+            "id_rsa",
+            "id_dsa",
+            "id_ecdsa",
+            "id_ed25519",
         )
-        or name.startswith(".env.")
-        or name.endswith((".pem", ".key"))
+        or name.startswith((".env.", "cookies."))
+        or name.endswith((".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"))
         or ("auth" in name and name.endswith(".json"))
-        or ("credential" in name and name.endswith(".json"))
-        or "token" in name
-        or "secret" in name
         or ("account" in name and name.endswith(".json"))
+        or any(
+            word in name
+            for word in (
+                "token",
+                "secret",
+                "credential",
+                "passw",
+                "apikey",
+                "api_key",
+                "api-key",
+            )
+        )
     )
 
 

@@ -6871,7 +6871,8 @@ workspace with no vault to use still receives the configuration as
 written.  These are left out:
 
    • API keys, tokens, passwords, client secrets and similar settings in
-     ‘opencode.json(c)’ and ‘config.json’;
+     ‘opencode.json(c)’ and ‘config.json’, and every value inside a
+     ‘secrets’, ‘tokens’, ‘credentials’ or ‘apiKeys’ block;
    • HTTP header values;
    • MCP, LSP and formatter environment variables with secret-looking
      names or a password in a URL;
@@ -8010,13 +8011,13 @@ Node: Sessions and recovery366096
 Node: Devices and host permissions373066
 Node: Resource reports375423
 Node: Configuration and environment377785
-Node: Files397419
-Node: Exit status408417
-Node: Examples409825
-Node: Troubleshooting411993
-Node: Installation and manuals424748
-Node: Authors and license435539
-Node: See also436146
+Node: Files397520
+Node: Exit status408518
+Node: Examples409926
+Node: Troubleshooting412094
+Node: Installation and manuals424849
+Node: Authors and license435640
+Node: See also436247
 
 End Tag Table
 

@@ -1187,7 +1187,13 @@ class SeededConfigSecretTests(unittest.TestCase):
             }
         },
         "providers": {
-            "second": {"settings": {"apiKey": "{env:SECOND_API_KEY}", "maxTokens": 9}}
+            "second": {
+                "settings": {
+                    "apiKey": "{env:SECOND_API_KEY}",
+                    "secretKey": "LITERAL-secret-key",
+                    "maxTokens": 9,
+                }
+            }
         },
         "mcp": {
             "remote": {
@@ -1276,6 +1282,57 @@ class SeededConfigSecretTests(unittest.TestCase):
                 self.assertEqual(copied["permission"], self.CONFIG["permission"])
                 if release.startswith("2"):
                     self.assertIn("oc-box-v1-provider-config.json", files)
+
+    def test_credential_names_and_blocks_are_recognised(self):
+        names = (
+            "apiKey apiKeys secretKey secretAccessKey accessKeyId sessionToken "
+            "clientSecret serviceKey appKey applicationKey serviceRoleKey masterKey "
+            "adminKey signingKey encryptionKey sessionKey authKey subscriptionKey "
+            "licenseKey bearer jwt dsn connectionString pat api.key password"
+        ).split()
+        tree = {
+            "options": {name: "LITERAL" for name in names},
+            "apiKeys": ["LITERAL"],
+            "secrets": {"github": "LITERAL", "nested": [{"value": "LITERAL"}]},
+            "tokens": {"first": "LITERAL"},
+            "credentials": {"value": "LITERAL"},
+            "customHeaders": {"x-custom": "LITERAL"},
+            "environment": {
+                name: "LITERAL" for name in ("JWT", "BEARER", "CONNECTION_STRING")
+            },
+        }
+        self.assertNotIn("LITERAL", json.dumps(box._without_literal_secrets(tree)))
+
+    def test_ordinary_settings_are_still_copied(self):
+        tree = {
+            "options": {
+                "publicKey": "pk",
+                "accountId": "id",
+                "region": "eu",
+                "keyFilename": "/path/to/file",
+                "maxTokens": "100",
+                "tokenizer": "name",
+                "pattern": "*.py",
+                "secrets": {"github": "{env:GITHUB_TOKEN}"},
+            },
+            "keybinds": {"keys": {"leader": "ctrl+x"}},
+            "provider": {"env": ["EXAMPLE_API_KEY"]},
+            "lsp": {"server": {"env": {"LOG_LEVEL": "debug"}}},
+        }
+        self.assertEqual(box._without_literal_secrets(tree), tree)
+
+    def test_credential_file_names_are_recognised(self):
+        held = (
+            "keys.json api_keys.yaml provider.env passwords.txt .git-credentials "
+            ".pypirc id_rsa id_ed25519 store.p12 app.keystore cert.pfx credentials "
+            "credentials.yaml cookies.txt apikey.txt service-account.json .env"
+        ).split()
+        for name in held:
+            with self.subTest(name=name):
+                self.assertTrue(box._is_standalone_seed_secret_file(Path(name)))
+        for name in ("opencode.json", "keybinds.md", "environment.ts", "author.md"):
+            with self.subTest(name=name):
+                self.assertFalse(box._is_standalone_seed_secret_file(Path(name)))
 
     def test_other_credential_modes_copy_the_config_unchanged(self):
         files = self.copy_config({"opencode_version": "1.19.5"})

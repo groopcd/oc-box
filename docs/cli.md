@@ -6225,7 +6225,8 @@ copied. The saved mode decides: a `vault` workspace with no vault to use still
 receives the configuration as written. These are left out:
 
 * API keys, tokens, passwords, client secrets and similar settings in
-  `opencode.json(c)` and `config.json`;
+  `opencode.json(c)` and `config.json`, and every value inside a `secrets`,
+  `tokens`, `credentials` or `apiKeys` block;
 * HTTP header values;
 * MCP, LSP and formatter environment variables with secret-looking names or a
   password in a URL;
