@@ -484,6 +484,8 @@ Studio does not back up, restore, or remove workspaces; use @code{oc-box backup}
 
 Optional restriction flags @code{--read-only} and @code{--send-only} (mutually exclusive) limit Studio to read-only browsing or text-Send-only access without composer setters, terminals, or manager writes. These modes offer **Chat** and **Original OpenCode** views for the selected session. @code{--no-open} prints the one-use Studio link without launching a host browser, and @code{--port N} selects the manager loopback port (@code{0} by default). Press @code{Ctrl-C} (or @code{Enter} on an interactive terminal) to disconnect Studio cleanly.
 
+The one-use link waits about 30 seconds for a browser to connect, or 5 minutes with @code{--ssl}, @code{--ssh} or @code{--ssh-host}. If none finishes connecting, @code{oc-box web} says so on the same terminal and ends with exit status 0; run it again for a new link.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on @code{127.0.0.1} (@code{manager} and @code{native}) with exact @code{Host}/@code{Origin} port checks, both ports must be forwarded 1:1. Two workflows are supported.

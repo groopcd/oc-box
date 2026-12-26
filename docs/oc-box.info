@@ -1417,6 +1417,11 @@ browser, and ‘--port N’ selects the manager loopback port (‘0’ by
 default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to
 disconnect Studio cleanly.
 
+The one-use link waits about 30 seconds for a browser to connect, or 5
+minutes with ‘--ssl’, ‘--ssh’ or ‘--ssh-host’.  If none finishes
+connecting, ‘oc-box web’ says so on the same terminal and ends with exit
+status 0; run it again for a new link.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on ‘127.0.0.1’ (‘manager’ and
@@ -7872,20 +7877,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options250122
-Node: Lifecycle and persistence352889
-Node: Distribution images355543
-Node: Sessions and recovery361202
-Node: Devices and host permissions368172
-Node: Resource reports370529
-Node: Configuration and environment372891
-Node: Files389502
-Node: Exit status400500
-Node: Examples401908
-Node: Troubleshooting404076
-Node: Installation and manuals416747
-Node: Authors and license427538
-Node: See also428145
+Node: Options250387
+Node: Lifecycle and persistence353154
+Node: Distribution images355808
+Node: Sessions and recovery361467
+Node: Devices and host permissions368437
+Node: Resource reports370794
+Node: Configuration and environment373156
+Node: Files389767
+Node: Exit status400765
+Node: Examples402173
+Node: Troubleshooting404341
+Node: Installation and manuals417012
+Node: Authors and license427803
+Node: See also428410
 
 End Tag Table
 

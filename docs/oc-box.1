@@ -446,6 +446,8 @@ Studio does not back up, restore, or remove workspaces; use \fBoc\-box backup\fR
 .PP
 Optional restriction flags \fB\-\-read\-only\fR and \fB\-\-send\-only\fR (mutually exclusive) limit Studio to read\-only browsing or text\-Send\-only access without composer setters, terminals, or manager writes. These modes offer **Chat** and **Original OpenCode** views for the selected session. \fB\-\-no\-open\fR prints the one\-use Studio link without launching a host browser, and \fB\-\-port N\fR selects the manager loopback port (\fB0\fR by default). Press \fBCtrl\-C\fR (or \fBEnter\fR on an interactive terminal) to disconnect Studio cleanly.
 .PP
+The one\-use link waits about 30 seconds for a browser to connect, or 5 minutes with \fB\-\-ssl\fR, \fB\-\-ssh\fR or \fB\-\-ssh\-host\fR\&. If none finishes connecting, \fBoc\-box web\fR says so on the same terminal and ends with exit status 0; run it again for a new link.
+.PP
 **Accessing Studio over SSH**
 .PP
 Because Studio binds two loopback origins on \fB127.0.0.1\fR (\fBmanager\fR and \fBnative\fR) with exact \fBHost\fR/\fBOrigin\fR port checks, both ports must be forwarded 1:1. Two workflows are supported.
