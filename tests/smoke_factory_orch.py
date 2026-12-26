@@ -333,6 +333,7 @@ def serve(config):
         orchestrator = factory_orch.Orchestrator(
             Host(config), directory, WORKSPACE, book.generation
         )
+        orchestrator.ask_websites = True  # this smoke answers a website question
         factory_service._listen(
             address,
             book,

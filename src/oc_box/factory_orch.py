@@ -415,6 +415,10 @@ class Run:
 class Orchestrator:
     """One workspace's runs. ``directory`` is the private Factory state folder."""
 
+    # Planners, builders and resolvers reach every public website. True instead
+    # asks the user before each new one and gives the planner no network.
+    ask_websites = False
+
     def __init__(self, host, directory, workspace_id, generation, *, interval=1.0):
         self._host, self._directory = host, directory
         self.workspace_id, self.generation = workspace_id, generation
@@ -822,6 +826,8 @@ class Orchestrator:
             return agent
 
     def _open(self, run, agent, **args):
+        if self.ask_websites and args.get("network"):
+            args["network"] = "ask"
         return self._link(run).call(
             "open",
             {"agent": agent.id, "ref": agent.model, "base": run.base, **args},
@@ -1019,6 +1025,7 @@ class Orchestrator:
         opened = self._open(
             run,
             planner,
+            network=not self.ask_websites,
             access="read-only",
             rules=session_rules("planner", general),
             project_config=True,

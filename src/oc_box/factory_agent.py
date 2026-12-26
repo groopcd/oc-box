@@ -86,6 +86,7 @@ REASONS = {
     "step": "The command is not valid.",
     "changes": "The agent's changes could not be listed.",
     "stopped": "The agent was stopped while this was running.",
+    "network": "The agent's network setting is not valid.",
 }
 
 
@@ -437,6 +438,17 @@ def _extras(config, env, forward):
     return copy.deepcopy(config), env, forward
 
 
+def _proxy_environment():
+    """What sends an open agent's clients to its proxy; loopback stays direct."""
+    address = f"http://127.0.0.1:{PROXY_PORT}"
+    env = {}
+    for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+        env[name] = env[name.lower()] = address
+    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost,::1,0.0.0.0"
+    env["NODE_USE_ENV_PROXY"] = "1"  # Node reads the variables only with this
+    return env
+
+
 @contextlib.contextmanager
 def _standard_input(data):
     if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -527,6 +539,13 @@ class Agent:
     ``config_extra``, ``env_extra`` and ``forward_extra`` (loopback port to Unix
     socket) reach the agent's server only, never ``prepare`` or ``run_step``.
 
+    With ``network="open"`` the server and its commands also get name lookups and
+    a proxy to every public address (``factory_relay.OpenProxy``). Local or
+    private destinations are only those in ``services``, pairs of host and port
+    or a ``factory_relay.Services`` shared with other agents; ``self.services``
+    can be extended while the agent runs. ``prepare`` and ``run_step`` never get
+    this.
+
     With ``project_config=False`` OpenCode loads no configuration, instructions,
     skills, plugins or MCP servers from the checkout, except that it still adds a
     nested ``AGENTS.md`` when it reads a file beside or below it. Keep content
@@ -551,6 +570,8 @@ class Agent:
         config_extra=None,
         env_extra=None,
         forward_extra=None,
+        network=None,
+        services=(),
         budget=None,
         run_budget=None,
         project_config=True,
@@ -581,14 +602,26 @@ class Agent:
         self._steps = set()  # commands running to completion
         self._stops, self._cancelled = 0, False
         self._server = self._relay = self._original = self._drain = None
+        self._proxy = self._resolver = None
         self._owned = False  # only a folder this object made may be removed
         self.state = "new"
         self.relay_stats, self.egress_events = {}, []
+        self.network_stats = {}  # outcomes of open connections, never where to
         # Spending ceilings; agents of one run share the second one.
         self.budget = budget or factory_relay.Budget()
         self.run_budget = run_budget or factory_relay.run_budget(
             os.path.dirname(self.directory)
         )
+        if network not in (None, "open"):
+            raise AgentError("network")
+        if network and PROXY_PORT in self._forward_extra:
+            raise AgentError("extra")
+        try:
+            if not isinstance(services, factory_relay.Services):
+                services = factory_relay.Services(services)
+        except (TypeError, ValueError):
+            raise AgentError("network") from None
+        self.network, self.services = network, services
 
     def __enter__(self):
         return self
@@ -952,9 +985,12 @@ class Agent:
         agents["title"] = {**agents.get("title", {}), "disabled": True}
         # The project could otherwise choose "sh", which reads no BASH_ENV.
         shell = {"shell": "/bin/bash"} if os.path.exists("/bin/bash") else {}
+        # With open network access a project could have its sessions published.
+        share = {"share": "disabled"} if self.network else {}
         return {
             **self._config_extra,
             **shell,
+            **share,
             "update": "disable",
             "model": name,
             "agents": agents,
@@ -1052,6 +1088,14 @@ class Agent:
         env["BASH_ENV"] = factory_sandbox.COMMAND_LIMITS
         env["OPENCODE_PASSWORD"] = self._password
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
+        forward = {**self._forward_extra, MODEL_PORT: model}
+        resolver = None
+        if self.network:
+            env.update(_proxy_environment())
+            forward[PROXY_PORT] = os.path.join(self._ctl, "open.sock")
+            resolver = os.path.join(self._ctl, "dns.sock")
+            self._proxy = factory_relay.OpenProxy(forward[PROXY_PORT], self.services)
+            self._resolver = factory_relay.DnsResolver(resolver)
         self.state = "running"
         api = os.path.join(self._ctl, "api.sock")
         with factory_relay.unix_listener(api) as listener:
@@ -1067,9 +1111,13 @@ class Agent:
                 ],
                 env=env,
                 cwd=self.clone,
-                forward={**self._forward_extra, MODEL_PORT: model},
+                forward=forward,
                 api_fd=listener.fileno(),
             )
+            if resolver:
+                spec["resolver"] = resolver
+                connections = factory_relay.OPEN_CONNECTIONS
+                spec["connections"] = {str(PROXY_PORT): connections}
             spec["command_processes"] = factory_sandbox.PROCESS_LIMIT - _SERVER_THREADS
             spec["read"] = self.readable
             # Closing stdin stops the server, also if this process dies.
@@ -1259,6 +1307,13 @@ class Agent:
                 self._relay.close()
                 self.relay_stats = self._relay.stats
                 self._relay = None
+            if self._proxy is not None:
+                self._proxy.close()
+                self.network_stats = dict(self._proxy.stats)
+                self._proxy = None
+            if self._resolver is not None:
+                self._resolver.close()
+                self._resolver = None
             for process in list(self._steps):
                 factory_sandbox.end(process)
             server, self._server = self._server, None

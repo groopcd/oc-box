@@ -1219,7 +1219,7 @@ class _GoalForm(_OrchModal):
                 )
                 yield Label("Permissions")
                 yield Select(
-                    [("Ask each time", "ask"), ("Auto (network still asks)", "auto")],
+                    [("Ask each time", "ask"), ("Auto", "auto")],
                     value=self.permissions,
                     allow_blank=False,
                     id="orch-permissions",
@@ -2412,7 +2412,7 @@ class OrchPanel(Vertical, can_focus=True):
     def action_permissions(self):
         self.permissions = "auto" if self.permissions == "ask" else "ask"
         self.app._message(
-            "New goals run agents without asking; network access still asks."
+            "New goals run agents without asking."
             if self.permissions == "auto"
             else "New goals ask before agents run commands."
         )

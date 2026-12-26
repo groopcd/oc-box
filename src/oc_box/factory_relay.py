@@ -9,11 +9,17 @@ the sandbox:
 * ``EgressProxy``: HTTPS CONNECT to an explicit host list, used for the package
   registries while dependencies are prepared. Hosts can be approved later, or
   decided when an agent first asks for them.
+* ``OpenProxy``: for agents with open network access. CONNECT to any port and
+  plain HTTP, to public addresses and to local or private services that were
+  enabled.
+* ``DnsResolver``: A and AAAA answers for such an agent.
 
 Nothing here logs request or response content.
 """
 
+import collections
 import contextlib
+import errno
 import hmac
 import http.client
 import ipaddress
@@ -23,6 +29,7 @@ import re
 import select
 import socket
 import ssl
+import struct
 import threading
 import time
 from dataclasses import dataclass, field
@@ -107,6 +114,13 @@ _ERROR_TYPES = {
     502: "api_error",
 }
 _TUNNELS_AT_ONCE = 64
+# Open network access, for each agent: connections at once, the largest request
+# and reply heads, and how long a head, a connection attempt and silence may take.
+OPEN_CONNECTIONS = 128
+_HEAD_LIMIT, _REPLY_HEAD_LIMIT = 32 * 1024, 64 * 1024
+_HEAD_TIMEOUT, _CONNECT_TIMEOUT, _IDLE_TIMEOUT = 30, 30, 900
+_DNS_CONNECTIONS, _DNS_QUERIES, _DNS_TIMEOUT = 32, 64, 10
+_DNS_TTL = 30
 
 REASONS = {
     "oauth": "Factory agents cannot use this sign-in yet. Choose a model with an "
@@ -1258,17 +1272,65 @@ def client_hello_sni(data):
     return entry[5:].decode("ascii").lower()
 
 
+# ---- public destinations -------------------------------------------------------
+_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+# Listed as global, but not public destinations: 6to4, its old relays and the
+# address of an Azure virtual machine's host services.
+_NOT_PUBLIC = tuple(
+    map(ipaddress.ip_network, ("2002::/16", "192.88.99.0/24", "168.63.129.16/32"))
+)
+
+
+def _assigned_here(ip):
+    """This machine's own address reaches services that listen on every one."""
+    family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+            probe.bind((str(ip), 0))
+    except OSError as error:
+        return error.errno != errno.EADDRNOTAVAIL
+    return True
+
+
+def public_address(address):
+    """True only for another machine's address on the public Internet."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if ip.version == 6:
+        inner = ip.ipv4_mapped
+        if inner is None and ip in _NAT64:
+            inner = ipaddress.ip_address(ip.packed[-4:])
+        if inner is None and ip not in _GLOBAL_UNICAST:
+            return False
+        ip = ip if inner is None else inner
+    return (
+        ip.is_global
+        and not ip.is_multicast
+        and not any(ip in network for network in _NOT_PUBLIC)
+        and not _assigned_here(ip)
+    )
+
+
+def resolve_addresses(host, port):
+    """``(family, socket address)`` pairs, looked up outside the sandbox."""
+    return [
+        (family, address)
+        for family, _, _, _, address in socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM
+        )
+    ]
+
+
 def public_addresses(host):
     """Resolve outside the sandbox and drop every non-public address."""
-    found = []
-    for family, _, _, _, address in socket.getaddrinfo(
-        host, 443, type=socket.SOCK_STREAM
-    ):
-        ip = ipaddress.ip_address(address[0].partition("%")[0])
-        ip = getattr(ip, "ipv4_mapped", None) or ip
-        if ip.is_global and not ip.is_multicast:
-            found.append((family, address))
-    return found
+    return [
+        (family, address)
+        for family, address in resolve_addresses(host, 443)
+        if public_address(address[0])
+    ]
 
 
 class EgressProxy(_Server):
@@ -1373,3 +1435,548 @@ class EgressProxy(_Server):
             self._note(host, "server-name")
         finally:
             upstream.close()
+
+
+# ---- open network access ---------------------------------------------------------
+_TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+_HOST_NAME = re.compile(
+    r"(?=.{1,253}\Z)[a-z0-9_][a-z0-9_-]{0,62}(?:\.[a-z0-9_][a-z0-9_-]{0,62})*"
+)
+# Headers that are about the agent's connection to the proxy. ``Host`` is
+# rebuilt from the address asked for, and ``Upgrade`` is not carried.
+_REQUEST_HOP = frozenset(
+    (
+        b"connection proxy-connection keep-alive proxy-authorization "
+        b"proxy-authenticate te upgrade host"
+    ).split()
+)
+_REPLY_HOP = frozenset(
+    b"connection proxy-connection keep-alive proxy-authenticate".split()
+)
+_REFUSALS = {
+    "invalid": ("400 Bad Request", "this proxy request was not understood"),
+    "denied": (
+        "403 Forbidden",
+        (
+            "only public addresses are reachable, and local or private services "
+            "that were enabled"
+        ),
+    ),
+    "unreachable": ("502 Bad Gateway", "the destination could not be reached"),
+    "busy": ("503 Service Unavailable", "too many connections are open"),
+}
+
+
+def _host_name(text):
+    """The one spelling of a destination host, or None."""
+    if not isinstance(text, str):
+        return None
+    text = text.lower().removesuffix(".")
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return text if _HOST_NAME.fullmatch(text) else None
+    return None if "%" in text else ip.compressed
+
+
+def _authority(text, default=None):
+    """``(host, port)`` from ``host:port``, or ValueError."""
+    bracketed = text.startswith("[")
+    if bracketed:
+        host, bracket, rest = text[1:].partition("]")
+        if not bracket or (rest and not rest.startswith(":")):
+            raise ValueError("address")
+        port = rest[1:]
+    else:
+        host, _, port = text.partition(":")
+    name = _host_name(host)
+    if name is None or bracketed != (":" in name):
+        raise ValueError("host")
+    if not port and default:
+        return name, default
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) < 65536:
+        raise ValueError("port")
+    return name, int(port)
+
+
+class Services:
+    """The exact local or private hosts and ports that open agents may reach.
+
+    One object can be shared by several agents and extended while they run.
+    """
+
+    def __init__(self, entries=()):
+        self._entries = set()
+        for host, port in entries:
+            self.enable(host, port)
+
+    def enable(self, host, port):
+        name = _host_name(host)
+        if name is None or type(port) is not int or not 0 < port < 65536:
+            raise ValueError("A host name or address and a port number are required.")
+        self._entries.add((name, port))
+
+    def __contains__(self, service):
+        return service in self._entries
+
+    def __len__(self):
+        return len(self._entries)
+
+
+class _Stream:
+    """Bounded reads from one socket that keep what arrived early."""
+
+    def __init__(self, source):
+        self.source, self.buffer = source, bytearray()
+
+    def _fill(self):
+        chunk = self.source.recv(65536)
+        if not chunk:
+            raise EOFError
+        self.buffer += chunk
+
+    def _take(self, count):
+        piece = bytes(self.buffer[:count])
+        del self.buffer[:count]
+        return piece
+
+    def until(self, marker, limit, deadline=None):
+        while True:
+            end = self.buffer.find(marker)
+            if 0 <= end <= limit - len(marker):
+                return self._take(end + len(marker))
+            if end >= 0 or len(self.buffer) >= limit:
+                raise ValueError("too long")
+            if deadline is not None:
+                self.source.settimeout(max(deadline - time.monotonic(), 0.001))
+            self._fill()
+
+    def copy(self, send, count=None):
+        """Pass on exactly ``count`` bytes, or everything until the end."""
+        while count is None or count:
+            if not self.buffer:
+                try:
+                    self._fill()
+                except EOFError:
+                    if count is None:
+                        return
+                    raise
+            piece = self._take(len(self.buffer) if count is None else count)
+            send(piece)
+            if count is not None:
+                count -= len(piece)
+
+    def copy_chunked(self, send):
+        while True:
+            line = self.until(b"\r\n", 1024)
+            size = line[:-2].partition(b";")[0].strip(b" \t")
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,15}", size):
+                raise ValueError("chunk size")
+            send(line)
+            if not int(size, 16):
+                break
+            self.copy(send, int(size, 16))
+            end = bytearray()
+            self.copy(end.extend, 2)
+            if end != b"\r\n":
+                raise ValueError("chunk end")
+            send(bytes(end))
+        for _ in range(100):  # trailers
+            line = self.until(b"\r\n", 8192)
+            send(line)
+            if line == b"\r\n":
+                return
+        raise ValueError("trailers")
+
+
+def _framing(headers):
+    """``"chunked"``, a length, or None when no header says; ValueError if unclear."""
+    lengths = [value for name, value in headers if name.lower() == b"content-length"]
+    codings = [value for name, value in headers if name.lower() == b"transfer-encoding"]
+    if codings:
+        if lengths or [coding.lower() for coding in codings] != [b"chunked"]:
+            raise ValueError("transfer encoding")
+        return "chunked"
+    if not lengths:
+        return None
+    if len(lengths) != 1 or not re.fullmatch(rb"[0-9]{1,15}", lengths[0]):
+        raise ValueError("content length")
+    return int(lengths[0])
+
+
+def _request(head):
+    """``(method, target, version, headers)`` of a proxy request, strictly."""
+    first, *lines = head.split(b"\r\n")
+    words = first.split(b" ")
+    if (
+        len(words) != 3
+        or not _TOKEN.fullmatch(words[0])
+        or not re.fullmatch(rb"[!-~]{1,16384}", words[1])
+        or words[2] not in (b"HTTP/1.1", b"HTTP/1.0")
+        or len(lines) > 100
+    ):
+        raise ValueError("request line")
+    headers = []
+    for line in lines:
+        name, colon, value = line.partition(b":")
+        if not colon or not _TOKEN.fullmatch(name) or re.search(rb"[\0\r\n]", value):
+            raise ValueError("header")
+        headers.append((name, value.strip(b" \t")))
+    return words[0], words[1].decode("ascii"), words[2], headers
+
+
+def _plain_request(method, target, version, headers):
+    """``(destination, head to send, body framing)`` of one plain HTTP request."""
+    if target[:7].lower() != "http://":
+        raise ValueError("scheme")
+    rest = target[7:]
+    end = next((at for at, char in enumerate(rest) if char in "/?#"), len(rest))
+    host, port = _authority(rest[:end], 80)
+    path = rest[end:].partition("#")[0]
+    path = path if path.startswith("/") else "/" + path
+    authority = f"[{host}]" if ":" in host else host
+    if port != 80:
+        authority += f":{port}"
+    framing = _framing(headers)
+    hop = set(_REQUEST_HOP)
+    for name, value in headers:
+        if name.lower() == b"connection":
+            hop.update(word.strip().lower() for word in value.split(b","))
+    hop -= {b"content-length", b"transfer-encoding"}
+    head = [
+        method + f" {path} ".encode("ascii") + version,
+        b"Host: " + authority.encode("ascii"),
+        *(n + b": " + v for n, v in headers if n.lower() not in hop),
+        b"Connection: close",
+        b"\r\n",
+    ]
+    return (host, port), b"\r\n".join(head), framing
+
+
+def _reply(method, upstream, client):
+    """Pass one reply on, then end it, so that no second request follows."""
+    stream, started = _Stream(upstream), False
+    try:
+        while True:
+            head = stream.until(b"\r\n\r\n", _REPLY_HEAD_LIMIT)
+            first, *lines = head[:-4].split(b"\r\n")
+            status = re.match(rb"HTTP/1\.[01] ([0-9]{3})", first)
+            if not status:
+                raise ValueError("status line")
+            code, started = int(status[1]), True
+            if not 100 <= code < 200 or code == 101:
+                break
+            client.sendall(head)  # an interim reply, such as 100 Continue
+        headers = [
+            (name.strip(), value.strip())
+            for name, _, value in (line.partition(b":") for line in lines)
+        ]
+        kept = [
+            line
+            for line, (name, _) in zip(lines, headers)
+            if name.lower() not in _REPLY_HOP
+        ]
+        client.sendall(b"\r\n".join([first, *kept, b"Connection: close", b"", b""]))
+        try:
+            framing = _framing(headers)
+        except ValueError:
+            framing = None
+        if method == b"HEAD" or code in (204, 304):
+            return
+        if framing == "chunked":
+            stream.copy_chunked(client.sendall)
+        else:
+            stream.copy(client.sendall, framing)
+    except Exception:  # the server's bytes are untrusted: nothing is printed
+        if not started:
+            with contextlib.suppress(OSError):
+                _refuse(client, "unreachable")
+    finally:
+        with contextlib.suppress(OSError):
+            client.shutdown(socket.SHUT_WR)
+
+
+def _refuse(client, outcome):
+    status, reason = _REFUSALS[outcome]
+    body = f"oc-box: {reason}.\n".encode()
+    client.sendall(
+        f"HTTP/1.1 {status}\r\nContent-Type: text/plain\r\n"
+        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+        + body
+    )
+
+
+def _tunnel(first, second, idle):
+    """Copy both ways until both ends are done, or neither says anything."""
+    heard = [time.monotonic()]
+
+    def copy(source, target):
+        with contextlib.suppress(OSError, ValueError):
+            poller = select.poll()
+            poller.register(source, select.POLLIN)
+            while True:
+                if not poller.poll(1000 * min(idle, 5)):
+                    if time.monotonic() - heard[0] >= idle:
+                        break
+                    continue
+                if not (chunk := source.recv(65536)):
+                    break
+                heard[0] = time.monotonic()
+                target.sendall(chunk)
+                heard[0] = time.monotonic()
+        with contextlib.suppress(OSError):
+            target.shutdown(socket.SHUT_WR)
+
+    other = threading.Thread(target=copy, args=(second, first), daemon=True)
+    other.start()
+    copy(first, second)
+    other.join()
+
+
+class OpenProxy(_Server):
+    """The route out for one agent with open network access.
+
+    ``CONNECT`` to any port, and plain HTTP one request to a connection, to
+    public addresses. Any other destination opens only while its exact host and
+    port is in ``services``. A name is looked up once for each connection and
+    only an address that was judged is dialled. Only outcomes are counted: no
+    host, URL or header is kept.
+    """
+
+    def __init__(
+        self,
+        path,
+        services=None,
+        *,
+        resolve=resolve_addresses,
+        public=public_address,
+        idle=_IDLE_TIMEOUT,
+    ):
+        self.services = Services() if services is None else services
+        self.stats = collections.Counter()
+        self._resolve, self._public, self._idle = resolve, public, idle
+        self._open, self._closed = set(), False
+        super().__init__(path, OPEN_CONNECTIONS)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for connection in self._open:
+                with contextlib.suppress(OSError):
+                    connection.shutdown(socket.SHUT_RDWR)
+        super().close()
+
+    @contextlib.contextmanager
+    def _tracked(self, connection):
+        """Let ``close`` cut the connection for as long as it is in use."""
+        with self._lock:
+            if self._closed:
+                raise OSError("closed")
+            self._open.add(connection)
+        try:
+            yield connection
+        finally:
+            with self._lock:
+                self._open.discard(connection)
+
+    def _count(self, outcome):
+        with self._lock:
+            self.stats[outcome] += 1
+
+    def _fail(self, client, outcome):
+        self._count(outcome)
+        _refuse(client, outcome)
+
+    def handle(self, client, held):
+        if not held:
+            client.settimeout(1)
+            return self._fail(client, "busy")
+        with self._tracked(client):
+            stream = _Stream(client)
+            try:
+                head = stream.until(
+                    b"\r\n\r\n", _HEAD_LIMIT, time.monotonic() + _HEAD_TIMEOUT
+                )
+                method, target, version, headers = _request(head[:-4])
+                if method == b"CONNECT":
+                    destination, send = _authority(target), None
+                else:
+                    destination, send, framing = _plain_request(
+                        method, target, version, headers
+                    )
+            except ValueError:
+                client.settimeout(5)
+                return self._fail(client, "invalid")
+            client.settimeout(self._idle)
+            upstream, outcome = self._dial(*destination)
+            if upstream is None:
+                return self._fail(client, outcome)
+            with upstream, self._tracked(upstream):
+                self._count(outcome)
+                upstream.settimeout(self._idle)
+                if send is None:
+                    client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    upstream.sendall(bytes(stream.buffer))
+                    _tunnel(client, upstream, self._idle)
+                else:
+                    self._forward(stream, upstream, method, send, framing)
+
+    def _forward(self, stream, upstream, method, send, framing):
+        """Send one request with exactly its own body, and pass on its reply."""
+        client = stream.source
+        upstream.sendall(send)
+        answering = threading.Thread(
+            target=_reply, args=(method, upstream, client), daemon=True
+        )
+        answering.start()
+        try:
+            if framing == "chunked":
+                stream.copy_chunked(upstream.sendall)
+            elif framing:
+                stream.copy(upstream.sendall, framing)
+        except (EOFError, ValueError):  # the agent's body was cut short or unclear
+            with contextlib.suppress(OSError):
+                upstream.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # a server may answer before it has read everything
+        answering.join()
+
+    def _dial(self, host, port):
+        """``(socket, "allowed")``, or ``(None, why not)``."""
+        enabled = (host, port) in self.services
+        try:
+            found = self._resolve(host, port)
+        except (OSError, UnicodeError):
+            return None, "unreachable"
+        if not enabled:
+            found = [item for item in found if self._public(item[1][0])]
+            if not found:
+                return None, "denied"
+        deadline = time.monotonic() + _CONNECT_TIMEOUT
+        for family, address in found[:16]:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            connection = None
+            try:
+                connection = socket.socket(family, socket.SOCK_STREAM)
+                connection.settimeout(left)
+                with self._tracked(connection):
+                    connection.connect(address)
+                # Judged again on what was really connected to.
+                if enabled or self._public(connection.getpeername()[0]):
+                    return connection, "allowed"
+                connection.close()
+                return None, "denied"
+            except OSError:
+                if connection is not None:
+                    connection.close()
+        return None, "unreachable"
+
+
+# ---- names for agents with open network access -----------------------------------
+def _lookup(name):
+    return [
+        item[4][0] for item in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
+    ]
+
+
+def dns_reply(query, lookup=_lookup, public=public_address):
+    """The answer to one DNS query, or None for what is not a query.
+
+    Only the question is read. A and AAAA questions are looked up, fully
+    qualified, by the system resolver; nothing else the agent sends reaches it.
+    A name with no public address does not exist here.
+    """
+    if len(query) < 12:
+        return None
+    ident, flags, questions, answers, authorities, _ = struct.unpack_from("!6H", query)
+    if flags & 0x8000:
+        return None
+
+    def reply(code, question=b"", records=()):
+        header = struct.pack(
+            "!6H",
+            ident,
+            0x8080 | flags & 0x0100 | code,
+            bool(question),
+            len(records),
+            0,
+            0,
+        )
+        return header + question + b"".join(records)
+
+    if flags & 0x7800:
+        return reply(4)  # only standard queries
+    if questions != 1 or answers or authorities:
+        return reply(1)
+    labels, at = [], 12
+    while True:
+        if at >= len(query):
+            return reply(1)
+        size = query[at]
+        at += 1
+        if not size:
+            break
+        if size > 63 or at + size > len(query) or at + size - 12 > 254:
+            return reply(1)  # also a compression pointer
+        labels.append(query[at : at + size])
+        at += size
+    if at + 4 > len(query):
+        return reply(1)
+    kind, group = struct.unpack_from("!2H", query, at)
+    question = query[12 : at + 4]
+    if group != 1:
+        return reply(5, question)
+    if kind not in (1, 28):
+        return reply(0, question)  # no other records, and no lookup
+    if not labels or not all(re.fullmatch(rb"[A-Za-z0-9_-]+", part) for part in labels):
+        return reply(3, question)
+    try:
+        found = lookup(b".".join(labels).decode("ascii") + ".")
+    except socket.gaierror as error:
+        if error.errno == getattr(socket, "EAI_NODATA", None):
+            return reply(0, question)
+        return reply(3 if error.errno == socket.EAI_NONAME else 2, question)
+    except (OSError, UnicodeError):
+        return reply(2, question)
+    reachable = [ipaddress.ip_address(item) for item in found if public(item)]
+    if not reachable:
+        return reply(3, question)
+    wanted, records, size = 4 if kind == 1 else 6, [], 12 + len(question)
+    for ip in dict.fromkeys(reachable):
+        if ip.version != wanted or getattr(ip, "ipv4_mapped", None):
+            continue
+        record = struct.pack("!3HIH", 0xC00C, kind, 1, _DNS_TTL, len(ip.packed))
+        record += ip.packed
+        size += len(record)
+        if size > 512:  # what every client takes over UDP
+            break
+        records.append(record)
+    return reply(0, question, records)
+
+
+class DnsResolver(_Server):
+    """Answer DNS queries, framed as over TCP, for one sandbox."""
+
+    def __init__(self, path, *, lookup=_lookup, public=public_address):
+        self._lookup, self._public = lookup, public
+        super().__init__(path, _DNS_CONNECTIONS)
+
+    def handle(self, client, held):
+        if not held:
+            return
+        client.settimeout(_DNS_TIMEOUT)
+        stream = _Stream(client)
+        for _ in range(_DNS_QUERIES):
+            size = bytearray()
+            stream.copy(size.extend, 2)
+            length = int.from_bytes(size, "big")
+            if not 12 <= length <= 4096:
+                return
+            query = bytearray()
+            stream.copy(query.extend, length)
+            reply = dns_reply(bytes(query), self._lookup, self._public)
+            if reply is None:
+                return
+            client.sendall(len(reply).to_bytes(2, "big") + reply)

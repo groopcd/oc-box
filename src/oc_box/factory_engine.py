@@ -897,6 +897,7 @@ class Engine:
         self.workspace = None
         self.setup, self._loading = None, threading.Lock()
         self.routes = {}  # model reference: (route, variant entry)
+        self.services = factory_relay.Services()  # enabled for the run
         self.members = {}
         self.copies = []  # agents made for the stages
         self.results = {}
@@ -1059,7 +1060,18 @@ class Engine:
         return member
 
     def op_open(self, args):
-        """Make an agent's copy, prepare it and start its server and session."""
+        """Make an agent's copy, prepare it and start its server and session.
+
+        ``network`` true gives open network access, plus the ``services``
+        (``[host, port]``) enabled for the run; ``"ask"`` gives HTTPS to the
+        approved ``hosts`` and asks about others; otherwise there is none.
+        """
+        network = args.get("network")
+        if network and network is not True and network != "ask":
+            raise Fault("engine", "network")
+        if network is True:
+            for service in args.get("services") or ():
+                self.op_allow_service(dict(zip(("host", "port"), service)))
         ident = args["agent"]
         route, variant_entry = self.routes[args["ref"]]
         variant = args["ref"].partition("#")[2] or None
@@ -1083,7 +1095,7 @@ class Engine:
             }
             config["mcp"] = mcp
             forward[NOTE_PORT] = os.path.join(directory, "ctl", "note.sock")
-        if args.get("network"):
+        if network == "ask":
             proxy = f"http://127.0.0.1:{factory_agent.PROXY_PORT}"
             env["HTTPS_PROXY"] = env["https_proxy"] = proxy
             env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
@@ -1097,6 +1109,8 @@ class Engine:
             self.project,
             route,
             home=self.home,
+            network="open" if network is True else None,
+            services=self.services,
             config_extra=config,
             env_extra=env,
             forward_extra=forward,
@@ -1127,7 +1141,7 @@ class Engine:
                 member.listener = NoteSocket(
                     forward[NOTE_PORT], lambda value: self._note(member, value)
                 )
-            if args.get("network"):
+            if network == "ask":
                 member.proxy = factory_relay.EgressProxy(
                     forward[factory_agent.PROXY_PORT],
                     args.get("hosts") or (),
@@ -1229,6 +1243,14 @@ class Engine:
         member = self._member(args["agent"])
         if member.proxy is not None:
             member.proxy.approve(args["host"])
+        return {}
+
+    def op_allow_service(self, args):
+        """Open one local or private host and port to the run's open agents."""
+        try:
+            self.services.enable(args.get("host"), args.get("port"))
+        except ValueError:
+            raise Fault("engine", "service") from None
         return {}
 
     def _decide(self, member, host):

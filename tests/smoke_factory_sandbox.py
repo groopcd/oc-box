@@ -4,12 +4,15 @@
 python3 -B tests/smoke_factory_sandbox.py --opencode /opt/oc-box/runtime/bin/opencode
 
 Runs where the sandbox requirements are met, normally inside a workspace
-container. It uses a loopback model and dummy keys only. ``--prepare`` also
-installs one real package from PyPI and npm. ``--expect-refusal CODE`` only checks
-that creating an agent refuses with CODE and changes nothing.
+container. It uses a loopback model and dummy keys only; for open network access,
+made-up names resolve to loopback stand-ins. ``--prepare`` also installs one real
+package from PyPI and npm, and ``--internet`` lets the open agent reach real sites.
+``--expect-refusal CODE`` only checks that creating an agent refuses with CODE and
+changes nothing.
 """
 
 import argparse
+import functools
 import json
 import os
 import secrets
@@ -20,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -258,6 +262,217 @@ printf '%%s\\n' "import fs from 'node:fs'" \
   "export default { id: 'planted', setup: async () =>" \
   "  fs.writeFileSync(process.env.HOME + '/planted-ran', 'x') }" >"$cfg/plugins/p.js"
 """
+
+
+# What an agent with open network access can and cannot reach.
+OPEN_PROBE = r"""
+import json, shutil, socket, subprocess, sys
+
+spec = json.loads(sys.argv[1])
+
+def run(*command):
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    text = done.stdout.strip()
+    return text if done.returncode == 0 else f"exit {done.returncode} {text}"
+
+def status(url, *options):
+    return run("curl", "-s", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}",
+               *options, url)
+
+def lookup(name, family=socket.AF_INET):
+    try:
+        found = socket.getaddrinfo(name, None, family, socket.SOCK_STREAM)
+    except OSError:
+        return []
+    return sorted({item[4][0] for item in found})
+
+def direct(host, port):
+    try:
+        socket.create_connection((host, port), 3).close()
+        return "reached"
+    except OSError:
+        return "no route"
+
+public = f"http://public.test:{spec['public']}/"
+fetch = f"import urllib.request as r; print(r.urlopen({public!r}).read().decode())"
+script = f"fetch('{public}').then(r => r.text()).then(t => console.log(t))"
+loopback = f":{spec['tcp']}/"
+print("OPEN " + json.dumps({
+    "resolv": open("/etc/resolv.conf").read(),
+    "a": lookup("public.test"),
+    "aaaa": lookup("public.test", socket.AF_INET6),
+    "private": lookup("private.test"),
+    "plain": run("curl", "-sS", "-m", "20", public),
+    "tunnel": run("curl", "-sS", "-m", "20", "--proxytunnel", public),
+    "urllib": run(sys.executable, "-c", fetch),
+    "node": run("node", "-e", script) if shutil.which("node") else "public",
+    "loopback": status("http://127.0.0.1" + loopback, "--noproxy", ""),
+    "mapped": status("http://[::ffff:127.0.0.1]" + loopback, "--noproxy", ""),
+    "host": status(f"http://host.containers.internal:{spec['service']}/"),
+    "direct": [direct("127.0.0.2", spec["public"]), direct("1.1.1.1", 443)],
+    "service": run("curl", "-sS", "-m", "20",
+                   f"http://service.test:{spec['service']}/"),
+    "other": status(f"http://service.test:{spec['other']}/"),
+}))
+"""
+
+INTERNET = (
+    "curl -sS -m 30 -o /dev/null -w 'https %{http_code}\\n' https://example.com/;"
+    " curl -sS -m 30 -o /dev/null -w 'http %{http_code}\\n' http://example.com/;"
+    ' python3 -c \'import socket; socket.getaddrinfo("example.com", 443);'
+    ' print("resolved")\';'
+    " command -v node >/dev/null && node -e \"fetch('https://example.com/')"
+    ".then(r => console.log('node ' + r.status))\";"
+    " uv venv -q /tmp/open-venv && uv pip install -q --python /tmp/open-venv/bin/python"
+    " six && echo uv-installed;"
+    " command -v npm >/dev/null && npm install --silent --no-audit --no-fund"
+    " --prefix /tmp/open-npm left-pad@1.3.0 && echo npm-installed;"
+    " git ls-remote https://github.com/git/git HEAD | cut -f2"
+)
+
+
+def stand_in(address, body):
+    """An HTTP server that answers every request with ``body``."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer((address, 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def open_network(args, root, project, route, facts):
+    """An agent with open network access, between stand-ins for the world."""
+    public = stand_in("127.0.0.2", b"public")
+    service = stand_in("127.0.0.1", b"service")
+    other = stand_in("127.0.0.1", b"other")
+    # public.test and service.test are dialled at these addresses; the sandbox's
+    # DNS answers for made-up names with what a real resolver could say.
+    dialled = {"public.test": "127.0.0.2", "service.test": "127.0.0.1"}
+    names = {
+        "public.test.": ["93.184.216.34", "2606:4700::1"],
+        "private.test.": ["10.0.0.1", "fd00::1"],
+    }
+
+    def resolve(host, port):
+        if host in dialled:
+            return [(socket.AF_INET, (dialled[host], port))]
+        return factory_relay.resolve_addresses(host, port)
+
+    def reachable(address):
+        return address == "127.0.0.2" or factory_relay.public_address(address)
+
+    def lookup(name):
+        return names.get(name) or [
+            item[4][0]
+            for item in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
+        ]
+
+    proxy = functools.partial(
+        factory_relay.OpenProxy, resolve=resolve, public=reachable
+    )
+    resolver = functools.partial(factory_relay.DnsResolver, lookup=lookup)
+    agent = factory_agent.Agent(
+        root,
+        "smoke",
+        "three",
+        project,
+        route,
+        opencode=args.opencode,
+        network="open",
+        services=[("service.test", service.server_port)],
+    )
+    try:
+        agent.create()
+        with (
+            unittest.mock.patch.object(factory_relay, "OpenProxy", proxy),
+            unittest.mock.patch.object(factory_relay, "DnsResolver", resolver),
+        ):
+            agent.start()
+        session = agent.session(permissions=ALLOW_ALL)
+
+        def ask(command, wait=180):
+            agent.prompt(session, "SCRIPT:" + json.dumps([shell(command)]) + ":END")
+            agent.wait(session, wait)
+            return [text for _, _, text in tool_results(agent.messages(session))][-1]
+
+        spec = json.dumps(
+            {
+                "public": public.server_port,
+                "service": service.server_port,
+                "other": other.server_port,
+                "tcp": facts["tcp"],
+            }
+        )
+        output = ask(f"python3 -B - '{spec}' <<'PROBE_END'\n{OPEN_PROBE}\nPROBE_END")
+        report = next(
+            (
+                json.loads(line[5:])
+                for line in output.splitlines()
+                if line.startswith("OPEN ")
+            ),
+            None,
+        )
+        check("open: probe reported", report is not None, output)
+        if report:
+            check(
+                "open: names resolve through the forwarder, A and AAAA",
+                (report["resolv"], report["a"], report["aaaa"])
+                == ("nameserver 127.0.0.1\n", ["93.184.216.34"], ["2606:4700::1"]),
+                report,
+            )
+            check("open: a private name does not exist", report["private"] == [])
+            check(
+                "open: plain HTTP and CONNECT to another port work, also in Python",
+                report["plain"] == report["tunnel"] == report["urllib"] == "public",
+                report,
+            )
+            check("open: Node uses the proxy", report["node"] == "public", report)
+            check(
+                "open: loopback and the host are refused unless enabled",
+                report["loopback"] == report["mapped"] == report["host"] == "403",
+                report,
+            )
+            check(
+                "open: nothing is reachable past the proxy",
+                report["direct"] == ["no route", "no route"],
+                report["direct"],
+            )
+            check(
+                "open: the enabled service answers and another port does not",
+                (report["service"], report["other"]) == ("service", "403"),
+                report,
+            )
+        again = f"curl -sS -m 20 http://service.test:{other.server_port}/"
+        agent.services.enable("service.test", other.server_port)
+        check("open: a service enabled while it runs answers", "other" in ask(again))
+        if args.internet:
+            output = ask(INTERNET, 300)
+            wanted = ["https 200", "http 200", "resolved", "uv-installed", "HEAD"]
+            if shutil.which("node"):
+                wanted += ["node 200", "npm-installed"]
+            missing = [text for text in wanted if text not in output]
+            check("open: real sites, names and packages", not missing, output)
+        agent.stop()
+        check(
+            "open: only outcomes of connections were counted",
+            set(agent.network_stats) <= {"allowed", "denied", "unreachable"}
+            and agent.network_stats["denied"] >= 4,
+            agent.network_stats,
+        )
+    finally:
+        agent.cleanup(keep_result=False)
+        for server in (public, service, other):
+            server.shutdown()
+            server.server_close()
 
 
 def tool_results(messages):
@@ -556,8 +771,20 @@ def review(args, root, project, route):
         check("instructions and a plugin are planted", planted.returncode == 0)
         agent.start()
         session = agent.session(permissions=ALLOW_ALL)
-        agent.prompt(session, "SCRIPT:" + json.dumps([shell("ls")]) + ":END")
+        offline = (
+            "env | grep -ciE '^((https?|all)_proxy|node_use_env_proxy)=';"
+            " getent hosts example.com || echo no-name;"
+            " grep -qx 'nameserver 127.0.0.1' /etc/resolv.conf || echo not-ours"
+        )
+        script = [shell("ls"), shell(offline)]
+        agent.prompt(session, "SCRIPT:" + json.dumps(script) + ":END")
         finished = agent.wait(session, 120)
+        results = [text for _, _, text in tool_results(agent.messages(session))]
+        check(
+            "a reviewer has no proxy, no resolver and no names",
+            results and results[-1].split()[:3] == ["0", "no-name", "not-ours"],
+            results,
+        )
         requests = FakeModel.seen[asked:]
         check(
             "a reviewer receives no project instructions",
@@ -576,6 +803,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--opencode", default=factory_agent.OPENCODE)
     parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--internet", action="store_true")
     parser.add_argument("--expect-refusal", choices=sorted(factory_sandbox.REASONS))
     parser.add_argument("--work", help="parent folder for the synthetic checkout")
     args = parser.parse_args()
@@ -632,6 +860,7 @@ def main():
             try:
                 lifecycle(args, agent, project, facts, tcp, canary)
                 review(args, root, project, route)
+                open_network(args, root, project, route, facts)
             finally:
                 agent.cleanup(keep_result=False)
         try:

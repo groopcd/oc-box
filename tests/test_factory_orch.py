@@ -576,7 +576,7 @@ class RunTests(OrchestratorCase):
         self.assertEqual(self.engines.called("open", "t1"), [])
         planner = self.engines.called("open", "planner")[0]
         self.assertEqual(planner["rules"], factory_orch.session_rules("read-only"))
-        self.assertFalse(planner.get("network") or planner.get("notes"))
+        self.assertTrue(planner["network"] is True and not planner.get("notes"))
         self.refused("plan-changed", "orch_approve", run_id=run_id, plan_revision=2)
         self.call("orch_approve", run_id=run_id, plan_revision=1)
         run = self.in_state(run_id, "ready")
@@ -794,6 +794,23 @@ class RunTests(OrchestratorCase):
         )
         self.assertEqual(self.view(run_id)["requests"], [])
         self.finish_builders(run_id)
+
+    def test_websites_are_open_unless_the_user_is_to_be_asked(self):
+        for ask, planner, builder in ((False, True, True), (True, False, "ask")):
+            with self.subTest(ask=ask):
+                self.orchestrator.ask_websites = ask
+                self.engines.ops.clear()
+                run_id = self.start()
+                self.in_state(run_id, "ready")
+                self.assertIs(
+                    self.engines.called("open", "planner")[0]["network"], planner
+                )
+                self.assertEqual(
+                    self.engines.called("open", "t1")[0]["network"], builder
+                )
+                for reviewer in ("r1", "r2"):
+                    for opened in self.engines.called("open", reviewer):
+                        self.assertNotIn("network", opened)
 
     def test_a_stopped_agent_is_skipped(self):
         run_id = self.building()

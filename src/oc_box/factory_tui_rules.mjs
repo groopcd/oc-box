@@ -509,7 +509,7 @@ export const SANDBOX_TEXT = {
   layout: "The agent folder overlaps the project or another protected folder.",
   setup: "The agent sandbox could not be set up.",
 }
-const PERMISSIONS = { ask: "ask each time", auto: "auto (network still asks)" }
+const PERMISSIONS = { ask: "ask each time", auto: "auto" }
 const word = (table, key) => table[key] ?? name(key)
 const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1)
 export const counted = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`
@@ -783,7 +783,7 @@ export const APPROVAL_OPTIONS = [
 ]
 export const PERMISSION_OPTIONS = [
   { title: "Ask each time", value: "ask" },
-  { title: "Auto", value: "auto", description: "Network still asks" },
+  { title: "Auto", value: "auto", description: "Commands and tools run without asking" },
 ]
 export const AGENT_OPTIONS = [1, 2, 3, 4].map((count) => ({ title: String(count), value: count }))
 

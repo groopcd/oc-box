@@ -407,7 +407,7 @@ class Screens:
             self.press("enter", settle=0.3)
         self.wait("Start right away")
         self.press(*(["down"] if start_right_away else []), "enter", settle=0.3)
-        self.wait("Network still asks")
+        self.wait("Commands and tools run without")
         self.press(*(["down"] if start_right_away else []), "enter", settle=0.3)
         self.wait("Start this run?")
         if first:

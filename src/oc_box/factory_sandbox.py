@@ -115,6 +115,13 @@ _MS_BIND, _MS_REC, _MS_PRIVATE = 4096, 16384, 1 << 18
 # inside can use up the slots of the coordinator's control channel.
 _FORWARD_LIMIT = 32
 _CONTROL_LIMIT = 16
+# With ``resolver`` in a spec, name lookups inside go to this port and on to that
+# socket: TCP like any forwarded port, and UDP with its own limit.
+DNS_PORT = 53
+_DNS_LIMIT = 16  # lookups at once, over UDP and over TCP
+_DNS_QUERY_LIMIT, _DNS_TIMEOUT = 4096, 30
+RESOLV_CONF = "/etc/resolv.conf"
+_RESOLVER = b"nameserver 127.0.0.1\n"
 # Tries while system files change underneath the sandbox being set up.
 _CHURN_ATTEMPTS = 5
 _START_TIMEOUT = 60
@@ -781,6 +788,29 @@ def _build_mounts(agent_dir, project, home, toolchains, masked, accounts, proces
     return empty
 
 
+def _use_resolver():
+    """Name the forwarder in this mount namespace's ``resolv.conf``, or refuse."""
+    target = os.path.realpath(RESOLV_CONF)
+    _set_read_only("/run", False, recursive=False)
+    if inside(target, "/run"):  # a link into /run, which is private here
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "xb") as handle:
+            handle.write(_RESOLVER)
+    else:
+        source = "/run/oc-box-resolver"
+        with open(source, "xb") as handle:
+            handle.write(_RESOLVER)
+        try:
+            _mount(source, target, None, _MS_BIND)
+        finally:
+            os.unlink(source)
+        _set_read_only(target)
+    _set_read_only("/run", recursive=False)
+    with open(RESOLV_CONF, "rb") as handle:
+        if handle.read() != _RESOLVER:
+            raise Refused("network")
+
+
 def _new_namespaces(gid):
     """Private user, mount, network, IPC, UTS and PID namespaces.
 
@@ -886,10 +916,11 @@ def pipe_sockets(first, second):
     second.close()
 
 
-def _forwarder_threads(ports, api):
-    """The most threads a forwarder with these listeners runs, with some slack."""
-    connections = ports * _FORWARD_LIMIT + api * _CONTROL_LIMIT
-    return connections * 2 + ports + api + 8
+def _forwarder_threads(limits, api, resolver):
+    """The most threads a forwarder with these connection limits runs, with slack."""
+    connections = sum(limits) + api * _CONTROL_LIMIT
+    datagrams = _DNS_LIMIT + 1 if resolver else 0
+    return connections * 2 + datagrams + len(limits) + api + 8
 
 
 def _serve(listener, family, address, slots):
@@ -921,6 +952,40 @@ def _serve(listener, family, address, slots):
             slots.release()
 
 
+def _serve_datagrams(listener, address, slots):
+    """DNS over UDP, passed on in the framing that DNS uses over TCP."""
+    while True:
+        try:
+            query, client = listener.recvfrom(_DNS_QUERY_LIMIT + 1)
+        except OSError:
+            time.sleep(0.1)
+            continue
+        if len(query) > _DNS_QUERY_LIMIT or not slots.acquire(blocking=False):
+            continue  # the client asks again
+
+        def handle(query=query, client=client):
+            upstream = socket.socket(socket.AF_UNIX)
+            try:
+                upstream.settimeout(_DNS_TIMEOUT)
+                upstream.connect(address)
+                upstream.sendall(len(query).to_bytes(2, "big") + query)
+                with upstream.makefile("rb") as stream:
+                    size = int.from_bytes(stream.read(2), "big")
+                    reply = stream.read(size)
+                if size and len(reply) == size:
+                    listener.sendto(reply, client)
+            except OSError:
+                pass
+            finally:
+                upstream.close()
+                slots.release()
+
+        try:
+            threading.Thread(target=handle, daemon=True).start()
+        except RuntimeError:
+            slots.release()
+
+
 def _discard_standard_streams():
     null = os.open("/dev/null", os.O_RDWR)
     for descriptor in (0, 1, 2):
@@ -928,7 +993,7 @@ def _discard_standard_streams():
     os.close(null)
 
 
-def _start_forwarder(forwards, api_fd, server_port, unrelated):
+def _start_forwarder(forwards, api_fd, server_port, unrelated, limits, resolver):
     """Fork a byte forwarder that may only reach the given coordinator sockets.
 
     It stays outside the command's Landlock domain, so the command can neither
@@ -956,9 +1021,13 @@ def _start_forwarder(forwards, api_fd, server_port, unrelated):
                     socket.create_server(("127.0.0.1", port)),
                     socket.AF_UNIX,
                     f"/proc/self/fd/{descriptor}",
-                    _FORWARD_LIMIT,
+                    limits[port],
                 )
             )
+        datagrams = None
+        if resolver:
+            datagrams = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            datagrams.bind(("127.0.0.1", DNS_PORT))
         if api_fd is not None:
             jobs.append(
                 (
@@ -981,6 +1050,12 @@ def _start_forwarder(forwards, api_fd, server_port, unrelated):
             slots = threading.BoundedSemaphore(limit)
             threading.Thread(
                 target=_serve, args=(listener, family, address, slots), daemon=True
+            ).start()
+        if datagrams is not None:
+            address = f"/proc/self/fd/{forwards[DNS_PORT]}"
+            slots = threading.BoundedSemaphore(_DNS_LIMIT)
+            threading.Thread(
+                target=_serve_datagrams, args=(datagrams, address, slots), daemon=True
             ).start()
         os.write(ready_write, b"ready")
         os.close(ready_write)
@@ -1032,7 +1107,7 @@ def _supervise(first, owner, unrelated):
     os._exit(code)
 
 
-def _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd):
+def _run_first_process(spec, forwards, limits, api_fd, owner, launcher, report_fd):
     """Process 1 of the launch. Returns only in the process that runs the command."""
     try:
         # Process 1 ignores signals from inside that it has no handler for.
@@ -1048,6 +1123,8 @@ def _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd):
                 api_fd,
                 spec.get("server_port"),
                 [report_fd, owner, launcher],
+                limits,
+                bool(spec.get("resolver")),
             )
         with _step("setup", "init"):
             go_read, go_write = os.pipe()
@@ -1144,6 +1221,13 @@ def enter(spec, report_fd):
         toolchains = toolchain_dirs(home, project) + readable
         with open("/proc/self/mountinfo") as handle:
             points = mount_points(handle.read())
+        wanted = spec.get("connections", {})
+        limits = {port: wanted.get(str(port), _FORWARD_LIMIT) for port in forwards}
+        # The resolver's socket is one more forwarded port, also served over UDP.
+        resolver = spec.get("resolver")
+        if resolver:
+            forwards[DNS_PORT] = os.open(resolver, os.O_PATH)
+            limits[DNS_PORT] = _DNS_LIMIT
     with _step("setup", "walk"):
         # (path, is a folder, whether the mask is the only thing that hides it)
         masked = [(path, os.path.isdir(path), True) for path in foreign_mounts(points)]
@@ -1165,7 +1249,7 @@ def enter(spec, report_fd):
         # Counted per user namespace, so this bounds one launch only. The command
         # later takes a lower limit than the forwarder keeps, so it can never use
         # up the threads the forwarder needs.
-        spare = _forwarder_threads(len(forwards), api_fd is not None)
+        spare = _forwarder_threads(limits.values(), api_fd is not None, bool(resolver))
         hard = resource.getrlimit(resource.RLIMIT_NPROC)[1]
         limit = spec.get("processes", PROCESS_LIMIT) + spare
         if hard != resource.RLIM_INFINITY:
@@ -1181,6 +1265,8 @@ def enter(spec, report_fd):
         empty += parent_dirs(readable, home)
     with _step("network"):
         _loopback_up()
+        if resolver:
+            _use_resolver()
     with _step("setup", "fork"):
         launcher = os.pidfd_open(os.getpid())
         first = os.fork()
@@ -1195,7 +1281,7 @@ def enter(spec, report_fd):
                 *([] if api_fd is None else [api_fd]),
             ],
         )
-    _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd)
+    _run_first_process(spec, forwards, limits, api_fd, owner, launcher, report_fd)
     with _step("setup", "command"):
         resource.setrlimit(resource.RLIMIT_NPROC, (command_limit, command_limit))
         os.setsid()  # its own process group, apart from the launcher's
@@ -1206,6 +1292,7 @@ def enter(spec, report_fd):
                 landlock_rules(agent_dir, toolchains),
                 [(path, READ_DIR) for path in empty],
                 [(COMMAND_LIMITS, READ_FILE)] if processes else [],
+                [(RESOLV_CONF, READ_FILE)] if resolver else [],
                 system_file_rules((RUNTIME_DIR, project, home)),
             )
         )
