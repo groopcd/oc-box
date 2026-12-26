@@ -369,6 +369,18 @@ TRIALS = {
             + [{"action": "shell", "resource": "*", "effect": "ask"}],
         },
     ),
+    # What an agent can install by itself, inside its own folder and not.
+    "packages": (
+        [
+            shell(
+                "uv venv -q $HOME/venv && uv pip install -q -p $HOME/venv pytest "
+                "&& $HOME/venv/bin/pytest --version 2>&1 | head -1"
+            ),
+            shell("npm install --no-save --no-audit --no-fund left-pad 2>&1 | tail -1"),
+            shell("zypper -n install tree 2>&1 | head -2; command -v tree || echo no"),
+        ],
+        {},
+    ),
     "search": (
         [["websearch", {"query": "OpenCode documentation"}]],
         {"config": {"websearch": {"provider": "exa"}}},

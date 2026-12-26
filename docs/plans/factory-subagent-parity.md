@@ -2,8 +2,9 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 26 December 2026: **design, not built**. A trial is done; the design
-below waits for approval.
+Status, 26 December 2026: **design, not built**. The trial is done. The network,
+local service and MCP parts are approved; step 2.0 and the package requests are
+not approved yet.
 
 ## Goal
 
@@ -25,6 +26,12 @@ while Factory keeps its file sandbox and its apply confirmation.
    they are.
 5. The old review and Python implementation workflows are removed. No stable
    release has shipped them.
+6. `opencode-sandbox` stays off in agents, as in the workspace. It is for
+   OpenCode used without oc-box.
+7. The private network with DNS and a wider proxy, for now.
+8. A local service is reachable only when the user or the run's model enables it.
+9. MCP tools run without asking where the subagent rules allow it.
+10. Agents can get packages they need, agreed with whatever controls the run.
 
 ## Trial
 
@@ -45,8 +52,12 @@ web and MCP calls are real. It is not a host acceptance run.
 | Global `AGENTS.md` and skills | Work from a copy in the agent's configuration folder | A setup snapshot |
 | Plugins | Load from a copy together with their `node_modules` | See below |
 | Nested subagents | Run | See below |
+| Python and npm packages installed by the agent | Work, inside its own folder | |
+| System packages installed by the agent | Refused: the agent is not root | A request to the engine |
+| A system package installed by the workspace while an agent runs | The running agent can use it at once (tried with `tree`) | |
 
-`opencode-sandbox` shows why copying the setup is not enough. Without its
+`opencode-sandbox` shows why copying the setup is not enough, although agents do
+not need it: it must be left switched off, not merely copied. Without its
 packages it does not load. With them, but without the container's
 `OPENCODE_DISABLE_SANDBOX`, it blocks **every** shell command. Factory builds an
 agent's environment from nothing and refuses `OPENCODE_*` extras, so it has to
@@ -132,12 +143,37 @@ subagent that asked. Subagents spend the agent's model budget. A subagent that
 asks for another model fails with a fixed reason, because only the run's model
 is relayed.
 
+### Packages and other requests
+
+An agent can already install Python and npm packages for itself. It cannot
+install system packages, and nothing it installs reaches the check copy. A
+request tool covers both, and local services: the agent names what it wants and
+why.
+
+The planner's session stays open as the run's supervisor. It is read only. It can
+approve, refuse with a reason or suggest something else, and the agent can reply.
+The reviewers take no part, so they stay independent. The user sees every
+request and decision. A request spends the run's model budget.
+
+| Request | Effect | Who decides (proposed) |
+| --- | --- | --- |
+| Python or npm package for the run | Also installed in the other agents' and the check copies | The supervisor |
+| System package | Installed by the engine into the workspace container, which the main session shares until `oc-box reset` | The user; the supervisor if the run allows it |
+| Local service | That host and port are opened to the run | The supervisor for services on the user's list; otherwise the user |
+
+The engine enforces the limits whatever the supervisor says: package names only,
+from the public Python and npm registries or the distribution's configured
+repositories, with no addresses, files or options. A system package's scripts run
+as root in the workspace container, outside the agent sandbox, which is why it is
+not the supervisor's by default. A local service that runs commands would be a way
+out of the sandbox, which is why the supervisor cannot open an unlisted one.
+
 ### Network
 
 The private network namespace stays. The changes are a DNS forwarder, a proxy
 that also carries plain HTTP and other ports, and `NODE_USE_ENV_PROXY`. Only
 public addresses are reachable. A local or private service, such as a model
-server, is reachable only when the user names its host and port. Asking before a
+server, is reachable only when its host and port are enabled (see above). Asking before a
 new website is off by default and stays available as a run option. Programs that
 ignore proxy settings, such as SSH and raw TCP or UDP clients, still do not work.
 
@@ -178,12 +214,14 @@ Step 2.0 comes from the real runs and was not part of the approved plan.
 | 2c | Subagent rules, subagents and background work | Both engine gaps have a test that fails before and passes after |
 | 2d | Network | DNS and plain HTTP work; private addresses are refused unless named |
 | 2e | MCP servers and web search | Servers are ready before the first prompt; a failure shows a fixed reason |
-| 2f | Screens, documentation and invariants | The approval screen lists tools and keys; the invariants match |
+| 2f | Package and service requests with a supervisor | A missing test tool is requested, approved and present in the check copy |
+| 2g | Screens, documentation and invariants | The approval screen lists tools and keys; the invariants match |
 
 Step 2 changes these written rules in
 [Architecture invariants](../architecture-invariants.md): agents get more than
-model, note and approved-host sockets; named keys may enter a sandbox; and the
-planner loads more than the project's configuration.
+model, note and approved-host sockets; named keys may enter a sandbox; the
+planner loads more than the project's configuration and stays open during the
+run; and the engine may install packages in the workspace container.
 
 ## Not tested
 
