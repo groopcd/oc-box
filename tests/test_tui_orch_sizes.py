@@ -1,6 +1,7 @@
 """Textual Factory orchestrator view: every scenario at every terminal size."""
 
 import unittest
+from unittest.mock import patch
 
 try:
     from tui_orch_support import AVAILABLE, SIZES, OrchestratorViewCase, text
@@ -10,6 +11,8 @@ except ImportError:
     from tests.fake_orchestrator import SCENARIOS
 
 if AVAILABLE:
+    from textual.widgets import Button
+
     from oc_box import tui_orch
 
 
@@ -55,6 +58,24 @@ class OrchestratorSizeTests(OrchestratorViewCase):
                         if narrow:
                             await self.press(app, pilot, "escape")
                             self.assertTrue(app.query_one("#orch-runs").region.area)
+
+    async def test_buttons_stack_when_textual_cannot_wrap_them(self):
+        # The stacked fallback applies when Textual changes what wrapping uses.
+        self.assertTrue(tui_orch._CAN_WRAP)
+        for wrap in (True, False):
+            with (
+                self.subTest(wrap=wrap),
+                patch.object(tui_orch, "_CAN_WRAP", wrap),
+            ):
+                async with self.dashboard(size=(120, 40)) as (app, pilot, fake, panel):
+                    row = app.query_one("#orch-answers")
+                    buttons = [b for b in row.query(Button) if b.display]
+                    self.assertGreater(len(buttons), 3)
+                    rows = {button.region.y for button in buttons}
+                    self.assertEqual(len(rows) == len(buttons), not wrap)
+                    for index, button in enumerate(buttons):
+                        for other in buttons[index + 1 :]:
+                            self.assertFalse(button.region.overlaps(other.region))
 
 
 if __name__ == "__main__":

@@ -46,7 +46,6 @@ if __package__:
         workspace_reset,
     )
     from .tui_backend import DashboardError, plain, TerminalAttachmentError
-    from .tui_factory import FactoryPanel
     from .tui_orch import OrchPanel
     from .tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from .tui_logs import (
@@ -103,7 +102,6 @@ else:
     import tui_limits
     import workspace_reset
     from tui_backend import DashboardError, plain, TerminalAttachmentError
-    from tui_factory import FactoryPanel
     from tui_orch import OrchPanel
     from tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from tui_logs import (
@@ -773,8 +771,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     .toolbar RoundedSwitch { margin-right: 1; }
     NativeTerminal { height: 1fr; min-height: 5; border: round $secondary; }
     TabPane { padding: 0 1; overflow-y: auto; }
-    #factory-legacy { border: none; padding: 0; margin: 0; }
-    #factory-legacy > Contents { padding: 0; }
     OrchPanel _Action.-style-default, OrchPanel _Action.-style-default:disabled,
     OrchPanel _Action.-style-default.-active {
       width: auto; min-width: 0; height: 1; margin: 0 1 0 0; padding: 0;
@@ -1244,11 +1240,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                     yield BackupPanel(read_only=self.read_only, demo=self.demo)
                 with TabPane("Factory", id="factory"):
                     yield OrchPanel()
-                    with Collapsible(
-                        title="Review and implementation workflows",
-                        id="factory-legacy",
-                    ):
-                        yield FactoryPanel()
         yield Static(
             "Synthetic demo · fixed sample readings · no host data"
             if self.demo
@@ -2130,7 +2121,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             interval = self._monitoring_settings["interval"]
             auto = self._monitoring_settings["auto_refresh"]
             follow = self.query_one("#log-follow", Switch).value
-            factory = self.query_one(FactoryPanel)
             orchestrator = self.query_one(OrchPanel)
         except NoMatches:
             # A timer callback can already be queued while child widgets are
@@ -2143,7 +2133,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         ):
             self.refresh_report()
         if auto:
-            factory.refresh_snapshot(interval)
             orchestrator.refresh_snapshot(interval)
         if (
             follow
@@ -2155,7 +2144,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     def action_refresh(self):
         self.refresh_report()
         self.refresh_logs()
-        self.query_one(FactoryPanel).refresh_snapshot()
         self.query_one(OrchPanel).refresh_snapshot()
         if (
             self.catalog
@@ -2565,7 +2553,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._render_management()
         self._sync_session_scope_default()
         item = self._workspace()
-        self.query_one(FactoryPanel).track_workspace(item)
         self.query_one(OrchPanel).track_workspace(item)
         self._render_scan_button("#scan-storage", available=item is not None)
         self._render_context()

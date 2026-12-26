@@ -7,6 +7,8 @@ input is kept in this process's memory, never in files or logs.
 
 from __future__ import annotations
 
+from fractions import Fraction
+import inspect
 import textwrap
 import time
 
@@ -17,6 +19,8 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.css.query import NoMatches
+from textual.geometry import NULL_OFFSET, Region, Spacing
+from textual.layout import Layout, WidgetPlacement
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -30,6 +34,7 @@ from textual.widgets import (
     TabbedContent,
     TextArea,
 )
+from textual.widget import Widget
 from textual.widgets.option_list import Option
 
 if __package__:
@@ -47,7 +52,6 @@ if __package__:
         stage_detail,
         state_text,
     )
-    from .tui_factory import _WrapRow
 else:
     import factory_orch_protocol as protocol
     from factory_text import visible
@@ -63,7 +67,6 @@ else:
         stage_detail,
         state_text,
     )
-    from tui_factory import _WrapRow
 
 
 def _client():
@@ -447,6 +450,62 @@ def _diff_content(text):
 
 def _key_label(key, label):
     return Content.assemble((key, "bold $primary"), " ", label)
+
+
+class _WrapLayout(Layout):
+    """Natural-width children from the left, continuing on a new row when full."""
+
+    name = "factory-wrap"
+
+    def arrange(self, parent, children, size, greedy=True):
+        parent.pre_layout(self)
+        viewport = parent.app.viewport_size
+        placements = []
+        x = y = row = 0
+        for child in children:
+            box = child._get_box_model(
+                size,
+                viewport,
+                Fraction(size.width),
+                Fraction(size.height),
+                greedy=greedy,
+            )
+            width, height, margin = int(box.width), int(box.height), box.margin
+            if x and x + width > size.width:
+                x, y, row = 0, y + row, 0
+            region = Region(x, y + margin.top, width, height)
+            placements.append(
+                WidgetPlacement(
+                    region, NULL_OFFSET, margin, child, 0, False, False, False
+                )
+            )
+            x += width + margin.right
+            row = max(row, margin.top + height + margin.bottom)
+        return placements
+
+
+def _wrap_supported():
+    """Whether this Textual release still has the internals wrapping relies on."""
+    try:
+        inspect.signature(Widget._get_box_model).bind(
+            None, None, None, None, None, greedy=True
+        )
+        WidgetPlacement(Region(), NULL_OFFSET, Spacing(), None, 0, False, False, False)
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
+_CAN_WRAP = _wrap_supported()
+
+
+class _WrapRow(Widget):
+    DEFAULT_CSS = "_WrapRow { height: auto; }"
+
+    @property
+    def layout(self):
+        # Without wrapping, stack the buttons so none is lost off screen.
+        return _WrapLayout() if _CAN_WRAP else super().layout
 
 
 class _Action(Button):

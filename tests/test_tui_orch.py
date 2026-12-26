@@ -18,7 +18,6 @@ if AVAILABLE:
     from textual.geometry import Region
     from textual.widgets import (
         Button,
-        Collapsible,
         DataTable,
         OptionList,
         Select,
@@ -61,7 +60,6 @@ class OrchestratorViewTests(OrchestratorViewCase):
             ):
                 self.assertIn(expected, notes)
             self.assertIn("2", str(app.query_one("#nav-factory", Button).label))
-            self.assertTrue(app.query_one("#factory-legacy", Collapsible).collapsed)
 
     async def test_keys_work_after_opening_the_tab_from_navigation(self):
         for size in ((120, 40), (80, 24)):

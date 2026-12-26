@@ -180,7 +180,6 @@ CORE_RUNTIME_FILES = (
     "logs_cli.py",
     "tui.py",
     "tui_app.py",
-    "tui_factory.py",
     "tui_orch.py",
     "tui_clipboard.py",
     "tui_backend.py",
