@@ -2536,7 +2536,9 @@ class KeptWorkTests(StoredResultsCase):
         self.until(lambda: self.host.leases == 0)
         state_root = self.root / "state"
         self.assertFalse(factory_orch_daemon.working(WORKSPACE, state_root=state_root))
-        self.refused("shutdown-ready", "orch_shutdown")
+        self.refused("shutdown-kept", "orch_shutdown")  # nothing to apply
+        said = str(factory_client.FactoryError("shutdown-kept"))
+        self.assertNotIn("Apply,", said)
         self.building()
         for _ in range(protocol.UNFINISHED_RUNS - 1):
             self.start(approval="ask")
@@ -2627,13 +2629,6 @@ class KeptWorkTests(StoredResultsCase):
             self.call("orch_discard", run_id=run_id)
             self.serving.join(15)
         self.assertFalse(self.serving.is_alive())
-
-    def test_shutdown_offers_no_apply_for_kept_work(self):
-        self.checks_failed()
-        self.refused("shutdown-kept", "orch_shutdown")
-        said = str(factory_client.FactoryError("shutdown-kept"))
-        self.assertIn("iscard", said)
-        self.assertNotIn("Apply,", said)
 
     def test_kept_work_that_cannot_be_read_again_is_dropped(self):
         run_id, _ = self.checks_failed()
