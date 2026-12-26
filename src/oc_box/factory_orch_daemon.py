@@ -5,6 +5,7 @@ survive closing the window that started them. The coordinator's private lock
 keeps it single.
 """
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -80,6 +81,37 @@ def saved_runs(path):
         raise FactoryError("storage") from None
     finally:
         os.close(directory)
+
+
+def tool_servers(path, *, allow=(), remove=()):
+    """The MCP servers whose keys the workspace's agents get, after any change.
+
+    ``path`` is the workspace registration. Only private host state is touched:
+    nothing is started, and a run reads the list when it starts.
+    """
+    if __package__:
+        from . import factory_orch
+    else:
+        import factory_orch
+    folder = path.parent / "factory"
+    try:
+        if allow or remove:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(folder, 0o700)
+        try:
+            directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return []
+        try:
+            names = set(factory_orch.read_tool_servers(directory))
+            changed = (names | set(allow)) - set(remove)
+            if changed != names:
+                factory_orch.save_tool_servers(directory, changed)
+            return sorted(changed)
+        finally:
+            os.close(directory)
+    except (OSError, ValueError, RecursionError):
+        raise FactoryError("storage") from None
 
 
 def ensure(box, path, data):

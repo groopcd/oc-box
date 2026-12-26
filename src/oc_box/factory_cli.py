@@ -60,6 +60,7 @@ _ORCH_ACTIONS = {
     "delete-run",
     "clear-finished",
     "shutdown",
+    "tool-keys",
 }
 _APPLY_WAIT = 600
 _LOAD_WAIT = 60  # for saved results after the coordinator starts
@@ -300,6 +301,16 @@ def _orchestrator_commands(command, run_command):
         choices=range(1, 5),
         default=3,
         help="agents at once (default: 3)",
+    )
+    keys = command(
+        "tool-keys",
+        "List or change the MCP servers whose keys agents get. A local server with an environment block is left out unless listed here. Agents can read those keys and could send them to any public server.",
+    )
+    keys.add_argument(
+        "--allow", action="append", default=[], metavar="SERVER", help="give its keys"
+    )
+    keys.add_argument(
+        "--remove", action="append", default=[], metavar="SERVER", help="stop giving"
     )
     models = command("agent-models", "List the models Factory agents can use.")
     models.add_argument("--json", action="store_true", help="emit the model list")
@@ -581,6 +592,22 @@ def _orchestrate(box, client, path, data, args):
         text = _read_text(box, protocol.MESSAGE_BYTES, "message")
     elif action == "answer":
         text = _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
+
+    if action == "tool-keys":
+        if not all(map(protocol.server_name, args.allow + args.remove)):
+            raise box.BoxError("A server name is 1 to 100 printable characters.")
+        names = factory_orch_daemon.tool_servers(
+            path, allow=args.allow, remove=args.remove
+        )
+        if not names:
+            print("Agents get no MCP server's keys.")
+        else:
+            print("Agents get the keys of: " + ", ".join(names))
+        if args.allow:
+            print("Agents can read these keys and could send them to a public server.")
+        if args.allow or args.remove:
+            print("This applies to runs started from now on.")
+        return
 
     if action in ("runs", "shutdown"):
         if not factory_orch_daemon.running(workspace_id, state_root=state_root):

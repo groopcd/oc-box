@@ -398,6 +398,7 @@ class Run:
         self.interrupted = False  # an unfinished apply blocked this one
         self.grants, self.hosts = set(), set()
         self.general = None  # the workspace's subagent rules, never saved
+        self.keyed = []  # MCP servers whose keys its agents get
         self.details = {}
         self.revision = 0
         self.cancelled = self.approved = self.link_lost = False
@@ -831,6 +832,8 @@ class Orchestrator:
     def _open(self, run, agent, **args):
         if self.ask_websites and args.get("network"):
             args["network"] = "ask"
+        if args.get("setup"):
+            args["keyed"] = run.keyed
         return self._link(run).call(
             "open",
             {"agent": agent.id, "ref": agent.model, "base": run.base, **args},
@@ -1019,8 +1022,12 @@ class Orchestrator:
 
         planner = self._add_agent(run, "planner", "planner", "Planner")
         self._take_slot(run, planner)
+        try:
+            keyed = read_tool_servers(self._directory)
+        except (OSError, ValueError, RecursionError):
+            keyed = []  # agents get no keys rather than guessed ones
         with self.lock:
-            run.general = general
+            run.general, run.keyed = general, keyed
         if general is None and "rules" in reply:
             with self.lock:
                 self._log(run, planner, "status", _NO_RULES)
@@ -2639,6 +2646,67 @@ def _restored(saved, order):
     run.leftover = run.state in _DISCARDABLE and not run.removed
     run.revision = 1
     return run
+
+
+def read_tool_servers(directory):
+    """The MCP servers whose keys agents get, from the private state folder."""
+    try:
+        descriptor = os.open(
+            protocol.TOOL_SERVERS_FILE,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory,
+        )
+    except FileNotFoundError:
+        return []
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError
+        data = stream.read(protocol.STATE_LIMIT + 1)
+    value = json.loads(data)
+    if (
+        len(data) > protocol.STATE_LIMIT
+        or not isinstance(value, dict)
+        or set(value) != {"version", "servers"}
+        or value["version"] != 1
+        or not isinstance(value["servers"], list)
+        or len(value["servers"]) > protocol.TOOL_SERVERS
+        or not all(map(protocol.server_name, value["servers"]))
+    ):
+        raise ValueError
+    return value["servers"]
+
+
+def save_tool_servers(directory, names):
+    if len(names) > protocol.TOOL_SERVERS or not all(map(protocol.server_name, names)):
+        raise ValueError
+    data = json.dumps({"version": 1, "servers": sorted(names)}).encode()
+    name = ".keys-" + uuid.uuid4().hex
+    try:
+        descriptor = os.open(
+            name,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(
+            name,
+            protocol.TOOL_SERVERS_FILE,
+            src_dir_fd=directory,
+            dst_dir_fd=directory,
+        )
+        os.fsync(directory)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=directory)
 
 
 def saved_rows(directory):

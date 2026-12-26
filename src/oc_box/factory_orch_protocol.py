@@ -104,6 +104,9 @@ PLAN_REPLY_BYTES = 128 * 1024
 
 # ---- run limits ---------------------------------------------------------------
 STATE_FILE = "orch-v1.json"
+# MCP servers whose keys the user lets agents have; only the CLI changes it.
+TOOL_SERVERS_FILE = "tool-keys.json"
+TOOL_SERVERS, _SERVER_NAME = 32, 100
 STATE_LIMIT = 64 * 1024
 INLINE_DIFF_LIMIT = 128 * 1024
 OUTPUT_TAIL = 64 * 1024
@@ -887,6 +890,16 @@ def _plan_value(reply):
         )
     except (ValueError, RecursionError):
         return None
+
+
+def server_name(value):
+    """Whether ``value`` can name an MCP server."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= _SERVER_NAME
+        and value.isprintable()
+        and value == value.strip()
+    )
 
 
 def permission_rules(value):

@@ -2211,6 +2211,32 @@ class ReopenTests(StoredResultsCase):
             )
         return output.getvalue()
 
+    def test_only_listed_servers_give_agents_their_keys(self):
+        self.assertIn(
+            "no MCP server's keys", self.cli("tool-keys", allow=[], remove=[])
+        )
+        shown = self.cli("tool-keys", allow=["search", "files"], remove=[])
+        self.assertIn("Agents get the keys of: files, search", shown)
+        self.assertIn("could send them", shown)
+        self.cli("tool-keys", allow=[], remove=["files"])
+        saved = self.registration.parent / "factory" / protocol.TOOL_SERVERS_FILE
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+
+        self.ready()
+        for agent in ("planner", "t1"):
+            (opened,) = self.engines.called("open", agent)
+            self.assertEqual(opened["keyed"], ["search"], agent)
+
+    def test_a_damaged_list_of_servers_gives_agents_no_keys(self):
+        saved = self.registration.parent / "factory" / protocol.TOOL_SERVERS_FILE
+        saved.write_text('{"version": 1, "servers": "search"}')
+        saved.chmod(0o600)
+        with self.assertRaises(factory_client.FactoryError) as raised:
+            factory_orch_daemon.tool_servers(self.registration)
+        self.assertEqual(raised.exception.code, "storage")
+        self.ready()
+        self.assertEqual(self.engines.called("open", "t1")[0]["keyed"], [])
+
     def test_results_not_read_yet_are_waited_for_not_reported_missing(self):
         oldest, middle, newest = self.ready(), self.ready(), self.ready()
         self.shut_down()
