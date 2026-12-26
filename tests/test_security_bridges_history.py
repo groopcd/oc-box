@@ -423,7 +423,10 @@ class TestH03Osc52ClipboardStripping(unittest.TestCase):
         for factory in (host_drop_input.Osc52Filter, host_drop_input.OutputFilter):
             with self.subTest(cls=factory.__name__, splice=splice):
                 out = self._run_chunked(factory, splice)
-                self.assertEqual(out, b"\x9d00000\x1b\\52;c;YWJj\x07")
+                expected = b"52;c;YWJj\x07"
+                if factory is host_drop_input.OutputFilter:
+                    expected = b"\x9d00000\x1b\\" + expected
+                self.assertEqual(out, expected)
                 self.assertNotIn(b"\x9d0000052;", out)
 
     def test_osc52_splice_and_malformed_utf8_bypasses_are_neutralized(self):
