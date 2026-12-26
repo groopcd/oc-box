@@ -1482,7 +1482,7 @@ The workspace restore does not unlock a vault or by itself install archived host
 .PP
 **Current restore rules.** Restore records, in the workspace registration, the two rules below about \fBvault\fR fallback and saved logins. A workspace restored by a release that did not record them keeps its previous behaviour: \fBvault\fR falls back to \fBenv\fR forwarding, and saved logins are copied in mode \fBnone\fR\&. An earlier release run after a rollback ignores the record and behaves that way too. Restore the archive again to apply the rules to an older restore.
 .PP
-A workspace restored under the current rules never widens a \fBvault\fR policy to environment forwarding. Where no vault can serve it (OpenCode 1.x, \fB\-\-no\-vault\fR, or no initialized vault), it forwards no host variables. Choose \fBenv\fR or \fBselected\fR to forward some.
+A workspace restored under the current rules never widens a \fBvault\fR policy to environment forwarding. Where no vault can serve it (OpenCode 1.x, \fB\-\-no\-vault\fR, or no initialized vault), it forwards no host variables. Choose \fBenv\fR or \fBselected\fR to forward some. Saved logins and the secrets typed into your OpenCode configuration are still copied there, as the approval prompt says.
 .PP
 To enable credentials later, for example:
 .PP
@@ -2453,7 +2453,7 @@ oc\-box \-\-status \-\-workspace WORKSPACE_ID \-\-json > workspace\-status.json
 .PP
 On launch, global OpenCode configuration, agents, skills, local plugins, and MCP settings are copied into private storage; they are not host mounts. Project configuration runs natively inside the container. Removed host plugins are removed from the copy. Container dependency caches and generated SDK locks are reused when host dependency inputs and runtime version are unchanged. Cold plugin resolution has its own timed setup stage before the TUI opens. Standalone workspaces copy no host configuration or auth, except the one\-time [\fBcreate \-\-standalone \-\-seed\-config\fR](#\-\-seed\-config) copy.
 .PP
-**Secrets in copied configuration.** With credential mode \fBnone\fR, and always for \fB\-\-seed\-config\fR, secrets typed into the host configuration are not copied:
+**Secrets in copied configuration.** With a saved credential mode of \fBnone\fR, and always for \fB\-\-seed\-config\fR, secrets typed into the host configuration are not copied. The saved mode decides: a \fBvault\fR workspace with no vault to use still receives the configuration as written. These are left out:
 .IP "\(bu" 2
 API keys, tokens, passwords, client secrets and similar settings in \fBopencode.json(c)\fR and \fBconfig.json\fR;
 .IP "\(bu" 2

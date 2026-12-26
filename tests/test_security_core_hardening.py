@@ -1234,6 +1234,15 @@ class SeededConfigSecretTests(unittest.TestCase):
                 {"standalone": True, "credentials": {**none, "mode": "env"}},
                 {"seed_host_config": True},
             ),
+            (
+                "1.19.5",
+                {
+                    "standalone": True,
+                    "restored_from": {"strict_credentials": True},
+                    "credentials": {**none, "mode": "vault"},
+                },
+                {"seed_host_config": True},
+            ),
             ("1.19.5", {"credentials": none}, {}),
             ("2.5.1", {"credentials": none}, {}),
         ):
