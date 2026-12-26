@@ -2,9 +2,9 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 26 December 2026: **design, not built**. The trial is done. The network,
-local service and MCP parts are approved; step 2.0 and the package requests are
-not approved yet.
+Status, 26 December 2026: **approved, being built**. A failed check still blocks
+apply: applying changes whose check also failed before them was proposed and
+declined.
 
 ## Goal
 
@@ -155,7 +155,7 @@ approve, refuse with a reason or suggest something else, and the agent can reply
 The reviewers take no part, so they stay independent. The user sees every
 request and decision. A request spends the run's model budget.
 
-| Request | Effect | Who decides (proposed) |
+| Request | Effect | Who decides |
 | --- | --- | --- |
 | Python or npm package for the run | Also installed in the other agents' and the check copies | The supervisor |
 | System package | Installed by the engine into the workspace container, which the main session shares until `oc-box reset` | The user; the supervisor if the run allows it |
@@ -204,11 +204,11 @@ still carry text written to mislead a reviewer.
 
 ## Build plan
 
-Step 2.0 comes from the real runs and was not part of the approved plan.
+Step 2.0 comes from the real runs.
 
 | Step | Milestone | Done when |
 | --- | --- | --- |
-| 2.0 (proposed) | Finished work is not lost to a bad check | The planner knows which tools a check has; a check that cannot run is shown with the plan; a run whose checks failed keeps its results; a check that also failed on the unchanged code can be applied after an acknowledgement |
+| 2.0 | Finished work is not lost to a bad check | The planner sees how its checks do on the unchanged code and can replace one that cannot run; the plan shows it; a run whose checks failed keeps its work until discarded, still without apply |
 | 2a | Old workflows removed | Their commands, screens, tests and documentation are gone; the orchestrator tests pass |
 | 2b | Setup snapshot and container variables | Instructions, skills, plugins and a shell command work in an agent |
 | 2c | Subagent rules, subagents and background work | Both engine gaps have a test that fails before and passes after |
