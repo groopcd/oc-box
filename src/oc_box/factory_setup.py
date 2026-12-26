@@ -30,13 +30,16 @@ _REMOTE = ("timeout", "codemode", "protocol")  # its address stays with the rela
 # Of a subagent's definition: only the run's model is relayed, and a request's
 # own headers and body can hold keys.
 _NOT_OF_AGENTS = ("model", "variant", "request")
-# Plugin options that may hold a key: by their name, or by the one given in a
-# ``--name=value`` argument or ``Name: value`` header.
-_SECRET_NAME = re.compile(
-    r"(?i:key|token|secret|passw|pwd|credential|auth|cookie|header|bearer"
-    r"|(?<![a-z])pats?(?![a-z]))|Pats?(?![a-z])|PATs?(?![A-Za-z])"
-)
-_ASSIGNMENT = re.compile(r"\s*-{0,2}([A-Za-z][\w.-]*)\s*[=:](.*)", re.DOTALL)
+# Of a plugin's options agents get switches, numbers and these strings only, as
+# anything else could be a key whatever it is called: addresses without a user
+# name or query and with a plain path, and names.
+_URL_OPTIONS = ("baseURL", "url", "endpoint")
+_NAME_OPTIONS = ("model", "provider", "package")
+_PLAIN_PATH = re.compile(r"(?:/[a-z0-9._-]{0,24})*")
+_PLAIN_NAME = re.compile(r"[\w@](?!.*//)[\w.@/:-]{0,127}", re.ASCII)
+# What an option may be called to be kept and named; else its name could be a key.
+_OPTION = re.compile(r"[A-Za-z_$][\w.-]{0,39}", re.ASCII)
+_GONE = object()
 # The experimental settings agents take: plain switches and numbers.
 _EXPERIMENTAL = ("subagent_depth", "todo")
 # Folders of the OpenCode configuration folder an agent may read where they are.
@@ -164,36 +167,44 @@ def _keyed_url(value):
     return "@" in url.netloc or bool(url.query)
 
 
-def _keyed(value):
-    """Whether one value may hold a key: such a URL, or ``name=value``."""
-    if _keyed_url(value):
-        return True
-    found = isinstance(value, str) and _ASSIGNMENT.match(value)
-    if not found:
+def _plain_url(value):
+    try:
+        url = urlsplit(value)
+    except ValueError:
         return False
-    return bool(_SECRET_NAME.search(found[1])) or _keyed_url(found[2])
+    if url.scheme not in ("http", "https") or "@" in url.netloc:
+        return False
+    return not (url.query or url.fragment) and bool(_PLAIN_PATH.fullmatch(url.path))
 
 
-def _without_keys(value):
-    """Plugin options without the fields, arguments and URLs that may hold keys."""
-    if isinstance(value, dict):
-        return {
-            name: _without_keys(item)
-            for name, item in value.items()
-            if not (_SECRET_NAME.search(name) or _keyed(item))
-        }
-    if isinstance(value, list):
-        kept, flag = [], False
-        for item in value:
-            option = isinstance(item, str) and item.startswith("-")
-            if flag and not option:  # what follows a flag such as --token
-                flag = False
+def _public_option(value, key, name, dropped):
+    """What agents may have of the option ``key``, or ``_GONE``. The full names of
+    what is left out, below ``name``, are added to ``dropped``."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        if key in _URL_OPTIONS and _plain_url(value):
+            return value
+        if key in _NAME_OPTIONS and _PLAIN_NAME.fullmatch(value):
+            return value
+    elif isinstance(value, list):
+        items = [_public_option(item, key, name, dropped) for item in value]
+        return [item for item in items if item is not _GONE]
+    elif isinstance(value, dict):
+        kept = {}
+        for inner, item in value.items():
+            plain = _OPTION.fullmatch(inner)
+            label = ".".join(filter(None, (name, inner if plain else "\u2026")))
+            if not plain:
+                dropped.append(label)
                 continue
-            flag = option and "=" not in item and bool(_SECRET_NAME.search(item))
-            if not (flag or _keyed(item)):
-                kept.append(_without_keys(item))
+            result = _public_option(item, inner, label, dropped)
+            if result is not _GONE:
+                kept[inner] = result
         return kept
-    return value
+    if (name or "options") not in dropped:
+        dropped.append(name or "options")
+    return _GONE
 
 
 def _copied_values(merged, left_out):
@@ -265,6 +276,22 @@ class _Builder:
             return False
         return bool(inner) and all(map(skill, inner))
 
+    def skills_of(self, path):
+        """Let the agent read the skills in ``path``. Outside the known skill
+        folders it can hold anything else too, so only each skill's own folder."""
+        relative = os.path.relpath(path, self.home)
+        if any(os.path.commonpath([relative, t]) == t for t in _SKILL_TREES):
+            return self.folder(path)
+        if not _real_folder(path) or self._overlaps_project(path):
+            return False
+        for folder, names, files in os.walk(path):
+            if "SKILL.md" in files:
+                self.folder(folder)
+                names.clear()
+            else:
+                names[:] = sorted(name for name in names if name[:1] != ".")
+        return True
+
     def inside(self, value, base):
         """``value`` as a path below the configuration folder, or None."""
         if value.startswith("file://"):
@@ -335,9 +362,18 @@ class _Builder:
         if _keyed_url(package):
             self.setup.left_out.append("a plugin: its address can hold a key")
             return None
-        if isinstance(entry, dict) and (public := _without_keys(entry)) != entry:
-            name = os.path.basename(package)
-            self.setup.left_out.append(f"plugin {name}: options that can hold keys")
+        if isinstance(entry, dict):
+            dropped, public = [], {"package": package}
+            if "options" in entry:
+                options = _public_option(entry["options"], "", "", dropped)
+                if options is not _GONE:
+                    public["options"] = options
+            if dropped:
+                names = ", ".join(dropped[:8]) + ", \u2026" * (len(dropped) > 8)
+                self.setup.left_out.append(
+                    f"plugin {os.path.basename(package)}: options left out, "
+                    f"as they can hold keys: {names}"
+                )
             entry = public
         if not self.is_path(package):
             return entry  # a package name, or an entry that turns one off
@@ -396,7 +432,7 @@ class _Builder:
                         "only folders of skills are shared"
                     )
                     return None
-                return path if self.folder(path) else None
+                return path if self.skills_of(path) else None
         return value if value.startswith(("./", "../")) else None
 
     def remote(self, name, server):

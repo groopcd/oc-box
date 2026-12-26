@@ -459,14 +459,18 @@ class KeyTests(SetupFixture):
                     "baseURL": "https://api.example.test/v1",
                     "configured": True,
                     "package": "kept",
-                    "nested": {"list": [{"keep": 1}, "a"]},
+                    "nested": {"list": [{"keep": 1}], "secrets": {}},
                 },
             },
         )
         self.assertEqual(second["package"], "/box/config/opencode/plugins/one")
         self.assertEqual(
             setup.left_out,
-            ["plugin some-plugin: options that can hold keys"]
+            [
+                "plugin some-plugin: options left out, as they can hold keys: "
+                "apiKey, API_TOKEN, clientSecret, password, authorization, Cookie, "
+                "headers, proxy, \u2026"
+            ]
             + ["a plugin: its address can hold a key"] * 2,
         )
         self.assertNotIn(key, json.dumps([setup.config, setup.left_out]))
@@ -506,6 +510,23 @@ class KeyTests(SetupFixture):
             len(refused),
         )
 
+    def test_of_a_folder_of_the_users_own_only_the_skills_are_shared(self):
+        documents = self.home / "Documents"
+        (documents / "proj-notes").mkdir(parents=True)
+        (documents / "taxes.txt").write_text("x")
+        (documents / "proj-notes/SKILL.md").write_text("x")
+        notes = self.home / "skills"
+        for name in ("group/one", ".hidden/two", "plain"):
+            (notes / name).mkdir(parents=True)
+        for name in ("group/one/SKILL.md", ".hidden/two/SKILL.md", "taxes.txt"):
+            (notes / name).write_text("x")
+        setup = self.build({"skills": ["~/Documents", "~/skills"]})
+        self.assertEqual(setup.config["skills"], [str(documents), str(notes)])
+        shared = [f for f in setup.folders if not f.startswith(str(self.directory))]
+        self.assertEqual(
+            shared, [str(documents / "proj-notes"), str(notes / "group/one")]
+        )
+
     def test_no_relative_instruction_leaves_the_configuration_folder(self):
         secret = self.home / ".local/share/opencode/auth.json"
         secret.parent.mkdir(parents=True)
@@ -526,43 +547,62 @@ class KeyTests(SetupFixture):
         )
         self.assertEqual(len(setup.config["instructions"]), 2)
 
-    def test_arguments_and_names_that_hold_keys_are_left_out_of_options(self):
+    def test_of_plugin_options_only_what_is_listed_is_taken(self):
         key = self.KEY
-        options = {
-            "pat": key,
-            "githubPat": key,
-            "GITHUB_PAT": key,
-            "credentials": {"a": key},
-            "passwd": key,
-            "run": f"--token={key}",
-            "args": [
-                "serve",
-                f"--token={key}",
-                f"--api-key={key}",
-                "--password",
-                key,
-                "-H",
-                f"Authorization: Bearer {key}",
-                f"--url=https://u:{key}@x.test/",
-                "--no-auth",
-                "--verbose",
-            ],
-            "path": "/usr/bin",
-            "PATH": "/bin",
-            "pattern": "*.py",
-            "note": "time: 10",
+        plain = {
+            "baseURL": "https://api.example.test/v1",
+            "url": "http://localhost:11434/api/v1/",
+            "endpoint": "https://example.test",
+            "model": "openai/gpt-5.1:high",
+            "provider": "openai",
+            "package": "@ai-sdk/openai-compatible",
+            "temperature": 0.5,
+            "enabled": False,
+            "limit": None,
+            "models": [1, {"model": "a", "fast": True}],
         }
-        setup = self.build({"plugins": [{"package": "p", "options": options}]})
-        self.assertNotIn(key, json.dumps(setup.config))
-        self.assertEqual(
-            setup.config["plugins"][0]["options"],
+        dropped = {
+            "value": key,
+            "args": ["serve", f"--token={key}"],
+            "base_url": "https://api.example.test/v1",
+            "proxy": {"url": f"https://u:{key}@x.test/v1"},
+            "search": {"url": f"https://x.test/v1?sig={key}"},
+            "hook": {"endpoint": f"https://x.test/services/T0/{key}"},
+            "other": {"model": f"https://x.test/{key}", "baseURL": f"{key}"},
+            "byKey": {f"{key}/{key}": True},
+        }
+        setup = self.build(
             {
-                "args": ["serve", "-H", "--verbose"],
-                "path": "/usr/bin",
-                "PATH": "/bin",
-                "pattern": "*.py",
-                "note": "time: 10",
+                "plugins": [
+                    {"package": "p", "options": {**plain, **dropped}},
+                    {"package": "q", "options": key},
+                    {"package": "r"},
+                ]
+            }
+        )
+        self.assertNotIn(key, json.dumps([setup.config, setup.left_out]))
+        first, second, third = setup.config["plugins"]
+        self.assertEqual(
+            first["options"],
+            {
+                **plain,
+                "args": [],
+                "proxy": {},
+                "search": {},
+                "hook": {},
+                "other": {},
+                "byKey": {},
             },
+        )
+        self.assertEqual((second, third), ({"package": "q"}, {"package": "r"}))
+        self.assertEqual(
+            setup.left_out,
+            [
+                "plugin p: options left out, as they can hold keys: value, args, "
+                "base_url, proxy.url, search.url, hook.endpoint, other.model, "
+                "other.baseURL, \u2026",
+                "plugin q: options left out, as they can hold keys: options",
+            ],
         )
 
     def test_of_experimental_settings_only_the_listed_switches_are_taken(self):
