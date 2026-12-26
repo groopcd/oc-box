@@ -1513,7 +1513,7 @@ The workspace restore does not unlock a vault or by itself install archived host
 
 **Current restore rules.** Restore records, in the workspace registration, the two rules below about @code{vault} fallback and saved logins. A workspace restored by a release that did not record them keeps its previous behaviour: @code{vault} falls back to @code{env} forwarding, and saved logins are copied in mode @code{none}. An earlier release run after a rollback ignores the record and behaves that way too. Restore the archive again to apply the rules to an older restore.
 
-A workspace restored under the current rules never widens a @code{vault} policy to environment forwarding. Where no vault can serve it (OpenCode 1.x, @code{--no-vault}, or no initialized vault), it forwards no host variables. Choose @code{env} or @code{selected} to forward some.
+A workspace restored under the current rules never widens a @code{vault} policy to environment forwarding. Where no vault can serve it (OpenCode 1.x, @code{--no-vault}, or no initialized vault), it forwards no host variables. Choose @code{env} or @code{selected} to forward some. Saved logins and the secrets typed into your OpenCode configuration are still copied there, as the approval prompt says.
 
 To enable credentials later, for example:
 
@@ -2528,7 +2528,7 @@ oc-box --status --workspace WORKSPACE_ID --json > workspace-status.json
 
 On launch, global OpenCode configuration, agents, skills, local plugins, and MCP settings are copied into private storage; they are not host mounts. Project configuration runs natively inside the container. Removed host plugins are removed from the copy. Container dependency caches and generated SDK locks are reused when host dependency inputs and runtime version are unchanged. Cold plugin resolution has its own timed setup stage before the TUI opens. Standalone workspaces copy no host configuration or auth, except the one-time [@code{create --standalone --seed-config}](#--seed-config) copy.
 
-**Secrets in copied configuration.** With credential mode @code{none}, and always for @code{--seed-config}, secrets typed into the host configuration are not copied:
+**Secrets in copied configuration.** With a saved credential mode of @code{none}, and always for @code{--seed-config}, secrets typed into the host configuration are not copied. The saved mode decides: a @code{vault} workspace with no vault to use still receives the configuration as written. These are left out:
 
 @itemize @bullet
 @item

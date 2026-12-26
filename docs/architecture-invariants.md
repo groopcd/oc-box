@@ -1183,6 +1183,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   the old behaviour and already received logins. Releases without it read only
   the presence of `restored_from`, so after a rollback they load and launch such
   an entry without the exceptions.
+- What is copied (saved logins, secrets typed into host config) follows the
+  saved policy (`credentials.policy`); only what is forwarded (environment and
+  vault values) follows `credentials.effective_policy`. An absent vault must not
+  strip what an approved or saved choice copies.
 - Empty initialized vaults unlock and deliver no vault entries. Wrong
   passphrases, corrupt configured vaults, missing crypto, and wrong/missing
   selected credentials must abort before setup/reset deletion, never silently

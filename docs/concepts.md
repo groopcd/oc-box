@@ -51,8 +51,8 @@ plugins, MCP settings and auth are copied into private storage at startup. Host
 configuration changes apply on the next launch. Host-only executables must also
 be installed in the container. Standalone workspaces copy no host auth or
 configuration, except a one-time configuration copy without credential files
-or typed-in secrets when created with `--seed-config`. Credential mode `none`
-leaves typed-in secrets out of the copied configuration too
+or typed-in secrets when created with `--seed-config`. A saved credential mode of
+`none` leaves typed-in secrets out of the copied configuration too
 ([details](cli.md#configuration-and-environment)).
 
 The host Bubblewrap plugin is disabled for container launch rather than nesting

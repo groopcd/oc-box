@@ -3935,7 +3935,8 @@ the archive again to apply the rules to an older restore.
 A workspace restored under the current rules never widens a `vault` policy to environment forwarding.
 Where no vault can serve it (OpenCode 1.x, `--no-vault`, or no initialized
 vault), it forwards no host variables. Choose `env` or `selected` to forward
-some.
+some. Saved logins and the secrets typed into your OpenCode configuration are
+still copied there, as the approval prompt says.
 
 To enable credentials later, for example:
 
@@ -6198,8 +6199,10 @@ Cold plugin resolution has its own timed setup stage before the TUI opens.
 Standalone workspaces copy no host configuration or auth, except the one-time
 [`create --standalone --seed-config`](#--seed-config) copy.
 
-**Secrets in copied configuration.** With credential mode `none`, and always for
-`--seed-config`, secrets typed into the host configuration are not copied:
+**Secrets in copied configuration.** With a saved credential mode of `none`, and
+always for `--seed-config`, secrets typed into the host configuration are not
+copied. The saved mode decides: a `vault` workspace with no vault to use still
+receives the configuration as written. These are left out:
 
 * API keys, tokens, passwords, client secrets and similar settings in
   `opencode.json(c)` and `config.json`;
