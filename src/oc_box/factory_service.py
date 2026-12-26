@@ -68,11 +68,12 @@ def _state_directory(registration, workspace_id):
 
 def _snapshot(orchestrator):
     """The reply that says the launching window is still there. Older releases
-    also expect the workflow and run lists, which stay empty."""
+    also expect a queue state and the workflow and run lists, which stay empty."""
     return {
         "workspace_id": orchestrator.workspace_id,
         "generation": orchestrator.generation,
         "ready": True,
+        "paused": False,
         "capabilities": [orch_protocol.CAPABILITY],
         "workflows": [],
         "runs": [],

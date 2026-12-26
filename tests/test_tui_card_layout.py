@@ -80,7 +80,7 @@ class CardLayoutTests(FastAsyncioTestCase):
         region = app.screen.find_widget(widget)
         self.assertEqual(region.region.intersection(region.clip), region.region)
 
-    async def test_wide_navigation_and_compact_picker_keep_sections_and_offline_factory(
+    async def test_wide_navigation_and_compact_picker_keep_sections_and_demo_factory(
         self,
     ):
         backend = TwoWorkspaces()
@@ -113,7 +113,8 @@ class CardLayoutTests(FastAsyncioTestCase):
                     )
                     self.assertTrue(app.query_one(f"#nav-{key}").has_class("-selected"))
                 self.assertIn(
-                    "offline", str(app.query_one("#factory-summary", Static).content)
+                    "not part of the synthetic demo",
+                    str(app.query_one("#orch-summary", Static).content),
                 )
                 for size in ((80, 24), (100, 30)):
                     await pilot.resize_terminal(*size)
