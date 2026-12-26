@@ -1,8 +1,9 @@
-"""Factory agents' note tool: a minimal stdio MCP server.
+"""Factory agents' note and request tools: a minimal stdio MCP server.
 
-It runs inside one agent's sandbox. A note leaves through a loopback port that is
-forwarded to a socket only this agent's sandbox can reach, so the engine knows
-the sender and a note cannot claim to come from another agent.
+It runs inside one agent's sandbox. A note or request leaves through a loopback
+port that is forwarded to a socket only this agent's sandbox can reach, so the
+engine knows the sender and neither can claim to come from another agent. The
+arguments after the program name pick the tools; without any it offers notes.
 """
 
 import json
@@ -38,12 +39,50 @@ _TOOL = {
 }
 
 
-def send(arguments, port=PORT):
-    """``(delivered, message)`` for one note."""
-    note = {key: arguments.get(key) for key in ("to", "kind", "text")}
-    line = json.dumps(note).encode() + b"\n"
+_REQUEST = {
+    "name": "request",
+    "description": (
+        "Ask for what your copy lacks: a package the project does not install "
+        "(a test tool too), a system package or a local service. Ask before you "
+        "depend on it: a package you only install yourself is missing where the "
+        "checks run. The answer arrives as a message."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["python", "npm", "system", "service"]},
+            "names": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 8,
+                "description": (
+                    "Package names, with an exact version only if needed "
+                    "(python name==1.2.3, npm name@1.2.3, system plain names), or "
+                    "one host:port for a service"
+                ),
+            },
+            "reason": {
+                "type": "string",
+                "description": "Why, in one line of at most 160 bytes",
+            },
+        },
+        "required": ["kind", "names", "reason"],
+        "additionalProperties": False,
+    },
+}
+_TOOLS = {tool["name"]: tool for tool in (_TOOL, _REQUEST)}
+
+
+def send(arguments, port=PORT, tool="note"):
+    """``(delivered, message)`` for one note or request."""
+    keys = tuple(_TOOLS[tool]["inputSchema"]["properties"])
+    value = {key: arguments.get(key) for key in keys}
+    if tool == "request":
+        value = {"request": value}
+    line = json.dumps(value).encode() + b"\n"
     if len(line) > _LIMIT:
-        return False, "The note is too long."
+        return False, f"The {tool} is too long."
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=10) as stream:
             stream.sendall(line)
@@ -51,10 +90,10 @@ def send(arguments, port=PORT):
                 reply = json.loads(replies.readline(_LIMIT))
         return reply.get("ok") is True, str(reply.get("message", ""))
     except (OSError, ValueError, AttributeError):
-        return False, "The note could not be sent."
+        return False, f"The {tool} could not be sent."
 
 
-def answer(request):
+def answer(request, offered=("note",)):
     """The reply to one MCP message, or None for a notification."""
     if not isinstance(request, dict) or "id" not in request:
         return None
@@ -67,10 +106,12 @@ def answer(request):
             "serverInfo": {"name": "factory", "version": "1"},
         }
     elif method == "tools/list":
-        result = {"tools": [_TOOL]}
-    elif method == "tools/call" and params.get("name") == _TOOL["name"]:
+        result = {"tools": [_TOOLS[name] for name in offered]}
+    elif method == "tools/call" and params.get("name") in offered:
         arguments = params.get("arguments")
-        ok, message = send(arguments if isinstance(arguments, dict) else {})
+        ok, message = send(
+            arguments if isinstance(arguments, dict) else {}, tool=params["name"]
+        )
         result = {"content": [{"type": "text", "text": message}], "isError": not ok}
     elif method == "ping":
         result = {}
@@ -84,9 +125,11 @@ def answer(request):
 
 
 def main(argv=None):
+    named = sys.argv[1:] if argv is None else argv
+    offered = tuple(name for name in _TOOLS if name in named) or ("note",)
     for line in sys.stdin.buffer:
         try:
-            reply = answer(json.loads(line))
+            reply = answer(json.loads(line), offered)
         except (ValueError, RecursionError):
             continue
         if reply is not None:

@@ -30,6 +30,7 @@ if __package__:
     from . import (
         factory_agent,
         factory_engine_stages,
+        factory_needs,
         factory_relay,
         factory_sandbox,
         factory_setup,
@@ -37,6 +38,7 @@ if __package__:
 else:
     import factory_agent
     import factory_engine_stages
+    import factory_needs
     import factory_relay
     import factory_sandbox
     import factory_setup
@@ -650,9 +652,11 @@ class EngineAgent(factory_agent.Agent):
         return config
 
     def prepare(self, commands, *, timeout=900):
+        def filled(part):
+            return part.replace("{venv}", self.venv).replace("{box}", self.box)
+
         return super().prepare(
-            [[part.replace("{venv}", self.venv) for part in argv] for argv in commands],
-            timeout=timeout,
+            [[filled(part) for part in argv] for argv in commands], timeout=timeout
         )
 
     def _spec(self, argv, **spec):
@@ -686,6 +690,7 @@ class Member:
         self.stopping = threading.Event()
         self.watcher = None
         self.notes = 0
+        self.tools, self.requests_made = (), 0
         self.proxy = self.listener = self.mcp = None
         self.hosts = {}  # host: [answered event, allow, expired]
         self.denied = set()
@@ -700,7 +705,8 @@ class Member:
 
 
 class NoteSocket:
-    """Where one agent's note tool arrives; the socket names the sender."""
+    """Where one agent's note and request tools arrive; the socket names the
+    sender. ``handle`` returns ``(ok, message)``."""
 
     def __init__(self, path, handle):
         self.path, self._handle = path, handle
@@ -726,8 +732,8 @@ class NoteSocket:
                 client.settimeout(10)
                 with client.makefile("rb") as stream:
                     value = json.loads(stream.readline(8192))
-                refusal = self._handle(value)
-                reply = {"ok": refusal is None, "message": refusal or "Note recorded."}
+                ok, message = self._handle(value)
+                reply = {"ok": ok, "message": message}
                 client.sendall(json.dumps(reply).encode() + b"\n")
             finally:
                 self._slots.release()
@@ -740,7 +746,7 @@ class NoteSocket:
 
 
 def _write_note_tool(agent):
-    """Copy the note tool into the agent's box before anything untrusted ran."""
+    """Copy the agent's tools into its box before anything untrusted ran."""
     with open(os.path.join(os.path.dirname(__file__), "factory_note.py"), "rb") as file:
         source = file.read()
     folder = os.open(
@@ -907,7 +913,8 @@ class Engine:
         self.copies = []  # agents made for the stages
         self.results = {}
         self.writers = []
-        self.notes = 0
+        self.notes = self.requests_made = 0
+        self.installing, self.installs = threading.Lock(), []
 
     # ---- stage seam ----------------------------------------------------------
     def new_agent(self, name):
@@ -1106,7 +1113,12 @@ class Engine:
             config = setup.for_agent(os.path.join(directory, "box"), token)
         if relayed:
             forward[factory_relay.MCP_PORT] = os.path.join(directory, "ctl", "mcp.sock")
-        if args.get("notes"):
+        tools = tuple(
+            tool
+            for tool, key in (("note", "notes"), ("request", "requests"))
+            if args.get(key)
+        )
+        if tools:
             mcp = dict(config.get("mcp", {}))
             mcp["servers"] = dict(mcp.get("servers", {}))
             mcp["servers"]["factory"] = {
@@ -1116,6 +1128,7 @@ class Engine:
                     "-I",
                     "-B",
                     os.path.join(directory, "box", "config", "factory_note.py"),
+                    *tools,
                 ],
                 "codemode": False,
             }
@@ -1147,13 +1160,14 @@ class Engine:
             read=setup.folders if setup else (),
         )
         member = Member(ident, agent)
+        member.tools = tools
         with self.lock:
             if ident in self.members:
                 raise Fault("engine", "agent exists")
             self.members[ident] = member
         try:
             checkout = agent.create(args["base"])
-            if args.get("notes") and not setup:
+            if tools and not setup:
                 _write_note_tool(agent)
             steps = agent.prepare(args["prepare"]) if args.get("prepare") else []
             if args.get("source"):
@@ -1162,11 +1176,11 @@ class Engine:
                 # Only now: an installation ran in the box and could have left
                 # something for OpenCode to load with the agent's keys.
                 factory_setup.write(agent.box, setup, factory_agent._remove_tree)
-                if args.get("notes"):
+                if tools:
                     _write_note_tool(agent)
-            if args.get("notes"):
+            if tools:
                 member.listener = NoteSocket(
-                    forward[NOTE_PORT], lambda value: self._note(member, value)
+                    forward[NOTE_PORT], lambda value: self._tool(member, value)
                 )
             if network == "ask":
                 member.proxy = factory_relay.EgressProxy(
@@ -1279,6 +1293,16 @@ class Engine:
             member.proxy.approve(args["host"])
         return {}
 
+    def op_install(self, args):
+        """Install approved system packages into the workspace container."""
+        names = factory_needs.parse("system", args.get("names"))
+        if names is None:
+            raise Fault("engine", "install")
+        with self.installing:  # one package manager at a time
+            if self.stop.is_set():
+                raise Fault("engine", "stopped")
+            return {"state": factory_needs.install_system(names)}
+
     def op_allow_service(self, args):
         """Open one local or private host and port to the run's open agents."""
         try:
@@ -1312,6 +1336,47 @@ class Engine:
         if expired:
             self.emit("host-expired", member.id, host=host)
         return entry[1]
+
+    def _tool(self, member, value):
+        """``(ok, message)`` for one note or request from an agent's socket."""
+        if isinstance(value, dict) and "request" in value:
+            name, handle = "request", self._ask
+            value = value["request"]
+            sent = "Sent. The answer arrives as a message; you can go on meanwhile."
+        else:
+            name, handle, sent = "note", self._note, "Note recorded."
+        if name not in member.tools:
+            return False, f"You have no {name} tool."
+        refusal = handle(member, value)
+        return refusal is None, refusal or sent
+
+    def _ask(self, member, value):
+        """None when the request went to the coordinator, else why not."""
+        value = value if isinstance(value, dict) else {}
+        kind, reason = value.get("kind"), value.get("reason")
+        names = factory_needs.parse(kind, value.get("names"))
+        if names is None:
+            return (
+                "Use kind: python, npm, system or service; names: up to "
+                f"{factory_needs.NAMES} package names (python name==1.2.3, npm "
+                "name@1.2.3, system plain names) or one host:port. No paths, "
+                "addresses of files or options."
+            )
+        if not factory_needs.valid_reason(reason):
+            return (
+                "Give a reason: one plain line of at most "
+                f"{factory_needs.REASON_BYTES} bytes."
+            )
+        with self.lock:
+            if (
+                member.requests_made >= factory_needs.PER_AGENT
+                or self.requests_made >= factory_needs.PER_RUN
+            ):
+                return "No more requests can be made in this run."
+            member.requests_made += 1
+            self.requests_made += 1
+        self.emit("request", member.id, kind=kind, names=list(names), reason=reason)
+        return None
 
     def _note(self, member, value):
         """None when recorded, else why not."""
@@ -1606,6 +1671,8 @@ class Engine:
     def shutdown(self):
         self.stop.set()
         self.close_agents()
+        for installer in list(self.installs):
+            installer.join()  # a package transaction is never cut off
         if self.mode == "run" and not self.keep:
             self.remove_results()
 
@@ -1660,6 +1727,8 @@ class Engine:
         )
         if name in _WRITERS:
             self.writers.append(thread)
+        if name == "install":
+            self.installs.append(thread)
         thread.start()
 
 

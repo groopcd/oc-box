@@ -37,6 +37,7 @@ else:
 MODULES = (
     "factory_engine.py",
     "factory_engine_stages.py",
+    "factory_needs.py",
     "factory_note.py",
     "factory_setup.py",
     "factory_agent.py",
