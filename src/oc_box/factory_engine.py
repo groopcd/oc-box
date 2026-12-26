@@ -49,6 +49,8 @@ PENDING_HOSTS = 8  # questions waiting at once, per agent
 ASKED_HOSTS = 20  # distinct hosts one agent may ask about
 NOTE_PORT = 47814
 SERVERS_SECONDS = 60  # for an agent's MCP servers before its first prompt
+BACKGROUND_SECONDS = 120  # before a command left running no longer keeps an agent
+_SUBAGENTS = 16  # whose activity is shown
 NOTES_PER_AGENT, NOTES_PER_RUN = 10, 40
 _NOTE_BYTES = 500
 _NOTE_TARGETS = ("coordinator", "all", "t1", "t2", "t3", "t4", "t5", "t6")
@@ -675,6 +677,8 @@ class Member:
         self.seen = set()
         self.parts = set()  # reported (message, part)
         self.requests = ()
+        self.asking = {}  # request: the session that asked
+        self.quiet, self.background = 0, None
         self.reported = None
         self.latest = ""
         self.stopping = threading.Event()
@@ -1023,6 +1027,22 @@ class Engine:
                 raise Fault("model", error.code) from None
         return {}
 
+    def op_rules(self, args):
+        """The permission rules of the workspace's ``general`` subagent."""
+        if self.workspace is None:
+            raise Fault("server")
+        neutral = self._neutral()
+        deadline = time.monotonic() + _LOAD_SECONDS
+        while not self.workspace.loaded(neutral):
+            if time.monotonic() >= deadline:
+                raise Fault("model", _LOADING)
+            time.sleep(_SETTLE_POLL)
+        agents = self.workspace.get("/api/agent", location=neutral).get("data")
+        for agent in _items(agents):
+            if agent.get("id") == "general":
+                return {"rules": _items(agent.get("permissions"))[:1000]}
+        return {"rules": []}
+
     def op_base(self, args):
         """The top-level names of one commit, for the preparation rules."""
         names = factory_agent._original_git(
@@ -1169,10 +1189,13 @@ class Engine:
         body = {"decision": args["decision"]}
         if args.get("message"):
             body["message"] = args["message"]
+        session = member.asking.get(request, member.session)
+        if not factory_agent._SESSION.fullmatch(session):
+            raise Fault("engine")
         try:
             status, _ = member.agent.request(
                 "POST",
-                f"/api/session/{member.session}/permission/{request}/reply",
+                f"/api/session/{session}/permission/{request}/reply",
                 body,
             )
         except factory_agent.AgentError:
@@ -1279,12 +1302,18 @@ class Engine:
 
     def _poll(self, member):
         base = f"/api/session/{member.session}"
+        where = "?" + urlencode({"location[directory]": member.agent.clone})
         with member.lock:
             sent = len(member.prompts)
-            pending = self._api(member, "GET", base + "/permission")["data"]
+            # A subagent asks on its own session.
+            path = "/api/permission/request" + where
+            pending = self._api(member, "GET", path)["data"]
             ids = tuple(sorted(str(item["id"]) for item in pending))
             if ids != member.requests:
                 member.requests = ids
+                member.asking = {
+                    str(item["id"]): str(item.get("sessionID")) for item in pending
+                }
                 self.emit(
                     "requests",
                     member.id,
@@ -1303,7 +1332,12 @@ class Engine:
                             "save": [str(r)[:1000] for r in item.get("save") or []][
                                 :16
                             ],
-                            "message": str(item.get("message") or "")[:1000],
+                            "message": (
+                                "A subagent asks. "
+                                if item.get("sessionID") != member.session
+                                else ""
+                            )
+                            + str(item.get("message") or "")[:900],
                         }
                         for item in pending[:16]
                     ],
@@ -1312,7 +1346,9 @@ class Engine:
                 "data"
             ]
             self._report(member, page)
+            self._report_subagents(member)
             if pending or not sent or not page or page[0].get("type") != "idle":
+                member.quiet = 0
                 return
             key = (page[0]["id"], sent)
             if key == member.reported or not all(
@@ -1320,7 +1356,10 @@ class Engine:
             ):
                 return
             if self._api(member, "GET", base + "/inbox").get("data"):
+                member.quiet = 0
                 return  # more input waits: the turn is not over
+            if not self._settled(member, where):
+                return
             member.reported = key
             if page[0]["id"] != member.ended[0]:  # a later report repeats it
                 member.ended = (page[0]["id"], member.agent.take_spent())
@@ -1343,7 +1382,34 @@ class Engine:
                 spent=member.ended[1],
             )
 
-    def _report(self, member, page):
+    def _settled(self, member, where):
+        """Whether nothing of an agent still works: no session, and no command in
+        the background unless it has been left running."""
+        if self._api(member, "GET", "/api/session/active").get("data"):
+            member.quiet, member.background = 0, None
+            return False  # a subagent is at work
+        shells = self._api(member, "GET", "/api/shell" + where).get("data")
+        if any(shell.get("status") == "running" for shell in _items(shells)):
+            member.background = member.background or time.monotonic()
+            if time.monotonic() - member.background < BACKGROUND_SECONDS:
+                member.quiet = 0
+                return False
+        else:
+            member.background = None
+        # A subagent that just ended may not have queued its report: look again.
+        member.quiet += 1
+        return member.quiet > 1
+
+    def _report_subagents(self, member):
+        query = f"/api/session?parentID={member.session}&limit={_SUBAGENTS}"
+        for child in _items(self._api(member, "GET", query).get("data")):
+            session = str(child.get("id"))
+            if not factory_agent._SESSION.fullmatch(session):
+                continue
+            path = f"/api/session/{session}/message?order=desc&limit=20"
+            self._report(member, self._api(member, "GET", path)["data"], "subagent: ")
+
+    def _report(self, member, page, prefix=""):
         """New transcript entries and the agent's latest activity."""
         entries, latest = [], member.latest
         for position, message in enumerate(reversed(page)):
@@ -1356,23 +1422,30 @@ class Engine:
                     key = (ident, number)
                     if part.get("type") == "tool":
                         status = (part.get("state") or {}).get("status")
-                        latest = _describe(part)
+                        latest = prefix + _describe(part)
                         if status not in ("completed", "error") or key in member.parts:
                             continue
-                        entries.append({"kind": "tool", "text": _describe(part)})
+                        text = prefix + _describe(part)
+                        entries.append({"kind": "tool", "text": text})
                     elif part.get("type") == "text" and part.get("text", "").strip():
-                        latest = _first_line(part["text"])
+                        latest = prefix + _first_line(part["text"])
                         if not finished or key in member.parts:
                             continue
-                        entries.append({"kind": "reply", "text": part["text"][:8192]})
+                        text = prefix + part["text"][:8192]
+                        entries.append({"kind": "reply", "text": text})
                     else:
                         continue
                     member.parts.add(key)
             elif kind == "idle" and (ident, 0) not in member.parts:
                 member.parts.add((ident, 0))
                 entries.append(
-                    {"kind": "status", "text": f"Turn {message.get('outcome')}"}
+                    {
+                        "kind": "status",
+                        "text": f"{prefix}Turn {message.get('outcome')}",
+                    }
                 )
+        if prefix:  # a subagent adds entries; the line stays the agent's own
+            latest = member.latest
         if entries or latest != member.latest:
             member.latest = latest
             self.emit("update", member.id, latest=latest, entries=entries[-50:])

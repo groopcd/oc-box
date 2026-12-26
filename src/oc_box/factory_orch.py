@@ -105,6 +105,7 @@ _DENIED = (
     "generate_*",
     "classify",
 )
+_UNAVAILABLE_TO_AGENTS = ("question", "generate_*", "classify")
 _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
 _PENDING = 64  # requests kept per run
 _REMOVALS = 2  # engines removing results or old programs at once
@@ -116,6 +117,11 @@ _RELOAD_ASKED_SECONDS = 5  # the least between tries for someone who is waiting
 _NOTE_SECONDS = 3600  # what the next two limits on failure rows count over
 _NOTE_ROWS = 30
 _NOTE_REPEATS = 3  # of which this many may say the same
+
+_NO_RULES = (
+    "Your general subagent's permission rules could not be read, so Factory's "
+    "stricter ones apply."
+)
 
 _PLANNER = """You are the planner of a Factory run. After you, agents work in parallel, each on one task in its own private copy of this repository, and their changes are combined. You can only read.
 
@@ -150,13 +156,30 @@ Other tasks:
 {others}"""
 
 
-def session_rules(kind):
-    """OpenCode session permission rules; the last match wins."""
+def session_rules(kind, general=None):
+    """OpenCode session permission rules; the last match wins.
+
+    Builders follow the rules of the workspace's ``general`` subagent, so their
+    own subagents inherit them. Without those rules, stricter ones apply.
+    Reviewers only read.
+    """
 
     def rule(action, effect):
         return {"action": action, "resource": "*", "effect": effect}
 
-    if kind == "read-only":
+    if general and kind != "read-only":
+        effects = {"auto": {"ask": "allow"}, "planner": {"ask": "deny"}}.get(kind, {})
+        rules = [
+            {**item, "effect": effects.get(item["effect"], item["effect"])}
+            for item in general
+        ]
+        if kind == "planner":
+            rules += [rule("edit", "deny"), rule("shell", "deny")]
+        else:
+            rules.append(rule("factory_note", "allow"))
+        # Nobody answers free questions, and only the run's model is relayed.
+        return rules + [rule(action, "deny") for action in _UNAVAILABLE_TO_AGENTS]
+    if kind in ("read-only", "planner"):
         return [rule("*", "deny")] + [
             rule(action, "allow") for action in ("read", "glob", "grep")
         ]
@@ -361,6 +384,7 @@ class Run:
         self.checkout_blocked = False
         self.interrupted = False  # an unfinished apply blocked this one
         self.grants, self.hosts = set(), set()
+        self.general = None  # the workspace's subagent rules, never saved
         self.details = {}
         self.revision = 0
         self.cancelled = self.approved = self.link_lost = False
@@ -971,14 +995,22 @@ class Orchestrator:
         if info.get("sandbox") is not None:
             raise _Fail("sandbox")
         link.call("resolve", {"models": sorted(set(run.models.values()))}, 120)
+        reply = link.call("rules", {}, 150)
+        general = protocol.permission_rules(reply.get("rules"))
 
         planner = self._add_agent(run, "planner", "planner", "Planner")
         self._take_slot(run, planner)
+        with self.lock:
+            run.general = general
+        if general is None and "rules" in reply:
+            with self.lock:
+                self._log(run, planner, "status", _NO_RULES)
+            self._warn(run, "tools")
         opened = self._open(
             run,
             planner,
             access="read-only",
-            rules=session_rules("read-only"),
+            rules=session_rules("planner", general),
             project_config=True,
             setup=True,
         )
@@ -1096,7 +1128,7 @@ class Orchestrator:
                 run,
                 agent,
                 access="build",
-                rules=session_rules(run.permissions),
+                rules=session_rules(run.permissions, run.general),
                 prepare=run.plan["prepare"],
                 network=True,
                 notes=True,
@@ -1176,7 +1208,7 @@ class Orchestrator:
         try:
             if access == "build":
                 options = {
-                    "rules": session_rules(run.permissions),
+                    "rules": session_rules(run.permissions, run.general),
                     "network": True,
                     "hosts": sorted(run.hosts),
                     "project_config": True,

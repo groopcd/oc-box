@@ -500,6 +500,62 @@ class FailureJournalTests(OrchestratorCase):
         )
 
 
+GENERAL = [
+    {"action": "*", "resource": "*", "effect": "allow"},
+    {"action": "shell", "resource": "*", "effect": "ask"},
+    {"action": "browser", "resource": "*", "effect": "deny"},
+]
+
+
+class SubagentRuleTests(OrchestratorCase):
+    def rules(self, permissions):
+        self.engines.override["rules"] = lambda link, args: {"rules": GENERAL}
+        run_id = self.start(approval="start", base="HEAD", permissions=permissions)
+        self.in_state(run_id, "ready")
+        return {
+            agent: self.engines.called("open", agent)[0]["rules"]
+            for agent in ("planner", "t1")
+        }
+
+    def effect(self, rules, action):
+        return [
+            r["effect"] for r in rules if r["action"] in ("*", action)
+        ][-1]  # the last match wins
+
+    def test_builders_follow_the_subagent_and_only_the_planner_cannot_change(self):
+        rules = self.rules("ask")
+        builder, planner = rules["t1"], rules["planner"]
+        self.assertEqual(builder[: len(GENERAL)], GENERAL)
+        self.assertEqual(self.effect(builder, "webfetch"), "allow")
+        self.assertEqual(self.effect(builder, "subagent"), "allow")
+        self.assertEqual(self.effect(builder, "shell"), "ask")
+        self.assertEqual(self.effect(builder, "factory_note"), "allow")
+        self.assertEqual(self.effect(builder, "question"), "deny")
+        self.assertEqual(self.effect(planner, "webfetch"), "allow")
+        for action in ("edit", "shell", "question", "browser"):
+            self.assertEqual(self.effect(planner, action), "deny", action)
+        self.assertNotIn("ask", {r["effect"] for r in planner})
+        self.assertEqual(
+            factory_orch.session_rules("read-only", GENERAL),
+            factory_orch.session_rules("read-only"),
+        )
+
+    def test_auto_turns_questions_into_permission_but_keeps_refusals(self):
+        builder = self.rules("auto")["t1"]
+        self.assertEqual(self.effect(builder, "shell"), "allow")
+        self.assertEqual(self.effect(builder, "browser"), "deny")
+
+    def test_rules_that_cannot_be_read_leave_the_stricter_ones(self):
+        self.engines.override["rules"] = lambda link, args: {
+            "rules": [{"action": "*", "resource": "*", "effect": "always"}]
+        }
+        run_id = self.start(approval="start", base="HEAD")
+        run = self.in_state(run_id, "ready")
+        builder = self.engines.called("open", "t1")[0]
+        self.assertEqual(builder["rules"], factory_orch.session_rules("ask"))
+        self.assertIn("tools", run["warnings"])
+
+
 class RunTests(OrchestratorCase):
     def test_plan_approval_then_build_combine_and_apply(self):
         run_id = self.start(approval="ask", base="HEAD")

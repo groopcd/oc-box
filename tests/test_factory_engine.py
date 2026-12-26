@@ -436,6 +436,106 @@ class FailureNoteTests(unittest.TestCase):
         self.assertNotIn("diagnostics", second)
 
 
+class Server:
+    """One agent's OpenCode server, as far as the engine's watcher asks it."""
+
+    alive, clone = True, "/box/clone"
+    budget = run_budget = type("Budget", (), {"exhausted": False})()
+
+    def __init__(self):
+        self.requests, self.active, self.shells, self.children = [], {}, [], []
+        self.replies = []
+
+    def request(self, method, path, body=None):
+        route = path.partition("?")[0]
+        if method == "POST":
+            self.replies.append(route)
+            return 200, b"{}"
+        idle = {"id": "msg_2", "type": "idle", "outcome": "succeeded"}
+        data = {
+            "/api/permission/request": self.requests,
+            "/api/session": self.children,
+            "/api/session/active": self.active,
+            "/api/shell": self.shells,
+            "/api/session/ses_parent/inbox": [],
+            "/api/session/ses_parent/message": [idle, {"id": "msg_1", "type": "user"}],
+            "/api/session/ses_child/message": [
+                {
+                    "id": "msg_3",
+                    "type": "assistant",
+                    "content": [
+                        {
+                            "type": "tool",
+                            "name": "shell",
+                            "state": {"status": "completed", "input": {"command": "ls"}},
+                        }
+                    ],
+                }
+            ],
+        }[route]
+        return 200, json.dumps({"data": data}).encode()
+
+
+class TurnEndTests(unittest.TestCase):
+    def setUp(self):
+        self.server = Server()
+        self.engine = factory_engine.Engine(io.BytesIO())
+        self.events = []
+        self.engine.emit = lambda event, agent, **fields: self.events.append(
+            (event, fields)
+        )
+        self.member = factory_engine.Member("t1", self.server)
+        self.member.session = "ses_parent"
+        self.member.prompts = ["msg_1"]
+        self.engine.members["t1"] = self.member
+
+    def poll(self, times=1):
+        for _ in range(times):
+            self.engine._poll(self.member)
+        return [fields for event, fields in self.events if event == "idle"]
+
+    def test_a_turn_goes_on_while_a_subagent_works(self):
+        self.server.active = {"ses_child": {"type": "running"}}
+        self.assertEqual(self.poll(3), [])
+        self.server.active = {}
+        self.assertEqual(self.poll(), [])  # its report may not be queued yet
+        self.assertEqual(len(self.poll()), 1)
+
+    def test_a_command_left_running_holds_an_agent_only_for_a_while(self):
+        self.server.shells = [{"status": "running"}]
+        self.assertEqual(self.poll(3), [])
+        self.member.background -= factory_engine.BACKGROUND_SECONDS
+        self.poll()
+        self.assertEqual(len(self.poll()), 1)
+
+    def test_a_subagents_question_is_asked_and_answered_on_its_session(self):
+        self.server.requests = [
+            {
+                "id": "per_1",
+                "sessionID": "ses_child",
+                "action": "shell",
+                "resources": ["ls"],
+            }
+        ]
+        self.assertEqual(self.poll(2), [])
+        (asked,) = [f for event, f in self.events if event == "requests"]
+        self.assertTrue(asked["requests"][0]["message"].startswith("A subagent asks."))
+        self.engine.op_permission(
+            {"agent": "t1", "request": "per_1", "decision": "once"}
+        )
+        self.assertEqual(
+            self.server.replies, ["/api/session/ses_child/permission/per_1/reply"]
+        )
+
+    def test_a_subagents_activity_joins_the_timeline_without_the_latest_line(self):
+        self.server.children = [{"id": "ses_child"}]
+        self.poll(3)
+        updates = [fields for event, fields in self.events if event == "update"]
+        entries = [entry["text"] for fields in updates for entry in fields["entries"]]
+        self.assertEqual(entries.count("subagent: shell ls"), 1)
+        self.assertEqual({fields["latest"] for fields in updates}, {""})
+
+
 class CredentialTests(unittest.TestCase):
     def setUp(self):
         # A process standing in for the workspace server's environment.

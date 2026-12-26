@@ -107,7 +107,14 @@ def _script(prompt):
     """What an agent does, told apart by the goal and task in its prompt."""
     if "Git conflict markers" in prompt:
         return [_write("README.md", "A greeting project.\nFrom t1 and t2.\n")]
+    if "SUBTASK" in prompt:
+        return [_shell("sleep 5 && printf 'from a subagent\\n' > sub.txt")]
     task = "t1" if "Your task (t1," in prompt else "t2"
+    if "SCENARIO-SUBAGENT" in prompt:
+        if task == "t1":
+            handed = {"agent": "general", "description": "write sub.txt"}
+            return [("subagent", {**handed, "prompt": "SUBTASK write sub.txt"})]
+        return [_write("other.txt", "hello\n")]
     if "SCENARIO-CONFLICT" in prompt:
         return [_write("README.md", f"A greeting project.\nFrom {task}.\n")]
     if "SCENARIO-REOPEN" in prompt:
@@ -376,7 +383,9 @@ def start_workspace_server(work, project, model_port):
                 "models": {"u": {"name": "Unused", "limit": limit}},
             },
             "groq": {"settings": {"baseURL": upstream + "/groq/v1"}},
-        }
+        },
+        # Builders follow the workspace's subagent rules: have them ask.
+        "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}],
     }
     env = {
         "PATH": "/usr/bin:/bin",
@@ -771,14 +780,28 @@ def drive(box, config, project, reviewer):
     check("the reviewer used the environment key", keys == {f"Bearer {ENV_KEY}"}, keys)
     keys = {r["auth"] for r in Model.seen if "Your task (" in r["prompt"]}
     check("builders used the stored key", keys == {f"Bearer {CHOSEN}"}, keys)
-    check(
-        "read-only agents had only read tools",
-        {
-            tuple(r["tools"])
+    offered = {
+        role: {
+            tool
             for r in Model.seen
-            if r["tools"] and "planner" in r["prompt"][:40]
+            if r["tools"] and r["prompt"].startswith(start)
+            for tool in r["tools"]
         }
-        == {("glob", "grep", "read")},
+        for role, start in (
+            ("planner", "You are the planner"),
+            ("reviewer", "Review the combined"),
+        )
+    }
+    check(
+        "the planner can reach the web but cannot edit or run anything",
+        {"read", "webfetch"} <= offered["planner"]
+        and not offered["planner"] & {"shell", "write", "edit", "patch"},
+        offered["planner"],
+    )
+    check(
+        "reviewers had only read tools",
+        offered["reviewer"] == {"glob", "grep", "read"},
+        offered["reviewer"],
     )
     check("the original is unchanged before apply", snapshot_of(project) == before)
 
@@ -913,6 +936,34 @@ def drive_conflict(box, config, project, reviewer):
     )
     git(project, "add", "-A")
     git(project, "commit", "-qm", "merged")
+
+
+def drive_subagent(box, config, project):
+    """A builder hands work to a subagent, which asks before its command."""
+    run_id = start_run(
+        box, "SCENARIO-SUBAGENT: hand work to a subagent.", "--approval", "start"
+    )
+    asked, deadline = {}, time.monotonic() + 240
+    while time.monotonic() < deadline:
+        run = show(box, run_id)
+        for request in run["requests"]:
+            if request["id"] not in asked:
+                asked[request["id"]] = request
+                cli(box, "answer", run_id, request["id"], "once")
+        if settled(run):
+            break
+        time.sleep(0.3)
+    check("the run with a subagent is ready", run["state"] == "ready", run)
+    check(
+        "the subagent's question reached the user",
+        any("A subagent asks" in str(r.get("message")) for r in asked.values()),
+        asked,
+    )
+    _, diff = cli(box, "diff", run_id)
+    check("the subagent's file is in the changes", "+from a subagent" in diff, diff)
+    _, transcript = cli(box, "transcript", run_id, "t1")
+    check("the subagent's work is in the timeline", "subagent: shell" in transcript)
+    cli(box, "discard", run_id)
 
 
 def drive_stop(box, config, project):
@@ -1193,6 +1244,7 @@ def main(argv=None):
         reviewer = connect_keys(config, project)
         drive(box, config, project, reviewer)
         drive_conflict(box, config, project, reviewer)
+        drive_subagent(box, config, project)
         drive_stop(box, config, project)
         drive_reopen(box, config, project)
         drive_upgrade(box, config, project)

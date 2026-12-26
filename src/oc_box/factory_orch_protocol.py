@@ -180,6 +180,7 @@ REASONS = (
 STAGES = ("plan", "build", "combine", "verify", "apply")
 STAGE_STATES = ("waiting", "active", "done", "failed")
 WARNINGS = ("uncommitted", "prepare", "skipped", "tools")
+_RULES, _RULE_BYTES = 500, 1000
 # The codes of factory_sandbox.REASONS, which also holds their text.
 UNAVAILABLE = (
     "platform",
@@ -886,6 +887,30 @@ def _plan_value(reply):
         )
     except (ValueError, RecursionError):
         return None
+
+
+def permission_rules(value):
+    """An engine's list of permission rules, or None when it is not one."""
+    if not isinstance(value, list) or not 0 < len(value) <= _RULES:
+        return None
+    rules = []
+    for item in value:
+        if not isinstance(item, dict) or item.get("effect") not in (
+            "allow",
+            "ask",
+            "deny",
+        ):
+            return None
+        action, resource = item.get("action"), item.get("resource")
+        if not all(
+            isinstance(word, str) and 0 < len(word) <= _RULE_BYTES
+            for word in (action, resource)
+        ):
+            return None
+        rules.append(
+            {"action": action, "resource": resource, "effect": item["effect"]}
+        )
+    return rules
 
 
 def plan_problem(reply):
