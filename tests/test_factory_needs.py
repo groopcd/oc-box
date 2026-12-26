@@ -645,6 +645,14 @@ class SupervisorTests(RequestCase):
         self.assertEqual(self.question(run_id)["agent_id"], "t2")
         self.assertEqual(len(self.consulted()), 1)
 
+    def test_an_agent_that_works_on_while_you_decide_uses_its_time(self):
+        run_id = self.building()
+        self.ask(run_id, kind="system", names=["tree"])
+        self.question(run_id)
+        with patch.dict(protocol.ROLE_SECONDS, {"builder": 0.2}):
+            run = self.in_state(run_id, "failed")
+        self.assertEqual(run["reason"], "deadline")
+
     def test_stopping_an_agent_drops_what_it_asked(self):
         run_id = self.building()
         self.engines.emit("gone", "planner", run=run_id)

@@ -2958,7 +2958,12 @@ class Orchestrator:
         idle = agent.idle
         if idle and idle["sent"] >= agent.sent and not agent.sending:
             return False
-        return not any(r.held for r in run.requests if r.agent_id == agent.id)
+        # A request for a package or service does not stop the agent meanwhile.
+        return not any(
+            r.held and r.kind not in protocol.ASKED_KINDS
+            for r in run.requests
+            if r.agent_id == agent.id
+        )
 
     def _count_time(self, elapsed, count):
         with self.lock:
