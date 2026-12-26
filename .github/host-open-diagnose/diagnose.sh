@@ -73,6 +73,16 @@ else:
     start = time.monotonic()
     dropped = host_environment.sanitize()
     print(f"  [{sys.argv[1]}] {time.monotonic() - start:.2f}s, folders dropped: {len(dropped)}")
+    if hasattr(host_environment, "with_windows_bridge"):
+        import shutil
+
+        start = time.monotonic()
+        path = host_environment.with_windows_bridge({"PATH": ""})["PATH"]
+        names = ("cmd.exe", "powershell.exe", "explorer.exe")
+        found = [name for name in names if path and shutil.which(name, path=path)]
+        print(f"  [{sys.argv[1]}] browser child check {time.monotonic() - start:.2f}s")
+        print(f"  [{sys.argv[1]}] folders given back: {path or 'none'}")
+        print(f"  [{sys.argv[1]}] found there: {', '.join(found) or 'none'}")
 PY
 done
 exit 0
