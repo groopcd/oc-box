@@ -319,9 +319,7 @@ Done. Where what the line menu did lives now:
 
 | Line menu | Now |
 | --- | --- |
-| `[w]` **Legacy review** (start, per-role findings) | `oc-box tui` Factory section, `oc-box factory start-review` and `findings`, browser dashboard |
-| `[w]` **Legacy Python implementation** (start) | `oc-box tui`, `oc-box factory implement`, browser dashboard |
-| Legacy view run, cancel, pause and resume the queue | `oc-box tui`, `oc-box factory status`, `cancel`, `pause`, `resume` |
+| `[w]` review and Python implementation workflows, and their queue | Removed later; see the [subagent parity plan](factory-subagent-parity.md) |
 | Recover an unfinished apply | `oc-box factory recover`, shown on the run's screen; `oc-box tui` (`R`), browser |
 | Apply when the confirmation is off or cannot be shown | `oc-box factory show` then `apply`, `oc-box tui`, browser |
 | List saved runs without starting the coordinator | `oc-box factory runs`, `oc-box tui`; the screens say Factory is not running and list them once `s` or `n` started it |
@@ -329,9 +327,6 @@ Done. Where what the line menu did lives now:
 | Answers and approvals only from your keyboard | Gone for plans and answers (decision 1) |
 | Typed codes before start, stop, discard, remove and clear | A screen to read, or a list starting on "keep" |
 | Works with an older coordinator, or if routes and dialogs break | `oc-box tui` and the CLI only |
-
-Legacy runs still need a coordinator: `oc-box factory serve`, or `s` on the
-`/factory` screen while Factory is not running.
 
 `factory_terminal_orch.py` keeps the confirmation and what the Textual view and
 CLI import; `factory_terminal.OwnerMenu` keeps the coordinator's lifetime in the

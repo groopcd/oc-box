@@ -174,7 +174,6 @@ changes when you say so. A run whose checks failed keeps its changes until you
 discard it. Looking at it starts no coordinator or agent. While
 Factory is stopped it lists the saved runs, and **Start Factory** starts it.
 Buttons that allow, approve or apply unlock once their text has been on screen,
-and wait 0.8 seconds after they appear or change. The older review and
-implementation workflows are collapsed below. The view is absent with `--read-only`, `--send-only`,
-`--ssh` and `--ssh-host`. Requirements, spending limits and sandbox boundaries are
-in the [command reference](cli.md#factory).
+and wait 0.8 seconds after they appear or change. The view is absent with
+`--read-only`, `--send-only`, `--ssh` and `--ssh-host`. Requirements, spending
+limits and sandbox boundaries are in the [command reference](cli.md#factory).

@@ -21,7 +21,7 @@ reports. Source/native identities below retain their original wording and scope.
 
 | Area | Sections |
 | --- | --- |
-| Factory | [Orchestrator and agent sandbox](#factory-orchestrator-and-agent-sandbox) · [Review and offline navigation](#factory-review-and-offline-navigation) |
+| Factory | [Orchestrator and agent sandbox](#factory-orchestrator-and-agent-sandbox) |
 | Browser clients and selection reports | [Browser attachments](#experimental-browser-attachment-adapter) · [Web sessions](#open-tui-sessions-in-the-web-interface) · [Native TUI selection reports](#cooperative-native-tui-selection-reports) |
 | Host files and dashboard | [Temporary host-file tools](#experimental-temporary-host-file-tools) · [Host-image attachments](#experimental-host-image-attachments) · [Native TUI host drops](#experimental-transparent-native-tui-host-drops) · [Workspace manager](#experimental-workspace-manager) |
 | Launcher help, output and activity journal | [Command help](#command-help) · [Quiet lifecycle and severity-based logs](#quiet-lifecycle-and-severity-based-logs) |
@@ -812,30 +812,12 @@ zero-scroll attached Terminal viewport fitting (with redundant `Set exact size`
 removed) across `1600×900` and `1440×900` viewports, and zero uncaught page
 errors. It also saves a workspace preference, returns host file opening to
 Inherit, and reads both back after reopening Settings. With no desktop session
-it also checks that a file preview says why it has no host-open button. The
+it also checks that a file preview says why it has no host-open button, and that
+a visit to the Factory view keeps the Chat draft. The
 `studio-browser-e2e` matrix job in `.github/workflows/ci.yml` runs both
 `chromium` and `firefox` in parallel on CI pushes, pull requests, and release
 pipelines. This fixture replaces the outer Podman exec boundary with local
 processes and does not replace external-host rootless-Podman acceptance.
-
-### Factory review and offline navigation
-
-Run the Factory unit/Pilot cases and the native Client MCP smoke from the
-repository root:
-
-```sh
-uv run --no-project --with-editable . --with cryptography \
-  python -B -m unittest discover -s tests -p 'test_*factory*.py'
-uv run --no-project --with-editable . python -B tests/smoke_factory_mcp_v2.py \
-  --opencode /path/to/opencode
-```
-
-The MCP smoke uses stock OpenCode with synthetic caller sessions and a local
-lease adapter. It checks caller and workspace binding, single-use queue
-admission, exact-run status, and removal on lease close. The Studio browser
-smoke also verifies that Factory stays selected while offline, clears the
-previous run view, rejects stale responses, and preserves the Chat draft.
-Neither fixture establishes real rootless-Podman worker execution.
 
 ### Factory orchestrator and agent sandbox
 

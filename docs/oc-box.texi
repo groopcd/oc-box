@@ -482,7 +482,7 @@ Studio binds two isolated host-loopback @code{.localhost} origins (@code{http://
 
 In default interactive mode, Studio automatically activates all workspace views and panels after cryptographic enrollment completes:
 
-- **Chat** for the active session, with full agent/model composer switching.   When attaching, Studio checks verified open terminal tabs before using a   remembered session and shows the Sessions rail loading while it checks. Use   @code{--session ID} to open a specific active root session. Later tab refreshes   leave the selected conversation and unsent draft in place. On OpenCode   releases with native question forms, **Questions** appear above the composer.   Recent history starts collapsed. Studio can preview PNG links from the active   container's filesystem and verified private home.   Choose or type answers, or dismiss the question. Questions answered in the TUI   also clear from Studio.   Completed questions and their answers stay visible in the conversation timeline.   The composer accepts up to 4 attachments per message (PNG, JPEG, GIF or WebP   images, PDF, or text files), at most 20 MiB each and 25 MiB in total.   Attachments need the default full mode, not @code{--read-only} or @code{--send-only}. - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,   unarchive, tree inspection, and session-tree delete with host-TTY   confirmation), **Logs** (private activity and preparation rings), and   **Storage** (with explicit measurement). - **Terminals** (persistent native session shell PTY with resize, pop-out,   docking, detach, and reconnect). - **Settings** (saves of Studio display choices and future-client workspace   preferences in @code{ui-preferences.json}, host logging settings and automatic   resource ceilings). - **Factory** (a view next to Chat, with a session open; not with @code{--ssh} or   @code{--ssh-host}): orchestrator runs and the review workflows. See   [factory](#factory).
+- **Chat** for the active session, with full agent/model composer switching.   When attaching, Studio checks verified open terminal tabs before using a   remembered session and shows the Sessions rail loading while it checks. Use   @code{--session ID} to open a specific active root session. Later tab refreshes   leave the selected conversation and unsent draft in place. On OpenCode   releases with native question forms, **Questions** appear above the composer.   Recent history starts collapsed. Studio can preview PNG links from the active   container's filesystem and verified private home.   Choose or type answers, or dismiss the question. Questions answered in the TUI   also clear from Studio.   Completed questions and their answers stay visible in the conversation timeline.   The composer accepts up to 4 attachments per message (PNG, JPEG, GIF or WebP   images, PDF, or text files), at most 20 MiB each and 25 MiB in total.   Attachments need the default full mode, not @code{--read-only} or @code{--send-only}. - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,   unarchive, tree inspection, and session-tree delete with host-TTY   confirmation), **Logs** (private activity and preparation rings), and   **Storage** (with explicit measurement). - **Terminals** (persistent native session shell PTY with resize, pop-out,   docking, detach, and reconnect). - **Settings** (saves of Studio display choices and future-client workspace   preferences in @code{ui-preferences.json}, host logging settings and automatic   resource ceilings). - **Factory** (a view next to Chat, with a session open; not with @code{--ssh} or   @code{--ssh-host}): orchestrator runs. See [factory](#factory).
 
 In the **Terminals** view, type as in a terminal: dead keys, input methods and Alt, Control and Shift combinations work. Paste with @code{Shift+Insert}, @code{Ctrl+Shift+V}, @code{Ctrl+V} or a middle click, up to 64 KiB. Select with the mouse (double click a word, triple click a line) and copy with @code{Ctrl+Shift+C} or @code{Ctrl+Insert}; on macOS use @code{Command+C} and @code{Command+V}. @code{Ctrl+C} always interrupts. A program that has not asked for bracketed paste, as the container's shell has not, runs each pasted line as it arrives. A very large paste into a program that stops reading may arrive only in part and close the terminal: open it again and press @code{Ctrl+C} before pasting again. The browser keeps some shortcuts, such as @code{Ctrl+W}, @code{Ctrl+T} and @code{Ctrl+N}, for itself. The terminal closes after 30 minutes without typing or pasting; output does not count. Request a terminal attachment to reopen it: the shell and what it was running are still there. It also closes when Studio ends or the workspace stops, and Studio itself ends after 12 hours.
 
@@ -707,16 +707,9 @@ The Logs tab defaults to @code{log/activity.jsonl} under the configured state ro
 
 @section factory
 
-Factory runs additional agents for an existing private OpenCode 2.x workspace. It is opt-in: nothing runs until you ask for it. It does two kinds of work:
+Factory runs additional agents for an existing private OpenCode 2.x workspace. It is opt-in: nothing runs until you ask for it. It is an orchestrator: you state a goal, a planner splits it into one to six tasks, builder agents work in parallel, each on its own sandboxed copy of your committed files, and the combined changes are checked and reviewed. Nothing reaches your project until you apply it.
 
-@itemize @bullet
-@item
-The orchestrator: you state a goal, a planner splits it into one to six tasks, builder agents work in parallel, each on its own sandboxed copy of your committed files, and the combined changes are checked and reviewed. Nothing reaches your project until you apply it.
-@item
-Fixed review and Python implementation workflows, described under @code{factory — review and implementation workflows}.
-@end itemize
-
-The syntax is @code{oc-box factory ACTION}. Each action accepts @code{--project PATH} or @code{--workspace ID} after the action name, and otherwise selects the registered current directory. Run the commands in a host terminal, not inside the workspace. You can follow and steer orchestrator runs from these commands, the Factory tab in Studio, the Factory tab in the dashboard (@code{oc-box tui}) and the @code{/factory} screens inside OpenCode.
+The syntax is @code{oc-box factory ACTION}. Each action accepts @code{--project PATH} or @code{--workspace ID} after the action name, and otherwise selects the registered current directory. Run the commands in a host terminal, not inside the workspace. You can follow and steer runs from these commands, the Factory tab in Studio, the Factory tab in the dashboard (@code{oc-box tui}) and the @code{/factory} screens inside OpenCode.
 
 @section factory — requirements
 
@@ -866,7 +859,7 @@ Of the rest of your setup, what could hold a key is left out: of the web search 
 
 @section factory — following and steering a run
 
-@code{show} lists the plan, agents, open questions, notes, changed and flagged files, checks and reviews; @code{runs}, @code{show} and @code{agent-models} accept @code{--json}. @code{transcript RUN_ID AGENT_ID} prints an agent's activity.
+@code{show} lists the plan, agents, open questions, notes, changed and flagged files, checks and reviews; @code{runs}, @code{show} and @code{agent-models} accept @code{--json}. @code{transcript RUN_ID AGENT_ID} prints an agent's activity. @code{status} says whether Factory is running and lists its runs, without starting anything; it accepts @code{--json} too.
 
 Commands, patterns, paths, hosts, names, diffs and check output are shown with control, invisible and right-to-left characters written out, for example as @code{⟦U+3164⟧}, so nothing can hide in what you read or change its order. A @code{⟦} that is really there is written out too, so the two never look alike. Goals, notes and review text keep right-to-left letters. Tabs show as spaces. A diff shown this way is for reading; apply writes the real content.
 
@@ -963,9 +956,9 @@ So read the plan, findings and check output you care about before you quit OpenC
 
 If it ends while the apply confirmation waits for you to read or type, as one from before an upgrade can, nothing is sent: the confirmation says that Factory restarted. Check the run and try again.
 
-If the window closed without a normal quit, a coordinator that still holds runs serves only the orchestrator. In a new window the review and implementation workflows, @code{factory serve} and @code{factory bridge} are unavailable until it ends. @code{oc-box factory status} says so, lists the runs it holds and how to finish them, and starts nothing: recover any unfinished apply, apply or discard each ready run, discard each run whose checks failed once read, let the others finish or end one with @code{stop-run}, or end everything with @code{oc-box stop}.
+If the window closed without a normal quit, a coordinator that still holds runs keeps serving them, and @code{factory serve} is unavailable until it ends. @code{oc-box factory status} says so, lists the runs it holds and how to finish them, and starts nothing: recover any unfinished apply, apply or discard each ready run, discard each run whose checks failed once read, let the others finish or end one with @code{stop-run}, or end everything with @code{oc-box stop}.
 
-Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, run @code{oc-box stop}: it interrupts working runs, and runs waiting to be applied or keeping work carry over. With no run unfinished or keeping work, @code{oc-box factory shutdown} is enough.
+Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, run @code{oc-box stop}: it interrupts working runs, and runs waiting to be applied or keeping work carry over. With no run unfinished or keeping work, @code{oc-box factory shutdown} is enough. A coordinator from a build that had the [removed workflows](#factory--removed-workflows) no longer shows their runs, and ending it interrupts them. One from before the orchestrator is refused with a message to stop it; @code{oc-box stop} ends it.
 
 Once the coordinator has ended, @code{runs} lists the saved runs, by ID, without starting anything. With the workspace open, @code{show RUN_ID} starts a coordinator again, which first rereads the saved changes. You can still read the diff and apply, or for a run whose checks failed only read and discard. The file list, flagged files and the verdicts of checks and reviews are kept; the plan, notes, check commands and output and review findings are not, and the result says so. Runs that were working are marked interrupted, and nothing resumes by itself.
 
@@ -1036,95 +1029,11 @@ The environment of a server you allowed with @code{tool-keys} is inside the sand
 Applied changes are ordinary code in your project. Read the diff and the flagged files; checks and reviewers can miss problems or be misled.
 @end itemize
 
-@section factory — review and implementation workflows
+@section factory — removed workflows
 
-These fixed workflows predate the orchestrator. They use the workspace's own native sessions, not the agent sandbox or the spending limits above. The first runs two independent, read-only review sessions against the same committed Git diff. The sessions can use one shared model or different models. They do not edit the checkout or run tests. The diff is sent to the selected providers, and review replies stay in the native sessions.
+Development builds of 2.1 also had a two-reviewer review of a committed diff, a workflow that proposed, tested and approved a change to one Python file, a Python implementation workflow, and a temporary Client MCP bridge for them. No stable release had any of them. They are removed, with their actions: @code{models}, @code{configure}, @code{start-review}, @code{findings}, @code{cancel}, @code{reconcile}, @code{pause}, @code{resume}, @code{implement}, @code{propose-edit}, @code{inspect-edit}, @code{test-edit}, @code{approve-edit}, @code{retire-edit} and @code{bridge}. Use @code{agent-models} to list models and @code{goal} to start a run.
 
-Run the workspace normally, then start @code{oc-box factory serve} in another host terminal. Open a third terminal to configure and queue work, or use the Factory tab in the workspace interfaces, where Studio and the dashboard keep these workflows in a collapsed section. The tab remains visible when Factory is offline; it clears run information and disables actions. Looking at the tab never starts Factory, starts a workspace, or unlocks the vault. The Studio tab appears only in full local Studio with a session open, not with @code{--read-only}, @code{--send-only}, @code{--ssh}, or @code{--ssh-host}.
-
-@example
-oc-box factory serve --workspace WORKSPACE_ID
-oc-box factory models --workspace WORKSPACE_ID
-oc-box factory configure --workspace WORKSPACE_ID \
-  --coder provider-a/coding-model --reviewer provider-b/review-model
-oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD \
-  --model provider-a/coding-model
-oc-box factory status --workspace WORKSPACE_ID --json
-@end example
-
-@code{/factory} does not show these workflows. Use the Factory tabs or the host commands. They need a running coordinator, from @code{oc-box factory serve} or from @code{s} on the @code{/factory} screen while Factory is not running.
-
-The Factory tabs load the enabled chat models from the active workspace. Pick one default model for the run, with optional overrides per role. At the host CLI, @code{--model} sets the default for all roles; @code{--coder} and @code{--reviewer} can override it for one run. A model may include @code{#variant}. If you omit the choices for a review, Factory can use its saved defaults. @code{pause} and @code{resume} control queue admission. @code{status} also shows, where they apply, the isolated test result, a fixed reason for a run that did not succeed, and for a run awaiting approval a reminder that the tested code reports its own result. Select a completed review role in the Factory tab to read its findings. The view shows bounded text from that role's verified native reply. On the host, @code{oc-box factory findings RUN_ID --role reviewer} reads the same result; use @code{--role coder} for the implementation review. A failed read leaves the recorded review outcome intact. @code{cancel RUN_ID} requests cancellation of that run. @code{reconcile RUN_ID} checks an unconfirmed native outcome without resending the prompt. After an uncertain submission, check the run list before starting another review.
-
-From a host terminal, @code{propose-edit} requests a patch for one Python file in a full pinned Git commit. Provide the file's repository-relative path. Supply a nonempty, printable goal on stdin, up to 1024 UTF-8 bytes. At a terminal, enter one line with input hidden; a pipe can supply multiple lines and ends at EOF. The goal is not a command-line argument. Use the configured model pair or override either role with @code{--coder} or @code{--reviewer}.
-
-@example
-oc-box factory propose-edit --workspace WORKSPACE_ID \
-  --base BASE_COMMIT --path src/example.py
-oc-box factory inspect-edit RUN_ID --workspace WORKSPACE_ID
-@end example
-
-The coder and independent reviewer use separate native sessions with deny-all tool permissions. Factory verifies the file against the pinned commit before sending source and prompt material to the selected model providers. The native sessions are retained. Factory checks Python syntax without executing the proposed file. The proposal and independent review do not run tests.
-
-Use @code{status} to find the run and its progress. @code{inspect-edit} writes only the patch to stdout; its verified SHA-256 digest and state go to stderr. The digest binds the base commit, file path, and patch. The patch is available through @code{inspect-edit} only while the current Factory coordinator retains it in memory. After the independent review accepts the patch, the proposal is @code{awaiting_test}. If the reviewer requests changes, the proposal is @code{changes_requested}.
-
-Use @code{test-edit} to queue tests for the exact lowercase SHA-256 digest reported by @code{inspect-edit}. Select a trusted image in your login account's default rootless Podman store, with @code{/usr/bin/python3} and the project's test dependencies already installed. Factory does not pull images. @code{--image} takes the full image content ID in @code{sha256:} form. Get the actual ID from @code{podman image inspect}; image names, tags, and abbreviated IDs are not accepted by @code{test-edit}.
-
-@example
-IMAGE_ID=$(podman image inspect --format '@{@{.Id@}@}' localhost/factory-python-tests:local)
-oc-box factory test-edit RUN_ID --digest SHA256 \
-  --image "sha256:$@{IMAGE_ID#sha256:@}" --workspace WORKSPACE_ID
-@end example
-
-Factory tests the pinned proposal in a separate rootless container, with no network, host mounts, inherited privileges, or provider credentials. It checks the effective cgroup resource limits before running project code. It runs fixed Python @code{unittest} discovery under @code{tests/}, with imports from the project root, @code{src/}, and the image's system site-package directories. Factory does not run @code{.pth} startup hooks or accept a custom test command. The snapshot contains the pinned tree and the sealed replacement, with up to 1,024 committed regular files and an 8 MiB final archive. Committed Python bytecode and cache directories are refused. Tests do not write to the original checkout. Factory does not put the goal, source, or patch in command arguments or logs.
-
-Check @code{status} for @code{test_queued} and @code{testing}. The suite must report success, including at least one successful test or subtest. This records the suite's result, not an independent attestation of what arbitrary test code did. A pass for that digest moves the proposal to @code{awaiting_approval}; a known failure leaves it in @code{test_failed} and you can explicitly queue another test with @code{test-edit}. Factory holds an unverified outcome without retrying. @code{retire-edit RUN_ID} lets Factory reclaim an uncertain proposal record without repeating the job or modifying its native sessions. Normal shutdown verifies runner cleanup. After a hard stop, the runner's engine timeout bounds a started test, but Factory does not assume the container was removed or try to recreate it on restart.
-
-After a verified pass, read the patch and explicitly approve its exact digest. Approval records the decision as @code{approved}; it does not apply the patch, modify the working tree, push, or run tests.
-
-@example
-oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
-@end example
-
-To run planning, implementation, and verification together, use the built-in Python implementation workflow. Choose one pinned Python file, a trusted already-local image, and a model to use for all roles. The goal uses the same masked terminal input or bounded stdin as @code{propose-edit}:
-
-@example
-oc-box factory implement --base BASE_COMMIT --path src/example.py --image sha256:IMAGE_ID \
-  --model provider-a/coding-model
-@end example
-
-Factory plans and proposes a replacement in separate tool-free native sessions. It then runs the offline suite and two reviews of the exact candidate in parallel. Optionally select different models with @code{--implementer}, @code{--reviewer}, or @code{--independent-reviewer}. Both reviews must accept the same digest, and the runner must report success and verify cleanup, before the retained patch can be approved. The test receipt records the suite's reported outcome for the selected image; it is not an independent attestation of arbitrary project code. Use @code{inspect-edit} and @code{approve-edit} on the host. A review result is available through @code{findings} with @code{--role reviewer} or @code{--role independent_reviewer}.
-
-Approval does not apply the patch. The patch is held only in coordinator memory, so save it before the coordinator stops, then apply it yourself:
-
-@example
-oc-box factory inspect-edit RUN_ID > factory.patch
-oc-box factory approve-edit RUN_ID --digest SHA256
-git apply factory.patch
-@end example
-
-The implementation workflow is deliberately small. It changes one existing committed Python file of at most 12,288 bytes, with a patch of at most 16 KiB, and cannot add files or tests. The tested snapshot holds at most 1,024 committed files and 8 MiB, so larger repositories are refused, as are symlinks, submodules, and file names containing non-ASCII characters or spaces. Tests run with @code{unittest} discovery under @code{tests/}, on one CPU with 256 MiB of memory and a 60-second limit. Each model must reply with the requested JSON object and nothing else; a reply wrapped in a Markdown code fence is refused. Diff reviews are limited to a 128 KiB diff.
-
-A test image needs @code{/usr/bin/python3}, so images that install Python only under @code{/usr/local} do not work. One way to build a suitable image:
-
-@example
-mkdir factory-image
-printf '%s\n' 'FROM docker.io/library/debian:stable-slim' \
-  'RUN apt-get update && apt-get install -y --no-install-recommends python3' \
-  > factory-image/Containerfile
-podman build -t localhost/factory-python-tests:local factory-image
-@end example
-
-For model-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP bridge from the host. A bridge without commits is read-only. Passing both full commit IDs approves at most one start of the selected review, using the model choices captured when the bridge opened. Git must resolve both inputs to the exact approved commit IDs:
-
-@example
-oc-box factory bridge --workspace WORKSPACE_ID --session ses_example \
-  --base BASE_COMMIT --head HEAD_COMMIT
-@end example
-
-The authorized session can discover the preset, request that review, and check its returned run ID. The bridge closes on disconnect, Ctrl+C, 90 seconds of inactivity, or ten minutes total. It does not change installed OpenCode configuration. Ordinary subagents remain available for ad hoc work that does not need a tracked Factory run.
-
-Factory keeps the private run history of these workflows in @code{runs-v2.json}. History saved by an earlier release is imported from @code{runs.json}, which is then left unchanged so that @code{oc-box upgrade --rollback} still has a file the earlier release accepts. The two are not merged: a rolled-back release does not see newer runs or model choices, and runs made while rolled back do not appear after upgrading again.
+Their saved history is not deleted. @code{runs-v2.json}, and @code{runs.json} from earlier builds, stay in the @code{factory} folder of the workspace's private records until you purge the workspace. oc-box no longer reads or changes them, so a build you roll back to finds them as it left them. Review replies stay in the workspace's OpenCode sessions.
 
 @section terminal
 

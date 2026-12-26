@@ -76,7 +76,7 @@ type part of the workspace ID; never suggest `--yes` to skip that.
 | Open a shell next to the running session | `oc-box terminal` | references/commands/terminal.md |
 | Use the browser interface (Studio) | `oc-box web` | references/commands/web.md |
 | Manage workspaces in a dashboard | `oc-box tui` | references/commands/tui.md |
-| Run sandboxed background agents and reviews | `oc-box factory` | references/commands/factory.md |
+| Run sandboxed background agents | `oc-box factory` | references/commands/factory.md |
 | Let the agent read one host file or folder | `oc-box share PATH` | references/commands/share.md |
 | Send a host image into a session | `oc-box attach` | references/commands/attach.md |
 | Change drop, clipboard or preview settings | `oc-box preferences` | references/commands/preferences.md |
@@ -108,7 +108,7 @@ references/commands/factory-checks-reviews-and-apply.md,
 references/commands/factory-closing-quitting-and-stopping.md,
 references/commands/factory-models-sign-ins-and-spending.md,
 references/commands/factory-sandbox-limits-and-what-is-not-protected.md and
-references/commands/factory-review-and-implementation-workflows.md.
+references/commands/factory-removed-workflows.md.
 
 Installation, prerequisites and WSL2: references/guides/installation.md.
 Concepts: references/guides/concepts.md. Studio: references/guides/web-studio.md.

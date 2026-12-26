@@ -809,9 +809,7 @@ attempted IDs for explicit recovery, not an atomic rollback or automatic delete.
 The Factory section shows the selected workspace's orchestrator runs: you give a
 goal, agents build it in sandboxed copies, and nothing reaches your project until
 you apply it. Read the [command reference](cli.md#factory) for requirements,
-spending limits, sign-ins and what the sandbox does not protect. The older review
-and Python implementation workflows are in the collapsed **Review and
-implementation workflows** section below the runs.
+spending limits, sign-ins and what the sandbox does not protect.
 
 Browsing starts no coordinator, workspace or agent. While Factory is stopped,
 the section lists the saved runs by ID. Press `g` to start it and open them, or

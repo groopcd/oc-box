@@ -1420,7 +1420,7 @@ PTY with resize, pop-out, docking, detach, and reconnect).  -
 workspace preferences in ‘ui-preferences.json’, host logging settings
 and automatic resource ceilings).  - **Factory** (a view next to Chat,
 with a session open; not with ‘--ssh’ or ‘--ssh-host’): orchestrator
-runs and the review workflows.  See [factory](#factory).
+runs.  See [factory](#factory).
 
 In the **Terminals** view, type as in a terminal: dead keys, input
 methods and Alt, Control and Shift combinations work.  Paste with
@@ -2296,23 +2296,18 @@ acceptance.
 ============
 
 Factory runs additional agents for an existing private OpenCode 2.x
-workspace.  It is opt-in: nothing runs until you ask for it.  It does
-two kinds of work:
-
-   • The orchestrator: you state a goal, a planner splits it into one to
-     six tasks, builder agents work in parallel, each on its own
-     sandboxed copy of your committed files, and the combined changes
-     are checked and reviewed.  Nothing reaches your project until you
-     apply it.
-   • Fixed review and Python implementation workflows, described under
-     ‘factory — review and implementation workflows’.
+workspace.  It is opt-in: nothing runs until you ask for it.  It is an
+orchestrator: you state a goal, a planner splits it into one to six
+tasks, builder agents work in parallel, each on its own sandboxed copy
+of your committed files, and the combined changes are checked and
+reviewed.  Nothing reaches your project until you apply it.
 
 The syntax is ‘oc-box factory ACTION’.  Each action accepts ‘--project
 PATH’ or ‘--workspace ID’ after the action name, and otherwise selects
 the registered current directory.  Run the commands in a host terminal,
-not inside the workspace.  You can follow and steer orchestrator runs
-from these commands, the Factory tab in Studio, the Factory tab in the
-dashboard (‘oc-box tui’) and the ‘/factory’ screens inside OpenCode.
+not inside the workspace.  You can follow and steer runs from these
+commands, the Factory tab in Studio, the Factory tab in the dashboard
+(‘oc-box tui’) and the ‘/factory’ screens inside OpenCode.
 
 4.16 factory — requirements
 ===========================
@@ -2572,7 +2567,8 @@ plugin addresses with either are not used at all.
 ‘show’ lists the plan, agents, open questions, notes, changed and
 flagged files, checks and reviews; ‘runs’, ‘show’ and ‘agent-models’
 accept ‘--json’.  ‘transcript RUN_ID AGENT_ID’ prints an agent's
-activity.
+activity.  ‘status’ says whether Factory is running and lists its runs,
+without starting anything; it accepts ‘--json’ too.
 
 Commands, patterns, paths, hosts, names, diffs and check output are
 shown with control, invisible and right-to-left characters written out,
@@ -2800,19 +2796,22 @@ as one from before an upgrade can, nothing is sent: the confirmation
 says that Factory restarted.  Check the run and try again.
 
 If the window closed without a normal quit, a coordinator that still
-holds runs serves only the orchestrator.  In a new window the review and
-implementation workflows, ‘factory serve’ and ‘factory bridge’ are
-unavailable until it ends.  ‘oc-box factory status’ says so, lists the
-runs it holds and how to finish them, and starts nothing: recover any
-unfinished apply, apply or discard each ready run, discard each run
-whose checks failed once read, let the others finish or end one with
-‘stop-run’, or end everything with ‘oc-box stop’.
+holds runs keeps serving them, and ‘factory serve’ is unavailable until
+it ends.  ‘oc-box factory status’ says so, lists the runs it holds and
+how to finish them, and starts nothing: recover any unfinished apply,
+apply or discard each ready run, discard each run whose checks failed
+once read, let the others finish or end one with ‘stop-run’, or end
+everything with ‘oc-box stop’.
 
 Upgrading does not restart a running coordinator, which keeps running
 the old code until it ends.  Before relying on the new version, run
 ‘oc-box stop’: it interrupts working runs, and runs waiting to be
 applied or keeping work carry over.  With no run unfinished or keeping
-work, ‘oc-box factory shutdown’ is enough.
+work, ‘oc-box factory shutdown’ is enough.  A coordinator from a build
+that had the [removed workflows](#factory-removed-workflows) no longer
+shows their runs, and ending it interrupts them.  One from before the
+orchestrator is refused with a message to stop it; ‘oc-box stop’ ends
+it.
 
 Once the coordinator has ended, ‘runs’ lists the saved runs, by ID,
 without starting anything.  With the workspace open, ‘show RUN_ID’
@@ -2930,199 +2929,24 @@ Not protected:
      and the flagged files; checks and reviewers can miss problems or be
      misled.
 
-4.27 factory — review and implementation workflows
-==================================================
+4.27 factory — removed workflows
+================================
 
-These fixed workflows predate the orchestrator.  They use the
-workspace's own native sessions, not the agent sandbox or the spending
-limits above.  The first runs two independent, read-only review sessions
-against the same committed Git diff.  The sessions can use one shared
-model or different models.  They do not edit the checkout or run tests.
-The diff is sent to the selected providers, and review replies stay in
-the native sessions.
+Development builds of 2.1 also had a two-reviewer review of a committed
+diff, a workflow that proposed, tested and approved a change to one
+Python file, a Python implementation workflow, and a temporary Client
+MCP bridge for them.  No stable release had any of them.  They are
+removed, with their actions: ‘models’, ‘configure’, ‘start-review’,
+‘findings’, ‘cancel’, ‘reconcile’, ‘pause’, ‘resume’, ‘implement’,
+‘propose-edit’, ‘inspect-edit’, ‘test-edit’, ‘approve-edit’,
+‘retire-edit’ and ‘bridge’.  Use ‘agent-models’ to list models and
+‘goal’ to start a run.
 
-Run the workspace normally, then start ‘oc-box factory serve’ in another
-host terminal.  Open a third terminal to configure and queue work, or
-use the Factory tab in the workspace interfaces, where Studio and the
-dashboard keep these workflows in a collapsed section.  The tab remains
-visible when Factory is offline; it clears run information and disables
-actions.  Looking at the tab never starts Factory, starts a workspace,
-or unlocks the vault.  The Studio tab appears only in full local Studio
-with a session open, not with ‘--read-only’, ‘--send-only’, ‘--ssh’, or
-‘--ssh-host’.
-
-     oc-box factory serve --workspace WORKSPACE_ID
-     oc-box factory models --workspace WORKSPACE_ID
-     oc-box factory configure --workspace WORKSPACE_ID \
-       --coder provider-a/coding-model --reviewer provider-b/review-model
-     oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD \
-       --model provider-a/coding-model
-     oc-box factory status --workspace WORKSPACE_ID --json
-
-‘/factory’ does not show these workflows.  Use the Factory tabs or the
-host commands.  They need a running coordinator, from ‘oc-box factory
-serve’ or from ‘s’ on the ‘/factory’ screen while Factory is not
-running.
-
-The Factory tabs load the enabled chat models from the active workspace.
-Pick one default model for the run, with optional overrides per role.
-At the host CLI, ‘--model’ sets the default for all roles; ‘--coder’ and
-‘--reviewer’ can override it for one run.  A model may include
-‘#variant’.  If you omit the choices for a review, Factory can use its
-saved defaults.  ‘pause’ and ‘resume’ control queue admission.  ‘status’
-also shows, where they apply, the isolated test result, a fixed reason
-for a run that did not succeed, and for a run awaiting approval a
-reminder that the tested code reports its own result.  Select a
-completed review role in the Factory tab to read its findings.  The view
-shows bounded text from that role's verified native reply.  On the host,
-‘oc-box factory findings RUN_ID --role reviewer’ reads the same result;
-use ‘--role coder’ for the implementation review.  A failed read leaves
-the recorded review outcome intact.  ‘cancel RUN_ID’ requests
-cancellation of that run.  ‘reconcile RUN_ID’ checks an unconfirmed
-native outcome without resending the prompt.  After an uncertain
-submission, check the run list before starting another review.
-
-From a host terminal, ‘propose-edit’ requests a patch for one Python
-file in a full pinned Git commit.  Provide the file's
-repository-relative path.  Supply a nonempty, printable goal on stdin,
-up to 1024 UTF-8 bytes.  At a terminal, enter one line with input
-hidden; a pipe can supply multiple lines and ends at EOF. The goal is
-not a command-line argument.  Use the configured model pair or override
-either role with ‘--coder’ or ‘--reviewer’.
-
-     oc-box factory propose-edit --workspace WORKSPACE_ID \
-       --base BASE_COMMIT --path src/example.py
-     oc-box factory inspect-edit RUN_ID --workspace WORKSPACE_ID
-
-The coder and independent reviewer use separate native sessions with
-deny-all tool permissions.  Factory verifies the file against the pinned
-commit before sending source and prompt material to the selected model
-providers.  The native sessions are retained.  Factory checks Python
-syntax without executing the proposed file.  The proposal and
-independent review do not run tests.
-
-Use ‘status’ to find the run and its progress.  ‘inspect-edit’ writes
-only the patch to stdout; its verified SHA-256 digest and state go to
-stderr.  The digest binds the base commit, file path, and patch.  The
-patch is available through ‘inspect-edit’ only while the current Factory
-coordinator retains it in memory.  After the independent review accepts
-the patch, the proposal is ‘awaiting_test’.  If the reviewer requests
-changes, the proposal is ‘changes_requested’.
-
-Use ‘test-edit’ to queue tests for the exact lowercase SHA-256 digest
-reported by ‘inspect-edit’.  Select a trusted image in your login
-account's default rootless Podman store, with ‘/usr/bin/python3’ and the
-project's test dependencies already installed.  Factory does not pull
-images.  ‘--image’ takes the full image content ID in ‘sha256:’ form.
-Get the actual ID from ‘podman image inspect’; image names, tags, and
-abbreviated IDs are not accepted by ‘test-edit’.
-
-     IMAGE_ID=$(podman image inspect --format '{{.Id}}' localhost/factory-python-tests:local)
-     oc-box factory test-edit RUN_ID --digest SHA256 \
-       --image "sha256:${IMAGE_ID#sha256:}" --workspace WORKSPACE_ID
-
-Factory tests the pinned proposal in a separate rootless container, with
-no network, host mounts, inherited privileges, or provider credentials.
-It checks the effective cgroup resource limits before running project
-code.  It runs fixed Python ‘unittest’ discovery under ‘tests/’, with
-imports from the project root, ‘src/’, and the image's system
-site-package directories.  Factory does not run ‘.pth’ startup hooks or
-accept a custom test command.  The snapshot contains the pinned tree and
-the sealed replacement, with up to 1,024 committed regular files and an
-8 MiB final archive.  Committed Python bytecode and cache directories
-are refused.  Tests do not write to the original checkout.  Factory does
-not put the goal, source, or patch in command arguments or logs.
-
-Check ‘status’ for ‘test_queued’ and ‘testing’.  The suite must report
-success, including at least one successful test or subtest.  This
-records the suite's result, not an independent attestation of what
-arbitrary test code did.  A pass for that digest moves the proposal to
-‘awaiting_approval’; a known failure leaves it in ‘test_failed’ and you
-can explicitly queue another test with ‘test-edit’.  Factory holds an
-unverified outcome without retrying.  ‘retire-edit RUN_ID’ lets Factory
-reclaim an uncertain proposal record without repeating the job or
-modifying its native sessions.  Normal shutdown verifies runner cleanup.
-After a hard stop, the runner's engine timeout bounds a started test,
-but Factory does not assume the container was removed or try to recreate
-it on restart.
-
-After a verified pass, read the patch and explicitly approve its exact
-digest.  Approval records the decision as ‘approved’; it does not apply
-the patch, modify the working tree, push, or run tests.
-
-     oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
-
-To run planning, implementation, and verification together, use the
-built-in Python implementation workflow.  Choose one pinned Python file,
-a trusted already-local image, and a model to use for all roles.  The
-goal uses the same masked terminal input or bounded stdin as
-‘propose-edit’:
-
-     oc-box factory implement --base BASE_COMMIT --path src/example.py --image sha256:IMAGE_ID \
-       --model provider-a/coding-model
-
-Factory plans and proposes a replacement in separate tool-free native
-sessions.  It then runs the offline suite and two reviews of the exact
-candidate in parallel.  Optionally select different models with
-‘--implementer’, ‘--reviewer’, or ‘--independent-reviewer’.  Both
-reviews must accept the same digest, and the runner must report success
-and verify cleanup, before the retained patch can be approved.  The test
-receipt records the suite's reported outcome for the selected image; it
-is not an independent attestation of arbitrary project code.  Use
-‘inspect-edit’ and ‘approve-edit’ on the host.  A review result is
-available through ‘findings’ with ‘--role reviewer’ or ‘--role
-independent_reviewer’.
-
-Approval does not apply the patch.  The patch is held only in
-coordinator memory, so save it before the coordinator stops, then apply
-it yourself:
-
-     oc-box factory inspect-edit RUN_ID > factory.patch
-     oc-box factory approve-edit RUN_ID --digest SHA256
-     git apply factory.patch
-
-The implementation workflow is deliberately small.  It changes one
-existing committed Python file of at most 12,288 bytes, with a patch of
-at most 16 KiB, and cannot add files or tests.  The tested snapshot
-holds at most 1,024 committed files and 8 MiB, so larger repositories
-are refused, as are symlinks, submodules, and file names containing
-non-ASCII characters or spaces.  Tests run with ‘unittest’ discovery
-under ‘tests/’, on one CPU with 256 MiB of memory and a 60-second limit.
-Each model must reply with the requested JSON object and nothing else; a
-reply wrapped in a Markdown code fence is refused.  Diff reviews are
-limited to a 128 KiB diff.
-
-A test image needs ‘/usr/bin/python3’, so images that install Python
-only under ‘/usr/local’ do not work.  One way to build a suitable image:
-
-     mkdir factory-image
-     printf '%s\n' 'FROM docker.io/library/debian:stable-slim' \
-       'RUN apt-get update && apt-get install -y --no-install-recommends python3' \
-       > factory-image/Containerfile
-     podman build -t localhost/factory-python-tests:local factory-image
-
-For model-assisted requests from an ordinary OpenCode session, authorize
-a temporary Client MCP bridge from the host.  A bridge without commits
-is read-only.  Passing both full commit IDs approves at most one start
-of the selected review, using the model choices captured when the bridge
-opened.  Git must resolve both inputs to the exact approved commit IDs:
-
-     oc-box factory bridge --workspace WORKSPACE_ID --session ses_example \
-       --base BASE_COMMIT --head HEAD_COMMIT
-
-The authorized session can discover the preset, request that review, and
-check its returned run ID. The bridge closes on disconnect, Ctrl+C, 90
-seconds of inactivity, or ten minutes total.  It does not change
-installed OpenCode configuration.  Ordinary subagents remain available
-for ad hoc work that does not need a tracked Factory run.
-
-Factory keeps the private run history of these workflows in
-‘runs-v2.json’.  History saved by an earlier release is imported from
-‘runs.json’, which is then left unchanged so that ‘oc-box upgrade
---rollback’ still has a file the earlier release accepts.  The two are
-not merged: a rolled-back release does not see newer runs or model
-choices, and runs made while rolled back do not appear after upgrading
-again.
+Their saved history is not deleted.  ‘runs-v2.json’, and ‘runs.json’
+from earlier builds, stay in the ‘factory’ folder of the workspace's
+private records until you purge the workspace.  oc-box no longer reads
+or changes them, so a build you roll back to finds them as it left them.
+Review replies stay in the workspace's OpenCode sessions.
 
 4.28 terminal
 =============
@@ -8165,20 +7989,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options261872
-Node: Lifecycle and persistence366168
-Node: Distribution images368822
-Node: Sessions and recovery374481
-Node: Devices and host permissions381451
-Node: Resource reports383808
-Node: Configuration and environment386170
-Node: Files407361
-Node: Exit status418359
-Node: Examples419767
-Node: Troubleshooting421935
-Node: Installation and manuals434690
-Node: Authors and license445481
-Node: See also446088
+Node: Options252045
+Node: Lifecycle and persistence356341
+Node: Distribution images358995
+Node: Sessions and recovery364654
+Node: Devices and host permissions371624
+Node: Resource reports373981
+Node: Configuration and environment376343
+Node: Files397534
+Node: Exit status408532
+Node: Examples409940
+Node: Troubleshooting412108
+Node: Installation and manuals424863
+Node: Authors and license435654
+Node: See also436261
 
 End Tag Table
 

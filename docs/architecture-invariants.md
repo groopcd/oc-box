@@ -342,27 +342,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **Factory coordination (`factory_client.py`, `factory_service.py`):** An explicit
   per-workspace coordinator serves one versioned protocol on a private,
   same-user Unix socket. Browsing never prepares a workspace or starts the
-  coordinator. The review workflow uses independent native sessions for a pinned
-  Git diff. Roles may share a model or use per-run overrides; they cannot edit
-  the checkout. The enabled chat catalog is read from the verified private owner
-  and scoped to the current coordinator generation, without provider settings.
-  The coordinator retains run and native admission identifiers, model references,
-  commit references, and closed-set state in the private workspace registry.
-  The versioned review workflow pins the diff before admitting either native
-  turn, admits both roles before polling, and joins their verified results.
-  A generation-bound start key can recover the same admitted run. An expired
-  or evicted receipt cannot authorize a duplicate start. Keep a completed role
-  available even when its sibling fails or needs reconciliation.
-  Diffs and prompts use private transport and replies remain in native history.
-  Reserve identifiers and persist admission intent before sending. A coordinator
-  restart never replays input. Reconciliation may verify an exact outstanding
-  native reply against its saved model but must never resubmit a prompt.
-  Findings reads name a completed review step and coordinator generation.
-  The coordinator resolves its native identity without fetching text under
-  the queue lock. The private reader verifies the admitted turn and model and
-  rechecks the target before displaying the bounded assistant text. A failed
-  read does not change run state and neither the registry nor status caches findings.
-  Browsing or an idle Factory coordinator does not hold a native workspace lease.
+  coordinator. Browsing or an idle Factory coordinator does not hold a native
+  workspace lease. `snapshot` is the only request besides the orchestrator
+  actions. It is answered only while the launching window is there, which
+  `status` relies on, and its capability list is how a client recognises a
+  coordinator from before the orchestrator. Such a coordinator's reply lists its
+  own runs, so keep the larger reply limit for it. An unknown action or error
+  code from another release gets a fixed message.
 - **`/factory` in a window:** Every owning V2 TUI launch offers it unless
   `--no-factory` or the saved `factory` preference turns it off; `--factory`
   asks for it and fails loudly. A default launch skips it where it cannot work
@@ -417,9 +403,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Requests run in the opening window's context: `factory_menu_ready` reads
     context variables, which a new thread does not inherit. Test ownership with
     the real `Owner`, not a stand-in.
-- **Factory state files:** Write `runs-v2.json`; only read the released
-  `runs.json`, so a rollback keeps a file the earlier release accepts. A new
-  incompatible record shape needs a new file name, not an edit in place.
+- **History of removed workflows:** Development builds kept it in
+  `factory/runs-v2.json` and `factory/runs.json`. Never read, rewrite, delete or
+  reuse those names: the user keeps the files until purge, and a rollback finds
+  them unchanged. A new incompatible record shape of any Factory state needs a new
+  file name, not an edit in place.
 - **Factory agent sandbox (`factory_sandbox.py`, `factory_agent.py`,
   `factory_result.py`):** An agent runs stock OpenCode in private user, mount,
   network, IPC, UTS and PID namespaces, with Landlock ABI 9 (Linux 7.1) and a
@@ -651,9 +639,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   detached (`factory serve --detached`: own session, no terminal, no secret in
   argv) so that runs survive the window. Only an explicit user action starts it,
   through `factory_orch_daemon.ensure`, and only with a ready workspace owner.
-  - Find the detached coordinator with `orch_snapshot`; the legacy `snapshot`
-    fails once the launching window is gone. Orchestrator actions check the
-    container and the request generation, legacy actions the launching owner.
+  - Find the detached coordinator with `orch_snapshot`; `snapshot` fails once
+    the launching window is gone. Orchestrator actions check the container and
+    the request generation, `snapshot` the launching owner.
   - Never start or stop a container. A run is bound to the container ID, start
     time, PID and stop request captured when it began; any change fails every
     unfinished run that is not `ready`. A requested workspace stop is the reason
@@ -745,7 +733,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   or `connect`, which only starts the coordinator. Both exist only in full local
   Studio with a session: refuse them for `--read-only`, `--send-only`,
   workspace-only, unattached and SSH launches, in the ingress and not only in the
-  page.
+  page. Kinds 20–23 served removed workflows and stay refused.
   - A request names this workspace (only a first view may omit it). Every write
     and page carries the coordinator generation the user saw.
   - Attempt a write once: a lost reply is `unconfirmed`, never resent. Studio
@@ -753,39 +741,6 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Kind 25 may be up to 16 KiB, for a goal or message; do not raise the limit
     of other kinds with it. The browser rechecks that writing is still allowed
     after signing.
-- **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
-  proposal reads exactly one regular Python blob from the admitted full commit
-  and literal path, skipping the working tree and index. Verify the commit,
-  ancestor trees and blob on the host before sending source to a model. Models
-  run in separate deny-all native sessions. The writer returns bounded source
-  text; a compile-only check never executes it. The reviewer must return a decision for the exact
-  digest of the pinned commit, path and patch. The private run store records the
-  digest and admission state, never the goal, source text or patch. Only an
-  explicit inspection on the host receives a retained patch; approval binds the
-  digest without applying it. A restarted coordinator cannot reconstruct or
-  approve a lost in-memory candidate. The existing tabs project metadata only.
-  The Git worker denies transports even where Git does not honor the no-lazy-fetch
-  setting. Retiring an uncertain proposal only makes its record eligible for
-  eviction; it never replays input or attempts a native session mutation.
-- **Factory candidate tests:** An explicit host action binds a reviewed patch
-  digest to a pinned local image. Reconstruct the bounded committed tree and
-  check blob identities before replacing only the sealed file. Stream this
-  archive into a separate rootless runner; never bind the project, private home,
-  or a credential socket. Require an offline network, read-only image root,
-  bounded temporary storage, a fixed unittest command, and verified labelled
-  cleanup. Verify effective cgroup limits before running project code. Do not
-  retain source, runner stdout/stderr, or credentials in the registry. Persist
-  test admission before execution. An unverified or interrupted run cannot be
-  retried automatically or count towards approval. Only a verified
-  pass of the exact candidate can unlock the digest-bound host approval.
-- **Factory Python implementation workflow:** Plan and implementation turns are
-  tool-free and scoped to one pinned Python file. Separate review roles receive
-  the same sealed candidate while the pinned offline runner tests its separate
-  archive. Every admitted turn is bound to the exact model chosen for its role.
-  Native attachment loss and scheduler or persistence failures cancel the runner
-  without racing verified cleanup or discarding settled sibling evidence.
-  No lost in-memory candidate can be rebuilt or approved. Starting the workflow
-  authorizes its bounded stages, while exact digest approval remains explicit.
 - **`history_recovery.py` / `history_reader.py` / `workspace_control.py`**: One
   bounded persisted-history snapshot after audited live timeouts: shell-only on
   native 2.2.6/2.2.7; shell/subagent on canonical stable 2.3.x. Never a live
