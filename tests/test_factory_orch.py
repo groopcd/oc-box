@@ -1200,9 +1200,10 @@ class PlannedCheckTests(OrchestratorCase):
         # All passed: the planner is not asked again, and no agent builds yet.
         self.assertEqual(len(self.engines.called("prompt", "planner")), 1)
         self.assertEqual(self.engines.called("open", "t1"), [])
-        ops = [op for op, _ in self.engines.ops]
-        self.assertLess(ops.index("stage-check"), ops.index("finish"))
+        # Its session stays open as the run's supervisor, holding no slot.
+        self.assertEqual(self.engines.called("finish"), [])
         self.assertEqual(run["agents"][0]["state"], "done")
+        self.assertEqual(self.call("orch_snapshot")["slots"]["used"], 0)
         self.assertEqual(run["stages"][0]["detail"], "Your approval")
 
     def test_the_planner_is_told_what_a_check_copy_holds(self):

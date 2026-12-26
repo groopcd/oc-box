@@ -107,12 +107,18 @@ STATE_FILE = "orch-v1.json"
 # MCP servers whose keys the user lets agents have; only the CLI changes it.
 TOOL_SERVERS_FILE = "tool-keys.json"
 TOOL_SERVERS, _SERVER_NAME = 32, 100
+# Local services the run's supervisor may open; only the CLI changes it.
+SERVICES_FILE = "services.json"
+SERVICES = 32
 STATE_LIMIT = 64 * 1024
 INLINE_DIFF_LIMIT = 128 * 1024
 OUTPUT_TAIL = 64 * 1024
 TRANSCRIPT_LIMIT = 256 * 1024  # per agent, in coordinator memory
 ROLE_SECONDS = {"planner": 15 * 60, "builder": 45 * 60, "reviewer": 15 * 60}
 STEP_SECONDS = 15 * 60  # each prepare or check command
+SUPERVISE_SECONDS = 5 * 60  # each decision of the run's supervisor
+INSTALL_SECONDS = 30 * 60  # before a system install counts as unconfirmed
+VERDICT_BYTES = 400  # what the supervisor tells the agent
 IDLE_SECONDS = 30 * 60
 GRACE_SECONDS = 60  # without its window, after the last run: time to read it
 PING_SECONDS = 60
@@ -196,7 +202,8 @@ UNAVAILABLE = (
     "layout",
     "setup",
 )
-REQUEST_KINDS = ("permission", "network")
+REQUEST_KINDS = ("permission", "network", "package", "service")
+ASKED_KINDS = ("package", "service")  # what an agent asked for with its tool
 NOTE_KINDS = ("finding", "interface", "blocker", "question")  # from an agent
 MESSAGE_KIND = "message"  # from the user
 NOTE_TARGETS = ("coordinator", "all", *TASK_IDS)  # an agent's choices
@@ -264,6 +271,18 @@ NEEDS_TEXT = {
     "findings": "Confirm the reviewers' objections.",
 }
 NETWORK_WARNING = "The agent can send data to this site."
+# What approving an agent's request does, by the request's action.
+_PACKAGE_WARNING = "It also goes into the check copies and into agents started later."
+REQUEST_WARNINGS = {
+    "python": _PACKAGE_WARNING,
+    "npm": _PACKAGE_WARNING,
+    "system": "Root installs it and runs its scripts in your workspace container, "
+    "where it stays until 'oc-box reset'.",
+    "service": "Opens it to the whole run. A service that runs commands lets agents "
+    "leave their sandbox.",
+}
+# Shown where the run was started with it.
+SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages."
 KEPT_SUFFIX = "; changes kept"  # ends the summary of a run keeping failed work
 KEPT_TEXT = "They cannot be applied. Discard them when you are done."
 # How a plan's check did when it was tried before the plan was offered.
@@ -527,6 +546,13 @@ def valid_request(action, payload):
     fields = _REQUESTS[action]
     if action == "orch_models" and type(payload) is dict and "model" in payload:
         fields = {"model": _match(MODEL)}  # one model's entries, variants included
+    # Optional, so that older clients need not send it.
+    if (
+        action == "orch_start"
+        and type(payload) is dict
+        and "system_installs" in payload
+    ):
+        fields = {**fields, "system_installs": _bool}
     return _object(fields)(payload)
 
 
@@ -644,7 +670,9 @@ _PENDING = _object(
         "held": _bool,
         "created_at": _int(),
     },
-    lambda request: request["kind"] != "network" or bool(request["host"]),
+    lambda request: (
+        request["kind"] not in ("network", "service") or bool(request["host"])
+    ),
 )
 
 _NOTE = _object(
@@ -730,7 +758,7 @@ _RESULT = _object(
     }
 )
 
-_RUN = _object(
+_RUN_FIELDS = (
     {
         **_ROW,
         "source": _choice(SOURCES),
@@ -756,11 +784,22 @@ _RUN = _object(
         "requests": _list(_PENDING, PENDING_REQUESTS, unique=("id",)),
         "notes": _list(_NOTE, NOTES_SHOWN, unique=("seq",)),
         "result": _null_or(_RESULT),
-    },
-    lambda run: (
-        _run_grouped(run) and tuple(stage["id"] for stage in run["stages"]) == STAGES
-    ),
+    }
 )
+
+
+def _viewed_run(value):
+    # ``system_installs`` is present only in a run started with it.
+    fields = _RUN_FIELDS
+    if type(value) is dict and "system_installs" in value:
+        fields = {**fields, "system_installs": _bool}
+    return _object(
+        fields,
+        lambda run: (
+            _run_grouped(run)
+            and tuple(stage["id"] for stage in run["stages"]) == STAGES
+        ),
+    )(value)
 
 _NEXT = _null_or(_int(1))
 _TEXT_PAGE = _text(PAGE_BYTES, lines=True)
@@ -770,7 +809,7 @@ _REPLIES = {
         {
             "workspace_id": _match(WORKSPACE_ID),
             "generation": _match(GENERATION),
-            "run": _RUN,
+            "run": _viewed_run,
         }
     ),
     "orch_models": _object(
@@ -834,6 +873,8 @@ def valid_result(result):
 
 def request_answers(request):
     """The answers a pending request view can take."""
+    if request["kind"] in ASKED_KINDS:
+        return ("once", "deny")
     message = request["message"] if request["kind"] == "permission" else ""
     if message == HIDDEN_NOTICE:
         return ("deny",)
@@ -1034,6 +1075,22 @@ def parse_checks(reply):
     if not (_PLAN_CHECKS(checks) and _PLAN_CHECKS(_shown_checks(checks))):
         return None
     return checks
+
+
+_VERDICT = _object(
+    {
+        "decision": _choice(("approve", "refuse", "suggest")),
+        "message": _text(VERDICT_BYTES, lines=True),
+    },
+    lambda verdict: verdict["decision"] == "approve" or bool(verdict["message"].strip()),
+)
+
+
+def parse_verdict(reply):
+    """``{decision, message}`` from the supervisor's reply about a request, or
+    None. A refusal or suggestion needs its words."""
+    value = _plan_value(reply)
+    return value if _VERDICT(value) else None
 
 
 # ---- fitting replies ----------------------------------------------------------

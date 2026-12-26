@@ -89,10 +89,22 @@ def tool_servers(path, *, allow=(), remove=()):
     ``path`` is the workspace registration. Only private host state is touched:
     nothing is started, and a run reads the list when it starts.
     """
+    return _private_list(path, "tool_servers", allow, remove)
+
+
+def services(path, *, allow=(), remove=()):
+    """The local services a run's supervisor may open, after any change. Only
+    private host state is touched, as for ``tool_servers``."""
+    return _private_list(path, "services", allow, remove)
+
+
+def _private_list(path, kind, allow, remove):
     if __package__:
         from . import factory_orch
     else:
         import factory_orch
+    read = getattr(factory_orch, "read_" + kind)
+    save = getattr(factory_orch, "save_" + kind)
     folder = path.parent / "factory"
     try:
         if allow or remove:
@@ -103,10 +115,10 @@ def tool_servers(path, *, allow=(), remove=()):
         except FileNotFoundError:
             return []
         try:
-            names = set(factory_orch.read_tool_servers(directory))
+            names = set(read(directory))
             changed = (names | set(allow)) - set(remove)
             if changed != names:
-                factory_orch.save_tool_servers(directory, changed)
+                save(directory, changed)
             return sorted(changed)
         finally:
             os.close(directory)
