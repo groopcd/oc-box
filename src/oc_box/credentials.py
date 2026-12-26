@@ -153,7 +153,7 @@ def unlocked(data, *, version=None, no_vault=False):
         if selected["mode"] == "none" and major == 1:
             startup_output.line(
                 "OpenCode 1.x has no global vault, so this restored workspace "
-                "forwards no host credentials.\nChoose env or selected with "
+                "forwards no host variables.\nChoose env or selected with "
                 "'oc-box credentials'.",
                 file=sys.stderr,
             )
@@ -224,7 +224,7 @@ def _setup_guidance(*, initialized, fallback="env"):
         status = "Global vault is not initialized; " + (
             "using env-file forwarding for this launch."
             if fallback == "env"
-            else "this restored workspace forwards no host credentials."
+            else "this restored workspace forwards no host variables."
         )
         commands = "oc-box doctor --feature vault; oc-box secrets init; oc-box secrets set NAME"
     startup_output.line(status + "\nRecommended setup: " + commands, file=sys.stderr)

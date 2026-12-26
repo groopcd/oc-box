@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 from unittest import TestCase
 from unittest.mock import patch
@@ -668,6 +669,61 @@ class GlobalVaultLaunchTests(TestCase):
         for marked, mode in ((True, "none"), (False, "env")):
             data["restored_from"] = {"strict_credentials": marked}
             self.assertEqual(credentials.effective_policy(data)["mode"], mode)
+
+    def test_config_secrets_follow_the_saved_choice_not_the_vault_fallback(self):
+        _, data = self.existing()
+        source = Path(os.environ["XDG_CONFIG_HOME"]) / "opencode"
+        source.mkdir(parents=True, exist_ok=True)
+        options = {
+            "apiKey": "synthetic-config-key",
+            "headers": {"x-key": "synthetic-header"},
+        }
+        (source / "opencode.json").write_text(
+            json.dumps({"provider": {"example": {"options": options}}})
+        )
+        (source / ".env").write_text("KEY=synthetic-env-file")
+        secrets = ("synthetic-config-key", "synthetic-header", "synthetic-env-file")
+        mark = {"kind": "portable", "strict_credentials": True}
+        vault_file = vault.vault_path()
+        cases = (
+            # release, restore record, saved mode, --no-vault, vault present, copied
+            ("1.19.5", mark, "vault", False, True, True),
+            ("2.2.6", mark, "vault", True, True, True),
+            ("1.19.5", mark, "none", False, True, False),
+            ("2.2.6", None, "none", False, True, False),
+            ("2.2.6", mark, "vault", False, False, True),
+            ("2.2.6", mark, "none", False, False, False),
+        )
+        for release, record, mode, no_vault, has_vault, copied in cases:
+            with self.subTest(
+                release=release, restored=bool(record), mode=mode, has_vault=has_vault
+            ):
+                if not has_vault:
+                    vault_file.unlink(missing_ok=True)
+                data.pop("restored_from", None)
+                if record:
+                    data["restored_from"] = record
+                data["opencode_version"] = release
+                data["credentials"] = {"mode": mode, "env": [], "vault": []}
+                with (
+                    patch.object(vault, "select_all", side_effect=dict),
+                    credentials.unlocked(data, no_vault=no_vault),
+                ):
+                    content = box.config_archive(data)
+                    env = box.container_env(data)
+                    effective = credentials.effective_policy(data)["mode"]
+                with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
+                    sent = "".join(
+                        archive.extractfile(member).read().decode()
+                        for member in archive
+                        if member.isfile()
+                    )
+                for secret in secrets:
+                    self.assertEqual(secret in sent, copied, secret)
+                # Copying the config never widens what is forwarded.
+                if effective == "none" or record:
+                    self.assertNotIn("UNRELATED_TOKEN", env)
+                    self.assertNotIn("BRAVE_API_KEY", env)
 
     def test_dropping_overrides_removes_only_what_the_launcher_created(self):
         def stored(ident, label="oc-box auth override"):

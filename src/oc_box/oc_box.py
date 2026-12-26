@@ -4247,8 +4247,9 @@ def config_archive(
     """Snapshot user config as bytes. Extracted only inside the container."""
     is_isolated = is_standalone(data) if standalone is None else bool(standalone)
     include_host = (not is_isolated) or bool(seed_host_config)
-    # A standalone seed and credential mode "none" copy no typed-in secret.
-    strip_secrets = is_isolated or credentials.effective_policy(data)["mode"] == "none"
+    # A standalone seed and a saved mode "none" copy no typed-in secret. The
+    # saved choice decides what is copied; a missing vault only stops forwarding.
+    strip_secrets = is_isolated or credentials.policy(data)["mode"] == "none"
     source = (
         Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
         / "opencode"
@@ -8822,7 +8823,7 @@ def credentials_command(args):
         print(
             "V2 global vault: all current entries are used at the next owning launch; their names and values remain encrypted here. "
             + (
-                "This restored workspace forwards nothing on 1.x or without a vault."
+                "This restored workspace forwards no host variables on 1.x or without a vault."
                 if credentials.strict_restore(data)
                 else "V1 keeps legacy env forwarding."
             )

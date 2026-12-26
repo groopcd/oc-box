@@ -3497,7 +3497,9 @@ the archive again to apply the rules to an older restore.
 A workspace restored under the current rules never widens a ‘vault’
 policy to environment forwarding.  Where no vault can serve it (OpenCode
 1.x, ‘--no-vault’, or no initialized vault), it forwards no host
-variables.  Choose ‘env’ or ‘selected’ to forward some.
+variables.  Choose ‘env’ or ‘selected’ to forward some.  Saved logins
+and the secrets typed into your OpenCode configuration are still copied
+there, as the approval prompt says.
 
 To enable credentials later, for example:
 
@@ -5925,9 +5927,11 @@ caches and generated SDK locks are reused when host dependency inputs
 and runtime version are unchanged.  Cold plugin resolution has its own
 timed setup stage before the TUI opens.
 
-**Secrets in copied configuration.** With credential mode ‘none’, and
-always for ‘--seed-config’, secrets typed into the host configuration
-are not copied:
+**Secrets in copied configuration.** With a saved credential mode of
+‘none’, and always for ‘--seed-config’, secrets typed into the host
+configuration are not copied.  The saved mode decides: a ‘vault’
+workspace with no vault to use still receives the configuration as
+written.  These are left out:
 
    • API keys, tokens, passwords, client secrets and similar settings in
      ‘opencode.json(c)’ and ‘config.json’, and every value inside a
@@ -7013,20 +7017,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options207484
-Node: Lifecycle and persistence306574
-Node: Distribution images308993
-Node: Sessions and recovery314649
-Node: Devices and host permissions321335
-Node: Resource reports323692
-Node: Configuration and environment326032
-Node: Files342634
-Node: Exit status353544
-Node: Examples354952
-Node: Troubleshooting357120
-Node: Installation and manuals369871
-Node: Authors and license380455
-Node: See also381062
+Node: Options207606
+Node: Lifecycle and persistence306696
+Node: Distribution images309115
+Node: Sessions and recovery314771
+Node: Devices and host permissions321457
+Node: Resource reports323814
+Node: Configuration and environment326154
+Node: Files342903
+Node: Exit status353813
+Node: Examples355221
+Node: Troubleshooting357389
+Node: Installation and manuals370140
+Node: Authors and license380724
+Node: See also381331
 
 End Tag Table
 
