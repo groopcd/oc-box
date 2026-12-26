@@ -3845,7 +3845,9 @@ tool stderr is never printed. Full image load also needs Podman's host temporary
 image space (normally `/var/tmp`), in addition to destination image/private-home
 storage. Backup/restore subprocesses honor an explicit `TMPDIR` so host temporary
 image files and encrypted-component staging can use a suitable filesystem when
-`/var/tmp` is too small:
+`/var/tmp` is too small. The image is saved and loaded through a private
+`oc-box-image-*` folder there (or in Podman's configured image temporary
+directory), which is removed afterwards, also after an interruption:
 
 ```sh
 TMPDIR=/mnt/scratch oc-box restore /backup/demo.ocbox --project ~/devel/demo-restored \

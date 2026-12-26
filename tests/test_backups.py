@@ -801,6 +801,69 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertEqual((stage / box.MARKER).read_text().strip(), self.data["id"])
         self.assertFalse(destination.exists())
 
+    def image_temporary_parent(self):
+        """Point the test double's Podman at a temporary folder with a neighbour."""
+        parent = self.root / "image-temporary"
+        parent.mkdir()
+        (parent / "podman123").write_text("belongs to something else")
+        original = self.podman
+
+        def commands(box_arg, *args, **kwargs):
+            if args[:1] == ("info",):
+                return subprocess.CompletedProcess(args, 0, f"{parent}\n", "")
+            return original(box_arg, *args, **kwargs)
+
+        fake = patch.object(backups, "command", side_effect=commands)
+        fake.start()
+        self.addCleanup(fake.stop)
+        return parent
+
+    def test_image_transfers_leave_no_temporary_files(self):
+        parent = self.image_temporary_parent()
+        self.backup()
+        self.assertEqual([item.name for item in parent.iterdir()], ["podman123"])
+        _, restored = self.restore(self.root / "restored-image")
+        self.assertEqual([item.name for item in parent.iterdir()], ["podman123"])
+
+    def test_an_unfinished_image_load_leaves_no_temporary_files(self):
+        parent = self.image_temporary_parent()
+        self.backup()
+        seen = self.root / "seen-temporary"
+        # What Podman does with a piped image: copy it, then stop before the end.
+        consumer = [
+            sys.executable,
+            "-c",
+            "import os,pathlib,sys; folder=pathlib.Path(os.environ['TMPDIR']);"
+            " (folder/'podman456').write_bytes(sys.stdin.buffer.read());"
+            f" pathlib.Path({str(seen)!r}).write_text(str(folder)); sys.exit(1)",
+        ]
+
+        def failing(path, private, command, **kwargs):
+            if command[:2] == ["podman", "load"]:
+                return self.real_decrypt_stream(path, private, consumer, **kwargs)
+            return self.decrypt(path, private, command, **kwargs)
+
+        def interrupted(path, private, command, **kwargs):
+            if command[:2] == ["podman", "load"]:
+                (Path(kwargs["temporary"]) / "podman789").write_text("partial")
+                raise KeyboardInterrupt
+            return self.decrypt(path, private, command, **kwargs)
+
+        for name, load, error in (
+            ("failed", failing, backups.BackupError),
+            ("interrupted", interrupted, KeyboardInterrupt),
+        ):
+            with (
+                self.subTest(name),
+                patch.object(crypto, "decrypt_stream", side_effect=load),
+                self.assertRaises(error),
+            ):
+                self.restore(self.root / name)
+            self.assertEqual([item.name for item in parent.iterdir()], ["podman123"])
+        folder = Path(seen.read_text())
+        self.assertEqual(folder.parent, parent)
+        self.assertTrue(folder.name.startswith("oc-box-image-"))
+
     def test_dashboard_stage_only_inspect_projection_and_cancelled_review_before_creation(
         self,
     ):
@@ -923,6 +986,7 @@ class WorkspaceBackupTests(unittest.TestCase):
                 ("stopping", ("stop", "--time")),
                 ("stopping", ("container", "inspect")),
                 ("image-commit", ("commit", "--quiet")),
+                ("image", ("info", "--format")),
                 ("publishing", ("image", "rm")),
             ],
         )

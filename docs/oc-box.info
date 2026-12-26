@@ -4234,7 +4234,10 @@ needs Podman's host temporary image space (normally ‘/var/tmp’), in
 addition to destination image/private-home storage.  Backup/restore
 subprocesses honor an explicit ‘TMPDIR’ so host temporary image files
 and encrypted-component staging can use a suitable filesystem when
-‘/var/tmp’ is too small:
+‘/var/tmp’ is too small.  The image is saved and loaded through a
+private ‘oc-box-image-*’ folder there (or in Podman's configured image
+temporary directory), which is removed afterwards, also after an
+interruption:
 
      TMPDIR=/mnt/scratch oc-box restore /backup/demo.ocbox --project ~/devel/demo-restored \
        --identity ~/.config/backup-age-key.txt
@@ -8004,20 +8007,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options253758
-Node: Lifecycle and persistence357783
-Node: Distribution images360437
-Node: Sessions and recovery366096
-Node: Devices and host permissions373066
-Node: Resource reports375423
-Node: Configuration and environment377785
-Node: Files397520
-Node: Exit status408518
-Node: Examples409926
-Node: Troubleshooting412094
-Node: Installation and manuals424849
-Node: Authors and license435640
-Node: See also436247
+Node: Options253953
+Node: Lifecycle and persistence357978
+Node: Distribution images360632
+Node: Sessions and recovery366291
+Node: Devices and host permissions373261
+Node: Resource reports375618
+Node: Configuration and environment377980
+Node: Files397715
+Node: Exit status408713
+Node: Examples410121
+Node: Troubleshooting412289
+Node: Installation and manuals425044
+Node: Authors and license435835
+Node: See also436442
 
 End Tag Table
 
