@@ -109,7 +109,7 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             "live_attach_chat": True,
             "factory": True,
         }
-        for opcode in (22, 23, 24, 25):
+        for opcode in (24, 25):
             ingress._validate_chat_prefix(opcode, ingress._CHAT_HEADER + 1, **full)
             for overrides in (
                 {"read_only_chat": True},
@@ -139,11 +139,27 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
         largest = ingress._CHAT_HEADER + ingress._CHAT_ORCH_MAX
         ingress._validate_chat_prefix(25, longer, **full)
         ingress._validate_chat_prefix(25, largest, **full)
-        for opcode, size in ((24, longer), (21, longer), (25, largest + 1)):
+        for opcode, size in ((24, longer), (25, largest + 1)):
             with self.subTest(opcode=opcode), self.assertRaises(ingress.IngressError):
                 ingress._validate_chat_prefix(opcode, size, **full)
         with self.assertRaises(ingress.IngressError):
             ingress._validate_chat_prefix(26, ingress._CHAT_HEADER + 1, **full)
+
+    def test_the_retired_factory_opcodes_are_refused(self):
+        full = {
+            "read_only_chat": False,
+            "send_only_chat": False,
+            "manager_settings": True,
+            "live_attach_chat": True,
+            "factory": True,
+        }
+        for opcode in (20, 21, 22, 23):
+            for size in (ingress._CHAT_HEADER, ingress._CHAT_HEADER + 1):
+                with (
+                    self.subTest(opcode=opcode, size=size),
+                    self.assertRaises(ingress.IngressError),
+                ):
+                    ingress._validate_chat_prefix(opcode, size, **full)
 
     def test_alternate_view_basic_credentials_are_no_longer_accepted(self):
         native_site = SimpleNamespace(

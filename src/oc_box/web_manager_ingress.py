@@ -972,7 +972,7 @@ def _validate_chat_prefix(
     live_attach_chat,
     factory=False,
 ):
-    if not 1 <= kind <= 25:
+    if not 1 <= kind <= 25 or 20 <= kind <= 23:  # 20-23 are retired
         raise IngressError()
     if read_only_chat and kind not in (1, 3):
         raise IngressError()
@@ -995,20 +995,16 @@ def _validate_chat_prefix(
         17,
         18,
         19,
-        20,
-        21,
-        22,
-        23,
         24,
         25,
     ) and (not live_attach_chat or read_only_chat or send_only_chat):
         raise IngressError()
-    if kind in (20, 21, 22, 23, 24, 25) and not factory:
+    if kind in (24, 25) and not factory:
         raise IngressError()
-    if kind in (1, 3, 5, 6, 8, 10, 12, 17, 20) and size != _CHAT_HEADER:
+    if kind in (1, 3, 5, 6, 8, 10, 12, 17) and size != _CHAT_HEADER:
         raise IngressError()
     if (
-        kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21, 22, 23, 24, 25)
+        kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 24, 25)
         and size <= _CHAT_HEADER
     ):
         raise IngressError()
@@ -1439,7 +1435,7 @@ def _exchange(
                     elif kind == 7:
                         # Allow the bounded actuator to verify Podman and cgroup readback.
                         deadline = max(deadline, monotonic() + 30.0)
-                    elif kind in (12, 15, 21):
+                    elif kind in (12, 15):
                         deadline = max(deadline, monotonic() + 15.0)
             else:
                 while len(body) < size:

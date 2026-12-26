@@ -773,9 +773,6 @@ class Flow:
         expect(self.at("[data-orch-run-title]")).to_have_text(
             "Add a workspace summary command"
         )
-        classic = self.at("[data-factory-classic]")
-        expect(classic).not_to_have_attribute("open", "")
-        expect(self.at("[data-factory-queue]")).to_be_hidden()
         rows = self.at("[data-orch-agent-rows] tr")
         expect(rows).to_have_count(6)
         # On opening, nothing is scrolled under the toolbar above the panel.
@@ -1726,10 +1723,9 @@ class Flow:
         expect(connect).to_be_focused()
         assert self.studio("ensured")["count"] == ensured
         # Reads that find nothing leave focus where the user put it.
-        summary = self.at("[data-factory-classic] > summary")
-        summary.focus()
+        goal.focus()
         self.page.wait_for_timeout(2500)
-        expect(summary).to_be_focused()
+        expect(goal).to_be_focused()
         self.shot("not-running")
         # A refused start of the coordinator stays on screen across later reads.
         self.studio("refuse_ensure")
@@ -1799,34 +1795,6 @@ class Flow:
         expect(self.at("[data-orch-run-title]")).to_be_visible(timeout=10_000)
         self.checked.append("badge_while_in_chat")
 
-    def classic(self):
-        expect = self.expect
-        summary = self.at("[data-factory-classic] > summary")
-        chat = self.page.locator("#studio-factory-tabs").get_by_role(
-            "button", name="Chat"
-        )
-        # Reopening draws the run in steps. The section below appears after them,
-        # so a press on it is not lost to content arriving above it.
-        chat.click()
-        self.studio("slow", seconds=1.0)
-        self.tab.click()
-        expect(summary).to_be_hidden()
-        expect(summary).to_be_visible(timeout=10_000)
-        summary.scroll_into_view_if_needed()
-        box = summary.bounding_box()
-        self.page.mouse.move(box["x"] + 40, box["y"] + box["height"] / 2)
-        self.page.mouse.down()
-        self.page.wait_for_timeout(2500)  # outlasts any read still to come
-        self.page.mouse.up()
-        expect(self.at("[data-factory-queue]")).to_be_visible()
-        # A read that hangs does not keep the section away.
-        chat.click()
-        self.studio("slow", seconds=8)
-        self.tab.click()
-        expect(summary).to_be_visible(timeout=6_000)
-        self.studio("slow", seconds=0)
-        self.checked.append("classic_section")
-
 
 def run_browser_smoke(opencode, browser_name, executable, shots):
     from playwright.sync_api import sync_playwright
@@ -1875,7 +1843,6 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                     flow.offline_and_restart,
                     flow.limits_and_narrow,
                     flow.badge_from_chat,
-                    flow.classic,
                 ):
                     print(f"step {step.__name__}", file=sys.stderr, flush=True)
                     step()

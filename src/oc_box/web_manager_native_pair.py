@@ -1326,25 +1326,11 @@ class OriginalPairTransport:
                         deadline=deadline, check=checked
                     )
                 elif (
-                    action_kind in (20, 21, 22, 23, 24, 25)
+                    action_kind in (24, 25)
                     and live_panels_allowed
                     and getattr(state, "_factory_enabled", False)
                 ):
-                    if action_kind == 20:
-                        result = self._owner.live_factory_snapshot(check=checked)
-                    elif action_kind == 21:
-                        result = self._owner.live_factory_action(
-                            action_text, deadline=deadline, check=checked
-                        )
-                    elif action_kind == 22:
-                        result = self._owner.live_factory_findings(
-                            action_text, deadline=deadline, check=checked
-                        )
-                    elif action_kind == 23:
-                        result = self._owner.live_factory_models(
-                            action_text, check=checked
-                        )
-                    elif action_kind == 24:
+                    if action_kind == 24:
                         result = self._owner.live_orch_read(action_text, check=checked)
                     else:
                         send_dispatched = True
