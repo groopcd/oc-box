@@ -6413,6 +6413,10 @@ programs found there on the host.
   workspaces and folders holding `.oc-box-id`. `/`, your home folder, its
   parents and system folders are not treated as projects. When standard error is
   a terminal, one line names the ignored folders.
+- On WSL 2, `oc-box` also does not search the folders on Windows drives that WSL
+  adds to `PATH`, unless its `podman` is found only there. Checking them took
+  over ten seconds per command. The Windows system folders stay available to the
+  program that opens a browser.
 - `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`,
   `PYTHONPYCACHEPREFIX` and `__PYVENV_LAUNCHER__` are not passed on to host
   programs.

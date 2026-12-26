@@ -7071,7 +7071,11 @@ Projects are the current folder's project, the ‘--project’ folder,
 registered workspaces and folders holding ‘.oc-box-id’.  ‘/’, your home
 folder, its parents and system folders are not treated as projects.
 When standard error is a terminal, one line names the ignored folders.
-- ‘PYTHONPATH’, ‘PYTHONHOME’, ‘PYTHONSTARTUP’, ‘PYTHONUSERBASE’,
+- On WSL 2, ‘oc-box’ also does not search the folders on Windows drives
+that WSL adds to ‘PATH’, unless its ‘podman’ is found only there.
+Checking them took over ten seconds per command.  The Windows system
+folders stay available to the program that opens a browser.  -
+‘PYTHONPATH’, ‘PYTHONHOME’, ‘PYTHONSTARTUP’, ‘PYTHONUSERBASE’,
 ‘PYTHONPYCACHEPREFIX’ and ‘__PYVENV_LAUNCHER__’ are not passed on to
 host programs.  - ‘TMPDIR’, ‘TEMP’ and ‘TMP’ are ignored when relative
 or inside a project, so temporary files go to the system's temporary
@@ -7897,13 +7901,13 @@ Node: Sessions and recovery362459
 Node: Devices and host permissions369429
 Node: Resource reports371786
 Node: Configuration and environment374148
-Node: Files390759
-Node: Exit status401757
-Node: Examples403165
-Node: Troubleshooting405333
-Node: Installation and manuals418004
-Node: Authors and license428795
-Node: See also429402
+Node: Files391039
+Node: Exit status402037
+Node: Examples403445
+Node: Troubleshooting405613
+Node: Installation and manuals418284
+Node: Authors and license429075
+Node: See also429682
 
 End Tag Table
 

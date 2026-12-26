@@ -12,11 +12,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from oc_box import (
     factory_orch_daemon,
+    file_preview_host,
     host_environment,
     host_file_open_policy as layout,
 )
@@ -76,6 +78,50 @@ class Fixture(unittest.TestCase):
         previous = os.getcwd()
         os.chdir(folder)
         self.addCleanup(os.chdir, previous)
+
+
+class WslWindowsFolderTests(Fixture):
+    """WSL appends the Windows folders; checking them all made every command slow."""
+
+    def test_windows_folders_are_not_checked_and_only_a_browser_gets_system_ones(self):
+        drive = self.root / "c"
+        system = drive / "Windows" / "System32"
+        apps = drive / "Program Files" / "App" / "bin"
+        for folder in (system, apps):
+            folder.mkdir(parents=True)
+        mounts = [
+            ("8:1", "/", "/", "ext4", "rw"),
+            ("0:34", "/", str(drive), "9p", "rw"),
+        ]
+        checked = []
+        real_islink = os.path.islink
+
+        def islink(path):
+            checked.append(os.fspath(path))
+            return real_islink(path)
+
+        stream = io.StringIO()
+        path = os.pathsep.join(map(str, (self.tools, "/usr/bin", system, apps)))
+        release = SimpleNamespace(release="6.18.0-microsoft-standard-WSL2")
+        with (
+            patch.dict(os.environ, self.environment(path), clear=True),
+            patch.object(os, "uname", return_value=release),
+            patch.object(file_preview_host, "_mount_table", return_value=mounts),
+            patch.object(
+                file_preview_host.shutil, "which", return_value="/usr/bin/podman"
+            ),
+            patch.object(os.path, "islink", side_effect=islink),
+            contextlib.redirect_stderr(stream),
+        ):
+            with host_environment.sanitized([]):
+                inside = os.environ["PATH"]
+                browser = host_environment.with_windows_bridge({"PATH": "/x"})
+            after = host_environment.with_windows_bridge({"PATH": "/x"})
+        self.assertEqual(inside, os.pathsep.join(map(str, (self.tools, "/usr/bin"))))
+        self.assertEqual(browser, {"PATH": os.pathsep.join(("/x", str(system)))})
+        self.assertEqual(after, {"PATH": "/x"})
+        self.assertFalse([item for item in checked if item.startswith(str(drive))])
+        self.assertEqual(stream.getvalue(), "")
 
 
 class PathRuleTests(Fixture):

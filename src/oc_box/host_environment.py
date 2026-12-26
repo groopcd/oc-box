@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -274,6 +275,41 @@ def _safe_entry(entry, roots):
     )
 
 
+# The Windows folders that tools bridging from WSL into Windows call programs in.
+_WINDOWS_SYSTEM = re.compile(
+    r"/[a-z]/windows(/system32(/windowspowershell/v1\.0)?)?/?$", re.IGNORECASE
+)
+# Those taken off PATH by sanitize(), for browser launches only.
+_windows_bridge = []
+
+
+def _without_windows_folders(value):
+    """PATH without the Windows folders WSL appends, and the system ones removed.
+
+    There are seventy or more, and checking each for links took over ten seconds
+    per command. Nothing oc-box runs lives there, and searching fewer folders
+    cannot let a project in.
+    """
+    if "microsoft" not in os.uname().release.lower():
+        return value, []
+    if __package__:
+        from . import file_preview_host
+    else:
+        import file_preview_host
+    kept = file_preview_host.without_windows_path({"PATH": value})["PATH"]
+    remaining = set(kept.split(os.pathsep))
+    removed = [part for part in value.split(os.pathsep) if part not in remaining]
+    return kept, [part for part in removed if _WINDOWS_SYSTEM.search(part)]
+
+
+def with_windows_bridge(env):
+    """A browser launcher's environment with the Windows system folders back."""
+    if not _windows_bridge:
+        return env
+    parts = [env.get("PATH"), *_windows_bridge]
+    return {**env, "PATH": os.pathsep.join(part for part in parts if part)}
+
+
 def sanitize(arguments=()):
     """Clean this process and its children; return the PATH folders dropped."""
     for name in _PYTHON_VARIABLES:
@@ -287,6 +323,7 @@ def sanitize(arguments=()):
     value = os.environ.get("PATH")
     if value is None:
         return []
+    value, _windows_bridge[:] = _without_windows_folders(value)
     kept, dropped = [], []
     for entry in value.split(os.pathsep):
         if _safe_entry(entry, roots):
@@ -328,6 +365,7 @@ def sanitized(arguments):
             _announce(dropped)
         yield
     finally:
+        _windows_bridge.clear()
         for name, value in saved.items():
             if value is None:
                 os.environ.pop(name, None)
