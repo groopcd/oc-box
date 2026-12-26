@@ -2218,7 +2218,7 @@ permission modes. Reviewers and checks have no network.
   A machine that your network reaches through a further router by a public
   address counts as public. So a model server or database that runs locally is
   not reachable. Only an exact host and port that was enabled for the run would
-  open, and no command or screen enables one yet. An MCP server with keys that
+  open, and no command or screen enables one yet. A remote MCP server that
   your configuration puts there is reached through its relay; see
   `factory — MCP servers and their keys`.
 * An agent that reads a hostile web page, package or tool result can send
@@ -2246,11 +2246,10 @@ own message. `show` lists notes and whether they were delivered.
 
 The planner, builders and the conflict resolver get the MCP servers of the
 workspace's OpenCode configuration; reviewers get none. What happens to a server
-depends on where its key is:
+depends on what it is:
 
-* A remote server without keys is used as configured.
-* A remote server with `headers`, or with a user name or a query in its address,
-  is used through a relay. Its address and keys stay outside the sandbox.
+* A remote server is used through a relay. Its address and headers, which can
+  hold keys anywhere, stay outside the sandbox.
 * A remote server with a stored sign-in (OAuth) or an `identity` is left out.
 * A local server without an `environment` block is used as configured.
 * A local server with an `environment` block is left out unless you allow it
@@ -2269,17 +2268,22 @@ to the address you configured:
 * The agent chooses neither the address nor your headers. Of its own request
   headers only those of the MCP protocol are passed on.
 * A key that the server sends back is replaced with `[key removed by oc-box]`,
-  and error pages are not passed on at all. Any configured header value of 8
-  characters or more counts as a key, so a project name sent in a header is also
-  removed from results. A server whose tools return a key in another form, such
-  as encoded or in pieces, can still disclose it.
-* A request is limited to 4 MiB, a reply or one event of a stream to 8 MiB, ten
-  minutes of silence and one hour in all.
+  and error pages are not passed on at all. Counted as keys, when 8 characters
+  or longer: each header value (not `Accept`, `Content-Type` or `User-Agent`),
+  what a `Basic` header encodes, the user name and password, every query value
+  and each part of the path that does not read as words. So an ordinary value
+  there, such as a project name, or a tool name in `?tools=`, is removed from
+  results too. A server whose tools return a key in another form, such as
+  encoded or in pieces, can still disclose it.
+* A request is limited to 4 MiB, a reply or one event of a stream to 8 MiB and
+  400,000 JSON commas and brackets, ten minutes of silence and one hour in all.
+  Four large requests and four large replies are handled at once for each agent.
 * The relay does not apply your permission rules. A shell command in the sandbox
   can call it directly, and so use everything the server allows your key to do.
 
-A key inside the path of an address (`https://host/KEY/mcp`) or on a command line
-is not recognized and is copied into the agent's configuration.
+A local server's command line is copied as it is, so a key written there is
+inside the sandbox. So is anything in the configuration's `agents`, `plugins`,
+`skills` and `tools` folders.
 
 For local servers, `oc-box factory tool-keys [--allow SERVER] [--remove SERVER]`
 lists, or changes, the servers whose keys agents get. Both options can be
@@ -2297,8 +2301,12 @@ nothing and applies to runs started from then on. Agents can read the
 send them to any public server. Allow only keys with the least rights that do
 the job.
 
-Of the web search setting only the provider is copied, and formatter and language
-server settings are copied without their environment variables.
+Of the rest of your setup, what could hold a key is left out: of the web search
+setting only the provider is copied, formatter and language server settings only
+when they are just on or off, and a subagent's definition without its `request`
+headers and body. Plugin options lose fields named like a key, token, secret,
+password, auth, cookie or header, and URLs with a user name or a query.
+Instruction, skill and plugin addresses with either are not used at all.
 
 ### factory — following and steering a run
 
@@ -2588,7 +2596,7 @@ Inside an agent's sandbox:
   `~/.nvm/versions` or `~/.rustup` are visible: no Git, SSH, npm or cargo
   settings or credentials.
 * Services listening in the workspace or on the host are not reachable, except
-  an MCP server with keys that you configured there, through its relay.
+  a remote MCP server that you configured there, through its relay.
 * Only committed files are there. Uncommitted changes and untracked or ignored
   files such as `.env` are not copied, and submodules and Git LFS content are not
   fetched.

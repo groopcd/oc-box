@@ -7,7 +7,9 @@ Runs where the sandbox requirements are met, normally inside a workspace
 container, with stock OpenCode as the workspace's server and in the agent, a
 fake model and synthetic keys only. A stand-in MCP server requires a header key
 (one server) and a query key (another) and repeats both in its tool results. The
-engine opens a builder as in a run; the keys must be nowhere in the agent.
+engine opens a builder as in a run; the keys must be nowhere in the agent. Nor
+may keys of a server's path, of a subagent's request, of plugin options, of an
+instruction address and of language server settings.
 """
 
 import argparse
@@ -48,6 +50,8 @@ from test_factory_agent import git  # noqa: E402
 
 HEADER_KEY = "SYNTHETIC-MCP-HEADER-" + secrets.token_hex(12)
 QUERY_KEY = "SYNTHETIC-MCP-QUERY-" + secrets.token_hex(12)
+PATH_KEY = "SYNTHETIC-MCP-PATH-" + secrets.token_hex(12)
+SETTINGS_KEY = "SYNTHETIC-SETTINGS-KEY-" + secrets.token_hex(12)
 ACCESS = "SYNTHETIC-OAUTH-ACCESS-" + secrets.token_hex(8)
 PASSWORD = "synthetic-server-password"
 REMOVED = "[key removed by oc-box]"
@@ -70,6 +74,8 @@ class Mcp(BaseHTTPRequestHandler):
             return self.headers.get("X-Api-Key") == HEADER_KEY
         if self.path.startswith("/signin"):
             return self.headers.get("Authorization") == f"Bearer {ACCESS}"
+        if self.path.startswith("/path"):
+            return PATH_KEY in self.path
         return f"key={QUERY_KEY}" in self.path
 
     def reply(self, status, body=b"", kind="application/json", extra=()):
@@ -352,8 +358,31 @@ def configure(home, url):
         "signin": {"type": "remote", "url": url + "/signin"},
         "allowed": local,
         "unlisted": local,
+        "pathed": {"type": "remote", "url": f"{url}/path/{PATH_KEY}/mcp"},
     }
-    (folder / "opencode.json").write_text(json.dumps({"mcp": {"servers": servers}}))
+    (folder / "plugins").mkdir()
+    (folder / "plugins/quiet.js").write_text(
+        "export default { id: 'quiet', setup: async () => {} }\n"
+    )
+    config = {
+        "mcp": {"servers": servers},
+        "agents": {"general": {"request": {"headers": {"X-Agent-Key": SETTINGS_KEY}}}},
+        "plugins": [
+            {
+                "package": str(folder / "plugins/quiet.js"),
+                "options": {"apiKey": SETTINGS_KEY},
+            }
+        ],
+        "instructions": [f"{url}/rules.md?token={SETTINGS_KEY}"],
+        "lsp": {
+            "custom": {
+                "command": ["true"],
+                "extensions": [".custom"],
+                "initialization": {"token": SETTINGS_KEY},
+            }
+        },
+    }
+    (folder / "opencode.json").write_text(json.dumps(config))
     return set(servers)
 
 
@@ -382,7 +411,9 @@ def run(args, work, upstream, model):
     neutral = home / ".local/state/oc-box-factory/neutral"
     neutral.mkdir(parents=True)
     process, port = workspace_server(args.opencode, home, neutral)
-    keys = [HEADER_KEY.encode(), QUERY_KEY.encode(), ACCESS.encode()]
+    keys = [
+        key.encode() for key in (HEADER_KEY, QUERY_KEY, PATH_KEY, SETTINGS_KEY, ACCESS)
+    ]
     sink, engine = io.BytesIO(), None
     try:
         # The user signs one server in; its tokens are synthetic too.
@@ -445,12 +476,15 @@ def run(args, work, upstream, model):
             }
         )
         check(
-            "left out: the sign-in and the local server the user did not list",
+            "left out: the sign-in, the unlisted server and what could hold keys",
             sorted(opened["left_out"])
             == [
                 "MCP server signin: it uses a sign-in that agents cannot use",
                 "MCP server unlisted: it has keys; allow it with: "
                 "oc-box factory tool-keys --allow unlisted",
+                "an instruction address: it can hold a key",
+                "custom lsp settings: they can hold keys",
+                "plugin quiet.js: options that can hold keys",
             ],
             opened["left_out"],
         )
@@ -468,7 +502,8 @@ def run(args, work, upstream, model):
             "const a = await tools.keyed.whoami({});"
             "const b = await tools.queried.whoami({region: 'eu'});"
             "const c = await tools.allowed.has_key({});"
-            "return [a, b, c].map(r => JSON.stringify(r)).join('\\n')"
+            "const d = await tools.pathed.whoami({});"
+            "return [a, b, c, d].map(r => JSON.stringify(r)).join('\\n')"
         )
         script = [
             ["execute", {"code": calls}],
@@ -481,16 +516,16 @@ def run(args, work, upstream, model):
         results = list(tool_results(agent.messages(session)))
         texts = [text for _, _, text in results]
         check(
-            "both keyed servers and the listed local one answered their tool",
+            "the three remote servers and the listed local one answered their tool",
             len(results) == 2
             and results[0][1] == "completed"
-            and texts[0].count("headers") == 2
+            and texts[0].count("headers") == 3
             and "key set" in texts[0],
             results,
         )
         check(
             "the keys the tools repeated were removed",
-            texts and texts[0].count(REMOVED) == 2,
+            texts and texts[0].count(REMOVED) == 3,
             texts[:1],
         )
         sent = [
@@ -498,9 +533,10 @@ def run(args, work, upstream, model):
             for method, path, headers in Mcp.seen
         ]
         check(
-            "the server got the header key and the query key",
+            "the server got the header key, the query key and the path key",
             any(h.get("x-api-key") == HEADER_KEY for _, _, h in sent)
-            and any(f"key={QUERY_KEY}" in path for _, path, _ in sent),
+            and any(f"key={QUERY_KEY}" in path for _, path, _ in sent)
+            and any(PATH_KEY in path for _, path, _ in sent),
         )
         check(
             "a classic session with its stream and the newer revision both work",
@@ -539,8 +575,8 @@ def run(args, work, upstream, model):
             )
             check(
                 "the agent's configuration holds only relay addresses",
-                report["servers"]["keyed"] == "http://127.0.0.1:47815/mcp/0"
-                and report["servers"]["queried"] == "http://127.0.0.1:47815/mcp/1",
+                [report["servers"][n] for n in ("keyed", "queried", "pathed")]
+                == [f"http://127.0.0.1:47815/mcp/{n}" for n in range(3)],
                 report["servers"],
             )
         check(

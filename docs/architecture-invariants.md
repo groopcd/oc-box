@@ -544,11 +544,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `factory_relay.McpRelay`, `factory_engine.py`):** The workspace server's
   `/api/config` answers with keys filled in, so only the engine sees it. Only the
   planner, builders and resolver get MCP servers.
-  - A remote server with headers, or with `@`, `?` or a backslash in its
-    address, is reached only through a relay of the agent's own. Address and
-    headers stay in engine memory: never in `Setup.config` or `files`, a `repr`,
-    the box, argv, logs or a reply to the coordinator. The box holds the relay's
-    loopback address and token.
+  - Every remote server is reached only through a relay of the agent's own: a
+    key can sit anywhere in its address. Address and headers stay in engine
+    memory: never in `Setup.config` or `files`, a `repr`, the box, argv, logs or
+    a reply to the coordinator. The box holds the relay's loopback address and
+    token.
   - The upstream is HTTPS, or HTTP on the workspace or host; a private address is
     allowed. The agent chooses only the server's number: path, query and
     configured headers are the user's, its request headers are an allowlist of
@@ -561,13 +561,23 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     be parsed or is content-encoded is withheld. Reply headers are allowlisted.
     A server that returns a key transformed can still disclose it, and the relay
     is no permission boundary.
+  - A key is every query value, header value (and what a Basic one encodes),
+    user name, password and path part that does not read as words, from 8
+    characters, also spelt with JSON or URL escapes. Prefer removing an ordinary
+    value over passing a key.
+  - Bound what a reply makes the engine build: the model relay's value count,
+    and a few places for large bodies, replies and stream events per relay. A
+    hang-up is `POLLRDHUP`, never an empty read: unread bytes hide that.
   - A stored sign-in or an `identity` leaves a server out. Find sign-ins from the
     connection types of `/api/integration`, never `/api/credential`, after the
     cold folder lists its servers.
   - A local server with an `environment` block reaches agents only when its name
     is in the `keyed` list the coordinator sends from the user's private
-    `tool-keys.json`. Those values are readable in the box. Copy only the web
-    search provider, and no formatter or language server environment.
+    `tool-keys.json`. Those values are readable in the box.
+  - Copy nothing else that can hold a key: of web search only the provider,
+    formatter and LSP settings only when boolean, no agent `request`, no plugin
+    option named like a secret or holding a URL with a user name or query, and
+    no instruction, skill or plugin address with either.
   - Check what OpenCode sends again when the image moves to a new OpenCode:
     a header the relay drops makes a server fail, not leak.
 - **Factory orchestrator (`factory_orch.py`, `factory_orch_protocol.py`,

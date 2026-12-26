@@ -756,7 +756,7 @@ The planner, builders and the conflict resolver can reach every public website a
 .IP "\(bu" 2
 Each agent keeps a private network of its own. Name lookups work inside it, and traffic leaves through a proxy set in the \fBHTTP_PROXY\fR and \fBHTTPS_PROXY\fR variables. SSH, other raw TCP or UDP clients and programs that ignore these variables have no network.
 .IP "\(bu" 2
-Local and private addresses are refused: the workspace container, your computer (also as \fBhost.containers.internal\fR) and your local network, including directly connected networks and gateways that use public addresses. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable. Only an exact host and port that was enabled for the run would open, and no command or screen enables one yet. An MCP server with keys that your configuration puts there is reached through its relay; see \fBfactory — MCP servers and their keys\fR\&.
+Local and private addresses are refused: the workspace container, your computer (also as \fBhost.containers.internal\fR) and your local network, including directly connected networks and gateways that use public addresses. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable. Only an exact host and port that was enabled for the run would open, and no command or screen enables one yet. A remote MCP server that your configuration puts there is reached through its relay; see \fBfactory — MCP servers and their keys\fR\&.
 .IP "\(bu" 2
 An agent that reads a hostile web page, package or tool result can send anything it can read to any public server, including your committed files and their history. Use Factory only on projects for which you accept that.
 .PP
@@ -765,11 +765,9 @@ Agents can install Python and npm packages for themselves, which do not reach th
 Builders can send short notes through the coordinator: a finding, a changed interface, a blocker or a question, to one task, all builders or the coordinator. An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A received note is labelled as information from another agent, not from you. The planner and reviewers get none. \fBmessage RUN_ID AGENT_ID\fR sends a builder your own message. \fBshow\fR lists notes and whether they were delivered.
 .SS factory — MCP servers and their keys
 .PP
-The planner, builders and the conflict resolver get the MCP servers of the workspace's OpenCode configuration; reviewers get none. What happens to a server depends on where its key is:
+The planner, builders and the conflict resolver get the MCP servers of the workspace's OpenCode configuration; reviewers get none. What happens to a server depends on what it is:
 .IP "\(bu" 2
-A remote server without keys is used as configured.
-.IP "\(bu" 2
-A remote server with \fBheaders\fR, or with a user name or a query in its address, is used through a relay. Its address and keys stay outside the sandbox.
+A remote server is used through a relay. Its address and headers, which can hold keys anywhere, stay outside the sandbox.
 .IP "\(bu" 2
 A remote server with a stored sign\-in (OAuth) or an \fBidentity\fR is left out.
 .IP "\(bu" 2
@@ -785,13 +783,13 @@ The address must be HTTPS, or HTTP to the workspace or host (\fB127.0.0.1\fR, \f
 .IP "\(bu" 2
 The agent chooses neither the address nor your headers. Of its own request headers only those of the MCP protocol are passed on.
 .IP "\(bu" 2
-A key that the server sends back is replaced with \fB[key removed by oc\-box]\fR, and error pages are not passed on at all. Any configured header value of 8 characters or more counts as a key, so a project name sent in a header is also removed from results. A server whose tools return a key in another form, such as encoded or in pieces, can still disclose it.
+A key that the server sends back is replaced with \fB[key removed by oc\-box]\fR, and error pages are not passed on at all. Counted as keys, when 8 characters or longer: each header value (not \fBAccept\fR, \fBContent\-Type\fR or \fBUser\-Agent\fR), what a \fBBasic\fR header encodes, the user name and password, every query value and each part of the path that does not read as words. So an ordinary value there, such as a project name, or a tool name in \fB?tools=\fR, is removed from results too. A server whose tools return a key in another form, such as encoded or in pieces, can still disclose it.
 .IP "\(bu" 2
-A request is limited to 4 MiB, a reply or one event of a stream to 8 MiB, ten minutes of silence and one hour in all.
+A request is limited to 4 MiB, a reply or one event of a stream to 8 MiB and 400,000 JSON commas and brackets, ten minutes of silence and one hour in all. Four large requests and four large replies are handled at once for each agent.
 .IP "\(bu" 2
 The relay does not apply your permission rules. A shell command in the sandbox can call it directly, and so use everything the server allows your key to do.
 .PP
-A key inside the path of an address (\fBhttps:/\:/\:host/\:KEY/\:mcp\fR) or on a command line is not recognized and is copied into the agent's configuration.
+A local server's command line is copied as it is, so a key written there is inside the sandbox. So is anything in the configuration's \fBagents\fR, \fBplugins\fR, \fBskills\fR and \fBtools\fR folders.
 .PP
 For local servers, \fBoc\-box factory tool\-keys [\-\-allow SERVER] [\-\-remove SERVER]\fR lists, or changes, the servers whose keys agents get. Both options can be repeated; \fBSERVER\fR is the name in your configuration, and at most 32 are kept.
 .PP
@@ -805,7 +803,7 @@ oc\-box factory tool\-keys \-\-remove github
 .PP
 The list is private state on your computer, one per workspace. Changing it starts nothing and applies to runs started from then on. Agents can read the \fBenvironment\fR values of a server you allow and, with open network access, could send them to any public server. Allow only keys with the least rights that do the job.
 .PP
-Of the web search setting only the provider is copied, and formatter and language server settings are copied without their environment variables.
+Of the rest of your setup, what could hold a key is left out: of the web search setting only the provider is copied, formatter and language server settings only when they are just on or off, and a subagent's definition without its \fBrequest\fR headers and body. Plugin options lose fields named like a key, token, secret, password, auth, cookie or header, and URLs with a user name or a query. Instruction, skill and plugin addresses with either are not used at all.
 .SS factory — following and steering a run
 .PP
 \fBshow\fR lists the plan, agents, open questions, notes, changed and flagged files, checks and reviews; \fBruns\fR, \fBshow\fR and \fBagent\-models\fR accept \fB\-\-json\fR\&. \fBtranscript RUN_ID AGENT_ID\fR prints an agent's activity.
@@ -927,7 +925,7 @@ System folders are read\-only, so system packages cannot be installed.
 .IP "\(bu" 2
 Of your workspace home, only language toolchain folders such as \fB~/\:.nvm/\:versions\fR or \fB~/\:.rustup\fR are visible: no Git, SSH, npm or cargo settings or credentials.
 .IP "\(bu" 2
-Services listening in the workspace or on the host are not reachable, except an MCP server with keys that you configured there, through its relay.
+Services listening in the workspace or on the host are not reachable, except a remote MCP server that you configured there, through its relay.
 .IP "\(bu" 2
 Only committed files are there. Uncommitted changes and untracked or ignored files such as \fB\&.env\fR are not copied, and submodules and Git LFS content are not fetched.
 .IP "\(bu" 2

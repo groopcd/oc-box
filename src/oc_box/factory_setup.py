@@ -2,17 +2,20 @@
 
 The workspace server's merged configuration is the source, and only listed
 settings are taken: never providers, sign-ins or permission rules. It answers
-with keys filled in, so nothing here writes configuration to a file. A remote
-MCP server with keys is reached through the engine's relay, and a local one with
-an environment block only when the user listed it.
+with keys filled in, so nothing here writes configuration to a file, and what
+could hold a key is left out of what an agent gets. Every remote MCP server is
+reached through the engine's relay, and a local one with an environment block
+only when the user listed it.
 """
 
 import contextlib
 import json
 import os
+import re
 import shlex
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 if __package__:
     from . import factory_relay
@@ -23,9 +26,12 @@ else:
 _LISTS = ("instructions", "plugins", "policies", "skills")
 _VALUES = ("compaction", "experimental", "formatter", "lsp", "tool_output", "websearch")
 _LOCAL = ("command", "environment", "timeout", "codemode", "protocol")
-_REMOTE = ("url", "timeout", "codemode", "protocol")
-# Where a key could sit in the settings of formatters and language servers.
-_ENVIRONMENT = ("env", "environment")
+_REMOTE = ("timeout", "codemode", "protocol")  # its address stays with the relay
+# Of a subagent's definition: only the run's model is relayed, and a request's
+# own headers and body can hold keys.
+_NOT_OF_AGENTS = ("model", "variant", "request")
+# Plugin options that may hold a key.
+_SECRET_NAME = re.compile(r"(?i)key|token|secret|password|auth|cookie|header")
 # Folders of the OpenCode configuration folder an agent may read where they are.
 FOLDERS = ("agent", "agents", "command", "commands", "node_modules", "plugin")
 FOLDERS += ("plugins", "skill", "skills", "tool", "tools")
@@ -108,13 +114,31 @@ def _merged(documents):
     return result, agents, servers
 
 
-def _without_environment(entry):
-    if not isinstance(entry, dict):
-        return entry
-    return {k: v for k, v in entry.items() if k not in _ENVIRONMENT}
+def _keyed_url(value):
+    """Whether ``value`` is a URL with a user name or a query, as keys are given."""
+    if not isinstance(value, str) or "://" not in value or value.startswith("file://"):
+        return False
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return True
+    return "@" in url.netloc or bool(url.query)
 
 
-def _copied_values(merged):
+def _without_keys(value):
+    """Plugin options without the fields and URLs that may hold keys."""
+    if isinstance(value, dict):
+        return {
+            name: _without_keys(item)
+            for name, item in value.items()
+            if not (_SECRET_NAME.search(name) or _keyed_url(item))
+        }
+    if isinstance(value, list):
+        return [_without_keys(item) for item in value if not _keyed_url(item)]
+    return value
+
+
+def _copied_values(merged, left_out):
     """The settings that are copied, without what could hold a key."""
     config = {name: merged[name] for name in _VALUES if name in merged}
     # Only who searches: anything else there could be its key.
@@ -125,9 +149,10 @@ def _copied_values(merged):
             {"provider": provider} if isinstance(provider, str) else dict(_SEARCH)
         )
     for name in ("formatter", "lsp"):
-        entries = config.get(name)
-        if isinstance(entries, dict):
-            config[name] = {k: _without_environment(v) for k, v in entries.items()}
+        # Custom entries have commands and variables; only on or off is taken.
+        if not isinstance(config.get(name, False), bool):
+            del config[name]
+            left_out.append(f"custom {name} settings: they can hold keys")
     return config
 
 
@@ -196,6 +221,13 @@ class _Builder:
         package = entry.get("package") if isinstance(entry, dict) else entry
         if not isinstance(package, str):
             return None
+        if _keyed_url(package):
+            self.setup.left_out.append("a plugin: its address can hold a key")
+            return None
+        if isinstance(entry, dict) and (public := _without_keys(entry)) != entry:
+            name = os.path.basename(package)
+            self.setup.left_out.append(f"plugin {name}: options that can hold keys")
+            entry = public
         if not self.is_path(package):
             return entry  # a package name, or an entry that turns one off
         relative = self.inside(package, base)
@@ -209,6 +241,9 @@ class _Builder:
 
     def instruction(self, value, base, number):
         if not isinstance(value, str):
+            return None
+        if _keyed_url(value):
+            self.setup.left_out.append("an instruction address: it can hold a key")
             return None
         if value.startswith(("http://", "https://")):
             return value
@@ -224,6 +259,9 @@ class _Builder:
         return self.moved(name)
 
     def skill(self, value, base):
+        if _keyed_url(value):
+            self.setup.left_out.append("a skill address: it can hold a key")
+            return None
         if not isinstance(value, str) or not self.is_path(value):
             return value if isinstance(value, str) else None
         relative = self.inside(value, base)
@@ -239,28 +277,26 @@ class _Builder:
         return value if value.startswith(("./", "../")) else None
 
     def remote(self, name, server):
-        """A remote server, through the relay when it has keys."""
+        """A remote server, always through the relay: any part of its address
+        can hold a key."""
         url = server.get("url")
         if not isinstance(url, str):
             return "it has no address"
         if server.get("identity") or name in self.signed_in:
             return "it uses a sign-in that agents cannot use"
-        kept = {key: server[key] for key in _REMOTE if key in server}
-        headers = server.get("headers")
-        # An address with a user name or a query can hold a key too.
-        if headers or any(mark in url for mark in "?@\\"):
-            try:
-                relayed = factory_relay.McpServer(
-                    url, headers or {}, server.get("codemode") is not False
-                )
-            except factory_relay.Refusal as refusal:
-                return str(refusal)
-            kept["url"] = (
-                f"http://127.0.0.1:{factory_relay.MCP_PORT}"
-                f"/{factory_relay.MCP_ROUTE}/{len(self.setup.relayed)}"
+        try:
+            relayed = factory_relay.McpServer(
+                url, server.get("headers") or {}, server.get("codemode") is not False
             )
-            kept["headers"] = {"Authorization": f"Bearer {_TOKEN}"}
-            self.setup.relayed.append(relayed)
+        except factory_relay.Refusal as refusal:
+            return str(refusal)
+        kept = {key: server[key] for key in _REMOTE if key in server}
+        kept["url"] = (
+            f"http://127.0.0.1:{factory_relay.MCP_PORT}"
+            f"/{factory_relay.MCP_ROUTE}/{len(self.setup.relayed)}"
+        )
+        kept["headers"] = {"Authorization": f"Bearer {_TOKEN}"}
+        self.setup.relayed.append(relayed)
         return {"type": "remote", **kept, "oauth": False}
 
     def server(self, name, server, status):
@@ -318,7 +354,7 @@ def build(documents, statuses, *, directory, home, project, signed_in=(), keyed=
     builder.folders_of_the_configuration()
     merged, agents, servers = _merged(documents)
     setup = builder.setup
-    config = _copied_values(merged)
+    config = _copied_values(merged, setup.left_out)
     plugins = [builder.plugin(value, base) for value, base in merged["plugins"]]
     instructions = [
         builder.instruction(value, base, number)
@@ -339,9 +375,8 @@ def build(documents, statuses, *, directory, home, project, signed_in=(), keyed=
         if kept:
             config[name] = kept
     if agents:
-        # Only the run's model is relayed: subagents use it too.
         config["agents"] = {
-            name: {k: v for k, v in value.items() if k not in ("model", "variant")}
+            name: {k: v for k, v in value.items() if k not in _NOT_OF_AGENTS}
             for name, value in agents.items()
         }
     listed = {}

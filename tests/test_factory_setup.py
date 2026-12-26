@@ -128,10 +128,7 @@ class BuildTests(SetupFixture):
         )
         listed = setup.for_agent("/box")["mcp"]["servers"]
         self.assertEqual(setup.servers, ["local", "remote", "headers"])
-        self.assertEqual(
-            listed["remote"],
-            {"type": "remote", "url": "https://example.invalid/mcp", "oauth": False},
-        )
+        self.assertEqual(listed["remote"]["url"], "http://127.0.0.1:47815/mcp/0")
         self.assertNotIn("cwd", listed["local"])
         self.assertEqual(listed["local"]["environment"], {"NAMED": "value"})
         script = listed["local"]["command"][1]
@@ -171,6 +168,7 @@ class KeyTests(SetupFixture):
                 ),
                 "queried": remote(f"https://q.example.test/mcp?key={self.KEY}"),
                 "named": remote(f"https://user:{self.KEY}@n.example.test/mcp"),
+                "pathed": remote(f"https://p.example.test/s/{self.KEY}/mcp"),
                 "open": remote("https://o.example.test/mcp", protocol="legacy"),
             }
         )
@@ -196,21 +194,26 @@ class KeyTests(SetupFixture):
             listed["named"], {**relayed, "url": "http://127.0.0.1:47815/mcp/2"}
         )
         self.assertEqual(
-            listed["open"],
-            remote("https://o.example.test/mcp", protocol="legacy", oauth=False),
+            listed["pathed"], {**relayed, "url": "http://127.0.0.1:47815/mcp/3"}
         )
-        self.assertEqual(setup.servers, ["headed", "queried", "named", "open"])
+        self.assertEqual(
+            listed["open"],
+            {**relayed, "url": "http://127.0.0.1:47815/mcp/4", "protocol": "legacy"},
+        )
+        self.assertEqual(
+            setup.servers, ["headed", "queried", "named", "pathed", "open"]
+        )
         self.assertEqual(setup.left_out, [])
         first = setup.relayed[0]
         self.assertEqual(
             (first.url, first.headers, first.codemode),
             ("https://mcp.example.test/mcp", {"X-Api-Key": self.KEY}, False),
         )
-        self.assertEqual(len(setup.relayed), 3)
+        self.assertEqual(len(setup.relayed), 5)
         # Nothing of them reaches a box, and they are not shown with the setup.
         seen = json.dumps([setup.config, listed, setup.left_out, repr(setup)])
         seen += repr(setup.files)
-        for hidden in (self.KEY, "mcp.example.test", "q.example", "n.example"):
+        for hidden in (self.KEY, "example.test"):
             self.assertNotIn(hidden, seen)
 
     def test_a_key_is_never_sent_over_plain_http_elsewhere(self):
@@ -222,12 +225,12 @@ class KeyTests(SetupFixture):
                 "open": remote("http://10.0.0.2/mcp"),
             }
         )
-        self.assertEqual(setup.servers, ["local", "open"])
+        self.assertEqual(setup.servers, ["local"])
         self.assertEqual(
             setup.left_out,
             [
                 f"MCP server {name}: its address must be HTTPS, or HTTP on this machine"
-                for name in ("plain", "query")
+                for name in ("plain", "query", "open")
             ],
         )
 
@@ -332,19 +335,32 @@ class KeyTests(SetupFixture):
         setup = self.build(
             {
                 "websearch": {"provider": "tavily", "apiKey": key},
-                "formatter": {
-                    "one": {"command": ["f"], "environment": {"K": key}},
-                    "two": {"disabled": True},
+                "formatter": {"one": {"command": ["f", key], "disabled": False}},
+                "lsp": {"one": {"command": ["l"], "initialization": {"t": key}}},
+                "agents": {
+                    "build": {
+                        "system": "S",
+                        "model": "a/b",
+                        "variant": "c",
+                        "request": {
+                            "headers": {"Authorization": f"Bearer {key}"},
+                            "body": {"api_key": key},
+                        },
+                    }
                 },
-                "lsp": {"one": {"command": ["l"], "env": {"K": key}}},
             }
         )
         self.assertEqual(setup.config["websearch"], {"provider": "tavily"})
+        self.assertEqual(setup.config["agents"], {"build": {"system": "S"}})
+        self.assertNotIn("formatter", setup.config)
+        self.assertNotIn("lsp", setup.config)
         self.assertEqual(
-            setup.config["formatter"],
-            {"one": {"command": ["f"]}, "two": {"disabled": True}},
+            setup.left_out,
+            [
+                f"custom {name} settings: they can hold keys"
+                for name in ("formatter", "lsp")
+            ],
         )
-        self.assertEqual(setup.config["lsp"], {"one": {"command": ["l"]}})
         self.assertNotIn(key, json.dumps(setup.config))
         for value, kept in (
             (False, False),
@@ -356,6 +372,76 @@ class KeyTests(SetupFixture):
             self.assertEqual(
                 (setup.config["lsp"], setup.config["formatter"]), (False, True)
             )
+
+    def test_instruction_and_skill_addresses_with_a_key_are_left_out(self):
+        plain = "https://h.example.test/rules.md"
+        setup = self.build(
+            {
+                "instructions": [
+                    plain,
+                    f"{plain}?token={self.KEY}",
+                    f"HTTPS://user:{self.KEY}@h.example.test/rules.md",
+                ],
+                "skills": [
+                    "https://h.example.test/skills/",
+                    f"https://{self.KEY}@h.example.test/skills/",
+                    f"https://h.example.test/skills/?sig={self.KEY}",
+                ],
+            }
+        )
+        self.assertEqual(setup.config["instructions"], [plain])
+        self.assertEqual(setup.config["skills"], ["https://h.example.test/skills/"])
+        self.assertEqual(
+            sorted(setup.left_out),
+            ["a skill address: it can hold a key"] * 2
+            + ["an instruction address: it can hold a key"] * 2,
+        )
+        self.assertNotIn(self.KEY, json.dumps([setup.config, setup.left_out]))
+
+    def test_plugin_options_lose_what_could_hold_a_key(self):
+        key = self.KEY
+        names = "apiKey API_TOKEN clientSecret password authorization Cookie headers"
+        options = {
+            **{name: key for name in names.split()},
+            "baseURL": "https://api.example.test/v1",
+            "configured": True,
+            "package": "kept",
+            "proxy": f"http://user:{key}@proxy.example.test",
+            "nested": {
+                "list": [{"token": key, "keep": 1}, f"https://x.test/?k={key}", "a"],
+                "secrets": {"a": key},
+            },
+        }
+        setup = self.build(
+            {
+                "plugins": [
+                    {"package": "some-plugin", "options": options},
+                    {"package": str(self.directory / "plugins/one"), "options": {}},
+                    f"git+https://{key}@git.example.test/plugin.git",
+                    {"package": f"https://x.test/p.tgz?sig={key}"},
+                ]
+            }
+        )
+        first, second = setup.for_agent("/box")["plugins"]
+        self.assertEqual(
+            first,
+            {
+                "package": "some-plugin",
+                "options": {
+                    "baseURL": "https://api.example.test/v1",
+                    "configured": True,
+                    "package": "kept",
+                    "nested": {"list": [{"keep": 1}, "a"]},
+                },
+            },
+        )
+        self.assertEqual(second["package"], "/box/config/opencode/plugins/one")
+        self.assertEqual(
+            setup.left_out,
+            ["plugin some-plugin: options that can hold keys"]
+            + ["a plugin: its address can hold a key"] * 2,
+        )
+        self.assertNotIn(key, json.dumps([setup.config, setup.left_out]))
 
 
 class WriteTests(SetupFixture):
