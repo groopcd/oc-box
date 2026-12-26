@@ -12,7 +12,6 @@ WORKSPACE = "1" * 32
 GENERATION = "2" * 32
 RUN = "F-" + "5" * 16
 CONNECTION = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
-MODELS = {"coder": "synthetic/coder", "reviewer": "synthetic/reviewer"}
 
 
 class OwnerTests(unittest.TestCase):
@@ -25,12 +24,6 @@ class OwnerTests(unittest.TestCase):
         self.owner = SimpleNamespace(
             ready=True, closing=False, connection=CONNECTION.copy()
         )
-        self.snapshot = {
-            "generation": GENERATION,
-            "capabilities": ["start_workflow", "model_catalog"],
-            "runs": [{"id": RUN, "state": "complete"}],
-            "workflows": [{"id": "diff-review", "models": MODELS}],
-        }
 
     def test_owner_starts_and_releases_only_its_own_coordinator(self):
         for running in (True, False):
@@ -38,9 +31,6 @@ class OwnerTests(unittest.TestCase):
                 self.subTest(running=running),
                 patch.object(menu.factory_orch_daemon, "running", return_value=running),
                 patch.object(menu.factory_orch_daemon, "ensure") as ensure,
-                patch.object(
-                    menu.factory_client, "snapshot", return_value=self.snapshot
-                ),
                 patch.object(
                     menu.factory_client,
                     "orch",
@@ -61,20 +51,16 @@ class OwnerTests(unittest.TestCase):
             )
 
     def test_owner_says_what_closing_does_to_unfinished_runs(self):
-        stopping, stays, saved = "Stopping Factory", "stays open", "still wait"
-        for state, refusal, agents, started, said in (
-            ("running", None, (), True, [stopping]),
-            ("complete", None, (), True, []),
-            ("awaiting_approval", "shutdown-active", (), True, [stays]),
-            ("complete", "shutdown-active", ("building",), True, []),
-            ("complete", "shutdown-active", ("ready", "building"), True, [saved]),
-            ("complete", "shutdown-ready", ("ready",), True, [saved]),
-            ("running", "shutdown-ready", ("ready",), True, [saved, stopping]),
+        saved = "still wait"
+        for refusal, agents, started, said in (
+            (None, (), True, []),
+            ("shutdown-active", ("building",), True, []),
+            ("shutdown-active", ("ready", "building"), True, [saved]),
+            ("shutdown-ready", ("ready",), True, [saved]),
             # A window that did not start Factory may still be what stops it.
-            ("complete", None, ("ready",), False, [saved]),
-            ("complete", "shutdown-ready", ("kept",), True, ["keeps its work"]),
+            (None, ("ready",), False, [saved]),
+            ("shutdown-ready", ("kept",), True, ["keeps its work"]),
         ):
-            view = {**self.snapshot, "runs": [{"id": RUN, "state": state}]}
             kept = {
                 "state": "failed",
                 "reason": "checks",
@@ -93,12 +79,11 @@ class OwnerTests(unittest.TestCase):
                 }
 
             with (
-                self.subTest(state=state, agents=agents, started=started),
+                self.subTest(refusal=refusal, agents=agents, started=started),
                 patch.object(
                     menu.factory_orch_daemon, "running", return_value=not started
                 ),
                 patch.object(menu.factory_orch_daemon, "ensure"),
-                patch.object(menu.factory_client, "snapshot", return_value=view),
                 patch.object(menu.factory_client, "orch", side_effect=orch),
                 patch("builtins.print") as printed,
             ):
@@ -152,7 +137,7 @@ class OwnerTests(unittest.TestCase):
         ensure.assert_not_called()
         orch.assert_not_called()
 
-    def test_owner_leaves_an_older_coordinator_to_serve_the_workflows(self):
+    def test_opening_a_window_leaves_an_older_coordinator_alone(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
         with (
             patch.object(

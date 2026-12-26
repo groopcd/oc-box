@@ -430,9 +430,9 @@ class FakeOrchestratorTests(FakeCase):
                         self.call("orch_diff", run_id=run_id, offset=0)
                     for check in fake._find(run_id).outputs:
                         self.read_pages("orch_output", run_id=run_id, check=check)
-                legacy = factory_client.snapshot(WORKSPACE, state_root=self.root)
-                self.assertIn(protocol.CAPABILITY, legacy["capabilities"])
-                self.assertEqual(legacy["generation"], fake.generation)
+                basic = factory_client.snapshot(WORKSPACE, state_root=self.root)
+                self.assertIn(protocol.CAPABILITY, basic["capabilities"])
+                self.assertEqual(basic["generation"], fake.generation)
                 fake.close()
 
     def test_the_mockup_has_five_runs_two_questions_and_three_notes(self):
@@ -678,9 +678,17 @@ class FakeOrchestratorTests(FakeCase):
             def _dispatch(self, action, payload, generation):
                 if action != "snapshot":
                     raise factory_client.FactoryError("invalid")
-                view = self._legacy_snapshot()
-                view["capabilities"].remove(protocol.CAPABILITY)
-                return view
+                # From before the orchestrator, with a run list that needs the
+                # larger reply limit of a snapshot.
+                return {
+                    "workspace_id": self.workspace_id,
+                    "generation": self.generation,
+                    "ready": True,
+                    "paused": False,
+                    "capabilities": ["start_review"],
+                    "workflows": [{"id": "diff-review"}],
+                    "runs": [{"label": "x" * 70_000}],
+                }
 
         self.serve("plan", Older)
         self.refused("orch-unsupported", "orch_snapshot")

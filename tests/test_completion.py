@@ -72,55 +72,22 @@ fi
         return result.stdout.decode().rstrip("\0").split("\0") if result.stdout else []
 
     def test_factory_completion_scopes_options_to_actions(self):
-        self.assertIn("start-review", self.complete("factory", "st"))
-        self.assertEqual(self.complete("factory", "pro"), ["propose-edit"])
-        self.assertEqual(self.complete("factory", "ins"), ["inspect-edit"])
-        self.assertEqual(self.complete("factory", "test"), ["test-edit"])
+        self.assertIn("goal", self.complete("factory", ""))
         self.assertEqual(
-            set(self.complete("factory", "app")),
-            {"approve-edit", "approve-plan", "apply"},
+            set(self.complete("factory", "st")), {"status", "stop-agent", "stop-run"}
+        )
+        self.assertEqual(
+            set(self.complete("factory", "app")), {"approve-plan", "apply"}
         )
         self.assertEqual(self.complete("factory", "goal", "--approval", "s"), ["start"])
+        self.assertEqual(self.complete("factory", "goal", "--base", ""), [])
+        self.assertEqual(self.complete("factory", "goal", "--reviewer", ""), [])
         self.assertEqual(
             self.complete("factory", "answer", "F-" + "0" * 16, "q1", "d"), ["deny"]
         )
         self.assertIn("--head", self.complete("factory", "apply", "--"))
         self.assertEqual(self.complete("factory", "status", "--j"), ["--json"])
-        self.assertEqual(self.complete("factory", "models", "--j"), ["--json"])
-        self.assertEqual(self.complete("factory", "bridge", "--s"), ["--session"])
-        self.assertEqual(self.complete("factory", "start-review", "--base", ""), [])
-        self.assertNotIn("--session", self.complete("factory", "configure", "--"))
-        self.assertEqual(
-            set(self.complete("factory", "propose-edit", "--")),
-            {
-                "--help",
-                "--workspace",
-                "--project",
-                "--base",
-                "--path",
-                "--model",
-                "--coder",
-                "--reviewer",
-            },
-        )
-        self.assertEqual(
-            set(self.complete("factory", "inspect-edit", "--")),
-            {"--help", "--workspace", "--project"},
-        )
-        self.assertEqual(
-            set(self.complete("factory", "test-edit", "F-" + "0" * 16, "--")),
-            {"--help", "--workspace", "--project", "--digest", "--image"},
-        )
-        self.assertEqual(self.complete("factory", "test-edit", "--image", ""), [])
-        self.assertEqual(self.complete("factory", "test-edit", "--image=sha256:"), [])
-        self.assertIn(
-            "--independent-reviewer", self.complete("factory", "implement", "--")
-        )
-        self.assertEqual(
-            set(self.complete("factory", "approve-edit", "--")),
-            {"--help", "--workspace", "--project", "--digest"},
-        )
-        self.assertEqual(self.complete("factory", "approve-edit", "--digest", ""), [])
+        self.assertEqual(self.complete("factory", "agent-models", "--j"), ["--json"])
 
     def test_commands_options_and_enums_track_all_cli_parsers(self):
         commands = next(

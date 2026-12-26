@@ -16,9 +16,6 @@ else:
     from terminal_ui import HostRequests
 
 
-_UNFINISHED = frozenset(("queued", "running", "awaiting_approval"))
-
-
 class OwnerMenu:
     """What a window that offers /factory keeps on the host: the coordinator it
     comes to need and the confirmation an apply is asked through.
@@ -51,7 +48,7 @@ class OwnerMenu:
         """Start a coordinator when none answers; this window then releases it.
 
         Only an orchestrator action can tell: an earlier window's coordinator
-        refuses the legacy ones while its runs keep it serving.
+        refuses ``snapshot`` while its runs keep it serving.
         """
         with self._starting:
             if self._closed:  # a coordinator started now would not be asked to exit
@@ -165,41 +162,15 @@ class OwnerMenu:
                 "the workspace runs.",
                 flush=True,
             )
-        if not started:
-            return
-        view = factory_client.snapshot(workspace_id, state_root=state_root)
-        if view is None:
-            return
-        unfinished = any(
-            isinstance(row, dict) and row.get("state") in _UNFINISHED
-            for row in view["runs"]
-        )
-        try:
-            factory_client.orch(
-                workspace_id,
-                "orch_shutdown",
-                state_root=state_root,
-                generation=current["generation"],
-            )
-        except factory_client.FactoryError as error:
-            # Refused on purpose: the runs stay for the user.
-            if error.code == "shutdown-active":
-                if unfinished:
-                    print(
-                        "oc-box: Factory stays open for its agent runs. Unfinished "
-                        "reviews and implementations end, and unapproved patches are "
-                        "discarded, when it exits.",
-                        flush=True,
-                    )
-                return
-            if error.code != "shutdown-ready":
-                return
-        if unfinished:
-            print(
-                "oc-box: Stopping Factory. Unfinished runs are interrupted and "
-                "unapproved patches are discarded.",
-                flush=True,
-            )
+        if started:
+            # Refused while a run is unfinished: the runs stay for the user.
+            with contextlib.suppress(factory_client.FactoryError):
+                factory_client.orch(
+                    workspace_id,
+                    "orch_shutdown",
+                    state_root=state_root,
+                    generation=current["generation"],
+                )
 
 
 def _host_io(terminal, ended, deadline):

@@ -324,13 +324,8 @@ class CliHelpTests(unittest.TestCase):
             ("show", "--json"),
             ("answer", "--reply"),
             ("recover", ""),
-            ("configure", "--coder --reviewer"),
-            ("start-review", "--base --head --coder --reviewer"),
-            ("propose-edit", "--base --path --coder --reviewer"),
-            ("inspect-edit", ""),
-            ("test-edit", "--digest --image"),
-            ("approve-edit", "--digest"),
-            ("bridge", "--session --base --head"),
+            ("apply", "--head --ack-flags --ack-findings"),
+            ("diff", ""),
         ):
             with self.subTest(action=action):
                 output = self.help(

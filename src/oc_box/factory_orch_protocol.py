@@ -22,7 +22,7 @@ else:
 
 
 # ---- transport ----------------------------------------------------------------
-CAPABILITY = "orchestrate"  # in the legacy snapshot's capabilities
+CAPABILITY = "orchestrate"  # in the snapshot's capabilities
 REQUEST_LIMIT = 16384
 REPLY_LIMIT = 64 * 1024
 LARGE_REPLY_LIMIT = 256 * 1024

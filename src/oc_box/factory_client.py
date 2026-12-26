@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import socket
 import struct
 import time
@@ -11,58 +10,31 @@ from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
-    from . import factory_edit, factory_orch_protocol, workspace_service
+    from . import factory_orch_protocol, workspace_service
 else:
-    import factory_edit
     import factory_orch_protocol
     import workspace_service
 
 WORKSPACE_ID = factory_orch_protocol.WORKSPACE_ID
 GENERATION = factory_orch_protocol.GENERATION
-REVIEW_REQUEST_KEY = factory_orch_protocol.REQUEST_KEY
-REVIEW_WORKFLOW = "diff-review"
-REVIEW_WORKFLOW_VERSION = 1
-IMPLEMENTATION_WORKFLOW = "python-implementation"
-IMPLEMENTATION_WORKFLOW_VERSION = 1
 RUN_ID = factory_orch_protocol.RUN_ID
 MODEL = factory_orch_protocol.MODEL
-TEST_IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 REQUEST_LIMIT = 4096
 REPLY_LIMIT = 64 * 1024
 STATUS_REPLY_LIMIT = 96 * 1024
 VERSION = 1
-_STATUS_ACTIONS = {
-    "snapshot",
-    "configure_review",
-    "pause_queue",
-    "resume_queue",
-    "cancel_run",
-    "reconcile_run",
-}
 
 ERRORS = {
     "unavailable": "Factory is not available for this workspace.",
     "invalid": "Invalid Factory request.",
-    "invalid-edit": "Choose a full commit ID, a relative Python file path, and a bounded edit goal.",
     "unverified": "Factory could not verify the request outcome. Check the run list before retrying.",
     "request-conflict": "This Factory start request key already belongs to different inputs.",
     "receipt-expired": "This Factory start receipt is no longer available. Check the run list before starting another run.",
     "receipt-capacity": "This Factory coordinator has reached its start receipt limit. Check the run list before starting another run.",
-    "busy": "The Factory queue is full.",
     "already-serving": "A Factory coordinator already serves this workspace. See 'oc-box factory status'.",
     "owner-gone": "A Factory coordinator still serves this workspace, but the window that started it is closed or not answering, so this is unavailable. See 'oc-box factory status'.",
     "not-found": "No matching Factory run was found in this workspace.",
-    "models-required": "Choose a provider/model for each Factory role first.",
-    "implementation-models-required": "Choose a provider/model for implementation and each review role.",
-    "models-changed": "The displayed Factory review models changed. Review the current models before queuing again.",
-    "not-cancellable": "This Factory run is no longer cancellable.",
-    "not-reconcilable": "This Factory run does not have a pending outcome to verify.",
-    "findings-unavailable": "Factory could not read verified findings for this review step.",
     "models-unavailable": "Factory could not read the active workspace's enabled chat models.",
-    "patch-unavailable": "The patch is not available in this Factory coordinator. Check the native sessions for the original results.",
-    "not-approvable": "Approval requires a successful independent review and a verified isolated test pass for this patch.",
-    "not-testable": "This proposal is not available for testing. Inspect a reviewed proposal and use its exact digest.",
-    "not-retirable": "Only proposals with an uncertain outcome can be retired.",
     "digest-mismatch": "The patch digest does not match the candidate. Inspect the proposal before approving it.",
     "storage": "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
     "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
@@ -162,11 +134,10 @@ def encode_record(value, limit, *, ensure_ascii=True):
 
 
 def reply_limit(action):
-    if isinstance(action, str):
-        if action in _STATUS_ACTIONS:
-            return STATUS_REPLY_LIMIT
-        if action in factory_orch_protocol.LARGE_ACTIONS:
-            return factory_orch_protocol.LARGE_REPLY_LIMIT
+    if action == "snapshot":  # an older coordinator's lists its runs
+        return STATUS_REPLY_LIMIT
+    if isinstance(action, str) and action in factory_orch_protocol.LARGE_ACTIONS:
+        return factory_orch_protocol.LARGE_REPLY_LIMIT
     return REPLY_LIMIT
 
 
@@ -302,212 +273,8 @@ def why_unavailable(workspace_id, *, state_root=None):
     return FactoryError("unavailable")
 
 
-def read_models(box, path, data, *, expected_generation):
-    """Read the opted-in live workspace catalog without changing configured models."""
-    if __package__:
-        from . import factory_native as native
-    else:
-        import factory_native as native
-
-    if not isinstance(expected_generation, str) or not GENERATION.fullmatch(
-        expected_generation
-    ):
-        raise FactoryError("invalid")
-    workspace_id = data["id"]
-    state_root = box.state_root()
-
-    def current():
-        view = snapshot(workspace_id, state_root=state_root)
-        return (
-            view is not None
-            and view["generation"] == expected_generation
-            and "model_catalog" in view["capabilities"]
-        )
-
-    if not current():
-        raise FactoryError("unavailable")
-    try:
-        with native.NativeReview(box, path, data) as review:
-            models = review.models()
-            if not current():
-                raise FactoryError("unavailable")
-    except native.NativeError:
-        raise FactoryError("models-unavailable") from None
-    return {
-        "workspace_id": workspace_id,
-        "generation": expected_generation,
-        "models": models,
-    }
-
-
 def new_review_request_key(generation):
     """Make a key for one user-approved start against the displayed generation."""
     if not isinstance(generation, str) or not GENERATION.fullmatch(generation):
         raise FactoryError("invalid")
     return generation + "." + uuid.uuid4().hex
-
-
-def start_review_workflow(
-    workspace_id,
-    *,
-    base,
-    head,
-    coder,
-    reviewer,
-    source,
-    request_key,
-    expected_generation,
-    state_root=None,
-):
-    """Admit once; repeat the exact key and inputs to resolve a lost reply.
-
-    The envelope generation must always be current. A key from an earlier
-    generation can only look up a retained receipt, never admit work. A
-    receipt expires after 24 hours or when its run is evicted.
-    """
-    return _start_workflow(
-        workspace_id,
-        {
-            "workflow": REVIEW_WORKFLOW,
-            "workflow_version": REVIEW_WORKFLOW_VERSION,
-            "base": base,
-            "head": head,
-            "coder": coder,
-            "reviewer": reviewer,
-            "source": source,
-        },
-        request_key,
-        expected_generation,
-        state_root,
-    )
-
-
-def start_implementation_workflow(
-    workspace_id,
-    *,
-    base,
-    path,
-    goal,
-    image,
-    implementer,
-    reviewer,
-    independent_reviewer,
-    source,
-    request_key,
-    expected_generation,
-    state_root=None,
-):
-    """Admit one implementation run with a user-selected trusted local image.
-
-    Use a fresh request key for a new goal. Retrying a key resolves the original
-    admission and cannot replace its goal, which is not stored in the receipt.
-    """
-    return _start_workflow(
-        workspace_id,
-        {
-            "workflow": IMPLEMENTATION_WORKFLOW,
-            "workflow_version": IMPLEMENTATION_WORKFLOW_VERSION,
-            "base": base,
-            "path": path,
-            "goal": goal,
-            "image": image,
-            "implementer": implementer,
-            "reviewer": reviewer,
-            "independent_reviewer": independent_reviewer,
-            "source": source,
-        },
-        request_key,
-        expected_generation,
-        state_root,
-    )
-
-
-def _start_workflow(workspace_id, inputs, request_key, expected_generation, state_root):
-    if (
-        not isinstance(request_key, str)
-        or not REVIEW_REQUEST_KEY.fullmatch(request_key)
-        or not isinstance(expected_generation, str)
-        or not GENERATION.fullmatch(expected_generation)
-    ):
-        raise FactoryError("invalid")
-    result = call(
-        workspace_id,
-        "start_workflow",
-        {**inputs, "request_key": request_key},
-        state_root=state_root,
-        expected_generation=expected_generation,
-    )
-    if (
-        result.keys() != {"run_id"}
-        or not isinstance(result["run_id"], str)
-        or not RUN_ID.fullmatch(result["run_id"])
-    ):
-        raise FactoryError("unverified")
-    return result
-
-
-def _readable_review(text):
-    """Show an implementation review as its decision and notes, not its JSON."""
-    review = factory_edit._reply_object(text)
-    if (
-        review is None
-        or not {"digest", "decision"} <= review.keys()
-        or not review.keys() <= {"digest", "decision", "notes"}
-        or review["decision"] not in ("approve", "changes-requested")
-        or type(review["digest"]) is not str
-        or not re.fullmatch(r"[0-9a-f]{64}", review["digest"])
-        or type(review.get("notes", "")) is not str
-    ):
-        return text
-    notes = review.get("notes", "").strip()
-    return (
-        f"Decision: {review['decision']}\nReviewed digest: {review['digest']}"
-        + (f"\n\n{notes}" if notes else "")
-    )
-
-
-def read_findings(box, path, data, run_id, role, *, expected_generation):
-    """Resolve one completed step and read its native turn without holding the queue."""
-    if __package__:
-        from . import factory_native as native
-    else:
-        import factory_native as native
-
-    if not isinstance(expected_generation, str) or not GENERATION.fullmatch(
-        expected_generation
-    ):
-        raise FactoryError("invalid")
-    workspace_id = data["id"]
-    payload = {"run_id": run_id, "role": role}
-    options = {
-        "state_root": box.state_root(),
-        "expected_generation": expected_generation,
-    }
-    target = call(workspace_id, "finding_target", payload, **options)
-    if (
-        target.keys() != {"run_id", "role", "session_id", "message_id", "model"}
-        or target["run_id"] != run_id
-        or target["role"] != role
-        or not native._fits(native._SESSION, target["session_id"])
-        or not native._fits(native._MESSAGE, target["message_id"])
-        or not native._fits(MODEL, target["model"])
-    ):
-        raise FactoryError("findings-unavailable")
-    try:
-        with native.NativeReview(box, path, data) as review:
-            text, truncated = review.findings(
-                target["session_id"], target["message_id"], target["model"]
-            )
-            # The row could have been retired, evicted, or replaced while we
-            # read it. Only release the result for the same owner and target.
-            if call(workspace_id, "finding_target", payload, **options) != target:
-                raise FactoryError("findings-unavailable")
-    except native.NativeError:
-        raise FactoryError("findings-unavailable") from None
-    return {
-        **payload,
-        "session_id": target["session_id"],
-        "model": target["model"],
-        "text": text,
-        "truncated": truncated,
-    }

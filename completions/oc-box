@@ -64,17 +64,8 @@ _oc_box()
                 --project|--workspace|--distro|--opencode-version|--auto-update|--import-session|--model|--credential-mode|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--auto-pids-max|--auto-cpus-max|--auto-memory-max|--auto-swap-max|--device|--podman-arg|--output|--recipient|--identity|--opencode-auth-export|--min-passphrase-length|--feature|--port|--session|--ssh-host|--remote-oc-box|--text|--level|--limit|--log-dir|--origin|--cert|--key|--account-cert|--account-key|--workspace-cert|--workspace-key|--account-port|--workspace-port)
                     skip=1; continue ;;
                 --broker) broker=1; continue ;;
-                --base|--head|--coder|--reviewer|--digest)
+                --base|--head|--planner|--builder|--reviewer|--approval|--permissions|--agents)
                     [[ $command == factory ]] && skip=1
-                    continue ;;
-                --image)
-                    [[ $command == factory && $action == test-edit ]] && skip=1
-                    continue ;;
-                --planner|--builder|--approval|--permissions|--agents)
-                    [[ $command == factory ]] && skip=1
-                    continue ;;
-                --path)
-                    [[ $command == factory && $action == propose-edit ]] && skip=1
                     continue ;;
                 --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--host-file-open-podman-args|--host-file-open-strict|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--factory|--startup-logo)
                     [[ $command == preferences ]] && skip=1
@@ -142,9 +133,7 @@ _oc_box()
             --credential-mode) _oc_box_words 'none env selected vault'; return 0 ;;
             --workspace|--opencode-version|--import-session|--model|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--device|--podman-arg|--recipient|--min-passphrase-length|--port|--session|--ssh-host|--remote-oc-box|--text|--limit)
                 return 0 ;;
-            --base|--head|--coder|--reviewer|--independent-reviewer|--implementer|--digest)
-                [[ $command == factory ]] && return 0 ;;
-            --planner|--builder)
+            --base|--head|--planner|--builder|--reviewer)
                 [[ $command == factory ]] && return 0 ;;
             --approval)
                 if [[ $command == factory ]]; then
@@ -158,14 +147,6 @@ _oc_box()
                 if [[ $command == factory ]]; then
                     _oc_box_words '1 2 3 4'; return 0
                 fi ;;
-            --role)
-                if [[ $command == factory && $action == findings ]]; then
-                    _oc_box_words 'coder reviewer independent_reviewer'; return 0
-                fi ;;
-            --image)
-                [[ $command == factory && ( $action == test-edit || $action == implement ) ]] && return 0 ;;
-            --path)
-                [[ $command == factory && ( $action == propose-edit || $action == implement ) ]] && return 0 ;;
         esac
     fi
 
@@ -186,8 +167,8 @@ _oc_box()
         factory)
             options=$help
             case $action in
-                '') options+=' serve status models configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge goal agent-models runs show approve-plan answer message stop-run stop-agent pause-run resume-run diff output transcript apply recover discard delete-run clear-finished shutdown' ;;
-                status|models|agent-models|runs|show) options+=" $selectors --json" ;;
+                '') options+=' serve status goal agent-models runs show approve-plan answer message stop-run stop-agent pause-run resume-run diff output transcript apply recover discard delete-run clear-finished shutdown' ;;
+                status|agent-models|runs|show) options+=" $selectors --json" ;;
                 serve) options+=" $selectors --detached" ;;
                 goal) options+=" $selectors --base --model --planner --builder --reviewer --approval --permissions --agents" ;;
                 answer)
@@ -195,14 +176,6 @@ _oc_box()
                     (( positional == 2 )) && options+=' once run deny' ;;
                 apply) options+=" $selectors --head --ack-flags --ack-findings" ;;
                 delete-run|clear-finished) options+=" $selectors --confirm" ;;
-                configure) options+=" $selectors --model --coder --reviewer" ;;
-                start-review) options+=" $selectors --base --head --model --coder --reviewer" ;;
-                findings) options+=" $selectors --role" ;;
-                implement) options+=" $selectors --base --path --image --model --implementer --reviewer --independent-reviewer" ;;
-                propose-edit) options+=" $selectors --base --path --model --coder --reviewer" ;;
-                test-edit) options+=" $selectors --digest --image" ;;
-                approve-edit) options+=" $selectors --digest" ;;
-                bridge) options+=" $selectors --session --base --head" ;;
                 *) options+=" $selectors" ;;
             esac ;;
         status) options="$help $selectors --json --table" ;;

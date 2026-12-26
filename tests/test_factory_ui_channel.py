@@ -765,7 +765,7 @@ class RemovalTests(coordinator_tests.OrchestratorCase):
             ready=lambda: True,
             start=Mock(),
         )
-        request = line(action, payload, generation or self.book.generation)
+        request = line(action, payload, generation or self.orchestrator.generation)
         return json.loads(gateway.answer(request))
 
     def test_only_finished_runs_can_be_removed_from_the_channel(self):
@@ -874,7 +874,6 @@ class MenuCloseTests(unittest.TestCase):
             patch.object(factory_orch_daemon, "running", return_value=False),
             patch.object(factory_orch_daemon, "ensure", side_effect=ensure) as ensured,
             patch.object(factory_client, "orch", orch),
-            patch.object(factory_client, "snapshot", return_value={"runs": []}),
         ):
             start = threading.Thread(target=menu._ensure)
             start.start()

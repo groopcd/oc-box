@@ -17,7 +17,6 @@ import copy
 import os
 import socket
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -323,7 +322,7 @@ class FakeOrchestrator:
         if (write and generation is None) or generation not in (None, self.generation):
             raise FactoryError("unavailable")
         if action == "snapshot" and not payload:
-            return self._legacy_snapshot()
+            return factory_service._snapshot(self)
         if not protocol.valid_request(action, payload):
             raise FactoryError("invalid")
         if write:
@@ -334,19 +333,6 @@ class FakeOrchestrator:
         data = getattr(self, "_" + action)(**payload)
         # "unverified": the write happened, but the reply never arrives.
         return None if failure else data
-
-    def _legacy_snapshot(self):
-        with tempfile.TemporaryDirectory() as root:
-            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                view = factory_service._RunBook(directory, self.workspace_id).request(
-                    "snapshot", {}
-                )
-            finally:
-                os.close(directory)
-        view["generation"] = self.generation
-        view["capabilities"] = [*view["capabilities"], protocol.CAPABILITY]
-        return view
 
     # ---- test controls ----------------------------------------------------------
     @property

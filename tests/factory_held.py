@@ -10,9 +10,10 @@ import json
 import os
 import threading
 import time
+import uuid
 from types import SimpleNamespace
 
-from oc_box import factory_client, factory_native, factory_orch, factory_orch_host
+from oc_box import factory_client, factory_orch, factory_orch_host
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
 
@@ -71,25 +72,19 @@ def holding(box, registration, data):
         )
         with os.fdopen(descriptor, "w") as stream:
             json.dump(_saved(), stream)
-        book = factory_service._RunBook(directory, data["id"])
         host = factory_orch_host.WorkspaceHost(box, registration, data)
         host.identity = lambda: held.identity
         orchestrator = factory_orch.Orchestrator(
-            host, directory, data["id"], book.generation, interval=0.02
+            host, directory, data["id"], uuid.uuid4().hex, interval=0.02
         )
         endpoint = factory_client.address(
             data["id"], state_root=box.state_root(), create=True
         )
-        stop, ready = threading.Event(), threading.Event()
+        ready = threading.Event()
         held.serving = threading.Thread(
             target=factory_service._listen,
-            args=(endpoint, book, None, factory_native.NativeError, lambda: False),
-            kwargs={
-                "stop": stop,
-                "ready": ready,
-                "orchestrator": orchestrator,
-                "detached": True,
-            },
+            args=(endpoint, orchestrator, lambda: False),
+            kwargs={"ready": ready, "detached": True},
             daemon=True,
         )
         held.serving.start()

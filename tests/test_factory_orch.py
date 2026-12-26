@@ -15,11 +15,12 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oc_box import activity_log, factory_cli, factory_client, factory_native
+from oc_box import activity_log, factory_cli, factory_client
 from oc_box import factory_orch
 from oc_box import factory_orch_daemon, factory_orch_host
 from oc_box import factory_orch_protocol as protocol
@@ -328,29 +329,17 @@ class OrchestratorCase(unittest.TestCase):
     def start_coordinator(self):
         context = factory_service._state_directory(self.registration, WORKSPACE)
         directory = context.__enter__()
-        self.book = factory_service._RunBook(directory, WORKSPACE)
         self.orchestrator = factory_orch.Orchestrator(
-            self.host, directory, WORKSPACE, self.book.generation, interval=0.05
+            self.host, directory, WORKSPACE, uuid.uuid4().hex, interval=0.05
         )
         endpoint = factory_client.address(
             WORKSPACE, state_root=self.root / "state", create=True
         )
-        stop, ready = threading.Event(), threading.Event()
+        ready = threading.Event()
         thread = threading.Thread(
             target=factory_service._listen,
-            args=(
-                endpoint,
-                self.book,
-                None,
-                factory_native.NativeError,
-                lambda: self.window,
-            ),
-            kwargs={
-                "stop": stop,
-                "ready": ready,
-                "orchestrator": self.orchestrator,
-                "detached": True,
-            },
+            args=(endpoint, self.orchestrator, lambda: self.window),
+            kwargs={"ready": ready, "detached": True},
             daemon=True,
         )
         thread.start()
@@ -369,7 +358,7 @@ class OrchestratorCase(unittest.TestCase):
         self.addCleanup(shut_down)
 
     def call(self, action, **payload):
-        generation = self.book.generation if action in protocol.WRITE_ACTIONS else None
+        generation = self.orchestrator.generation if action in protocol.WRITE_ACTIONS else None
         return factory_client.orch(
             WORKSPACE,
             action,
@@ -407,7 +396,7 @@ class OrchestratorCase(unittest.TestCase):
 
     def start_arguments(self, **changes):
         payload = {
-            "request_key": factory_client.new_review_request_key(self.book.generation),
+            "request_key": factory_client.new_review_request_key(self.orchestrator.generation),
             "base": "HEAD",
             "goal": "Add the thing.\nSECRET-GOAL-WORDS",
             "approval": "start",
@@ -1120,7 +1109,7 @@ class RunTests(OrchestratorCase):
 
     def test_start_is_idempotent_limited_and_checked(self):
         self.engines.hold.add("planner")
-        key = factory_client.new_review_request_key(self.book.generation)
+        key = factory_client.new_review_request_key(self.orchestrator.generation)
         run_id = self.start(request_key=key)
         self.assertEqual(self.start(request_key=key), run_id)
         self.refused(
@@ -1952,7 +1941,7 @@ class ServiceTests(OrchestratorCase):
         popen.assert_not_called()
         self.assertFalse(factory_orch_daemon.running("4" * 32, state_root=state_root))
 
-    def test_legacy_actions_keep_their_limit_and_report_the_capability(self):
+    def test_other_requests_keep_their_limit_and_snapshot_reports_the_capability(self):
         view = factory_client.snapshot(WORKSPACE, state_root=self.root / "state")
         self.assertIn(protocol.CAPABILITY, view["capabilities"])
         endpoint = factory_client.address(WORKSPACE, state_root=self.root / "state")
@@ -2718,7 +2707,7 @@ class ReopenTests(StoredResultsCase):
         self.assertEqual(rows[1]["summary"], "Changes saved; not opened yet")
         snapshot = {
             "workspace_id": WORKSPACE,
-            "generation": self.book.generation,
+            "generation": self.orchestrator.generation,
             "revision": 1,
             "available": False,
             "unavailable": None,

@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -39,7 +40,6 @@ from oc_box import (  # noqa: E402
     factory_cli,
     factory_client,
     factory_engine_stages,
-    factory_native,
     factory_orch,
     factory_orch_daemon,
     factory_orch_host,
@@ -328,21 +328,17 @@ def serve(config):
     path, _ = box.find_workspace()
     Path(config["pid_file"]).write_text(str(os.getpid()))
     with factory_service._state_directory(path, WORKSPACE) as directory:
-        book = factory_service._RunBook(directory, WORKSPACE)
         address = factory_client.address(
             WORKSPACE, state_root=box.state_root(), create=True
         )
         orchestrator = factory_orch.Orchestrator(
-            Host(config), directory, WORKSPACE, book.generation
+            Host(config), directory, WORKSPACE, uuid.uuid4().hex
         )
         orchestrator.ask_websites = True  # this smoke answers a website question
         factory_service._listen(
             address,
-            book,
-            None,
-            factory_native.NativeError,
+            orchestrator,
             lambda: not os.path.exists(config.get("window_closed", "")),
-            orchestrator=orchestrator,
             detached=True,
         )
     return 0

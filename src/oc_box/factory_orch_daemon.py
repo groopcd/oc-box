@@ -45,8 +45,8 @@ def command(workspace_id):
 def running(workspace_id, *, state_root=None):
     """Whether the workspace's coordinator answers, whichever window started it.
 
-    The legacy ``snapshot`` also requires the window that started it to still
-    be open, so only an orchestrator action can tell.
+    ``snapshot`` also requires the window that started it to still be open, so
+    only an orchestrator action can tell.
     """
     try:
         factory_client.orch(workspace_id, "orch_snapshot", state_root=state_root)
