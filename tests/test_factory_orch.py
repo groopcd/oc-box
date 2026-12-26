@@ -521,7 +521,7 @@ class SubagentRuleTests(OrchestratorCase):
         run_id = self.start(approval="start", base="HEAD", permissions=permissions)
         self.in_state(run_id, "ready")
         return {
-            agent: self.engines.called("open", agent)[0]["rules"]
+            agent: self.engines.called("open", agent)[-1]["rules"]
             for agent in ("planner", "t1")
         }
 
@@ -604,6 +604,50 @@ class SubagentRuleTests(OrchestratorCase):
         self.assertEqual(self.effect(builder, "shell", "ls"), "allow")
         self.assertEqual(self.effect(builder, "shell", "rm -r x"), "deny")
         self.assertEqual(self.effect(builder, "browser"), "deny")
+
+    # What OpenCode or git loads, inside the checkout and in the rest of the box.
+    CONFIGURATION = (
+        "opencode.json",
+        "sub/opencode.jsonc",
+        ".opencode/plugins/a.js",
+        "sub/.claude/settings.json",
+        ".agents/skills/x/SKILL.md",
+        ".git/config",
+        "sub/.git",
+        "/h/run/t1/box/opencode.json",
+        "/h/run/t1/box/config/opencode/opencode.json",
+        "/h/run/t1/box/home/.gitconfig",
+    )
+    ORDINARY = ("src/a.py", "package.json", ".gitignore", ".github/x.yml", "/tmp/x")
+
+    def test_ask_confirms_edits_that_change_what_runs(self):
+        for builder in (self.rules("ask")["t1"], factory_orch.session_rules("ask")):
+            for path in self.CONFIGURATION:
+                self.assertEqual(self.effect(builder, "edit", path), "ask", path)
+            for path in self.ORDINARY:
+                self.assertEqual(self.effect(builder, "edit", path), "allow", path)
+            # A session elsewhere would name its edits relative to that folder.
+            for action in ("opencode_session_create", "opencode_session_move"):
+                self.assertEqual(self.effect(builder, action), "deny", action)
+        planner = self.rules("ask")["planner"]
+        for path in (*self.CONFIGURATION, *self.ORDINARY):
+            self.assertEqual(self.effect(planner, "edit", path), "deny", path)
+        auto = self.rules("auto")["t1"]
+        self.assertEqual(self.effect(auto, "edit", "opencode.json"), "allow")
+
+    def test_confirming_edits_keeps_the_subagents_refusals(self):
+        def rule(resource, effect):
+            return {"action": "edit", "resource": resource, "effect": effect}
+
+        partial = [rule("*", "deny"), rule("docs/*", "allow")]
+        builder = factory_orch.session_rules("ask", partial)
+        self.assertEqual(self.effect(builder, "edit", "opencode.json"), "deny")
+        self.assertEqual(self.effect(builder, "edit", "a.py"), "deny")
+        # A rule for part of the paths is confirmed as a whole.
+        self.assertEqual(self.effect(builder, "edit", "docs/a.md"), "ask")
+        refused = [rule("*", "allow"), rule("*opencode.json", "deny")]
+        builder = factory_orch.session_rules("ask", refused)
+        self.assertEqual(self.effect(builder, "edit", "opencode.json"), "deny")
 
     def test_rules_that_cannot_be_read_leave_the_stricter_ones(self):
         self.engines.override["rules"] = lambda link, args: {
@@ -2093,6 +2137,29 @@ class SafetyTests(OrchestratorCase):
             answer=choice,
             message="",
         )
+
+    def test_a_run_grant_allows_only_the_configuration_files_it_names(self):
+        run_id = self.building()
+        self.ask("per_1", [".opencode/plugins/a.js"], save=["*"], action="edit")
+        first = self.question(run_id)
+        # Not "*", which would allow every later change of what runs.
+        self.assertEqual(first["patterns"], [".opencode/plugins/a.js"])
+        self.answer(run_id, first, "run")
+        self.until(lambda: len(self.engines.called("permission")) == 1)
+        self.ask("per_2", [".opencode/plugins/a.js"], save=["*"], action="edit")
+        self.until(lambda: len(self.engines.called("permission")) == 2)
+        self.ask("per_3", ["opencode.json"], save=["*"], action="edit")
+        second = self.question(run_id, [first["id"]])
+        self.assertEqual(second["resources"], ["opencode.json"])
+        # A grant for other edits does not reach configuration either.
+        self.answer(run_id, second, "deny")
+        self.ask("per_4", ["src/a.py"], save=["*"], action="edit")
+        third = self.question(run_id, [first["id"], second["id"]])
+        self.assertEqual(third["patterns"], ["*"])
+        self.answer(run_id, third, "run")
+        self.until(lambda: len(self.engines.called("permission")) == 4)
+        self.ask("per_5", ["opencode.json"], save=["*"], action="edit")
+        self.question(run_id, [first["id"], second["id"], third["id"]])
 
     def test_nothing_is_allowed_that_cannot_be_shown_in_full(self):
         run_id = self.building()

@@ -117,6 +117,21 @@ _PLANNER_TOOLS = (  # reading and the web
     "webfetch",
     "websearch",
 )
+# What OpenCode or git loads can start programs with the agent's keys, so with
+# ``ask`` the user confirms these edits. Paths in the checkout are relative and
+# others absolute; the last pattern is the rest of the agent's box.
+_CONFIGURATION = (
+    "*opencode.json",
+    "*opencode.jsonc",
+    "*.opencode/*",
+    "*.claude/*",
+    "*.agents/*",
+    "*.git",
+    "*.git/*",
+    "/*/box/*",
+)
+# A session in another folder would name its edits relative to that folder.
+_ELSEWHERE = ("opencode_session_create", "opencode_session_move")
 _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
 _PENDING = 64  # requests kept per run
 _REMOVALS = 2  # engines removing results or old programs at once
@@ -219,11 +234,12 @@ def session_rules(kind, general=None):
     """OpenCode session permission rules; the last match wins.
 
     Builders follow the rules of the workspace's ``general`` subagent, so their
-    own subagents inherit them. With ``ask``, a shell command is confirmed even
-    where those rules allow it. The planner, also as the run's supervisor, only
-    reads and uses the web as far as those rules allow: everything else is
-    denied, so no MCP or plugin tool is allowed whatever they say. Without the
-    rules, stricter ones apply. Reviewers only read.
+    own subagents inherit them. With ``ask``, a shell command and an edit of
+    configuration are confirmed even where those rules allow them. The planner,
+    also as the run's supervisor, only reads and uses the web as far as those
+    rules allow: everything else is denied, so no edit and no MCP or plugin tool
+    is allowed whatever they say. Without the rules, stricter ones apply.
+    Reviewers only read.
     """
 
     def rule(action, effect):
@@ -252,9 +268,13 @@ def session_rules(kind, general=None):
             confirmed = []
             for item in rules:
                 confirmed.append(item)
-                if item["effect"] == "allow" and wildcard("shell", item["action"]):
+                if item["effect"] != "allow":
+                    continue
+                if wildcard("shell", item["action"]):
                     confirmed.append({**item, "action": "shell", "effect": "ask"})
-            rules = confirmed
+                if wildcard("edit", item["action"]):
+                    confirmed += _confirm_edits(item["resource"])
+            rules = confirmed + [rule(action, "deny") for action in _ELSEWHERE]
         rules += [rule("factory_note", "allow"), rule("factory_request", "allow")]
         # Nobody answers free questions, and only the run's model is relayed.
         return rules + [rule(action, "deny") for action in _UNAVAILABLE_TO_AGENTS]
@@ -266,9 +286,22 @@ def session_rules(kind, general=None):
         allowed = ("read", "glob", "grep", "edit", "external_directory")
         allowed += ("factory_note", "factory_request")
         rules = [rule("*", "ask")] + [rule(action, "allow") for action in allowed]
+        rules += _confirm_edits("*")
     else:
         rules = [rule("*", "allow")]
     return rules + [rule(action, "deny") for action in _DENIED]
+
+
+def _confirm_edits(resource):
+    """Rules that ask for the configuration an edit rule for ``resource`` allows.
+    A rule for only part of the paths is confirmed as a whole, so that no refusal
+    before it is undone."""
+    patterns = _CONFIGURATION if resource == "*" else (resource,)
+    return [{"action": "edit", "resource": p, "effect": "ask"} for p in patterns]
+
+
+def _is_configuration(action, resource):
+    return action == "edit" and any(wildcard(resource, p) for p in _CONFIGURATION)
 
 
 def wildcard(value, pattern):
@@ -1610,7 +1643,14 @@ class Orchestrator:
             patterns
             and complete
             and resources
-            and all(any(wildcard(r, p) for p in patterns) for r in resources)
+            and all(
+                any(
+                    # A configuration file only by a grant that names it.
+                    r == p if _is_configuration(action, r) else wildcard(r, p)
+                    for p in patterns
+                )
+                for r in resources
+            )
         )
 
     def _reconcile(self, run, agent, items):
@@ -1634,11 +1674,13 @@ class Orchestrator:
                 continue
             resources = [str(r) for r in item.get("resources") or []]
             action = str(item.get("action", ""))
+            # OpenCode offers "*" for edits; configuration is allowed file by file.
+            named = any(_is_configuration(action, r) for r in resources)
             fields = {
                 "engine_id": engine_id,
                 "action": action,
                 "resources": resources,
-                "save": [str(r) for r in item.get("save") or []],
+                "save": [] if named else [str(r) for r in item.get("save") or []],
                 "complete": item.get("complete") is True,
                 "message": str(item.get("message") or ""),
             }
