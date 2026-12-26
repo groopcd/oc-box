@@ -5388,14 +5388,17 @@ Markdown: opens the UTF-8 snapshot, up to 256 KiB, in the host's
 associated application.  Markdown is not sanitized like HTML; a Markdown
 viewer can render active content or fetch resources.  Use a plain-text
 editor for untrusted drafts.  - Source, data and configuration files
-that Studio shows as text, such as ‘.py’, ‘.sh’, ‘.json’, ‘.yaml’,
-‘Makefile’ or ‘README’: open the same way as a ‘.txt’ copy, which is not
-run.  Where the desktop judges a file's type by its content, as on WSL
-2, a copy that looks like a script or data format is refused
-(‘mime-type-rejected’), from Studio too.  - HTML: opens a safe static
-copy of the article structure and text in the browser.  Scripts, styles,
-links and remote resources do not carry over.  This is not a test of the
-original page's appearance or behavior.
+that Studio shows as text, such as ‘.py’, ‘.json’, ‘.yaml’, ‘Makefile’
+or ‘README’: open the same way as a ‘.txt’ copy, which is not run.  From
+the terminal they open only inside the project folder, because such
+files elsewhere often hold sign-ins.  - A text file that starts with
+‘#!’, as most shell scripts do, or with a byte order mark is refused,
+from Studio too.  Where the desktop judges a file's type by its content,
+as on WSL 2, a copy that looks like a script or data format is also
+refused (‘mime-type-rejected’).  - HTML: opens a safe static copy of the
+article structure and text in the browser.  Scripts, styles, links and
+remote resources do not carry over.  This is not a test of the original
+page's appearance or behavior.
 
 Other formats, special files, filesystem links, unsafe paths, changing
 files and unexpected mounts are refused.  So are names that usually hold
@@ -7883,19 +7886,19 @@ Node: Synopsis930
 Node: Description7161
 Node: Commands13338
 Node: Options250122
-Node: Lifecycle and persistence353670
-Node: Distribution images356324
-Node: Sessions and recovery361983
-Node: Devices and host permissions368953
-Node: Resource reports371310
-Node: Configuration and environment373672
-Node: Files390283
-Node: Exit status401281
-Node: Examples402689
-Node: Troubleshooting404857
-Node: Installation and manuals417528
-Node: Authors and license428319
-Node: See also428926
+Node: Lifecycle and persistence353881
+Node: Distribution images356535
+Node: Sessions and recovery362194
+Node: Devices and host permissions369164
+Node: Resource reports371521
+Node: Configuration and environment373883
+Node: Files390494
+Node: Exit status401492
+Node: Examples402900
+Node: Troubleshooting405068
+Node: Installation and manuals417739
+Node: Authors and license428530
+Node: See also429137
 
 End Tag Table
 

@@ -184,6 +184,8 @@ sys.stdout.buffer.write(path.read_bytes())
     second.write_text("PREVIEW_OTHER_SNAPSHOT\n")
     (project / "code.py").write_text("PREVIEW_CODE_SNAPSHOT = 1\n")
     (project / "with space.txt").write_text("PREVIEW_SPACE_SNAPSHOT\n")
+    roots[1].mkdir(parents=True, exist_ok=True)
+    (roots[1] / "token.yml").write_text("PREVIEW_HOME_CODE_MUST_NOT_SHOW\n")
     if private_mounts:
         (project / "sample.png").write_bytes(png_for_test())
         (project / "article.html").write_text(
@@ -218,6 +220,7 @@ sys.stdout.buffer.write(path.read_bytes())
             "[DOT_LINK](./other.md)",
             "[CODE_LINK](code.py)",
             "[SPACE_LINK](<with space.txt>)",
+            f"[HOMECODE_LINK]({roots[1] / 'token.yml'})",
             "[REFUSED_LINK](binary.txt)",
             "[SLOW_LINK](slow.txt)",
             "[OVERFLOW_LINK](overflow.txt)",
@@ -493,6 +496,11 @@ def run_client(
             expect_transfer(label, "md", b"PREVIEW_OTHER_SNAPSHOT\n")
         for label, name in (("CODE_LINK", "code.py"), ("SPACE_LINK", "with space.txt")):
             expect_transfer(label, "txt", (project / name).read_bytes())
+        # Source and data files outside the project are not offered at all.
+        count, transfers = len(log()), len(candidates)
+        click("HOMECODE_LINK")
+        pump(1.5)
+        assert (len(log()), len(candidates)) == (count, transfers)
         for label, text in (
             ("REFUSED_LINK", "REFUSED-MUST-NOT-SHOW"),
             ("OVERFLOW_LINK", "OVERFLOW-MUST-NOT-SHOW"),

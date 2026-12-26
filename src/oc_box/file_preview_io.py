@@ -446,11 +446,9 @@ def main():
             if png and not path.lower().endswith(b".png"):
                 raise Refused()
             # A guard against a link to a secret, not against this container.
-            name = path.decode("utf-8")
-            root = next((r for r in roots if _within(path, r)), None)
-            if root is not None:
-                name = name[len(root.decode("utf-8")) :]
-            if is_sensitive_path([part for part in name.split("/") if part]):
+            if is_sensitive_path(
+                [part for part in path.decode("utf-8").split("/") if part]
+            ):
                 raise Refused()
             if studio_png:
                 # The only optional mount is the verified private home. The

@@ -1596,7 +1596,7 @@ export function parsePreviewableFileRef(raw, { requirePath = false, link = false
   }
   const base = lowParts.at(-1);
   if (_SENSITIVE_FILE_BASES.has(base) || base.startsWith(".env.") ||
-      base.startsWith("id_rsa.") || base.startsWith("id_ed25519.") || base.startsWith("id_ecdsa.") ||
+      base.startsWith("id_rsa.") || base.startsWith("id_dsa.") || base.startsWith("id_ed25519.") || base.startsWith("id_ecdsa.") ||
       _SENSITIVE_FILE_SUFS.some(s => base.endsWith(s))) {
     return null;
   }

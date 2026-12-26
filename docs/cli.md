@@ -4889,10 +4889,13 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
   viewer can render active content or fetch resources. Use a plain-text
   editor for untrusted drafts.
 - Source, data and configuration files that Studio shows as text, such as
-  `.py`, `.sh`, `.json`, `.yaml`, `Makefile` or `README`: open the same way as a
-  `.txt` copy, which is not run. Where the desktop judges a file's type by its
-  content, as on WSL 2, a copy that looks like a script or data format is
-  refused (`mime-type-rejected`), from Studio too.
+  `.py`, `.json`, `.yaml`, `Makefile` or `README`: open the same way as a `.txt`
+  copy, which is not run. From the terminal they open only inside the project
+  folder, because such files elsewhere often hold sign-ins.
+- A text file that starts with `#!`, as most shell scripts do, or with a byte
+  order mark is refused, from Studio too. Where the desktop judges a file's type
+  by its content, as on WSL 2, a copy that looks like a script or data format is
+  also refused (`mime-type-rejected`).
 - HTML: opens a safe static copy of the article structure and text in the
   browser. Scripts, styles, links and remote resources do not carry over.
   This is not a test of the original page's appearance or behavior.

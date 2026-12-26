@@ -34,7 +34,8 @@ function openKind(path) {
   if (extension === ".png") return "png"
   if (extension === ".md" || extension === ".markdown") return "md"
   if (extension === ".html" || extension === ".htm") return "html"
-  if (TEXT_EXTENSIONS.has(extension) || TEXT_NAMES.has(name)) return "txt"
+  if (extension === ".txt") return "txt"
+  if (TEXT_EXTENSIONS.has(extension) || TEXT_NAMES.has(name)) return "source"
 }
 
 function cleanPath(path) {
@@ -60,7 +61,11 @@ function targetPath(target, directory, mounts) {
   if (!cleanPath(path) || /^\/(?:proc|sys|dev|run)(?:\/|$)/.test(path)) return
   if (Buffer.byteLength(JSON.stringify({ path, ...mounts })) > MAX_FRAME) return
   const kind = openKind(path)
-  return kind ? { path, kind } : undefined
+  if (kind !== "source") return kind ? { path, kind } : undefined
+  // Source and data files often hold sign-ins, so they open from the project
+  // only, which is all Studio reads.
+  const project = mounts.roots?.[0]
+  return project && path.startsWith(`${project}/`) ? { path, kind: "txt" } : undefined
 }
 
 function snapshot(path, kind, mounts, signal) {

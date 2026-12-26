@@ -978,7 +978,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   mount/descriptor boundaries, bound each read and transfer, and
   open only verified private PNG/text/Markdown/static HTML copies. The terminal
   offers the same text types as Studio, as `.txt` copies; keep the two lists
-  equal. `file_preview_io.is_sensitive_path` is the one list of secret-looking
+  equal. Beyond `.txt`, Markdown, HTML and PNG it opens them from the project
+  only: the container home holds sign-in files under ordinary names. `file_preview_io.is_sensitive_path` is the one list of secret-looking
   names for both. It runs inside the container for the terminal, so it guards
   against a link, not against the container. Avoid
   clipboard coupling, active HTML, arbitrary protocol dispatch, and mainline
