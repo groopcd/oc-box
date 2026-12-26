@@ -1907,7 +1907,6 @@ assert.equal(r3.getFetched().length, 0);
             fake_home.mkdir(mode=0o700)
             for name in installation.RUNTIME_FILES:
                 shutil.copy2(src_dir / name, flat_dir / name)
-            self.assertFalse((flat_dir / "web_tls_cli.py").exists())
 
             clean_env = {
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -1936,7 +1935,6 @@ assert.equal(r3.getFetched().length, 0);
                         check=False,
                     )
                     self.assertNotIn("ModuleNotFoundError", proc.stderr)
-                    self.assertNotIn("web_tls_cli", proc.stderr)
                     self.assertNotIn("Traceback", proc.stderr)
                     if flag == "--ssl-remove-ca" and os.getuid() != 0:
                         self.assertEqual(proc.returncode, 0, proc.stderr)

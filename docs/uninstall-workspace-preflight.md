@@ -290,47 +290,8 @@ or a fallback for either reader.
   secrets. This fence does not exist in the engine actor and is not the
   V2 start-transition marker.
 
-### Unserved recovery-fence component
-
-[`uninstall_recovery`](../src/oc_box/uninstall_recovery.py) implements the
-local write-ahead step separately from the actor and CLI. It accepts only a
-non-dry-run full request and a typed, nonempty workspace review. A future
-profile must independently provision one stable private recovery directory
-and pristine journal for the admitted authority, outside **all** removal
-targets. It must retain the expected generation and stamps independently
-of the journal and recheck the directory's named, no-follow binding. It must
-not capture a new baseline from what it happens to find, choose a new slot
-on approval or installation changes, or recreate missing evidence. The
-component does not provision, locate, or reconcile that anchor.
-
-The component locks the verified journal without waiting. Before handing the
-caller an in-process reservation for the next exact resource, it checks the
-still-held authority and complete review and appends and syncs a pending row
-(file, then directory). Pending rows identify the reviewed installation,
-durable store, approval, live store projection, registration generation,
-and exact resource. A home volume binds its creation timestamp and reviewed
-backing; a container binds its full ID and reviewed writable backing. The
-journal stores bounded identifiers and digests, not raw paths, registry
-records, or native replies. It does not infer a durable store generation
-from the live projection.
-
-Only exact native acknowledgement, independent same-scope absence, and
-revalidation allowing only the expected change can append a confirmation.
-A lost reply, failed proof after reservation, or partial append leaves the
-journal spent; even `NOT_DISPATCHED` is not a retry path. A fresh process
-cannot resume from a journal, infer success from later absence, or unlock
-admission by presenting a fresh review. Even a journal with every resource
-confirmed gives no aggregate cleanup or launcher-removal authority. Changed
-filesystem identities after reboot can also cause refusal; no recovery,
-resumption, or automatic re-provisioning is implemented.
-
-The journal lock only serializes users of this component. It does not close
-engine access, attest the caller's digests, protect against deliberate
-same-user tampering or storage rollback, or make volume removal
-identity-conditional. There is no production anchor issuer or reader in
-competing lifecycle paths, and no integration with the existing engine-only
-actor. Offline exercises of process loss and sync failures are not a reboot
-test or external-host acceptance. All production admission gates still apply.
+An unused write-ahead journal prototype (`uninstall_recovery`) has been removed.
+The requirements above still apply to any future implementation.
 
 ### Keep non-uninstall authority out of the plan
 

@@ -78,7 +78,6 @@ _KNOWN_MODULE_WEIGHTS = {
     "test_history_source_lease": 15.0,
     "test_tui_log_feedback": 13.0,
     "test_web_studio_guest_owner": 12.0,
-    "test_web_enrollment_commit": 12.0,
     "test_release_channels": 12.0,
     "test_attachments": 10.0,
     "test_live_history_sync": 10.0,

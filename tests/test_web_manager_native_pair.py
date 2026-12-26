@@ -22,7 +22,6 @@ from urllib.parse import quote_plus
 from oc_box import web_guest_duplex_exec as duplex
 from oc_box import web_manager_access as access
 from oc_box import web_manager_ingress as ingress
-from oc_box import web_manager_join as join
 from oc_box import web_manager_native_events as native_events
 from oc_box import web_manager_native_pair as pair_transport
 from oc_box import web_manager_operations as operations
@@ -2429,7 +2428,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             b"",
         )
 
-    def test_exact_document_proof_and_local_write_do_not_satisfy_manager_join(self):
+    def test_exact_document_proof_and_local_write_are_single_use(self):
         with ExitStack() as stack:
             state, transport, pair, seen = self.postpair(stack)
             original_response = state._response
@@ -2461,25 +2460,6 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             common = (identity.workspace_id, identity.generation, identity.container_id)
             with self.assertRaises(access.ManagerAccessError):
                 access.ManagerScope(*common, pair.native.origin, pair.manager.origin)
-            # A literal-only scope is used solely to reach the independent
-            # type refusal, not to construct a substitute browser grant.
-            legacy = access.ManagerScope(
-                *common, "http://127.0.0.1:8001", "http://127.0.0.2:8002"
-            )
-            verify, approve = Mock(), Mock()
-            with self.assertRaises(access.ManagerAccessError):
-                join.ManagerJoin(
-                    legacy,
-                    join.NativePairing(legacy, document.expires_at),
-                    document,
-                    capabilities=frozenset({access.Capability.STATUS}),
-                    observe_owner=Mock(),
-                    observe_browser=Mock(),
-                    verify_pairing=verify,
-                    confirm_local=approve,
-                )
-            verify.assert_not_called()
-            approve.assert_not_called()
 
     def test_replaced_manager_key_or_old_transcript_spends_but_cannot_prove(self):
         for old_domain in (False, True):
@@ -2613,30 +2593,6 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             self.assertIsNone(state.take_native_observation())
             self.assertIs(state.take_document(), document)
 
-            # An independently authenticated manager browser and original
-            # native frame are still missing. No grant or approval is forged.
-            identity = observation.response.listening._scope
-            scope = access.ManagerScope(
-                identity.workspace_id,
-                identity.generation,
-                identity.container_id,
-                "http://127.0.0.1:8001",
-                "http://127.0.0.2:8002",
-            )
-            verify, approve = Mock(), Mock()
-            with self.assertRaises(access.ManagerAccessError):
-                join.ManagerJoin(
-                    scope,
-                    observation,
-                    document,
-                    capabilities=frozenset({access.Capability.STATUS}),
-                    observe_owner=Mock(),
-                    observe_browser=Mock(),
-                    verify_pairing=verify,
-                    confirm_local=approve,
-                )
-            verify.assert_not_called()
-            approve.assert_not_called()
             self.assertIs(
                 state.coordinator.drain_review().verdict, DrainReview.VERIFIED
             )

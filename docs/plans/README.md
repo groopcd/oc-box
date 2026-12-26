@@ -47,18 +47,10 @@ updates are distinct; read its source and scope qualifications.
 
 - [Browser workspace runtime](web-runtime.md): named sign-in, TLS preparation
   and remaining gates.
-- [Staged named enrollment](web-enrollment-stage.md): host-reviewed account
-  enrollment.
 - [Named owner and stop fence](web-named-stop-fence.md): durable stop intent for
   a named owner.
 - [Named Studio browser controller](web-named-studio-browser.md): selection,
   transcript and Send from the page.
-- [Named recent-session catalog](web-named-studio-catalog.md): bounded session
-  list.
-- [Named chat dispatcher](web-named-studio-chat.md): conversation and Send
-  routes.
-- [Named selection](web-studio-named-selection.md): binding a page selection to
-  the named owner.
 - [Page selection registry](web-studio-selection.md): approved session per page.
 - [Conversation route backend](web-studio-read-route.md): one authenticated read.
 - [Shell composition](web-studio-shell-composition.md): first-party Chat inside
@@ -67,8 +59,6 @@ updates are distinct; read its source and scope qualifications.
   guest.
 - [Stock composer context](studio-manager-stock-composer.md): provider, model
   and agent projections.
-- [Control attach exchange](web-studio-attach-exchange.md): unwired handshake on
-  the control stream.
 
 ## Records of removed or superseded work
 

@@ -13,7 +13,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from oc_box import (
     guarded_discard as discard,
@@ -26,7 +26,6 @@ from oc_box import (
     runtime_slot,
     stale_cleanup,
     uninstall_plan,
-    uninstall_recovery,
     uninstall_review,
     workspace_control,
     workspace_uninstall as review,
@@ -832,7 +831,7 @@ class RuntimeSlotTests(unittest.TestCase):
         self.assertIn("--slot", cmd)
         self.assertIn(digest, cmd)
 
-    def test_uninstall_plan_and_recovery_handle_slot_volume(self):
+    def test_uninstall_plan_handles_slot_volume(self):
         state_root = self.root / "uninstall-state"
         ident = "e" * 32
         ws_dir = state_root / "workspaces" / ident
@@ -930,15 +929,6 @@ class RuntimeSlotTests(unittest.TestCase):
             uninstall_review.UninstallRequest(full=True, dry_run=False), tuple(items)
         )
         self.assertIn("slot-volume:", rendered)
-        _, targets = uninstall_recovery._projection(plan)
-        self.assertEqual(
-            [(t[1].kind, t[1].name) for t in targets],
-            [
-                ("container", "oc-box-" + ident),
-                ("volume", "oc-box-home-" + ident),
-                ("volume", slot_name),
-            ],
-        )
 
     def test_stale_cleanup_blocks_guarded_slot_volume_and_removes_unguarded_slot_volume(
         self,

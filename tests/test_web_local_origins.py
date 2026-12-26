@@ -1,18 +1,13 @@
 """Loopback named-site preflight without a listener, DNS or trust-store changes."""
 
-import contextlib
-import io
-import json
-import os
 import shutil
 import ssl
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
-from oc_box import oc_box, web_tls, web_tls_cli
+from oc_box import web_tls
 from oc_box import web_local_origins as local
 
 OPENSSL = shutil.which("openssl")
@@ -88,50 +83,16 @@ class LocalTLSFileTests(unittest.TestCase):
             )
             key.chmod(0o600)
 
-    def cli(self, *options):
-        with (
-            patch.dict(os.environ, {}, clear=True),
-            patch.object(oc_box, "detect_opencode_release") as native,
-            contextlib.redirect_stdout(io.StringIO()) as output,
-        ):
-            result = web_tls_cli.cli(
-                oc_box,
-                [
-                    "check-local-pair",
-                    "--json",
-                    "--account-cert",
-                    str(self.cert),
-                    "--account-key",
-                    str(self.key),
-                    "--workspace-cert",
-                    str(self.app_cert),
-                    "--workspace-key",
-                    str(self.app_key),
-                    *options,
-                ]
+    def test_refuses_certificate_from_other_site(self):
+        with self.assertRaises(web_tls.WebTLSError) as refused:
+            local.check_tls(
+                local.LocalOrigins(),
+                account_cert=self.cert,
+                account_key=self.key,
+                workspace_cert=self.cert,
+                workspace_key=self.key,
             )
-        native.assert_not_called()
-        self.assertNotIn(self.folder, output.getvalue())
-        return result, json.loads(output.getvalue())
-
-    def test_two_certificate_pairs_pass_without_claiming_browser_trust_or_dns(self):
-        code, result = self.cli("--account-port", "10443", "--workspace-port", "10444")
-        self.assertEqual(code, 0)
-        self.assertEqual(result["account_origin"], "https://accounts.ocbox.test:10443")
-        self.assertEqual(
-            result["workspace_origin"], "https://workspace.ocbox-app.test:10444"
-        )
-        self.assertEqual(result["certificate"], "valid")
-        self.assertEqual(result["browser_trust"], "unverified")
-        self.assertEqual(result["name_resolution"], "unverified")
-        self.assertIs(result["listener_started"], False)
-
-    def test_refuses_certificate_from_other_site_and_port_collision(self):
-        self.app_cert, self.app_key = self.cert, self.key
-        code, result = self.cli()
-        self.assertEqual((code, result["diagnostic"]), (1, "certificate_name"))
-        code, result = self.cli("--workspace-port", "9443")
-        self.assertEqual((code, result["diagnostic"]), (1, "local_profile"))
+        self.assertEqual(refused.exception.code, "certificate_name")
 
     def test_each_context_performs_tls_with_its_own_name(self):
         origins = local.LocalOrigins()

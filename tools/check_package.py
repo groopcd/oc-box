@@ -91,7 +91,6 @@ _WEB_RUNTIME_FILES = (
     "web_manager_stock_composer.py",
     "web_manager_resident_sessions.py",
     "web_manager_tree_preflight.py",
-    "web_manager_join.py",
     "web_manager_data.py",
     "web_manager_document_reads.py",
     "web_manager_operations.py",
@@ -128,7 +127,6 @@ _WEB_RUNTIME_FILES = (
     "web_studio_guest.py",
     "web_studio_attach.py",
     "web_studio_commands.py",
-    "web_studio_attach_exchange.py",
     "web_studio_guest_durable_fence.py",
     "web_studio_compat.py",
     "web_studio_guest_owner.py",
@@ -147,19 +145,12 @@ _WEB_RUNTIME_FILES = (
     "web_named_headers.py",
     "web_named_account_assets.py",
     "web_named_bootstrap.py",
-    "web_named_foreground.py",
     "web_named_handoff.py",
-    "web_named_http.py",
-    "web_named_launch.py",
     "web_named_listeners.py",
     "web_named_owner.py",
     "web_named_protocol.py",
     "web_named_relay.py",
     "web_named_services.py",
-    "web_named_site_lifecycle.py",
-    "web_named_studio_chat.py",
-    "web_named_studio_catalog.py",
-    "web_named_studio_selection.py",
     "web_named_studio_ui.py",
     "web_named_transport.py",
     "web_bootstrap.py",
@@ -168,11 +159,6 @@ _WEB_RUNTIME_FILES = (
     "web_pake_flow.py",
     "web_pake_profile.py",
     "web_pake_worker.py",
-    "web_enrollment.py",
-    "web_enrollment_commit.py",
-    "web_enrollment_ingress.py",
-    "uninstall_recovery.py",
-    "web_registration_worker.py",
 )
 
 
@@ -349,8 +335,6 @@ def check_archives(directory):
         ):
             assert "oc_box/" + name in names, name
         assert "oc_box/setup.py" not in names
-        assert "oc_box/web_tls_cli.py" not in names
-        assert "oc_box/web_tls_setup.py" not in names
         assert not any(name.endswith(".wasm") for name in names), (
             "unapproved web verifier"
         )

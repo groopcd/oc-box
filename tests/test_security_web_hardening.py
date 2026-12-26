@@ -1,9 +1,7 @@
 """Security regression tests for Track C web, TLS, SSH, ingress, and Markdown hardening."""
 
-import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-from dataclasses import replace
 import hmac
 import io
 import json
@@ -28,14 +26,12 @@ from oc_box import (
     web_manager_acceptors as acceptors,
     web_manager_ingress as ingress,
     web_manager_native_pair as pairing,
-    web_manager_owner as owners,
     web_manager_page as page,
     web_manager_possession as possession,
     web_manager_reservations as ports,
     web_manager_stock_composer as composer,
     web_manager_stock_send as stock_send,
     web_manager_terminal_browser as terminal_wire,
-    web_named_launch,
     web_sessions,
     web_ssh,
     web_ssl,
@@ -91,17 +87,6 @@ class SubprocessIsolationTests(unittest.TestCase):
         self.assertEqual(seen_popen["args"][:4], [sys.executable, "-I", "-B", "-c"])
         self.assertEqual(seen_popen["kwargs"].get("cwd"), "/")
 
-        # C-01f: web_named_launch._activate_browser
-        with patch.object(web_named_launch.subprocess, "run") as named_run:
-            web_named_launch._activate_browser(
-                fake_box, "https://workspace.example/auth/oc-box-entry"
-            )
-        named_run.assert_called_once()
-        self.assertEqual(
-            named_run.call_args.args[0][:4], [sys.executable, "-I", "-B", "-c"]
-        )
-        self.assertEqual(named_run.call_args.kwargs.get("cwd"), "/")
-
     def test_browser_openers_pass_the_kde_session_markers(self):
         fake_box = SimpleNamespace(maintenance_host_env=lambda: {"PATH": "/usr/bin"})
         session = {
@@ -125,15 +110,10 @@ class SubprocessIsolationTests(unittest.TestCase):
         with patch.dict(os.environ, session):
             with patch.object(attach.subprocess, "run") as attach_run:
                 attach.open_browser_link("http://manager.localhost/studio", fake_box)
-            with patch.object(web_named_launch.subprocess, "run") as named_run:
-                web_named_launch._activate_browser(
-                    fake_box, "https://workspace.example/auth/oc-box-entry"
-                )
             with patch.object(web_ssh.subprocess, "Popen", side_effect=fake_popen):
                 web_ssh._open_browser_link("http://manager.localhost/studio", fake_box)
                 self.assertTrue(launched.wait(2.0))
         seen["attach"] = attach_run.call_args.kwargs["env"]
-        seen["named"] = named_run.call_args.kwargs["env"]
         for name, env in seen.items():
             with self.subTest(opener=name):
                 self.assertEqual(env.get("KDE_SESSION_VERSION"), "6")
@@ -145,13 +125,8 @@ class SubprocessIsolationTests(unittest.TestCase):
         with patch.object(host_environment, "_windows_bridge", ["/mnt/c/Windows"]):
             with patch.object(attach.subprocess, "run") as attach_run:
                 attach.open_browser_link("http://manager.localhost/studio", fake_box)
-            with patch.object(web_named_launch.subprocess, "run") as named_run:
-                web_named_launch._activate_browser(
-                    fake_box, "https://workspace.example/auth/oc-box-entry"
-                )
             environments = [
                 attach_run.call_args.kwargs["env"],
-                named_run.call_args.kwargs["env"],
                 web_ssh._sanitized_browser_env(fake_box),
                 web_ssh._sanitized_ssh_env(),
             ]

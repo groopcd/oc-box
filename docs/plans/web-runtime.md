@@ -1,5 +1,9 @@
 # Browser workspace runtime rollout
 
+> **Removed:** the unused named sign-in launcher, its enrollment and TLS
+> preparation modules and their smoke tests were deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
 The initial 1.8/1.9 releases served a native-iframe shell (Studio, Dashboard,
 Chat focus and a metadata-only browser manager), selected with
 `--workspace-layout`. That flag has been removed: `oc-box web` now opens the
@@ -24,7 +28,7 @@ required.
 
 The in-process approval gate reserves one live account bootstrap for one
 reviewed workspace registration and uses the same local PAKE identifiers.
-The [staged coordinator](web-enrollment-stage.md) validates the canonical
+The staged coordinator validated the canonical
 upload with OCOR and verifies possession with a separate OCOP exchange
 against the exact tentative setup and record. It issues no sign-in handoff.
 Only the one-time host result carries its live guard into the account
@@ -474,7 +478,7 @@ publication checks. The review pins and synthetic conformance are not approval.
 
 ### Synthetic two-site browser composition
 
-[`smoke_named_pake_browser.py`](../../tests/smoke_named_pake_browser.py) composes
+`smoke_named_pake_browser.py` composed
 the exact bootstrap handlers, `AccountIngress`, `LocalNamedSignIn`, and the
 Python worker with the pinned Rust verifier and real browser WASM. It now serves
 the unserved account bundle above using a synthetic workspace label. The positive

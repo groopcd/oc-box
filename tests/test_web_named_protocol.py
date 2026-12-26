@@ -1,7 +1,6 @@
 """Real local control UDS and lifecycle lock, synthetic container/native I/O."""
 
 import contextlib
-from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -16,31 +15,19 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from test_web_native_pair import native_info
-import test_web_pake_flow as pake_fixtures
-import test_web_local_origins as certificate_fixtures
-import test_web_named_account_assets as artifact_fixtures
 
 from oc_box import (
     oc_box as box,
     opencode_v2_io as worker,
     ui_state,
-    web_account_ingress,
     web_accounts,
-    web_app_ingress,
     web_local_origins,
     web_named_bootstrap,
-    web_named_account_assets,
-    web_named_foreground,
-    web_named_handoff,
     web_named_headers,
-    web_named_http,
     web_named_listeners,
     web_named_owner,
     web_named_protocol as protocol,
     web_named_services,
-    web_named_site_lifecycle,
-    web_named_transport,
-    web_native_pair,
     web_pake_flow,
     web_pake_profile,
     workspace_control,
@@ -191,130 +178,6 @@ class OwnerProtocolTests(unittest.TestCase):
             peer.getsockopt.return_value = 0
         return web_named_listeners.ReservedProfile(origins, tls, account, workspace)
 
-    @contextlib.contextmanager
-    def foreground_inputs(self):
-        certs = certificate_fixtures.LocalTLSFileTests()
-        with contextlib.ExitStack() as cleanup:
-            cleanup.callback(certs.doCleanups)
-            certs.setUp()
-            with socket.socket() as first, socket.socket() as second:
-                for stream in (first, second):
-                    stream.bind(("127.0.0.1", 0))
-                ports = tuple(stream.getsockname()[1] for stream in (first, second))
-            original = web_local_origins.LocalOrigins.__init__
-            cleanup.enter_context(
-                patch.object(
-                    web_local_origins.LocalOrigins,
-                    "__init__",
-                    lambda origins, *args: original(origins, *(args or ports)),
-                )
-            )
-            cleanup.enter_context(
-                patch.object(web_named_listeners, "_host_allowed", return_value=True)
-            )
-            profile = cleanup.enter_context(
-                web_named_listeners.reserve_profile(
-                    account_cert=certs.cert,
-                    account_key=certs.key,
-                    workspace_cert=certs.app_cert,
-                    workspace_key=certs.app_key,
-                )
-            )
-            wasm = self.root / "browser.wasm"
-            verifier = self.root / "verifier"
-            wasm.write_bytes(artifact_fixtures.WASM)
-            verifier.write_bytes(artifact_fixtures.VERIFIER)
-            assets = cleanup.enter_context(
-                web_named_account_assets.prepare_account_assets(
-                    origins=profile.origins,
-                    wasm_file=wasm,
-                    wasm_pin=artifact_fixtures.pin(artifact_fixtures.WASM),
-                    verifier_file=verifier,
-                    verifier_pin=artifact_fixtures.pin(artifact_fixtures.VERIFIER),
-                )
-            )
-            path = self.root / "accounts"
-            phrase = "synthetic named account store passphrase"
-            web_accounts.initialize(path, phrase, setup=b"s" * 128)
-            account = cleanup.enter_context(web_accounts.load_snapshot(path, phrase))
-            client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            client.load_verify_locations(cafile=certs.app_cert)
-            yield profile, account, assets, (path, phrase), client
-
-    @unittest.skipUnless(
-        certificate_fixtures.OPENSSL and find_spec("cryptography"),
-        "requires openssl and optional account-store crypto",
-    )
-    def test_foreground_sites_fence_replaced_account_and_hold_the_actual_attach_on_false_drain(
-        self,
-    ):
-        backend = Mock(sizes=web_pake_flow.MessageSizes(96, 320, 64))
-        backend.close.return_value = True
-        with (
-            self.foreground_inputs() as (profile, account, assets, store, client),
-            self.owner() as owner,
-            patch.object(web_pake_profile, "LocalPakeProfile", return_value=backend),
-        ):
-            arguments = {"profile": profile, "account": account, "assets": assets}
-            expired = web_named_foreground.NamedForeground(owner, **arguments)
-            with self.assertRaises(web_named_foreground.ForegroundError):
-                expired.start(expires_at=time.monotonic() - 1)
-            self.assertTrue(expired.close())
-            self.assertEqual(owner.clients, 0)
-
-            foreground = web_named_foreground.NamedForeground(owner, **arguments)
-            try:
-                entry_url = foreground.start(expires_at=time.monotonic() + 15)
-                site = profile.origins.workspace
-                entry = web_named_bootstrap.WORKSPACE_ENTRY
-                self.assertEqual(entry_url, site.value + entry)
-                self.assertEqual(owner.clients, 1)
-                with (
-                    socket.create_connection(
-                        profile.origins.workspace_bind, timeout=2
-                    ) as raw,
-                    client.wrap_socket(raw, server_hostname=site.hostname) as peer,
-                ):
-                    peer.sendall(
-                        (
-                            f"GET {entry} HTTP/1.1\r\n"
-                            f"Host: {site.value.removeprefix('https://')}\r\n"
-                            "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\n"
-                            "Sec-Fetch-Dest: document\r\n\r\n"
-                        ).encode("ascii")
-                    )
-                    with peer.makefile("rb") as incoming:
-                        response = incoming.read(16 * 1024)
-                self.assertTrue(response.startswith(b"HTTP/1.1 200"))
-                self.assertIn(b"Continue to sign in", response)
-                self.assertNotIn(_SECRET.encode("ascii"), response)
-
-                web_accounts.add_account(
-                    *store,
-                    "updated-synthetic",
-                    workspace_ids=(self.data["id"],),
-                    registration=b"r" * 192,
-                )
-                self.assertTrue(foreground.wait_stopped(timeout=3))
-                self.assertIs(
-                    foreground.stop_reason,
-                    web_named_site_lifecycle.StopReason.OWNER_OR_ACCOUNT,
-                )
-                self.assertFalse(account.current())
-                backend.close.return_value = False
-                self.assertFalse(foreground.close())
-                self.assertEqual(owner.clients, 1)
-                with self.assertRaises(web_named_foreground.ForegroundError):
-                    foreground.start(expires_at=time.monotonic() + 15)
-            finally:
-                backend.close.return_value = True
-                self.assertTrue(foreground.close())
-            with owner.condition:
-                self.assertTrue(
-                    owner.condition.wait_for(lambda: not owner.clients, timeout=1)
-                )
-            self.assertFalse(owner.closing)
-
     def test_prepared_named_services_hold_real_attach_and_invalidate_a_stale_account_scope(
         self,
     ):
@@ -414,135 +277,6 @@ class OwnerProtocolTests(unittest.TestCase):
                         )
             backend.assert_not_called()
             approval.assert_not_called()
-
-    def test_first_party_dispatch_keeps_native_cookie_off_wire_and_refuses_confirm_replay(
-        self,
-    ):
-        profile = self.named_profile()
-        reader = web_named_transport.NamedHTTPSReader.from_reservation(profile)
-        store = web_accounts.AccountStore(
-            b"s" * 128,
-            (
-                web_accounts.Account(
-                    "synthetic-account", (self.data["id"],), b"r" * 192
-                ),
-            ),
-        )
-        backend = pake_fixtures.SyntheticBackend()
-        backend.sizes = pake_fixtures.SIZES
-        backend.close = lambda: True
-        native_cookie = "K" * 10 + "." + "s" * 43
-        with (
-            self.owner() as owner,
-            self.lease(owner) as lease,
-            patch.object(web_pake_profile, "LocalPakeProfile", return_value=backend),
-            patch.object(
-                web_native_pair, "_read_bridge", return_value=("cookie", native_cookie)
-            ) as mint,
-        ):
-            services = web_named_services.prepare_services(
-                box,
-                profile=profile,
-                lease=lease,
-                store=store,
-                account_current=lambda: True,
-                verifier_fd=7,
-                expected_sha256="a" * 64,
-            )
-            http = web_named_http.NamedHTTPApplication(
-                reader=reader,
-                services=services,
-                login_document=b"<h1>Local sign in</h1>",
-            )
-
-            def dispatch(role, path, body=b"", *, cookie, content_type=None):
-                local = getattr(profile.origins, role).value
-                headers = (
-                    ("Host", local.removeprefix("https://")),
-                    ("Origin", local),
-                    ("Content-Length", str(len(body))),
-                    ("Sec-Fetch-Site", "same-origin"),
-                    ("Sec-Fetch-Mode", "same-origin"),
-                    ("Sec-Fetch-Dest", "empty"),
-                    ("Cookie", cookie),
-                )
-                if content_type:
-                    headers += (("Content-Type", content_type),)
-                request = web_named_transport.NamedRequest(
-                    role, "POST", path, headers, body
-                )
-                writer, peer = socket.socketpair()
-                with writer, peer:
-                    http._dispatch(writer, request, time.monotonic() + 3)
-                    writer.shutdown(socket.SHUT_WR)
-                    with peer.makefile("rb") as response:
-                        return response.read(64 * 1024).split(b"\r\n\r\n", 1)
-
-            seed = services._bootstrap.issue(services._flow._binding)
-            account_nonce = services._bootstrap.accept(
-                services._flow._binding,
-                auth_origin=profile.origins.account.value,
-                ticket=seed.value,
-            )
-            account_cookie = "__Host-ocbox-account=" + account_nonce
-            start_head, start_payload = dispatch(
-                "account",
-                web_account_ingress.START_PATH,
-                json.dumps(
-                    {"username": "synthetic-account", "ke1": pake_fixtures.KE1}
-                ).encode("ascii"),
-                cookie=account_cookie,
-                content_type="application/json",
-            )
-            self.assertTrue(start_head.startswith(b"HTTP/1.1 200"))
-            challenge = json.loads(start_payload)["challenge_id"]
-            _, finish_payload = dispatch(
-                "account",
-                web_account_ingress.FINISH_PATH,
-                json.dumps(
-                    {"challenge_id": challenge, "ke3": pake_fixtures.PROOF}
-                ).encode("ascii"),
-                cookie=account_cookie,
-                content_type="application/json",
-            )
-            ticket = json.loads(finish_payload)["ticket"].encode("ascii")
-            mint.assert_not_called()
-
-            cookie_headers, content = dispatch(
-                "workspace",
-                web_named_handoff.CONFIRM_PATH,
-                ticket,
-                cookie="__Host-ocbox-bootstrap=" + seed.app_nonce,
-                content_type="text/plain",
-            )
-            self.assertTrue(cookie_headers.startswith(b"HTTP/1.1 204"))
-            self.assertNotIn(b"Content-Length", cookie_headers)
-            self.assertEqual(content, b"")
-            self.assertNotIn(native_cookie.encode("ascii"), cookie_headers)
-            self.assertNotIn(ticket, cookie_headers)
-            app_cookie = next(
-                line.removeprefix(b"Set-Cookie: ").split(b";", 1)[0].decode("ascii")
-                for line in cookie_headers.split(b"\r\n")
-                if line.startswith(b"Set-Cookie: __Host-ocbox-app=")
-            )
-            mint.assert_called_once()
-
-            replay, _ = dispatch(
-                "workspace",
-                web_named_handoff.CONFIRM_PATH,
-                ticket,
-                cookie="__Host-ocbox-bootstrap=" + seed.app_nonce,
-                content_type="text/plain",
-            )
-            self.assertTrue(replay.startswith(b"HTTP/1.1 403"))
-            self.assertNotIn(b"Set-Cookie", replay)
-            mint.assert_called_once()
-            logout, _ = dispatch(
-                "workspace", web_app_ingress.LOGOUT_PATH, cookie=app_cookie
-            )
-            self.assertIn(b"Max-Age=0", logout)
-            self.assertTrue(services.close())
-            self.assertGreaterEqual(lease.control.fileno(), 0)
 
     def wire(self, owner, send):
         with socket.socket(socket.AF_UNIX) as stream:
