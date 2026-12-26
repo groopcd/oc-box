@@ -29,7 +29,7 @@ function sizeFor(metrics) {
 }
 
 function inputEvent(event) {
-  if (event?.type === "compositionend") return true;
+  if (event?.type === "compositionend" || event?.type === "paste") return true;
   if (event?.type === "beforeinput") return event.inputType === "insertText" && event.dataTransfer == null;
   if (event?.type !== "keydown" || event.isComposing === true) return false;
   if ((event.ctrlKey || event.metaKey) &&
@@ -70,7 +70,7 @@ function inputEvent(event) {
  *
  * One arbiter observes the existing exact worker from revision 0; it must
  * not run alongside a separate dock input or resize dispatcher.
- * send/resize/reportViewport use that worker's contracts.
+ * send/paste/resize/reportViewport use that worker's contracts.
  * resize gets the current host revision and settles with its next exact
  * acknowledged revision before that revision's projected frame. The previous
  * frame stays visible meanwhile. Keys typed while earlier ones are being
@@ -80,7 +80,7 @@ function inputEvent(event) {
  * retirement. The supervisor still owns disconnect/revocation and cleanup.
  */
 export function createManagerTerminalHandoff(binding, dock, {
-  observeManager, observeSurface, observePrepared, revokeSurface, verifyGesture, measure, send, resize,
+  observeManager, observeSurface, observePrepared, revokeSurface, verifyGesture, measure, send, paste, resize,
   now = () => performance.now(), singleLifetime = false,
 } = {}) {
   function surfaceShape(surface) {
@@ -93,7 +93,7 @@ export function createManagerTerminalHandoff(binding, dock, {
       origin?.origin !== binding.origin || !["http:", "https:"].includes(origin.protocol) ||
       !object(binding.attempt) || !surfaceShape(dock) || dock.document !== binding.document ||
       dock.slot.hasChildNodes() || typeof singleLifetime !== "boolean" ||
-      [observeManager, observeSurface, observePrepared, revokeSurface, verifyGesture, measure, send, resize, now]
+      [observeManager, observeSurface, observePrepared, revokeSurface, verifyGesture, measure, send, paste, resize, now]
         .some(fn => typeof fn !== "function") ||
       probe(observeManager) !== binding || probe(observeSurface, dock) !== dock ||
       claimedAttempts.has(binding.attempt)) {
@@ -104,6 +104,7 @@ export function createManagerTerminalHandoff(binding, dock, {
   const mount = dock.document.createElement("div");
   const viewport = createManagerTerminalViewport(mount);
   const usedEvents = new WeakSet();
+  const pasted = new WeakSet(); // Chunks that must reach the host as a paste.
   let active = null;
   let preparation = null;
   let operation = null;
@@ -246,7 +247,8 @@ export function createManagerTerminalHandoff(binding, dock, {
     const options = { signal: pending.controller.signal };
     if (pending.kind === "resize") options.revision = revision;
     try {
-      const accepted = await (pending.kind === "resize" ? resize : send)(...args, Object.freeze(options));
+      const deliver = pending.kind === "resize" ? resize : pasted.has(args[0]) ? paste : send;
+      const accepted = await deliver(...args, Object.freeze(options));
       if (operation !== pending || !current() || operation !== pending) return false;
       if (pending.kind === "resize") {
         if (accepted !== pending.revision) return fence();
@@ -268,7 +270,7 @@ export function createManagerTerminalHandoff(binding, dock, {
     const waiting = pending.queue.reduce((total, bytes) => total + bytes.length, 0);
     if (waiting + chunk.length > maxInput) return false;
     const last = pending.queue.at(-1);
-    if (last && printable(last) && printable(chunk)) {
+    if (last && !pasted.has(last) && !pasted.has(chunk) && printable(last) && printable(chunk)) {
       const joined = new Uint8Array(last.length + chunk.length);
       joined.set(last);
       joined.set(chunk, last.length);
@@ -296,11 +298,12 @@ export function createManagerTerminalHandoff(binding, dock, {
       refused?.("invalid-input");
       return false;
     }
-    if (singleLifetime && Uint8Array.prototype.includes.call(bytes, 0x1d)) {
+    if (singleLifetime && event.type !== "paste" && Uint8Array.prototype.includes.call(bytes, 0x1d)) {
       refused?.("detach-disabled");
       return false;
     }
     const chunk = new Uint8Array(bytes);
+    if (event.type === "paste") pasted.add(chunk);
     if (operation !== null) {
       if (operation.lease !== lease || !enqueue(operation, chunk)) {
         refused?.("busy");

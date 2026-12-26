@@ -225,7 +225,7 @@ class ManagerTerminalTests(ContextTestCase):
             "\x03",
             b"",
             bytearray(b"1"),
-            b"x" * (terminal.MAX_INPUT + 1),
+            b"x" * (terminal.MAX_WRITE + 1),
         ):
             self.assertFalse(client.send(value))
         for size in ((0, 5), (10, 0), (False, 1), (10, terminal.MAX_ROWS + 1)):

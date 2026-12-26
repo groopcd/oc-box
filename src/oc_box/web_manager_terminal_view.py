@@ -17,6 +17,7 @@ links, a source of inputs, or instructions. Do not persist or log it.
 
 from dataclasses import dataclass
 import json
+import re
 from time import monotonic
 from unicodedata import category, combining, east_asian_width
 
@@ -38,6 +39,20 @@ MAX_VIEWPORT_JSON_BYTES = (
     MAX_COLUMNS * MAX_ROWS * (4 * MAX_CELL_CODEPOINTS + 3) + MAX_ROWS * 3 + 256
 )
 _INVISIBLE = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+# Control characters other than Tab and Return, C1 included.
+_PASTE_UNSAFE = re.compile("[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def paste_bytes(content, bracketed):
+    """Pasted UTF-8 as terminal input.
+
+    Line ends become Return. No other control character survives, so pasted text
+    cannot end the bracket, send a signal or ask the client to detach.
+    """
+    text = content.decode("utf-8", "replace")
+    text = text.replace("\r\n", "\r").replace("\n", "\r")
+    data = _PASTE_UNSAFE.sub("", text).encode("utf-8")
+    return b"\x1b[200~" + data + b"\x1b[201~" if bracketed and data else data
 
 
 class TerminalViewError(RuntimeError):
@@ -326,6 +341,7 @@ class _StdlibTerminalEmulator:
         self.filter = tui_terminal.ControlFilter()
         self._state = "text"
         self._buf = ""
+        self.bracketed_paste = False
 
     def resize(self, columns, rows):
         self.main.resize(columns, rows)
@@ -413,6 +429,8 @@ class _StdlibTerminalEmulator:
                 for mode in params:
                     if mode == 25:
                         scr.cursor.hidden = not enable
+                    elif mode == 2004:
+                        self.bracketed_paste = enable
                     elif mode in (47, 1047, 1049):
                         if enable and self.screen is self.main:
                             if mode != 47:
@@ -620,6 +638,11 @@ class ManagerTerminalView:
     @property
     def unpublished(self):
         return self._dirty
+
+    @property
+    def bracketed_paste(self):
+        """Whether the program on screen asked for bracketed paste."""
+        return getattr(self._emulator, "bracketed_paste", False) is True
 
     def _drain(self):
         end = monotonic() + _DRAIN_SECONDS

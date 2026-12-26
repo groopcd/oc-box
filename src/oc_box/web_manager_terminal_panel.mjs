@@ -128,7 +128,8 @@ const boundSize = (value, max) => Math.min(max, Math.max(1, value));
  *   non-admission (no worker status published). Reject on loss. Signal abort
  *   requests fencing/revocation, not a retirement receipt; a verified final
  *   receipt can still arrive. The supervisor owns idle checks and cleanup.
- * - send(Uint8Array, {signal}) returns the host's literal boolean.
+ * - send(Uint8Array, {signal}) returns the host's literal boolean, and so does
+ *   paste(Uint8Array, {signal}), whose text the host sanitizes and brackets.
  *   resize(columns, rows, {revision, signal}) binds the currently projected
  *   revision and returns the host's next consecutive integer revision only after the
  *   exact view's local resize succeeds, or refuses. Deliver that ack before
@@ -147,9 +148,10 @@ const boundSize = (value, max) => Math.min(max, Math.max(1, value));
  *   adapter for each active surface lease, with listeners tied to signal.
  *   Returns a synchronous disposer. It receives no viewport or output. Call
  *   input(event, Uint8Array) synchronously inside a focused native keyboard,
- *   text or compositionend handler. No clipboard, password UI, implicit
- *   commands, auto-replies, recording, or programmatic input. The output
- *   renderer has no input path.
+ *   text, compositionend or paste handler. The clipboard is only what the
+ *   user's own paste gesture carries. No password UI, implicit commands,
+ *   auto-replies, recording, or programmatic input. The output renderer has no
+ *   input path.
  *
  * Use show("terminals"|null) for view changes, destroy() on unmount or scope
  * loss. Leaving aborts pending transport and discards late results; it is not
@@ -157,12 +159,12 @@ const boundSize = (value, max) => Math.min(max, Math.max(1, value));
  * backpressure and binding independently of the browser.
  */
 export function createManagerTerminalPanel(mount, {
-  requestAttach, send, resize, detach, mountInput, singleLifetime = false,
+  requestAttach, send, paste, resize, detach, mountInput, singleLifetime = false,
 } = {}) {
   if (mount?.localName !== "div" || mount.hasChildNodes() || mounted.has(mount) ||
       typeof singleLifetime !== "boolean" ||
       (singleLifetime ? detach !== undefined : typeof detach !== "function") ||
-      [requestAttach, send, resize, mountInput].some(adapter => typeof adapter !== "function")) {
+      [requestAttach, send, paste, resize, mountInput].some(adapter => typeof adapter !== "function")) {
     throw new TypeError("Manager terminal requires an empty mount, scoped transport, and reviewed input.");
   }
   mounted.add(mount);
@@ -445,7 +447,7 @@ export function createManagerTerminalPanel(mount, {
             observeManager: () => displaying() && panel.dock.parentNode === panel.root &&
               panel.screenMount.parentNode === panel.dock && panel.inputSurface.parentNode === panel.root &&
               panel.root.contains(panel.openWindow) ? binding : null,
-            mountInput, send, resize, singleLifetime,
+            mountInput, send, paste, resize, singleLifetime,
             verifyDockResize(event) {
               const control = event.currentTarget;
               if (control !== event.target) return false;
@@ -579,6 +581,12 @@ export function createManagerTerminalPanel(mount, {
       });
       dock.addEventListener("click", event => {
         if (event.target === grip) return;
+        focusInput();
+      });
+      // A middle-click paste goes to what has focus: keep that the input box.
+      dock.addEventListener("mousedown", event => {
+        if (event.button !== 1 || event.target === grip) return;
+        event.preventDefault();
         focusInput();
       });
       inputSurface.addEventListener("focusin", () => dock.classList.add("is-terminal-focused"));
@@ -794,7 +802,8 @@ export function createManagerTerminalTransport(window, { sign, current, singleLi
             JSON.parse(decoder.decode(new Uint8Array(event.data, replyHeader + 16)))) !== true) throw new TypeError();
         } else if ((kind === 3 || kind === 4) && pending !== null && attempt.local) {
           const command = pending;
-          if (kind !== command.kind + 2 || payload !== (kind === 3 ? 16 : 20) ||
+          // Input (1) and paste (4) are acknowledged by 3, a resize (2) by 4.
+          if (command.kind === 3 || kind !== (command.kind === 2 ? 4 : 3) || payload !== (kind === 3 ? 16 : 20) ||
               counterAt(view, replyHeader) !== command.serial) throw new TypeError();
           const observed = counterAt(view, replyHeader + 8);
           if (observed !== revision + (kind === 4 ? 1 : 0)) throw new TypeError();
@@ -883,6 +892,11 @@ export function createManagerTerminalTransport(window, { sign, current, singleLi
       if (!(bytes instanceof Uint8Array) || bytes.length === 0 || bytes.length > inputLimit ||
           (singleLifetime && bytes.includes(0x1d))) return false;
       return update(1, bytes, signal);
+    },
+    // The host removes control characters and brackets the text if asked for.
+    paste(bytes, { signal }) {
+      if (!(bytes instanceof Uint8Array) || bytes.length === 0 || bytes.length > inputLimit) return false;
+      return update(4, bytes, signal);
     },
     resize(columns, rows, { revision: previous, signal }) {
       if (previous !== revision || !validSize(columns, maxColumns) || !validSize(rows, maxRows) ||
@@ -994,7 +1008,14 @@ export function mountTerminalInput(surface, { input, signal }) {
     control.value = "";
   }, options);
   control.addEventListener("input", event => { if (!event.isComposing) control.value = ""; }, options);
-  for (const type of ["paste", "drop"]) control.addEventListener(type, event => event.preventDefault(), options);
+  // Only the user's own paste gesture raises this event; the clipboard is never
+  // read otherwise. Text over the limit is passed on short, to be refused aloud.
+  control.addEventListener("paste", event => {
+    event.preventDefault();
+    const text = event.isTrusted ? event.clipboardData?.getData("text/plain") : "";
+    if (text) input(event, encoder.encode(text.slice(0, inputLimit + 1)));
+  }, options);
+  control.addEventListener("drop", event => event.preventDefault(), options);
   return () => { control.value = ""; control.remove(); };
 }
 

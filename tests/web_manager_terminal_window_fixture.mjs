@@ -62,6 +62,11 @@ const panel = createManagerTerminalPanel(mount, {
     updates.push({kind: "input", text: String.fromCharCode(...bytes)});
     return true;
   },
+  paste(bytes, { signal }) {
+    if (signal.aborted || updates.length >= 16) return false;
+    updates.push({kind: "paste", text: new TextDecoder().decode(bytes)});
+    return true;
+  },
   resize(columns, rows, { signal, revision: previous }) {
     if (signal.aborted || pending !== null || previous !== revision || updates.length >= 16) return false;
     revision++;

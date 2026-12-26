@@ -12,6 +12,9 @@ from oc_box import web_manager_terminal_view as view
 from fixture_context import ContextTestCase
 
 
+REAL_EMULATOR = tui_terminal.TerminalEmulator  # Before any test replaces it.
+
+
 class FixtureScreen:
     def __init__(self, columns, rows):
         self.columns, self.lines = columns, rows
@@ -211,6 +214,18 @@ class ViewportTests(WorkerFixture):
         )
         self.assertIsNone(projection._emulator.send)
         self.pty.send.assert_not_called()
+
+    def test_both_emulators_follow_the_bracketed_paste_mode(self):
+        emulators = [view._StdlibTerminalEmulator(8, 3)]
+        if REAL_EMULATOR is not None:  # pyte is installed.
+            emulators.append(REAL_EMULATOR(8, 3, history=0, send=None))
+        for emulator in emulators:
+            with self.subTest(emulator=type(emulator).__name__):
+                self.assertFalse(emulator.bracketed_paste)
+                emulator.feed(b"\x1b[?2004h")
+                self.assertTrue(emulator.bracketed_paste)
+                emulator.feed(b"\x1b[?2004l")
+                self.assertFalse(emulator.bracketed_paste)
 
     def test_one_poll_drains_all_waiting_output_before_projecting(self):
         projection = self.new_view()

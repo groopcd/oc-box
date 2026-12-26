@@ -111,6 +111,7 @@ function fixture() {
     },
     now: () => time,
     send: transport("send"),
+    paste: transport("paste"),
     resize: transport("resize"),
   };
   const flow = createManagerTerminalHandoff(binding, dock, adapters);
@@ -253,7 +254,7 @@ test("move and explicit return adopt the one viewport without changing attempt, 
   assert.equal(f.flow.input(lease, f.gesture(f.dock, "input"), Uint8Array.of(65)), false);
   assert.equal(f.flow.input(lease, f.gesture(proof, "input", { focus: false }), Uint8Array.of(65)), false);
   assert.equal(f.flow.input(lease, f.gesture(proof, "input", { currentTarget: null }), Uint8Array.of(65)), false);
-  for (const paste of [{ type: "paste" }, { type: "beforeinput", inputType: "insertFromPaste" },
+  for (const paste of [{ type: "drop" }, { type: "beforeinput", inputType: "insertFromPaste" },
     { type: "beforeinput", inputType: "insertText", dataTransfer: {} }, { ctrlKey: true, key: "v" }]) {
     assert.equal(f.flow.input(lease, f.gesture(proof, "input", paste), Uint8Array.of(65)), false);
   }
@@ -446,6 +447,25 @@ test("keys waiting on a resize are dropped when their surface goes away", async 
   assert.equal(f.flow.reportViewport(2, 1, frame(120, 20)), true);
   assert.equal(await typed, true);
   assert.deepEqual(f.calls.map(call => call.kind), ["resize"]);
+});
+
+test("a paste goes to the host as a paste, in order with typed keys", async () => {
+  const f = fixture();
+  f.open();
+  const type = (value, kind = "keydown") =>
+    f.flow.input(f.dockLease, f.gesture(f.dock, "input", { type: kind }), text(value));
+  const done = type("a");
+  type("b");
+  type("one\ntwo", "paste");
+  type("c");
+  type("d");
+  for (const expected of [["send", "a"], ["send", "b"], ["paste", "one\ntwo"], ["send", "cd"]]) {
+    const call = f.calls.at(-1);
+    assert.deepEqual([call.kind, call.args[0]], [expected[0], text(expected[1])]);
+    call.resolve(true);
+    await new Promise(setImmediate);
+  }
+  assert.equal(await done, true);
 });
 
 test("return never replays input already submitted by the old surface", async () => {

@@ -257,7 +257,7 @@ function fixture(inputOptions = {}) {
   let pump = null;
   const origin = "http://manager.fixture.localhost:8124";
   const window = Object.assign(new EventTarget(), {
-    Event: FixtureEvent, MouseEvent: FixtureEvent, KeyboardEvent: FixtureEvent, InputEvent: FixtureEvent, CompositionEvent: FixtureEvent,
+    Event: FixtureEvent, MouseEvent: FixtureEvent, KeyboardEvent: FixtureEvent, InputEvent: FixtureEvent, CompositionEvent: FixtureEvent, ClipboardEvent: FixtureEvent,
     origin, location: { origin }, navigator: { userActivation: { isActive: true } },
     open(url, target, features) {
       assert.deepEqual([url, target, features], ["about:blank", "_blank", "popup,width=800,height=480"]);
@@ -310,7 +310,8 @@ function fixture(inputOptions = {}) {
     return new Promise((resolve, reject) => calls.push({ kind, args, options, resolve, reject }));
   };
   const opts = {
-    requestAttach: adapter("requestAttach"), send: adapter("send"), resize: adapter("resize"), detach: adapter("detach"),
+    requestAttach: adapter("requestAttach"), send: adapter("send"), paste: adapter("paste"), resize: adapter("resize"),
+    detach: adapter("detach"),
     mountInput(surface, options) {
       assert.deepEqual(Object.keys(options), ["signal", "input"]);
       assert.ok(options.signal instanceof AbortSignal);
@@ -366,7 +367,7 @@ function fixture(inputOptions = {}) {
     allowPopup() {
       const listeners = new Map();
       const popup = {
-        Event: FixtureEvent, MouseEvent: FixtureEvent, KeyboardEvent: FixtureEvent, InputEvent: FixtureEvent, CompositionEvent: FixtureEvent,
+        Event: FixtureEvent, MouseEvent: FixtureEvent, KeyboardEvent: FixtureEvent, InputEvent: FixtureEvent, CompositionEvent: FixtureEvent, ClipboardEvent: FixtureEvent,
         origin, location: { href: "about:blank" }, opener: window, closed: false,
         close() { this.closed = true; },
         addEventListener(type, fn, { signal }) { listeners.set(type, { fn, signal }); },
@@ -569,7 +570,7 @@ test("only focused trusted keyboard or IME input can send one bounded copied fra
   f.key(bytes, { focused: false });
   f.key(bytes, { target: f.draft });
   f.key(bytes, { target: screen });
-  f.key(bytes, { type: "paste" });
+  f.key(bytes, { type: "drop" });
   f.key(bytes, { type: "beforeinput", inputType: "insertFromPaste" });
   f.key(bytes, { type: "beforeinput", inputType: "insertFromDrop" });
   f.key(bytes, { type: "beforeinput", inputType: "insertCompositionText" });
@@ -1200,4 +1201,35 @@ test("modifier keys use the terminal encodings and browser shortcuts stay with t
     ["-", "C"], ["c", "M"], ["Dead", ""], ["\u20ac", "CA"], ["b", "A", { mac: true }],
     ["@", "", { getModifierState: () => true }],
   ]) assert.equal(press(key, modifiers, more), undefined, `${modifiers} ${key}`);
+});
+
+test("only the user's paste gesture hands clipboard text to the terminal", () => {
+  const f = inputFixture();
+  const clipboardData = { getData: type => type === "text/plain" ? "one\r\ntwo\u001b[201~" : "" };
+  assert.equal(f.emit("paste", { clipboardData }).prevented, true);
+  assert.deepEqual(f.sent, ["one\r\ntwo\u001b[201~"]); // The host does the sanitizing.
+  f.emit("paste", { clipboardData, isTrusted: false });
+  f.emit("paste", { clipboardData: { getData: () => "" } });
+  assert.equal(f.emit("drop", {}).prevented, true);
+  assert.equal(f.sent.length, 1);
+  f.emit("paste", { clipboardData: { getData: () => "x".repeat(200_000) } });
+  assert.equal(f.sent[1].length, 64 * 1024 + 1); // Over the limit, so it is refused aloud.
+});
+
+test("a paste is its own bounded command and is acknowledged like input", async t => {
+  const f = wireFixture();
+  t.after(f.abort);
+  const active = f.transport.requestAttach(f.options);
+  const closed = assert.rejects(active);
+  const socket = await f.opened;
+  socket.emit("open");
+  socket.emit("message", f.record(1));
+  const signal = f.options.signal;
+  assert.equal(f.transport.paste(new Uint8Array(64 * 1024 + 1), { signal }), false);
+  const paste = f.transport.paste(Uint8Array.of(97, 0x1d), { signal });
+  assert.equal(socket.writes[0].toString("hex"), "4f4d540104000000000000000100000000000000000000000261" + "1d");
+  socket.emit("message", f.record(3, [1, 0]));
+  assert.equal(await paste, true);
+  f.abort();
+  await closed;
 });

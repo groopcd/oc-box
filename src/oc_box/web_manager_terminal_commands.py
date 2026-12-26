@@ -25,6 +25,7 @@ class Operation(IntEnum):
     INPUT = 1
     RESIZE = 2
     DETACH = 3
+    PASTE = 4
 
 
 class TerminalCommandError(ValueError):
@@ -71,8 +72,8 @@ def _header(header):
         or revision > frames._MAX_COUNTER
     ):
         raise TerminalCommandError()
-    if op == Operation.INPUT and 0 < length <= terminal.MAX_INPUT:
-        return Operation.INPUT, serial, revision, length
+    if op in (Operation.INPUT, Operation.PASTE) and 0 < length <= terminal.MAX_INPUT:
+        return Operation(op), serial, revision, length
     if op == Operation.RESIZE and length == _SIZE.size:
         return Operation.RESIZE, serial, revision, length
     if op == Operation.DETACH and length == revision == 0:
@@ -167,8 +168,13 @@ class ManagerTerminalCommands:
                 if status is not None
                 else self._fence()
             )
-        if command.operation is Operation.INPUT:
-            accepted = self._attempt.input(
+        if command.operation in (Operation.INPUT, Operation.PASTE):
+            hand_over = (
+                self._attempt.paste
+                if command.operation is Operation.PASTE
+                else self._attempt.input
+            )
+            accepted = hand_over(
                 command.body, revision=command.revision, command=command.serial
             )
         else:

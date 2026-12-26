@@ -271,6 +271,7 @@ class ManagerTerminalFrames:
             except view.TerminalViewError:
                 self._fail("viewport-unavailable")
                 return self
+            self._worker.drain_with(self._view.drain)
             if (
                 self._worker.open(columns=self._columns, rows=self._rows).state
                 != "local-client"
@@ -377,6 +378,13 @@ class ManagerTerminalFrames:
 
     def input(self, content, *, revision, command):
         """Deliver an exact bounded input once; acknowledge only local PTY acceptance."""
+        return self._hand_over(content, revision, command, pasted=False)
+
+    def paste(self, content, *, revision, command):
+        """Like input(), for pasted text: sanitized, and bracketed when asked for."""
+        return self._hand_over(content, revision, command, pasted=True)
+
+    def _hand_over(self, content, revision, command, *, pasted):
         with self._operation():
             if (
                 not self._active()
@@ -388,7 +396,13 @@ class ManagerTerminalFrames:
                 or not 0 < len(content) <= terminal.MAX_INPUT
             ):
                 return False
-            accepted = self._worker.send(content)
+            if pasted:
+                try:
+                    self._view.drain()  # The paste mode as of now.
+                    content = view.paste_bytes(content, self._view.bracketed_paste)
+                except Exception:
+                    return self._fail("viewport-output-unavailable")
+            accepted = not content or self._worker.send(content)
             if not self._active():
                 return False
             if accepted is not True:

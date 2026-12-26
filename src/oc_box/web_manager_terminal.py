@@ -34,6 +34,8 @@ else:
 IDLE_SECONDS = 30 * 60  # Without a keystroke or paste; output does not count.
 MAX_READ = 16 * 1024
 MAX_INPUT = tui_terminal.MAX_INPUT
+MAX_WRITE = MAX_INPUT + 16  # The largest input, as a bracketed paste.
+_WRITE_SECONDS = 8  # For a program that reads a large write in pieces.
 MAX_COLUMNS = tui_terminal.MAX_COLUMNS
 MAX_ROWS = tui_terminal.MAX_ROWS
 _REAP_WAIT = 0.2
@@ -68,23 +70,38 @@ class _BoundedPTY(tui_terminal.LocalPTY):
         self.native_exit_verified = False
         self._minted = minted
         self._wait_attempted = False
+        self.drain = None  # Takes waiting output; lets one write span several.
 
     def send(self, content):
         if (
             self.fd is None
             or type(content) is not bytes
-            or not 0 < len(content) <= MAX_INPUT
+            or not 0 < len(content) <= MAX_WRITE
         ):
             return False
-        try:
-            # One nonblocking write. A partial write may already have reached
-            # the client; do not queue its suffix or let the caller replay it.
-            return os.write(self.fd, content) == len(content)
-        except BlockingIOError:
-            return False
-        except OSError:
-            self._fail("Native terminal input closed.")
-            return False
+        pending = memoryview(content)
+        end = monotonic() + _WRITE_SECONDS
+        while True:
+            try:
+                pending = pending[os.write(self.fd, pending) :]
+            except BlockingIOError:
+                pass
+            except OSError:
+                self._fail("Native terminal input closed.")
+                return False
+            if not pending:
+                return True
+            # A partial write may already have reached the client: finish it
+            # here or report it, never queue its suffix or let anyone replay it.
+            if self.drain is None or monotonic() >= end:
+                return False
+            # Keep taking output, or the program and this write wait on each other.
+            self.drain()
+            if self.fd is None:
+                return False
+            poller = select.poll()
+            poller.register(self.fd, select.POLLIN | select.POLLOUT)
+            poller.poll(10)
 
     def disconnect(self, *, _state="disconnected"):
         # This adapter owns the lease callback separately, even on PTY failure.
@@ -370,6 +387,10 @@ class ManagerTerminal:
 
         return self._io(filtered_read) or ""
 
+    def drain_with(self, drain):
+        """How to keep output moving while a large write is taken in pieces."""
+        self._pty.drain = drain
+
     def send(self, content):
         """Hand bounded approved bytes verbatim to the local PTY without a queue.
 
@@ -377,7 +398,7 @@ class ManagerTerminal:
         already-written prefix; never automatically replay it.
         """
         if not (
-            self._active() and type(content) is bytes and 0 < len(content) <= MAX_INPUT
+            self._active() and type(content) is bytes and 0 < len(content) <= MAX_WRITE
         ):
             return False
         self._idle_end = monotonic() + IDLE_SECONDS  # The user typed or pasted.

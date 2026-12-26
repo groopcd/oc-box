@@ -379,6 +379,27 @@ class CommandWorkerTests(PublisherFixture):
         self.pty.send.assert_called_once_with(b"x")
         self.release.assert_called_once()
 
+    def test_paste_is_stripped_of_controls_and_bracketed_only_when_asked_for(self):
+        attempt, binding, adapter = self.bind()
+        with attempt:
+            self.assertTrue(attempt.poll())
+            text = b"one\r\ntwo\x1b[201~\x03\x1d\xc2\x9b\tend"
+            paste = packet(commands.Operation.PASTE, 1, 0, text)
+            self.assertIs(adapter.dispatch(paste, binding=binding), True)
+            self.pty.send.assert_called_once_with(b"one\rtwo[201~\tend")
+            self.assertEqual(self.records[-1], frames.InputAck(1, 0))
+            self.pty.send.reset_mock()
+            attempt._view._emulator.bracketed_paste = True
+            paste = packet(commands.Operation.PASTE, 2, 0, b"a\nb")
+            self.assertIs(adapter.dispatch(paste, binding=binding), True)
+            self.pty.send.assert_called_once_with(b"\x1b[200~a\rb\x1b[201~")
+            self.pty.send.reset_mock()
+            # Nothing left to write is still acknowledged.
+            paste = packet(commands.Operation.PASTE, 3, 0, b"\x1b\x00")
+            self.assertIs(adapter.dispatch(paste, binding=binding), True)
+            self.pty.send.assert_not_called()
+            self.assertEqual(self.records[-1], frames.InputAck(3, 0))
+
 
 class LocalWriteTests(unittest.TestCase):
     def test_manager_pty_partial_pipe_write_stays_unqueued(self):
@@ -406,6 +427,30 @@ class LocalWriteTests(unittest.TestCase):
         self.assertEqual(pty._pending, b"")
         self.assertTrue(pty.send(b"\x03"))
         self.assertEqual(os.read(read_fd, 1), b"\x03")
+
+    def test_a_write_taken_in_pieces_completes_while_output_is_drained(self):
+        read_fd, write_fd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.addCleanup(os.close, read_fd)
+        pty = terminal._BoundedPTY()
+        pty.fd = write_fd
+        pty.state = "connected"
+        self.addCleanup(pty.disconnect)
+        received = bytearray()
+
+        def drain():
+            try:
+                received.extend(os.read(read_fd, 4096))
+            except BlockingIOError:
+                pass
+
+        pty.drain = drain
+        data = bytes(range(256)) * 1024  # Far more than the pipe holds.
+        data = data[: terminal.MAX_WRITE]
+        self.assertTrue(pty.send(data))
+        while len(received) < len(data):
+            drain()
+        self.assertEqual(bytes(received), data)
+        self.assertFalse(pty.send(data + b"x"))
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ function key(event, input, document) {
       !document.hasFocus()) return false;
   if (event.type === "beforeinput") return event instanceof view.InputEvent;
   if (event.type === "compositionend") return event instanceof view.CompositionEvent;
+  if (event.type === "paste") return event instanceof view.ClipboardEvent;
   return event.type === "keydown" && event instanceof view.KeyboardEvent;
 }
 
@@ -49,7 +50,7 @@ function key(event, input, document) {
  * held surface. Never infer physical closure or close a replacement.
  */
 export function createManagerTerminalWindow(binding, {
-  dockSlot, openButton, dockInput, observeManager, mountInput, verifyDockResize, onChange, send, resize,
+  dockSlot, openButton, dockInput, observeManager, mountInput, verifyDockResize, onChange, send, paste, resize,
   singleLifetime = false,
 } = {}) {
   const document = binding?.document;
@@ -61,7 +62,7 @@ export function createManagerTerminalWindow(binding, {
         node => node?.ownerDocument !== document || !node.isConnected,
       ) || new Set([dockSlot, openButton, dockInput]).size !== 3 ||
       dockSlot.contains(openButton) || dockSlot.contains(dockInput) ||
-      [observeManager, mountInput, verifyDockResize, onChange, send, resize].some(fn => typeof fn !== "function") ||
+      [observeManager, mountInput, verifyDockResize, onChange, send, paste, resize].some(fn => typeof fn !== "function") ||
       installed.has(openButton)) throw new TypeError("An exact isolated manager terminal is required.");
 
   const dock = Object.freeze({ binding, document, slot: dockSlot, origin: binding.origin });
@@ -120,7 +121,8 @@ export function createManagerTerminalWindow(binding, {
   }
 
   const flow = createManagerTerminalHandoff(binding, dock, {
-    observeManager: manager, observeSurface: live, revokeSurface, verifyGesture: verify, measure, send, resize,
+    observeManager: manager, observeSurface: live, revokeSurface, verifyGesture: verify, measure,
+    send, paste, resize,
     observePrepared: ticket => child?.proof.ticket === ticket && exact(child) ? child.proof : null,
     singleLifetime,
   });
@@ -371,6 +373,12 @@ export function createManagerTerminalWindow(binding, {
       };
       record.slot.addEventListener("pointerdown", focusInput, { signal });
       record.slot.addEventListener("click", focusInput, { signal });
+      // A middle-click paste goes to what has focus: keep that the input box.
+      record.slot.addEventListener("mousedown", event => {
+        if (event.button !== 1) return;
+        event.preventDefault();
+        focusInput();
+      }, { signal });
       record.window.addEventListener("focus", focusInput, { signal });
       focusInput();
     }
