@@ -2456,9 +2456,11 @@ network.
      network.
    • Local and private addresses are refused: the workspace container,
      your computer (also as ‘host.containers.internal’) and your local
-     network, including directly connected networks and gateways that
-     use public addresses.  A machine that your network reaches through
-     a further router by a public address counts as public.  So a model
+     network.  That includes every network your computer is connected to
+     directly, on any interface and also with public addresses, and its
+     gateways.  The run checks them again every few seconds; if it
+     cannot, agents reach nothing public.  A machine reached through a
+     further router by a public address counts as public.  So a model
      server or database that runs locally is not reachable.  Only an
      exact host and port that was enabled for the run would open, and no
      command or screen enables one yet.  A remote MCP server that your
@@ -7988,20 +7990,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options252039
-Node: Lifecycle and persistence356335
-Node: Distribution images358989
-Node: Sessions and recovery364648
-Node: Devices and host permissions371618
-Node: Resource reports373975
-Node: Configuration and environment376337
-Node: Files397528
-Node: Exit status408526
-Node: Examples409934
-Node: Troubleshooting412102
-Node: Installation and manuals424857
-Node: Authors and license435648
-Node: See also436255
+Node: Options252178
+Node: Lifecycle and persistence356474
+Node: Distribution images359128
+Node: Sessions and recovery364787
+Node: Devices and host permissions371757
+Node: Resource reports374114
+Node: Configuration and environment376476
+Node: Files397667
+Node: Exit status408665
+Node: Examples410073
+Node: Troubleshooting412241
+Node: Installation and manuals424996
+Node: Authors and license435787
+Node: See also436394
 
 End Tag Table
 

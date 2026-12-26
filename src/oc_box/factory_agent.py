@@ -572,6 +572,7 @@ class Agent:
         forward_extra=None,
         network=None,
         services=(),
+        public=factory_relay.public_address,
         budget=None,
         run_budget=None,
         project_config=True,
@@ -622,6 +623,7 @@ class Agent:
         except (TypeError, ValueError):
             raise AgentError("network") from None
         self.network, self.services = network, services
+        self._public = public  # which addresses its proxies and resolver reach
 
     def __enter__(self):
         return self
@@ -857,6 +859,9 @@ class Agent:
             raise AgentError("clone")
 
     # ---- dependencies ---------------------------------------------------------
+    def _public_addresses(self, host):
+        return factory_relay.public_addresses(host, self._public)
+
     def prepare(self, commands, *, timeout=900):
         """Run dependency commands that may reach the package registries only.
 
@@ -866,7 +871,9 @@ class Agent:
         self._require("ready")
         stops = self._stops
         path = os.path.join(self._ctl, "registry.sock")
-        proxy = factory_relay.EgressProxy(path, factory_relay.REGISTRY_HOSTS)
+        proxy = factory_relay.EgressProxy(
+            path, factory_relay.REGISTRY_HOSTS, resolve=self._public_addresses
+        )
         address = f"http://127.0.0.1:{PROXY_PORT}"
         steps = []
         try:
@@ -1094,8 +1101,10 @@ class Agent:
             env.update(_proxy_environment())
             forward[PROXY_PORT] = os.path.join(self._ctl, "open.sock")
             resolver = os.path.join(self._ctl, "dns.sock")
-            self._proxy = factory_relay.OpenProxy(forward[PROXY_PORT], self.services)
-            self._resolver = factory_relay.DnsResolver(resolver)
+            self._proxy = factory_relay.OpenProxy(
+                forward[PROXY_PORT], self.services, public=self._public
+            )
+            self._resolver = factory_relay.DnsResolver(resolver, public=self._public)
         self.state = "running"
         api = os.path.join(self._ctl, "api.sock")
         with factory_relay.unix_listener(api) as listener:

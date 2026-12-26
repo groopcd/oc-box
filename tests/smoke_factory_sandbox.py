@@ -376,9 +376,7 @@ def open_network(args, root, project, route, facts):
             for item in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
         ]
 
-    proxy = functools.partial(
-        factory_relay.OpenProxy, resolve=resolve, public=reachable
-    )
+    proxy = functools.partial(factory_relay.OpenProxy, resolve=resolve)
     resolver = functools.partial(factory_relay.DnsResolver, lookup=lookup)
     agent = factory_agent.Agent(
         root,
@@ -389,6 +387,7 @@ def open_network(args, root, project, route, facts):
         opencode=args.opencode,
         network="open",
         services=[("service.test", service.server_port)],
+        public=reachable,
     )
     try:
         agent.create()

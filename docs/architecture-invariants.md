@@ -520,6 +520,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
       default route, also one split into short prefixes, is not on-link.
       Unreadable routes refuse. Anything else opens only for an exact enabled
       host and port (`Services`).
+    - The container sees only the host interface that pasta mirrors. So an
+      engine also refuses whatever the host reports (`host_networks`,
+      `HostNetworks`): its addresses, attached networks and gateways, a family
+      it cannot read as a whole. `EngineLink` sends the report with `init` and
+      every 5 seconds; without one under 30 seconds old nothing is public, and
+      it is no sign of life. Never log or save it. This covers open access, the
+      website gate and dependency preparation.
     - A refused name and one that does not exist answer alike, so private names
       cannot be told apart.
     - Keep only outcomes, never hosts, URLs or headers; bound connections, head

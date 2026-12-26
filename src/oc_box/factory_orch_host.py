@@ -19,11 +19,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import factory_client, factory_sandbox, workspace_control, workspace_service
+    from . import factory_client, factory_relay, factory_sandbox
+    from . import workspace_control, workspace_service
     from .factory_client import FactoryError
     from .factory_orch_protocol import ENGINE_LINE_LIMIT, EngineError
 else:
     import factory_client
+    import factory_relay
     import factory_sandbox
     import workspace_control
     import workspace_service
@@ -45,6 +47,9 @@ MODULES = (
     "private_memory.py",
 )
 _START_SECONDS = 120
+# How often an engine hears the host's networks again, which can change during a
+# run. It forgets them after ``factory_relay.HOST_LIFETIME``.
+_HOST_SECONDS = 5
 
 # Argv holds only this loader; the modules arrive on stdin and must match the
 # digest it carries. They are kept below the container home by content hash.
@@ -113,6 +118,7 @@ class EngineLink:
         self._sequence = 0
         self.on_notes = on_notes or (lambda notes: None)  # why things failed
         self._ready = threading.Event()
+        self._ended = threading.Event()
         self.closed = False
         self._closing = self._killed = self._late = False
         options = {
@@ -196,6 +202,7 @@ class EngineLink:
             with contextlib.suppress(Exception):  # the waiters must still be told
                 if cause := self._ending(garbled):
                     self.on_notes([f"engine {cause}"])
+            self._ended.set()
             with self._lock:
                 self.closed = True
                 pending, self._pending = list(self._pending.values()), {}
@@ -205,8 +212,15 @@ class EngineLink:
             self._on_exit(self)
 
     def post(self, operation, args=None, done=None):
-        """Send without waiting. ``done(data, error)`` gets the outcome."""
+        """Send without waiting. ``done(data, error)`` gets the outcome.
+
+        ``init`` also carries the host's networks, which are then repeated while
+        the engine lasts.
+        """
         done = done or (lambda data, error: None)
+        if operation == "init":
+            args = {**(args or {}), "host_networks": factory_relay.host_networks()}
+            threading.Thread(target=self._report_host, daemon=True).start()
 
         def finish(reply):
             if reply is None:
@@ -238,6 +252,11 @@ class EngineLink:
         if not sent:
             done(None, EngineFailure("engine"))
 
+    def _report_host(self):
+        while not self._ended.wait(_HOST_SECONDS):
+            networks = factory_relay.host_networks()
+            self.post("host-networks", {"host_networks": networks})
+
     def call(self, operation, args=None, timeout=60):
         answered, outcome = threading.Event(), []
 
@@ -257,6 +276,7 @@ class EngineLink:
     def close(self, *, wait=60):
         """Ending the stream stops every agent; an apply finishes first."""
         self._closing = True
+        self._ended.set()
         self._outgoing.put(None)
         self._writer.join(10)
         try:

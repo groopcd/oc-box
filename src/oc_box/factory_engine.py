@@ -900,6 +900,9 @@ class Engine:
         self._keyed = frozenset()  # what ``setup`` was made with
         self.routes = {}  # model reference: (route, variant entry)
         self.services = factory_relay.Services()  # enabled for the run
+        self.host_networks = (
+            factory_relay.HostNetworks()
+        )  # as the coordinator reports them
         self.members = {}
         self.copies = []  # agents made for the stages
         self.results = {}
@@ -909,7 +912,13 @@ class Engine:
     # ---- stage seam ----------------------------------------------------------
     def new_agent(self, name):
         agent = EngineAgent(
-            self.root, self.run_id, name, self.project, None, home=self.home
+            self.root,
+            self.run_id,
+            name,
+            self.project,
+            None,
+            home=self.home,
+            public=self.host_networks.public,
         )
         with self.lock:
             self.copies.append(agent)
@@ -1128,6 +1137,7 @@ class Engine:
             home=self.home,
             network="open" if network is True else None,
             services=self.services,
+            public=self.host_networks.public,
             config_extra=config,
             env_extra=env,
             forward_extra=forward,
@@ -1162,6 +1172,9 @@ class Engine:
                 member.proxy = factory_relay.EgressProxy(
                     forward[factory_agent.PROXY_PORT],
                     args.get("hosts") or (),
+                    resolve=lambda name: factory_relay.public_addresses(
+                        name, self.host_networks.public
+                    ),
                     decide=lambda host: self._decide(member, host),
                 )
             if relayed:
@@ -1629,9 +1642,12 @@ class Engine:
             message = json.loads(line)
             sequence, name = message["seq"], message["op"]
             args = message.get("args") or {}
-            if name == "ping":
+            # Read here, in order, so that it precedes what follows it.
+            if "host_networks" in args:
+                self.host_networks.update(args["host_networks"])
+            if name in ("ping", "host-networks"):
                 self.send({"seq": sequence, "ok": True, "data": {}})
-                return
+                return name == "ping"  # only a ping shows the coordinator alive
             operation = self._operation(name)
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             self.stop.set()
@@ -1672,8 +1688,8 @@ def main(argv=None):
             line = source.readline(LINE_LIMIT + 1)
             if not line or len(line) > LINE_LIMIT:
                 break
-            heard[0] = time.monotonic()
-            engine.dispatch(line)
+            if engine.dispatch(line) is not False:
+                heard[0] = time.monotonic()
         engine.stop.set()
 
     engine.send({"event": "ready", "agent": None})

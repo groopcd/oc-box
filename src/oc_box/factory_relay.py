@@ -1295,6 +1295,10 @@ _NOT_PUBLIC = tuple(
 # route, whole or split in parts as VPNs add it, not a local network.
 _ROUTES = {4: "/proc/net/route", 6: "/proc/net/ipv6_route"}
 _LOCAL_PREFIX = {4: 8, 6: 16}
+# Where this namespace's own addresses are listed, beside its routes.
+_ADDRESSES = {4: "/proc/net/fib_trie", 6: "/proc/net/if_inet6"}
+# The most networks a report of the host may hold, and how long it holds.
+_HOST_LIMIT, HOST_LIFETIME = 4096, 30
 
 
 def _assigned_here(ip):
@@ -1340,27 +1344,109 @@ def _on_local_network(ip):
         return True
 
 
+def _inner(ip):
+    """The IPv4 address a mapped or NAT64 one stands for, else ``ip``."""
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        if ip in _NAT64:
+            return ipaddress.ip_address(ip.packed[-4:])
+    return ip
+
+
 def public_address(address):
     """True only for another machine's address on the public Internet.
 
     Neighbours and gateways do not count, whatever their addresses.
     """
     try:
-        ip = ipaddress.ip_address(address)
+        ip = _inner(ipaddress.ip_address(address))
     except ValueError:
         return False
-    if ip.version == 6:
-        inner = ip.ipv4_mapped
-        if inner is None and ip in _NAT64:
-            inner = ipaddress.ip_address(ip.packed[-4:])
-        if inner is None and ip not in _GLOBAL_UNICAST:
-            return False
-        ip = ip if inner is None else inner
+    if ip.version == 6 and ip not in _GLOBAL_UNICAST:
+        return False
     return (
         not any(ip in network for network in _NOT_PUBLIC)
         and not _assigned_here(ip)
         and not _on_local_network(ip)
     )
+
+
+def _own_networks(version):
+    """This namespace's addresses and their networks. Raises when unreadable, or
+    empty: loopback is always there."""
+    found, address = [], None
+    with open(_ADDRESSES[version]) as table:
+        for line in table:
+            words = line.split()
+            if version == 6:
+                address, length = bytes.fromhex(words[0]), int(words[2], 16)
+                found.append(ipaddress.ip_network(address))
+                if length >= _LOCAL_PREFIX[6]:
+                    network = ipaddress.ip_network((address, length), strict=False)
+                    found.append(network)
+            elif words[:1] == ["|--"]:
+                address = words[1]
+            elif words[1:] in (["host", "LOCAL"], ["link", "UNICAST"]):
+                length = int(words[0].lstrip("/"))
+                if length >= _LOCAL_PREFIX[4]:
+                    network = f"{address}/{length}"
+                    found.append(ipaddress.ip_network(network, strict=False))
+    if not found:
+        raise ValueError("no addresses")
+    return found
+
+
+def host_networks():
+    """The host's addresses, attached networks and gateways, for its engine.
+
+    The coordinator reads this on the host, whose other interfaces the container
+    does not see. A family that cannot be read is refused whole. The result is
+    never logged or saved.
+    """
+    report = []
+    for version, everything in ((4, "0.0.0.0/0"), (6, "::/0")):
+        try:
+            found = _local_networks(version) + _own_networks(version)
+            found = [str(net) for net in ipaddress.collapse_addresses(found)]
+        except (OSError, ValueError, IndexError):
+            found = [everything]
+        report += found if len(found) <= _HOST_LIMIT // 2 else [everything]
+    return report
+
+
+class HostNetworks:
+    """The engine's copy of ``host_networks``. Nothing is public without a
+    current, well formed report."""
+
+    def __init__(self, lifetime=HOST_LIFETIME):
+        self._lifetime, self._report = lifetime, None  # (networks, until)
+
+    def update(self, report):
+        try:
+            if not (
+                isinstance(report, list)
+                and 0 < len(report) <= _HOST_LIMIT
+                and all(isinstance(network, str) for network in report)
+            ):
+                raise ValueError("report")
+            networks = tuple(map(ipaddress.ip_network, report))
+        except ValueError:
+            self._report = None
+        else:
+            self._report = networks, time.monotonic() + self._lifetime
+
+    def public(self, address):
+        """``public_address``, and neither the host's nor attached to it."""
+        report = self._report
+        if report is None or time.monotonic() >= report[1]:
+            return False
+        if not public_address(address):
+            return False
+        ip = ipaddress.ip_address(address)
+        return not any(
+            judged in network for judged in {ip, _inner(ip)} for network in report[0]
+        )
 
 
 def resolve_addresses(host, port):
@@ -1373,12 +1459,12 @@ def resolve_addresses(host, port):
     ]
 
 
-def public_addresses(host):
+def public_addresses(host, public=public_address):
     """Resolve outside the sandbox and drop every non-public address."""
     return [
         (family, address)
         for family, address in resolve_addresses(host, 443)
-        if public_address(address[0])
+        if public(address[0])
     ]
 
 

@@ -22,7 +22,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from oc_box import factory_agent, factory_engine, factory_sandbox
+from oc_box import factory_agent, factory_engine, factory_orch_host, factory_sandbox
 from oc_box import factory_relay as relay
 from test_factory_agent import AgentFixture
 from test_factory_sandbox import HOME, namespaces_available
@@ -602,11 +602,12 @@ class PublicAddressTests(RouteCase):
                     services.enable(host, port)
 
 
-# In namespaces of its own: a veth pair on public prefixes, with gateways and a
-# default route split in parts. Prints what counts as public there.
-NEIGHBOURS = r"""
+# Namespaces of the script's own, and netlink to give them interfaces and routes.
+NAMESPACE = r"""
 import json, os, socket, struct, sys
 from oc_box import factory_relay, factory_sandbox
+
+EMPTY = struct.pack("BBHiII", 0, 0, 0, 0, 0, 0)
 
 def attr(kind, data):
     size = 4 + len(data)
@@ -619,44 +620,117 @@ def netlink(kind, body, flags=0x605):  # request, acknowledge, create
         if error:
             raise OSError(-error, os.strerror(-error))
 
-def route(family, to=None, length=0, via=None, scope=0):
+def link_message(name, flags=0):
+    return struct.pack("BBHiII", 0, 0, 0, socket.if_nametoindex(name), flags, flags)
+
+def veth(name, peer):
+    other = attr(1, EMPTY + attr(3, peer.encode() + b"\0"))
+    kind = attr(18, attr(1, b"veth") + attr(2, other))
+    try:
+        netlink(16, EMPTY + attr(3, name.encode() + b"\0") + kind)
+    except OSError:
+        sys.exit(77)
+
+def up(*names):
+    for name in names:
+        netlink(16, link_message(name, 1), 0x5)
+
+def address(name, family, text, length):
+    packed = socket.inet_pton(family, text)
+    body = struct.pack("BBBBI", family, length, 0x02, 0, socket.if_nametoindex(name))
+    netlink(20, body + attr(1, packed) + attr(2, packed))
+
+def route(name, family, to=None, length=0, via=None, scope=0):
     body = struct.pack("BBBBBBBBI", family, length, 0, 0, 254, 3, scope, 1, 0)
-    body += attr(4, struct.pack("I", index))
-    for kind, address in ((1, to), (5, via)):
-        if address:
-            body += attr(kind, socket.inet_pton(family, address))
+    body += attr(4, struct.pack("I", socket.if_nametoindex(name)))
+    for kind, value in ((1, to), (5, via)):
+        if value:
+            body += attr(kind, socket.inet_pton(family, value))
     netlink(24, body)
 
 factory_sandbox._new_namespaces(os.getgid())
 factory_sandbox._loopback_up()
-empty = struct.pack("BBHiII", 0, 0, 0, 0, 0, 0)
-peer = attr(1, empty + attr(3, b"lan1\0"))
-kind = attr(18, attr(1, b"veth") + attr(2, peer))
-try:
-    netlink(16, empty + attr(3, b"lan0\0") + kind)
-except OSError:
-    sys.exit(77)
-for name in ("lan0", "lan1"):
-    number = socket.if_nametoindex(name)
-    netlink(16, struct.pack("BBHiII", 0, 0, 0, number, 1, 1), 0x5)  # up
-index = socket.if_nametoindex("lan0")
-for family, address, length in (
-    (socket.AF_INET, "93.184.0.1", 24),
-    (socket.AF_INET6, "2600:db0:1::1", 64),
-):
-    packed = socket.inet_pton(family, address)
-    body = struct.pack("BBBBI", family, length, 0x02, 0, index)
-    netlink(20, body + attr(1, packed) + attr(2, packed))
-route(socket.AF_INET, via="93.184.0.254")
-route(socket.AF_INET6, via="2600:db0:1::fe")
-route(socket.AF_INET, "0.0.0.0", 1, scope=253)
-route(socket.AF_INET6, "2000::", 3)
+"""
+
+# A veth pair on public prefixes, with gateways and a default route split in
+# parts. Prints what counts as public there.
+NEIGHBOURS = (
+    NAMESPACE
+    + r"""
+veth("lan0", "lan1")
+up("lan0", "lan1")
+address("lan0", socket.AF_INET, "93.184.0.1", 24)
+address("lan0", socket.AF_INET6, "2600:db0:1::1", 64)
+route("lan0", socket.AF_INET, via="93.184.0.254")
+route("lan0", socket.AF_INET6, via="2600:db0:1::fe")
+route("lan0", socket.AF_INET, "0.0.0.0", 1, scope=253)
+route("lan0", socket.AF_INET6, "2000::", 3)
 print(json.dumps({a: factory_relay.public_address(a) for a in sys.argv[1:]}))
 """
+)
+
+# A host with a second interface, and a container that sees only its link to
+# the host, as pasta mirrors one interface.
+SECOND_INTERFACE = (
+    NAMESPACE
+    + r"""
+veth("host0", "guest0")
+veth("other0", "other1")
+up("host0", "other0", "other1")
+address("host0", socket.AF_INET, "10.0.0.1", 24)
+address("other0", socket.AF_INET, "151.101.5.1", 24)
+address("other0", socket.AF_INET6, "2600:db0:9::1", 64)
+server = socket.create_server(("151.101.5.1", 8080))
+report = factory_relay.host_networks()
+ready, go = os.pipe(), os.pipe()
+guest = os.fork()
+if not guest:
+    factory_sandbox._syscall(
+        factory_sandbox._SYS_UNSHARE, factory_sandbox._CLONE_NEWNET
+    )
+    factory_sandbox._loopback_up()
+    os.write(ready[1], b"1")
+    os.read(go[0], 1)
+    up("guest0")
+    address("guest0", socket.AF_INET, "10.0.0.2", 24)
+    route("guest0", socket.AF_INET, via="10.0.0.1")
+    host = factory_relay.HostNetworks()
+    host.update(report)
+    seen = {
+        name: [factory_relay.public_address(name), host.public(name)]
+        for name in ("151.101.5.1", "151.101.5.9", "2600:db0:9::1", "1.1.1.1")
+    }
+    for label, public in (("alone", factory_relay.public_address), ("told", host.public)):
+        path = f"{sys.argv[1]}/{label}"
+        proxy = factory_relay.OpenProxy(path, public=public)
+        client = socket.socket(socket.AF_UNIX)
+        client.connect(path)
+        client.sendall(b"CONNECT 151.101.5.1:8080 HTTP/1.1\r\n\r\n")
+        seen[label] = client.recv(64).split()[1].decode()
+    print(json.dumps(seen), flush=True)
+    os._exit(0)
+os.read(ready[0], 1)
+netlink(16, link_message("guest0") + attr(19, struct.pack("I", guest)), 0x5)
+os.write(go[1], b"1")
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(guest, 0)[1]))
+"""
+)
 
 
 @unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
-class NeighbourTests(unittest.TestCase):
+class NamespaceTests(unittest.TestCase):
+    def run_script(self, script, *arguments):
+        done = subprocess.run(
+            [sys.executable, "-B", "-c", script, *arguments],
+            env={**os.environ, "PYTHONPATH": str(Path(relay.__file__).parents[1])},
+            capture_output=True,
+            timeout=60,
+        )
+        if done.returncode == 77:
+            self.skipTest("this kernel cannot make a veth pair here")
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        return json.loads(done.stdout)
+
     def test_a_neighbour_on_a_public_prefix_is_refused(self):
         expected = {
             "93.184.0.7": False,
@@ -667,16 +741,179 @@ class NeighbourTests(unittest.TestCase):
             "93.184.216.34": True,
             "2606:4700::1": True,
         }
-        done = subprocess.run(
-            [sys.executable, "-B", "-c", NEIGHBOURS, *expected],
-            env={**os.environ, "PYTHONPATH": str(Path(relay.__file__).parents[1])},
-            capture_output=True,
-            timeout=60,
+        self.assertEqual(self.run_script(NEIGHBOURS, *expected), expected)
+
+    def test_the_hosts_other_interfaces_are_refused_once_it_reports_them(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.assertEqual(
+            self.run_script(SECOND_INTERFACE, directory.name),
+            {
+                # [the container's own view, with the host's report]
+                "151.101.5.1": [True, False],
+                "151.101.5.9": [True, False],
+                "2600:db0:9::1": [True, False],
+                "1.1.1.1": [True, True],
+                "alone": "200",
+                "told": "403",
+            },
         )
-        if done.returncode == 77:
-            self.skipTest("this kernel cannot make a veth pair here")
-        self.assertEqual(done.returncode, 0, done.stderr.decode())
-        self.assertEqual(json.loads(done.stdout), expected)
+
+
+FIB_TRIE = """Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+        /0 link UNICAST
+     +-- 151.101.5.0/24 2 0 1
+        |-- 151.101.5.0
+           /24 link UNICAST
+        |-- 151.101.9.0
+           /24 universe UNICAST
+
+Local:
+     |-- 127.0.0.0
+        /8 host LOCAL
+     |-- 93.184.0.1
+        /32 host LOCAL
+     |-- 151.101.5.1
+        /32 host LOCAL
+     |-- 151.101.5.255
+        /32 link BROADCAST
+"""
+IF_INET6 = """00000000000000000000000000000001 01 80 10 80       lo
+26000db0000900000000000000000001 03 40 00 80   eth1
+"""
+
+
+class HostReportTests(RouteCase):
+    def addresses(self, four=FIB_TRIE, six=IF_INET6):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        paths = {4: f"{directory.name}/fib_trie", 6: f"{directory.name}/if_inet6"}
+        for version, content in ((4, four), (6, six)):
+            if content is not None:
+                Path(paths[version]).write_text(content)
+        patcher = unittest.mock.patch.object(relay, "_ADDRESSES", paths)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_report_holds_every_address_network_and_gateway(self):
+        self.routes(
+            four=(
+                ("0.0.0.0", "93.184.100.1", "0.0.0.0"),
+                ("93.184.0.0", "0.0.0.0", "255.255.255.0"),
+            ),
+            six=(("::", 0, "fe80::1"), ("2600:db0:8::", 48, "::")),
+        )
+        self.addresses()
+        self.assertEqual(
+            relay.host_networks(),
+            [
+                "93.184.0.0/24",
+                "93.184.100.1/32",
+                "127.0.0.0/8",
+                "151.101.5.0/24",
+                "::1/128",
+                "2600:db0:8::/48",
+                "2600:db0:9::/64",
+                "fe80::1/128",
+            ],
+        )
+
+    def test_a_family_that_cannot_be_read_is_refused_whole(self):
+        self.routes()
+        many = "".join(
+            f"     |-- 93.{n // 100}.{n % 100}.1\n        /32 host LOCAL\n"
+            for n in range(3000)
+        )
+        for label, four, six in (
+            ("absent", None, None),
+            ("empty", "", ""),
+            ("unclear", "|--\n/24 host LOCAL\n", "short\n"),
+            ("too many", many, None),
+        ):
+            with self.subTest(label):
+                self.addresses(four, six)
+                self.assertEqual(relay.host_networks(), ["0.0.0.0/0", "::/0"])
+
+    def test_nothing_is_public_without_a_current_report(self):
+        self.routes()
+        host = relay.HostNetworks(lifetime=0.3)
+        self.assertFalse(host.public("1.1.1.1"))
+        report = ["127.0.0.0/8", "151.101.5.0/24", "2600:db0:9::/64"]
+        host.update(report)
+        self.assertTrue(host.public("1.1.1.1"))
+        for address in (
+            "151.101.5.1",
+            "::ffff:151.101.5.1",
+            "64:ff9b::9765:501",
+            "2600:db0:9::5",
+            "10.0.0.1",
+            "nonsense",
+        ):
+            self.assertFalse(host.public(address), address)
+        time.sleep(0.4)
+        self.assertFalse(host.public("1.1.1.1"))
+        for wrong in (
+            None,
+            [],
+            "1.1.1.1/32",
+            [1],
+            ["151.101.5.1/24"],
+            ["nonsense"],
+            ["9.9.9.9/32"] * 5000,
+        ):
+            host.update(report)
+            host.update(wrong)
+            self.assertFalse(host.public("1.1.1.1"), str(wrong)[:40])
+
+
+class HostReportDeliveryTests(RouteCase):
+    def test_an_engine_hears_the_report_with_init_and_then_again(self):
+        script = (
+            "import json, sys\n"
+            "sys.stdin.readline()\n"
+            "print(json.dumps({'event': 'ready'}), flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    message = json.loads(line)\n"
+            "    seen = [message['op'], message['args'].get('host_networks')]\n"
+            "    print(json.dumps({'event': 'seen', 'seen': seen}), flush=True)\n"
+            "    print(json.dumps({'seq': message['seq'], 'ok': True, 'data': {}}))\n"
+            "    sys.stdout.flush()\n"
+        )
+        seen, again = [], threading.Event()
+
+        def on_event(event):
+            seen.append(event["seen"])
+            if event["seen"][0] == "host-networks":
+                again.set()
+
+        with (
+            unittest.mock.patch.object(relay, "host_networks", lambda: ["::1/128"]),
+            unittest.mock.patch.object(factory_orch_host, "_HOST_SECONDS", 0.05),
+        ):
+            link = factory_orch_host.EngineLink(
+                [sys.executable, "-c", script], b"{}", on_event=on_event
+            )
+            self.addCleanup(link.close, wait=10)
+            link.call("ping")
+            link.call("init", {"mode": "tool"})
+            self.assertTrue(again.wait(10))
+        self.assertEqual(
+            seen[:3],
+            [["ping", None], ["init", ["::1/128"]], ["host-networks", ["::1/128"]]],
+        )
+
+    def test_the_engine_takes_a_report_in_order_and_not_as_a_sign_of_life(self):
+        self.routes()
+        engine = factory_engine.Engine(io.BytesIO())
+        self.assertFalse(engine.host_networks.public("1.1.1.1"))
+        report = {"host_networks": ["127.0.0.0/8"]}
+        line = json.dumps({"seq": 1, "op": "host-networks", "args": report})
+        self.assertIs(engine.dispatch(line), False)
+        self.assertTrue(engine.host_networks.public("1.1.1.1"))
+        self.assertIs(engine.dispatch(json.dumps({"seq": 2, "op": "ping"})), True)
 
 
 def query(name, kind=1, flags=0x0100, questions=1, group=1, ident=7):
@@ -861,11 +1098,11 @@ class EngineNetworkTests(unittest.TestCase):
         args.update(agent=f"t{self.opened}", ref="x/m", base="HEAD", rules=[])
         with (
             unittest.mock.patch.object(factory_engine, "EngineAgent", Agent),
-            unittest.mock.patch.object(relay, "EgressProxy") as gate,
+            unittest.mock.patch.object(relay, "EgressProxy") as self.gate,
             unittest.mock.patch.object(self.engine, "_watch"),
         ):
             self.engine.op_open(args)
-        return made, gate.called
+        return made, self.gate.called
 
     def test_true_opens_the_network_and_ask_keeps_the_approved_host_gate(self):
         for network in (True, "ask", False, None):
@@ -877,6 +1114,15 @@ class EngineNetworkTests(unittest.TestCase):
                     ("open" if network is True else None, *[network == "ask"] * 2),
                 )
                 self.assertEqual(gated, network == "ask")
+                self.assertEqual(made["public"], self.engine.host_networks.public)
+
+    def test_the_approved_host_gate_refuses_the_hosts_networks(self):
+        self.open(network="ask")
+        resolve = self.gate.call_args.kwargs["resolve"]
+        self.assertEqual(resolve("1.1.1.1"), [])  # nothing reported yet
+        self.engine.host_networks.update(["127.0.0.0/8", "9.9.9.0/24"])
+        self.assertEqual(resolve("9.9.9.9"), [])
+        self.assertTrue(resolve("1.1.1.1"))
 
     def test_any_other_value_opens_nothing(self):
         for network in ("open", "yes", 1, "false"):
