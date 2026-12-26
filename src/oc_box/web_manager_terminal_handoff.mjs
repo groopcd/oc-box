@@ -29,9 +29,8 @@ function sizeFor(metrics) {
 }
 
 function inputEvent(event) {
-  if (event?.type === "beforeinput") {
-    return ["insertText", "insertCompositionText"].includes(event.inputType) && event.dataTransfer == null;
-  }
+  if (event?.type === "compositionend") return true;
+  if (event?.type === "beforeinput") return event.inputType === "insertText" && event.dataTransfer == null;
   if (event?.type !== "keydown" || event.isComposing === true) return false;
   if ((event.ctrlKey || event.metaKey) &&
       (event.code === "KeyV" || event.key === "v" || event.key === "V")) return false;

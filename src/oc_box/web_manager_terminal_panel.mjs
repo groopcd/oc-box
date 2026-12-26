@@ -146,10 +146,10 @@ const boundSize = (value, max) => Math.min(max, Math.max(1, value));
  * - mountInput(surface, {input, signal}) mounts a fresh reviewed user-input
  *   adapter for each active surface lease, with listeners tied to signal.
  *   Returns a synchronous disposer. It receives no viewport or output. Call
- *   input(event, Uint8Array) synchronously inside a focused native keyboard
- *   or IME text handler (review composition/deduplication per browser). No
- *   clipboard, password UI, implicit commands, auto-replies, recording, or
- *   programmatic input. The output renderer has no input path.
+ *   input(event, Uint8Array) synchronously inside a focused native keyboard,
+ *   text or compositionend handler. No clipboard, password UI, implicit
+ *   commands, auto-replies, recording, or programmatic input. The output
+ *   renderer has no input path.
  *
  * Use show("terminals"|null) for view changes, destroy() on unmount or scope
  * loss. Leaving aborts pending transport and discards late results; it is not
@@ -899,45 +899,93 @@ export function createManagerTerminalTransport(window, { sign, current, singleLi
   return Object.freeze(transport);
 }
 
-const keys = new Map([
-  ["Enter", "\r"], ["Tab", "\t"], ["Backspace", "\x7f"], ["Escape", "\x1b"],
-  ["ArrowUp", "\x1b[A"], ["ArrowDown", "\x1b[B"], ["ArrowRight", "\x1b[C"], ["ArrowLeft", "\x1b[D"],
-  ["Home", "\x1b[H"], ["End", "\x1b[F"], ["Delete", "\x1b[3~"], ["Insert", "\x1b[2~"],
-  ["PageUp", "\x1b[5~"], ["PageDown", "\x1b[6~"],
-  ["F1", "\x1bOP"], ["F2", "\x1bOQ"], ["F3", "\x1bOR"], ["F4", "\x1bOS"],
-  ["F5", "\x1b[15~"], ["F6", "\x1b[17~"], ["F7", "\x1b[18~"], ["F8", "\x1b[19~"],
-  ["F9", "\x1b[20~"], ["F10", "\x1b[21~"], ["F11", "\x1b[23~"], ["F12", "\x1b[24~"],
+// xterm encoding. The modifier parameter is 1, plus Shift 1, Alt 2, Control 4.
+const letterKeys = new Map([
+  ["ArrowUp", "A"], ["ArrowDown", "B"], ["ArrowRight", "C"], ["ArrowLeft", "D"], ["Home", "H"], ["End", "F"],
+  ["F1", "P"], ["F2", "Q"], ["F3", "R"], ["F4", "S"],
+]);
+const tildeKeys = new Map([
+  ["Insert", 2], ["Delete", 3], ["PageUp", 5], ["PageDown", 6], ["F5", 15], ["F6", 17], ["F7", 18], ["F8", 19],
+  ["F9", 20], ["F10", 21], ["F11", 23], ["F12", 24],
+]);
+const controlKeys = new Map([
+  [" ", "\x00"], ["@", "\x00"], ["[", "\x1b"], ["\\", "\x1c"], ["]", "\x1d"], ["^", "\x1e"], ["_", "\x1f"],
+  ["/", "\x1f"],
 ]);
 
-function mountTerminalInput(surface, { input, signal }) {
+/** The text a key press sends, or undefined to leave it to the browser and its text events. */
+export function terminalKey(event, mac = false) {
+  const { key, code, shiftKey: shift, altKey: alt, ctrlKey: control, metaKey: meta } = event;
+  // Compositions, AltGr characters and the browser's own Command shortcuts.
+  if (event.isComposing || meta || event.getModifierState?.("AltGraph")) return undefined;
+  if (control && !shift && !alt && code === "BracketRight") return "\x1d";
+  const modifiers = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (control ? 4 : 0);
+  const letter = letterKeys.get(key);
+  if (letter !== undefined) {
+    if (modifiers > 1) return `\x1b[1;${modifiers}${letter}`;
+    return key.startsWith("F") ? `\x1bO${letter}` : `\x1b[${letter}`;
+  }
+  const number = tildeKeys.get(key);
+  if (number !== undefined) {
+    // Shift+Insert pastes, Control+Insert copies, Control+Page keys switch tabs.
+    if ((key === "Insert" && (shift || control)) || (modifiers === 5 && key.startsWith("Page"))) return undefined;
+    return modifiers > 1 ? `\x1b[${number};${modifiers}~` : `\x1b[${number}~`;
+  }
+  const escape = alt ? "\x1b" : "";
+  if (key === "Enter") return `${escape}\r`;
+  if (key === "Tab") return control || alt ? undefined : shift ? "\x1b[Z" : "\t";
+  if (key === "Backspace") return `${escape}${control ? "\b" : "\x7f"}`;
+  if (key === "Escape") return "\x1b";
+  if (typeof key !== "string" || key.length !== 1) return undefined;
+  if (control) {
+    if (alt) return undefined; // AltGr, as Windows reports it.
+    // A non-Latin layout keeps its Control letters by key position.
+    const name = /^[a-z]$/iu.test(key) ? key
+      : !/^[\x20-\x7e]$/u.test(key) && /^Key[A-Z]$/u.test(code) ? code[3] : "";
+    if (!name) return controlKeys.get(key);
+    // Control+V pastes; Control+Shift letters stay with the browser.
+    return shift || name.toLowerCase() === "v" ? undefined
+      : String.fromCharCode(name.toUpperCase().charCodeAt(0) - 64);
+  }
+  // Alt is Meta, except on macOS where Option types characters.
+  return alt && !mac ? `\x1b${key}` : undefined;
+}
+
+export function mountTerminalInput(surface, { input, signal }) {
   const control = element(surface.ownerDocument, "textarea");
+  const mac = surface.ownerDocument.defaultView?.navigator?.platform?.startsWith("Mac") === true;
   control.setAttribute("aria-label", "Terminal input");
   control.autocomplete = "off";
   control.spellcheck = false;
   control.rows = 1;
   surface.append(control);
   const options = { signal };
+  const commit = (event, text) => {
+    if (event.isTrusted && typeof text === "string" && text.length > 0 && text.length <= inputLimit) {
+      input(event, encoder.encode(text));
+    }
+  };
   control.addEventListener("keydown", event => {
-    if (!event.isTrusted || event.isComposing || event.altKey || event.metaKey) return;
-    let text;
-    if (event.ctrlKey && !event.shiftKey && /^[a-z]$/iu.test(event.key) &&
-        event.key.toLowerCase() !== "v") text = String.fromCharCode(event.key.toUpperCase().charCodeAt(0) - 64);
-    else if (event.ctrlKey && !event.shiftKey && (event.key === "]" || event.code === "BracketRight")) text = "\x1d";
-    else if (!event.ctrlKey && event.shiftKey && event.key === "Tab") text = "\x1b[Z";
-    else if (!event.ctrlKey && !event.shiftKey) text = keys.get(event.key);
+    if (!event.isTrusted) return;
+    const text = terminalKey(event, mac);
     if (text !== undefined) {
       event.preventDefault();
       input(event, encoder.encode(text));
     }
   }, options);
   control.addEventListener("beforeinput", event => {
+    // A composition (dead keys, input methods) must run undisturbed; only its
+    // result is sent, from compositionend.
+    if (event.isComposing || event.inputType === "insertCompositionText") return;
     event.preventDefault();
-    // Forward only committed text. No composition previews, paste, drop or autofill.
-    if (event.isTrusted && (event.inputType === "insertText" || event.inputType === "insertCompositionText") &&
-        !event.isComposing && event.dataTransfer == null && typeof event.data === "string" &&
-        event.data.length > 0 && event.data.length <= inputLimit) input(event, encoder.encode(event.data));
+    // Forward only typed text. No drop or autofill.
+    if (event.inputType === "insertText" && event.dataTransfer == null) commit(event, event.data);
   }, options);
-  control.addEventListener("input", () => { control.value = ""; }, options);
+  control.addEventListener("compositionend", event => {
+    commit(event, event.data);
+    control.value = "";
+  }, options);
+  control.addEventListener("input", event => { if (!event.isComposing) control.value = ""; }, options);
   for (const type of ["paste", "drop"]) control.addEventListener(type, event => event.preventDefault(), options);
   return () => { control.value = ""; control.remove(); };
 }

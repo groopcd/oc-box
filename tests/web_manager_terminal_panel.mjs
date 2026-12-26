@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createManagerTerminalPanel, createManagerTerminalTransport } from "../src/oc_box/web_manager_terminal_panel.mjs";
+import {
+  createManagerTerminalPanel, createManagerTerminalTransport, mountTerminalInput, terminalKey,
+} from "../src/oc_box/web_manager_terminal_panel.mjs";
 import { viewportByteLimit } from "../src/oc_box/web_manager_terminal_viewport.mjs";
 
 function wireFixture(timers = { setTimeout, clearTimeout }) {
@@ -255,7 +257,7 @@ function fixture(inputOptions = {}) {
   let pump = null;
   const origin = "http://manager.fixture.localhost:8124";
   const window = Object.assign(new EventTarget(), {
-    Event: FixtureEvent, MouseEvent: FixtureEvent, KeyboardEvent: FixtureEvent, InputEvent: FixtureEvent,
+    Event: FixtureEvent, MouseEvent: FixtureEvent, KeyboardEvent: FixtureEvent, InputEvent: FixtureEvent, CompositionEvent: FixtureEvent,
     origin, location: { origin }, navigator: { userActivation: { isActive: true } },
     open(url, target, features) {
       assert.deepEqual([url, target, features], ["about:blank", "_blank", "popup,width=800,height=480"]);
@@ -364,7 +366,7 @@ function fixture(inputOptions = {}) {
     allowPopup() {
       const listeners = new Map();
       const popup = {
-        Event: FixtureEvent, MouseEvent: FixtureEvent, KeyboardEvent: FixtureEvent, InputEvent: FixtureEvent,
+        Event: FixtureEvent, MouseEvent: FixtureEvent, KeyboardEvent: FixtureEvent, InputEvent: FixtureEvent, CompositionEvent: FixtureEvent,
         origin, location: { href: "about:blank" }, opener: window, closed: false,
         close() { this.closed = true; },
         addEventListener(type, fn, { signal }) { listeners.set(type, { fn, signal }); },
@@ -570,6 +572,7 @@ test("only focused trusted keyboard or IME input can send one bounded copied fra
   f.key(bytes, { type: "paste" });
   f.key(bytes, { type: "beforeinput", inputType: "insertFromPaste" });
   f.key(bytes, { type: "beforeinput", inputType: "insertFromDrop" });
+  f.key(bytes, { type: "beforeinput", inputType: "insertCompositionText" });
   f.key(bytes, { type: "beforeinput", inputType: "insertText", dataTransfer: {} });
   f.key(bytes, { key: "v", ctrlKey: true });
   f.key(bytes, { code: "KeyV", metaKey: true });
@@ -596,7 +599,7 @@ test("only focused trusted keyboard or IME input can send one bounded copied fra
   entry.submit(event, bytes);
   assert.equal(f.calls.length, 3);
   const max = new Uint8Array(64 * 1024).fill(0x61);
-  f.key(max, { type: "beforeinput", inputType: "insertCompositionText" });
+  f.key(max, { type: "compositionend" });
   assert.equal(f.calls.at(-1).args[0].byteLength, max.byteLength);
   await f.respond(false);
   assert.match(f.notices()[1], /Input delivery was not verified\. Do not replay/);
@@ -700,7 +703,7 @@ test("redock admits fresh input without letting a retired adapter or pending fit
   assert.equal(popup.closed, true);
   pendingFit(); // A browser timer callback already scheduled before the return.
   assert.equal(measurements, 0);
-  f.key(Uint8Array.of(65), { entry: originalDock, type: "beforeinput", inputType: "insertCompositionText" });
+  f.key(Uint8Array.of(65), { entry: originalDock, type: "compositionend" });
   f.key(Uint8Array.of(66), { entry: popupInput });
   assert.deepEqual(f.kinds(), ["requestAttach"]);
   for (const retired of [originalDock, popupInput]) {
@@ -1133,4 +1136,65 @@ test("a frame interrupted by removal cannot paint or invoke input", () => {
   assert.deepEqual(f.mount.children, []);
   assert.deepEqual(f.kinds(), ["requestAttach"]);
   assert.ok(f.calls[0].options.signal.aborted);
+});
+
+function inputFixture() {
+  const sent = [], listeners = new Map();
+  const control = {
+    value: "", setAttribute() {}, remove() {},
+    addEventListener(type, fn) { listeners.set(type, fn); },
+  };
+  const surface = { append() {}, ownerDocument: { createElement: () => control, defaultView: { navigator: {} } } };
+  mountTerminalInput(surface, {
+    signal: new AbortController().signal,
+    input: (_, bytes) => sent.push(new TextDecoder().decode(bytes)),
+  });
+  const emit = (type, fields) => {
+    const event = { type, isTrusted: true, dataTransfer: null, ...fields, preventDefault() { event.prevented = true; } };
+    listeners.get(type)(event);
+    return event;
+  };
+  return { sent, control, emit };
+}
+
+test("a dead key or input method composes undisturbed and sends its result once", () => {
+  const f = inputFixture();
+  f.emit("keydown", { key: "Dead", code: "Backslash" });
+  const preview = f.emit("beforeinput", { inputType: "insertCompositionText", data: "~", isComposing: true });
+  f.control.value = "~";
+  f.emit("input", { isComposing: true });
+  assert.equal(preview.prevented, undefined);
+  assert.equal(f.control.value, "~");
+  f.emit("keydown", { key: "a", code: "KeyA", isComposing: true });
+  f.emit("beforeinput", { inputType: "insertCompositionText", data: "\u00e3", isComposing: true });
+  assert.deepEqual(f.sent, []);
+  f.emit("compositionend", { data: "\u00e3" });
+  f.emit("compositionend", { data: "" });
+  assert.deepEqual(f.sent, ["\u00e3"]);
+  assert.equal(f.control.value, "");
+  assert.equal(f.emit("beforeinput", { inputType: "insertText", data: "@" }).prevented, true);
+  assert.deepEqual(f.sent, ["\u00e3", "@"]);
+});
+
+test("modifier keys use the terminal encodings and browser shortcuts stay with the browser", () => {
+  const press = (key, modifiers = "", more = {}) => terminalKey({
+    key, code: more.code ?? (key.length === 1 ? `Key${key.toUpperCase()}` : key),
+    ctrlKey: modifiers.includes("C"), shiftKey: modifiers.includes("S"), altKey: modifiers.includes("A"),
+    metaKey: modifiers.includes("M"), ...more,
+  }, more.mac);
+  for (const [key, modifiers, expected] of [
+    ["b", "A", "\x1bb"], [".", "A", "\x1b."], ["B", "AS", "\x1bB"], ["Backspace", "A", "\x1b\x7f"],
+    ["Backspace", "C", "\b"], ["Enter", "", "\r"], ["Enter", "S", "\r"], ["Enter", "A", "\x1b\r"],
+    ["ArrowLeft", "", "\x1b[D"], ["ArrowLeft", "C", "\x1b[1;5D"], ["ArrowLeft", "A", "\x1b[1;3D"],
+    ["ArrowUp", "S", "\x1b[1;2A"], ["ArrowLeft", "CS", "\x1b[1;6D"], ["Home", "S", "\x1b[1;2H"],
+    ["Delete", "C", "\x1b[3;5~"], ["F1", "", "\x1bOP"], ["F5", "S", "\x1b[15;2~"], ["Tab", "S", "\x1b[Z"],
+    ["a", "C", "\x01"], ["c", "C", "\x03"], [" ", "C", "\x00"], ["\\", "C", "\x1c"], ["[", "C", "\x1b"],
+    ["/", "C", "\x1f"], ["_", "CS", "\x1f"],
+  ]) assert.equal(press(key, modifiers), expected, `${modifiers} ${key}`);
+  assert.equal(press("\u0441", "C", { code: "KeyC" }), "\x03");
+  for (const [key, modifiers, more] of [
+    ["a", ""], ["v", "C"], ["V", "CS"], ["C", "CS"], ["Insert", "S"], ["Insert", "C"], ["PageUp", "C"],
+    ["-", "C"], ["c", "M"], ["Dead", ""], ["\u20ac", "CA"], ["b", "A", { mac: true }],
+    ["@", "", { getModifierState: () => true }],
+  ]) assert.equal(press(key, modifiers, more), undefined, `${modifiers} ${key}`);
 });

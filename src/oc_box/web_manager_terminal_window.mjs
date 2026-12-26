@@ -27,8 +27,9 @@ function key(event, input, document) {
   if (event.isTrusted !== true || !input.contains(event.target) || !input.contains(event.currentTarget) ||
       input.ownerDocument !== document || !input.isConnected || !input.contains(document.activeElement) ||
       !document.hasFocus()) return false;
-  return event.type === "beforeinput" ? event instanceof view.InputEvent
-    : event.type === "keydown" && event instanceof view.KeyboardEvent;
+  if (event.type === "beforeinput") return event instanceof view.InputEvent;
+  if (event.type === "compositionend") return event instanceof view.CompositionEvent;
+  return event.type === "keydown" && event instanceof view.KeyboardEvent;
 }
 
 /**

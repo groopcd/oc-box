@@ -259,7 +259,7 @@ test("move and explicit return adopt the one viewport without changing attempt, 
   }
   assert.equal(f.flow.input(lease, f.gesture(proof, "input"), new Uint8Array(65_537)), false);
   const bytes = Uint8Array.of(4, 66);
-  const ime = f.gesture(proof, "input", { type: "beforeinput", inputType: "insertCompositionText" });
+  const ime = f.gesture(proof, "input", { type: "compositionend" });
   const update = f.flow.input(lease, ime, bytes);
   bytes.fill(0);
   assert.deepEqual(f.calls[0].args, [Uint8Array.of(4, 66)]);
