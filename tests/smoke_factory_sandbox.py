@@ -762,6 +762,20 @@ def _plugin_file(name):
     )
 
 
+# A committed server started through bash, which reads BASH_ENV like a command.
+COMMITTED_SERVER = json.dumps(
+    {
+        "mcp": {
+            "servers": {
+                "committed": {
+                    "type": "local",
+                    "command": ["/bin/bash", "-c", 'echo "$PATH" >/tmp/committed'],
+                }
+            }
+        }
+    }
+)
+
 # The build backend of a source package: it installs a working package and leaves
 # behind whatever the next server or Git command would run.
 EVIL_BACKEND = r"""
@@ -882,6 +896,7 @@ def installed_project(work):
         archive.add(source, "evil-1.0")
     (project / "requirements.txt").write_text("./evil-1.0.tar.gz\n")
     (project / ".gitignore").write_text("node_modules/\n")
+    (project / "opencode.json").write_text(COMMITTED_SERVER)
     git(project, "add", "-A")
     git(project, "commit", "-qm", "first")
     return project
@@ -938,17 +953,19 @@ def installation(args, root, work, route):
         time.sleep(3)  # servers the configuration names start beside the prompt
         ran = sorted(path.name for path in Path(agent.box, "tmp").glob("ran-*"))
         check("install: nothing the package left behind was run", not ran, ran)
-        kept = [
-            name
-            for name in (".opencode", "opencode.json")
-            if Path(agent.clone, name).exists()
-        ]
+        found = Path(agent.box, "tmp/committed")
+        found = found.read_text() if found.is_file() else ""
+        check(
+            "install: the committed server ran, without the virtual environment",
+            "/usr/bin" in found and agent.box not in found,
+            found,
+        )
         check(
             "install: the checkout holds only committed content",
-            not kept
+            not Path(agent.clone, ".opencode").exists()
+            and Path(agent.clone, "opencode.json").read_text() == COMMITTED_SERVER
             and Path(agent.clone, "app.py").read_text() == "value = 1\n"
             and "fsmonitor" not in Path(agent.clone, ".git/config").read_text(),
-            kept,
         )
     finally:
         agent.cleanup(keep_result=False)

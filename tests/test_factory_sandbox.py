@@ -437,6 +437,28 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(causes - activity_log.FACTORY_CAUSES, set())
 
 
+class CommandSetupTests(unittest.TestCase):
+    def test_the_variables_reach_only_the_shell_tools_commands_once(self):
+        with tempfile.NamedTemporaryFile("w") as startup:
+            added = {"PATH": "/a b:/usr/bin:/bin", "EXTRA": "it's $HOME"}
+            startup.write(sandbox.command_setup(1_000_000, added))
+            startup.flush()
+            script = 'echo "$PATH|${EXTRA-}"; PATH=/x:$PATH bash -c \'echo "$PATH"\''
+            env = {"PATH": "/usr/bin:/bin", "BASH_ENV": startup.name}
+            for session, expected in (
+                ("ses_1", [f"{added['PATH']}|it's $HOME", f"/x:{added['PATH']}"]),
+                ("", ["/usr/bin:/bin|", "/x:/usr/bin:/bin"]),
+            ):
+                done = subprocess.run(
+                    ["/bin/bash", "-c", script],
+                    env={**env, "OPENCODE_SESSION_ID": session},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(done.stdout.splitlines(), expected)
+
+
 class SystemCallFilterTests(unittest.TestCase):
     ALLOW, EPERM, ENOSYS = 0x7FFF0000, 0x50000 | errno.EPERM, 0x50000 | errno.ENOSYS
 

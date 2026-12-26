@@ -1143,6 +1143,20 @@ class Agent:
         _remove_tree(self.venv)  # its programs would come first on PATH
         _remove_tree(os.path.join(self.box, "uv-cache"))
 
+    def _for_commands_only(self, env):
+        """Take from the server's ``env`` what only commands get, and return it.
+
+        The server must find system tools only: it runs ``git`` and ``rg`` with
+        its keys, and a package could have left its own in the virtual
+        environment or in what the package cache installs.
+        """
+        found = {n: env.pop(n) for n in ("VIRTUAL_ENV", "UV_CACHE_DIR") if n in env}
+        own, paths = os.path.join(self.venv, "bin"), env["PATH"].split(":")
+        if own in paths:
+            found["PATH"] = env["PATH"]
+            env["PATH"] = ":".join(path for path in paths if path != own)
+        return found
+
     def _launch_server(self):
         """Start the relay and the server; return a descriptor of its output."""
         model = os.path.join(self._ctl, "model.sock")
@@ -1153,6 +1167,7 @@ class Agent:
             budgets=(self.budget, self.run_budget),
         )
         env = {**self.environment(), **self._env_extra}
+        commands = self._for_commands_only(env)
         env["BASH_ENV"] = factory_sandbox.COMMAND_LIMITS
         env["OPENCODE_PASSWORD"] = self._password
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
@@ -1189,6 +1204,7 @@ class Agent:
                 connections = factory_relay.OPEN_CONNECTIONS
                 spec["connections"] = {str(PROXY_PORT): connections}
             spec["command_processes"] = factory_sandbox.PROCESS_LIMIT - _SERVER_THREADS
+            spec["command_env"] = commands
             spec["read"] = self.readable
             # Closing stdin stops the server, also if this process dies.
             self._server = factory_sandbox.spawn(

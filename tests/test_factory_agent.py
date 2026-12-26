@@ -823,6 +823,27 @@ class AgentLifecycleTests(AgentFixture):
         agent.prepare([["sh", "-ec", self.PLANT]], timeout=60)
         self.assertFalse(Path(agent.clone, "node_modules").exists())
 
+    def test_the_server_gets_no_path_into_the_box_and_commands_do(self):
+        agent = self.installed(lockfile=False)
+        agent.prepare([["sh", "-ec", self.PLANT]], timeout=60)
+        launched = []
+
+        def spawn(spec, **options):
+            launched.append(spec)
+            raise OSError("stop here")
+
+        with unittest.mock.patch.object(factory_sandbox, "spawn", spawn):
+            with self.assertRaises(OSError):
+                agent.start()
+        (spec,) = launched
+        self.assertNotIn(agent.box, spec["env"]["PATH"])
+        self.assertNotIn("VIRTUAL_ENV", spec["env"])
+        self.assertNotIn("UV_CACHE_DIR", spec["env"])
+        commands = spec["command_env"]
+        self.assertTrue(commands["PATH"].startswith(agent.venv + "/bin:"))
+        self.assertEqual(commands["VIRTUAL_ENV"], agent.venv)
+        self.assertEqual(commands["UV_CACHE_DIR"], agent.box + "/uv-cache")
+
     def test_a_copy_left_as_installed_never_starts_a_server(self):
         agent = self.installed(lockfile=False)
         agent.prepare([["sh", "-ec", self.PLANT]], timeout=60, serve=False)

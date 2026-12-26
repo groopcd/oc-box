@@ -20,6 +20,7 @@ import os
 import re
 import resource
 import select
+import shlex
 import signal
 import socket
 import stat
@@ -39,7 +40,8 @@ SANDBOX_UID = 1000
 # Processes and threads of one launch, well below the container's own limit.
 PROCESS_LIMIT = 1024
 # With ``command_processes`` in a spec, a file that only the launcher can write:
-# bash reads it first (BASH_ENV) and takes that lower process limit.
+# bash reads it first (BASH_ENV), takes that lower process limit and, for the
+# commands of agents' shell tool, the variables of ``command_env``.
 COMMAND_LIMITS = "/run/oc-box-command-limits"
 
 REASONS = {
@@ -746,8 +748,24 @@ def _add_account(path, entry):
             continue
 
 
-def _build_mounts(agent_dir, project, home, toolchains, masked, accounts, processes):
+def command_setup(processes, variables):
+    """What bash runs first (BASH_ENV).
+
+    The variables reach only the shells of OpenCode's shell tool, which names its
+    session, and are set once, so that shells started by a command keep what that
+    command changed.
+    """
+    lines = f"ulimit -u {processes:d} 2>/dev/null\n"
+    if variables:
+        exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in variables.items())
+        lines += 'if [ "${OPENCODE_SESSION_ID-}" ] && [ ! "${OC_BOX_COMMAND-}" ]; then\n'
+        lines += f"  export OC_BOX_COMMAND=1 {exports}\nfi\n"
+    return lines
+
+
+def _build_mounts(agent_dir, project, home, toolchains, masked, accounts, commands):
     """Arrange what the sandbox sees; return the empty folders it may list."""
+    processes, variables = commands
     _mount(None, "/", None, _MS_REC | _MS_PRIVATE)
     _mount(agent_dir, agent_dir, None, _MS_BIND | _MS_REC)
     _set_read_only("/")
@@ -773,7 +791,7 @@ def _build_mounts(agent_dir, project, home, toolchains, masked, accounts, proces
             _add_account(path, entry)
         if processes:
             with open(COMMAND_LIMITS, "x") as handle:
-                handle.write(f"ulimit -u {processes:d} 2>/dev/null\n")
+                handle.write(command_setup(processes, variables))
         _set_read_only("/run", recursive=False)
     elif processes:
         raise Refused("mounts")
@@ -1270,8 +1288,9 @@ def enter(spec, report_fd):
     with _step("mounts"):
         accounts = _accounts(spec["gid"], spec["env"].get("HOME") or agent_dir)
         processes = spec.get("command_processes")
+        commands = processes, spec.get("command_env")
         empty = _build_mounts(
-            agent_dir, project, home, toolchains, masked, accounts, processes
+            agent_dir, project, home, toolchains, masked, accounts, commands
         )
         empty += parent_dirs(readable, home)
     with _step("network"):
