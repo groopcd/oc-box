@@ -99,6 +99,33 @@ OWN_INSTALL = (
     f"/tmp/own/bin/python {PACKAGE} && /tmp/own/bin/python -m unittest -q "
     "test_table && echo OWN-COPY-OK"
 )
+# A local MCP server with one tool: agents that may use it are offered it.
+MCP_SERVER = """
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    method, ident = message.get("method"), message.get("id")
+    if ident is None:
+        continue
+    reply = {"jsonrpc": "2.0", "id": ident}
+    if method == "initialize":
+        version = message["params"]["protocolVersion"]
+        reply["result"] = {"protocolVersion": version, "capabilities": {"tools": {}},
+                           "serverInfo": {"name": "t", "version": "1"}}
+    elif method == "tools/list":
+        schema = {"type": "object", "properties": {}}
+        reply["result"] = {"tools": [{"name": "ping", "inputSchema": schema}]}
+    else:
+        reply["error"] = {"code": -32601, "message": "unknown"}
+    print(json.dumps(reply), flush=True)
+"""
+
+
+def mcp_config(name):
+    server = {"type": "local", "command": ["/usr/bin/python3", "-c", MCP_SERVER]}
+    return json.dumps({"mcp": {"servers": {name: {**server, "codemode": False}}}})
+
+
 FAILURES = []
 _ENGINE_COMMAND = factory_orch_host.WorkspaceHost.engine_command
 
@@ -422,6 +449,7 @@ def start_workspace_server(work, project, model_port):
         (home / name).mkdir(parents=True, exist_ok=True)
     (home / ".config/opencode/plugins").mkdir(parents=True, exist_ok=True)
     (home / ".config/opencode/plugins/slow.js").write_text(SLOW_PLUGIN)
+    (home / ".config/opencode/opencode.json").write_text(mcp_config("workspacetool"))
     upstream = f"http://127.0.0.1:{model_port}"
     limit = {"context": 100000, "output": 4000}
     config = {
@@ -1042,6 +1070,10 @@ def drive_package(box, config, project, *, open_network):
         (project / "requirements.txt").write_text("# nothing yet\n")
         git(project, "add", "-A")
         git(project, "commit", "-qm", "requirements")
+    else:  # a server the committed project configuration defines
+        (project / "opencode.json").write_text(mcp_config("projecttool"))
+        git(project, "add", "-A")
+        git(project, "commit", "-qm", "project server")
     label = "open network" if open_network else "asked websites"
     goal = "SCENARIO-PACKAGE-OPEN" if open_network else "SCENARIO-PACKAGE"
     Model.seen.clear()
@@ -1121,6 +1153,18 @@ def drive_package(box, config, project, *, open_network):
         and "factory_request" not in offered["planner"] | offered["reviewer"],
         offered,
     )
+    tools = {"workspacetool_ping"} | ({"projecttool_ping"} if open_network else set())
+    check(
+        f"{label}: builders have the MCP tools",
+        tools <= offered["builder"],
+        sorted(offered["builder"]),
+    )
+    check(
+        f"{label}: the planner, also supervising, has no MCP tool",
+        {"read", "webfetch"} <= offered["planner"]
+        and not offered["planner"] & {*tools, "execute", "shell", "write", "edit"},
+        sorted(offered["planner"]),
+    )
     if open_network:
         check(
             f"{label}: the builder installed it in its own copy too",
@@ -1139,9 +1183,9 @@ def drive_package(box, config, project, *, open_network):
     check(f"{label}: the original is unchanged", snapshot_of(project) == before)
     cli(box, "discard", run_id)
     until(lambda: not run_folder(config, run_id).exists())
-    if not open_network:
-        git(project, "rm", "-q", "requirements.txt")
-        git(project, "commit", "-qm", "no requirements")
+    added = "opencode.json" if open_network else "requirements.txt"
+    git(project, "rm", "-q", added)
+    git(project, "commit", "-qm", f"no {added}")
 
 
 def restart_coordinator(box, config, work, **settings):
