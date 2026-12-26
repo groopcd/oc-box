@@ -43,7 +43,9 @@ _REASONS = frozenset(tui_backend.TERMINAL_REFUSALS) | {
     "client-contract",
 }
 _RECORD_SECONDS = 0.5
-_CHECK_SECONDS = 0.05
+# Time for one owner and authority check. A busy computer can need well over
+# 50 ms; a check that still misses this closes the terminal.
+_CHECK_SECONDS = 0.5
 _POLL_SECONDS = 0.025
 _GONE = select.POLLERR | select.POLLHUP | select.POLLNVAL | select.POLLRDHUP
 _ACTIVE = local()
