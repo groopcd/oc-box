@@ -1,4 +1,4 @@
-# Studio read-only transcript view (source only)
+# Studio read-only transcript view
 
 The view ports the center's `.chat-head`, `.chat-body`, `.transcript`,
 `.message`, `.by` and `.avatar` from the exact approved
@@ -8,8 +8,8 @@ The messages are a static ordered list, not a live log. The mockup's demo
 messages, composer, Send, tool cards, file controls and session actions are
 not part of this view, so this is not full center parity.
 
-The view consumes only the verified [read-only transcript projection]
-(web-studio-conversation.md). It displays the selected title and literal
+The view consumes only the verified
+[read-only transcript projection](web-studio-conversation.md). It displays the selected title and literal
 text in the provided order. “Earlier messages may not be shown” reflects
 `hasEarlier`, which is conservative. “Message clipped” marks a row with
 `truncated: true`; there is no title clipping flag. An empty projection is
@@ -18,12 +18,13 @@ composition, files, shell, tools, forms, permissions and live updates.
 
 ## Integration seam
 
-`src/oc_box/web_studio_transcript.mjs` and its matching CSS are not served or
-loaded by any shell. The caller must supply a dedicated, initially empty
+`oc-box web` serves `src/oc_box/web_studio_transcript.mjs` and its matching
+CSS, and uses this view for `--read-only` and `--send-only`; the full live mode
+draws its own transcript. The caller must supply a dedicated, initially empty
 `<div id="workspace-studio-transcript"></div>` in the first-party document,
 outside the native frame and existing host controls. The view owns only that
 slot; it never queries, reloads, replaces or edits the native frame. Keep
-native Home, browser actions and the manager's no-chat boundary unchanged.
+native Home and browser actions unchanged.
 When placing the center heading, keep the existing rail/inspector controls
 and avoid duplicate headings.
 
@@ -45,12 +46,11 @@ and avoid duplicate headings.
    beyond the current read and view.
 
 There is no fetch, endpoint, listener, browser storage or credential handling
-in the component. A future route must authorize the browser and exact selected
-session, enforce the private owner lease, revocation and cancellation through
-delivery, and cap bytes **before** parsing JSON. View validation checks the
-display contract again; selection tickets are not authentication or proof of
-lease validity. Do not serve or install these assets on any route until that
-integration is separately authorized and reviewed.
+in the component. The serving route must authorize the browser and exact
+selected session, enforce the private owner lease, revocation and cancellation
+through delivery, and cap bytes **before** parsing JSON. View validation checks
+the display contract again; selection tickets are not authentication or proof
+of lease validity.
 
 ## Checks
 

@@ -11,13 +11,15 @@ routes, and gateway are unchanged when the opt-in is absent.
 
 The flat installer, sdist and wheel carry the six explicitly listed Studio
 CSS/MJS files and the [named browser controller](web-named-studio-browser.md)
-as static bytes. Packaging them does not serve or activate them.
+as static bytes. Packaging them does not serve or activate them. `oc-box web`
+serves the transcript and composer files through its own manager page, not
+through this composition.
 
 ## Trusted handoff
 
 1. A separately reviewed composition must explicitly call the internal
    renderer `web_sessions.document(..., first_party_studio=True)`. It cannot
-   combine this option with the native-frame attachment addon. There is no
+   combine this option with `addon_scripts`. There is no
    request parameter, default, or served route that enables it.
 2. The caller must install the reviewed `web_studio_shell.css` **after**
    `web_sessions.css`, keeping the fixed relative CSS imports intact. It

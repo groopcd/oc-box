@@ -32,8 +32,9 @@ the container; OpenCode is not patched.
 
 ## What stock OpenCode allows
 
-Prototype: [`tools/prototypes/factory_native/`](../../tools/prototypes/factory_native/).
-Its scenario passed on OpenCode 2.6.7 and 2.6.6, at 80x24 and 160x50.
+The prototype that answered this (`tools/prototypes/factory_native/`) has since
+been removed. Its scenario passed on OpenCode 2.6.7 and 2.6.6, at 80x24 and
+160x50.
 
 | Need | Result |
 | --- | --- |
@@ -410,9 +411,6 @@ uv run --no-project --with-editable . --with cryptography --with pyte --with pil
   python3 -B tests/smoke_factory_screens.py --captures /tmp/factory-screens
 uv run --no-project --with-editable . --with cryptography --with pyte --with pillow \
   python3 -B tests/smoke_factory_actions.py --captures /tmp/factory-actions
-node --test tools/prototypes/factory_native/rules.test.mjs
-uv run --no-project --with pyte --with pillow python3 -B \
-  tools/prototypes/factory_native/capture.py /tmp/factory-captures
 ```
 
 The two `smoke_factory_*.py` scripts run inside a workspace container: real
@@ -420,5 +418,4 @@ coordinator, engine, sandboxed agents, gateway and relay, a fake model, and a
 stock TUI whose OpenCode `--opencode` selects. The first reads prepared runs; the
 second runs the TUI inside the host's terminal relay and drives whole runs,
 including apply, with keys only. The PNG captures need DejaVu Sans Mono.
-`OPENCODE_BIN` selects another OpenCode for the prototype. OpenCode always gets
-a private HOME and XDG folders and `--standalone`.
+OpenCode always gets a private HOME and XDG folders and `--standalone`.

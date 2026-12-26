@@ -1,15 +1,11 @@
 # Browser workspace runtime rollout
 
-The live `oc-box web` Studio shell includes Dashboard, Chat focus and a
-metadata-only browser manager. It retains one unmodified
-OpenCode iframe and the existing localhost one-use pairing. Open TUI tabs and
-project history are distinct; history is an explicit bounded read of the
-registered directory in the leased private service. The browser has no host
-registry, global catalog, host logs, storage operations or backup authority.
-It does not start a manager terminal or duplicate Textual. The initial 1.8/1.9
-releases used `--workspace-layout` to select Studio explicitly; the updated
-launcher opens it by default. See the
-[CLI reference](../cli.md#web--studio-browser-interface) and [shell contract](../web-shell.md).
+The initial 1.8/1.9 releases served a native-iframe shell (Studio, Dashboard,
+Chat focus and a metadata-only browser manager), selected with
+`--workspace-layout`. That flag has been removed: `oc-box web` now opens the
+[live 3-pane Studio](../web-studio.md), described in the
+[CLI reference](../cli.md#web--studio-browser-interface). The rest of this
+record concerns named sign-in.
 
 The guest-only release does not expose host certificate preparation or
 diagnostic commands. Their prototypes and tests remain in the source tree

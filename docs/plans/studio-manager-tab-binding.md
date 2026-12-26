@@ -1,7 +1,9 @@
 # Same-tab Studio manager binding: offline Phase 1 probe
 
 > **Removed:** the installed Studio path was deleted. This page is kept as a
-> design record; some of the files and commands it names are gone.
+> design record; some of the files and commands it names are gone. The
+> `web_manager_*` pairing modules it describes remain and `oc-box web` uses
+> them; "unserved" and "no routes" below describe the time of writing.
 
 `tests/test_web_manager_tab_binding.py` is a test-only state machine. It
 models a manager-first use of one link in an existing tab, then one exact
@@ -727,8 +729,9 @@ into an admitted one.
 The one focused test uses the real embedded entry, main module and
 stylesheet as synthetic HTTP response bodies through counted OGD. It
 confirms both assets are sent unchanged and refuses `/sw.js`, a real
-embedded file outside the manifest. To prepare those bodies using the
-existing Node tooling without starting native or a browser:
+embedded file outside the manifest. Those bodies were prepared as
+follows, without starting native or a browser (the generator and
+manifest named here have since been removed):
 
 ```sh
 fixture=$(mktemp -d)
@@ -907,8 +910,9 @@ fallback, server-side preload or alternate transport.
 The focused synthetic check uses the exact extracted bodies and
 covers the full preload batch, selected vs. root-only admission,
 and same-length body substitution refusal with verified counted
-retirement. To prepare that fixture without running native or a
-browser:
+retirement. That fixture was prepared as follows, without running
+native or a browser (again with the since-removed generator and
+manifest):
 
 ```sh
 fixture=$(mktemp -d)

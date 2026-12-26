@@ -1,5 +1,10 @@
 # Studio integration gates
 
+> **Dated:** these gates predate the live Studio. The installed Studio path and
+> the private managed Gateway mentioned here have been removed; `oc-box web`
+> now serves the [live 3-pane Studio](../web-studio.md). The registry reader
+> and full-uninstall sections still describe current limits.
+
 The approved Studio layout and the chat behavior are not the outstanding
 design questions. The remaining gates concern who can authorize a browser
 request, what must have stopped before the launcher releases a workspace,

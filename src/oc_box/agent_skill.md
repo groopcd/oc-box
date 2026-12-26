@@ -111,8 +111,8 @@ references/commands/factory-sandbox-limits-and-what-is-not-protected.md and
 references/commands/factory-review-and-implementation-workflows.md.
 
 Installation, prerequisites and WSL2: references/guides/installation.md.
-Concepts: references/guides/concepts.md. Studio: references/guides/web-studio.md
-and references/guides/web-shell.md. Dashboard: references/guides/tui.md. Release
+Concepts: references/guides/concepts.md. Studio: references/guides/web-studio.md.
+Dashboard: references/guides/tui.md. Release
 channels: references/guides/update-channels.md. OpenCode 1.x and 2.x differences:
 references/guides/opencode-2.md. What is exposed to the agent:
 references/guides/security.md. Plugins on a plain host:

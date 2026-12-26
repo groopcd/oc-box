@@ -11,8 +11,8 @@ window “Recent sessions (up to 16)” and distinguish “more or unknown”.
 ## Exact scope and projection
 
 - The original `NamedOwnerBinding` supplies the exact `VerifiedOwnerLease`,
-  bound `WebBinding` and app `BrowserAdmission`. Only stable native **2.4.1**
-  is accepted. There is no guest or other-version fallback.
+  bound `WebBinding` and app `BrowserAdmission`. Only canonical stable native
+  2.x matching that owner is accepted. There is no guest fallback.
 - Read `/api/info` and `/api/location` on that private owner, with the exact
   named app's existing server-side native cookie. Do not copy any browser
   native cookie or headers upstream. Check the named native identity and the

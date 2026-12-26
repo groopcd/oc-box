@@ -745,10 +745,9 @@ contents; maintain package/account ownership and review upstream changes.
 The guarded workflow binds the clean source/tag/channel/version to its exact
 wheel and sdist and rechecks the artifact identities. Development publication
 requires a `devel` GitHub prerelease and public `.dev0` version; neither a preview
-label nor manual dispatch may publish an unaccepted final `1.7.N` version.
+label nor manual dispatch may publish an unaccepted final version.
 Compare public GitHub/PyPI assets with that workflow's checksums and validated
-identity, not older local artifacts. Stable 1.6.94's source/tag/files remain
-unchanged by the approved experimental 1.7 publication.
+identity, not older local artifacts.
 
 ## Reporting issues
 

@@ -1109,10 +1109,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   view. For native releases returning a JSON pairing token, keep the
   native token server-side and issue a listener-local HttpOnly cookie. Keep the
   selected root, asset bounds, and owner checks in place for restricted Studio.
-- **`web_sessions.py` / `web_sessions.js` / `web_attachments.py` /
-  `web_attachments.js`**: One first-party tabstrip around one unmodified native
-  iframe, never private native-store seeding, asset patches, or nested wrappers.
-  Preserve authenticated `/auth/` routing and native cookie/Origin checks.
+- **Saved tab membership (`native_tabs.py`, `web_sessions.py`)**: No private
+  native-store seeding, asset patches, or nested wrappers. Preserve
+  authenticated `/auth/` routing and native cookie/Origin checks.
   Explicit session selection wins; fresh reports supply ordered membership and
   exact selection. The web-only saved fallback attempts the pinned private
   native tab layout on canonical stable `2.x.y`, rechecks state, and
@@ -1131,14 +1130,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   It cannot replace native Home, supersede a usable live report, or update the
   owner's published binding.
   Keep history, recovery, sharing, and authentication guards independent. Public
-  SDK and private layout compatibility are not established for all 2.x. Browser
-  attachments remain explicitly enabled, trusted File-only, and manually sent.
-  Admit only native releases with tested real-browser draft scoping and
-  no-automatic-Send semantics; authenticated version or a DOM feature check
-  alone is not proof. Recheck exact live URL, document, original target, and
-  selection generation after asynchronous reads, including explicit away/back
-  changes. Silent SPA excursions between public observations remain a documented
-  residual race.
+  SDK and private layout compatibility are not established for all 2.x.
 
 ## Vault, credentials, and secret prompts
 
