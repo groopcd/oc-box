@@ -77,6 +77,8 @@ class GreetTests(unittest.TestCase):
 """
 # A builder asks for this package, which the system must not have by itself.
 PACKAGE = "tabulate==0.9.0"
+# No repository has this: the install path runs for real and installs nothing.
+NO_PACKAGE = "oc-box-smoke-no-such-package"
 TABLE = """from tabulate import tabulate
 
 
@@ -142,7 +144,8 @@ def _script(prompt, answered=False):
         if answered:  # until then it ends its turn and waits
             steps += [_write("table.py", TABLE), _write("test_table.py", TABLE_TEST)]
             if "SCENARIO-PACKAGE-OPEN" in prompt:
-                steps.append(_shell(OWN_INSTALL))
+                system = {**wanted, "kind": "system", "names": [NO_PACKAGE]}
+                steps += [_shell(OWN_INSTALL), ("factory_request", system)]
         return steps
     if "SCENARIO-SUBAGENT" in prompt:
         if task == "t1":
@@ -1052,6 +1055,7 @@ def drive_package(box, config, project, *, open_network):
         "auto",
         "--agents",
         "1",
+        *(["--supervisor-installs"] if open_network else []),
     )
     run = wait_for(box, run_id, settled, 420)
     _, printed = cli(box, "show", run_id)
@@ -1122,6 +1126,13 @@ def drive_package(box, config, project, *, open_network):
             f"{label}: the builder installed it in its own copy too",
             any("OWN-COPY-OK" in result for r in mine for result in r["results"]),
             [result[-500:] for r in mine for result in r["results"]][-4:],
+        )
+        refused = "Not installed: The distribution's repositories have no such package."
+        check(
+            f"{label}: the supervisor's system package goes to the package manager",
+            any(refused in user for r in mine for user in r["users"])
+            and protocol.SYSTEM_INSTALLS_TEXT in printed,
+            [r["users"][-1][-300:] for r in mine][-2:],
         )
     saved = (Path(config["registration"]).parent / "factory/orch-v1.json").read_text()
     check(f"{label}: neither package nor reason is saved", "tabulate" not in saved)
