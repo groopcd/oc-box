@@ -1075,6 +1075,8 @@ def drive_package(box, config, project, *, open_network):
         git(project, "add", "-A")
         git(project, "commit", "-qm", "project server")
     label = "open network" if open_network else "asked websites"
+    status, output = cli(box, "tool-keys", "--allow", "workspacetool")
+    check(f"{label}: the workspace's local server is listed", status == 0, output)
     goal = "SCENARIO-PACKAGE-OPEN" if open_network else "SCENARIO-PACKAGE"
     Model.seen.clear()
     before = snapshot_of(project)
