@@ -2,30 +2,45 @@
 
 The workspace server's merged configuration is the source, and only listed
 settings are taken: never providers, sign-ins or permission rules. It answers
-with keys filled in, so nothing here writes configuration to a file.
+with keys filled in, so nothing here writes configuration to a file. A remote
+MCP server with keys is reached through the engine's relay, and a local one with
+an environment block only when the user listed it.
 """
 
 import contextlib
 import json
 import os
+import shlex
+import time
 from dataclasses import dataclass, field
+
+if __package__:
+    from . import factory_relay
+else:
+    import factory_relay
 
 # Lists add up across configuration files; the other settings replace.
 _LISTS = ("instructions", "plugins", "policies", "skills")
 _VALUES = ("compaction", "experimental", "formatter", "lsp", "tool_output", "websearch")
-_LOCAL = ("command", "environment", "timeout", "codemode")
-_REMOTE = ("url", "timeout", "codemode")
+_LOCAL = ("command", "environment", "timeout", "codemode", "protocol")
+_REMOTE = ("url", "timeout", "codemode", "protocol")
+# Where a key could sit in the settings of formatters and language servers.
+_ENVIRONMENT = ("env", "environment")
 # Folders of the OpenCode configuration folder an agent may read where they are.
 FOLDERS = ("agent", "agents", "command", "commands", "node_modules", "plugin")
 FOLDERS += ("plugins", "skill", "skills", "tool", "tools")
 _HOME_FOLDERS = (".claude/skills", ".agents/skills")
 _SCRIPTS = (".js", ".mjs", ".cjs", ".py", ".sh")
 _TEXT_LIMIT = 256 * 1024
+# For a folder to list its MCP servers, which takes a moment the first time.
+_LISTING_WAIT, _LISTING_POLL = 20, 0.2
 # A keyless provider; without one, OpenCode asks which to use and gets no answer.
 _SEARCH = {"provider": "exa"}
 _UNUSABLE = frozenset({"failed", "needs_auth", "needs_client_registration", "disabled"})
-# Stands for an agent's box until the configuration is made for one agent.
+# Stand for an agent's box and its relay token until the configuration is made
+# for one agent.
 _BOX = "@OC_BOX_AGENT@"
+_TOKEN = "@OC_BOX_RELAY@"
 
 
 @dataclass
@@ -37,11 +52,16 @@ class Setup:
     files: dict = field(default_factory=dict)  # {path below the box: bytes}
     servers: list = field(default_factory=list)
     left_out: list = field(default_factory=list)
+    # ``factory_relay.McpServer`` of each server reached through the relay, by the
+    # number in its address. They hold keys and never enter a box.
+    relayed: list = field(default_factory=list, repr=False)
 
-    def for_agent(self, box):
-        """``config`` with its paths in one agent's box."""
-        quoted = json.dumps(box)[1:-1]
-        return json.loads(json.dumps(self.config).replace(_BOX, quoted))
+    def for_agent(self, box, token=""):
+        """``config`` with its paths in one agent's box and its relay token."""
+        text = json.dumps(self.config)
+        for placeholder, value in ((_BOX, box), (_TOKEN, token)):
+            text = text.replace(placeholder, json.dumps(value)[1:-1])
+        return json.loads(text)
 
 
 def _real_folder(path):
@@ -88,9 +108,33 @@ def _merged(documents):
     return result, agents, servers
 
 
+def _without_environment(entry):
+    if not isinstance(entry, dict):
+        return entry
+    return {k: v for k, v in entry.items() if k not in _ENVIRONMENT}
+
+
+def _copied_values(merged):
+    """The settings that are copied, without what could hold a key."""
+    config = {name: merged[name] for name in _VALUES if name in merged}
+    # Only who searches: anything else there could be its key.
+    search = config.get("websearch")
+    if search is not False:
+        provider = search.get("provider") if isinstance(search, dict) else None
+        config["websearch"] = (
+            {"provider": provider} if isinstance(provider, str) else dict(_SEARCH)
+        )
+    for name in ("formatter", "lsp"):
+        entries = config.get(name)
+        if isinstance(entries, dict):
+            config[name] = {k: _without_environment(v) for k, v in entries.items()}
+    return config
+
+
 class _Builder:
-    def __init__(self, directory, home, project):
+    def __init__(self, directory, home, project, signed_in, keyed):
         self.directory, self.home, self.project = directory, home, project
+        self.signed_in, self.keyed = signed_in, keyed
         self.setup = Setup()
 
     def _overlaps_project(self, path):
@@ -194,6 +238,31 @@ class _Builder:
                 return path if self.folder(path) else None
         return value if value.startswith(("./", "../")) else None
 
+    def remote(self, name, server):
+        """A remote server, through the relay when it has keys."""
+        url = server.get("url")
+        if not isinstance(url, str):
+            return "it has no address"
+        if server.get("identity") or name in self.signed_in:
+            return "it uses a sign-in that agents cannot use"
+        kept = {key: server[key] for key in _REMOTE if key in server}
+        headers = server.get("headers")
+        # An address with a user name or a query can hold a key too.
+        if headers or any(mark in url for mark in "?@\\"):
+            try:
+                relayed = factory_relay.McpServer(
+                    url, headers or {}, server.get("codemode") is not False
+                )
+            except factory_relay.Refusal as refusal:
+                return str(refusal)
+            kept["url"] = (
+                f"http://127.0.0.1:{factory_relay.MCP_PORT}"
+                f"/{factory_relay.MCP_ROUTE}/{len(self.setup.relayed)}"
+            )
+            kept["headers"] = {"Authorization": f"Bearer {_TOKEN}"}
+            self.setup.relayed.append(relayed)
+        return {"type": "remote", **kept, "oauth": False}
+
     def server(self, name, server, status):
         """One MCP server as the agent starts it, or why it is left out."""
         if server.get("disabled") is True or server.get("enabled") is False:
@@ -201,15 +270,16 @@ class _Builder:
         if status in _UNUSABLE:
             return "it does not run in the workspace"
         if server.get("type") == "remote":
-            if server.get("headers"):
-                return "it sends keys in headers"
-            if not isinstance(server.get("url"), str):
-                return "it has no address"
-            kept = {key: server[key] for key in _REMOTE if key in server}
-            return {"type": "remote", **kept, "oauth": False}
+            return self.remote(name, server)
         command = server.get("command")
         if not (isinstance(command, list) and command):
             return "it has no command"
+        # Before its files are copied: the user names which may have their keys.
+        if server.get("environment") and name not in self.keyed:
+            return (
+                "it has keys; allow it with: "
+                f"oc-box factory tool-keys --allow {shlex.quote(name)}"
+            )
         kept = {key: server[key] for key in _LOCAL if key in server}
         words = []
         for number, word in enumerate(command):
@@ -232,16 +302,23 @@ class _Builder:
         return {"type": "local", **kept, "command": words}
 
 
-def build(documents, statuses, *, directory, home, project):
-    """A ``Setup`` from the server's configuration files and MCP statuses."""
+def build(documents, statuses, *, directory, home, project, signed_in=(), keyed=()):
+    """A ``Setup`` from the server's configuration files and MCP statuses.
+
+    ``signed_in`` names the MCP servers with a stored sign-in, ``keyed`` the local
+    ones the user allows their environment variables.
+    """
     builder = _Builder(
-        os.path.realpath(directory), os.path.realpath(home), os.path.realpath(project)
+        os.path.realpath(directory),
+        os.path.realpath(home),
+        os.path.realpath(project),
+        frozenset(signed_in),
+        frozenset(keyed),
     )
     builder.folders_of_the_configuration()
     merged, agents, servers = _merged(documents)
     setup = builder.setup
-    config = {name: merged[name] for name in _VALUES if name in merged}
-    config.setdefault("websearch", dict(_SEARCH))
+    config = _copied_values(merged)
     plugins = [builder.plugin(value, base) for value, base in merged["plugins"]]
     instructions = [
         builder.instruction(value, base, number)
@@ -281,7 +358,42 @@ def build(documents, statuses, *, directory, home, project):
     return setup
 
 
-def load(workspace, neutral, *, home, project):
+def _signed_in(workspace, neutral, documents):
+    """The remote MCP servers that use a stored sign-in.
+
+    No credential is read: the list of integrations names only the types of their
+    connections.
+    """
+    names = {
+        name
+        for name, server in _merged(documents)[2].items()
+        if server.get("type") == "remote"
+        and server.get("oauth") is not False
+        and server.get("disabled") is not True
+        and server.get("enabled") is not False
+    }
+    deadline = time.monotonic() + _LISTING_WAIT
+    while names:
+        late = time.monotonic() >= deadline
+        with contextlib.suppress(AttributeError, KeyError, TypeError):
+            servers = workspace.get("/api/mcp", location=neutral)["data"]
+            listed = {s["name"]: s.get("integrationID") for s in servers}
+            known = workspace.get("/api/integration", location=neutral)["data"]
+            types = {i["id"]: {c["type"] for c in i["connections"]} for i in known}
+            complete = names <= listed.keys() and all(
+                listed[name] in types for name in names if listed[name]
+            )
+            if complete or late:
+                return {
+                    n for n in names if "credential" in types.get(listed.get(n), ())
+                }
+        if late:
+            break
+        time.sleep(_LISTING_POLL)
+    return set()
+
+
+def load(workspace, neutral, *, home, project, keyed=()):
     """The setup, as the workspace server reports it for a folder of its own."""
     documents = workspace.get("/api/config", location=neutral, kind=list)
     documents = [d for d in documents if isinstance(d, dict)]
@@ -289,8 +401,15 @@ def load(workspace, neutral, *, home, project):
     with contextlib.suppress(AttributeError, KeyError, TypeError):
         for server in workspace.get("/api/mcp", location=True)["data"]:
             statuses[server["name"]] = server["status"]["status"]
-    directory = os.path.join(home, ".config", "opencode")
-    return build(documents, statuses, directory=directory, home=home, project=project)
+    return build(
+        documents,
+        statuses,
+        directory=os.path.join(home, ".config", "opencode"),
+        home=home,
+        project=project,
+        signed_in=_signed_in(workspace, neutral, documents),
+        keyed=keyed,
+    )
 
 
 def write(box, setup, remove_tree):

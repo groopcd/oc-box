@@ -6,8 +6,8 @@ lines on its standard streams: requests ``{"seq","op","args"}``, replies
 events ``{"event","agent",...}``. The engine runs the agents, their relays,
 network gate and note sockets; the coordinator makes every decision.
 
-Model keys are read here, from the workspace's own OpenCode server, and stay in
-this process's memory. When the stream ends, or nothing arrives for a minute,
+Model and MCP server keys are read here, from the workspace's own OpenCode
+server, and stay in this process's memory. When the stream ends, or nothing arrives for a minute,
 every agent is stopped. An apply that is writing is finished first.
 """
 
@@ -18,6 +18,7 @@ import json
 import os
 import pwd
 import re
+import secrets
 import signal
 import stat
 import sys
@@ -48,6 +49,7 @@ HOLD_SECONDS = 120
 PENDING_HOSTS = 8  # questions waiting at once, per agent
 ASKED_HOSTS = 20  # distinct hosts one agent may ask about
 NOTE_PORT = 47814
+_KEYED = 100  # local MCP servers the user can allow their environment
 SERVERS_SECONDS = 60  # for an agent's MCP servers before its first prompt
 BACKGROUND_SECONDS = 120  # before a command left running no longer keeps an agent
 _SUBAGENTS = 16  # whose activity is shown
@@ -684,7 +686,7 @@ class Member:
         self.stopping = threading.Event()
         self.watcher = None
         self.notes = 0
-        self.proxy = self.listener = None
+        self.proxy = self.listener = self.mcp = None
         self.hosts = {}  # host: [answered event, allow, expired]
         self.denied = set()
         self.asked = 0
@@ -692,10 +694,9 @@ class Member:
     def close_sockets(self):
         for entry in list(self.hosts.values()):
             entry[0].set()
-        if self.proxy is not None:
-            self.proxy.close()
-        if self.listener is not None:
-            self.listener.close()
+        for server in (self.proxy, self.listener, self.mcp):
+            if server is not None:
+                server.close()
 
 
 class NoteSocket:
@@ -896,6 +897,7 @@ class Engine:
         self.old_home = None
         self.workspace = None
         self.setup, self._loading = None, threading.Lock()
+        self._keyed = frozenset()  # what ``setup`` was made with
         self.routes = {}  # model reference: (route, variant entry)
         self.services = factory_relay.Services()  # enabled for the run
         self.members = {}
@@ -977,9 +979,9 @@ class Engine:
         os.makedirs(neutral, 0o700, exist_ok=True)
         return neutral
 
-    def _workspace_setup(self):
+    def _workspace_setup(self, keyed):
         with self._loading:
-            if self.setup is None:
+            if self.setup is None or keyed != self._keyed:
                 if self.workspace is None:
                     raise Fault("server")
                 try:
@@ -988,9 +990,11 @@ class Engine:
                         self._neutral(),
                         home=self.home,
                         project=self.project,
+                        keyed=keyed,
                     )
                 except (AttributeError, KeyError, TypeError, ValueError, OSError):
                     raise Fault("server") from None
+                self._keyed = keyed
             return self.setup
 
     def _await_servers(self, agent, names):
@@ -1065,10 +1069,19 @@ class Engine:
         ``network`` true gives open network access, plus the ``services``
         (``[host, port]``) enabled for the run; ``"ask"`` gives HTTPS to the
         approved ``hosts`` and asks about others; otherwise there is none.
+        ``setup`` true gives the workspace's OpenCode setup, with the local MCP
+        servers named in ``keyed`` allowed their environment variables.
         """
         network = args.get("network")
         if network and network is not True and network != "ask":
             raise Fault("engine", "network")
+        keyed = args.get("keyed", [])
+        if not (
+            isinstance(keyed, list)
+            and len(keyed) <= _KEYED
+            and all(isinstance(name, str) for name in keyed)
+        ):
+            raise Fault("engine", "keyed")
         if network is True:
             for service in args.get("services") or ():
                 self.op_allow_service(dict(zip(("host", "port"), service)))
@@ -1077,9 +1090,13 @@ class Engine:
         variant = args["ref"].partition("#")[2] or None
         directory = os.path.join(os.path.realpath(self.root), self.run_id, ident)
         config, env, forward = {}, {}, {}
-        setup = self._workspace_setup() if args.get("setup") else None
+        setup = self._workspace_setup(frozenset(keyed)) if args.get("setup") else None
+        relayed = setup.relayed if setup else []
+        token = secrets.token_urlsafe(32)  # opens the MCP relay, not a server
         if setup:
-            config = setup.for_agent(os.path.join(directory, "box"))
+            config = setup.for_agent(os.path.join(directory, "box"), token)
+        if relayed:
+            forward[factory_relay.MCP_PORT] = os.path.join(directory, "ctl", "mcp.sock")
         if args.get("notes"):
             mcp = dict(config.get("mcp", {}))
             mcp["servers"] = dict(mcp.get("servers", {}))
@@ -1146,6 +1163,10 @@ class Engine:
                     forward[factory_agent.PROXY_PORT],
                     args.get("hosts") or (),
                     decide=lambda host: self._decide(member, host),
+                )
+            if relayed:
+                member.mcp = factory_relay.McpRelay(
+                    forward[factory_relay.MCP_PORT], relayed, token
                 )
             agent.start()
             left_out = []

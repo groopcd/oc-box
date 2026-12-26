@@ -13,10 +13,13 @@ the sandbox:
   plain HTTP, to public addresses and to local or private services that were
   enabled.
 * ``DnsResolver``: A and AAAA answers for such an agent.
+* ``McpRelay``: the user's remote MCP servers whose address or headers hold a
+  key, which never enters a sandbox.
 
 Nothing here logs request or response content.
 """
 
+import base64
 import collections
 import contextlib
 import errno
@@ -35,7 +38,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
     from .factory_sandbox import pipe_sockets
@@ -2028,3 +2031,466 @@ class DnsResolver(_Server):
             if reply is None:
                 return
             client.sendall(len(reply).to_bytes(2, "big") + reply)
+
+
+# ---- remote MCP servers that need a key ----------------------------------------
+MCP_ROUTE = "mcp"
+MCP_PORT = 47815  # inside a sandbox, the loopback port that reaches McpRelay
+_MCP_CONNECTIONS = 32  # as many as the sandbox's forwarder carries
+_MCP_REQUEST_LIMIT = 4 * 1024 * 1024
+_MCP_MESSAGE_LIMIT = 8 * 1024 * 1024  # one JSON reply, or one event of a stream
+_MCP_ERROR_LIMIT = 64 * 1024
+_MCP_CONNECT_TIMEOUT, _MCP_IDLE, _MCP_LIFETIME = 30, 600, 3600
+_MCP_PARSING = threading.BoundedSemaphore(2)
+_MCP_URL = re.compile(r"[!-\[\]-~]{1,4096}")  # visible ASCII without a backslash
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+_HEADER_VALUE = re.compile(r"[\t -~]{0,8192}")
+_FRAMING = frozenset({"content-length", "transfer-encoding", "connection"})
+# The request headers of stock OpenCode 2.6 that a server is meant to get. All
+# others stay here, its Authorization (the relay token) first.
+_MCP_REQUEST_HEADERS = {
+    "accept": re.compile(r"[A-Za-z0-9*/.+;=, -]{1,256}"),
+    "last-event-id": re.compile(r"[ -~]{1,1024}"),
+    "mcp-method": re.compile(r"[A-Za-z0-9_./-]{1,128}"),
+    "mcp-name": re.compile(r"[\t -~]{0,4096}"),
+    "mcp-protocol-version": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}"),
+    "mcp-session-id": re.compile(r"[!-~]{1,1024}"),
+}
+# A tool can name arguments that are repeated in headers (MCP 2026-07-28).
+_MCP_PARAM = re.compile(r"mcp-param-[!#$%&'*+.^_`|~0-9a-z-]{1,64}")
+_MCP_PARAM_VALUE, _MCP_PARAMS = re.compile(r"[\t -~]{0,4096}"), 16
+_MCP_REPLY_HEADERS = {
+    "mcp-session-id": _MCP_REQUEST_HEADERS["mcp-session-id"],
+    "mcp-protocol-version": _MCP_REQUEST_HEADERS["mcp-protocol-version"],
+    "retry-after": re.compile(r"[0-9]{1,6}"),
+}
+_EVENT_FIELD = re.compile(rb"[ -~]{0,1024}")
+# Error texts by which OpenCode tells that its session expired.
+_SESSION_TEXTS = (
+    "Bad Request: Server not initialized",
+    "No valid session ID provided",
+)
+# Hosts to whose address OpenCode 2.6 does not add ``codemode=false``.
+_KEEPS_ADDRESS = re.compile(
+    r".*\.googleapis\.com|(?:.*\.)?zohomcp\.[a-z.]+|mcp\.dropbox\.com|"
+    r"agenttools\.wolfram\.com|mcp\.launchdarkly\.com|localhost|::1|127(?:\.[0-9]+){3}"
+)
+# Which values may not come back: header values that say what is accepted or who
+# is asking are not keys, and a query value only counts if it looks like one.
+_NOT_KEYS = frozenset(
+    {"accept", "accept-encoding", "accept-language", "content-type", "user-agent"}
+)
+_KEY_NAME = re.compile(r"(?i)key|token|secret|auth|pass|pwd|sig|cred|session|jwt")
+# Long, with letters and digits, and not a list of names.
+_KEY_LOOK = re.compile(r"(?=.*[0-9])(?=.*[A-Za-z])[^, ]{16,}")
+_KEY_LENGTH = 8  # anything shorter is an ordinary word
+_REMOVED = "[key removed by oc-box]"
+
+
+@dataclass(frozen=True)
+class McpServer:
+    """A remote MCP server whose address or headers hold a key.
+
+    Both are the user's own configuration and stay in the engine.
+    """
+
+    url: str = field(repr=False)
+    headers: dict = field(default_factory=dict, repr=False)
+    codemode: bool = True  # False when the server's configuration says so
+
+    def __post_init__(self):
+        if not isinstance(self.url, str) or not _MCP_URL.fullmatch(self.url):
+            raise Refusal("its address is not usable")
+        try:
+            url = urlsplit(self.url)
+            url.port
+        except ValueError:
+            raise Refusal("its address is not usable") from None
+        if not url.hostname or not (
+            url.scheme == "https"
+            or (url.scheme == "http" and url.hostname in _LOCAL_HOSTS)
+        ):
+            raise Refusal("its address must be HTTPS, or HTTP on this machine")
+        if not (
+            isinstance(self.headers, dict)
+            and len(self.headers) <= 32
+            and all(
+                isinstance(name, str)
+                and _HEADER_NAME.fullmatch(name)
+                and name.lower() not in _FRAMING
+                and isinstance(value, str)
+                and _HEADER_VALUE.fullmatch(value)
+                for name, value in self.headers.items()
+            )
+        ):
+            raise Refusal("its headers cannot be passed on")
+
+    def added(self):
+        """The headers the relay adds, names in lower case."""
+        added = {name.lower(): value for name, value in self.headers.items()}
+        url = urlsplit(self.url)
+        if url.username is not None or url.password is not None:
+            # As OpenCode sends an address that holds a user name or password.
+            pair = f"{unquote(url.username or '')}:{unquote(url.password or '')}"
+            basic = base64.b64encode(pair.encode()).decode("ascii")
+            added.setdefault("authorization", f"Basic {basic}")
+        return added
+
+    def targets(self):
+        """The request paths to try. As OpenCode does, a server that may have a
+        Code Mode of its own is first asked to leave it off."""
+        url = urlsplit(self.url)
+        path = url.path or "/"
+        plain = f"{path}?{url.query}" if url.query else path
+        named = {name for name, _ in parse_qsl(url.query, keep_blank_values=True)}
+        if (
+            not self.codemode
+            or "codemode" in named
+            or _KEEPS_ADDRESS.fullmatch(url.hostname)
+        ):
+            return (plain,)
+        asked = f"{url.query}&codemode=false" if url.query else "codemode=false"
+        return (f"{path}?{asked}", plain)
+
+    def keys(self):
+        """Strings that no reply may give back to the agent."""
+        url = urlsplit(self.url)
+        found = set()
+        for name, value in self.added().items():
+            if name not in _NOT_KEYS:
+                value = value.strip()
+                found.add(value)
+                found.add(value.partition(" ")[2].strip())  # after "Bearer"
+                if name == "cookie":
+                    found.update(p.partition("=")[2] for p in value.split(";"))
+        for part in (url.username, url.password):
+            if part:
+                found.update((part, unquote(part)))
+        for pair in url.query.split("&"):
+            name, _, raw = pair.partition("=")
+            value = unquote(raw.replace("+", " "))
+            if _KEY_NAME.search(name) or _KEY_LOOK.fullmatch(value):
+                found.update((raw, value))
+        # Also as a reply could spell them: in a URL, or in JSON inside a string.
+        found = {
+            spelt
+            for key in found
+            for spelt in (key, quote(key, safe=""), json.dumps(key)[1:-1])
+        }
+        return {key for key in found if len(key) >= _KEY_LENGTH}
+
+
+def _redact(value, keys):
+    """Parsed JSON with every key replaced, in names and values alike."""
+    if isinstance(value, str):
+        for key in keys:
+            value = value.replace(key, _REMOVED)
+    elif isinstance(value, list):
+        return [_redact(item, keys) for item in value]
+    elif isinstance(value, dict):
+        return {_redact(n, keys): _redact(item, keys) for n, item in value.items()}
+    return value
+
+
+def _clean_json(data, keys):
+    """A server's JSON written anew without any key, or None."""
+    with _MCP_PARSING:
+        try:
+            text = json.dumps(_redact(json.loads(data), keys), separators=(",", ":"))
+        except (ValueError, RecursionError):
+            return None
+    return None if any(key in text for key in keys) else text.encode()
+
+
+def _clean_error(status, body, keys):
+    """``(content type, body)`` with what OpenCode needs of an error reply.
+
+    An error page can repeat the request and its keys, so nothing the server
+    wrote is passed on: only a JSON-RPC error code, the protocol versions that
+    come with one of them, and two fixed texts.
+    """
+    said = next((text for text in _SESSION_TEXTS if text.encode() in body), None)
+    message = said or f"oc-box relay: the server answered HTTP {status}"
+    error = {}
+    with contextlib.suppress(ValueError, RecursionError, KeyError, TypeError):
+        found = json.loads(body)["error"]
+        if type(found["code"]) is int:
+            error = {"code": found["code"], "message": message}
+    if not error:
+        return "text/plain", message.encode()
+    with contextlib.suppress(AttributeError, KeyError, TypeError):
+        version = _MCP_REQUEST_HEADERS["mcp-protocol-version"]
+        data = found["data"]
+        if error["code"] == -32022:  # unsupported protocol version
+            error["data"] = {
+                "supported": [v for v in data["supported"] if version.fullmatch(v)],
+                "requested": data["requested"]
+                if version.fullmatch(data["requested"])
+                else "",
+            }
+    reply = {"jsonrpc": "2.0", "id": None, "error": error}
+    return "application/json", _clean_json(json.dumps(reply), keys) or b""
+
+
+def _event(lines, keys):
+    """One server-sent event written anew from its checked parts, or None."""
+    data, kept = [], []
+    for line in lines:
+        name, _, value = bytes(line).partition(b":")
+        value = value.removeprefix(b" ")
+        if name == b"data":
+            data.append(value)
+        elif (
+            name in (b"event", b"id", b"retry")
+            and _EVENT_FIELD.fullmatch(value)
+            and not any(key.encode() in value for key in keys)
+        ):
+            kept.append(name + b": " + value)
+    if data:
+        message = b"\n".join(data)
+        if message and (message := _clean_json(message, keys)) is None:
+            return None
+        kept.append(b"data: " + message)
+    # A comment, so that a quiet stream does not look dead.
+    return b"\n".join(kept) + b"\n\n" if kept else b":\n\n"
+
+
+def _events(read, keys):
+    """The events of a stream, each as ``_event`` wrote it."""
+    pending, lines, size = bytearray(), [], 0
+    while chunk := read(65536):
+        split = b"\n" in chunk or b"\r" in chunk or pending.endswith(b"\r")
+        pending += chunk
+        if split:
+            found = pending.splitlines(True)
+            # A last "\r" may be the first half of "\r\n".
+            pending = bytearray() if found[-1].endswith(b"\n") else found.pop()
+            for line in found:
+                line = line.rstrip(b"\r\n")
+                if line:
+                    lines.append(line)
+                    size += len(line) + 64  # short lines take memory too
+                    _require(size <= _MCP_MESSAGE_LIMIT, "reply-size")
+                elif lines:
+                    yield _event(lines, keys)
+                    lines, size = [], 0
+        _require(size + len(pending) <= _MCP_MESSAGE_LIMIT, "reply-size")
+
+
+def _mcp_headers(headers):
+    """What of the agent's request headers the server gets, or ``Refusal``."""
+    send, parameters = {}, 0
+    for name in {name.lower() for name in headers.keys()}:
+        pattern = _MCP_REQUEST_HEADERS.get(name)
+        if _MCP_PARAM.fullmatch(name):
+            pattern, parameters = _MCP_PARAM_VALUE, parameters + 1
+        if pattern is None:
+            continue
+        values = headers.get_all(name)
+        _require(len(values) == 1 and pattern.fullmatch(values[0]), "header")
+        send[name] = values[0]
+    _require(parameters <= _MCP_PARAMS, "header")
+    agent = headers.get("User-Agent") or ""
+    send["user-agent"] = agent if _AGENT_UA.fullmatch(agent) else "opencode"
+    return send
+
+
+def _mcp_connection(url):
+    kind = http.client.HTTPConnection
+    options = {"timeout": _MCP_CONNECT_TIMEOUT}
+    if url.scheme == "https":
+        kind = http.client.HTTPSConnection
+        options["context"] = ssl.create_default_context()
+    return kind(url.hostname, url.port, **options)
+
+
+def _answer_head(handler, status, headers, length=None):
+    handler.send_response_only(status)
+    for name, value in headers:
+        handler.send_header(name, value)
+    if length is not None:
+        handler.send_header("Content-Length", str(length))
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+
+
+class _McpHandler(_ModelHandler):
+    do_GET = do_DELETE = _ModelHandler.do_POST
+
+
+class McpRelay(_Server):
+    """The way to the keyed MCP servers of one agent, at ``/mcp/<number>``.
+
+    The agent proves itself with its token and chooses only the number. The
+    address, the keys and the query are the user's, the headers from the agent
+    are those MCP needs, redirects are not followed and no reply gives a key
+    back. Only outcomes are counted.
+    """
+
+    def __init__(self, path, servers, token, *, connect=_mcp_connection):
+        self.servers, self._token, self._connect = list(servers), token, connect
+        self.stats = collections.Counter()
+        self._added = [server.added() for server in self.servers]
+        self._paths = [server.targets() for server in self.servers]
+        keys = set().union(*(server.keys() for server in self.servers))
+        self._keys = sorted(keys, key=len, reverse=True)
+        self._open, self._closed = set(), False
+        super().__init__(path, _MCP_CONNECTIONS)
+
+    _tracked = OpenProxy._tracked  # lets ``close`` cut what is in use
+    _discard_body = ModelRelay._discard_body
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for connection in self._open:
+                self._cut(connection)
+        super().close()
+
+    @staticmethod
+    def _cut(connection):
+        # Not the TLS socket's own ``shutdown``, which drops its encryption.
+        with contextlib.suppress(OSError):
+            socket.socket.shutdown(connection, socket.SHUT_RDWR)
+
+    def handle(self, client, held):
+        if held:
+            with self._tracked(client):
+                _McpHandler(client, "", self)
+
+    def _count(self, outcome):
+        with self._lock:
+            self.stats[outcome] += 1
+
+    def _fail(self, handler, status, code):
+        self._count(code)
+        if handler.unread:
+            self._discard_body(handler)
+        body = f"oc-box relay refused the request: {code}".encode()
+        _answer_head(handler, status, [("Content-Type", "text/plain")], len(body))
+        handler.wfile.write(body)
+
+    def forward(self, handler):
+        handler.close_connection, handler.unread = True, True
+        found = re.fullmatch(rf"/{MCP_ROUTE}/([0-9]{{1,3}})", handler.path)
+        if not found or int(found[1]) >= len(self.servers):
+            return self._fail(handler, 404, "path")
+        offered = handler.headers.get("Authorization") or ""
+        if not hmac.compare_digest(
+            offered.encode("utf-8", "replace"), f"Bearer {self._token}".encode()
+        ):
+            return self._fail(handler, 401, "token")
+        length = handler.headers.get("Content-Length") or ""
+        if handler.command != "POST":
+            length = length or "0"
+        if (
+            "Transfer-Encoding" in handler.headers
+            or "Content-Encoding" in handler.headers
+            or not re.fullmatch(r"[0-9]{1,9}", length)
+            or int(length) > (_MCP_REQUEST_LIMIT if handler.command == "POST" else 0)
+        ):
+            return self._fail(handler, 413, "size")
+        body = handler.rfile.read(int(length)) if handler.command == "POST" else None
+        handler.unread = False
+        if body is not None and len(body) != int(length):
+            return self._fail(handler, 400, "body")
+        try:
+            headers = _mcp_headers(handler.headers)
+        except Refusal:
+            return self._fail(handler, 400, "header")
+        number = int(found[1])
+        headers.update(self._added[number])  # what the user set wins
+        headers["accept-encoding"] = "identity"  # keys are looked for in replies
+        self._exchange(handler, number, body, headers)
+
+    def _exchange(self, handler, number, body, headers):
+        sockets, done = [], threading.Event()
+        watcher = threading.Thread(
+            target=self._watch, args=(handler.connection, sockets, done), daemon=True
+        )
+        watcher.start()
+        handler.started = False
+        try:
+            with contextlib.ExitStack() as held:
+
+                def ask(path):
+                    connection = self._connect(urlsplit(self.servers[number].url))
+                    held.callback(connection.close)
+                    connection.connect()
+                    sockets.append(connection.sock)
+                    held.enter_context(self._tracked(connection.sock))
+                    connection.sock.settimeout(_MCP_IDLE)
+                    connection.request(handler.command, path, body, headers)
+                    return connection.getresponse()
+
+                paths = self._paths[number]
+                reply = ask(paths[0])
+                if len(paths) > 1:
+                    if 200 <= reply.status < 300:
+                        self._paths[number] = paths[:1]
+                    elif reply.status in (400, 404) and "mcp-session-id" not in headers:
+                        # The server does not take the added setting.
+                        other = ask(paths[1])
+                        if 200 <= other.status < 300:
+                            self._paths[number] = paths[1:]
+                            reply = other
+                self._answer(handler, reply)
+        except Refusal as refusal:
+            self._count(str(refusal))
+        except (OSError, http.client.HTTPException, ValueError):
+            if handler.started:
+                self._count("cut")
+            else:
+                self._fail(handler, 502, "upstream")
+        finally:
+            done.set()
+
+    def _watch(self, client, sockets, done):
+        """Let the server go once the agent does, or after a long time."""
+        deadline = time.monotonic() + _MCP_LIFETIME
+        while not done.wait(0.5):
+            if _gone(client) or time.monotonic() >= deadline:
+                for connection in list(sockets):
+                    self._cut(connection)
+                return
+
+    def _answer(self, handler, reply):
+        status = reply.status
+        if 300 <= status < 400:
+            return self._fail(handler, 502, "redirect")
+        if (reply.getheader("Content-Encoding") or "identity").lower() != "identity":
+            return self._fail(handler, 502, "encoding")  # keys could not be seen
+        headers = []
+        for name, pattern in _MCP_REPLY_HEADERS.items():
+            value = reply.getheader(name) or ""
+            if pattern.fullmatch(value) and not any(k in value for k in self._keys):
+                headers.append((name, value))
+        kind = (reply.getheader("Content-Type") or "").partition(";")[0]
+        kind, body = kind.strip().lower(), b""
+        if not 200 <= status < 300:
+            kind, body = _clean_error(status, reply.read(_MCP_ERROR_LIMIT), self._keys)
+        elif kind == "text/event-stream":
+            headers += [("Content-Type", kind), ("Cache-Control", "no-cache")]
+            _answer_head(handler, status, headers)
+            handler.started = True
+            self._count("forwarded")
+            for event in _events(reply.read1, self._keys):
+                if event is None:
+                    self._count("withheld")
+                else:
+                    handler.wfile.write(event)
+            return
+        elif kind == "application/json":
+            body = reply.read(_MCP_MESSAGE_LIMIT + 1)
+            if len(body) > _MCP_MESSAGE_LIMIT:
+                return self._fail(handler, 502, "reply-size")
+            if body and (body := _clean_json(body, self._keys)) is None:
+                return self._fail(handler, 502, "content")
+        else:
+            kind = ""  # MCP sends nothing else that a client reads
+        if kind:
+            headers.append(("Content-Type", kind))
+        _answer_head(handler, status, headers, None if status == 204 else len(body))
+        handler.started = True
+        self._count("forwarded" if 200 <= status < 300 else "error")
+        handler.wfile.write(body)

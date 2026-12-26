@@ -34,13 +34,14 @@ class SetupFixture(unittest.TestCase):
             path.mkdir(parents=True)
         (self.directory / "AGENTS.md").write_text("Use tabs.\n")
 
-    def build(self, info, statuses=None):
+    def build(self, info, statuses=None, **options):
         return factory_setup.build(
             Workspace(self.directory, info, self.project).documents,
             statuses or {},
             directory=str(self.directory),
             home=str(self.home),
             project=str(self.project),
+            **options,
         )
 
 
@@ -122,9 +123,11 @@ class BuildTests(SetupFixture):
                 "command": [str(self.home / "bin/tool")],
             },
         }
-        setup = self.build({"mcp": {"servers": servers}}, {"broken": "failed"})
+        setup = self.build(
+            {"mcp": {"servers": servers}}, {"broken": "failed"}, keyed=["local"]
+        )
         listed = setup.for_agent("/box")["mcp"]["servers"]
-        self.assertEqual(setup.servers, ["local", "remote"])
+        self.assertEqual(setup.servers, ["local", "remote", "headers"])
         self.assertEqual(
             listed["remote"],
             {"type": "remote", "url": "https://example.invalid/mcp", "oauth": False},
@@ -136,12 +139,7 @@ class BuildTests(SetupFixture):
         self.assertEqual(setup.files[script.removeprefix("/box/")], b"// run\n")
         self.assertEqual(
             sorted(text.split(":")[0] for text in setup.left_out),
-            [
-                "MCP server broken",
-                "MCP server headers",
-                "MCP server hidden",
-                "MCP server private",
-            ],
+            ["MCP server broken", "MCP server hidden", "MCP server private"],
         )
         self.assertNotIn("SYNTHETIC", json.dumps(setup.config))
 
@@ -153,6 +151,211 @@ class BuildTests(SetupFixture):
         self.assertEqual(setup.config["websearch"], {"provider": "exa"})
         chosen = self.build({"websearch": {"provider": "tavily"}})
         self.assertEqual(chosen.config["websearch"], {"provider": "tavily"})
+
+
+def remote(url="https://mcp.example.test/mcp", **settings):
+    return {"type": "remote", "url": url, **settings}
+
+
+class KeyTests(SetupFixture):
+    KEY = "SYNTHETIC-MCP-KEY-0123456789"
+
+    def servers(self, servers, **options):
+        return self.build({"mcp": {"servers": servers}}, **options)
+
+    def test_a_server_with_keys_is_reached_through_the_relay(self):
+        setup = self.servers(
+            {
+                "headed": remote(
+                    headers={"X-Api-Key": self.KEY}, codemode=False, timeout=9
+                ),
+                "queried": remote(f"https://q.example.test/mcp?key={self.KEY}"),
+                "named": remote(f"https://user:{self.KEY}@n.example.test/mcp"),
+                "open": remote("https://o.example.test/mcp", protocol="legacy"),
+            }
+        )
+        listed = setup.for_agent("/box", "relay-token")["mcp"]["servers"]
+        relayed = {
+            "type": "remote",
+            "headers": {"Authorization": "Bearer relay-token"},
+            "oauth": False,
+        }
+        self.assertEqual(
+            listed["headed"],
+            {
+                **relayed,
+                "url": "http://127.0.0.1:47815/mcp/0",
+                "codemode": False,
+                "timeout": 9,
+            },
+        )
+        self.assertEqual(
+            listed["queried"], {**relayed, "url": "http://127.0.0.1:47815/mcp/1"}
+        )
+        self.assertEqual(
+            listed["named"], {**relayed, "url": "http://127.0.0.1:47815/mcp/2"}
+        )
+        self.assertEqual(
+            listed["open"],
+            remote("https://o.example.test/mcp", protocol="legacy", oauth=False),
+        )
+        self.assertEqual(setup.servers, ["headed", "queried", "named", "open"])
+        self.assertEqual(setup.left_out, [])
+        first = setup.relayed[0]
+        self.assertEqual(
+            (first.url, first.headers, first.codemode),
+            ("https://mcp.example.test/mcp", {"X-Api-Key": self.KEY}, False),
+        )
+        self.assertEqual(len(setup.relayed), 3)
+        # Nothing of them reaches a box, and they are not shown with the setup.
+        seen = json.dumps([setup.config, listed, setup.left_out, repr(setup)])
+        seen += repr(setup.files)
+        for hidden in (self.KEY, "mcp.example.test", "q.example", "n.example"):
+            self.assertNotIn(hidden, seen)
+
+    def test_a_key_is_never_sent_over_plain_http_elsewhere(self):
+        setup = self.servers(
+            {
+                "plain": remote("http://mcp.example.test/mcp", headers={"K": "v"}),
+                "query": remote("http://10.0.0.2/mcp?key=v"),
+                "local": remote("http://127.0.0.1:9/mcp", headers={"K": "v"}),
+                "open": remote("http://10.0.0.2/mcp"),
+            }
+        )
+        self.assertEqual(setup.servers, ["local", "open"])
+        self.assertEqual(
+            setup.left_out,
+            [
+                f"MCP server {name}: its address must be HTTPS, or HTTP on this machine"
+                for name in ("plain", "query")
+            ],
+        )
+
+    def test_a_server_that_needs_a_sign_in_is_left_out(self):
+        setup = self.servers(
+            {
+                "identity": remote(identity="company"),
+                "oauth": remote(headers={"X-Api-Key": self.KEY}),
+            },
+            signed_in=["oauth"],
+        )
+        self.assertEqual(setup.servers, [])
+        self.assertEqual(setup.relayed, [])
+        self.assertEqual(
+            setup.left_out,
+            [
+                f"MCP server {name}: it uses a sign-in that agents cannot use"
+                for name in ("identity", "oauth")
+            ],
+        )
+
+    def test_stored_sign_ins_are_found_without_reading_a_credential(self):
+        servers = {name: remote() for name in ("signed", "unsigned", "none")}
+        workspace = Workspace(
+            self.directory, {"mcp": {"servers": servers}}, self.project
+        )
+        asked = []
+        replies = {
+            "/api/mcp": [
+                {"name": "signed", "integrationID": "mcp_a", "status": {}},
+                {"name": "unsigned", "integrationID": "mcp_b", "status": {}},
+                {"name": "none", "status": {}},
+            ],
+            "/api/integration": [
+                {"id": "mcp_a", "connections": [{"type": "credential"}]},
+                {"id": "mcp_b", "connections": []},
+                {"id": "openai", "connections": [{"type": "credential"}]},
+            ],
+        }
+
+        def get(path, *, location=False, kind=dict):
+            asked.append((path, location))
+            if path == "/api/config":
+                return workspace.documents
+            # A folder asked for the first time lists nothing yet.
+            cold = asked.count((path, location)) == 1 and location == "/neutral"
+            return {"data": [] if cold else replies[path]}
+
+        workspace.get = get
+        setup = factory_setup.load(
+            workspace, "/neutral", home=str(self.home), project=str(self.project)
+        )
+        self.assertEqual(setup.servers, ["unsigned", "none"])
+        self.assertIn("signed: it uses a sign-in", setup.left_out[0])
+        self.assertNotIn("/api/credential", [path for path, _ in asked])
+
+    def test_without_servers_that_could_sign_in_nothing_more_is_asked(self):
+        servers = {"keyed": remote(headers={"K": "v"}, oauth=False)}
+        workspace = Workspace(
+            self.directory, {"mcp": {"servers": servers}}, self.project
+        )
+        asked, get = [], workspace.get
+        workspace.get = lambda path, **options: (
+            asked.append((path, options.get("location"))) or get(path, **options)
+        )
+        factory_setup.load(
+            workspace, "/neutral", home=str(self.home), project=str(self.project)
+        )
+        self.assertEqual(asked, [("/api/config", "/neutral"), ("/api/mcp", True)])
+
+    def test_a_local_server_gets_its_environment_only_when_listed(self):
+        (self.directory / "run.py").write_text("# run\n")
+        local = {
+            "type": "local",
+            "command": ["python3", str(self.directory / "run.py")],
+            "environment": {"TOOL_KEY": self.KEY},
+        }
+        servers = {
+            "listed": local,
+            "not listed": local,
+            "plain": {"type": "local", "command": ["true"], "environment": {}},
+        }
+        setup = self.servers(servers, keyed=["listed", "other"])
+        self.assertEqual(setup.servers, ["listed", "plain"])
+        self.assertEqual(
+            setup.left_out,
+            [
+                "MCP server not listed: it has keys; allow it with: "
+                "oc-box factory tool-keys --allow 'not listed'"
+            ],
+        )
+        listed = setup.for_agent("/box")["mcp"]["servers"]
+        self.assertEqual(listed["listed"]["environment"], {"TOOL_KEY": self.KEY})
+        self.assertNotIn("not listed", listed)
+        # Without the list, neither its key nor its script reaches a box.
+        setup = self.servers({"listed": local})
+        self.assertNotIn(self.KEY, json.dumps(setup.config))
+        self.assertEqual(list(setup.files), ["config/opencode/AGENTS.md"])
+
+    def test_settings_that_could_hold_a_key_are_dropped(self):
+        key = self.KEY
+        setup = self.build(
+            {
+                "websearch": {"provider": "tavily", "apiKey": key},
+                "formatter": {
+                    "one": {"command": ["f"], "environment": {"K": key}},
+                    "two": {"disabled": True},
+                },
+                "lsp": {"one": {"command": ["l"], "env": {"K": key}}},
+            }
+        )
+        self.assertEqual(setup.config["websearch"], {"provider": "tavily"})
+        self.assertEqual(
+            setup.config["formatter"],
+            {"one": {"command": ["f"]}, "two": {"disabled": True}},
+        )
+        self.assertEqual(setup.config["lsp"], {"one": {"command": ["l"]}})
+        self.assertNotIn(key, json.dumps(setup.config))
+        for value, kept in (
+            (False, False),
+            ({"apiKey": key}, {"provider": "exa"}),
+            ("x", {"provider": "exa"}),
+        ):
+            setup = self.build({"websearch": value, "lsp": False, "formatter": True})
+            self.assertEqual(setup.config["websearch"], kept)
+            self.assertEqual(
+                (setup.config["lsp"], setup.config["formatter"]), (False, True)
+            )
 
 
 class WriteTests(SetupFixture):
