@@ -67,6 +67,76 @@ def _path(value):
     return path
 
 
+# Never opened or previewed, from the terminal or from Studio.
+_SENSITIVE_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".kube"})
+
+_SENSITIVE_BASENAMES = frozenset(
+    {
+        ".env",
+        "auth.json",
+        "vault.json",
+        "mcp-auth.json",
+        "credentials.json",
+        "secrets.json",
+        "secret.json",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        "backup-age-key.txt",
+        "identity.txt",
+        ".oc-box-id",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "shadow",
+        "master.key",
+    }
+)
+
+_SENSITIVE_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".keystore",
+    ".kdbx",
+    ".ocbox",
+    ".age",
+    ".secret",
+)
+
+_SENSITIVE_PREFIXES = (
+    ".env.",
+    "id_rsa.",
+    "id_dsa.",
+    "id_ecdsa.",
+    "id_ed25519.",
+)
+
+
+def is_sensitive_path(parts):
+    """Fail-closed check refusing credential/secret filenames and directories."""
+    if not parts:
+        return True
+    low = [p.lower() for p in parts]
+    for seg in low[:-1]:
+        if seg in _SENSITIVE_DIRS:
+            return True
+    if ".git" in low[:-1] and low[-1] in ("config", "credentials", "netrc"):
+        return True
+    base = low[-1]
+    if base in _SENSITIVE_BASENAMES:
+        return True
+    if any(base.startswith(pref) for pref in _SENSITIVE_PREFIXES):
+        return True
+    if any(base.endswith(suf) for suf in _SENSITIVE_SUFFIXES):
+        return True
+    return False
+
+
 def studio_png_path(value):
     path = _path(value)
     if not path.lower().endswith(b".png") or b"\\" in path:
@@ -374,6 +444,13 @@ def main():
         try:
             path, roots, expected = _request(sys.stdin.buffer.read(MAX_REQUEST + 1))
             if png and not path.lower().endswith(b".png"):
+                raise Refused()
+            # A guard against a link to a secret, not against this container.
+            name = path.decode("utf-8")
+            root = next((r for r in roots if _within(path, r)), None)
+            if root is not None:
+                name = name[len(root.decode("utf-8")) :]
+            if is_sensitive_path([part for part in name.split("/") if part]):
                 raise Refused()
             if studio_png:
                 # The only optional mount is the verified private home. The

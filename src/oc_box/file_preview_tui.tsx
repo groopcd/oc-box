@@ -10,6 +10,33 @@ const GRANT_PREFIX = "\x1b]778;oc-box-click:v1:"
 const GRANT = /^\x1b\]778;oc-box-click:v1:([0-9a-f]{32}):([1-9][0-9]{0,4}):([1-9][0-9]{0,4})(?:\x07|\x1b\\)$/
 const HELPER = fileURLToPath(new URL("./file_preview_io.py", import.meta.url))
 
+// The text types Studio offers to open, kept equal to its list. They arrive as
+// plain text copies and are never run.
+const TEXT_EXTENSIONS = new Set([
+  ".astro", ".bash", ".c", ".cc", ".cfg", ".cjs", ".cmake", ".conf", ".cpp", ".css", ".csv",
+  ".diff", ".dockerfile", ".dockerignore", ".editorconfig", ".fish", ".gitattributes",
+  ".gitignore", ".go", ".gql", ".graphql", ".h", ".hcl", ".hpp", ".ini", ".java", ".js",
+  ".json", ".jsonc", ".jsx", ".kt", ".less", ".log", ".lua", ".makefile", ".mdx", ".mjs", ".mk",
+  ".nix", ".patch", ".php", ".proto", ".py", ".pyi", ".r", ".rb", ".rs", ".rst", ".scss",
+  ".service", ".sh", ".socket", ".sql", ".svelte", ".svg", ".tex", ".texi", ".tf", ".timer",
+  ".toml", ".ts", ".tsv", ".tsx", ".txt", ".vue", ".xml", ".yaml", ".yml", ".zsh",
+])
+const TEXT_NAMES = new Set([
+  "authors", "brewfile", "changelog", "cmakelists.txt", "containerfile", "contributors",
+  "copying", "dockerfile", "gnumakefile", "justfile", "license", "makefile", "notice",
+  "procfile", "readme",
+])
+
+function openKind(path) {
+  const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase()
+  const dot = name.lastIndexOf(".")
+  const extension = dot > 0 ? name.slice(dot) : ""
+  if (extension === ".png") return "png"
+  if (extension === ".md" || extension === ".markdown") return "md"
+  if (extension === ".html" || extension === ".htm") return "html"
+  if (TEXT_EXTENSIONS.has(extension) || TEXT_NAMES.has(name)) return "txt"
+}
+
 function cleanPath(path) {
   return typeof path === "string" && path.startsWith("/") &&
     Buffer.byteLength(path) < 4096 && !CONTROLS.test(path) &&
@@ -32,9 +59,8 @@ function targetPath(target, directory, mounts) {
   }
   if (!cleanPath(path) || /^\/(?:proc|sys|dev|run)(?:\/|$)/.test(path)) return
   if (Buffer.byteLength(JSON.stringify({ path, ...mounts })) > MAX_FRAME) return
-  const extension = /\.([a-z]{2,8})$/i.exec(path)?.[1].toLowerCase()
-  const kind = extension === "markdown" ? "md" : extension === "htm" ? "html" : extension
-  return ["png", "txt", "md", "html"].includes(kind) ? { path, kind } : undefined
+  const kind = openKind(path)
+  return kind ? { path, kind } : undefined
 }
 
 function snapshot(path, kind, mounts, signal) {

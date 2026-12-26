@@ -1495,6 +1495,13 @@ function _hasHttpUrlPrefix(src, openParenIdx) {
   return head.startsWith("https://") || head.startsWith("http://");
 }
 
+// "<target>" with an optional title, from just inside a link's parenthesis.
+function _angledTarget(src, from) {
+  const match = /^[ \t]*<([^<>\n]{1,2048})>(?:[ \t]+(?:"[^"\n]{0,256}"|'[^'\n]{0,256}'))?[ \t]*\)/u
+    .exec(src.slice(from, from + 2400));
+  return match ? { target: match[1], closeParen: from + match[0].length - 1 } : null;
+}
+
 function _findDelimClose(src, start, delim, boundary, findTickClose) {
   const len = delim.length;
   const first = delim[0];
@@ -1553,10 +1560,16 @@ const _ROOT_BARE_FILES = new Set([
   "cargo.toml", "go.mod", "dockerfile", "containerfile", "makefile", "gnumakefile",
 ]);
 
-export function parsePreviewableFileRef(raw, { requirePath = false } = {}) {
+export function parsePreviewableFileRef(raw, { requirePath = false, link = false } = {}) {
   if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512 || /[\s<>"'`\\]/u.test(trimmed)) return null;
+  let trimmed = raw.trim();
+  // Unlike a path picked out of prose, where a space ends it, a link target says
+  // where it ends: it may hold spaces or be percent-encoded, as in the terminal.
+  if (link) {
+    try { trimmed = decodeURIComponent(trimmed); } catch {}
+  }
+  const refused = link ? /[<>"'`\\\p{Cc}]|(?! )\s/u : /[\s<>"'`\\]/u;
+  if (!trimmed || trimmed.length > 512 || refused.test(trimmed)) return null;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(trimmed)) return null;
   let pathPart = trimmed;
   let line = null;
@@ -1685,7 +1698,9 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
       if (bracketMap === null) bracketMap = _buildBracketMap(src, findTickClose);
       const closeBracket = bracketMap[i];
       if (closeBracket !== -1 && src[closeBracket + 1] === "(") {
-        const closeParen = findClosingParen(closeBracket + 1);
+        // A <target> says where it ends, so it may hold spaces and parentheses.
+        const angled = _angledTarget(src, closeBracket + 2);
+        const closeParen = angled ? angled.closeParen : findClosingParen(closeBracket + 1);
         if (closeParen !== -1) {
           let uStart = closeBracket + 2;
           while (uStart < closeParen && _isSpace(src[uStart])) uStart++;
@@ -1711,9 +1726,10 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
             i = closeParen + 1;
             continue;
           }
-          const localRef = rawTarget ? parsePreviewableFileRef(rawTarget) : null;
+          const target = angled ? angled.target : rawTarget;
+          const localRef = target ? parsePreviewableFileRef(target, { link: true }) : null;
           if (localRef) {
-            const label = src.slice(i + 1, closeBracket) || rawTarget;
+            const label = src.slice(i + 1, closeBracket) || target;
             flush();
             parent.append(_makeFileLinkBtn(document, label, localRef));
             i = closeParen + 1;

@@ -182,6 +182,8 @@ sys.stdout.buffer.write(path.read_bytes())
     second = project / "other.md"
     file.write_text("PREVIEW_FIRST_SNAPSHOT\n# This stays literal\n")
     second.write_text("PREVIEW_OTHER_SNAPSHOT\n")
+    (project / "code.py").write_text("PREVIEW_CODE_SNAPSHOT = 1\n")
+    (project / "with space.txt").write_text("PREVIEW_SPACE_SNAPSHOT\n")
     if private_mounts:
         (project / "sample.png").write_bytes(png_for_test())
         (project / "article.html").write_text(
@@ -214,6 +216,8 @@ sys.stdout.buffer.write(path.read_bytes())
             f"[URI_LINK]({file.as_uri()})",
             "[REL_LINK](other.md)",
             "[DOT_LINK](./other.md)",
+            "[CODE_LINK](code.py)",
+            "[SPACE_LINK](<with space.txt>)",
             "[REFUSED_LINK](binary.txt)",
             "[SLOW_LINK](slow.txt)",
             "[OVERFLOW_LINK](overflow.txt)",
@@ -487,6 +491,8 @@ def run_client(
             assert log() == ["proof.md", "proof.md"]
         for label in ("REL_LINK", "DOT_LINK", "PART_LINK"):
             expect_transfer(label, "md", b"PREVIEW_OTHER_SNAPSHOT\n")
+        for label, name in (("CODE_LINK", "code.py"), ("SPACE_LINK", "with space.txt")):
+            expect_transfer(label, "txt", (project / name).read_bytes())
         for label, text in (
             ("REFUSED_LINK", "REFUSED-MUST-NOT-SHOW"),
             ("OVERFLOW_LINK", "OVERFLOW-MUST-NOT-SHOW"),
