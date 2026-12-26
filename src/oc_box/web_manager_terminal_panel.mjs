@@ -196,8 +196,10 @@ export function createManagerTerminalPanel(mount, {
         if (active.detach.textContent !== label) active.detach.textContent = label;
       }
     }
-    active.inputSurface.hidden = !projected;
-    const dockHidden = !view?.docked || (!projected && view.operation !== "resize");
+    // A resize keeps the previous frame and keyboard focus; typed keys wait for it.
+    const usable = projected || (view?.docked && view.operation === "resize");
+    active.inputSurface.hidden = !usable;
+    const dockHidden = !usable;
     active.dock.hidden = active.hint.hidden = dockHidden;
     if (active.exact) active.exact.hidden = dockHidden;
     const resizeDisabled = !projected || view.operation !== null;
@@ -283,8 +285,9 @@ export function createManagerTerminalPanel(mount, {
         "native size was not verified.";
     } else if (view.operation === "input" && previous?.operation !== "input") updateNotice = "";
     sync();
-    if (reattachMode && view.docked && view.displayed && (!previous || !previous.displayed)) {
-      if (!previous?.displayed && view.revision === 0) own.panel.scheduleFit?.(60);
+    // Only the first display takes focus; a later resize must not steal it.
+    if (reattachMode && view.docked && view.displayed && view.revision === 0 && !previous?.displayed) {
+      own.panel.scheduleFit?.(60);
       own.panel.focusInput?.();
     }
   }
@@ -586,7 +589,12 @@ export function createManagerTerminalPanel(mount, {
         panel.fitTimer = null;
         if (active !== panel || dock.hidden || mount.hidden) return;
         const ready = resizeReady(panel);
-        if (ready === null) return;
+        if (ready === null) {
+          // Typing or a resize is in flight: the pane's size still needs applying.
+          const view = attempt?.surface?.view();
+          if (view?.docked && view.operation !== null) panel.scheduleFit(120);
+          return;
+        }
         const line = screenMount.querySelector?.(".workspace-manager-terminal-line");
         const lRect = line?.getBoundingClientRect?.();
         const rRect = ruler.getBoundingClientRect();

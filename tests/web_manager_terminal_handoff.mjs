@@ -293,9 +293,9 @@ test("window fit clamps metrics, coalesces one fresh intent, and waits for the e
   const first = f.flow.flushFit(lease);
   assert.deepEqual(f.calls[0].args, [120, 20]);
   assert.equal(f.calls[0].options.revision, 0);
-  assert.equal(proof.slot.textContent, "");
+  assert.equal(proof.slot.textContent, "first"); // The previous frame stays.
   assert.equal(f.flow.reportViewport(2, 0, frame()), false); // Prior in-flight geometry.
-  assert.equal(f.flow.input(lease, f.gesture(proof, "input"), Uint8Array.of(65)), false);
+  const typed = f.flow.input(lease, f.gesture(proof, "input"), Uint8Array.of(65));
   f.metrics([64, 40, 8, 20]);
   const resizeEvent = f.gesture(proof, "window-fit");
   assert.equal(f.flow.windowResized(lease, resizeEvent), true);
@@ -307,20 +307,23 @@ test("window fit clamps metrics, coalesces one fresh intent, and waits for the e
   assert.equal(await first, true);
   assert.equal(f.flow.flushFit(lease), false); // Ack alone is not a projected frame.
   assert.equal(f.flow.reportViewport(3, 1, frame(120, 20, "confirmed")), true);
-  assert.equal(f.calls.length, 1); // Output never dispatches resize or input.
   assert.equal(proof.slot.textContent, "confirmed");
+  assert.equal(f.calls.length, 2); // The key typed during the resize goes out now.
+  assert.deepEqual(f.calls[1].args, [Uint8Array.of(65)]);
+  f.calls[1].resolve(true);
+  assert.equal(await typed, true);
   f.metrics([100_000, 100_000, 8, 20]);
   const later = f.flow.flushFit(lease);
-  assert.deepEqual(f.calls[1].args, [400, 160]);
-  assert.equal(f.calls[1].options.revision, 1);
-  f.calls[1].resolve(2);
+  assert.deepEqual(f.calls[2].args, [400, 160]);
+  assert.equal(f.calls[2].options.revision, 1);
+  f.calls[2].resolve(2);
   assert.equal(await later, true);
   assert.equal(f.flow.reportViewport(4, 2, frame(400, 160, "large")), true);
   assert.equal(f.flow.flushFit(lease), false);
   f.metrics([Infinity, 400, 8, 20]);
   assert.equal(f.flow.windowResized(lease, f.gesture(proof, "window-fit")), true);
   assert.equal(f.flow.flushFit(lease), false);
-  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls.length, 3);
 });
 
 test("exact surface retirement redocks the same viewport and keeps the in-flight resize", async () => {
@@ -403,7 +406,7 @@ test("waiting keys are dropped, never sent, after a failed delivery or a move", 
   assert.equal(moved.flow.view().operation, null);
 });
 
-test("the waiting keys are bounded and a pending resize still refuses input", async () => {
+test("the waiting keys are bounded", async () => {
   const f = fixture();
   f.open();
   const refused = [];
@@ -413,13 +416,36 @@ test("the waiting keys are bounded and a pending resize still refuses input", as
   type(new Uint8Array(64 * 1024).fill(0x61));
   assert.equal(type(text("b")), false);
   assert.deepEqual(refused, ["busy"]);
+});
 
-  const resizing = fixture();
-  resizing.open();
-  assert.ok(resizing.flow.resizeDock(resizing.dockLease, resizing.gesture(resizing.dock, "dock-resize"), 100, 30));
-  assert.equal(resizing.flow.input(
-    resizing.dockLease, resizing.gesture(resizing.dock, "input"), text("a")), false);
-  assert.deepEqual(resizing.calls.map(call => call.kind), ["resize"]);
+test("keys typed during a resize wait for the new frame and are sent once", async () => {
+  const f = fixture();
+  f.open();
+  const type = value => f.flow.input(f.dockLease, f.gesture(f.dock, "input"), text(value));
+  const resized = f.flow.resizeDock(f.dockLease, f.gesture(f.dock, "dock-resize"), 100, 30);
+  const typed = type("a");
+  assert.equal(type("b"), typed);
+  f.calls[0].resolve(1);
+  assert.equal(await resized, true);
+  assert.deepEqual(f.calls.map(call => call.kind), ["resize"]); // An ack is not a frame.
+  assert.equal(f.flow.reportViewport(2, 1, frame(100, 30)), true);
+  assert.deepEqual(f.calls.map(call => call.kind), ["resize", "send"]);
+  assert.deepEqual(f.calls[1].args, [text("ab")]);
+  f.calls[1].resolve(true);
+  assert.equal(await typed, true);
+});
+
+test("keys waiting on a resize are dropped when their surface goes away", async () => {
+  const f = fixture();
+  const { proof, lease } = f.popout();
+  const resized = f.flow.flushFit(lease);
+  const typed = f.flow.input(lease, f.gesture(proof, "input"), text("a"));
+  assert.ok(f.flow.returnToDock(lease, f.gesture(proof, "return")));
+  f.calls[0].resolve(1);
+  assert.equal(await resized, true);
+  assert.equal(f.flow.reportViewport(2, 1, frame(120, 20)), true);
+  assert.equal(await typed, true);
+  assert.deepEqual(f.calls.map(call => call.kind), ["resize"]);
 });
 
 test("return never replays input already submitted by the old surface", async () => {

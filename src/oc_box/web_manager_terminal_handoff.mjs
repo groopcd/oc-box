@@ -72,8 +72,9 @@ function inputEvent(event) {
  * not run alongside a separate dock input or resize dispatcher.
  * send/resize/reportViewport use that worker's contracts.
  * resize gets the current host revision and settles with its next exact
- * acknowledged revision before that revision's projected frame. Keys typed
- * while earlier ones are being delivered wait and are sent once, in order.
+ * acknowledged revision before that revision's projected frame. The previous
+ * frame stays visible meanwhile. Keys typed while earlier ones are being
+ * delivered, or during a resize, wait and are sent once, in order.
  * There is no replay. Transport bounds decoded snapshot bytes before reportViewport.
  * Leaving or fencing hides/disposes this view, not evidence of worker
  * retirement. The supervisor still owns disconnect/revocation and cleanup.
@@ -276,9 +277,19 @@ export function createManagerTerminalHandoff(binding, dock, {
     return true;
   }
 
+  // A resize in flight still shows its previous frame, and typing waits for it.
+  const typable = () => displayed || operation?.kind === "resize";
+
+  function sendKeys(lease, chunk, queue) {
+    operation = { kind: "input", controller: new AbortController(), lease, queue };
+    const pending = operation;
+    pending.done = sendUpdate(pending, [chunk]);
+    return pending.done;
+  }
+
   function input(lease, event, bytes, refused) {
-    if (!owns(lease) || preparation !== null || !displayed || !inputEvent(event) ||
-        !gesture(lease, "input", event) || preparation !== null || !displayed) return false;
+    if (!owns(lease) || preparation !== null || !typable() || !inputEvent(event) ||
+        !gesture(lease, "input", event) || preparation !== null || !typable()) return false;
     const length = ArrayBuffer.isView(bytes) && Object.getPrototypeOf(bytes) === Uint8Array.prototype
       ? byteLengthOf.call(bytes) : 0;
     if (length === 0 || length > maxInput) {
@@ -291,16 +302,13 @@ export function createManagerTerminalHandoff(binding, dock, {
     }
     const chunk = new Uint8Array(bytes);
     if (operation !== null) {
-      if (operation.kind !== "input" || operation.lease !== lease || !enqueue(operation, chunk)) {
+      if (operation.lease !== lease || !enqueue(operation, chunk)) {
         refused?.("busy");
         return false;
       }
       return operation.done;
     }
-    operation = { kind: "input", controller: new AbortController(), lease, queue: [] };
-    const pending = operation;
-    pending.done = sendUpdate(pending, [chunk]);
-    return pending.done;
+    return sendKeys(lease, chunk, []);
   }
 
   function windowResized(lease, event) {
@@ -344,11 +352,12 @@ export function createManagerTerminalHandoff(binding, dock, {
     if (!Number.isSafeInteger(revision + 1)) return fence();
     operation = {
       kind: "resize", controller: new AbortController(), columns, rows,
-      revision: revision + 1, acknowledged: false,
+      revision: revision + 1, acknowledged: false, lease: active.lease, queue: [],
     };
+    const pending = operation;
+    pending.done = new Promise(resolve => { pending.finish = resolve; });
     displayed = false;
-    viewport.clear();
-    return sendUpdate(operation, [columns, rows]);
+    return sendUpdate(pending, [columns, rows]);
   }
 
   function reportViewport(nextSequence, nextRevision, frame) {
@@ -364,13 +373,16 @@ export function createManagerTerminalHandoff(binding, dock, {
     catch { /* No display or frame details reach the caller. */ }
     finally { painting = false; }
     if (!painted || !current()) return fence();
+    displayed = true;
     if (pending !== null) {
       revision = pending.revision;
       columns = pending.columns;
       rows = pending.rows;
       operation = null;
+      // Keys typed during the resize go out now, if their surface is still here.
+      const chunk = pending.lease === active.lease ? pending.queue.shift() : undefined;
+      pending.finish(chunk === undefined ? true : sendKeys(pending.lease, chunk, pending.queue));
     }
-    displayed = true;
     return true;
   }
 

@@ -610,7 +610,7 @@ test("only focused trusted keyboard or IME input can send one bounded copied fra
   assert.equal(f.find("button", detach).disabled, false);
 });
 
-test("resize clears display and input until the ordered host acknowledgment and new projected frame", async () => {
+test("a resize keeps the previous frame and holds typed keys until the new one", async () => {
   const f = fixture();
   const display = f.open();
   const columns = f.controls("Columns");
@@ -633,13 +633,13 @@ test("resize clears display and input until the ordered host acknowledgment and 
   assert.deepEqual(f.kinds(), ["requestAttach", "resize"]);
   assert.deepEqual(f.calls[1].args, [400, 160]);
   assert.equal(f.calls[1].options.revision, 0);
-  assert.ok(display.hidden);
-  assert.equal(display.textContent, "");
+  assert.equal(display.hidden, false);
+  assert.equal(display.textContent, "first");
   f.output(2, 0, frame(80, 24, "in flight"));
-  assert.equal(display.textContent, "");
+  assert.equal(display.textContent, "first");
   await f.respond(1);
   assert.match(f.notices()[1], /Host accepted local resize; waiting for its projected viewport/);
-  assert.equal(display.textContent, "");
+  assert.equal(display.textContent, "first");
   f.click(resize);
   f.key(Uint8Array.of(65));
   assert.deepEqual(f.kinds(), ["requestAttach", "resize"]);
@@ -649,11 +649,14 @@ test("resize clears display and input until the ordered host acknowledgment and 
   assert.equal(display.children[0].style.gridTemplateColumns, "repeat(400, 1ch)");
   assert.equal(display.textContent, "after resize");
   assert.match(f.notices()[1], /Local resize and viewport confirmed at 400 columns and 160 rows; native size was not verified/);
+  assert.deepEqual(f.kinds(), ["requestAttach", "resize", "send"]);
+  assert.deepEqual(f.calls[2].args, [Uint8Array.of(65, 65)]);
+  await f.respond(true);
   columns.value = "1";
   rows.value = "1";
   f.click(resize);
-  assert.deepEqual(f.calls[2].args, [1, 1]);
-  assert.equal(f.calls[2].options.revision, 1);
+  assert.deepEqual(f.calls[3].args, [1, 1]);
+  assert.equal(f.calls[3].options.revision, 1);
   await f.respond({ accepted: true });
   assert.match(f.notices()[1], /Local resize was not verified/);
   assert.equal(display.textContent, "");
@@ -857,7 +860,7 @@ test("docked grip previews trusted drag locally and sends one bounded resize at 
   assert.deepEqual(f.kinds(), ["requestAttach", "resize"]);
   assert.deepEqual(f.calls[1].args, [400, 1]);
   assert.equal(grip.attributes.get("aria-disabled"), "true");
-  assert.ok(screen.hidden);
+  assert.equal(screen.hidden, false);
   await f.respond(1);
   assert.equal(grip.attributes.get("aria-disabled"), "true");
   f.pointer("pointerdown");
