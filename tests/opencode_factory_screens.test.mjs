@@ -304,6 +304,18 @@ test("counts, states and lost titles are worded as they are", () => {
 
 // ---- what is offered, and how a change is sent ----------------------------------
 
+test("a plan says how each check did on the unchanged code", () => {
+  const checks = [
+    { name: "A", argv: ["true"], baseline: "passed" },
+    { name: "B", argv: ["false"], baseline: "failed" },
+    { name: "C", argv: ["true"] }, // an older coordinator
+  ]
+  const text = planText({ ...run.plan, checks })
+  assert.match(text, /^ {2}A \(passes on the unchanged code\): true$/m)
+  assert.match(text, /^ {2}B \(fails on the unchanged code\): false$/m)
+  assert.match(text, /^ {2}C: true$/m)
+})
+
 test("actions are offered only where the coordinator would take them", () => {
   const agent = { id: "t1", role: "builder", state: "working" }
   const of = (state, extra = {}) => ({ ...run, state, agents: [agent], plan: run.plan, ...extra })

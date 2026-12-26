@@ -184,7 +184,9 @@ class Model(BaseHTTPRequestHandler):
             first_run = "SCENARIO" not in prompt
             if "You are the planner" in prompt:
                 plan = _plan(prompt)
-                if first_run and "could not be used" not in latest:
+                if "revise the checks" in latest:  # no tests yet: keep the check
+                    plan = {"checks": plan["checks"]}
+                elif first_run and "could not be used" not in latest:
                     plan = {**plan, "title": "A title " * 12}
                 delta = {"content": f"```json\n{json.dumps(plan)}\n```"}
             elif "Review the combined changes" in prompt:
@@ -647,6 +649,11 @@ def drive(box, config, project, reviewer):
                 len(run["plan"]["tasks"]) == 2 and len(run["plan"]["checks"]) == 1,
                 run["plan"],
             )
+            check(
+                "the check was tried on the unchanged code, where there is no test",
+                run["plan"]["checks"][0]["baseline"] == "failed",
+                run["plan"]["checks"],
+            )
             status, output = cli(box, "show", run_id)
             check("show prints the plan", "approve-plan" in output, output)
             status, _ = cli(box, "approve-plan", run_id)
@@ -766,6 +773,13 @@ def drive(box, config, project, reviewer):
         [a["state"] for a in run["agents"] if a["role"] == "builder"]
         == ["done", "done"],
         run["agents"],
+    )
+    _, said = cli(box, "transcript", run_id, "planner")
+    check(
+        "the planner was shown the failure once and kept the check",
+        said.count("You may revise the checks this once.") == 1
+        and "NO TESTS RAN" in said,
+        said,
     )
     result = run["result"]
     check(

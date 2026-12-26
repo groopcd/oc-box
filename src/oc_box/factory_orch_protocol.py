@@ -264,6 +264,11 @@ NEEDS_TEXT = {
     "findings": "Confirm the reviewers' objections.",
 }
 NETWORK_WARNING = "The agent can send data to this site."
+# How a plan's check did when it was tried before the plan was offered.
+BASELINE_TEXT = {
+    "passed": "passes on the unchanged code",
+    "failed": "fails on the unchanged code",
+}
 # For a result with ``details_lost``, reopened after a restart.
 DETAILS_LOST_TEXT = (
     "Review and check details were not kept after a restart; read the diff."
@@ -570,20 +575,31 @@ _TASK_FIELDS = {
     "paths": _list(_PATH, TASK_PATHS, unique=True),
 }
 _TASKS = _list(_object(_TASK_FIELDS), TASKS, least=1, unique=("id", "name"))
-_PLAN_CHECKS = _list(
-    _object(
-        {"name": _text(NAME_BYTES, empty=False), "argv": _ARGV},
-        lambda check: bool(check["argv"][0]),
-    ),
-    CHECKS,
-    unique=("name",),
-)
+_CHECK_FIELDS = {"name": _text(NAME_BYTES, empty=False), "argv": _ARGV}
+
+
+def _has_command(check):
+    return bool(check["argv"][0])
+
+
+_PLAN_CHECKS = _list(_object(_CHECK_FIELDS, _has_command), CHECKS, unique=("name",))
+
+
+def _viewed_check(value):
+    # ``baseline`` says how it did on the unchanged code; an older coordinator
+    # sends none.
+    fields = _CHECK_FIELDS
+    if type(value) is dict and "baseline" in value:
+        fields = {**fields, "baseline": _choice(BASELINES)}
+    return _object(fields, _has_command)(value)
+
+
 _PLAN_VIEW = _object(
     {
         "revision": _int(1),
         "summary": _text(PLAN_SUMMARY_BYTES, lines=True),
         "tasks": _TASKS,
-        "checks": _PLAN_CHECKS,
+        "checks": _list(_viewed_check, CHECKS, unique=("name",)),
         "prepare": _list(_ARGV, PREPARE_COMMANDS),
     }
 )
@@ -868,14 +884,19 @@ def shown_plan(plan):
             }
             for task in plan["tasks"]
         ],
-        "checks": [
-            {
-                "name": exact(check["name"]),
-                "argv": [exact(arg) for arg in check["argv"]],
-            }
-            for check in plan["checks"]
-        ],
+        "checks": _shown_checks(plan["checks"]),
     }
+
+
+def _shown_checks(checks):
+    return [
+        {
+            **check,
+            "name": visible(check["name"], raw=True),
+            "argv": [visible(arg, raw=True) for arg in check["argv"]],
+        }
+        for check in checks
+    ]
 
 
 def _plan_value(reply):
@@ -992,6 +1013,19 @@ def parse_plan(reply):
         return None
     del value["version"]
     return value
+
+
+def parse_checks(reply):
+    """The checks from a planner's reply that revises them, or None. A whole plan
+    may come again; only its checks count."""
+    value = _plan_value(reply)
+    keys = {"version", "title", "summary", "tasks", "checks"}
+    if type(value) is not dict or not {"checks"} <= value.keys() <= keys:
+        return None
+    checks = value["checks"]
+    if not (_PLAN_CHECKS(checks) and _PLAN_CHECKS(_shown_checks(checks))):
+        return None
+    return checks
 
 
 # ---- fitting replies ----------------------------------------------------------

@@ -2157,6 +2157,14 @@ install dependencies. Start the agents with `approve-plan` or with the approve
 action in the screens. A plan cannot be edited: stop the run and start again with
 a clearer goal. With `start`, agents start as soon as the plan is made.
 
+The planner is told that a check copy holds only the system's tools and what the
+dependency files in the project's top folder install. Before the plan is offered,
+or before agents start with `start`, its checks run once on your committed code,
+unchanged, in such a copy. When one does not pass, the planner sees its name,
+exit status and the end of its output, and may revise the checks once; it may
+keep a check that should fail until the work is done. The plan says for each
+check whether it passes or fails on the unchanged code now.
+
 Permissions decide what builders, and the agent that resolves conflicts, ask you
 while they work. The planner and reviewers can only read and never ask.
 
@@ -2385,9 +2393,9 @@ uncommitted is committed for them. Text conflicts go to a resolver agent. Binary
 conflicts and unresolved conflicts fail the run.
 
 The checks in the plan, at most four, run offline on a fresh copy: dependencies
-are installed at the base commit, then the combined changes are checked out. A
-failed check is also run on the base commit, to show whether it failed before. A
-failed check fails the run: those changes cannot be applied, although `diff` and
+are installed at the base commit, then the combined changes are checked out. The
+results also say how each check did on the base commit, from the try before the
+plan. A failed check fails the run: those changes cannot be applied, although `diff` and
 `output RUN_ID CHECK` show what happened until the coordinator exits. A plan without checks is reported
 as not tested. Checks run the combined code, including tests the agents changed,
 so a pass is only as good as those tests.

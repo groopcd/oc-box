@@ -398,6 +398,45 @@ class VerifyTests(SeamFixture):
         for agent in ("resolver", "r1", "r2"):
             self.assertIn(note, ctx.prompts[agent])
 
+    def test_the_base_side_is_not_run_again_once_it_is_known(self):
+        ctx = self.context(FIRST, checks=[["false"], ["test", "-e", "one.txt"]])
+        reports = stages.run_base_checks(ctx, ctx.checks)
+        self.assertEqual(
+            [(r["passed"], r["exit"]) for r in reports], [(False, 1), (False, 1)]
+        )
+        for check, report in zip(ctx.checks, reports):
+            check["baseline"] = "passed" if report["passed"] else "failed"
+        sides, call = [], ctx.engine
+
+        def engine(op, args, timeout):
+            if op == "stage-checks-open":
+                sides.append(args["side"])
+            return call(op, args, timeout)
+
+        ctx.engine = engine
+        outcome = self.run_stages(ctx)
+        self.assertEqual((outcome.state, outcome.reason), ("failed", "checks"))
+        self.assertEqual(sides, ["head"])
+        self.assertEqual(
+            [(c["state"], c["baseline"]) for c in ctx.result["checks"]],
+            [("failed", "failed"), ("passed", "failed")],
+        )
+        self.assert_checkout_untouched()
+
+    def test_a_base_try_reports_what_ended_it(self):
+        ctx = self.context(FIRST, checks=[["true"]])
+        call = ctx.engine
+
+        def engine(op, args, timeout):
+            return (
+                {"error": "engine"} if op == "stage-check" else call(op, args, timeout)
+            )
+
+        ctx.engine = engine
+        self.assertEqual(stages.run_base_checks(ctx, ctx.checks).reason, "engine")
+        ctx.stop = True
+        self.assertEqual(stages.run_base_checks(ctx, ctx.checks).state, "stopped")
+
     def test_failed_checks_block_apply_and_record_the_baseline(self):
         ctx = self.context(
             FIRST,
@@ -769,9 +808,7 @@ class VerifyTests(SeamFixture):
         self.assertEqual(self.run_stages(ctx).state, "ready")
         flags = ctx.result["flags"]
         self.assertEqual(len(flags), 100)
-        self.assertEqual(
-            flags[-1], {"path": "(2 more files)", "category": "not-shown"}
-        )
+        self.assertEqual(flags[-1], {"path": "(2 more files)", "category": "not-shown"})
         self.assertEqual(ctx.result["flags_total"], 112)
         listed, changes = factory_terminal_orch.flagged_changes(ctx.result, ctx.diff)
         self.assertIn("cannot show the content of these", listed)

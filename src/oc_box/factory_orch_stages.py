@@ -170,7 +170,7 @@ def _verify(ctx):
             "name": check["name"],
             "argv": list(check["argv"]),
             "state": "waiting",
-            "baseline": "not-run",
+            "baseline": check.get("baseline", "not-run"),
             "exit": None,
         }
         for check in ctx.checks
@@ -267,12 +267,19 @@ def _run_checks(ctx, result, diff):
         return
     ctx.progress("verify", "Preparing a fresh copy for the checks")
     _run_side(ctx, "head", range(len(checks)), result, diff)
-    failed = [n for n, check in enumerate(checks) if check["state"] != "passed"]
-    if failed:  # did they already fail before the agents' changes?
-        _run_side(ctx, "base", failed, result, diff)
+    # Did they already fail before the agents' changes? Usually known from planning.
+    unknown = [
+        number
+        for number, check in enumerate(checks)
+        if check["state"] != "passed" and check["baseline"] == "not-run"
+    ]
+    if unknown:
+        _run_side(ctx, "base", unknown, result, diff)
 
 
-def _run_side(ctx, side, numbers, result, diff):
+@contextlib.contextmanager
+def _check_copy(ctx, side):
+    """A fresh copy with its dependencies for one side's checks."""
     prepare = [list(argv) for argv in ctx.prepare]
     opened = _call(
         ctx,
@@ -283,30 +290,75 @@ def _run_side(ctx, side, numbers, result, diff):
     try:
         if not opened["prepared"]:
             _extra(ctx, "warn", "prepare")
+        yield
+    finally:
+        with contextlib.suppress(Exception):
+            ctx.engine("stage-checks-close", {"side": side}, timeout=_STEP_SECONDS)
+
+
+def _check(ctx, side, argv):
+    return _call(
+        ctx,
+        "stage-check",
+        {"side": side, "argv": argv},
+        protocol.STEP_SECONDS + 120,
+    )
+
+
+def _output_tail(text):
+    tail = str(text).encode("utf-8", "replace")[-protocol.OUTPUT_TAIL :]
+    return protocol.visible(tail.decode("utf-8", "ignore"))
+
+
+def run_base_checks(ctx, checks):
+    """Try a plan's checks on the unchanged code, before any agent builds.
+
+    Returns ``{"passed", "exit", "output"}`` for each, or the ``Outcome`` that
+    ended the try.
+    """
+    if not checks:
+        return []
+    reports = []
+    try:
+        with _check_copy(ctx, "base"):
+            for number, check in enumerate(checks):
+                ctx.progress(
+                    "plan",
+                    f"Trying check {number + 1} of {len(checks)} on the unchanged code",
+                )
+                reply = _check(ctx, "base", list(check["argv"]))
+                status = reply.get("exit")
+                reports.append(
+                    {
+                        "passed": reply.get("state") == "passed",
+                        "exit": status
+                        if type(status) is int and -255 <= status <= 255
+                        else None,
+                        "output": _output_tail(reply.get("output", "")),
+                    }
+                )
+    except _End as end:
+        return end.outcome
+    return reports
+
+
+def _run_side(ctx, side, numbers, result, diff):
+    with _check_copy(ctx, side):
         for number in numbers:
             check = result["checks"][number]
             ctx.progress("verify", f"Check {number + 1} of {len(result['checks'])}")
             if side == "head":
                 check["state"] = "running"
                 ctx.publish(result, diff)
-            reply = _call(
-                ctx,
-                "stage-check",
-                {"side": side, "argv": check["argv"]},
-                protocol.STEP_SECONDS + 120,
-            )
+            reply = _check(ctx, side, check["argv"])
             if side == "head":
                 check["state"], check["exit"] = reply["state"], reply["exit"]
-                tail = reply["output"].encode()[-protocol.OUTPUT_TAIL :]
-                output = protocol.visible(tail.decode("utf-8", "ignore"))
+                output = _output_tail(reply["output"])
                 _extra(ctx, "check_output", check["name"], output)
             else:
                 passed = reply["state"] == "passed"
                 check["baseline"] = "passed" if passed else "failed"
             ctx.publish(result, diff)
-    finally:
-        with contextlib.suppress(Exception):
-            ctx.engine("stage-checks-close", {"side": side}, timeout=_STEP_SECONDS)
 
 
 def _change_set(head):

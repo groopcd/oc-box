@@ -494,6 +494,11 @@ export const DECISIONS = {
 }
 export const DETAILS_LOST_TEXT = "Review and check details were not kept after a restart; read the diff."
 export const NETWORK_WARNING = "The agent can send data to this site."
+// How a plan's check did when it was tried before the plan was offered.
+export const BASELINE_TEXT = {
+  passed: "passes on the unchanged code",
+  failed: "fails on the unchanged code",
+}
 // A request that cannot be shown whole says so in its message.
 export const HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
 export const HIDDEN_PATTERNS_NOTICE =
@@ -648,7 +653,10 @@ export function planText(plan) {
     if (task.paths.length) lines.push(`  Paths: ${task.paths.map(name).join(", ")}`)
   })
   lines.push("", "Checks, run offline on the combined changes")
-  lines.push(...plan.checks.map((check) => `  ${name(check.name)}: ${commandText(check.argv)}`))
+  lines.push(...plan.checks.map((check) => {
+    const tried = BASELINE_TEXT[check.baseline]
+    return `  ${name(check.name)}${tried ? ` (${tried})` : ""}: ${commandText(check.argv)}`
+  }))
   if (!plan.checks.length) lines.push("  None: the result will not be tested.")
   if (plan.prepare.length) {
     lines.push("", "Prepare, reaching package registries only")

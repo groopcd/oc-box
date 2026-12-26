@@ -218,6 +218,14 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             )
             self.assertFalse(app.query_one("#orch-plan").display)
 
+    async def test_the_plan_says_how_its_checks_did_on_the_unchanged_code(self):
+        async with self.dashboard("plan") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["plan"]["checks"][0]["baseline"] = "failed"
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertIn("(fails on the unchanged code):", text(app, "#orch-plan"))
+
     async def test_a_changed_plan_cannot_be_approved(self):
         async with self.dashboard("plan") as (app, pilot, fake, panel):
             await self.press(app, pilot, "a")

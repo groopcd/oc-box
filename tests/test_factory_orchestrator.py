@@ -239,6 +239,41 @@ class ProtocolTests(unittest.TestCase):
         ):
             self.assertIsNone(protocol.parse_plan(json.dumps(long)))
 
+    def test_a_revision_gives_only_checks_that_fit(self):
+        checks = [{"name": "Unit", "argv": ["python", "-m", "unittest"]}]
+        for reply in (json.dumps({"checks": checks}), json.dumps(PLAN)):
+            expected = json.loads(reply)["checks"]
+            self.assertEqual(protocol.parse_checks(reply), expected)
+        self.assertEqual(protocol.parse_checks('{"checks": []}'), [])
+        for bad in (
+            "no",
+            json.dumps({"checks": checks, "extra": 1}),
+            json.dumps({"checks": checks * 2}),
+            json.dumps({"checks": [{**checks[0], "baseline": "passed"}]}),
+            json.dumps({"checks": [{"name": "x", "argv": ["\u05d0" * 40]}]}),
+        ):
+            with self.subTest(bad=bad[:60]):
+                self.assertIsNone(protocol.parse_checks(bad))
+
+    def test_a_viewed_plan_may_say_how_its_checks_did_before(self):
+        check = {"name": "Unit", "argv": ["true"]}
+        view = {
+            "revision": 1,
+            "summary": "",
+            "tasks": PLAN["tasks"],
+            "prepare": [],
+        }
+        for tried in (check, {**check, "baseline": "failed"}):
+            self.assertTrue(protocol._PLAN_VIEW({**view, "checks": [tried]}))
+            self.assertEqual(
+                protocol.shown_plan({**view, "checks": [tried]})["checks"], [tried]
+            )
+        for bad in ({**check, "baseline": "maybe"}, {**check, "exit": 1}):
+            self.assertFalse(protocol._PLAN_VIEW({**view, "checks": [bad]}))
+        # The planner cannot claim it itself.
+        claimed = {**PLAN, "checks": [{**check, "baseline": "passed"}]}
+        self.assertIsNone(protocol.parse_plan(json.dumps(claimed)))
+
     def test_the_plan_is_the_last_json_block_or_the_whole_reply(self):
         expected = {key: PLAN[key] for key in PLAN if key != "version"}
         block = f"```json\n{json.dumps(PLAN, indent=2)}\n```"

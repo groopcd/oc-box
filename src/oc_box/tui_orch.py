@@ -277,9 +277,12 @@ def plan_content(run):
             parts.append((f"   Paths: {paths}\n", "$text-muted"))
     parts.append(("\nChecks, run offline on the combined changes\n", "bold"))
     for check in plan["checks"]:
-        parts.append(
-            f"  {_line(check['name'])}: {_line(command_text(check['argv']))}\n"
-        )
+        tried = check.get("baseline")
+        name = _line(check["name"])
+        if note := protocol.BASELINE_TEXT.get(tried):
+            name += f" ({note})"
+        row = f"  {name}: {_line(command_text(check['argv']))}\n"
+        parts.append((row, "$warning") if tried == "failed" else row)
     if not plan["checks"]:
         parts.append(("  None: the result will not be tested.\n", "$warning"))
     if plan["prepare"]:

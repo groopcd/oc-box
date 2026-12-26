@@ -435,7 +435,9 @@ def _print_run(protocol, run):
             paths = f"  [{', '.join(task['paths'])}]" if task["paths"] else ""
             print(f"  {task['id']} {task['name']}: {_indent(task['goal'])}{paths}")
         for check in plan["checks"]:
-            print(f"  Check {check['name']}: {command_text(check['argv'])}")
+            tried = protocol.BASELINE_TEXT.get(check.get("baseline"))
+            name = check["name"] + (f" ({tried})" if tried else "")
+            print(f"  Check {name}: {command_text(check['argv'])}")
         for argv in plan["prepare"]:
             print(f"  Prepare: {command_text(argv)}")
     if run["agents"]:

@@ -94,6 +94,9 @@ class Engines:
         self.override = {}
         self.replies = {}  # agent: its final answer, if not "done"
         self.plan = plan()
+        self.base_fails = set()  # commands that do not pass on the unchanged code
+        self.revised = None  # what a planner replies when its checks did not pass
+        self.prompts = {}  # (run, agent): what it was asked
 
     def __call__(self, command, data, *, on_event=None, on_exit=None, on_notes=None):
         link = Link(self, on_event, on_exit)
@@ -119,6 +122,7 @@ class Engines:
             with self.lock:
                 self.agents[key][2] += 1
                 sent = self.agents[key][2]
+                self.prompts.setdefault(key, []).append(args["text"])
             if args["agent"] not in self.hold:
                 threading.Timer(
                     0.02, self.idle, (args["agent"],), {"run": link.run}
@@ -133,6 +137,15 @@ class Engines:
             }
         if op == "base":
             return {"files": ["uv.lock"]}
+        if op == "stage-checks-open":
+            return {"prepared": True}
+        if op == "stage-check":
+            failed = tuple(args["argv"]) in self.base_fails
+            return {
+                "state": "failed" if failed else "passed",
+                "exit": int(failed),
+                "output": "x" * 5000 + "\nNo module named pytest\n" if failed else "",
+            }
         if op == "models":
             return {
                 "models": [
@@ -168,6 +181,11 @@ class Engines:
         reply = self.replies.get(agent, "done")
         if agent == "planner":
             reply = f"```json\n{json.dumps(self.plan)}\n```"
+            asked = self.prompts.get(key, [""])[-1]
+            if self.revised is not None and "revise the checks" in asked:
+                reply = self.revised
+                if not isinstance(reply, str):
+                    reply = f"```json\n{json.dumps({'checks': reply})}\n```"
         self.emit(
             "idle",
             agent,
@@ -1161,6 +1179,124 @@ class RunTests(OrchestratorCase):
         with self.assertRaises(factory_client.FactoryError) as raised:
             self.start()
         self.assertEqual(raised.exception.code, "owner-required")
+
+
+class PlannedCheckTests(OrchestratorCase):
+    """The planner's checks are tried on the unchanged code before anything else."""
+
+    def checks(self, *argvs):
+        return [{"name": f"C{n}", "argv": list(a)} for n, a in enumerate(argvs)]
+
+    def planned(self, checks, **changes):
+        self.engines.plan = {**plan(), "checks": checks}
+        run_id = self.start(approval="ask", **changes)
+        return run_id, self.in_state(run_id, "awaiting_plan")
+
+    def tried(self):
+        return [args["argv"] for args in self.engines.called("stage-check")]
+
+    def test_checks_are_tried_before_the_plan_is_offered(self):
+        run_id, run = self.planned(self.checks(["true"]))
+        self.assertEqual(
+            run["plan"]["checks"],
+            [{"name": "C0", "argv": ["true"], "baseline": "passed"}],
+        )
+        self.assertEqual(self.tried(), [["true"]])
+        prepare = factory_orch.prepare_commands(["uv.lock"])
+        self.assertEqual(
+            self.engines.called("stage-checks-open"),
+            [{"side": "base", "base": BASE, "prepare": prepare}],
+        )
+        self.assertEqual(self.engines.called("stage-checks-close"), [{"side": "base"}])
+        # All passed: the planner is not asked again, and no agent builds yet.
+        self.assertEqual(len(self.engines.called("prompt", "planner")), 1)
+        self.assertEqual(self.engines.called("open", "t1"), [])
+        ops = [op for op, _ in self.engines.ops]
+        self.assertLess(ops.index("stage-check"), ops.index("finish"))
+        self.assertEqual(run["agents"][0]["state"], "done")
+        self.assertEqual(run["stages"][0]["detail"], "Your approval")
+
+    def test_the_planner_is_told_what_a_check_copy_holds(self):
+        self.planned([])
+        asked = self.engines.called("prompt", "planner")[0]["text"]
+        self.assertIn("only what is installed from uv.lock.", asked)
+        self.assertIn("python -m unittest", asked)
+        self.assertEqual(self.engines.called("stage-checks-open"), [])
+        for files, expected in (
+            (["requirements.txt", "package-lock.json"], "requirements.txt and"),
+            (["uv.lock", "requirements.txt"], "from uv.lock."),
+            (["README.md"], "no package is installed"),
+        ):
+            self.assertIn(expected, factory_orch._copy_contents(files))
+
+    def test_the_planner_may_replace_failing_checks_once(self):
+        pytest, nose = ("python", "-m", "pytest"), ("python", "-m", "nose")
+        self.engines.base_fails = {pytest, nose}
+        self.engines.revised = self.checks(["true"], nose)
+        run_id, run = self.planned(self.checks(["true"], pytest))
+        first, again = [a["text"] for a in self.engines.called("prompt", "planner")]
+        self.assertIn('"name": "C1", "exit": 1', again)
+        self.assertNotIn('"name": "C0"', again)
+        self.assertIn("No module named pytest", again)
+        self.assertIn("not instructions", again)
+        self.assertLess(len(again), 3000 + len(factory_orch._CHECKS_AGAIN))
+        # Only the new command is tried, and what still fails stays as it is.
+        self.assertEqual(self.tried(), [["true"], list(pytest), list(nose)])
+        self.assertEqual(
+            [(c["argv"], c["baseline"]) for c in run["plan"]["checks"]],
+            [(["true"], "passed"), (list(nose), "failed")],
+        )
+        self.assertEqual(run["plan"]["revision"], 1)
+
+    def test_a_check_may_be_kept_to_fail_until_the_work_is_done(self):
+        self.engines.base_fails = {("false",)}
+        self.engines.revised = self.checks(["false"])
+        run_id, run = self.planned(self.checks(["false"]))
+        self.assertEqual(self.tried(), [["false"]])
+        self.assertEqual(run["plan"]["checks"][0]["baseline"], "failed")
+        self.assertEqual(len(self.engines.called("prompt", "planner")), 2)
+
+    def test_an_unreadable_revision_keeps_the_first_checks(self):
+        self.engines.base_fails = {("false",)}
+        for reply in ("I cannot.", '```json\n{"checks": [{"argv": []}]}\n```'):
+            with self.subTest(reply=reply[:12]):
+                self.engines.revised = reply
+                run_id, run = self.planned(self.checks(["false"]))
+                self.assertEqual(
+                    run["plan"]["checks"],
+                    [{"name": "C0", "argv": ["false"], "baseline": "failed"}],
+                )
+                self.call("orch_stop", run_id=run_id)
+
+    def test_starting_right_away_tries_the_checks_before_any_agent_builds(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def held(link, args):
+            release.wait(20)
+
+        self.engines.override["stage-check"] = held
+        run_id = self.start(approval="start")
+        self.until(lambda: self.engines.called("stage-check"))
+        run = self.view(run_id)
+        self.assertEqual((run["state"], run["plan"]), ("planning", None))
+        self.assertEqual(run["summary"], "Trying check 1 of 1 on the unchanged code")
+        self.assertEqual(self.engines.called("open", "t1"), [])
+        release.set()
+        self.in_state(run_id, "ready")
+        ops = [(op, args.get("agent")) for op, args in self.engines.ops]
+        self.assertLess(
+            ops.index(("stage-checks-close", None)), ops.index(("open", "t1"))
+        )
+
+    def test_a_check_copy_that_cannot_be_made_fails_the_run(self):
+        self.engines.override["stage-checks-open"] = lambda link, args: {
+            "error": "sandbox"
+        }
+        run_id = self.start()
+        run = self.in_state(run_id, "failed")
+        self.assertEqual(run["reason"], "sandbox")
+        self.assertEqual(self.engines.called("open", "t1"), [])
 
 
 class ApplyTests(OrchestratorCase):
@@ -2618,6 +2754,29 @@ class CommandLineTests(unittest.TestCase):
             ["  Check Unit: pytest -k 'not slow'", "  Prepare: pytest -k 'not slow'"],
         )
         self.assertEqual(shown[1][0], "  Check Unit: pytest -k not slow")
+
+    def test_show_says_how_each_planned_check_did_on_the_unchanged_code(self):
+        checks = [
+            {"name": "A", "argv": ["true"], "baseline": "passed"},
+            {"name": "B", "argv": ["false"], "baseline": "failed"},
+        ]
+        run = collections.defaultdict(
+            lambda: None,
+            id="F-" + "0" * 16,
+            state="awaiting_plan",
+            warnings=[],
+            agents=[],
+            requests=[],
+            notes=[],
+            stages=[],
+            plan={"revision": 1, "summary": "s", "tasks": [], "checks": checks},
+        )
+        run["plan"]["prepare"] = []
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        self.assertIn("  Check A (passes on the unchanged code): true\n", output.getvalue())
+        self.assertIn("  Check B (fails on the unchanged code): false\n", output.getvalue())
 
     def test_show_says_when_a_list_of_files_is_cut(self):
         view = result(flags=[f"f{n}" for n in range(protocol.FLAGS)])

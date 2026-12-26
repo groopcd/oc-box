@@ -35,7 +35,8 @@ const FLAGS = {
   ignored: "Git ignores it: git status will not show it",
 };
 const CHECK_STATES = { waiting: "Waiting", running: "Running", passed: "Passed", failed: "Failed", timeout: "Timed out" };
-const BASELINES = { passed: "Passes without these changes.", failed: "Also fails without these changes." };
+const BASELINES = { passed: "Passes without these changes.", failed: "Fails without these changes." };
+const PLANNED = { passed: "Passes on the unchanged code", failed: "Fails on the unchanged code" };
 const DECISIONS = {
   pending: "Pending", approve: "Approves", "changes-requested": "Requests changes", invalid: "Unreadable reply",
 };
@@ -756,6 +757,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       const item = element("li");
       if (!check) item.textContent = "No checks: the result will not be tested.";
       else item.append(element("strong", check.name), element("code", commandText(check.argv)));
+      const tried = PLANNED[check?.baseline];
+      if (tried) {
+        const tone = check.baseline === "passed" ? "ok" : "warn";
+        item.append(" ", element("span", tried, `studio-orch-pill studio-orch-${tone}`));
+      }
       return item;
     });
     list(ui["plan-prepare"], plan.prepare.map(commandText), command => {
@@ -1100,7 +1106,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       const command = check.argv.length ? check.argv :
         current.plan?.checks.find(planned => planned.name === check.name)?.argv ?? [];
       setText(argv, commandText(command));
-      setText(baseline, BASELINES[check.baseline] ?? "");
+      const also = check.baseline === "failed" && ["failed", "timeout"].includes(check.state);
+      setText(baseline, also ? "Also fails without these changes." : BASELINES[check.baseline] ?? "");
       output.hidden = result.details_lost === true;
       output.disabled = !ready() || ["waiting", "running"].includes(check.state);
     });

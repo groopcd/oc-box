@@ -609,6 +609,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Checks run offline, and model-written code is checked out only after the
     registry route is closed. A failed check, or a missing or invalid review,
     blocks apply.
+  - The planner's checks are tried on the unchanged code, in the same kind of
+    copy as the base side of verification, before the plan is offered or any
+    agent starts. The planner hears each failure, its output clipped and given
+    as data, and may revise the checks once, never again; a reply that cannot be
+    read keeps them. A plan view's `baseline` is optional, as older coordinators
+    send none; a known one is not run again after the build.
 - **Factory goals, plans and notes stay in memory:** Persist only run facts
   (`factory/orch-v1.json`): never goals, titles, plans, task text, notes,
   questions, commands, grants, transcripts, findings, output or keys, there or in
