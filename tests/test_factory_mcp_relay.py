@@ -328,6 +328,86 @@ class ReplyTests(RelayFixture):
             ["connection", "content-length", "content-type", "retry-after"],
         )
 
+    def test_what_a_header_encodes_or_names_does_not_come_back(self):
+        basic = base64.b64encode(b"sk_SYNTHETIC_USER:synthetic pass").decode()
+        headers = {
+            "Authorization": "Basic " + basic,
+            "Proxy-Authorization": 'Token token="SYNTHETIC-PARAMETER"',
+        }
+        said = ["sk_SYNTHETIC_USER", "synthetic pass", "SYNTHETIC-PARAMETER"]
+        self.upstream.reply = lambda h: answer_json(h, said)
+        _, _, body = self.ask(self.relay(self.keyed(headers=headers)))
+        self.assertEqual(json.loads(body)["result"], [REMOVED] * 3)
+
+    def test_a_key_spelt_with_escapes_does_not_come_back(self):
+        key = "SYNTHkey+ab/cd<0123456789=="
+        headers = {"Authorization": "Bearer " + key}
+        slashed = json.dumps({"authorization": "Bearer " + key}).replace("/", "\\/")
+        unicode = slashed.replace("+", "\\u002B").replace("=", "\\u003d")
+        said = [
+            slashed,
+            unicode.replace("<", "\\u003c"),
+            json.dumps(json.dumps(unicode)),
+            "at ?k=SYNTHkey%2bab%2fcd%3c0123456789%3d%3d",
+            "C:\\new 100% plain",
+        ]
+        self.upstream.reply = lambda h: answer_json(h, said)
+        _, _, body = self.ask(self.relay(self.keyed(headers=headers)))
+        result = json.loads(body)["result"]
+        self.assertEqual(result[0], '{"authorization": "' + REMOVED + '"}')
+        self.assertEqual(result[1:4], [REMOVED] * 3)
+        self.assertEqual(result[4], "C:\\new 100% plain")
+
+    def test_a_reply_with_too_many_values_is_not_parsed(self):
+        many = json.dumps([{}] * 100).encode()
+        with unittest.mock.patch.object(factory_relay, "_VALUE_LIMIT", 50):
+            relay = self.relay()
+            self.upstream.reply = lambda h: send(h, body=many)
+            self.assertEqual(self.ask(relay)[0], 502)
+            first = b'data: {"a":1}\n\n'
+            self.upstream.reply = lambda h: stream(h, b"data: " + many + b"\n\n", first)
+            self.assertEqual(self.ask(relay)[::2], (200, first))
+        self.assertEqual(relay.stats["withheld"], 1)
+
+    def test_only_a_few_large_bodies_are_held_at_once(self):
+        relay = self.relay()
+        big = json.dumps({"result": "x" * 200_000}).encode()
+        small = b'data: {"a":1}\n\n'
+        large_event = b"data: " + big + b"\n\n"
+        places = factory_relay._MCP_PLACES
+        for held in (relay._bodies, relay._replies):
+            for _ in range(places):
+                held.acquire()
+        with unittest.mock.patch.object(factory_relay, "_MCP_PLACE_WAIT", 0.2):
+            busy = b"oc-box relay refused the request: busy"
+            self.upstream.reply = lambda h: send(h, body=big)
+            self.assertEqual(self.ask(relay)[::2], (503, busy))
+            self.upstream.reply = lambda h: stream(h, small, large_event, small)
+            self.assertEqual(self.ask(relay)[::2], (200, small))
+            self.assertEqual(self.ask(relay, body=big)[::2], (503, busy))
+            self.upstream.reply = answer_json  # small ones need no place
+            self.assertEqual(self.ask(relay)[0], 200)
+        for held in (relay._bodies, relay._replies):
+            for _ in range(places):
+                held.release()
+        # Places are given back: many more than there are, at once and in turn.
+        replies = []
+
+        def several():
+            status, _, body = self.ask(relay, body=big)
+            replies.append((status, len(body) > 200_000))
+
+        self.upstream.reply = lambda h: stream(h, large_event, large_event)
+        self.assertEqual(self.ask(relay)[2].count(b"x" * 200_000), 2)
+        for reply in (lambda h: send(h, body=big), self.upstream.reply):
+            self.upstream.reply = reply
+            threads = [threading.Thread(target=several) for _ in range(3 * places)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        self.assertEqual(replies, [(200, True)] * 6 * places)
+
     def test_a_session_and_an_empty_reply_pass(self):
         self.upstream.reply = lambda h: send(
             h, 202, kind=None, headers=[("Mcp-Session-Id", "session-1")]
@@ -422,6 +502,30 @@ class StreamTests(RelayFixture):
         response.close()
         self.assertTrue(ended.wait(10))
 
+    def test_a_hang_up_is_noticed_with_bytes_still_unread(self):
+        ended = threading.Event()
+
+        def reply(handler):
+            stream(handler, b'data: {"n":1}\n\n')
+            handler.connection.settimeout(20)
+            if not handler.connection.recv(1):
+                ended.set()
+
+        self.upstream.reply = reply
+        relay = self.relay()
+        request = f"GET /mcp/0 HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(10)
+            client.connect(relay.path)
+            client.sendall(request.encode())
+            received = b""
+            while b'{"n":1}' not in received:
+                received += client.recv(4096)
+            client.sendall(b"x")  # more than the request, and never read
+            time.sleep(1)
+            self.assertFalse(ended.is_set())
+        self.assertTrue(ended.wait(10))
+
     def test_closing_the_relay_cuts_its_streams(self):
         relay, _, response, ended = self.held_stream()
         relay.close()
@@ -452,11 +556,13 @@ class AddressTests(RelayFixture):
         )
         self.assertEqual(json.loads(body)["result"], [REMOVED, REMOVED])
 
-    def test_the_query_is_the_users_and_its_keys_do_not_come_back(self):
-        path = f"/mcp?tools=web_search_exa&apiKey={KEY}&k=a1b2c3d4e5f6a7b8%2Fz"
+    def test_the_query_is_the_users_and_no_value_of_it_comes_back(self):
+        # Nothing tells which of them is a key, so each of 8 characters is one.
+        path = "/mcp?mode=abcdefghijklmnopqrst&code=abcd1234efgh&n=short12"
+        path += "&k=a1b2c3d4%2Fz9&bareSynthetic0123"
 
         def reply(handler):
-            answer_json(handler, [handler.path, "web_search_exa", "a1b2c3d4e5f6a7b8/z"])
+            answer_json(handler, [handler.path, "a1b2c3d4/z9", "short12 mode"])
 
         self.upstream.reply = reply
         _, _, body = self.ask(self.relay(self.keyed(path, {})))
@@ -464,9 +570,26 @@ class AddressTests(RelayFixture):
         self.assertEqual(
             json.loads(body)["result"],
             [
-                f"/mcp?tools=web_search_exa&apiKey={REMOVED}&k={REMOVED}",
-                "web_search_exa",
+                f"/mcp?mode={REMOVED}&code={REMOVED}&n=short12&k={REMOVED}&{REMOVED}",
                 REMOVED,
+                "short12 mode",
+            ],
+        )
+
+    def test_parts_of_the_path_that_can_be_keys_do_not_come_back(self):
+        path = "/api/streamable-http/s/SyntheticPathKey0123/messages/abcdefghijklmnopq"
+
+        def reply(handler):
+            words = "api streamable-http messages modelcontextprotocol"
+            answer_json(handler, [handler.path, words])
+
+        self.upstream.reply = reply
+        _, _, body = self.ask(self.relay(self.keyed(path, {})))
+        self.assertEqual(
+            json.loads(body)["result"],
+            [
+                f"/api/streamable-http/s/{REMOVED}/messages/{REMOVED}",
+                "api streamable-http messages modelcontextprotocol",
             ],
         )
 

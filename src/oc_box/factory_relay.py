@@ -13,8 +13,8 @@ the sandbox:
   plain HTTP, to public addresses and to local or private services that were
   enabled.
 * ``DnsResolver``: A and AAAA answers for such an agent.
-* ``McpRelay``: the user's remote MCP servers whose address or headers hold a
-  key, which never enters a sandbox.
+* ``McpRelay``: the user's remote MCP servers. Their addresses and keys never
+  enter a sandbox.
 
 Nothing here logs request or response content.
 """
@@ -941,12 +941,12 @@ def _connect(url):
 
 
 def _gone(connection):
-    """True once the other end has closed; nothing it sent is consumed."""
+    """True once the other end has hung up, also with bytes of it still unread."""
     try:
         poller = select.poll()
-        poller.register(connection, select.POLLIN)
-        return bool(poller.poll(0)) and not connection.recv(1, socket.MSG_PEEK)
-    except OSError:
+        poller.register(connection, select.POLLRDHUP)  # POLLHUP needs no asking
+        return bool(poller.poll(0))
+    except (OSError, ValueError):
         return True
 
 
@@ -2040,6 +2040,9 @@ _MCP_CONNECTIONS = 32  # as many as the sandbox's forwarder carries
 _MCP_REQUEST_LIMIT = 4 * 1024 * 1024
 _MCP_MESSAGE_LIMIT = 8 * 1024 * 1024  # one JSON reply, or one event of a stream
 _MCP_ERROR_LIMIT = 64 * 1024
+# A request body, a reply or an event of a stream above this takes one of a few
+# places, so that many connections cannot each hold a large one.
+_MCP_LARGE, _MCP_PLACES, _MCP_PLACE_WAIT = 64 * 1024, 4, 60
 _MCP_CONNECT_TIMEOUT, _MCP_IDLE, _MCP_LIFETIME = 30, 600, 3600
 _MCP_PARSING = threading.BoundedSemaphore(2)
 _MCP_URL = re.compile(r"[!-\[\]-~]{1,4096}")  # visible ASCII without a backslash
@@ -2075,23 +2078,42 @@ _KEEPS_ADDRESS = re.compile(
     r".*\.googleapis\.com|(?:.*\.)?zohomcp\.[a-z.]+|mcp\.dropbox\.com|"
     r"agenttools\.wolfram\.com|mcp\.launchdarkly\.com|localhost|::1|127(?:\.[0-9]+){3}"
 )
-# Which values may not come back: header values that say what is accepted or who
-# is asking are not keys, and a query value only counts if it looks like one.
+# Which values may not come back: every query value, header values that do not
+# only say what is accepted or who is asking, and parts of the path that do not
+# read as words.
 _NOT_KEYS = frozenset(
     {"accept", "accept-encoding", "accept-language", "content-type", "user-agent"}
 )
-_KEY_NAME = re.compile(r"(?i)key|token|secret|auth|pass|pwd|sig|cred|session|jwt")
-# Long, with letters and digits, and not a list of names.
-_KEY_LOOK = re.compile(r"(?=.*[0-9])(?=.*[A-Za-z])[^, ]{16,}")
+_WORDS = re.compile(r"[a-z]{1,15}(?:[-_.][a-z]{1,15})*")
 _KEY_LENGTH = 8  # anything shorter is an ordinary word
 _REMOVED = "[key removed by oc-box]"
+# The escapes of JSON, for a reply that carries JSON as text.
+_ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|.)", re.DOTALL)
+_ESCAPED = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _header_keys(name, value):
+    """What of one header value is a key: all of it, what follows its scheme or a
+    ``=``, and for Basic the user and password it encodes."""
+    value = value.strip()
+    scheme, _, credential = value.partition(" ")
+    found = {value, credential.strip()}
+    if name == "cookie" or "=" in credential:
+        for part in re.split(r"[;,]", value):
+            found.add(part.partition("=")[2].strip().strip('"'))
+    if scheme.lower() == "basic":
+        with contextlib.suppress(ValueError):
+            pair = base64.b64decode(credential.strip(), validate=True)
+            pair = pair.decode("utf-8", "replace")
+            found.update((pair, *pair.split(":", 1)))
+    return found
 
 
 @dataclass(frozen=True)
 class McpServer:
-    """A remote MCP server whose address or headers hold a key.
+    """A remote MCP server of the user's configuration.
 
-    Both are the user's own configuration and stay in the engine.
+    Its address and headers can hold keys and stay in the engine.
     """
 
     url: str = field(repr=False)
@@ -2158,26 +2180,34 @@ class McpServer:
         found = set()
         for name, value in self.added().items():
             if name not in _NOT_KEYS:
-                value = value.strip()
-                found.add(value)
-                found.add(value.partition(" ")[2].strip())  # after "Bearer"
-                if name == "cookie":
-                    found.update(p.partition("=")[2] for p in value.split(";"))
+                found |= _header_keys(name, value)
         for part in (url.username, url.password):
             if part:
                 found.update((part, unquote(part)))
+        for part in url.path.split("/"):
+            if not _WORDS.fullmatch(part):
+                found.update((part, unquote(part)))
         for pair in url.query.split("&"):
-            name, _, raw = pair.partition("=")
-            value = unquote(raw.replace("+", " "))
-            if _KEY_NAME.search(name) or _KEY_LOOK.fullmatch(value):
-                found.update((raw, value))
+            name, equals, value = pair.partition("=")
+            raw = value if equals else name  # a bare query can be the key
+            found.update((raw, unquote(raw), unquote(raw.replace("+", " "))))
         # Also as a reply could spell them: in a URL, or in JSON inside a string.
         found = {
             spelt
             for key in found
-            for spelt in (key, quote(key, safe=""), json.dumps(key)[1:-1])
+            for spelt in (
+                key,
+                quote(key, safe=""),
+                json.dumps(key)[1:-1],
+                json.dumps(key)[1:-1].replace("/", "\\/"),
+            )
         }
         return {key for key in found if len(key) >= _KEY_LENGTH}
+
+
+def _plain(match):
+    code = match[1]
+    return chr(int(code[1:], 16)) if len(code) == 5 else _ESCAPED.get(code, code)
 
 
 def _redact(value, keys):
@@ -2185,6 +2215,15 @@ def _redact(value, keys):
     if isinstance(value, str):
         for key in keys:
             value = value.replace(key, _REMOVED)
+        # A key spelt with escapes, as in JSON or a URL carried as text: the whole
+        # string goes.
+        inner = value
+        for _ in range(3):
+            if "\\" not in inner and "%" not in inner:
+                break
+            inner = unquote(_ESCAPE.sub(_plain, inner))
+            if any(key in inner for key in keys):
+                return _REMOVED
     elif isinstance(value, list):
         return [_redact(item, keys) for item in value]
     elif isinstance(value, dict):
@@ -2194,6 +2233,9 @@ def _redact(value, keys):
 
 def _clean_json(data, keys):
     """A server's JSON written anew without any key, or None."""
+    # As for a model request, this bounds what parsing builds.
+    if data.count(b",") + data.count(b"[") + data.count(b"{") > _VALUE_LIMIT:
+        return None
     with _MCP_PARSING:
         try:
             text = json.dumps(_redact(json.loads(data), keys), separators=(",", ":"))
@@ -2229,7 +2271,7 @@ def _clean_error(status, body, keys):
                 else "",
             }
     reply = {"jsonrpc": "2.0", "id": None, "error": error}
-    return "application/json", _clean_json(json.dumps(reply), keys) or b""
+    return "application/json", _clean_json(json.dumps(reply).encode(), keys) or b""
 
 
 def _event(lines, keys):
@@ -2255,26 +2297,49 @@ def _event(lines, keys):
     return b"\n".join(kept) + b"\n\n" if kept else b":\n\n"
 
 
-def _events(read, keys):
+def _take_place(places):
+    _require(places.acquire(timeout=_MCP_PLACE_WAIT), "busy")
+
+
+@contextlib.contextmanager
+def _place(places):
+    _take_place(places)
+    try:
+        yield
+    finally:
+        places.release()
+
+
+def _events(read, keys, places):
     """The events of a stream, each as ``_event`` wrote it."""
-    pending, lines, size = bytearray(), [], 0
-    while chunk := read(65536):
-        split = b"\n" in chunk or b"\r" in chunk or pending.endswith(b"\r")
-        pending += chunk
-        if split:
-            found = pending.splitlines(True)
-            # A last "\r" may be the first half of "\r\n".
-            pending = bytearray() if found[-1].endswith(b"\n") else found.pop()
-            for line in found:
-                line = line.rstrip(b"\r\n")
-                if line:
-                    lines.append(line)
-                    size += len(line) + 64  # short lines take memory too
-                    _require(size <= _MCP_MESSAGE_LIMIT, "reply-size")
-                elif lines:
-                    yield _event(lines, keys)
-                    lines, size = [], 0
-        _require(size + len(pending) <= _MCP_MESSAGE_LIMIT, "reply-size")
+    pending, lines, size, large = bytearray(), [], 0, False
+    try:
+        while chunk := read(65536):
+            split = b"\n" in chunk or b"\r" in chunk or pending.endswith(b"\r")
+            pending += chunk
+            if split:
+                found = pending.splitlines(True)
+                # A last "\r" may be the first half of "\r\n".
+                pending = bytearray() if found[-1].endswith(b"\n") else found.pop()
+                for line in found:
+                    line = line.rstrip(b"\r\n")
+                    if line:
+                        lines.append(line)
+                        size += len(line) + 64  # short lines take memory too
+                        _require(size <= _MCP_MESSAGE_LIMIT, "reply-size")
+                    elif lines:
+                        yield _event(lines, keys)  # sent before this goes on
+                        lines, size = [], 0
+                        if large:
+                            large = False
+                            places.release()
+            _require(size + len(pending) <= _MCP_MESSAGE_LIMIT, "reply-size")
+            if not large and size + len(pending) > _MCP_LARGE:
+                _take_place(places)
+                large = True
+    finally:
+        if large:
+            places.release()
 
 
 def _mcp_headers(headers):
@@ -2319,7 +2384,7 @@ class _McpHandler(_ModelHandler):
 
 
 class McpRelay(_Server):
-    """The way to the keyed MCP servers of one agent, at ``/mcp/<number>``.
+    """The way to the remote MCP servers of one agent, at ``/mcp/<number>``.
 
     The agent proves itself with its token and chooses only the number. The
     address, the keys and the query are the user's, the headers from the agent
@@ -2334,6 +2399,8 @@ class McpRelay(_Server):
         self._paths = [server.targets() for server in self.servers]
         keys = set().union(*(server.keys() for server in self.servers))
         self._keys = sorted(keys, key=len, reverse=True)
+        self._bodies = threading.BoundedSemaphore(_MCP_PLACES)
+        self._replies = threading.BoundedSemaphore(_MCP_PLACES)
         self._open, self._closed = set(), False
         super().__init__(path, _MCP_CONNECTIONS)
 
@@ -2390,10 +2457,6 @@ class McpRelay(_Server):
             or int(length) > (_MCP_REQUEST_LIMIT if handler.command == "POST" else 0)
         ):
             return self._fail(handler, 413, "size")
-        body = handler.rfile.read(int(length)) if handler.command == "POST" else None
-        handler.unread = False
-        if body is not None and len(body) != int(length):
-            return self._fail(handler, 400, "body")
         try:
             headers = _mcp_headers(handler.headers)
         except Refusal:
@@ -2401,7 +2464,19 @@ class McpRelay(_Server):
         number = int(found[1])
         headers.update(self._added[number])  # what the user set wins
         headers["accept-encoding"] = "identity"  # keys are looked for in replies
-        self._exchange(handler, number, body, headers)
+        with contextlib.ExitStack() as held:
+            if int(length) > _MCP_LARGE:
+                try:
+                    held.enter_context(_place(self._bodies))
+                except Refusal:
+                    return self._fail(handler, 503, "busy")
+            body = None
+            if handler.command == "POST":
+                body = handler.rfile.read(int(length))
+            handler.unread = False
+            if body is not None and len(body) != int(length):
+                return self._fail(handler, 400, "body")
+            self._exchange(handler, number, body, headers)
 
     def _exchange(self, handler, number, body, headers):
         sockets, done = [], threading.Event()
@@ -2434,9 +2509,12 @@ class McpRelay(_Server):
                         if 200 <= other.status < 300:
                             self._paths[number] = paths[1:]
                             reply = other
-                self._answer(handler, reply)
+                self._answer(handler, reply, held)
         except Refusal as refusal:
-            self._count(str(refusal))
+            if handler.started:
+                self._count(str(refusal))
+            else:
+                self._fail(handler, 503, str(refusal))
         except (OSError, http.client.HTTPException, ValueError):
             if handler.started:
                 self._count("cut")
@@ -2454,7 +2532,7 @@ class McpRelay(_Server):
                     self._cut(connection)
                 return
 
-    def _answer(self, handler, reply):
+    def _answer(self, handler, reply, held):
         status = reply.status
         if 300 <= status < 400:
             return self._fail(handler, 502, "redirect")
@@ -2474,14 +2552,19 @@ class McpRelay(_Server):
             _answer_head(handler, status, headers)
             handler.started = True
             self._count("forwarded")
-            for event in _events(reply.read1, self._keys):
-                if event is None:
-                    self._count("withheld")
-                else:
-                    handler.wfile.write(event)
+            events = _events(reply.read1, self._keys, self._replies)
+            with contextlib.closing(events):
+                for event in events:
+                    if event is None:
+                        self._count("withheld")
+                    else:
+                        handler.wfile.write(event)
             return
         elif kind == "application/json":
-            body = reply.read(_MCP_MESSAGE_LIMIT + 1)
+            body = reply.read(_MCP_LARGE)
+            if len(body) == _MCP_LARGE:  # there may be more
+                held.enter_context(_place(self._replies))  # until it is sent
+                body += reply.read(_MCP_MESSAGE_LIMIT + 1 - len(body))
             if len(body) > _MCP_MESSAGE_LIMIT:
                 return self._fail(handler, 502, "reply-size")
             if body and (body := _clean_json(body, self._keys)) is None:
