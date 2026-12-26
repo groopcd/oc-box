@@ -1762,6 +1762,7 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                 loaded = page.load(pair, **options)
                 head, _, body = loaded.html.partition(b"\r\n\r\n")
                 self.assertIn(images, head)
+                self.assertIn(b"<title>oc-box Studio manager</title>", body)
                 link = re.search(
                     rb'<link rel="icon" type="image/svg\+xml" '
                     rb'href="data:image/svg\+xml;base64,([A-Za-z0-9+/=]+)">',

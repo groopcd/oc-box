@@ -54,7 +54,7 @@ _ICON = base64.b64encode(
 )
 _HTML = (
     b"<!doctype html>\n"
-    b'<html lang="en"><meta charset="utf-8"><title>Studio manager</title>\n'
+    b'<html lang="en"><meta charset="utf-8"><title>oc-box Studio manager</title>\n'
     b'<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,'
     + _ICON
     + b'">\n'
