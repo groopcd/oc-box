@@ -587,6 +587,10 @@ applications as handlers through `wslview`, and browser launch from
 `oc-box web` on WSL 2. The harness is on the unmerged
 `test/host-open-desktop-wsl2` branch.
 
+On 2026-12-26 the maintainer reported that every supported file type opened from
+Studio on their own computer. The version and desktop were not recorded, and
+terminal click opening was not part of that report.
+
 ### Experimental browser attachment adapter
 
 `tests/test_web_attachments.py`, `tests/web_attachments_browser.mjs` and
