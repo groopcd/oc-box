@@ -52,6 +52,7 @@ ERRORS = {
     "orch-restarted": "Factory restarted while you were deciding, so nothing was sent. Check the run and try again.",
     "shutdown-active": "A Factory run is still working or waiting for you. Let it finish or stop it first.",
     "shutdown-ready": "A run's changes still wait for you. Apply, recover or discard it first.",
+    "shutdown-kept": "A run whose checks failed still keeps its changes, which cannot be applied. Discard it first.",
     "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
     "results-loading": "The run's saved results are still loading. Try again in a moment.",
     "head-mismatch": "That commit is not this run's result. Use the one 'oc-box factory show' reports.",

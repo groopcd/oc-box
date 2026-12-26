@@ -766,14 +766,9 @@ def _describe(part):
     """One line about a tool call, for the transcript."""
     state = part.get("state") if isinstance(part.get("state"), dict) else {}
     value = state.get("input") if isinstance(state.get("input"), dict) else {}
-    hint = next(
-        (
-            str(value[key])
-            for key in ("command", "path", "filePath", "pattern", "text", "code")
-            if value.get(key)
-        ),
-        "",
-    )
+    keys = ("command", "path", "filePath", "pattern", "url", "query")
+    keys += ("description", "text", "code")  # a subagent's task, a note, a script
+    hint = next((str(value[key]) for key in keys if value.get(key)), "")
     text = f"{part.get('name', 'tool')} {hint}".strip()
     if state.get("status") == "error":
         error = state.get("error") if isinstance(state.get("error"), dict) else {}

@@ -2161,6 +2161,23 @@ class SafetyTests(OrchestratorCase):
         self.ask("per_5", ["opencode.json"], save=["*"], action="edit")
         self.question(run_id, [first["id"], second["id"], third["id"]])
 
+    def test_the_timeline_names_every_command_of_a_question(self):
+        run_id = self.building()
+
+        def timeline():
+            page = self.call(
+                "orch_transcript", run_id=run_id, agent_id="t1", offset=0
+            )
+            return [e["text"] for e in page["entries"] if "Asked:" in e["text"]]
+
+        self.ask("per_1", ["cd build", "ls", "rm -rf ."])
+        self.question(run_id)
+        self.assertEqual(timeline(), ["Asked: shell cd build\nls\nrm -rf ."])
+        # One the engine had to cut says that there is more.
+        self.ask("per_2", ["ls"], complete=False)
+        self.until(lambda: len(timeline()) == 2)
+        self.assertEqual(timeline()[1], "Asked: shell ls\n\u2026 more not shown")
+
     def test_nothing_is_allowed_that_cannot_be_shown_in_full(self):
         run_id = self.building()
         seen = []
@@ -2611,6 +2628,13 @@ class KeptWorkTests(StoredResultsCase):
             self.serving.join(15)
         self.assertFalse(self.serving.is_alive())
 
+    def test_shutdown_offers_no_apply_for_kept_work(self):
+        self.checks_failed()
+        self.refused("shutdown-kept", "orch_shutdown")
+        said = str(factory_client.FactoryError("shutdown-kept"))
+        self.assertIn("iscard", said)
+        self.assertNotIn("Apply,", said)
+
     def test_kept_work_that_cannot_be_read_again_is_dropped(self):
         run_id, _ = self.checks_failed()
         self.shut_down()
@@ -2959,7 +2983,7 @@ class WindowClosedTests(StoredResultsCase):
         told = self.status()
         for words in (run_id, "ready", "discard", "oc-box stop", "factory serve"):
             self.assertIn(words, told)
-        self.assertNotIn("Factory is unavailable", told)
+        self.assertNotIn("Factory is not running", told)
         reply = json.loads(self.status(as_json=True))
         self.assertEqual(reply["coordinator"], "owner-gone")
         self.assertEqual([r["id"] for r in reply["orchestrator_runs"]], [run_id])
@@ -2971,9 +2995,9 @@ class WindowClosedTests(StoredResultsCase):
             with factory_service._state_directory(self.registration, WORKSPACE):
                 pass  # what ``factory serve`` does first
         self.assertEqual(refused.exception.code, "already-serving")
-        # With none running it is unavailable, and asking starts none.
+        # With none running it says so, and asking starts none.
         self.shut_down()
-        self.assertIn("Factory is unavailable", self.status())
+        self.assertIn("Factory is not running", self.status())
         self.assertFalse(factory_orch_daemon.running(WORKSPACE, state_root=state_root))
 
     def test_a_new_run_moves_the_coordinator_to_a_replaced_container(self):
@@ -3057,6 +3081,24 @@ class CommandLineTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             factory_cli._print_run(protocol, run)
         self.assertIn("Reason: The run used up its tokens.", output.getvalue())
+
+    def test_show_says_that_a_subagent_asks(self):
+        run = collections.defaultdict(
+            lambda: None,
+            id="F-" + "0" * 16,
+            state="building",
+            warnings=[],
+            agents=[],
+            notes=[],
+            stages=[],
+        )
+        request = {"id": "q1", "agent_id": "t1", "kind": "permission", "host": ""}
+        request |= {"action": "shell", "resources": ["ls"], "patterns": ["ls"]}
+        run["requests"] = [{**request, "message": "A subagent asks. ", "held": True}]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        self.assertIn("from t1: shell: ls\n  A subagent asks.", output.getvalue())
 
     def test_show_quotes_commands_so_their_words_can_be_told_apart(self):
         run = collections.defaultdict(

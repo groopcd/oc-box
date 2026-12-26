@@ -324,8 +324,8 @@ def _print_run(protocol, run):
                 f"{request['action']}: {asked}"
             )
             answers = protocol.request_answers(request)
-            if answers != protocol.ANSWERS:
-                print("  " + request["message"])
+            if request["message"]:  # that a subagent asks, or why not every answer
+                print("  " + _indent(request["message"]))
             if request["patterns"] and "run" in answers:
                 print("  'run' also allows: " + _indent("; ".join(request["patterns"])))
         choices = "|".join(protocol.request_answers(request))
@@ -764,12 +764,13 @@ def _show_status(client, workspace_id, state_root, *, as_json):
     else:
         import factory_orch_protocol as protocol
 
+    silent = False
     try:
         view = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
     except client.FactoryError as error:
         if error.code not in ("unavailable", "unverified"):
             raise
-        view = None  # none, or still starting
+        view, silent = None, error.code == "unverified"  # none, or still starting
     gone = view is not None and _window_gone(client, workspace_id, state_root)
     rows = [] if view is None else view["runs"]
     if gone:
@@ -787,9 +788,12 @@ def _show_status(client, workspace_id, state_root, *, as_json):
         if gone:
             reply["coordinator"] = "owner-gone"
         print(json.dumps(reply, ensure_ascii=True, separators=(",", ":")))
+    elif silent:
+        print("Factory did not answer for this workspace. Try again in a moment.")
     elif view is None:
         print(
-            "Factory is unavailable for this workspace. See 'oc-box factory serve --help'."
+            "Factory is not running for this workspace; a goal starts it. "
+            "'oc-box factory runs' lists saved runs."
         )
     elif gone:
         _print_held(protocol, rows)

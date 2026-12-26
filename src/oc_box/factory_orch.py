@@ -1692,8 +1692,10 @@ class Orchestrator:
                 continue
             request = self._new_request(run, agent, "permission", **fields)
             if request is not None:
-                asked = " ".join([action, *resources[:2]])
-                self._log(run, agent, "status", f"Asked: {asked}")
+                asked = "\n".join(resources)  # each command of it, in full
+                if not request.complete:
+                    asked += "\n\u2026 more not shown"
+                self._log(run, agent, "status", f"Asked: {action} {asked}".rstrip())
         self._asking(run, agent)
         self._touch(run)
 
@@ -2941,7 +2943,11 @@ class Orchestrator:
     def _orch_shutdown(self):
         with self.lock:
             if self.busy():
-                code = "shutdown-active" if self.active() else "shutdown-ready"
+                code = "shutdown-kept"  # failed checks: nothing to apply
+                if any(run.state == "ready" for run in self.runs.values()):
+                    code = "shutdown-ready"
+                if self.active():
+                    code = "shutdown-active"
                 raise FactoryError(code)
             self.shutdown_requested = True
         return {"ok": True}

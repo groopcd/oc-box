@@ -48,6 +48,7 @@ const REFUSALS = {
   "head-mismatch": "The results changed since they were shown. Check them again before applying.",
   "shutdown-active": "A run is still working or waiting for you. Let it finish or stop it first.",
   "shutdown-ready": "A run's changes still wait for you. Apply, recover or discard it first.",
+  "shutdown-kept": "A run whose checks failed still keeps its changes, which cannot be applied. Discard it first.",
   "results-loading": "The saved results are still loading. Trying again shortly.",
 };
 

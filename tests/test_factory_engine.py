@@ -552,6 +552,23 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual({fields["latest"] for fields in updates}, {""})
 
 
+class TimelineTests(unittest.TestCase):
+    def test_a_tool_line_says_what_it_reached_for(self):
+        prompt = "Write it, then say so."
+        for name, value, said in (
+            ("webfetch", {"url": "https://example.test/a"}, "https://example.test/a"),
+            ("websearch", {"query": "python venv"}, "python venv"),
+            (
+                "subagent",
+                {"agent": "general", "description": "write x", "prompt": prompt},
+                "write x",
+            ),
+            ("shell", {"command": "ls", "description": "list"}, "ls"),
+        ):
+            line = factory_engine._describe({"name": name, "state": {"input": value}})
+            self.assertEqual(line, f"{name} {said}")
+
+
 class CredentialTests(unittest.TestCase):
     def setUp(self):
         # A process standing in for the workspace server's environment.

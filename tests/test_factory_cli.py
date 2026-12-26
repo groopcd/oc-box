@@ -53,7 +53,12 @@ class FactoryCliTests(unittest.TestCase):
             json.loads(shown),
             {"workspace_id": WORKSPACE, "ready": False, "orchestrator_runs": []},
         )
-        self.assertIn("Factory is unavailable", self.shown("status"))
+        said = self.shown("status")
+        self.assertIn("Factory is not running", said)
+        self.assertIn("factory runs", said)
+        # One that is there but does not answer is not called stopped.
+        self.orch.side_effect = factory_client.FactoryError("unverified")
+        self.assertIn("did not answer", self.shown("status"))
         self.find_workspace.assert_any_call(None, WORKSPACE)
         self.orch.assert_called_with(WORKSPACE, "orch_snapshot", state_root=self.state)
         self.serve.assert_not_called()
