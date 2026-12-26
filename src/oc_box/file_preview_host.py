@@ -6,6 +6,7 @@ import fcntl
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import time
@@ -62,6 +63,7 @@ _DESKTOP_ENV = frozenset(
         "LC_CTYPE",
     )
 )
+_MOUNTINFO_BYTES = 4 * 1024 * 1024
 
 
 class PreviewError(ValueError):
@@ -763,3 +765,68 @@ def open_artifact(kind: str, data: bytes, *, host_mounts=()) -> None:
         ) from None
     if result.returncode != 0:
         raise PreviewError("Host PNG preview opener failed.", reason="opener-failed")
+
+
+def _mount_table(pid="self"):
+    """One process's mounts as (device, path in device, mount point, type, options)."""
+    with open(f"/proc/{pid}/mountinfo", "rb") as stream:
+        raw = stream.read(_MOUNTINFO_BYTES + 1)
+    if not raw or len(raw) > _MOUNTINFO_BYTES:
+        raise ValueError("Unreadable mount table")
+
+    def plain(field):
+        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field)
+
+    entries = []
+    for line in os.fsdecode(raw).splitlines():
+        head, separator, tail = line.partition(" - ")
+        fields, rest = head.split(" "), tail.split(" ")
+        if not separator or len(fields) < 6 or len(rest) < 3:
+            raise ValueError("Unreadable mount table")
+        entries.append(
+            (fields[2], plain(fields[3]), plain(fields[4]), rest[0], plain(rest[2]))
+        )
+    return entries
+
+
+def _inside(path, folder):
+    return os.path.commonpath((folder, path)) == folder
+
+
+def without_windows_path(env):
+    """Drop Windows drive folders from a Podman query's PATH on WSL 2.
+
+    WSL appends them, and Podman searches every one for each optional runtime
+    it lacks, so one query took about a second and the mount check ran out of
+    time. No Podman helper can live on a Windows drive.
+    """
+    if "microsoft" not in os.uname().release.lower() or not env.get("PATH"):
+        return env
+    try:
+        mounts = sorted(
+            ((point, kind) for _, _, point, kind, _ in _mount_table()),
+            key=lambda mount: len(mount[0]),
+        )
+    except (OSError, ValueError):
+        return env
+
+    def on_windows(folder):
+        if not os.path.isabs(folder):
+            return False
+        # The latest of the longest mounts above the folder is the one in use.
+        above = [kind for point, kind in mounts if _inside(folder, point)]
+        return bool(above) and above[-1] in ("9p", "drvfs", "virtiofs")
+
+    kept = os.pathsep.join(
+        part for part in env["PATH"].split(os.pathsep) if not on_windows(part)
+    )
+    # Never change which Podman runs. An emptied PATH would also search the
+    # current folder, which a container may be able to write.
+    podman = shutil.which("podman", path=env["PATH"])
+    if (
+        not podman
+        or not os.path.isabs(podman)
+        or shutil.which("podman", path=kept) != podman
+    ):
+        return env
+    return {**env, "PATH": kept}

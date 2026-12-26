@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -274,6 +275,55 @@ def _safe_entry(entry, roots):
     )
 
 
+# The Windows folders that tools bridging from WSL into Windows call programs in,
+# after the folder a drive is mounted on.
+_WINDOWS_SYSTEM = re.compile(
+    r"/windows(/system32(/windowspowershell/v1\.0)?)?/?$", re.IGNORECASE
+)
+# Those taken off PATH by sanitize(), for browser and ssh children only, and the
+# project roots to check them against.
+_windows_bridge = []
+_bridge_roots = []
+
+
+def _windows_system(folder):
+    """Whether a folder is Windows' own, at the top of a drive."""
+    match = _WINDOWS_SYSTEM.search(folder)
+    return match is not None and os.path.ismount(folder[: match.start()])
+
+
+def _without_windows_folders(value):
+    """PATH without the Windows folders WSL appends, and the system ones removed.
+
+    There are seventy or more, and checking each for links took over ten seconds
+    per command. Nothing oc-box runs lives there, and searching fewer folders
+    cannot let a project in.
+    """
+    if "microsoft" not in os.uname().release.lower():
+        return value, []
+    if __package__:
+        from . import file_preview_host
+    else:
+        import file_preview_host
+    kept = file_preview_host.without_windows_path({"PATH": value})["PATH"]
+    remaining = set(kept.split(os.pathsep))
+    removed = [part for part in value.split(os.pathsep) if part not in remaining]
+    return kept, [part for part in removed if _windows_system(part)]
+
+
+def with_windows_bridge(env):
+    """The environment of a browser or ssh child with the Windows system folders.
+
+    They pass the same check as any PATH folder first. It is slow there, so it
+    waits until such a child is about to start.
+    """
+    folders = [part for part in _windows_bridge if _safe_entry(part, _bridge_roots)]
+    if not folders:
+        return env
+    parts = [env.get("PATH"), *folders]
+    return {**env, "PATH": os.pathsep.join(part for part in parts if part)}
+
+
 def sanitize(arguments=()):
     """Clean this process and its children; return the PATH folders dropped."""
     for name in _PYTHON_VARIABLES:
@@ -287,6 +337,8 @@ def sanitize(arguments=()):
     value = os.environ.get("PATH")
     if value is None:
         return []
+    value, _windows_bridge[:] = _without_windows_folders(value)
+    _bridge_roots[:] = roots
     kept, dropped = [], []
     for entry in value.split(os.pathsep):
         if _safe_entry(entry, roots):
@@ -328,6 +380,8 @@ def sanitized(arguments):
             _announce(dropped)
         yield
     finally:
+        _windows_bridge.clear()
+        _bridge_roots.clear()
         for name, value in saved.items():
             if value is None:
                 os.environ.pop(name, None)

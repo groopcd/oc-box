@@ -23,6 +23,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import (
+    host_environment,
     oc_box as box,
     web_manager_acceptors as acceptors,
     web_manager_ingress as ingress,
@@ -100,6 +101,24 @@ class SubprocessIsolationTests(unittest.TestCase):
             named_run.call_args.args[0][:4], [sys.executable, "-I", "-B", "-c"]
         )
         self.assertEqual(named_run.call_args.kwargs.get("cwd"), "/")
+
+    def test_browser_and_ssh_children_get_the_windows_system_folders(self):
+        fake_box = SimpleNamespace(maintenance_host_env=lambda: {"PATH": "/usr/bin"})
+        with patch.object(host_environment, "_windows_bridge", ["/mnt/c/Windows"]):
+            with patch.object(attach.subprocess, "run") as attach_run:
+                attach.open_browser_link("http://manager.localhost/studio", fake_box)
+            with patch.object(web_named_launch.subprocess, "run") as named_run:
+                web_named_launch._activate_browser(
+                    fake_box, "https://workspace.example/auth/oc-box-entry"
+                )
+            environments = [
+                attach_run.call_args.kwargs["env"],
+                named_run.call_args.kwargs["env"],
+                web_ssh._sanitized_browser_env(fake_box),
+                web_ssh._sanitized_ssh_env(),
+            ]
+        for env in environments:
+            self.assertEqual(env["PATH"].split(os.pathsep)[-1], "/mnt/c/Windows")
 
     def test_open_browser_link_immune_to_cwd_webbrowser_hijack(self):
         with tempfile.TemporaryDirectory() as tmp:
