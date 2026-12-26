@@ -2209,12 +2209,12 @@ permission modes. Reviewers and checks have no network.
   variables. SSH, other raw TCP or UDP clients and programs that ignore these
   variables have no network.
 * Local and private addresses are refused: the workspace container, your
-  computer (also as `host.containers.internal`) and your local network. That
-  includes every network your computer is connected to directly, on any
-  interface and also with public addresses, and its gateways. The run checks
-  them again every few seconds; if it cannot, agents reach nothing public. A
-  machine reached through a further router by a public address counts as
-  public. So a model server or database that runs locally is
+  computer (also as `host.containers.internal`) and your local network,
+  including directly connected networks and gateways that use public addresses,
+  on any of your computer's interfaces. The run checks them again every few
+  seconds; if it cannot, agents reach nothing public.
+  A machine that your network reaches through a further router by a public
+  address counts as public. So a model server or database that runs locally is
   not reachable. Only an exact host and port that was enabled for the run would
   open, and no command or screen enables one yet. A remote MCP server that
   your configuration puts there is reached through its relay; see

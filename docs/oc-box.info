@@ -2456,10 +2456,10 @@ network.
      network.
    • Local and private addresses are refused: the workspace container,
      your computer (also as ‘host.containers.internal’) and your local
-     network.  That includes every network your computer is connected to
-     directly, on any interface and also with public addresses, and its
-     gateways.  The run checks them again every few seconds; if it
-     cannot, agents reach nothing public.  A machine reached through a
+     network, including directly connected networks and gateways that
+     use public addresses, on any of your computer's interfaces.  The
+     run checks them again every few seconds; if it cannot, agents reach
+     nothing public.  A machine that your network reaches through a
      further router by a public address counts as public.  So a model
      server or database that runs locally is not reachable.  Only an
      exact host and port that was enabled for the run would open, and no
@@ -7990,20 +7990,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options252178
-Node: Lifecycle and persistence356474
-Node: Distribution images359128
-Node: Sessions and recovery364787
-Node: Devices and host permissions371757
-Node: Resource reports374114
-Node: Configuration and environment376476
-Node: Files397667
-Node: Exit status408665
-Node: Examples410073
-Node: Troubleshooting412241
-Node: Installation and manuals424996
-Node: Authors and license435787
-Node: See also436394
+Node: Options252176
+Node: Lifecycle and persistence356472
+Node: Distribution images359126
+Node: Sessions and recovery364785
+Node: Devices and host permissions371755
+Node: Resource reports374112
+Node: Configuration and environment376474
+Node: Files397665
+Node: Exit status408663
+Node: Examples410071
+Node: Troubleshooting412239
+Node: Installation and manuals424994
+Node: Authors and license435785
+Node: See also436392
 
 End Tag Table
 
