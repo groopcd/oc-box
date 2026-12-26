@@ -93,6 +93,7 @@ class Setup:
     links: dict = field(default_factory=dict)
     files: dict = field(default_factory=dict)  # {path below the box: bytes}
     servers: list = field(default_factory=list)
+    listing: list = field(default_factory=list)  # what a plan shows of ``servers``
     left_out: list = field(default_factory=list)
     # ``factory_relay.McpServer`` of each server reached through the relay, by the
     # number in its address. They hold keys and never enter a box.
@@ -517,6 +518,8 @@ class _Builder:
         """One MCP server as the agent starts it, or why it is left out."""
         if server.get("disabled") is True or server.get("enabled") is False:
             return None
+        if name == "factory":
+            return "Factory's own tool has that name"
         if status in _UNUSABLE:
             return "it does not run in the workspace"
         if server.get("type") == "remote":
@@ -552,6 +555,19 @@ class _Builder:
                 return "it uses a file agents cannot see"
             words.append(word)
         return {"type": "local", **kept, "command": words}
+
+
+def _listing(name, server):
+    """What a plan shows of one server: never a value, argument or address."""
+    if server.get("type") == "remote":
+        return {"name": name, "type": "remote", "program": "", "variables": []}
+    variables = server.get("environment")
+    return {
+        "name": name,
+        "type": "local",
+        "program": os.path.basename(server["command"][0]),
+        "variables": sorted(variables) if isinstance(variables, dict) else [],
+    }
 
 
 def build(
@@ -612,6 +628,7 @@ def build(
         elif result is not None:
             listed[name] = result
             setup.servers.append(name)
+            setup.listing.append(_listing(name, server))
     if listed:
         config["mcp"] = {"servers": listed}
     setup.config = config

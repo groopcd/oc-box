@@ -778,6 +778,41 @@ class EngineTests(RelayFixture):
         self.assertIsNone(engine.members["review"].mcp)
         engine.close_agents()
 
+    def test_a_plan_is_told_what_builders_get_and_they_get_that(self):
+        engine = self.engine()
+        engine.workspace.servers["local"]["command"] = ["/bin/true", "--token", KEY]
+        self.open(engine, "planner", setup=True, mcp=False)
+        shown = engine.op_setup({"keyed": ["local"]})
+        self.assertEqual(
+            shown,
+            {
+                "servers": [
+                    {
+                        "name": "keyed",
+                        "type": "remote",
+                        "program": "",
+                        "variables": [],
+                    },
+                    {
+                        "name": "local",
+                        "type": "local",
+                        "program": "true",
+                        "variables": ["TOOL_KEY"],
+                    },
+                ],
+                "left_out": [],
+            },
+        )
+        # What the user read is what builders get, whatever changes meanwhile.
+        engine.workspace.servers.clear()
+        self.open(engine, "planner2", setup=True, mcp=False)
+        self.open(engine, "t1", setup=True, keyed=["local"])
+        given = Agent.made[-1].options["config_extra"]["mcp"]["servers"]
+        self.assertEqual(set(given), {"keyed", "local"})
+        with self.assertRaises(factory_engine.Fault):
+            engine.op_setup({"keyed": "local"})
+        engine.close_agents()
+
     def test_the_list_must_be_names(self):
         engine = self.engine()
         for keyed in ("local", [1], None, ["x"] * 101, {"local": True}):

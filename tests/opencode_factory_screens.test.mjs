@@ -338,6 +338,23 @@ test("a plan gives the original of a replaced or dropped check", () => {
   assert.match(text, /^ {4}The planner tried to drop this check, so it stays\.$/m)
 })
 
+test("a plan lists what builders get of the workspace's servers, as plain text", () => {
+  const setup = {
+    servers: [
+      { name: HIDDEN, type: "local", program: HIDDEN, variables: ["TOKEN", HIDDEN] },
+      { name: "docs", type: "remote", program: "", variables: [] },
+    ],
+    left_out: [`MCP server x: ${HIDDEN}`], more: 0,
+  }
+  const text = planText({ ...run.plan, setup })
+  assert.match(text, /^MCP servers from the workspace, for builders and the resolver$/m)
+  assert.match(text, /^ {2}evil\u27e6U\+202E\u27e7.*: runs evil.* with environment variables TOKEN, evil/m)
+  assert.match(text, /^ {2}docs: remote, through Factory's relay$/m)
+  assert.match(text, /^Not given to agents \(a change needs a new run\)\n {2}MCP server x: /m)
+  assert.ok(!text.includes("\u202e") && !text.includes("\x1b"))
+  assert.ok(!planText(run.plan).includes("MCP servers")) // an older coordinator
+})
+
 test("actions are offered only where the coordinator would take them", () => {
   const agent = { id: "t1", role: "builder", state: "working" }
   const of = (state, extra = {}) => ({ ...run, state, agents: [agent], plan: run.plan, ...extra })

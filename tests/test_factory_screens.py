@@ -151,7 +151,8 @@ class ScreenRuleTests(unittest.TestCase):
             "NETWORK_WARNING HIDDEN_NOTICE HIDDEN_PATTERNS_NOTICE DIRECTORY "
             "ACTIVE_STATES GOAL_BYTES ANSWER_BYTES MESSAGE_BYTES BASELINE_TEXT "
             "KEPT_SUFFIX KEPT_TEXT REQUEST_WORDS REQUEST_WARNINGS SYSTEM_INSTALLS_TEXT "
-            "CHECK_REPLACED_TEXT CHECK_RESTORED_TEXT"
+            "CHECK_REPLACED_TEXT CHECK_RESTORED_TEXT SERVERS_TITLE SERVERS_WARNING "
+            "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("
@@ -174,6 +175,20 @@ class ScreenRuleTests(unittest.TestCase):
         )
         self.assertEqual(set(expected), set(names))
         self.assertEqual(got, json.loads(json.dumps(expected)))
+
+    def test_a_plan_words_the_workspace_servers_as_the_coordinator_does(self):
+        remote = {"name": "docs", "type": "remote", "program": "", "variables": []}
+        local = {"name": "s", "type": "local", "program": "npx", "variables": []}
+        keyed = {**local, "variables": ["A", "B"]}
+        setups = [
+            {"servers": [], "left_out": [], "more": 0},
+            {"servers": [remote, local, keyed], "left_out": [], "more": 3},
+            {"servers": [], "left_out": ["MCP server x: no"], "more": 1},
+        ]
+        self.assertEqual(
+            node("console.log(JSON.stringify(input.map(rules.setupSections)))", setups),
+            json.loads(json.dumps([protocol.setup_sections(s) for s in setups])),
+        )
 
     def test_the_results_screen_shows_every_line_the_confirmation_shows(self):
         views = runs()

@@ -138,6 +138,8 @@ class Engines:
             }
         if op == "base":
             return {"files": ["uv.lock"], "links": []}
+        if op == "setup":
+            return {"servers": [], "left_out": []}
         if op == "stage-checks-open":
             return {"prepared": True}
         if op == "stage-check":
@@ -1465,6 +1467,102 @@ class PlannedCheckTests(OrchestratorCase):
         run = self.in_state(run_id, "failed")
         self.assertEqual(run["reason"], "sandbox")
         self.assertEqual(self.engines.called("open", "t1"), [])
+
+
+class PlannedSetupTests(OrchestratorCase):
+    """The plan says what builders get of the workspace's MCP servers."""
+
+    REMOTE = {"name": "docs", "type": "remote", "program": "", "variables": []}
+    LOCAL = {
+        "name": "search",
+        "type": "local",
+        "program": "npx",
+        "variables": ["SEARCH_API_KEY"],
+    }
+    LEFT_OUT = ["MCP server files: it has no command"]
+
+    def offered(self, reply):
+        self.engines.override["setup"] = lambda link, args: reply
+        run_id = self.start(approval="ask")
+        return run_id, self.in_state(run_id, "awaiting_plan", "failed")
+
+    def test_the_plan_lists_the_servers_before_anything_is_approved(self):
+        factory_orch_daemon.tool_servers(self.registration, allow=["search"])
+        reply = {"servers": [self.REMOTE, self.LOCAL], "left_out": self.LEFT_OUT}
+        run_id, run = self.offered(reply)
+        self.assertEqual(run["plan"]["setup"], {**reply, "more": 0})
+        self.assertEqual(self.engines.called("setup"), [{"keyed": ["search"]}])
+        # The planner is still given none, and no builder is open.
+        self.assertFalse(self.engines.called("open", "planner")[0]["mcp"])
+        self.assertEqual(self.engines.called("open", "t1"), [])
+        shown = self.cli("show", run_id=run_id)
+        for line in (
+            protocol.SERVERS_TITLE,
+            f"docs: {protocol.RELAYED_TEXT}",
+            "search: runs npx with environment variables SEARCH_API_KEY",
+            protocol.SERVERS_WARNING,
+            protocol.LEFT_OUT_TITLE,
+            self.LEFT_OUT[0],
+        ):
+            self.assertIn(line, shown)
+        listed = json.loads(self.cli("show", run_id=run_id, json=True))
+        self.assertEqual(listed["run"]["plan"]["setup"], run["plan"]["setup"])
+        # Nothing of it is written down.
+        state = self.registration.parent / "factory" / protocol.STATE_FILE
+        self.assertIn(run_id, state.read_text())
+        for word in ("SEARCH_API_KEY", "npx", "no command"):
+            self.assertNotIn(word, state.read_text())
+
+    def test_what_the_engine_reports_is_escaped_clipped_and_counted(self):
+        hostile = {
+            "name": "a\u202eb\nc" + "x" * 500,
+            "type": "local",
+            "program": "p\x1b[2J" + "y" * 5000,
+            "variables": [f"V{number}\u202e" for number in range(50)],
+            "value": "SYNTHETIC-KEY",
+        }
+        reply = {
+            "servers": [hostile] + [self.LOCAL] * 1000,
+            "left_out": ["z\u202e\n" * 500] * 1000,
+        }
+        _, run = self.offered(reply)
+        setup = run["plan"]["setup"]
+        text = json.dumps(setup, ensure_ascii=False)
+        for absent in ("\u202e", "\\n", "\x1b", "SYNTHETIC-KEY"):
+            self.assertNotIn(absent, text)
+        self.assertLessEqual(protocol._size(setup), protocol.SETUP_BYTES + 1024)
+        first = setup["servers"][0]
+        self.assertEqual(len(first["variables"]), protocol.SERVER_VARIABLES)
+        given = len(setup["servers"]) + len(setup["left_out"])
+        cut = 50 - protocol.SERVER_VARIABLES
+        self.assertEqual(setup["more"], 2001 - given + cut)
+        self.assertIn(
+            f"{setup['more']} more not shown.", self.cli("show", run_id=run["id"])
+        )
+
+    def test_a_reply_that_is_no_list_offers_no_plan(self):
+        for reply in (
+            {},
+            {"servers": "docs", "left_out": []},
+            {"servers": [{"name": 1}], "left_out": []},
+            {"servers": [{**self.LOCAL, "variables": [1]}], "left_out": []},
+            {"servers": [{**self.LOCAL, "type": "other"}], "left_out": []},
+            {"servers": [], "left_out": [None]},
+        ):
+            with self.subTest(reply=reply):
+                _, run = self.offered(reply)
+                self.assertEqual((run["state"], run["reason"]), ("failed", "engine"))
+                self.assertIsNone(run["plan"])
+
+    def cli(self, action, **options):
+        box = SimpleNamespace(state_root=lambda: self.root / "state")
+        args = argparse.Namespace(action=action, **{"json": False, **options})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._orchestrate(
+                box, factory_client, self.registration, {"id": WORKSPACE}, args
+            )
+        return output.getvalue()
 
 
 class ApplyTests(OrchestratorCase):

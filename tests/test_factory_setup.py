@@ -86,6 +86,46 @@ class BuildTests(SetupFixture):
         self.assertNotIn("SYNTHETIC-KEY", json.dumps(bare.config))
         self.assertEqual(bare.folders, full.folders)  # the rest stays
 
+    def test_each_server_is_listed_without_a_value_argument_or_address(self):
+        secret = "SYNTHETIC-KEY"
+        servers = {
+            "remote": {"type": "remote", "url": f"https://a.test/mcp?key={secret}"},
+            "local": {
+                "type": "local",
+                "command": ["/opt/tools/run-server", "--token", secret],
+                "environment": {"B_KEY": secret, "A_URL": secret},
+            },
+            "plain": {"type": "local", "command": ["uvx", "some-server"]},
+            "off": {"type": "local", "command": ["x"], "disabled": True},
+            "unlisted": {"type": "local", "command": ["x"]},
+            "factory": {"type": "local", "command": ["x"]},
+        }
+        keyed = ["local", "plain", "factory"]
+        setup = self.build({"mcp": {"servers": servers}}, keyed=keyed)
+        local = {"type": "local", "variables": []}
+        self.assertEqual(
+            setup.listing,
+            [
+                {"name": "remote", "type": "remote", "program": "", "variables": []},
+                {
+                    **local,
+                    "name": "local",
+                    "program": "run-server",
+                    "variables": ["A_URL", "B_KEY"],
+                },
+                {**local, "name": "plain", "program": "uvx"},
+            ],
+        )
+        self.assertNotIn(secret, json.dumps([setup.listing, setup.left_out]))
+        # Factory's own note and request tool would take the place of this one.
+        self.assertIn(
+            "MCP server factory: Factory's own tool has that name", setup.left_out
+        )
+        self.assertEqual(
+            [name for name in setup.config["mcp"]["servers"]],
+            ["remote", "local", "plain"],
+        )
+
     def test_folders_are_read_in_place_and_instructions_copied(self):
         setup = self.build({})
         self.assertEqual(setup.folders, [str(self.directory / "plugins")])

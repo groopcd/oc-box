@@ -75,7 +75,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   const ui = Object.fromEntries([
     "connection", "slots", "run-list", "goal", "goal-status", "ack", "notice", "notice-text", "connect",
     "feedback", "run", "eyebrow", "run-title", "run-summary", "run-confirm", "warnings", "stages",
-    "plan", "plan-details", "plan-title", "plan-summary", "plan-tasks", "plan-checks", "plan-prepare",
+    "plan", "plan-details", "plan-title", "plan-summary", "plan-tasks", "plan-checks", "plan-prepare", "plan-setup",
     "approve", "agents", "agent-rows", "notes", "note-list", "viewer", "viewer-title", "viewer-status",
     "viewer-body", "viewer-more", "viewer-close", "requests", "attention", "attention-title",
     "attention-text", "attention-open", "others", "agent", "agent-name", "agent-meta", "agent-task",
@@ -762,6 +762,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     list(ui["plan-prepare"], plan.prepare.map(commandText), command => {
       const item = element("li");
       item.append("Installs dependencies first, from package registries only: ", element("code", command));
+      return item;
+    });
+    list(ui["plan-setup"], view.words.setup, ([title, lines, warning]) => {
+      const item = element("li");
+      item.append(element("strong", title), ...lines.map(line => element("p", line)));
+      if (warning) item.append(element("p", warning, "studio-orch-warning"));
       return item;
     });
     ui.approve.hidden = !waiting;

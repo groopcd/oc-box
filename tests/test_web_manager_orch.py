@@ -225,6 +225,28 @@ class StudioOrchestratorTests(unittest.TestCase):
             (protocol.CHECK_REPLACED_TEXT, protocol.CHECK_RESTORED_TEXT),
         )
 
+    def test_the_words_give_the_servers_of_a_plan(self):
+        run = {
+            "reason": None,
+            "result": None,
+            "warnings": [],
+            "requests": [],
+            "plan": None,
+        }
+        self.assertEqual(web_manager_orch._words(run)["setup"], [])
+        setup = {
+            "servers": [
+                {"name": "docs", "type": "remote", "program": "", "variables": []},
+                {"name": "search", "type": "local", "program": "npx", "variables": []},
+            ],
+            "left_out": ["MCP server files: it has no command"],
+            "more": 2,
+        }
+        words = web_manager_orch._words({**run, "plan": {"setup": setup}})
+        self.assertEqual(words["setup"], protocol.setup_sections(setup))
+        self.assertEqual(words["setup"][0][0], protocol.SERVERS_TITLE)
+        self.assertEqual(words["setup"][-1][1][-1], "2 more not shown.")
+
     def test_the_words_name_failed_checks_and_say_what_is_kept(self):
         run = {
             "reason": "checks",

@@ -292,6 +292,11 @@ def _print_run(protocol, run):
                 print("    " + protocol.CHECK_RESTORED_TEXT)
         for argv in plan["prepare"]:
             print(f"  Prepare: {command_text(argv)}")
+        if setup := plan.get("setup"):
+            for title, lines, warning in protocol.setup_sections(setup):
+                print(f"  {title}:")
+                for line in (*lines, *([warning] if warning else [])):
+                    print(f"    {line}")
     if run["agents"]:
         print("Agents:")
     for agent in run["agents"]:

@@ -368,7 +368,7 @@ class EngineRequestTests(unittest.TestCase):
             with patch.object(factory_setup, "load", load):
                 for mcp in (False, True, True, False):
                     self.engine._workspace_setup(frozenset(), mcp)
-        self.assertEqual(made, [False, True, False])
+        self.assertEqual(made, [False, True])  # and each only once
 
     def test_an_install_takes_only_valid_names_and_nothing_after_the_stop(self):
         with patch.object(

@@ -169,6 +169,7 @@ _FACTORY = b"""\
           <h4>Checks</h4>
           <ul class="studio-orch-tasks" data-orch-plan-checks></ul>
           <ul class="studio-orch-tasks" data-orch-plan-prepare></ul>
+          <ul class="studio-orch-tasks" data-orch-plan-setup></ul>
           <button type="button" class="studio-orch-primary" data-orch-approve data-orch-guard aria-disabled="true">Approve plan</button>
           <p class="studio-orch-read-hint" data-orch-plan-hint>Scroll through the whole plan to approve it.</p>
         </details>

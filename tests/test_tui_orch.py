@@ -69,6 +69,21 @@ class RequestWordingTests(unittest.TestCase):
         content = str(tui_orch.plan_content(run))
         self.assertIn(f"{protocol.CHECK_REPLACED_TEXT}: make asked", content)
         self.assertIn(protocol.CHECK_RESTORED_TEXT, content)
+        self.assertNotIn(protocol.SERVERS_TITLE, content)  # an older coordinator
+
+        run["plan"]["setup"] = {
+            "servers": [
+                {"name": "docs", "type": "remote", "program": "", "variables": []},
+                {"name": "search", "type": "local", "program": "npx", "variables": []},
+            ],
+            "left_out": ["MCP server files: it has no command"],
+            "more": 2,
+        }
+        content = str(tui_orch.plan_content(run))
+        for title, items, note in protocol.setup_sections(run["plan"]["setup"]):
+            for line in (title, *items, note):
+                self.assertIn(line, content)
+        self.assertIn("search: runs npx with no environment variables", content)
 
 
 @unittest.skipUnless(AVAILABLE, "Textual is not installed")

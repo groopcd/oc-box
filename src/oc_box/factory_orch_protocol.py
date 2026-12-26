@@ -107,6 +107,11 @@ STATE_FILE = "orch-v1.json"
 # MCP servers whose keys the user lets agents have; only the CLI changes it.
 TOOL_SERVERS_FILE = "tool-keys.json"
 TOOL_SERVERS, _SERVER_NAME = 32, 100
+# What a plan lists of the workspace's MCP servers, for the agents that build.
+SERVER_TYPES = ("local", "remote")
+SETUP_BYTES = 16 * 1024  # the whole list; what does not fit is counted
+SERVER_VARIABLES = 32
+VARIABLE_BYTES, PROGRAM_BYTES, LEFT_OUT_BYTES = 64, 100, 300
 # Local services the run's supervisor may open; only the CLI changes it.
 SERVICES_FILE = "services.json"
 SERVICES = 32
@@ -299,6 +304,15 @@ BASELINE_TEXT = {
 # For a check the planner changed or tried to drop after seeing it fail there.
 CHECK_REPLACED_TEXT = "The planner replaced"
 CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
+# A plan's list of the workspace's MCP servers (``setup``).
+SERVERS_TITLE = "MCP servers from the workspace, for builders and the resolver"
+SERVERS_WARNING = (
+    "Tools your permission rules allow run without asking, "
+    "also ones that post or delete."
+)
+NO_SERVERS_TEXT = "None."
+RELAYED_TEXT = "remote, through Factory's relay"
+LEFT_OUT_TITLE = "Not given to agents (a change needs a new run)"
 # For a result with ``details_lost``, reopened after a restart.
 DETAILS_LOST_TEXT = (
     "Review and check details were not kept after a restart; read the diff."
@@ -643,15 +657,37 @@ def _viewed_check(value):
     return _object(fields, _has_command)(value)
 
 
-_PLAN_VIEW = _object(
+_SERVER = _object(
     {
-        "revision": _int(1),
-        "summary": _text(PLAN_SUMMARY_BYTES, lines=True),
-        "tasks": _TASKS,
-        "checks": _list(_viewed_check, CHECKS, unique=("name",)),
-        "prepare": _list(_ARGV, PREPARE_COMMANDS),
+        "name": _text(_SERVER_NAME),
+        "type": _choice(SERVER_TYPES),
+        "program": _text(PROGRAM_BYTES),
+        "variables": _list(_text(VARIABLE_BYTES), SERVER_VARIABLES),
     }
 )
+_SETUP = _object(
+    {
+        "servers": _list(_SERVER, SETUP_BYTES),
+        "left_out": _list(_text(LEFT_OUT_BYTES), SETUP_BYTES),
+        "more": _int(),
+    }
+)
+_PLAN_FIELDS = {
+    "revision": _int(1),
+    "summary": _text(PLAN_SUMMARY_BYTES, lines=True),
+    "tasks": _TASKS,
+    "checks": _list(_viewed_check, CHECKS, unique=("name",)),
+    "prepare": _list(_ARGV, PREPARE_COMMANDS),
+}
+
+
+def _PLAN_VIEW(value):
+    # ``setup`` lists the workspace's MCP servers; an older coordinator sends none.
+    fields = _PLAN_FIELDS
+    if type(value) is dict and "setup" in value:
+        fields = {**fields, "setup": _SETUP}
+    return _object(fields)(value)
+
 
 _AGENT = _object(
     {
@@ -986,6 +1022,74 @@ def server_name(value):
         and value.isprintable()
         and value == value.strip()
     )
+
+
+def listed_setup(reply):
+    """An engine's ``setup`` reply as a plan lists it, or None when it is no list.
+    Only these fields are taken, escaped and clipped; what does not fit in
+    ``SETUP_BYTES`` is counted in ``more``."""
+
+    def strings(value):
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+    if not isinstance(reply, dict):
+        return None
+    servers, left_out = reply.get("servers"), reply.get("left_out")
+    if not (isinstance(servers, list) and strings(left_out)):
+        return None
+    listed = {"servers": [], "left_out": [], "more": 0}
+    room = SETUP_BYTES
+
+    def add(key, item, cut=0):
+        nonlocal room
+        room -= _size(item) + 1
+        if room < 0:
+            listed["more"] += 1
+        else:
+            listed[key].append(item)
+            listed["more"] += cut
+
+    for server in servers:
+        if not (
+            isinstance(server, dict)
+            and server.get("type") in SERVER_TYPES
+            and isinstance(server.get("name"), str)
+            and isinstance(server.get("program"), str)
+            and strings(server.get("variables"))
+        ):
+            return None
+        variables = server["variables"]
+        shown = variables[:SERVER_VARIABLES]
+        item = {
+            "name": clip(server["name"], _SERVER_NAME),
+            "type": server["type"],
+            "program": clip(server["program"], PROGRAM_BYTES),
+            "variables": [clip(name, VARIABLE_BYTES) for name in shown],
+        }
+        add("servers", item, len(variables) - len(shown))
+    for text in left_out:
+        add("left_out", clip(text, LEFT_OUT_BYTES))
+    return listed
+
+
+def setup_sections(setup):
+    """The words of a plan's ``setup``: [title, lines, warning] of each list."""
+    servers = []
+    for server in setup["servers"]:
+        words = RELAYED_TEXT
+        if server["type"] == "local":
+            names = ", ".join(server["variables"])
+            given = f"environment variables {names}" if names else None
+            words = f"runs {server['program']} with "
+            words += given or "no environment variables"
+        servers.append(f"{server['name']}: {words}")
+    warning = SERVERS_WARNING if servers else ""
+    sections = [[SERVERS_TITLE, servers or [NO_SERVERS_TEXT], warning]]
+    if setup["left_out"]:
+        sections.append([LEFT_OUT_TITLE, list(setup["left_out"]), ""])
+    if setup["more"]:
+        sections[-1][1].append(f"{setup['more']} more not shown.")
+    return sections
 
 
 def permission_rules(value):

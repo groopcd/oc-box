@@ -321,6 +321,12 @@ def plan_content(run):
         parts.append(("\nPrepare, reaching package registries only\n", "bold"))
         for argv in plan["prepare"]:
             parts.append(f"  {_line(command_text(argv))}\n")
+    if setup := plan.get("setup"):
+        for title, lines, warning in protocol.setup_sections(setup):
+            parts.append((f"\n{title}\n", "bold"))
+            parts += [f"  {_line(line)}\n" for line in lines]
+            if warning:
+                parts.append((f"  {warning}\n", "$warning"))
     models = run["models"]
     if run.get("system_installs"):
         parts.append((f"\n{protocol.SYSTEM_INSTALLS_TEXT}", "$warning"))

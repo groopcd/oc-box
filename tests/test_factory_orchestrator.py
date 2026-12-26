@@ -274,6 +274,30 @@ class ProtocolTests(unittest.TestCase):
         claimed = {**PLAN, "checks": [{**check, "baseline": "passed"}]}
         self.assertIsNone(protocol.parse_plan(json.dumps(claimed)))
 
+    def test_a_viewed_plan_may_list_the_workspace_servers(self):
+        view = {
+            "revision": 1,
+            "summary": "",
+            "tasks": PLAN["tasks"],
+            "checks": [],
+            "prepare": [],
+        }
+        server = {"name": "a", "type": "local", "program": "npx", "variables": []}
+        setup = {"servers": [server], "left_out": ["MCP server b: no"], "more": 0}
+        self.assertTrue(protocol._PLAN_VIEW(view))  # an older coordinator's
+        self.assertTrue(protocol._PLAN_VIEW({**view, "setup": setup}))
+        self.assertEqual(protocol.shown_plan({**view, "setup": setup})["setup"], setup)
+        for bad in (
+            {**setup, "more": -1},
+            {**setup, "servers": [{**server, "command": "x"}]},
+            {**setup, "servers": [{**server, "type": "stdio"}]},
+            {**setup, "left_out": ["a\nb"]},
+            None,
+        ):
+            self.assertFalse(protocol._PLAN_VIEW({**view, "setup": bad}), bad)
+        # The planner cannot claim a list itself.
+        self.assertIsNone(protocol.parse_plan(json.dumps({**PLAN, "setup": setup})))
+
     def test_a_viewed_check_may_give_the_command_it_replaced(self):
         check = {"name": "Unit", "argv": ["true"], "baseline": "passed"}
         view = {

@@ -54,6 +54,7 @@ def _words(run):
     if run["reason"] in ("budget", "checks"):
         reason = run["summary"]  # names whose limit it was, or the failed checks
     kept = protocol.keeps_work(run)
+    setup = (run.get("plan") or {}).get("setup")
     option = [protocol.SYSTEM_INSTALLS_TEXT] if run.get("system_installs") else []
     return {
         "reason": reason,
@@ -64,6 +65,7 @@ def _words(run):
         "network": protocol.NETWORK_WARNING,
         "check_replaced": protocol.CHECK_REPLACED_TEXT,
         "check_restored": protocol.CHECK_RESTORED_TEXT,
+        "setup": protocol.setup_sections(setup) if setup else [],
         "details_lost": (
             protocol.DETAILS_LOST_TEXT if result.get("details_lost") else ""
         ),

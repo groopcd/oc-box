@@ -126,6 +126,21 @@ def _agent(agent_id, name, state, *, task="", latest="", changes=()):
     }
 
 
+SETUP = {
+    "servers": [
+        {"name": "docs", "type": "remote", "program": "", "variables": []},
+        {
+            "name": "search",
+            "type": "local",
+            "program": "npx",
+            "variables": ["SEARCH_API_KEY"],
+        },
+    ],
+    "left_out": ["MCP server files: it does not run in the workspace"],
+    "more": 0,
+}
+
+
 def _plan(tasks=TASKS, checks=(CHECK,)):
     return {
         "revision": 1,
@@ -136,6 +151,7 @@ def _plan(tasks=TASKS, checks=(CHECK,)):
         ],
         "checks": [{"baseline": "passed", **copy.deepcopy(c)} for c in checks],
         "prepare": [["uv", "sync", "--frozen"]],
+        "setup": copy.deepcopy(SETUP),
     }
 
 
@@ -1161,6 +1177,15 @@ class FakeOrchestrator:
             checks,
         )
         plan["summary"] = full(protocol.PLAN_SUMMARY_BYTES, lines=True)
+        server = {
+            "name": full(protocol.NAME_BYTES),
+            "type": "local",
+            "program": full(protocol.PROGRAM_BYTES),
+            "variables": [full(protocol.VARIABLE_BYTES)] * protocol.SERVER_VARIABLES,
+        }
+        plan["setup"] = protocol.listed_setup(
+            {"servers": [server] * 20, "left_out": []}
+        )
         result = _result(
             files=[(path(n), "M", 99999, 99999) for n in range(protocol.FILES)],
             flags=[(path(n), "script") for n in range(protocol.FLAGS)],

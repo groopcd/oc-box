@@ -1309,6 +1309,10 @@ class Orchestrator:
             mcp=False,
         )
         self._report_setup(run, planner, opened)
+        # Listed in the plan: the user approves what builders are given.
+        setup = protocol.listed_setup(link.call("setup", {"keyed": run.keyed}, 150))
+        if setup is None:
+            raise _Fail("engine")
         base = opened.get("commit")
         if not isinstance(base, str) or not protocol.OBJECT_ID.fullmatch(base):
             raise _Fail("engine")
@@ -1357,6 +1361,7 @@ class Orchestrator:
                 "tasks": plan["tasks"],
                 "checks": plan["checks"],
                 "prepare": prepare,
+                "setup": setup,
             }
             run.title = plan["title"]
             run.state = "awaiting_plan" if run.approval == "ask" else "preparing"

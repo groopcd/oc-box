@@ -747,6 +747,17 @@ class NoteSocket:
             os.unlink(self.path)
 
 
+def _server_names(value):
+    """The local MCP servers the user listed, as an operation names them."""
+    if not (
+        isinstance(value, list)
+        and len(value) <= _KEYED
+        and all(isinstance(name, str) for name in value)
+    ):
+        raise Fault("engine", "keyed")
+    return frozenset(value)
+
+
 def _write_note_tool(agent):
     """Copy the agent's tools into its box, after any installation in it."""
     with open(os.path.join(os.path.dirname(__file__), "factory_note.py"), "rb") as file:
@@ -899,8 +910,7 @@ class Engine:
         self.project = self.home = self.root = self.run_dir = self.run_id = None
         self.old_home = None
         self.workspace = None
-        self.setup, self._loading = None, threading.Lock()
-        self._made_with = None  # the arguments of ``setup``
+        self.setups, self._loading = {}, threading.Lock()  # by (keyed, mcp)
         self.routes = {}  # model reference: (route, variant entry)
         self.services = factory_relay.Services()  # enabled for the run
         self.host_networks = (
@@ -994,11 +1004,11 @@ class Engine:
 
     def _workspace_setup(self, keyed, mcp):
         with self._loading:
-            if self.setup is None or (keyed, mcp) != self._made_with:
+            if (keyed, mcp) not in self.setups:
                 if self.workspace is None:
                     raise Fault("server")
                 try:
-                    self.setup = factory_setup.load(
+                    self.setups[keyed, mcp] = factory_setup.load(
                         self.workspace,
                         self._neutral(),
                         home=self.home,
@@ -1008,8 +1018,7 @@ class Engine:
                     )
                 except (AttributeError, KeyError, TypeError, ValueError, OSError):
                     raise Fault("server") from None
-                self._made_with = keyed, mcp
-            return self.setup
+            return self.setups[keyed, mcp]
 
     def _await_servers(self, agent, names):
         """Wait until the agent's MCP servers answer; return those that do not."""
@@ -1097,6 +1106,13 @@ class Engine:
         short = all(len(p) + len(t) <= _LINK_CHARS for p, t in links)
         return links if short else None
 
+    def op_setup(self, args):
+        """What builders get of the workspace's setup, for the plan to list.
+        They are later given the very setup listed here."""
+        setup = self._workspace_setup(_server_names(args.get("keyed", [])), True)
+        left_out = [text[:300] for text in setup.left_out]
+        return {"servers": setup.listing, "left_out": left_out}
+
     # ---- agents --------------------------------------------------------------
     def _member(self, agent_id):
         with self.lock:
@@ -1118,13 +1134,7 @@ class Engine:
         network = args.get("network")
         if network and network is not True and network != "ask":
             raise Fault("engine", "network")
-        keyed = args.get("keyed", [])
-        if not (
-            isinstance(keyed, list)
-            and len(keyed) <= _KEYED
-            and all(isinstance(name, str) for name in keyed)
-        ):
-            raise Fault("engine", "keyed")
+        keyed = _server_names(args.get("keyed", []))
         if network is True:
             for service in args.get("services") or ():
                 self.op_allow_service(dict(zip(("host", "port"), service)))
@@ -1139,7 +1149,7 @@ class Engine:
         written = bool(args.get("source"))
         if args.get("setup"):
             mcp = args.get("mcp") is not False
-            setup = self._workspace_setup(frozenset(keyed), mcp)
+            setup = self._workspace_setup(keyed, mcp)
             if written:
                 own = self._committed_instructions(args["base"])
                 setup = setup.apart_from_checkout(own)
