@@ -54,6 +54,16 @@ REASONS = {
     "setup": "The agent sandbox could not be set up.",
 }
 
+# Credentials and the state of Factory and OpenCode: no folder of the home that is
+# one of these, holds one or is below one is ever made readable.
+PRIVATE_HOME = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config/gh",
+    ".local/share/opencode",
+    ".local/state",
+)
 # Replaced by private instances inside the sandbox.
 PRIVATE_DIRS = ("/tmp", "/var/tmp", "/run", "/dev/shm")
 SYSTEM_DIRS = (
@@ -319,7 +329,8 @@ def toolchain_dirs(home, project):
 
 def readable_dirs(paths, project, home):
     """Those of ``paths`` a launch may read: real folders below the home, none of
-    them holding or held by the project."""
+    them holding or held by the project or ``PRIVATE_HOME``."""
+    private = [project, *(os.path.join(home, name) for name in PRIVATE_HOME)]
     return [
         path
         for path in paths
@@ -327,7 +338,7 @@ def readable_dirs(paths, project, home):
         and os.path.isdir(path)
         and path != home
         and os.path.commonpath([path, home]) == home
-        and not _overlaps(path, project)
+        and not any(_overlaps(path, other) for other in private)
     ]
 
 

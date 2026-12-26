@@ -30,12 +30,24 @@ _REMOTE = ("timeout", "codemode", "protocol")  # its address stays with the rela
 # Of a subagent's definition: only the run's model is relayed, and a request's
 # own headers and body can hold keys.
 _NOT_OF_AGENTS = ("model", "variant", "request")
-# Plugin options that may hold a key.
-_SECRET_NAME = re.compile(r"(?i)key|token|secret|password|auth|cookie|header")
+# Plugin options that may hold a key: by their name, or by the one given in a
+# ``--name=value`` argument or ``Name: value`` header.
+_SECRET_NAME = re.compile(
+    r"(?i:key|token|secret|passw|pwd|credential|auth|cookie|header|bearer"
+    r"|(?<![a-z])pats?(?![a-z]))|Pats?(?![a-z])|PATs?(?![A-Za-z])"
+)
+_ASSIGNMENT = re.compile(r"\s*-{0,2}([A-Za-z][\w.-]*)\s*[=:](.*)", re.DOTALL)
+# The experimental settings agents take: plain switches and numbers.
+_EXPERIMENTAL = ("subagent_depth", "todo")
 # Folders of the OpenCode configuration folder an agent may read where they are.
 FOLDERS = ("agent", "agents", "command", "commands", "node_modules", "plugin")
 FOLDERS += ("plugins", "skill", "skills", "tool", "tools")
 _HOME_FOLDERS = (".claude/skills", ".agents/skills")
+# The skill folders of a home's dotfile trees that a skill entry may name.
+_SKILL_TREES = (*_HOME_FOLDERS, ".opencode/skill", ".opencode/skills")
+# What OpenCode or git would load from an agent's box above its checkout.
+_ABOVE_CHECKOUT = ("opencode.json", "opencode.jsonc", ".opencode", ".claude", ".agents")
+_ABOVE_CHECKOUT += ("AGENTS.md", "CLAUDE.md", "home/.opencode", "home/.gitconfig")
 _SCRIPTS = (".js", ".mjs", ".cjs", ".py", ".sh")
 _TEXT_LIMIT = 256 * 1024
 # For a folder to list its MCP servers, which takes a moment the first time.
@@ -152,16 +164,35 @@ def _keyed_url(value):
     return "@" in url.netloc or bool(url.query)
 
 
+def _keyed(value):
+    """Whether one value may hold a key: such a URL, or ``name=value``."""
+    if _keyed_url(value):
+        return True
+    found = isinstance(value, str) and _ASSIGNMENT.match(value)
+    if not found:
+        return False
+    return bool(_SECRET_NAME.search(found[1])) or _keyed_url(found[2])
+
+
 def _without_keys(value):
-    """Plugin options without the fields and URLs that may hold keys."""
+    """Plugin options without the fields, arguments and URLs that may hold keys."""
     if isinstance(value, dict):
         return {
             name: _without_keys(item)
             for name, item in value.items()
-            if not (_SECRET_NAME.search(name) or _keyed_url(item))
+            if not (_SECRET_NAME.search(name) or _keyed(item))
         }
     if isinstance(value, list):
-        return [_without_keys(item) for item in value if not _keyed_url(item)]
+        kept, flag = [], False
+        for item in value:
+            option = isinstance(item, str) and item.startswith("-")
+            if flag and not option:  # what follows a flag such as --token
+                flag = False
+                continue
+            flag = option and "=" not in item and bool(_SECRET_NAME.search(item))
+            if not (flag or _keyed(item)):
+                kept.append(_without_keys(item))
+        return kept
     return value
 
 
@@ -180,6 +211,15 @@ def _copied_values(merged, left_out):
         if not isinstance(config.get(name, False), bool):
             del config[name]
             left_out.append(f"custom {name} settings: they can hold keys")
+    experimental = config.pop("experimental", None)
+    if isinstance(experimental, dict):
+        kept = {
+            name: experimental[name]
+            for name in _EXPERIMENTAL
+            if isinstance(experimental.get(name), int)  # or a bool
+        }
+        if kept:
+            config["experimental"] = kept
     return config
 
 
@@ -199,6 +239,31 @@ class _Builder:
                 self.setup.folders.append(path)
             return True
         return False
+
+    def skill_folder(self, path):
+        """Whether ``path``, below the home, is for skills and nothing private: a
+        known skill folder, or one outside every dotfile tree that is so named,
+        holds a skill or holds only folders of one each."""
+        relative = os.path.relpath(path, self.home)
+        if any(os.path.commonpath([relative, t]) == t for t in _SKILL_TREES):
+            return True
+        parts = relative.split(os.sep)
+        if any(part.startswith(".") for part in parts):  # also the home itself
+            return False
+
+        def skill(folder):
+            return os.path.isfile(os.path.join(folder, "SKILL.md"))
+
+        if parts[-1] in ("skill", "skills") or skill(path):
+            return True
+        try:
+            with os.scandir(path) as entries:
+                inner = [
+                    e.path for e in entries if e.is_dir() and e.name[:1] != "."
+                ]
+        except OSError:
+            return False
+        return bool(inner) and all(map(skill, inner))
 
     def inside(self, value, base):
         """``value`` as a path below the configuration folder, or None."""
@@ -295,7 +360,9 @@ class _Builder:
             return None
         if value.startswith(("http://", "https://")):
             return value
-        relative = self.inside(value, base) if self.is_path(value) else value
+        # A relative name too must stay below the configuration folder.
+        named = value if self.is_path(value) else os.path.join(self.directory, value)
+        relative = self.inside(named, base)
         data = None
         if relative is not None:
             data = _instructions(os.path.join(self.directory, relative))
@@ -303,7 +370,7 @@ class _Builder:
             return None
         if data is None:
             # A pattern or a name the agent's own project folders are asked for.
-            return value if not self.is_path(value) else None
+            return None if self.is_path(value) or relative is None else value
         name = f"instructions-{number}-{os.path.basename(relative)}"
         self.setup.files[f"config/opencode/{name}"] = data
         return self.moved(name)
@@ -319,10 +386,16 @@ class _Builder:
             return (
                 self.moved(relative) if relative.split(os.sep)[0] in FOLDERS else None
             )
-        path = os.path.expanduser(value) if value.startswith("~/") else value
+        path = os.path.join(self.home, value[2:]) if value.startswith("~/") else value
         if os.path.isabs(path):
             path = os.path.normpath(path)
             if os.path.commonpath([path, self.home]) == self.home:
+                if _real_folder(path) and not self.skill_folder(path):
+                    self.setup.left_out.append(
+                        f"a skill folder ({os.path.basename(path)}): "
+                        "only folders of skills are shared"
+                    )
+                    return None
                 return path if self.folder(path) else None
         return value if value.startswith(("./", "../")) else None
 
@@ -524,7 +597,7 @@ def write(box, setup, remove_tree):
         if os.path.islink(parent) or not os.path.isdir(parent):
             remove_tree(parent)
             os.mkdir(parent, 0o700)
-    for name in ("home/.claude", "home/.agents", "cache/opencode"):
+    for name in ("home/.claude", "home/.agents", "cache/opencode", *_ABOVE_CHECKOUT):
         remove_tree(os.path.join(box, name))
     for name in ("config", "data", "state"):
         remove_tree(os.path.join(box, name))

@@ -472,6 +472,116 @@ class KeyTests(SetupFixture):
         self.assertNotIn(key, json.dumps([setup.config, setup.left_out]))
 
 
+    def test_a_skill_entry_shares_only_a_folder_of_skills(self):
+        for name in (
+            ".ssh",
+            ".local/share/opencode",
+            ".config/gh",
+            "documents/notes",
+            ".dotfiles/skills/a",
+            ".claude/skills/a",
+            ".agents/skills/b",
+            ".opencode/skills/c",
+            "skills",
+            "work/mine/one",
+            "work/flat",
+            "private/skills/.cache",
+        ):
+            (self.home / name).mkdir(parents=True)
+        for name in ("work/mine/one/SKILL.md", "work/flat/SKILL.md"):
+            (self.home / name).write_text("x")
+        # Real skill folders: the known ones, one so named and ones holding skills.
+        allowed = [".claude/skills", ".agents/skills/b", ".opencode/skills"]
+        allowed += ["skills", "work/mine", "work/flat"]
+        refused = ["", ".ssh", ".local/share", ".config", "documents", "work"]
+        refused += [".dotfiles/skills", ".local/share/opencode"]
+        setup = self.build({"skills": [f"~/{name}" for name in (*allowed, *refused)]})
+        paths = [str(self.home / name) for name in allowed]
+        self.assertEqual(setup.config["skills"], paths)
+        shared = [f for f in setup.folders if not f.startswith(str(self.directory))]
+        for name in refused:
+            self.assertNotIn(str(self.home / name).rstrip("/"), shared, name)
+        self.assertEqual(
+            len([t for t in setup.left_out if t.startswith("a skill folder")]),
+            len(refused),
+        )
+
+    def test_no_relative_instruction_leaves_the_configuration_folder(self):
+        secret = self.home / ".local/share/opencode/auth.json"
+        secret.parent.mkdir(parents=True)
+        secret.write_text(self.KEY)
+        outside = "../../.local/share/opencode/auth.json"
+        entries = [
+            "plugins/../" + outside,
+            "a/b/../../" + outside,
+            outside,
+            "./" + outside,
+            "plugins/*.md",
+            "plugins/../AGENTS.md",
+        ]
+        setup = self.build({"instructions": entries})
+        self.assertNotIn(self.KEY.encode(), b"".join(setup.files.values()))
+        self.assertEqual(
+            setup.config["instructions"][0], "plugins/*.md", setup.config
+        )
+        self.assertEqual(len(setup.config["instructions"]), 2)
+
+    def test_arguments_and_names_that_hold_keys_are_left_out_of_options(self):
+        key = self.KEY
+        options = {
+            "pat": key,
+            "githubPat": key,
+            "GITHUB_PAT": key,
+            "credentials": {"a": key},
+            "passwd": key,
+            "run": f"--token={key}",
+            "args": [
+                "serve",
+                f"--token={key}",
+                f"--api-key={key}",
+                "--password",
+                key,
+                "-H",
+                f"Authorization: Bearer {key}",
+                f"--url=https://u:{key}@x.test/",
+                "--no-auth",
+                "--verbose",
+            ],
+            "path": "/usr/bin",
+            "PATH": "/bin",
+            "pattern": "*.py",
+            "note": "time: 10",
+        }
+        setup = self.build({"plugins": [{"package": "p", "options": options}]})
+        self.assertNotIn(key, json.dumps(setup.config))
+        self.assertEqual(
+            setup.config["plugins"][0]["options"],
+            {
+                "args": ["serve", "-H", "--verbose"],
+                "path": "/usr/bin",
+                "PATH": "/bin",
+                "pattern": "*.py",
+                "note": "time: 10",
+            },
+        )
+
+    def test_of_experimental_settings_only_the_listed_switches_are_taken(self):
+        experimental = {
+            "todo": True,
+            "subagent_depth": 3,
+            "machine_relays": [f"https://{self.KEY}@relay.test"],
+            "anything": self.KEY,
+        }
+        setup = self.build({"experimental": experimental})
+        self.assertEqual(
+            setup.config["experimental"], {"todo": True, "subagent_depth": 3}
+        )
+        for value in ({"anything": self.KEY}, {"todo": self.KEY}, self.KEY):
+            self.assertNotIn(
+                "experimental", self.build({"experimental": value}).config
+            )
+
+
 class WriteTests(SetupFixture):
     def test_links_left_by_an_installation_reach_nothing_outside(self):
         box, outside = self.root / "box", self.root / "outside"
@@ -515,6 +625,34 @@ class WriteTests(SetupFixture):
         for path in planted:
             self.assertFalse(path.exists(), path)
         self.assertEqual(kept.read_text(), "x")
+
+    def test_configuration_above_the_checkout_is_removed_without_following(self):
+        box, outside = self.root / "box", self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("mine")
+        planted = [
+            "opencode.json",
+            "opencode.jsonc",
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".opencode/plugins/planted.js",
+            "home/.opencode/plugins/planted.js",
+            "home/.gitconfig",
+        ]
+        links = [".claude", ".agents"]
+        for name in planted:
+            (box / name).parent.mkdir(parents=True, exist_ok=True)
+            (box / name).write_text("x")
+        for name in links:
+            (box / name).symlink_to(outside)
+        (box / "clone/.opencode").mkdir(parents=True)
+
+        factory_setup.write(str(box), self.build({}), factory_agent._remove_tree)
+
+        for name in (*planted, *links):
+            self.assertFalse(os.path.lexists(box / name), name)
+        self.assertEqual((outside / "keep").read_text(), "mine")
+        self.assertTrue((box / "clone/.opencode").is_dir())  # the project's own
 
 
 class LaunchedWorkspaceTests(SetupFixture):
@@ -625,6 +763,22 @@ class LaunchedWorkspaceTests(SetupFixture):
 
 
 class ReadableFolderTests(SetupFixture):
+    def test_credentials_and_factory_state_are_never_readable(self):
+        private = (".ssh", ".gnupg", ".aws", ".config/gh", ".local/share/opencode")
+        private += (".local/state/oc-box-factory",)
+        holding = (".config", ".local", ".local/share", ".local/state")
+        for name in (*private, ".config/opencode/skills", ".local/share/other"):
+            (self.home / name).mkdir(parents=True, exist_ok=True)
+        paths = [str(self.home / n) for n in (*private, *holding)]
+        kept = [str(self.home / ".config/opencode/skills")]
+        kept += [str(self.home / ".local/share/other")]
+        self.assertEqual(
+            factory_sandbox.readable_dirs(
+                [*paths, *kept], str(self.project), str(self.home)
+            ),
+            kept,
+        )
+
     def test_only_real_folders_below_the_home_apart_from_the_project(self):
         inside = self.home / "project-in-home"
         inside.mkdir()

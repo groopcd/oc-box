@@ -576,9 +576,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     coordinator sends from the user's private `tool-keys.json`. Its environment
     and command line are readable in the box.
   - Copy nothing else that can hold a key: of web search only the provider,
-    formatter and LSP settings only when boolean, no agent `request`, no plugin
-    option named like a secret or holding a URL with a user name or query, and
-    no instruction, skill or plugin address with either.
+    formatter and LSP settings only when boolean, of `experimental` only listed
+    switches, no agent `request`, no plugin option or argument named like a secret
+    or holding a URL with a user name or query, and no instruction, skill or
+    plugin address with either.
+  - A setting never widens what an agent reads: a `skills` entry binds only a
+    folder of skills outside the home's dotfile trees (or a known skill folder),
+    `readable_dirs` never grants `PRIVATE_HOME`, and a relative path stays below
+    the configuration folder. Configuration above the checkout in the box is
+    removed before launch, as an installation can leave it there.
   - Agents never get what the launcher writes into a workspace for its own
     session: its plugins (the Build one allows every question of `build`, which
     agents run as), neither linked nor left enabled by ID, its `build`

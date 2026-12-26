@@ -2315,9 +2315,15 @@ the job.
 Of the rest of your setup, what could hold a key is left out: of the web search
 setting only the provider is copied, formatter and language server settings only
 when they are just on or off, and a subagent's definition without its `request`
-headers and body. Plugin options lose fields named like a key, token, secret,
-password, auth, cookie or header, and URLs with a user name or a query.
-Instruction, skill and plugin addresses with either are not used at all.
+headers and body. Plugin options lose fields and arguments named like a key,
+token, secret, password, credential, auth, cookie or header, and URLs with a user
+name or a query. Instruction, skill and plugin addresses with either are not used
+at all. Of the experimental settings only `todo` and `subagent_depth` are copied.
+
+A skill folder your settings name is shared only when it is one of the `.claude`,
+`.agents` or `.opencode` skill folders, or when it is in no hidden folder of your
+home and is named `skill` or `skills`, holds a `SKILL.md` or holds only folders
+with one each.
 
 Agents never get what oc-box adds to your workspace for its own session: its
 plugins, its `oc-box-guide` skill and the launch note about the container that it
