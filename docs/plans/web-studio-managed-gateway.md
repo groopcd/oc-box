@@ -1,7 +1,11 @@
 # Private managed Gateway: original owner and opt-in Studio routes
 
 > **Removed:** the installed Studio path was deleted. This page is kept as a
-> design record; some of the files and commands it names are gone.
+> design record; some of the files and commands it names are gone. The Gateway
+> is gone. The durable guest fence and its launcher refusals, from
+> [Unserved durable guest lifetime record](#unserved-durable-guest-lifetime-record)
+> through [Workspace backup source custody](#workspace-backup-source-custody),
+> still ship.
 
 `web_studio_guest_gateway._ManagedGateway` is an explicit internal composition.
 It is **not** called by `oc-box web`, the owning launcher, `stop`, or
@@ -548,9 +552,9 @@ filesystem.
 ### Participating launcher consumer (refusal only)
 
 For `start` (including implicit start), `stop`, `web`, `reset`, `terminal`,
-`sync` and `purge`, the launcher resolves the original ID or project before the
-backend or native probe. `start` checks before auto-update too. It pins the
-no-follow registry directory and file under a shared directory flock,
+`sync`, `purge` and `repair`, the launcher resolves the original ID or project
+before the backend or native probe. `start` checks before auto-update too. It
+pins the no-follow registry directory and file under a shared directory flock,
 compares the pinned JSON with the original selection, and refuses any
 `managed-guest` or `managed-guest-release-pending.json` entry, including
 a torn record or dangling link. An unverifiable or substituted
@@ -595,10 +599,10 @@ list and help is not routed through this guard.
 | `reset` | After profile, credential and project checks, `remove_resources(keep_home=True)` force-removes owned containers, then ordinary launch can create/start a replacement while retaining home. | Refuses before those checks or effects; normal reset keeps its project-marker recheck. |
 | `terminal --maintenance` and default V1 `terminal` | `maintenance_terminal` runs a shell in the existing container and may start it and stop it in `finally` if previously stopped. It never creates a replacement. | Refuses before backend or maintenance host environment selection; absence retains the owner lock and same shell path. |
 | Explicit `stop` | Separate short admission and `_stop_selected`, with an ordinary control-error fallback outside short admission. | Both paths require the held shared route and exact registration. No managed intent is sent or consumed. |
-| `sync` | `_locked_workspace_command` enters `launch`; `launch_environment` can start/prepare a container in history-only mode, use a V2 history-source lease, sync history, and stop on exit. This source has no separate `sync --persisted` dispatch. | Checks the selected registration before backend or runtime probing and holds the shared route gate over launch, history-source teardown and final stop. Refusal does not attempt another history route. |
+| `sync` | `_locked_workspace_command` enters `launch`; `launch_environment` can start/prepare a container in history-only mode, use a V2 history-source lease, sync history, and stop on exit. `sync --persisted` is the same command and passes the same gate. | Checks the selected registration before backend or runtime probing and holds the shared route gate over launch, history-source teardown and final stop. Refusal does not attempt another history route. |
 | `purge`, including dashboard workspace purge | `purge` can start for history capture, stop in `finally`, force-remove resources, and delete the registry directory itself; `--all` and session deletion add destructive scopes. The reviewed dashboard runs the same command in its child. | Checks the selected registration for every variant before backend, profile, confirmation or cleanup. The gate pins the original directory through ordinary deletion, including stale plain purge by ID. Recursive `--all` additionally requires verified absence across the selected registry. |
 | Workspace backup and full/portable restore | `backups.make_backup` may stop an existing running source even for portable capture. `_restore_workspace` does not replace that source: it requires an absent/unregistered destination, creates a fresh registry ID and owned resources, and rollback targets that new transaction. Recovered registry files are evidence only. | CLI and reviewed dashboard workspace backup hold the shared gate for the exact existing source before backend work and through stop, capture, image cleanup and publication. Host-only backup and read-only archive inspection do not select a workspace. Restore remains a separate fresh-target transaction; its authorization and rollback checks are unchanged. |
-| Other writers | `repair` and credential-policy writes can change the registration without invoking the engine. Direct dashboard/native borrower paths, session import/archive/delete and sharing/attachments have their own admissions. `--uninstall --full` still has no public executor; launcher-only removal does not remove workspace resources. | Not covered by these launcher gates. Future admission must separate read-only review from mutation and must bind to the exact original registry or native lease, not merely a matching name. |
+| Other writers | `repair` now passes the same selected-registration gate. Credential-policy writes can change the registration without invoking the engine. Direct dashboard/native borrower paths, session import/archive/delete and sharing/attachments have their own admissions. `--uninstall --full` still has no public executor; launcher-only removal does not remove workspace resources. | Apart from `repair`, not covered by these launcher gates. Future admission must separate read-only review from mutation and must bind to the exact original registry or native lease, not merely a matching name. |
 
 #### Recursive purge and the registry gate
 

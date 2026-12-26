@@ -8,10 +8,10 @@ This is a work plan, not an activation or acceptance record.
 Keep the published Studio, Dashboard, Chat Focus, and Workspace Manager
 design. Keep the session rail, History/Archived navigation, inspector, and
 one **unmodified native OpenCode** conversation and composer. The design is
-not the work that remains. The [released web reference](../cli.md#web) and
-[shell contract](../web-shell.md) describe the gap: Status and Sessions use
-workspace metadata, Settings is page-local, and Terminals, Logs, Storage,
-and Backup/Restore are guidance.
+not the work that remains. The released web reference and shell contract of
+that time described the gap: Status and Sessions used workspace metadata,
+Settings was page-local, and Terminals, Logs, Storage, and Backup/Restore
+were guidance.
 
 Develop the shared infrastructure and independent work in parallel. Keep
 these activation/acceptance gates in order:
@@ -373,10 +373,6 @@ Build in this order:
    confirmation is part of it.
 
 ### 3. Phase 1 acceptance
-
-Use the [paired browser operator handoff](studio-manager-browser-acceptance.md)
-to record both chat transitions and all seven tabs on the reviewed fixture.
-The handoff keeps unavailable functionality and unverified effects incomplete.
 
 - **Unit/contract:** grant/Origin/session replay, cross-workspace and
   cross-store rejection, rejected untrusted paths and payloads, bounded

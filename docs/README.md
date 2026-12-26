@@ -74,8 +74,6 @@ commands or broader security guarantees.
   per-module invariants and security boundaries for contributors.
 - [Native TUI selection reporting](ui-state.md): freshness, ownership and
   exact-session routing.
-- [Common web shell](web-shell.md): native iframe/tab integration and addon
-  boundaries.
 
 ### Legacy OpenCode 1.x
 
@@ -110,8 +108,7 @@ the compatibility guide retains migration/downgrade comparisons.
 These records preserve the scope of earlier work. They are not substitutes for
 current usage instructions or proof that a later source revision passed a gate.
 
-- [Sharing host acceptance](sharing-host-acceptance.md) and
-  [implementation handoff](sharing-handoff.md).
+- [Sharing host acceptance](sharing-host-acceptance.md).
 - [Release records](releases/) and [design plans](plans/).
 - [Testing evidence](testing.md), including exact source identities and retained
   failures.

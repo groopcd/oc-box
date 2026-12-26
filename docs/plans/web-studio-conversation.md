@@ -1,18 +1,24 @@
-# Studio conversation reader (source only)
+# Studio conversation reader
 
 The Studio reader is a bounded, read-only projection of one explicitly selected
-conversation. It is not served yet. It does not change the native iframe,
-OpenCode Home, existing tab/history routes, shell authority, or either
-browser sign-in flow. The native UI and terminal remain authoritative for
-composer input, permissions, forms, files, shell and tool details, and live
-updates. Studio does not send, start, interrupt, approve, or stream anything.
+conversation. It does not change the native iframe, OpenCode Home, existing
+tab/history routes, shell authority, or either browser sign-in flow. The native
+UI and terminal remain authoritative for composer input, permissions, forms,
+files, shell and tool details, and live updates. The reader does not send,
+start, interrupt, approve, or stream anything.
+
+This page describes the plain-text reader. `oc-box web` calls the same module
+in its attached mode, which skips the session location, staged-revert, fork and
+per-message cross-checks below and uses larger limits. Its full mode also
+returns more fields and can load earlier pages.
 
 ## Native contract and scope
 
-The reader is pinned to native **2.4.1**. It uses the official [V2 API
+The reader accepts canonical stable OpenCode 2.x releases and requires the
+server to report the owner's exact version. It uses the official [V2 API
 reference](https://opencode.ai/docs/api) and the wire shapes checked against the
 unmodified 2.4.1 server's `/openapi.json`. The experimental API may change in
-subsequent patches; falling back to another version or transcript source is not
+other releases; falling back to another version or transcript source is not
 supported.
 
 `web_studio_conversation.conversation(box, data, connection, ident, *,
@@ -57,15 +63,15 @@ the native service offered a continuation at the cutoff; it can conservatively
 be true when one more read would have returned an empty page. The caller never
 receives a native cursor. Titles are clipped at 256 UTF-8 bytes and text at
 4 KiB per row without breaking code points. Native replies are capped at
-512 KiB each and 2 MiB aggregate; output is capped at 512 KiB. The worker has a
-four-second wall clock budget and the host bridge has six seconds, or less if
+8 MiB each and 24 MiB aggregate; output is capped at 512 KiB. The worker has a
+12-second wall clock budget and the host bridge has 14 seconds, or less if
 the caller supplies an earlier monotonic deadline. A limit or refused read
 produces a fixed unavailable error, not partial unverified rows or raw native
 errors. The intentional bounded recent window and per-row text clipping are
 explicitly marked. No progressive delivery, background polling, or reload is
 performed by the reader.
 
-Future HTTP integration must still independently enforce the correct browser
+An HTTP caller must still independently enforce the correct browser
 origin, authentication, rate/concurrency bounds, current owner lease,
 revocation and cancellation before delivery. Nothing in this adapter grants
 access based on a browser-reported ID or replaces those checks.

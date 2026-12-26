@@ -597,6 +597,10 @@ version was not recorded.
 
 ### Experimental browser attachment adapter
 
+> **Retired:** the adapter and its tests were removed in `4786ca6`. The commands
+> below no longer run. The results are historical records, not current
+> acceptance.
+
 `tests/test_web_attachments.py`, `tests/web_attachments_browser.mjs` and
 `tests/web_attachments_shell_dom.mjs` cover
 bodyless authenticated local resource routes, Host/Origin/Fetch Metadata/CSRF
@@ -685,6 +689,10 @@ experimental development publication retains this explicit gap. See the
 [release validation limitations](releases/1.7.md#attachment-and-web-validation-limitations).
 
 ### Open TUI sessions in the web interface
+
+> **Retired:** the common web shell and its tests were removed in `4786ca6`. The commands
+> below no longer run. The results are historical records, not current
+> acceptance.
 
 `tests/test_web_sessions.py` checks four-session membership, complete paginated
 catalogs, native tab order, idle versus active semantics, restored launch scopes,

@@ -1,13 +1,14 @@
 # Named Studio chat dispatcher
 
-`web_named_studio_chat` composes the existing pinned OpenCode **2.4.1**
+`web_named_studio_chat` composes, for the owner's canonical stable OpenCode
+2.x release, the existing
 [conversation reader](web-studio-read-route.md) and
 [explicit text Send adapter](web-studio-send.md) with the actual named app and
 its [page selection registry](web-studio-selection.md). The internal reserved
 listener can compose these exact routes with an explicit trusted `studio=True`
 option. The authenticated page can be supplied by the separately pinned
 Studio UI composition; the launcher still does not activate either option.
-There is no guest, 2.3.2, or native-proxy fallback.
+There is no guest or native-proxy fallback.
 
 ## Exact browser envelopes
 

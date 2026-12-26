@@ -5,7 +5,7 @@
 No decoding, optional query fields, browser-provided cursor, native routes or
 write operations are accepted. `ReadRequest` contains only the method, exact
 target and body. A successful `ReadResponse` contains bounded UTF-8 JSON with
-the [2.4.1 plain-text projection](web-studio-conversation.md) and fixed
+the [plain-text projection](web-studio-conversation.md) and fixed
 first-party headers, including `no-store` and `nosniff`. A refusal raises a
 fixed `ReadError`; it does not forward upstream status, headers, credentials
 or diagnostics. If writing may have started, close rather than writing another

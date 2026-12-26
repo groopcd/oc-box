@@ -1,9 +1,14 @@
-# Studio text Send foundation (source only)
+# Studio text Send foundation
 
-There is no browser route, button, composer, named-HTTPS integration or
-automatic send in this slice. `web_studio_send` is a host-internal operation
-for one explicitly authorized user action on the existing private workspace
-owner. Native OpenCode Home and the normal native controls are unchanged.
+This slice added no browser route, button, composer, named-HTTPS integration or
+automatic send. `web_studio_send` is a host-internal operation for one
+explicitly authorized user action on the existing private workspace owner.
+Native OpenCode Home and the normal native controls are unchanged.
+
+This page describes the strict `StudioSend` operation. `oc-box web` reuses the
+module's request and acknowledgment helpers in its attached mode, which skips
+the child, location-switch, staged-revert, directory, active-state and
+empty-inbox checks below.
 
 ## Audited native operation
 
@@ -85,9 +90,8 @@ uncertainty: keep the admission charge and do not claim clean drain or
 release a verified owner lease early. Any host-only relay termination is
 not proof that native work stopped.
 
-The existing named pairing/owner profile is pinned separately. A verified
-2.3.2 named owner is **not** authority to run this 2.4.1 operation; do not
-expand or bypass that profile based on this source-only Send fixture.
+The named pairing/owner profile is pinned separately. `SendScope` accepts any
+canonical stable 2.x release; that is not a reason to widen that profile.
 
 ## Verification
 

@@ -57,7 +57,7 @@ Every WordPress release or editorial article must follow these layout defaults:
   explicit approval before posting (unless explicitly pre-authorized by the user).
 - **Standalone LinkedIn articles / PDF carousels:** Follow
   `docs/linkedin-editorial.md`. Keep editorial workflows separate from release
-  tags and Studio publication runs.
+  tags and publication runs.
 - **Public portability and honesty:** Use example project paths and synthetic
   session IDs, never local user paths, private evidence paths, or credentials.
   State validation boundaries and experimental limitations accurately.
