@@ -383,9 +383,7 @@ def start_workspace_server(work, project, model_port):
                 "models": {"u": {"name": "Unused", "limit": limit}},
             },
             "groq": {"settings": {"baseURL": upstream + "/groq/v1"}},
-        },
-        # Builders follow the workspace's subagent rules: have them ask.
-        "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}],
+        }
     }
     env = {
         "PATH": "/usr/bin:/bin",

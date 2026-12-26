@@ -160,7 +160,8 @@ def session_rules(kind, general=None):
     """OpenCode session permission rules; the last match wins.
 
     Builders follow the rules of the workspace's ``general`` subagent, so their
-    own subagents inherit them. Without those rules, stricter ones apply.
+    own subagents inherit them. With ``ask``, a shell command is confirmed even
+    where those rules allow it. Without the rules, stricter ones apply.
     Reviewers only read.
     """
 
@@ -173,6 +174,15 @@ def session_rules(kind, general=None):
             {**item, "effect": effects.get(item["effect"], item["effect"])}
             for item in general
         ]
+        if kind == "ask":
+            # A confirmation straight after each rule that allows a command keeps
+            # every later refusal in force.
+            confirmed = []
+            for item in rules:
+                confirmed.append(item)
+                if item["effect"] == "allow" and wildcard("shell", item["action"]):
+                    confirmed.append({**item, "action": "shell", "effect": "ask"})
+            rules = confirmed
         if kind == "planner":
             rules += [rule("edit", "deny"), rule("shell", "deny")]
         else:

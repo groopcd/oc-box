@@ -502,7 +502,8 @@ class FailureJournalTests(OrchestratorCase):
 
 GENERAL = [
     {"action": "*", "resource": "*", "effect": "allow"},
-    {"action": "shell", "resource": "*", "effect": "ask"},
+    {"action": "shell", "resource": "git status *", "effect": "allow"},
+    {"action": "shell", "resource": "rm *", "effect": "deny"},
     {"action": "browser", "resource": "*", "effect": "deny"},
 ]
 
@@ -517,20 +518,26 @@ class SubagentRuleTests(OrchestratorCase):
             for agent in ("planner", "t1")
         }
 
-    def effect(self, rules, action):
+    def effect(self, rules, action, resource="x"):
         return [
-            r["effect"] for r in rules if r["action"] in ("*", action)
+            r["effect"]
+            for r in rules
+            if factory_orch.wildcard(action, r["action"])
+            and factory_orch.wildcard(resource, r["resource"])
         ][-1]  # the last match wins
 
-    def test_builders_follow_the_subagent_and_only_the_planner_cannot_change(self):
-        rules = self.rules("ask")
-        builder, planner = rules["t1"], rules["planner"]
-        self.assertEqual(builder[: len(GENERAL)], GENERAL)
-        self.assertEqual(self.effect(builder, "webfetch"), "allow")
-        self.assertEqual(self.effect(builder, "subagent"), "allow")
-        self.assertEqual(self.effect(builder, "shell"), "ask")
-        self.assertEqual(self.effect(builder, "factory_note"), "allow")
+    def test_builders_follow_the_subagent_but_confirm_every_command(self):
+        builder = self.rules("ask")["t1"]
+        for action in ("webfetch", "subagent", "exa_search", "factory_note"):
+            self.assertEqual(self.effect(builder, action), "allow", action)
+        for command in ("ls", "git status -s"):
+            self.assertEqual(self.effect(builder, "shell", command), "ask", command)
+        self.assertEqual(self.effect(builder, "shell", "rm -r x"), "deny")
+        self.assertEqual(self.effect(builder, "browser"), "deny")
         self.assertEqual(self.effect(builder, "question"), "deny")
+
+    def test_only_the_planner_cannot_change_anything(self):
+        planner = self.rules("ask")["planner"]
         self.assertEqual(self.effect(planner, "webfetch"), "allow")
         for action in ("edit", "shell", "question", "browser"):
             self.assertEqual(self.effect(planner, action), "deny", action)
@@ -540,9 +547,10 @@ class SubagentRuleTests(OrchestratorCase):
             factory_orch.session_rules("read-only"),
         )
 
-    def test_auto_turns_questions_into_permission_but_keeps_refusals(self):
+    def test_auto_runs_commands_but_keeps_refusals(self):
         builder = self.rules("auto")["t1"]
-        self.assertEqual(self.effect(builder, "shell"), "allow")
+        self.assertEqual(self.effect(builder, "shell", "ls"), "allow")
+        self.assertEqual(self.effect(builder, "shell", "rm -r x"), "deny")
         self.assertEqual(self.effect(builder, "browser"), "deny")
 
     def test_rules_that_cannot_be_read_leave_the_stricter_ones(self):

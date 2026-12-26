@@ -126,7 +126,7 @@ address and its named variables. Reviewers get none of this.
 
 | Run permission | Builder and resolver |
 | --- | --- |
-| `ask` | The `general` subagent's rules, unchanged |
+| `ask` | The `general` subagent's rules, with every shell command confirmed |
 | `auto` | The same, with every `ask` turned into `allow`; `deny` stays |
 
 The planner also denies editing and shell commands. MCP tools follow the same
