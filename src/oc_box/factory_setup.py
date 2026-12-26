@@ -42,6 +42,21 @@ _TEXT_LIMIT = 256 * 1024
 _LISTING_WAIT, _LISTING_POLL = 20, 0.2
 # A keyless provider; without one, OpenCode asks which to use and gets no answer.
 _SEARCH = {"provider": "exa"}
+# What the launcher writes into a workspace for its own session, never for agents.
+# Its Build plugin answers every question of the ``build`` agent, which Factory's
+# agents run as.
+_OWN_PLUGINS = {
+    "oc-box-build-permissions": "oc-box.build-permissions",
+    "oc-box-build-permissions.js": "oc-box.build-permissions",
+    "oc-box-ui-state": "oc-box.ui-state",
+}
+_OWN_RULES = [{"action": "*", "resource": "*", "effect": "allow"}]
+# The user may have a skill of the guide's name, so the guide is told by its text.
+_GUIDE, _GUIDE_TEXT = "oc-box-guide", b"the launcher that runs this OpenCode container"
+# Its note about the container, one paragraph after a heading, is untrue there.
+_LAUNCH_NOTE = re.compile(
+    rb"\n*^# oc-box environment for this launch\n[^\n]*\n?", re.MULTILINE
+)
 _UNUSABLE = frozenset({"failed", "needs_auth", "needs_client_registration", "disabled"})
 # Stand for an agent's box and its relay token until the configuration is made
 # for one agent.
@@ -84,6 +99,12 @@ def _read(path):
     except OSError:
         return None
     return data if len(data) <= _TEXT_LIMIT else None
+
+
+def _instructions(path):
+    """An instruction file without the launcher's note, or None."""
+    data = _read(path)
+    return None if data is None else _LAUNCH_NOTE.sub(b"\n", data)
 
 
 def _merged(documents):
@@ -161,6 +182,7 @@ class _Builder:
         self.directory, self.home, self.project = directory, home, project
         self.signed_in, self.keyed = signed_in, keyed
         self.setup = Setup()
+        self.removed = set()  # IDs of the launcher's plugins found here
 
     def _overlaps_project(self, path):
         return os.path.commonpath([path, self.project]) in (path, self.project)
@@ -203,17 +225,35 @@ class _Builder:
     def is_path(self, value):
         return value.startswith(("/", "~/", "./", "../", "file://"))
 
+    def own(self, folder, entry):
+        """Whether the launcher wrote ``folder/entry`` of the configuration."""
+        if folder in ("plugin", "plugins") and entry in _OWN_PLUGINS:
+            self.removed.add(_OWN_PLUGINS[entry])
+            return True
+        if folder not in ("skill", "skills") or entry != _GUIDE:
+            return False
+        text = _read(os.path.join(self.directory, folder, entry, "SKILL.md"))
+        return text is not None and _GUIDE_TEXT in text
+
     def folders_of_the_configuration(self):
         for name in FOLDERS:
             path = os.path.join(self.directory, name)
-            if self.folder(path):
+            if not self.folder(path):
+                continue
+            entries = sorted(os.listdir(path))
+            kept = [entry for entry in entries if not self.own(name, entry)]
+            if kept == entries:
                 self.setup.links[f"config/opencode/{name}"] = path
+                continue
+            for entry in kept:  # one by one, without the launcher's own
+                relative = f"config/opencode/{name}/{entry}"
+                self.setup.links[relative] = os.path.join(path, entry)
         for name in _HOME_FOLDERS:
             path = os.path.join(self.home, name)
             if self.folder(path):
                 self.setup.links[f"home/{name}"] = path
-        text = _read(os.path.join(self.directory, "AGENTS.md"))
-        if text is not None:
+        text = _instructions(os.path.join(self.directory, "AGENTS.md"))
+        if text is not None and text.strip():
             self.setup.files["config/opencode/AGENTS.md"] = text
 
     def plugin(self, entry, base):
@@ -231,6 +271,8 @@ class _Builder:
         if not self.is_path(package):
             return entry  # a package name, or an entry that turns one off
         relative = self.inside(package, base)
+        if relative is not None and self.own(*os.path.split(relative)):
+            return None
         if relative is None or relative.split(os.sep)[0] not in FOLDERS:
             self.setup.left_out.append(
                 f"plugin {os.path.basename(package)}: outside the plugin folders"
@@ -250,7 +292,9 @@ class _Builder:
         relative = self.inside(value, base) if self.is_path(value) else value
         data = None
         if relative is not None:
-            data = _read(os.path.join(self.directory, relative))
+            data = _instructions(os.path.join(self.directory, relative))
+        if data is not None and not data.strip():
+            return None
         if data is None:
             # A pattern or a name the agent's own project folders are asked for.
             return value if not self.is_path(value) else None
@@ -360,6 +404,8 @@ def build(
     setup = builder.setup
     config = _copied_values(merged, setup.left_out)
     plugins = [builder.plugin(value, base) for value, base in merged["plugins"]]
+    # Also by ID: a configuration of the project could still name their files.
+    plugins += [f"-{ident}" for ident in sorted(builder.removed)]
     instructions = [
         builder.instruction(value, base, number)
         for number, (value, base) in enumerate(merged["instructions"])
@@ -383,6 +429,10 @@ def build(
             name: {k: v for k, v in value.items() if k not in _NOT_OF_AGENTS}
             for name, value in agents.items()
         }
+        # The launcher's override for the workspace's own session.
+        build_agent = config["agents"].get("build", {})
+        if build_agent.get("permissions") == _OWN_RULES:
+            del build_agent["permissions"]
     listed = {}
     for name, server in servers.items() if mcp else ():
         result = builder.server(name, server, statuses.get(name))

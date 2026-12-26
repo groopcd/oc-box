@@ -4,8 +4,9 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from oc_box import factory_agent, factory_sandbox, factory_setup
+from oc_box import factory_agent, factory_sandbox, factory_setup, oc_box, sync_config
 
 
 class Workspace:
@@ -514,6 +515,104 @@ class WriteTests(SetupFixture):
         for path in planted:
             self.assertFalse(path.exists(), path)
         self.assertEqual(kept.read_text(), "x")
+
+
+class LaunchedWorkspaceTests(SetupFixture):
+    """Built from what the launcher really writes into a workspace."""
+
+    RELEASE = "2.6.7"
+
+    def launched(self, instructions="Use tabs.\n", **host_files):
+        host = self.root / "host/opencode"
+        files = {"plugins/mine.js": "export default {}\n", **host_files}
+        if instructions is not None:
+            files["AGENTS.md"] = instructions
+        for name, text in files.items():
+            (host / name).parent.mkdir(parents=True, exist_ok=True)
+            (host / name).write_text(text)
+        data = {
+            "id": "7" * 32,
+            "home": str(self.home),
+            "project": str(self.project),
+            "opencode_version": self.RELEASE,
+        }
+        with (
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": str(host.parent)}),
+            patch.object(oc_box, "_has_kvm_device", return_value=True),
+        ):
+            payload = oc_box.config_archive(data)
+        shutil.rmtree(self.directory)
+        sync_config.sync_config(str(self.home), payload, self.RELEASE)
+
+    def setup_of_it(self, info=None):
+        profile = self.directory / "oc-box-profile.json"
+        content = oc_box.container_build_config(self.RELEASE, home=str(self.home))
+        documents = [
+            {"path": str(self.directory / "opencode.json"), "info": info or {}},
+            {"path": str(profile), "info": json.loads(profile.read_text())},
+            {"info": content},
+        ]
+        return factory_setup.build(
+            documents,
+            {},
+            directory=str(self.directory),
+            home=str(self.home),
+            project=str(self.project),
+        )
+
+    def test_agents_never_get_what_the_launcher_wrote_for_its_own_session(self):
+        self.launched()
+        generated = {p.name for p in (self.directory / "plugins").iterdir()}
+        self.assertLess({"oc-box-build-permissions", "oc-box-ui-state"}, generated)
+        self.assertTrue((self.directory / "skills/oc-box-guide/SKILL.md").is_file())
+
+        setup = self.setup_of_it()
+
+        self.assertEqual(list(setup.links), ["config/opencode/plugins/mine.js"])
+        self.assertEqual(
+            setup.config["plugins"],
+            ["-oc-box.build-permissions", "-oc-box.ui-state"],
+        )
+        # The override that answered every question of the ``build`` agent.
+        self.assertNotIn("permissions", setup.config["agents"]["build"])
+        self.assertEqual(setup.left_out, [])
+        box = self.root / "box"
+        box.mkdir()
+        factory_setup.write(str(box), setup, factory_agent._remove_tree)
+        self.assertEqual(
+            os.listdir(box / "config/opencode/plugins"), ["mine.js"]
+        )
+
+    def test_the_launch_note_is_left_out_and_the_users_instructions_stay(self):
+        self.launched()
+        written = (self.directory / "AGENTS.md").read_text()
+        untrue = ("# oc-box environment", "host.containers.internal", "/dev/kvm")
+        untrue += ("install packages and modify the container OS", "oc-box-guide")
+        for words in untrue:
+            self.assertIn(words, written)
+
+        setup = self.setup_of_it({"instructions": ["./AGENTS.md"]})
+
+        copies = [v for k, v in setup.files.items() if k.endswith("AGENTS.md")]
+        self.assertEqual(copies, [b"Use tabs.\n"] * 2)
+
+        # Whatever was written after the note in the workspace is kept too.
+        (self.directory / "AGENTS.md").write_text(written + "\n## Later\nMore.\n")
+        kept = self.setup_of_it().files["config/opencode/AGENTS.md"]
+        self.assertEqual(kept, b"Use tabs.\n\n## Later\nMore.\n")
+
+    def test_a_note_alone_gives_no_instructions(self):
+        self.launched(instructions=None)
+        setup = self.setup_of_it({"instructions": ["./AGENTS.md"]})
+        self.assertEqual(setup.files, {})
+        self.assertNotIn("instructions", setup.config)
+
+    def test_a_skill_of_the_users_own_under_the_guides_name_stays(self):
+        self.launched(**{"skills/oc-box-guide/SKILL.md": "Mine.\n"})
+        setup = self.setup_of_it()
+        self.assertEqual(
+            setup.links["config/opencode/skills"], str(self.directory / "skills")
+        )
 
 
 class ReadableFolderTests(SetupFixture):

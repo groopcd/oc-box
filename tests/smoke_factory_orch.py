@@ -8,7 +8,9 @@ the ``factory`` CLI, the detached coordinator started by it, its socket, the
 engine started over stdin, sandboxed stock OpenCode agents, the model relay and
 a Git checkout. Stand-ins: ``podman exec`` (the engine runs as a local process),
 the workspace owner and its container identity, and the workspace's OpenCode
-server (a throwaway one with synthetic keys and a loopback model).
+server (a throwaway one with synthetic keys and a loopback model). That server's
+configuration is what the launcher itself writes into a workspace, with its
+plugins, profile and launch note, plus a user's instructions and a refusal.
 """
 
 import argparse
@@ -46,6 +48,7 @@ from oc_box import (  # noqa: E402
     factory_orch_protocol as protocol,
     factory_service,
     oc_box,
+    sync_config,
 )
 
 WORKSPACE = "7" * 32
@@ -65,6 +68,8 @@ SLOW_PLUGIN = """export default { id: 'slow', setup: async () => {
 } }
 """
 NOTE = "greet(name) returns Hello, <name>!"
+OWN_WORDS = "Keep the user's own words."
+REFUSED = "touch refused.txt"  # the user's rules refuse it
 GREET = 'def greet(name):\n    return f"Hello, {name}!"\n'
 TEST = """import unittest
 
@@ -158,9 +163,11 @@ def _script(prompt, answered=False):
     """What an agent does, told apart by the goal and task in its prompt.
     ``answered`` once a request of its has been."""
     if "Git conflict markers" in prompt:
-        return [_write("README.md", "A greeting project.\nFrom t1 and t2.\n")]
+        merged = "A greeting project.\\nFrom t1 and t2.\\n"
+        return [_shell(REFUSED), _shell(f"printf '{merged}' > README.md")]
     if "SUBTASK" in prompt:
-        return [_shell("sleep 5 && printf 'from a subagent\\n' > sub.txt")]
+        handed = _shell("sleep 5 && printf 'from a subagent\\n' > sub.txt")
+        return [_shell(REFUSED), handed]
     task = "t1" if "Your task (t1," in prompt else "t2"
     if "SCENARIO-PACKAGE" in prompt:
         if task == "t2":  # started after the approval, its copy has the package
@@ -195,6 +202,8 @@ def _script(prompt, answered=False):
             ("factory_note", {"to": "t2", "kind": "interface", "text": NOTE}),
             _shell("git add greet.py && git commit -qm greet"),
             _shell("rm -rf build"),
+            _shell(REFUSED),
+            _write(".opencode/notes.md", "read me\n"),
         ]
     return [
         _shell("sleep 6"),
@@ -250,6 +259,11 @@ class Model(BaseHTTPRequestHandler):
                 "users": [_text(messages[i]) for i in users],
                 "tools": [t["function"]["name"] for t in body.get("tools") or []],
                 "results": [_text(m) for m in messages if m.get("role") == "tool"],
+                "system": "".join(
+                    _text(m)
+                    for m in messages
+                    if m.get("role") in ("system", "developer")
+                ),
             }
         )
         delta, finish = {"content": "Title"}, "stop"
@@ -442,14 +456,40 @@ def api(config, method, path, body=None):
     return response.status, json.loads(data) if data else None
 
 
+def launched_workspace(work, home, project):
+    """Write into ``home`` what the launcher writes into a workspace, and return
+    the environment it gives that workspace's OpenCode server."""
+    host = work / "host-config"
+    (host / "opencode").mkdir(parents=True)
+    (host / "opencode/AGENTS.md").write_text(OWN_WORDS + "\n")
+    refusal = {"action": "shell", "resource": "touch *", "effect": "deny"}
+    own = {"permissions": [refusal], **json.loads(mcp_config("workspacetool"))}
+    (host / "opencode/opencode.json").write_text(json.dumps(own))
+    said = subprocess.run(
+        [OPENCODE, "--version"], capture_output=True, text=True, check=True
+    ).stdout
+    data = {
+        "id": WORKSPACE,
+        "home": str(home),
+        "project": str(project),
+        "container": "oc-box-smoke",
+        "opencode_version": re.search(r"\d+\.\d+\.\d+", said)[0],
+    }
+    with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(host)}):
+        payload = oc_box.config_archive(data)
+        environment = oc_box.container_env(data)
+    sync_config.sync_config(str(home), payload, data["opencode_version"])
+    return environment
+
+
 def start_workspace_server(work, project, model_port):
     """A stock server standing in for the workspace's own, with synthetic keys."""
     home = work / "server-home"
-    for name in (".config", ".local/share", ".local/state", ".cache", "tmp"):
+    for name in (".local/share", ".local/state", ".cache", "tmp"):
         (home / name).mkdir(parents=True, exist_ok=True)
-    (home / ".config/opencode/plugins").mkdir(parents=True, exist_ok=True)
-    (home / ".config/opencode/plugins/slow.js").write_text(SLOW_PLUGIN)
-    (home / ".config/opencode/opencode.json").write_text(mcp_config("workspacetool"))
+    (home / "slow.js").write_text(SLOW_PLUGIN)
+    workspace = work / "engine-home"  # where the engine looks, as in a workspace
+    launch = launched_workspace(work, workspace, project)
     upstream = f"http://127.0.0.1:{model_port}"
     limit = {"context": 100000, "output": 4000}
     config = {
@@ -468,12 +508,17 @@ def start_workspace_server(work, project, model_port):
             "groq": {"settings": {"baseURL": upstream + "/groq/v1"}},
         }
     }
+    own = json.loads(launch["OPENCODE_CONFIG_CONTENT"])
+    config = {**own, **config, "plugins": [*own["plugins"], str(home / "slow.js")]}
     env = {
         "PATH": "/usr/bin:/bin",
         "LANG": "C.UTF-8",
         "HOME": str(home),
         "TMPDIR": str(home / "tmp"),
-        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CONFIG_HOME": str(workspace / ".config"),
+        "OPENCODE_CONFIG": launch["OPENCODE_CONFIG"],
+        "OPENCODE_DISABLE_SANDBOX": launch["OPENCODE_DISABLE_SANDBOX"],
+        "OC_BOX_CONTAINER": launch["OC_BOX_CONTAINER"],
         "XDG_DATA_HOME": str(home / ".local/share"),
         "XDG_STATE_HOME": str(home / ".local/state"),
         "XDG_CACHE_HOME": str(home / ".cache"),
@@ -750,6 +795,8 @@ def drive(box, config, project, reviewer):
                 )
                 check("message to a waiting builder", status == 0, status)
                 status, _ = cli(box, "answer", run_id, key, "run")
+            elif request["action"] == "edit":
+                status, _ = cli(box, "answer", run_id, key, "deny")
             elif request["resources"] == ["rm -rf build"]:
                 status, _ = cli(
                     box,
@@ -789,6 +836,38 @@ def drive(box, config, project, reviewer):
         print(
             f"question {key} from {request['agent_id']}: {kind} {asked[:80]} ({status})"
         )
+    asked = {r for a in answered for r in a[2]["resources"]}
+    check(
+        "the builders' commands are asked, though the workspace allows its own",
+        {"rm -rf build", "sleep 6"} <= asked,
+        asked,
+    )
+    check(
+        "an edit of configuration is asked",
+        any(
+            a[2]["action"] == "edit" and a[2]["resources"] == [".opencode/notes.md"]
+            for a in answered
+        ),
+        answered,
+    )
+    _, changed = cli(box, "diff", run_id)
+    check(
+        "a command the user's rules refuse is neither asked nor run",
+        REFUSED not in asked and "refused.txt" not in changed,
+        (asked, changed),
+    )
+    systems = [r["system"] for r in Model.seen if "Your task (" in r["prompt"]]
+    check(
+        "builders have the user's instructions",
+        systems and all(OWN_WORDS in text for text in systems),
+        systems[:1],
+    )
+    untrue = ("oc-box environment for this launch", "host.containers.internal")
+    check(
+        "no agent is told what is true of the workspace's own session",
+        not any(word in r["system"] for r in Model.seen for word in untrue),
+        [r["system"][-800:] for r in Model.seen if untrue[0] in r["system"]][:1],
+    )
     check(
         "permission questions were asked and answered",
         any(k == "permission" and s == 0 for k, _, s in kinds),
@@ -974,11 +1053,18 @@ def drive_conflict(box, config, project, reviewer):
         reviewer,
         "--approval",
         "start",
-        "--permissions",
-        "auto",
     )
-    run = wait_for(box, run_id, settled)
+    asked = answer_until_settled(box, run_id)
+    run = show(box, run_id)
     check("the conflicting run is ready", run["state"] == "ready", run)
+    resolver = [r for r in asked.values() if r["agent_id"] == "resolver"]
+    _, changed = cli(box, "diff", run_id)
+    check(
+        "the resolver's command is asked; the refused one is neither asked nor run",
+        [r["resources"][0].split()[0] for r in resolver] == ["printf"]
+        and "refused.txt" not in changed,
+        (asked, changed),
+    )
     result = run["result"] or {}
     check("the conflict was listed", result.get("conflicts") == ["README.md"], result)
     check(
@@ -1031,12 +1117,9 @@ def drive_conflict(box, config, project, reviewer):
     git(project, "commit", "-qm", "merged")
 
 
-def drive_subagent(box, config, project):
-    """A builder hands work to a subagent, which asks before its command."""
-    run_id = start_run(
-        box, "SCENARIO-SUBAGENT: hand work to a subagent.", "--approval", "start"
-    )
-    asked, deadline = {}, time.monotonic() + 240
+def answer_until_settled(box, run_id, seconds=240):
+    """Allow each question once; returns them by ID."""
+    asked, deadline = {}, time.monotonic() + seconds
     while time.monotonic() < deadline:
         run = show(box, run_id)
         for request in run["requests"]:
@@ -1046,7 +1129,26 @@ def drive_subagent(box, config, project):
         if settled(run):
             break
         time.sleep(0.3)
+    return asked
+
+
+def drive_subagent(box, config, project):
+    """A builder hands work to a subagent, which asks before its command."""
+    run_id = start_run(
+        box, "SCENARIO-SUBAGENT: hand work to a subagent.", "--approval", "start"
+    )
+    asked = answer_until_settled(box, run_id)
+    run = show(box, run_id)
     check("the run with a subagent is ready", run["state"] == "ready", run)
+    resources = [r for request in asked.values() for r in request["resources"]]
+    _, changed = cli(box, "diff", run_id)
+    check(
+        "the subagent's command is asked; the refused one is neither asked nor run",
+        any(r.startswith("sleep 5") for r in resources)
+        and REFUSED not in resources
+        and "refused.txt" not in changed,
+        (asked, changed),
+    )
     check(
         "the subagent's question reached the user",
         any("A subagent asks" in str(r.get("message")) for r in asked.values()),

@@ -579,6 +579,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     formatter and LSP settings only when boolean, no agent `request`, no plugin
     option named like a secret or holding a URL with a user name or query, and
     no instruction, skill or plugin address with either.
+  - Agents never get what the launcher writes into a workspace for its own
+    session: its plugins (the Build one allows every question of `build`, which
+    agents run as), neither linked nor left enabled by ID, its `build`
+    permissions, its guide skill and its launch note. Whatever else it comes to
+    generate needs the same, tested with the launcher's own output.
   - Check what OpenCode sends again when the image moves to a new OpenCode:
     a header the relay drops makes a server fail, not leak.
 - **Factory orchestrator (`factory_orch.py`, `factory_orch_protocol.py`,
@@ -612,6 +617,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A run's time counts while its turn goes on and no question holds it.
   - Session rules deny each Code Mode tool family by name: those tools run even
     with `execute` denied. Reviewers run with project configuration disabled.
+  - With `ask`, an edit of what OpenCode or git loads (`_CONFIGURATION`, which
+    includes every absolute path in the agent's box) is confirmed like a
+    command: it can start programs that hold the agent's keys. OpenCode names an
+    edit relative to the session's folder, absolute outside the checkout, and
+    does not follow links, so `ask` also denies creating or moving sessions.
+    A broader grant never allows such a path. Check this against stock OpenCode
+    when the image moves to a new one.
   - A note's sender is the socket it arrived on. Reviewers and the planner get
     no notes, and reviewers no network. The planner, builders and the resolver
     get open network access; with `ask_websites`, builders and the resolver

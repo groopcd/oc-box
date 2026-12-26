@@ -2174,7 +2174,9 @@ while they work. The planner can read and use the web, as far as your `general`
 subagent's rules allow that, reviewers can only read, and neither asks you.
 
 * `ask` (default): reading, searching and editing files in the agent's own copy
-  need no approval. Shell commands and other tools do.
+  need no approval. Shell commands and other tools do, and so do edits of
+  OpenCode or git configuration (such as `opencode.json`, `.opencode` or `.git`)
+  and of the agent's own settings outside its copy.
 * `auto`: commands and tools run without asking.
 
 In both modes agents cannot put free-form questions to you, start subagents, or
@@ -2315,6 +2317,10 @@ when they are just on or off, and a subagent's definition without its `request`
 headers and body. Plugin options lose fields named like a key, token, secret,
 password, auth, cookie or header, and URLs with a user name or a query.
 Instruction, skill and plugin addresses with either are not used at all.
+
+Agents never get what oc-box adds to your workspace for its own session: its
+plugins, its `oc-box-guide` skill and the launch note about the container that it
+appends to your global instructions. Your own instructions are kept.
 
 ### factory — package and service requests
 
