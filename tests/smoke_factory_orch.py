@@ -75,6 +75,28 @@ class GreetTests(unittest.TestCase):
     def test_greets(self):
         self.assertEqual(greet("Ada"), "Hello, Ada!")
 """
+# A builder asks for this package, which the system must not have by itself.
+PACKAGE = "tabulate==0.9.0"
+TABLE = """from tabulate import tabulate
+
+
+def table(rows):
+    return tabulate(rows, tablefmt="plain")
+"""
+TABLE_TEST = """import unittest
+
+from table import table
+
+
+class TableTests(unittest.TestCase):
+    def test_table(self):
+        self.assertEqual(table([["a", 1]]), "a  1")
+"""
+OWN_INSTALL = (
+    "uv venv -q --system-site-packages /tmp/own && uv pip install -q --python "
+    f"/tmp/own/bin/python {PACKAGE} && /tmp/own/bin/python -m unittest -q "
+    "test_table && echo OWN-COPY-OK"
+)
 FAILURES = []
 _ENGINE_COMMAND = factory_orch_host.WorkspaceHost.engine_command
 
@@ -103,13 +125,25 @@ def _shell(command):
     return ("shell", {"command": command})
 
 
-def _script(prompt):
-    """What an agent does, told apart by the goal and task in its prompt."""
+def _script(prompt, answered=False):
+    """What an agent does, told apart by the goal and task in its prompt.
+    ``answered`` once a request of its has been."""
     if "Git conflict markers" in prompt:
         return [_write("README.md", "A greeting project.\nFrom t1 and t2.\n")]
     if "SUBTASK" in prompt:
         return [_shell("sleep 5 && printf 'from a subagent\\n' > sub.txt")]
     task = "t1" if "Your task (t1," in prompt else "t2"
+    if "SCENARIO-PACKAGE" in prompt:
+        if task == "t2":  # started after the approval, its copy has the package
+            code = "import tabulate; print('LATER-COPY-OK')"
+            return [_shell(f'python3 -c "{code}"')]
+        wanted = {"kind": "python", "names": [PACKAGE], "reason": "To print tables."}
+        steps = [("factory_request", wanted)]
+        if answered:  # until then it ends its turn and waits
+            steps += [_write("table.py", TABLE), _write("test_table.py", TABLE_TEST)]
+            if "SCENARIO-PACKAGE-OPEN" in prompt:
+                steps.append(_shell(OWN_INSTALL))
+        return steps
     if "SCENARIO-SUBAGENT" in prompt:
         if task == "t1":
             handed = {"agent": "general", "description": "write sub.txt"}
@@ -141,6 +175,18 @@ def _script(prompt):
 
 
 def _plan(prompt):
+    if "SCENARIO-PACKAGE" in prompt:
+        check = ["python3", "-m", "unittest", "test_table"]
+        return {
+            "version": 1,
+            "title": "Print tables",
+            "summary": "A table helper that needs a new package.",
+            "tasks": [
+                {"id": "t1", "name": "Table", "goal": "Add table.py.", "paths": []},
+                {"id": "t2", "name": "Tools", "goal": "Try the tools.", "paths": []},
+            ],
+            "checks": [{"name": "Table test", "argv": check}],
+        }
     checks = [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}]
     return {
         "version": 1,
@@ -182,7 +228,10 @@ class Model(BaseHTTPRequestHandler):
             # In the first run, answer as real models have: a plan over a limit,
             # and a review that "corrects" the change set it was given.
             first_run = "SCENARIO" not in prompt
-            if "You are the planner" in prompt:
+            if "You now supervise" in latest:
+                verdict = {"decision": "approve", "message": ""}
+                delta = {"content": f"```json\n{json.dumps(verdict)}\n```"}
+            elif "You are the planner" in prompt:
                 plan = _plan(prompt)
                 if "revise the checks" in latest:  # no tests yet: keep the check
                     plan = {"checks": plan["checks"]}
@@ -202,7 +251,10 @@ class Model(BaseHTTPRequestHandler):
                     doubt = "The value in the template does not match the repository.\n"
                 delta = {"content": f"{doubt}```json\n{json.dumps(review)}\n```"}
             else:
-                script = _script(prompt)
+                answered = any(
+                    "Answer to your request" in _text(messages[i]) for i in users
+                )
+                script = _script(prompt, answered)
                 done = sum(1 for m in messages[users[0] :] if m.get("role") == "tool")
                 if done < len(script):
                     name, arguments = script[done]
@@ -334,7 +386,8 @@ def serve(config):
         orchestrator = factory_orch.Orchestrator(
             Host(config), directory, WORKSPACE, uuid.uuid4().hex
         )
-        orchestrator.ask_websites = True  # this smoke answers a website question
+        # This smoke answers a website question; one scenario keeps the default.
+        orchestrator.ask_websites = not config.get("open_network")
         factory_service._listen(
             address,
             orchestrator,
@@ -975,6 +1028,120 @@ def drive_subagent(box, config, project):
     cli(box, "discard", run_id)
 
 
+def drive_package(box, config, project, *, open_network):
+    """A builder asks for a package, the supervisor approves it and the checks,
+    which could not import it, then pass."""
+    importable = subprocess.run(
+        ["/usr/bin/python3", "-I", "-c", "import tabulate"], capture_output=True
+    )
+    check("the system itself has no such package", importable.returncode != 0)
+    if not open_network:  # the case that failed for real: the project's own list
+        (project / "requirements.txt").write_text("# nothing yet\n")
+        git(project, "add", "-A")
+        git(project, "commit", "-qm", "requirements")
+    label = "open network" if open_network else "asked websites"
+    goal = "SCENARIO-PACKAGE-OPEN" if open_network else "SCENARIO-PACKAGE"
+    Model.seen.clear()
+    before = snapshot_of(project)
+    run_id = start_run(
+        box,
+        f"{goal}: print rows as a table.",
+        "--approval",
+        "start",
+        "--permissions",
+        "auto",
+        "--agents",
+        "1",
+    )
+    run = wait_for(box, run_id, settled, 420)
+    _, printed = cli(box, "show", run_id)
+    check(f"{label}: the run is ready", run["state"] == "ready", printed)
+    supervised = [
+        r for r in Model.seen if any("You now supervise" in u for u in r["users"])
+    ]
+    check(
+        f"{label}: the planner decided the request",
+        supervised and PACKAGE in supervised[-1]["users"][-1],
+        [r["users"][-1][:200] for r in supervised],
+    )
+    answer = f"Answer to your request for the Python package {PACKAGE}:"
+    mine = [r for r in Model.seen if "Your task (t1," in r["prompt"]]
+    check(
+        f"{label}: the builder got the answer",
+        any(answer in user for r in mine for user in r["users"]),
+    )
+    check(
+        f"{label}: the request and decision are shown",
+        f"Asks for the Python package {PACKAGE}: To print tables." in printed
+        and "Approved by the run's supervisor." in printed,
+        printed,
+    )
+    later = [
+        result
+        for r in Model.seen
+        if "Your task (t2," in r["prompt"]
+        for result in r["results"]
+    ]
+    check(
+        f"{label}: an agent started later has the package",
+        any("LATER-COPY-OK" in result for result in later),
+        later,
+    )
+    checks = (run["result"] or {}).get("checks") or []
+    check(
+        f"{label}: the check copy has it, so the check passes",
+        [(c["state"], c["baseline"]) for c in checks] == [("passed", "failed")],
+        (checks, cli(box, "output", run_id, "Table test")),
+    )
+    check(
+        f"{label}: reviewers are told what was added",
+        any(f"python {PACKAGE}" in r["prompt"] for r in Model.seen
+            if r["prompt"].startswith("Review the combined")),
+    )
+    offered = {
+        role: {
+            tool
+            for r in Model.seen
+            if r["prompt"].startswith(start)
+            for tool in r["tools"]
+        }
+        for role, start in (
+            ("builder", "You are one of several agents"),
+            ("planner", "You are the planner"),
+            ("reviewer", "Review the combined"),
+        )
+    }
+    check(
+        f"{label}: only builders have the request tool",
+        "factory_request" in offered["builder"]
+        and "factory_request" not in offered["planner"] | offered["reviewer"],
+        offered,
+    )
+    if open_network:
+        check(
+            f"{label}: the builder installed it in its own copy too",
+            any("OWN-COPY-OK" in result for r in mine for result in r["results"]),
+            [result[-500:] for r in mine for result in r["results"]][-4:],
+        )
+    saved = (Path(config["registration"]).parent / "factory/orch-v1.json").read_text()
+    check(f"{label}: neither package nor reason is saved", "tabulate" not in saved)
+    check(f"{label}: the original is unchanged", snapshot_of(project) == before)
+    cli(box, "discard", run_id)
+    until(lambda: not run_folder(config, run_id).exists())
+    if not open_network:
+        git(project, "rm", "-q", "requirements.txt")
+        git(project, "commit", "-qm", "no requirements")
+
+
+def restart_coordinator(box, config, work, **settings):
+    """The next command starts a coordinator with these settings."""
+    status, output = cli(box, "shutdown")
+    if status != 0:
+        kill_coordinator(config)
+    config.update(settings)
+    (work / "config.json").write_text(json.dumps(config))
+
+
 def drive_stop(box, config, project):
     """Stopping a run, or killing the coordinator, ends the agents' processes."""
     before = snapshot_of(project)
@@ -1254,9 +1421,12 @@ def main(argv=None):
         drive(box, config, project, reviewer)
         drive_conflict(box, config, project, reviewer)
         drive_subagent(box, config, project)
+        drive_package(box, config, project, open_network=False)
         drive_stop(box, config, project)
         drive_reopen(box, config, project)
         drive_upgrade(box, config, project)
+        restart_coordinator(box, config, work, open_network=True)
+        drive_package(box, config, project, open_network=True)
     finally:
         with contextlib.suppress(Exception):
             cli(box, "shutdown")
