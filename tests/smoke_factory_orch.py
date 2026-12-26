@@ -678,6 +678,21 @@ def until(condition, seconds=30):
     return condition()
 
 
+def agent_settings():
+    """``(formatter, lsp)`` of each builder's server that runs now."""
+    found = set()
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            with contextlib.suppress(OSError, ValueError):
+                entries = Path(f"/proc/{name}/environ").read_bytes().split(b"\0")
+                for entry in entries:
+                    key, _, value = entry.partition(b"=")
+                    if key == b"OPENCODE_CONFIG_CONTENT" and b"note.py" in value:
+                        config = json.loads(value)
+                        found.add((config.get("formatter"), config.get("lsp")))
+    return found
+
+
 def kill_coordinator(config):
     pid = int(Path(config["pid_file"]).read_text())
     os.kill(pid, 9)
@@ -762,7 +777,7 @@ def drive(box, config, project, reviewer):
     run_id = re.search(r"F-[0-9a-f]{16}", output)[0]
     before = snapshot_of(project)
 
-    answered, seen, shown_plan = [], set(), False
+    answered, seen, shown_plan, settings = [], set(), False, set()
     deadline = time.monotonic() + 420
     while time.monotonic() < deadline:
         run = show(box, run_id)
@@ -787,6 +802,7 @@ def drive(box, config, project, reviewer):
             key = request["id"]
             if key in {a[0] for a in answered}:
                 continue
+            settings |= agent_settings()
             if request["kind"] == "network":
                 status, _ = cli(box, "answer", run_id, key, "deny")
             elif request["resources"] == ["sleep 6"]:
@@ -841,6 +857,11 @@ def drive(box, config, project, reviewer):
         "the builders' commands are asked, though the workspace allows its own",
         {"rm -rf build", "sleep 6"} <= asked,
         asked,
+    )
+    check(
+        "agents that ask run no formatter or language server",
+        settings == {(False, False)},
+        settings,
     )
     check(
         "an edit of configuration is asked",
@@ -1314,6 +1335,11 @@ def drive_stop(box, config, project):
         until(lambda: len(running("sleep", "61")) == 2, 120),
     )
     run = show(box, run_id)
+    check(
+        "agents that do not ask keep the workspace's formatter",
+        {formatter for formatter, _ in agent_settings()} == {True},
+        agent_settings(),
+    )
     check(
         "the run shows two working agents",
         (run["state"], run["summary"]) == ("building", "2 agents working"),

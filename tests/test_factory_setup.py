@@ -601,6 +601,15 @@ class LaunchedWorkspaceTests(SetupFixture):
         kept = self.setup_of_it().files["config/opencode/AGENTS.md"]
         self.assertEqual(kept, b"Use tabs.\n\n## Later\nMore.\n")
 
+    def test_formatters_and_language_servers_are_off_for_agents_that_ask(self):
+        self.launched()
+        setup = self.setup_of_it({"lsp": True})
+        # The launcher's profile turns formatting on for the workspace.
+        config = setup.for_agent("/box")
+        self.assertEqual((config["formatter"], config["lsp"]), (True, True))
+        config = setup.for_agent("/box", asks=True)
+        self.assertEqual((config["formatter"], config["lsp"]), (False, False))
+
     def test_a_note_alone_gives_no_instructions(self):
         self.launched(instructions=None)
         setup = self.setup_of_it({"instructions": ["./AGENTS.md"]})

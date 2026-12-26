@@ -622,8 +622,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     command: it can start programs that hold the agent's keys. OpenCode names an
     edit relative to the session's folder, absolute outside the checkout, and
     does not follow links, so `ask` also denies creating or moving sessions.
-    A broader grant never allows such a path. Check this against stock OpenCode
-    when the image moves to a new one.
+    A broader grant never allows such a path. Such agents get no formatter or
+    language server, which load executable project configuration unasked. Check
+    this against stock OpenCode when the image moves to a new one.
   - A note's sender is the socket it arrived on. Reviewers and the planner get
     no notes, and reviewers no network. The planner, builders and the resolver
     get open network access; with `ask_websites`, builders and the resolver

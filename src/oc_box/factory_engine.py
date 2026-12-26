@@ -1115,7 +1115,8 @@ class Engine:
         relayed = setup.relayed if setup else []
         token = secrets.token_urlsafe(32)  # opens the MCP relay, not a server
         if setup:
-            config = setup.for_agent(os.path.join(directory, "box"), token)
+            asks = any(rule.get("effect") == "ask" for rule in args["rules"])
+            config = setup.for_agent(os.path.join(directory, "box"), token, asks=asks)
         if relayed:
             forward[factory_relay.MCP_PORT] = os.path.join(directory, "ctl", "mcp.sock")
         tools = tuple(

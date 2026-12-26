@@ -77,12 +77,18 @@ class Setup:
     # number in its address. They hold keys and never enter a box.
     relayed: list = field(default_factory=list, repr=False)
 
-    def for_agent(self, box, token=""):
-        """``config`` with its paths in one agent's box and its relay token."""
+    def for_agent(self, box, token="", *, asks=False):
+        """``config`` with its paths in one agent's box and its relay token.
+        ``asks`` says that the agent's session asks the user."""
         text = json.dumps(self.config)
         for placeholder, value in ((_BOX, box), (_TOKEN, token)):
             text = text.replace(placeholder, json.dumps(value)[1:-1])
-        return json.loads(text)
+        config = json.loads(text)
+        if asks:
+            # Unasked, both would run code from the project's configuration of
+            # them, as after an edit of a prettier.config.js.
+            config["formatter"] = config["lsp"] = False
+        return config
 
 
 def _real_folder(path):

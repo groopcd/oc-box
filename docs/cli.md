@@ -2176,7 +2176,8 @@ subagent's rules allow that, reviewers can only read, and neither asks you.
 * `ask` (default): reading, searching and editing files in the agent's own copy
   need no approval. Shell commands and other tools do, and so do edits of
   OpenCode or git configuration (such as `opencode.json`, `.opencode` or `.git`)
-  and of the agent's own settings outside its copy.
+  and of the agent's own settings outside its copy. Their formatters and language
+  servers are off, because those load a project's own settings and run them.
 * `auto`: commands and tools run without asking.
 
 In both modes agents cannot put free-form questions to you, start subagents, or
