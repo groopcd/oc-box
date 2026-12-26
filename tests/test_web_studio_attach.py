@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import tempfile
 from threading import Lock
@@ -14,6 +15,7 @@ from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from xml.etree import ElementTree
 
 from oc_box import (
     factory_client,
@@ -1742,6 +1744,32 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             self.assertIsNotNone(pair)
             self.assertEqual(pair.manager.address[1], port)
             self.assertNotEqual(pair.native.address[1], port)
+        finally:
+            allocation.close()
+
+    def test_studio_tab_icon_is_in_the_page_and_its_policy_allows_it(self):
+        mark = ElementTree.parse(Path(page.__file__).with_name("oc-box-mark.svg"))
+        expected = [(child.tag, child.attrib) for child in mark.getroot()]
+        allocation = ports.DualReservations()
+        try:
+            pair = allocation.take()
+            selected = selected_session(pair.native.origin, "ses_live_root", "/project")
+            live = {"chat": True, "selected": selected, "auto_panels": True}
+            for options, images in (
+                ({}, b"img-src data:;"),
+                (live, b"img-src 'self' blob: data:;"),
+            ):
+                loaded = page.load(pair, **options)
+                head, _, body = loaded.html.partition(b"\r\n\r\n")
+                self.assertIn(images, head)
+                link = re.search(
+                    rb'<link rel="icon" type="image/svg\+xml" '
+                    rb'href="data:image/svg\+xml;base64,([A-Za-z0-9+/=]+)">',
+                    body,
+                )
+                icon = ElementTree.fromstring(base64.b64decode(link[1]))
+                self.assertEqual([(c.tag, c.attrib) for c in icon], expected)
+                self.assertNotIn(b"data:", loaded.frame_policy)
         finally:
             allocation.close()
 

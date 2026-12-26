@@ -44,9 +44,20 @@ _ORIGIN = re.compile(
 )
 _CSP = b"Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; "
 _REFERRER = b"\r\nReferrer-Policy: origin\r\n"
+# The tab icon, the mark in oc-box-mark.svg. It is part of the page, so the browser
+# asks for no file after Studio has stopped serving them.
+_ICON = base64.b64encode(
+    b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
+    b"<rect width='32' height='32' rx='6' fill='#0b1525'/>"
+    b"<path d='M16 4 28 10v12L16 28 4 22V10Z M4 10l12 6 12-6 M16 16v12' "
+    b"fill='none' stroke='#47dfc2' stroke-width='2' stroke-linejoin='round'/></svg>"
+)
 _HTML = (
     b"<!doctype html>\n"
     b'<html lang="en"><meta charset="utf-8"><title>Studio manager</title>\n'
+    b'<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,'
+    + _ICON
+    + b'">\n'
     b'<meta name="viewport" content="width=device-width, initial-scale=1">\n'
     b'<link rel="stylesheet" href="/oc-box/studio/web_manager_studio.css">\n'
     b'<link rel="stylesheet" href="/oc-box/studio/web_studio_transcript.css">\n'
@@ -444,10 +455,11 @@ def load(
     connections = [b"'self'"]
     if terminal:
         connections.append(ws_scheme + b"://" + manager.split(b"://", 1)[1])
+    # data: is for the tab icon; it cannot reach the network.
     live_img_csp = (
-        b"script-src 'self'; style-src 'self'; img-src 'self' blob:;"
+        b"script-src 'self'; style-src 'self'; img-src 'self' blob: data:;"
         if (auto_panels and not read_only_chat and not send_only_chat)
-        else b"script-src 'self'; style-src 'self';"
+        else b"script-src 'self'; style-src 'self'; img-src data:;"
     )
     manager_csp = _CSP.replace(b"script-src 'self';", live_img_csp).replace(
         b"connect-src 'self';", b"connect-src " + b" ".join(connections) + b";"
