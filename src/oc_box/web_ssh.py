@@ -470,11 +470,13 @@ def _sanitized_browser_env(box):
 
 def _sanitized_ssh_env():
     """Return host env for child ssh with PYTHON* variables stripped."""
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if not key.upper().startswith("PYTHON")
-    }
+    return host_environment.with_windows_bridge(
+        {
+            key: value
+            for key, value in os.environ.items()
+            if not key.upper().startswith("PYTHON")
+        }
+    )
 
 
 def _open_browser_link(url, box):

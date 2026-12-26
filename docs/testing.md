@@ -591,7 +591,8 @@ On 2026-12-26 the maintainer reported that every supported file type opened from
 Studio on their own computer. The same day, with `2.1.523.dev0`, Ctrl-click in
 the OpenCode TUI under Yakuake and Konsole there opened `.txt`, `.md`,
 `.markdown`, PNG, `.html` and `.htm` files, including a name with spaces, and did
-not open an oversized text file, a `.py` file or a symbolic link. The desktop
+not open an oversized text file, a `.py` file (that build predates opening
+source files) or a symbolic link. The desktop
 version was not recorded.
 
 ### Experimental browser attachment adapter

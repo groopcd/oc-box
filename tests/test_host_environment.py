@@ -83,45 +83,86 @@ class Fixture(unittest.TestCase):
 class WslWindowsFolderTests(Fixture):
     """WSL appends the Windows folders; checking them all made every command slow."""
 
-    def test_windows_folders_are_not_checked_and_only_a_browser_gets_system_ones(self):
-        drive = self.root / "c"
-        system = drive / "Windows" / "System32"
-        apps = drive / "Program Files" / "App" / "bin"
-        for folder in (system, apps):
+    def setUp(self):
+        super().setUp()
+        self.drive = self.root / "c"
+        self.system = self.drive / "Windows" / "System32"
+        self.apps = self.drive / "Program Files" / "App" / "bin"
+        for folder in (self.system, self.apps):
             folder.mkdir(parents=True)
+
+    def run_wsl(self, path, podman="/usr/bin/podman"):
         mounts = [
             ("8:1", "/", "/", "ext4", "rw"),
-            ("0:34", "/", str(drive), "9p", "rw"),
+            ("0:34", "/", str(self.drive), "9p", "rw"),
         ]
         checked = []
-        real_islink = os.path.islink
+        real_islink, real_ismount = os.path.islink, os.path.ismount
 
-        def islink(path):
-            checked.append(os.fspath(path))
-            return real_islink(path)
+        def islink(entry):
+            checked.append(os.fspath(entry))
+            return real_islink(entry)
+
+        def ismount(entry):
+            return os.fspath(entry) == str(self.drive) or real_ismount(entry)
+
+        def which(name, path):
+            return podman if os.path.dirname(podman) in path.split(os.pathsep) else None
 
         stream = io.StringIO()
-        path = os.pathsep.join(map(str, (self.tools, "/usr/bin", system, apps)))
+        value = os.pathsep.join(map(str, path))
         release = SimpleNamespace(release="6.18.0-microsoft-standard-WSL2")
         with (
-            patch.dict(os.environ, self.environment(path), clear=True),
+            patch.dict(os.environ, self.environment(value), clear=True),
             patch.object(os, "uname", return_value=release),
             patch.object(file_preview_host, "_mount_table", return_value=mounts),
-            patch.object(
-                file_preview_host.shutil, "which", return_value="/usr/bin/podman"
-            ),
+            patch.object(file_preview_host.shutil, "which", side_effect=which),
             patch.object(os.path, "islink", side_effect=islink),
+            patch.object(os.path, "ismount", side_effect=ismount),
             contextlib.redirect_stderr(stream),
         ):
             with host_environment.sanitized([]):
-                inside = os.environ["PATH"]
-                browser = host_environment.with_windows_bridge({"PATH": "/x"})
+                inside = os.environ["PATH"].split(os.pathsep)
+                # What every command checks, before any browser or ssh child.
+                on_drive = [i for i in checked if i.startswith(str(self.drive))]
+                bridge = host_environment.with_windows_bridge({"PATH": "/x"})
             after = host_environment.with_windows_bridge({"PATH": "/x"})
-        self.assertEqual(inside, os.pathsep.join(map(str, (self.tools, "/usr/bin"))))
-        self.assertEqual(browser, {"PATH": os.pathsep.join(("/x", str(system)))})
         self.assertEqual(after, {"PATH": "/x"})
-        self.assertFalse([item for item in checked if item.startswith(str(drive))])
+        return inside, bridge["PATH"].split(os.pathsep)[1:], on_drive, stream
+
+    def test_windows_folders_are_not_checked_and_only_a_browser_gets_system_ones(self):
+        inside, bridge, checked, stream = self.run_wsl(
+            (self.tools, "/usr/bin", self.system, self.apps)
+        )
+        self.assertEqual(inside, [str(self.tools), "/usr/bin"])
+        self.assertEqual(bridge, [str(self.system)])
+        self.assertEqual(checked, [])
         self.assertEqual(stream.getvalue(), "")
+
+    def test_a_folder_that_only_looks_like_windows_is_never_given_back(self):
+        deeper = self.drive / "Users" / "me" / "windows"
+        deeper.mkdir(parents=True)
+        _, bridge, _, _ = self.run_wsl(("/usr/bin", deeper, self.system))
+        self.assertEqual(bridge, [str(self.system)])
+        # A tool there that leads into a project is refused like anywhere else.
+        (self.project / ".oc-box-id").touch()
+        planted = self.plant("xdg-open")
+        (self.system / "xdg-open").symlink_to(planted / "xdg-open")
+        _, bridge, _, _ = self.run_wsl(("/usr/bin", self.system))
+        self.assertEqual(bridge, [])
+        (self.system / "xdg-open").unlink()
+        # Even at the top of a drive, a project is not Windows' own folder.
+        (self.drive / "Windows" / ".oc-box-id").touch()
+        inside, bridge, _, _ = self.run_wsl(("/usr/bin", self.system))
+        self.assertEqual((inside, bridge), (["/usr/bin"], []))
+
+    def test_podman_found_only_on_a_drive_keeps_and_checks_the_whole_path(self):
+        inside, bridge, checked, _ = self.run_wsl(
+            ("/usr/bin", self.apps), podman=f"{self.apps}/podman"
+        )
+        self.assertEqual(inside, ["/usr/bin", str(self.apps)])
+        self.assertEqual(bridge, [])
+        self.assertTrue(checked)
 
 
 class PathRuleTests(Fixture):
