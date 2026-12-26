@@ -31,7 +31,8 @@ web_until_link() {
   cd "$HOME/demo" || return
   local start
   start=$(date +%s.%N)
-  (sleep 600 | script -qfc "$1 web --project $HOME/demo --no-open --no-vault" "$HOME/web.log" >/dev/null 2>&1) &
+  # Keep nothing of this helper on the caller's output, or it waits for sleep.
+  (sleep 600 | script -qfc "$1 web --project $HOME/demo --no-open --no-vault" "$HOME/web.log") >/dev/null 2>&1 &
   SECONDS=0
   while ((SECONDS < 300)); do
     grep -qE 'manager\.|^oc-box: Workspace container' "$HOME/web.log" 2>/dev/null && break
