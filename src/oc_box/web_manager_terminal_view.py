@@ -4,7 +4,7 @@ The same supervised host worker constructs the view before opening its exact
 terminal, opens that terminal with the same initial dimensions, and exclusively
 owns poll, resize, and close. No selection, admission, open, input, or detach
 endpoint is provided here. Do not mix another reader or resize path into this
-worker. The terminal's existing authority checks and nonrenewable lifetime
+worker. The terminal's existing authority checks and revocation
 apply even when output is idle; the supervisor still owns final detach.
 
 Deliver at most one snapshot at a time to the original browser binding, with

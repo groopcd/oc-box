@@ -99,6 +99,18 @@ class ManagerAccessTests(unittest.TestCase):
         with self.assertRaises(manager.ManagerAccessError):
             self.require(grant, browser=renewed)
 
+    def test_only_the_open_studio_terminal_grant_outlasts_the_manager_timeout(self):
+        browser = GuestGrant(expires_at=10 + 12 * 3600)
+        self.assertEqual(self.issue(browser).expires_at, 10 + manager._TTL)
+        scope = object.__new__(manager.AttachedTerminalScope)
+        access = manager.ManagerAccess(
+            scope, observe_owner=lambda: scope, observe_browser=self.session
+        )
+        grant = access.approve(
+            browser, frozenset({manager.Capability.TERMINAL_CONTROL})
+        )
+        self.assertEqual(grant.expires_at, browser.expires_at)
+
     def test_cookie_liveness_and_independent_revocation(self):
         first = self.issue()
         other = self.issue(self.other_browser)

@@ -34,7 +34,7 @@ _SIZE_ACK = struct.Struct("!QQHH")
 _RETIRE = struct.Struct("!QB")  # command (0 for spontaneous retirement), local cleanup
 _REASONS = frozenset(tui_backend.TERMINAL_REFUSALS) | {
     "detached",
-    "expired",
+    "idle",
     "authorization-lost",
     "client-exited",
     "client-unavailable",
@@ -157,7 +157,7 @@ class _Pump:
         self.attach = attach
         self.grant = admission.approval.grant
         self.target = admission.approval.target
-        self.end = min(self.grant.expires_at, monotonic() + terminal.MAX_LIFETIME)
+        self.end = self.grant.expires_at  # The admission's end, not a terminal limit.
         self.cancelled = Event()
         self.issued = None
         self.attempted = False
@@ -360,6 +360,9 @@ class _Pump:
             wait = math.ceil(max(0, left) * 1000)
             ready = self._flags(select.POLLIN, wait, attempt.output_fileno())
             if not ready & select.POLLIN:
+                # Input already on the wire wins over the idle limit.
+                if attempt.expire_idle():
+                    return 0
                 continue
             result = dispatch.dispatch(self.command(), binding=binding)
             urgent = True
@@ -487,7 +490,7 @@ def _run_admitted(admission, observe, attach, observe_released):
         status = attempt.status
         if (
             not pump.broken
-            and status.reason not in ("authorization-lost", "expired")
+            and status.reason != "authorization-lost"
             and attempt.failure != "terminal-delivery-unverified"
         ):
             end = min(pump.end, monotonic() + _RECORD_SECONDS)

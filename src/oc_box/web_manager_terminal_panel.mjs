@@ -11,7 +11,7 @@ const arrowSteps = new Map([
 const pendingStates = ["new", "opening", "local-client"];
 const reasons = {
   detached: "Detach was reported.",
-  expired: "The host grant expired.",
+  idle: "The terminal closed after 30 minutes without typing or pasting.",
   "authorization-lost": "The original host authorization is no longer valid.",
   "client-exited": "The local client exited.",
   "client-unavailable": "The local client became unavailable.",
@@ -69,7 +69,10 @@ function checkedStatus(raw, final) {
 function retirementCopy({ reason, cleanup }, singleLifetime = false) {
   if (singleLifetime && reason === "detached") throw new TypeError();
   const known = "The host confirmed local client cleanup only. Native controller release was not verified.";
-  if (!singleLifetime) return `${reasons[reason]} ${cleanup ? known : retirementUnknown}`;
+  if (!singleLifetime) {
+    const reopen = reason === "idle" ? " Request a terminal attachment to reopen it." : "";
+    return `${reasons[reason]} ${cleanup ? known : retirementUnknown}${reopen}`;
+  }
   const local = cleanup ? known : "Local terminal cleanup was not verified.";
   return `${reasons[reason]} ${local} ${attachmentSpent}`;
 }
@@ -685,7 +688,6 @@ const replyHeader = 9;
 const inputLimit = 64 * 1024;
 const connectMs = 70000; // Initial metadata, independent review, and local open.
 const commandMs = 15000; // Above the host's own bounds, so a loaded computer does not close it.
-const lifetimeMs = 300000;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -772,8 +774,7 @@ export function createManagerTerminalTransport(window, { sign, current, singleLi
         const kind = view.getUint8(4);
         if (kind === 1 && payload === 0 && !attempt.local) {
           attempt.local = true;
-          window.clearTimeout(attempt.timer);
-          attempt.timer = window.setTimeout(cancel, lifetimeMs);
+          window.clearTimeout(attempt.timer); // No timer ends an open terminal.
           reportStatus({ state: "local-client", reason: null, local_cleanup_confirmed: null });
         } else if (kind === 2 && attempt.local && payload > 16 && payload <= 16 + limit) {
           const nextSequence = counterAt(view, replyHeader);
@@ -857,9 +858,10 @@ export function createManagerTerminalTransport(window, { sign, current, singleLi
     header.setUint32(21, body.length);
     record.set(body, requestHeader);
     return new Promise((resolve, reject) => {
+      // Never the stream's own listener: removing this one must leave that one.
       const cancel = (!singleLifetime && kind !== 3)
         ? () => { if (pending && pending.serial === serial) settle(false); }
-        : stream.cancel;
+        : () => stream.cancel();
       pending = { kind, serial, columns, rows, signal, resolve, reject, cancel,
         timer: window.setTimeout(stream.cancel, commandMs) };
       signal.addEventListener("abort", cancel, { once: true });

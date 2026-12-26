@@ -252,9 +252,14 @@ class ManagerAccess:
                 or browser in self._grants
             ):
                 raise ManagerAccessError()
-            grant = ManagerGrant(
-                self._scope, browser, capabilities, min(browser.expires_at, now + _TTL)
+            # An open Studio terminal has no timer of its own: its grant lasts as
+            # long as the Studio admission it came from, and is revoked as usual.
+            expires_at = (
+                browser.expires_at
+                if type(self._scope) is AttachedTerminalScope
+                else min(browser.expires_at, now + _TTL)
             )
+            grant = ManagerGrant(self._scope, browser, capabilities, expires_at)
             self._grants[browser] = grant
             return grant
 

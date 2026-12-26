@@ -60,9 +60,6 @@ class ManagerTerminalTests(ContextTestCase):
             ({"session": None}, "invalid-target"),
             ({"session": "ses_" + "x" * 200}, "invalid-target"),
             ({"session": "ses_../other"}, "invalid-target"),
-            ({"lifetime": 0}, "invalid-admission"),
-            ({"lifetime": terminal.MAX_LIFETIME + 1}, "invalid-admission"),
-            ({"lifetime": float("nan")}, "invalid-admission"),
         ):
             with (
                 self.subTest(options=options),
@@ -185,18 +182,24 @@ class ManagerTerminalTests(ContextTestCase):
         self.transport.read.assert_not_called()
         self.release.assert_called_once_with()
 
-    def test_idle_deadline_expires_without_extending_or_reacquiring(self):
-        client = self.manager(lifetime=2)
+    def test_thirty_idle_minutes_end_the_client_and_only_input_restarts_them(self):
+        client = self.manager()
         self.assertEqual(client.open().state, "local-client")
-        self.clock.return_value = 101
+        self.clock.return_value += terminal.IDLE_SECONDS - 1
+        self.assertFalse(client.expire_idle())
         self.assertTrue(client.send(b"\x03"))
-        self.assertEqual(client.check().state, "local-client")
-        self.clock.return_value = 102
-        self.assertEqual(client.check().reason, "expired")
-        self.assertEqual(client.open().reason, "expired")
+        self.clock.return_value += terminal.IDLE_SECONDS - 1
+        self.assertFalse(client.expire_idle())
+        self.transport.read.return_value = b"output"
+        client.read()
+        client.resize(10, 10)
+        self.assertFalse(client.expire_idle())
+        self.clock.return_value += 1
+        self.assertTrue(client.expire_idle())
+        self.assertEqual(client.status.reason, "idle")
+        self.assertEqual(client.open().reason, "idle")
         self.attach.assert_called_once_with(WORKSPACE, SESSION, existing_only=True)
         self.release.assert_called_once_with()
-        self.transport.read.assert_not_called()
 
     def test_bounds_and_incremental_control_filter(self):
         client = self.manager()

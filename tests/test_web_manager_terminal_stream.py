@@ -265,6 +265,26 @@ class PumpTests(ContextTestCase):
         self.release.assert_called_once()
         self.assertIs(self.released.call_args.kwargs["lease"], self.handle)
 
+    def test_input_keeps_a_stream_open_and_thirty_idle_minutes_close_it(self):
+        # Only the idle timer's clock is moved; deadlines stay on real time.
+        skew = [0.0]
+        self.enter_context(
+            patch.object(terminal, "monotonic", lambda: monotonic() + skew[0])
+        )
+        peer = self.run_worker()
+        self.started(peer)
+        for serial, elapsed in enumerate((1500, 3000, 4500), 1):
+            skew[0] = elapsed
+            peer.sendall(typed_input(b"x", serial=serial))
+            self.assertEqual(self.read_record(peer)[0], stream.Record.INPUT_ACK)
+        self.assertFalse(self.done.is_set())
+        skew[0] = 4500 + terminal.IDLE_SECONDS
+        kind, body = self.read_record(peer)
+        self.assertEqual(kind, stream.Record.RETIRED)
+        self.assertEqual(body, stream._RETIRE.pack(0, True) + b"idle")
+        self.assertEqual(self.result().status.reason, "idle")
+        self.release.assert_called_once()
+
     def test_backpressured_viewport_never_appends_retirement_to_partial_record(self):
         self.enter_context(patch.object(frames, "_PUBLISH_SECONDS", 0.25))
         peer = self.run_worker(small_buffer=True)

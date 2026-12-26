@@ -31,7 +31,7 @@ else:
     import tui_terminal
 
 
-MAX_LIFETIME = 300  # Seconds since host admission, not refreshed by traffic.
+IDLE_SECONDS = 30 * 60  # Without a keystroke or paste; output does not count.
 MAX_READ = 16 * 1024
 MAX_INPUT = tui_terminal.MAX_INPUT
 MAX_COLUMNS = tui_terminal.MAX_COLUMNS
@@ -166,6 +166,9 @@ class _BoundedPTY(tui_terminal.LocalPTY):
 class ManagerTerminal:
     """Single-use local client and lease for the already-authorized controller.
 
+    It lasts until detach, client exit, revoke(), the first failed authority
+    check, or IDLE_SECONDS without input from the user. No other timer ends it.
+
     ``current()`` must return literal True only while the original authority is
     valid. Supply a fast check, not one that renews grants or reopens scopes.
     Callbacks must not re-enter the worker API except to call revoke().
@@ -183,7 +186,6 @@ class ManagerTerminal:
         approved,
         current,
         attach,
-        lifetime=MAX_LIFETIME,
         _minted=False,
     ):
         if (
@@ -197,32 +199,22 @@ class ManagerTerminal:
             raise ManagerTerminalError("invalid-target")
         if approved is not True:
             raise ManagerTerminalError("host-approval-required")
-        if (
-            not callable(current)
-            or not callable(attach)
-            or type(lifetime) not in (int, float)
-            or not 0 < lifetime <= MAX_LIFETIME
-        ):
+        if not callable(current) or not callable(attach):
             raise ManagerTerminalError("invalid-admission")
         self._workspace = workspace
         self._session = session
         self._current = current
         self._attach = attach
-        self._deadline = monotonic() + lifetime
         self._revoked = Event()
         self._pty = _BoundedPTY(minted=_minted)
         self._filter = tui_terminal.ControlFilter()
         self._release = None
         self._status = TerminalStatus("new")
+        self._idle_end = monotonic() + IDLE_SECONDS
 
     @property
     def status(self):
         return self._status
-
-    @property
-    def deadline(self):
-        """Absolute attempt limit for a supervised I/O wait, not authority."""
-        return self._deadline
 
     def revoke(self):
         """Fence new use; the worker's next check retires its local client."""
@@ -265,7 +257,7 @@ class ManagerTerminal:
     def _authorized(self):
         if self._status.state == "retired":
             return False
-        if not self._revoked.is_set() and monotonic() < self._deadline:
+        if not self._revoked.is_set():
             try:
                 current = self._current() is True
             except Exception:
@@ -273,10 +265,9 @@ class ManagerTerminal:
             except BaseException:
                 self._retire("authorization-lost")
                 raise
-            if current and not self._revoked.is_set() and monotonic() < self._deadline:
+            if current and not self._revoked.is_set():
                 return True
-        reason = "expired" if monotonic() >= self._deadline else "authorization-lost"
-        self._retire(reason)
+        self._retire("authorization-lost")
         return False
 
     def check(self):
@@ -338,6 +329,7 @@ class ManagerTerminal:
             raise
         if self._authorized():
             self._status = TerminalStatus("local-client")
+            self._idle_end = monotonic() + IDLE_SECONDS
         return self._status
 
     def _active(self):
@@ -384,13 +376,22 @@ class ManagerTerminal:
         A true result is not native consumption. A false result may leave an
         already-written prefix; never automatically replay it.
         """
+        if not (
+            self._active() and type(content) is bytes and 0 < len(content) <= MAX_INPUT
+        ):
+            return False
+        self._idle_end = monotonic() + IDLE_SECONDS  # The user typed or pasted.
         return (
-            self._active()
-            and type(content) is bytes
-            and 0 < len(content) <= MAX_INPUT
-            and self._io(self._pty.send, content) is True
+            self._io(self._pty.send, content) is True
             and self._status.state == "local-client"
         )
+
+    def expire_idle(self):
+        """Retire after IDLE_SECONDS without input. Call between operations."""
+        if self._status.state != "local-client" or monotonic() < self._idle_end:
+            return False
+        self._retire("idle")
+        return True
 
     def output_fileno(self):
         """A descriptor to wait on; reading still goes through read()."""

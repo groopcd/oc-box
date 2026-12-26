@@ -298,15 +298,15 @@ class ViewportTests(WorkerFixture):
         self.assertEqual(frame.cells[-1][-1], wide_utf8)
         self.assertIsNone(projection.poll())
 
-    def test_idle_deadline_drops_the_view_and_does_not_read_again(self):
+    def test_lost_authority_while_idle_drops_the_view_and_does_not_read_again(self):
         projection = self.new_view()
         self.open()
         self.assertIsNotNone(projection.poll())
-        self.clock.return_value += terminal.MAX_LIFETIME
+        self.current.return_value = False
         self.assertIsNone(projection.poll())
         self.pty.read.assert_called_once()
         self.assertIsNone(projection._emulator)
-        self.assertEqual(self.worker.status.reason, "expired")
+        self.assertEqual(self.worker.status.reason, "authorization-lost")
         self.release.assert_called_once()
 
     def test_last_read_after_local_client_exit_is_not_projected(self):

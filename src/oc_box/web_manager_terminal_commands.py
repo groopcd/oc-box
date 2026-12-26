@@ -108,8 +108,8 @@ class ManagerTerminalCommands:
     authenticated binding and keeps at most one command in flight.
     ``observe_binding()`` must be a fast, non-reentrant, current observation
     of the exact original manager document and stream. It must not mint a
-    replacement; the worker also checks its original approval, target, owner
-    and lifetime. A packet carries no identity or process-launch arguments.
+    replacement; the worker also checks its original approval, target and
+    owner. A packet carries no identity or process-launch arguments.
 
     InputAck and ResizeAck use the same publisher as viewport frames.
     ``dispatch`` returns True only for an acknowledged local update, False

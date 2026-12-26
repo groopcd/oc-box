@@ -437,12 +437,12 @@ class PublisherTests(PublisherFixture):
             self.assertFalse(stream.poll())
         self.publish.assert_called_once()  # No acknowledgment either.
 
-    def test_wait_is_capped_by_worker_lifetime_and_refusal_still_rechecks_expiry(self):
+    def test_wait_is_capped_by_the_grant_and_refusal_still_rechecks_it(self):
         with self.stream() as stream:
-            self.clock.return_value += terminal.MAX_LIFETIME - 0.1
+            self.clock.return_value = self.grant.expires_at - 0.1
 
             def timeout(_, *, deadline, authorize):
-                self.assertEqual(deadline, 100.0 + terminal.MAX_LIFETIME)
+                self.assertEqual(deadline, self.grant.expires_at)
                 self.assertTrue(authorize())
                 self.clock.return_value = deadline
                 return False
@@ -450,7 +450,8 @@ class PublisherTests(PublisherFixture):
             self.publish.side_effect = timeout
             self.assertFalse(stream.poll())
             self.assertEqual(
-                stream.status, terminal.TerminalStatus("retired", "expired", True)
+                stream.status,
+                terminal.TerminalStatus("retired", "authorization-lost", True),
             )
             self.assertEqual(stream.failure, "terminal-delivery-unverified")
         self.assertEqual(self.records, [])
@@ -510,16 +511,19 @@ class PublisherTests(PublisherFixture):
             self.assertEqual(stream.failure, "terminal-counter-exhausted")
         self.pty.resize.assert_not_called()
 
-    def test_idle_expiry_and_interrupt_cleanup_without_transport_receipt(self):
+    def test_idle_grant_end_and_interrupt_cleanup_without_transport_receipt(self):
         with self.stream() as stream:
             self.assertTrue(stream.poll())
-            self.clock.return_value += terminal.MAX_LIFETIME
+            self.clock.return_value = self.grant.expires_at
             self.assertFalse(stream.poll())
             self.assertEqual(
-                stream.status, terminal.TerminalStatus("retired", "expired", True)
+                stream.status,
+                terminal.TerminalStatus("retired", "authorization-lost", True),
             )
         self.publish.assert_called_once()
         self.clock.return_value = 100.0
+        # An ended grant cannot be reused.
+        self.access, self.grant = self.approve(manager.Capability.TERMINAL_CONTROL)
         stream = self.stream()
         self.publish.side_effect = KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt), stream:

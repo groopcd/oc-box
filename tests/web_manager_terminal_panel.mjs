@@ -3,7 +3,7 @@ import test from "node:test";
 import { createManagerTerminalPanel, createManagerTerminalTransport } from "../src/oc_box/web_manager_terminal_panel.mjs";
 import { viewportByteLimit } from "../src/oc_box/web_manager_terminal_viewport.mjs";
 
-function wireFixture() {
+function wireFixture(timers = { setTimeout, clearTimeout }) {
   const origin = `http://manager.${"a".repeat(32)}.localhost:8124`;
   const nonce = Buffer.alloc(32, 1).toString("base64url");
   const sockets = [], fetches = [], signatures = [], frames = [], states = [];
@@ -30,7 +30,7 @@ function wireFixture() {
     }
   }
   const window = {
-    location: { origin }, WebSocket, btoa, atob, setTimeout, clearTimeout,
+    location: { origin }, WebSocket, btoa, atob, ...timers,
     async fetch(url, options) {
       fetches.push([url, options]);
       return {
@@ -70,6 +70,29 @@ function wireFixture() {
   return { origin, nonce, sockets, fetches, signatures, transport, options, opened, frames, states,
     record, abort: () => lifecycle.abort() };
 }
+
+test("no timer is left to end an open terminal", async t => {
+  const live = new Map();
+  let next = 0;
+  const f = wireFixture({
+    setTimeout(callback, delay) { live.set(++next, { callback, delay }); return next; },
+    clearTimeout(id) { live.delete(id); },
+  });
+  t.after(f.abort);
+  const active = f.transport.requestAttach(f.options);
+  const socket = await f.opened;
+  socket.emit("open");
+  socket.emit("message", f.record(1));
+  socket.emit("message", f.record(2, [1, 0], '{"literal":1}'));
+  assert.deepEqual([...live.values()], []);
+  const input = f.transport.send(Uint8Array.of(97), { signal: f.options.signal });
+  socket.emit("message", f.record(3, [1, 0]));
+  assert.equal(await input, true);
+  assert.deepEqual([...live.values()], []);
+  assert.notEqual(socket.closed, true);
+  f.abort();
+  await assert.rejects(active, TypeError);
+});
 
 test("reviewed terminal sends a signed challenge and ordered commands on one fixed socket", async t => {
   const f = wireFixture();
@@ -302,6 +325,7 @@ function fixture(inputOptions = {}) {
       };
     },
   };
+  if (inputOptions.reattach) mount.dataset = { reattach: "true" };
   if (inputOptions.singleLifetime) {
     delete opts.detach;
     opts.singleLifetime = true;
@@ -924,7 +948,6 @@ test("canceled or out-of-scope drags never send at a late release", async () => 
     "panel removed": f => f.mount.firstElementChild.remove(),
     "dock removed": f => f.grip().parentNode.remove(),
     detach: f => f.click(detach),
-    expired: f => f.respond(retirement("expired")),
     revoked: f => f.respond(retirement("authorization-lost")),
     "transport lost": f => f.reject(f.calls[0]),
     "geometry fenced": f => f.output(2, 0, frame(81)),
@@ -1055,9 +1078,24 @@ test("aborting observation on malformed output is not cleanup; the original reti
   assert.equal(screen.textContent, "");
   assert.match(f.notices()[0], /Local retirement was not verified/);
   assert.doesNotMatch(f.mount.textContent, /PRIVATE|\/host\/path/);
-  await f.respond(retirement("expired"));
-  assert.match(f.notices()[0], /expired.*confirmed local client cleanup only/);
+  await f.respond(retirement("authorization-lost"));
+  assert.match(f.notices()[0], /no longer valid.*confirmed local client cleanup only/);
   assert.equal(f.inputs[0].disposed, 1);
+});
+
+test("an idle close says why and offers to reopen, except for a single attachment", async () => {
+  const f = fixture({ reattach: true });
+  f.open();
+  await f.respond(retirement("idle"));
+  assert.match(f.notices()[0], /without typing or pasting\..*Request a terminal attachment to reopen it\.$/);
+  assert.equal(f.find("button", request).disabled, false);
+
+  const single = fixture({ singleLifetime: true });
+  single.open();
+  await single.respond(retirement("idle"));
+  assert.match(single.notices()[0], /without typing or pasting\..*No further terminal attachment is available/);
+  assert.doesNotMatch(single.notices()[0], /reopen/);
+  assert.equal(single.find("button", request).disabled, true);
 });
 
 test("transport loss clears a live display and aborts in-flight input without replay or cleanup claims", async () => {

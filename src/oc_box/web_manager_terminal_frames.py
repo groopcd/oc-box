@@ -291,9 +291,7 @@ class ManagerTerminalFrames:
 
     def _deliver(self, record):
         publish = self._publish
-        deadline = min(
-            monotonic() + _PUBLISH_SECONDS, self._grant_expiry, self._worker.deadline
-        )
+        deadline = min(monotonic() + _PUBLISH_SECONDS, self._grant_expiry)
         if not self._active():
             return False
         if monotonic() >= deadline:
@@ -326,6 +324,14 @@ class ManagerTerminalFrames:
     def unpublished(self):
         """Whether drained output still waits for its viewport."""
         return self._view is not None and self._view.unpublished
+
+    def expire_idle(self):
+        """Close after the user has been idle too long. True once closed."""
+        with self._operation():
+            if not self._worker.expire_idle():
+                return False
+            self._close()
+            return True
 
     def output_fileno(self):
         """Where new output will appear, for the supervisor to wait on."""
