@@ -264,6 +264,8 @@ NEEDS_TEXT = {
     "findings": "Confirm the reviewers' objections.",
 }
 NETWORK_WARNING = "The agent can send data to this site."
+KEPT_SUFFIX = "; changes kept"  # ends the summary of a run keeping failed work
+KEPT_TEXT = "They cannot be applied. Discard them when you are done."
 # How a plan's check did when it was tried before the plan was offered.
 BASELINE_TEXT = {
     "passed": "passes on the unchanged code",
@@ -382,6 +384,12 @@ def page_entries(entries, offset):
 def removable(run):
     """Whether a run, as a view or row shows it, may be removed from the list."""
     return run["state"] in REMOVABLE_STATES and not run["recoverable"]
+
+
+def keeps_work(run):
+    """Whether a view or row shows a failed run whose work stays until discarded."""
+    failed = (run.get("state"), run.get("reason")) == ("failed", "checks")
+    return failed and str(run.get("summary", "")).endswith(KEPT_SUFFIX)
 
 
 def own_title(run):

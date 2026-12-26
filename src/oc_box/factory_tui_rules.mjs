@@ -110,7 +110,7 @@ export const REFUSED_TEXT = {
   "request-conflict": "This Factory start request key already belongs to different inputs.",
   "receipt-expired": "This Factory start receipt is no longer available. Check the run list before starting another run.",
   "receipt-capacity": "This Factory coordinator has reached its start receipt limit. Check the run list before starting another run.",
-  "orch-limit": "Factory has as many unfinished or unrecovered runs as it allows. Finish, stop, recover or discard one first.",
+  "orch-limit": "Factory has as many unfinished, unrecovered or kept runs as it allows. Finish, stop, recover or discard one first.",
   "orch-project-model": "The project's config defines or changes the chosen model's endpoint or key, so Factory will not use it. Choose a model from your own setup.",
   "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
   "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
@@ -494,6 +494,8 @@ export const DECISIONS = {
 }
 export const DETAILS_LOST_TEXT = "Review and check details were not kept after a restart; read the diff."
 export const NETWORK_WARNING = "The agent can send data to this site."
+export const KEPT_SUFFIX = "; changes kept" // ends the summary of a run keeping failed work
+export const KEPT_TEXT = "They cannot be applied. Discard them when you are done."
 // How a plan's check did when it was tried before the plan was offered.
 export const BASELINE_TEXT = {
   passed: "passes on the unchanged code",
@@ -556,6 +558,9 @@ export function stateText(run) {
   else if (run.state === "applied") text = "Applied to your checkout as uncommitted changes."
   else if (run.state === "discarded") text = "Discarded."
   else if (run.reason === "budget") text = one(run.summary) // names whose limit it was
+  else if (run.reason === "checks") { // the summary names the failed checks
+    text = keepsWork(run) ? `${one(run.summary)}. ${KEPT_TEXT}` : one(run.summary)
+  }
   else if (FINISHED_STATES.includes(run.state)) text = REASON_TEXT[run.reason] ?? `${capital(name(run.state))}.`
   else text = "Your checkout is unchanged until you apply."
   return run.paused ? `${text} Paused: nothing new starts; running turns finish.` : text
@@ -747,7 +752,8 @@ export function startText(inputs) {
 
 export function clearText(runs) {
   return [
-    ...runs.map((run) => `  ${runTitle(run)} · ${name(run.state)}`),
+    ...runs.map((run) =>
+      `  ${runTitle(run)} · ${name(run.state)}${keepsWork(run) ? " · its kept changes go too" : ""}`),
     "They are removed from the list for good, with old Factory program folders nothing uses. " +
       "Your checkout is not changed.",
   ].join("\n")
@@ -766,10 +772,13 @@ export const builders = (run) => (ACTIVE_STATES.includes(run.state)
 export const approvable = (run) => run.state === "awaiting_plan" && Boolean(run.plan)
 export const appliable = (run) =>
   run.state === "ready" && Boolean(run.result?.apply.allowed) && !run.recoverable
+// A failed run whose work stays until discarded, as the host's keeps_work.
+export const keepsWork = (run) =>
+  run.state === "failed" && run.reason === "checks" && Boolean(run.summary?.endsWith(KEPT_SUFFIX))
 // A finished run that keeps no results is only removed: discarding would do less.
 export const discardable = (run) =>
   ["ready", "failed", "stopped", "uncertain"].includes(run.state) && !run.recoverable &&
-    !(removable(run) && !run.result)
+    !(removable(run) && !run.result && !keepsWork(run))
 export const removable = (run) =>
   ["applied", "discarded", "failed", "stopped"].includes(run.state) && !run.recoverable
 

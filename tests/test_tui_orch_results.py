@@ -155,7 +155,10 @@ class OrchestratorResultTests(OrchestratorViewCase):
 
     async def test_failed_runs_give_reasons_and_offer_no_apply(self):
         async with self.dashboard("failed") as (app, pilot, fake, panel):
-            self.assertIn(protocol.REASON_TEXT["checks"], text(app, "#orch-head"))
+            head = text(app, "#orch-head")
+            self.assertIn("Check failed: Unit tests; changes kept.", head)
+            self.assertIn(protocol.KEPT_TEXT, head)
+            self.assertIn("Verify: Check failed: Unit tests", head)
             self.assertIn("on the base commit: passed", text(app, "#orch-result"))
             await self.press(app, pilot, "a")
             self.assertEqual(len(app.screen_stack), 1)

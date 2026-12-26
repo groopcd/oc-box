@@ -7,10 +7,12 @@ from time import monotonic
 
 if __package__:
     from . import factory_client, factory_orch_daemon
+    from . import factory_orch_protocol as protocol
     from .terminal_ui import HostRequests
 else:
     import factory_client
     import factory_orch_daemon
+    import factory_orch_protocol as protocol
     from terminal_ui import HostRequests
 
 
@@ -154,6 +156,13 @@ class OwnerMenu:
                 "review notes and check output are kept only while the workspace "
                 "runs, so apply or discard them (or read those) before stopping "
                 "it. After a stop, open the workspace again to apply or discard.",
+                flush=True,
+            )
+        if any(protocol.keeps_work(run) for run in rows):
+            print(
+                "oc-box: A Factory run whose checks failed keeps its work until you "
+                "discard it. Its review notes and check output are kept only while "
+                "the workspace runs.",
                 flush=True,
             )
         if not started:

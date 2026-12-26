@@ -8,7 +8,7 @@ import {
   APPROVAL_OPTIONS, approvable, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText,
   confirmationGone, confirmOptions, counted, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
-  errorText, gate, GOAL_BYTES, headerText, MESSAGE_BYTES, modelList, normalize, notesText,
+  errorText, gate, GOAL_BYTES, headerText, keepsWork, MESSAGE_BYTES, modelList, normalize, notesText,
   outputPages,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
@@ -537,7 +537,7 @@ async function stop(app, { run, generation }) {
 
 async function discard(app, { run, generation }) {
   if (!discardable(run) || app.busy()) return
-  const lost = run.state === "ready" ? "Its changes, diff and findings are removed for good"
+  const lost = run.state === "ready" || keepsWork(run) ? "Its changes, diff and findings are removed for good"
     : "Anything it still keeps is removed"
   const choice = await choose(app, `Discard ${runTitle(run)}?`, confirmOptions("Keep it", "Discard", lost))
   if (choice !== "act") return
@@ -547,8 +547,9 @@ async function discard(app, { run, generation }) {
 
 async function remove(app, { run, generation }) {
   if (!removable(run) || app.busy()) return
-  const choice = await choose(app, `Remove ${runTitle(run)} from the list?`,
-    confirmOptions("Keep it", "Remove", "Its record is removed for good"))
+  const lost = keepsWork(run) ? "Its record and kept changes are removed for good"
+    : "Its record is removed for good"
+  const choice = await choose(app, `Remove ${runTitle(run)} from the list?`, confirmOptions("Keep it", "Remove", lost))
   if (choice !== "act") return
   await change(app, run.id, removable, () => write(app.ask, "orch_delete", { run_id: run.id }, generation),
     "Removed from the list.", "The run changed. Nothing was removed.", (outcome) => {

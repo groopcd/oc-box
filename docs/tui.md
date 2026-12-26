@@ -844,8 +844,10 @@ Answers and the approve, apply and stop buttons wait 0.8 seconds after they
 appear or change. Applying asks you to confirm flagged files and reviewers'
 objections when there are any.
 
-A finished result keeps its findings and check output only while the coordinator
-runs, which a normal quit of the workspace ends. Read them before you quit; see
+A run whose checks failed cannot be applied but keeps its results until you
+discard it (`D`). A finished result keeps its findings and check output only
+while the coordinator runs, which a normal quit of the workspace ends. Read them
+before you quit; see
 [closing, quitting and stopping](cli.md#factory--closing-quitting-and-stopping).
 
 ### Paths and passwords

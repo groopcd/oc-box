@@ -2305,7 +2305,7 @@ class OrchPanel(Vertical, can_focus=True):
                 and run["state"] != "discarded"
                 and not run.get("recoverable")
                 and not _active(run)
-                and run["result"] is not None
+                and (run["result"] is not None or protocol.keeps_work(run))
             )
         return False
 
@@ -2608,16 +2608,18 @@ class OrchPanel(Vertical, can_focus=True):
     def action_discard(self):
         if self._writing():
             return
+        lost = "The combined changes are removed and cannot be applied afterwards."
+        if protocol.keeps_work(self._run):
+            lost = "The kept changes, check output and reviews are removed for good."
         self._confirm(
             title="Discard this run's results?",
-            text=f"{_line(self._run['title'])}\n\nThe combined changes are removed "
-            "and cannot be applied afterwards. Your checkout is not changed.",
+            text=f"{_line(self._run['title'])}\n\n{lost} Your checkout is not changed.",
             label="Discard",
             action="orch_discard",
             payload={"run_id": self._run["id"]},
             check=lambda run: (
                 run is not None
-                and run["result"] is not None
+                and (run["result"] is not None or protocol.keeps_work(run))
                 and not run.get("recoverable")
             ),
         )

@@ -903,8 +903,9 @@ stop behavior is unchanged.
 
 Stopping the container also fails Factory runs that are working or
 waiting for your approval or answer.  Factory changes already waiting to
-be applied are kept.  The Factory coordinator ends, and with it the
-plans, notes and findings it held.
+be applied, and those of runs whose checks failed, are kept.  The
+Factory coordinator ends, and with it the plans, notes, findings and
+check output it held.
 
      oc-box stop --project ~/devel/demo
 
@@ -2379,9 +2380,10 @@ and press ‘s’.
 
 A workspace keeps at most four unfinished runs, including runs whose
 changes wait to be applied, and at most 12 runs in total; a finished run
-is dropped to make room, but never one that still needs recovery.  At
-most four agents work at once across all runs.  A run shows the stages
-plan, build, combine, verify and apply.
+is dropped to make room, but never one that still needs recovery or
+whose checks failed and still keeps its work.  Such a run does not count
+against the four.  At most four agents work at once across all runs.  A
+run shows the stages plan, build, combine, verify and apply.
 
 4.18 factory — plan approval and permissions
 ============================================
@@ -2579,8 +2581,9 @@ results.
 
 ‘delete-run RUN_ID --confirm’ removes an applied, discarded, failed or
 stopped run from the list, and ‘clear-finished --confirm’ removes all of
-those at once.  Without ‘--confirm’ they only say what would go.  A run
-that is unfinished, waits to be applied or still needs recovery is never
+those at once.  A run whose checks failed loses the work it keeps.
+Without ‘--confirm’ they only say what would go.  A run that is
+unfinished, waits to be applied or still needs recovery is never
 removed: discard a waiting one first.  Neither command changes your
 checkout.  ‘clear-finished’ also removes the program folders that
 earlier releases left in the workspace home (and under ‘/root’, where
@@ -2670,12 +2673,17 @@ resolver agent.  Binary conflicts and unresolved conflicts fail the run.
 The checks in the plan, at most four, run offline on a fresh copy:
 dependencies are installed at the base commit, then the combined changes
 are checked out.  The results also say how each check did on the base
-commit, from the try before the plan.  A failed check fails the run:
-those changes cannot be applied, although ‘diff’ and ‘output RUN_ID
-CHECK’ show what happened until the coordinator exits.  A plan without
-checks is reported as not tested.  Checks run the combined code,
-including tests the agents changed, so a pass is only as good as those
-tests.
+commit, from the try before the plan.  A plan without checks is reported
+as not tested.  Checks run the combined code, including tests the agents
+changed, so a pass is only as good as those tests.
+
+A failed check fails the run, which names it, and those changes can
+never be applied.  The run keeps its work until you discard it: ‘diff’
+and ‘show’ still give the diff, the changed and flagged files and the
+reviews, and ‘output RUN_ID CHECK’ what the checks printed.  As for
+changes waiting to be applied, review findings and check output last
+only while the coordinator runs.  An earlier release shows such a run as
+waiting to be applied, with apply blocked by the failed check.
 
 Two reviewer agents then read the project as it was before the changes,
 together with the diff.  They get no notes and do not load the project's
@@ -2742,13 +2750,14 @@ pressing Ctrl+C interrupts them.
    • Quitting OpenCode normally waits while a run is working or waiting
      for your plan approval or answer, and says that Factory is working.
      Answer from another terminal, Studio or the dashboard, or use
-     ‘oc-box stop’.  Runs whose changes wait to be applied do not keep
-     the workspace open: it quits and stops the container.
+     ‘oc-box stop’.  Runs whose changes wait to be applied, and runs
+     that keep work after failed checks, do not keep the workspace open:
+     it quits and stops the container.
    • ‘oc-box stop’, and anything else that stops or replaces the
      container, such as ‘reset’ or restarting the computer, fails every
      run that is working or waiting for your plan approval or answer.
-     Changes already waiting to be applied are kept.  An apply in
-     progress finishes first.
+     Changes already waiting to be applied, and those of runs whose
+     checks failed, are kept.  An apply in progress finishes first.
    • Starting a run, applying and recovering need the workspace open.
 
 Logging out of the host may end the coordinator or the container; this
@@ -2757,21 +2766,22 @@ depends on the system and has not been tested.
 The coordinator saves only run facts, such as state, models, commits and
 check and review verdicts, in ‘orch-v1.json’.  Goals, titles, plans,
 notes, questions, transcripts, check output and review findings are held
-in memory only.  Changes waiting to be applied are kept in the
-workspace's private home.
+in memory only.  Changes waiting to be applied, and those of runs whose
+checks failed, are kept in the workspace's private home.
 
 While the container keeps running, the coordinator stays as long as a
-run is unfinished, including one whose changes wait for you, so that its
-plan, findings and check output are there when you come back.  It holds
-up neither quitting nor starting, ‘reset’ or ‘backup’.  It exits:
+run is unfinished or keeps work after failed checks, including one whose
+changes wait for you, so that its plan, findings and check output are
+there when you come back.  It holds up neither quitting nor starting,
+‘reset’ or ‘backup’.  It exits:
 
    • When the workspace container stops or is replaced.  A normal exit
      of the workspace does this, and so do ‘oc-box stop’ and ‘reset’.
-   • On ‘factory shutdown’, which is refused while a run is unfinished.
-   • While its window is open, after 30 idle minutes with nothing
-     unfinished.
-   • Once its window is closed, when no run is unfinished any more and
-     no command or screen has asked it anything for a minute.
+   • On ‘factory shutdown’, which is refused while a run is unfinished
+     or keeps work after failed checks.
+   • While its window is open, after 30 idle minutes with no such run.
+   • Once its window is closed, when no such run is left and no command
+     or screen has asked it anything for a minute.
 
 So read the plan, findings and check output you care about before you
 quit OpenCode.  The changes are kept, but those details end with the
@@ -2786,22 +2796,24 @@ holds runs serves only the orchestrator.  In a new window the review and
 implementation workflows, ‘factory serve’ and ‘factory bridge’ are
 unavailable until it ends.  ‘oc-box factory status’ says so, lists the
 runs it holds and how to finish them, and starts nothing: recover any
-unfinished apply, apply or discard each ready run, let the others finish
-or end one with ‘stop-run’, or end everything with ‘oc-box stop’.
+unfinished apply, apply or discard each ready run, discard each run
+whose checks failed once read, let the others finish or end one with
+‘stop-run’, or end everything with ‘oc-box stop’.
 
 Upgrading does not restart a running coordinator, which keeps running
 the old code until it ends.  Before relying on the new version, run
 ‘oc-box stop’: it interrupts working runs, and runs waiting to be
-applied carry over.  With no run unfinished, ‘oc-box factory shutdown’
-is enough.
+applied or keeping work carry over.  With no run unfinished or keeping
+work, ‘oc-box factory shutdown’ is enough.
 
 Once the coordinator has ended, ‘runs’ lists the saved runs, by ID,
 without starting anything.  With the workspace open, ‘show RUN_ID’
 starts a coordinator again, which first rereads the saved changes.  You
-can still read the diff and apply.  The file list, flagged files and the
-verdicts of checks and reviews are kept; the plan, notes, check commands
-and output and review findings are not, and the result says so.  Runs
-that were working are marked interrupted, and nothing resumes by itself.
+can still read the diff and apply, or for a run whose checks failed only
+read and discard.  The file list, flagged files and the verdicts of
+checks and reviews are kept; the plan, notes, check commands and output
+and review findings are not, and the result says so.  Runs that were
+working are marked interrupted, and nothing resumes by itself.
 
 The screens list saved runs while Factory is stopped, and start it only
 when you ask: ‘g’ or a new goal in the dashboard, ‘n’ or ‘s’ on the
@@ -8145,20 +8157,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options260375
-Node: Lifecycle and persistence364671
-Node: Distribution images367325
-Node: Sessions and recovery372984
-Node: Devices and host permissions379954
-Node: Resource reports382311
-Node: Configuration and environment384673
-Node: Files405864
-Node: Exit status416862
-Node: Examples418270
-Node: Troubleshooting420438
-Node: Installation and manuals433193
-Node: Authors and license443984
-Node: See also444591
+Node: Options261224
+Node: Lifecycle and persistence365520
+Node: Distribution images368174
+Node: Sessions and recovery373833
+Node: Devices and host permissions380803
+Node: Resource reports383160
+Node: Configuration and environment385522
+Node: Files406713
+Node: Exit status417711
+Node: Examples419119
+Node: Troubleshooting421287
+Node: Installation and manuals434042
+Node: Authors and license444833
+Node: See also445440
 
 End Tag Table
 

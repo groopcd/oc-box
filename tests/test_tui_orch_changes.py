@@ -226,6 +226,17 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             await self.refresh(app, pilot, panel)
             self.assertIn("(fails on the unchanged code):", text(app, "#orch-plan"))
 
+    async def test_a_kept_failed_run_is_discarded_even_while_it_loads(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view.update(state="failed", reason="checks", result=None)
+            fake._touch(run)
+            run.view["summary"] = f"Check failed: Unit{protocol.KEPT_SUFFIX}"
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "D")
+            self.assertIn("kept changes", text(app, ".orch-modal-body Static"))
+            self.assertFalse(app.screen.query_one("#orch-confirm", Button).disabled)
+
     async def test_a_changed_plan_cannot_be_approved(self):
         async with self.dashboard("plan") as (app, pilot, fake, panel):
             await self.press(app, pilot, "a")

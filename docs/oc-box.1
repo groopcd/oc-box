@@ -290,7 +290,7 @@ Stop a registered container without deleting the project, container OS, private 
 .PP
 For V2, this command records stop intent before waiting for a private transition lock (up to 45 seconds). A same\-version owning launcher then suppresses automatic post\-stop history recovery rather than undoing the successful stop. A start whose engine outcome could not be verified leaves a private uncertainty fence: stop is still attempted, but no successful\-stop message is printed and the command returns nonzero. Do not delete control files to bypass that refusal; verify the host state before repairing the control condition. Older launchers or direct Podman commands do not participate in this coordination protocol. V1 stop behavior is unchanged.
 .PP
-Stopping the container also fails Factory runs that are working or waiting for your approval or answer. Factory changes already waiting to be applied are kept. The Factory coordinator ends, and with it the plans, notes and findings it held.
+Stopping the container also fails Factory runs that are working or waiting for your approval or answer. Factory changes already waiting to be applied, and those of runs whose checks failed, are kept. The Factory coordinator ends, and with it the plans, notes, findings and check output it held.
 .PP
 .nf
 .fam C
@@ -726,7 +726,7 @@ The goal, up to 4000 UTF\-8 bytes, is read from stdin and never from arguments; 
 .PP
 In Studio, open the Factory tab, describe the goal, choose a model and press **Start agents**. In the dashboard, open Factory (key \fB8\fR) and press \fBn\fR\&. In the OpenCode 2.x terminal of the \fBoc\-box start\fR that started the workspace, use \fB/\:factory\fR (see \fB\-\-factory\fR) and press \fBn\fR: write the goal, choose a model for each role, then read the last screen and press \fBs\fR\&.
 .PP
-A workspace keeps at most four unfinished runs, including runs whose changes wait to be applied, and at most 12 runs in total; a finished run is dropped to make room, but never one that still needs recovery. At most four agents work at once across all runs. A run shows the stages plan, build, combine, verify and apply.
+A workspace keeps at most four unfinished runs, including runs whose changes wait to be applied, and at most 12 runs in total; a finished run is dropped to make room, but never one that still needs recovery or whose checks failed and still keeps its work. Such a run does not count against the four. At most four agents work at once across all runs. A run shows the stages plan, build, combine, verify and apply.
 .SS factory — plan approval and permissions
 .PP
 Both are chosen for each run.
@@ -814,7 +814,7 @@ Commands, patterns, paths, hosts, names, diffs and check output are shown with c
 .PP
 \fBstop\-agent RUN_ID AGENT_ID\fR stops one builder and skips its task. \fBpause\-run\fR starts nothing new while running turns finish, and \fBresume\-run\fR continues. \fBstop\-run\fR ends every agent and removes the results.
 .PP
-\fBdelete\-run RUN_ID \-\-confirm\fR removes an applied, discarded, failed or stopped run from the list, and \fBclear\-finished \-\-confirm\fR removes all of those at once. Without \fB\-\-confirm\fR they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. \fBclear\-finished\fR also removes the program folders that earlier releases left in the workspace home (and under \fB/\:root\fR, where \fBv2.1.338.dev0\fR kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
+\fBdelete\-run RUN_ID \-\-confirm\fR removes an applied, discarded, failed or stopped run from the list, and \fBclear\-finished \-\-confirm\fR removes all of those at once. A run whose checks failed loses the work it keeps. Without \fB\-\-confirm\fR they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. \fBclear\-finished\fR also removes the program folders that earlier releases left in the workspace home (and under \fB/\:root\fR, where \fBv2.1.338.dev0\fR kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
 .PP
 A builder that fails, reaches a limit, or reports a blocker without changing anything fails the whole run. A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. Asking again never takes an objection back: if the first reply asked for changes or listed findings, the review requests changes, and a second reply can approve only if the first one already plainly did. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated otherwise. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder or the resolver, and 15 for each installation or check command.
 .SS factory — the \fB/\:factory\fR screens
@@ -838,7 +838,9 @@ To turn this off, save \fBoc\-box preferences \-\-factory off\fR for the workspa
 .PP
 When the builders finish, their commits are merged in task order; work they left uncommitted is committed for them. Text conflicts go to a resolver agent. Binary conflicts and unresolved conflicts fail the run.
 .PP
-The checks in the plan, at most four, run offline on a fresh copy: dependencies are installed at the base commit, then the combined changes are checked out. The results also say how each check did on the base commit, from the try before the plan. A failed check fails the run: those changes cannot be applied, although \fBdiff\fR and \fBoutput RUN_ID CHECK\fR show what happened until the coordinator exits. A plan without checks is reported as not tested. Checks run the combined code, including tests the agents changed, so a pass is only as good as those tests.
+The checks in the plan, at most four, run offline on a fresh copy: dependencies are installed at the base commit, then the combined changes are checked out. The results also say how each check did on the base commit, from the try before the plan. A plan without checks is reported as not tested. Checks run the combined code, including tests the agents changed, so a pass is only as good as those tests.
+.PP
+A failed check fails the run, which names it, and those changes can never be applied. The run keeps its work until you discard it: \fBdiff\fR and \fBshow\fR still give the diff, the changed and flagged files and the reviews, and \fBoutput RUN_ID CHECK\fR what the checks printed. As for changes waiting to be applied, review findings and check output last only while the coordinator runs. An earlier release shows such a run as waiting to be applied, with apply blocked by the failed check.
 .PP
 Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. When a review requests changes, applying needs \fB\-\-ack\-findings\fR\&. A missing or unreadable review blocks apply.
 .PP
@@ -867,35 +869,35 @@ A background coordinator on the host drives the runs, not the window you started
 .IP "\(bu" 2
 Closing the terminal window, or losing an SSH connection, does not stop working runs. The container keeps running, and you can follow and answer from another terminal. That launch's normal exit steps, such as history synchronization, do not happen.
 .IP "\(bu" 2
-Quitting OpenCode normally waits while a run is working or waiting for your plan approval or answer, and says that Factory is working. Answer from another terminal, Studio or the dashboard, or use \fBoc\-box stop\fR\&. Runs whose changes wait to be applied do not keep the workspace open: it quits and stops the container.
+Quitting OpenCode normally waits while a run is working or waiting for your plan approval or answer, and says that Factory is working. Answer from another terminal, Studio or the dashboard, or use \fBoc\-box stop\fR\&. Runs whose changes wait to be applied, and runs that keep work after failed checks, do not keep the workspace open: it quits and stops the container.
 .IP "\(bu" 2
-\fBoc\-box stop\fR, and anything else that stops or replaces the container, such as \fBreset\fR or restarting the computer, fails every run that is working or waiting for your plan approval or answer. Changes already waiting to be applied are kept. An apply in progress finishes first.
+\fBoc\-box stop\fR, and anything else that stops or replaces the container, such as \fBreset\fR or restarting the computer, fails every run that is working or waiting for your plan approval or answer. Changes already waiting to be applied, and those of runs whose checks failed, are kept. An apply in progress finishes first.
 .IP "\(bu" 2
 Starting a run, applying and recovering need the workspace open.
 .PP
 Logging out of the host may end the coordinator or the container; this depends on the system and has not been tested.
 .PP
-The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in \fBorch\-v1.json\fR\&. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only. Changes waiting to be applied are kept in the workspace's private home.
+The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in \fBorch\-v1.json\fR\&. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only. Changes waiting to be applied, and those of runs whose checks failed, are kept in the workspace's private home.
 .PP
-While the container keeps running, the coordinator stays as long as a run is unfinished, including one whose changes wait for you, so that its plan, findings and check output are there when you come back. It holds up neither quitting nor starting, \fBreset\fR or \fBbackup\fR\&. It exits:
+While the container keeps running, the coordinator stays as long as a run is unfinished or keeps work after failed checks, including one whose changes wait for you, so that its plan, findings and check output are there when you come back. It holds up neither quitting nor starting, \fBreset\fR or \fBbackup\fR\&. It exits:
 .IP "\(bu" 2
 When the workspace container stops or is replaced. A normal exit of the workspace does this, and so do \fBoc\-box stop\fR and \fBreset\fR\&.
 .IP "\(bu" 2
-On \fBfactory shutdown\fR, which is refused while a run is unfinished.
+On \fBfactory shutdown\fR, which is refused while a run is unfinished or keeps work after failed checks.
 .IP "\(bu" 2
-While its window is open, after 30 idle minutes with nothing unfinished.
+While its window is open, after 30 idle minutes with no such run.
 .IP "\(bu" 2
-Once its window is closed, when no run is unfinished any more and no command or screen has asked it anything for a minute.
+Once its window is closed, when no such run is left and no command or screen has asked it anything for a minute.
 .PP
 So read the plan, findings and check output you care about before you quit OpenCode. The changes are kept, but those details end with the coordinator.
 .PP
 If it ends while the apply confirmation waits for you to read or type, as one from before an upgrade can, nothing is sent: the confirmation says that Factory restarted. Check the run and try again.
 .PP
-If the window closed without a normal quit, a coordinator that still holds runs serves only the orchestrator. In a new window the review and implementation workflows, \fBfactory serve\fR and \fBfactory bridge\fR are unavailable until it ends. \fBoc\-box factory status\fR says so, lists the runs it holds and how to finish them, and starts nothing: recover any unfinished apply, apply or discard each ready run, let the others finish or end one with \fBstop\-run\fR, or end everything with \fBoc\-box stop\fR\&.
+If the window closed without a normal quit, a coordinator that still holds runs serves only the orchestrator. In a new window the review and implementation workflows, \fBfactory serve\fR and \fBfactory bridge\fR are unavailable until it ends. \fBoc\-box factory status\fR says so, lists the runs it holds and how to finish them, and starts nothing: recover any unfinished apply, apply or discard each ready run, discard each run whose checks failed once read, let the others finish or end one with \fBstop\-run\fR, or end everything with \fBoc\-box stop\fR\&.
 .PP
-Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, run \fBoc\-box stop\fR: it interrupts working runs, and runs waiting to be applied carry over. With no run unfinished, \fBoc\-box factory shutdown\fR is enough.
+Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, run \fBoc\-box stop\fR: it interrupts working runs, and runs waiting to be applied or keeping work carry over. With no run unfinished or keeping work, \fBoc\-box factory shutdown\fR is enough.
 .PP
-Once the coordinator has ended, \fBruns\fR lists the saved runs, by ID, without starting anything. With the workspace open, \fBshow RUN_ID\fR starts a coordinator again, which first rereads the saved changes. You can still read the diff and apply. The file list, flagged files and the verdicts of checks and reviews are kept; the plan, notes, check commands and output and review findings are not, and the result says so. Runs that were working are marked interrupted, and nothing resumes by itself.
+Once the coordinator has ended, \fBruns\fR lists the saved runs, by ID, without starting anything. With the workspace open, \fBshow RUN_ID\fR starts a coordinator again, which first rereads the saved changes. You can still read the diff and apply, or for a run whose checks failed only read and discard. The file list, flagged files and the verdicts of checks and reviews are kept; the plan, notes, check commands and output and review findings are not, and the result says so. Runs that were working are marked interrupted, and nothing resumes by itself.
 .PP
 The screens list saved runs while Factory is stopped, and start it only when you ask: \fBg\fR or a new goal in the dashboard, \fBn\fR or \fBs\fR on the \fB/\:factory\fR screens, or **Start Factory** in Studio.
 .SS factory — models, sign\-ins and spending

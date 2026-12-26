@@ -82,7 +82,7 @@ _SAVED = (
     "agents",
     "removed",
 )
-# Nothing of these runs is kept in the workspace.
+# Nothing of these runs is kept in the workspace, unless it keeps its work.
 _DISCARDABLE = ("applied", "failed", "stopped", "discarded")
 _AGENT_ORDER = {name: number for number, name in enumerate(protocol.AGENT_IDS)}
 _REVIEW_WORDS = {
@@ -453,6 +453,7 @@ class Run:
         self.removed = False  # the engine confirmed the run's folder is gone
         self.removing = False  # an engine is removing it now
         self.leftover = False  # an earlier coordinator may have left the folder
+        self.keeps_work = False  # its checks failed: results stay until discarded
 
 
 class Orchestrator:
@@ -504,10 +505,11 @@ class Orchestrator:
         self._ticker.start()
 
     def busy(self):
-        """Any unfinished run, ``ready`` included."""
+        """Any unfinished run, ``ready`` included, or one keeping failed work."""
         with self.lock:
             return any(
-                r.state not in protocol.FINISHED_STATES for r in self.runs.values()
+                r.state not in protocol.FINISHED_STATES or r.keeps_work
+                for r in self.runs.values()
             )
 
     def active(self):
@@ -515,12 +517,12 @@ class Orchestrator:
             return any(run.state in _ACTIVE for run in self.runs.values())
 
     def keeps_serving(self):
-        """Whether unfinished runs keep a detached coordinator without its window:
-        a ready one only while the container it was seen with is watched."""
+        """Whether runs keep a detached coordinator without its window: one whose
+        results wait only while the container it was seen with is watched."""
         with self.lock:
             return any(
                 run.state in _ACTIVE
-                or (run.state == "ready" and run.identity is not None)
+                or (_holds_results(run) and run.identity is not None)
                 for run in self.runs.values()
             )
 
@@ -575,6 +577,10 @@ class Orchestrator:
                 # A restart must offer the recovery too. Older releases accept no
                 # further key, so a blocked ready run is saved as uncertain.
                 facts["state"], facts["reason"] = "uncertain", "uncertain"
+            elif run.keeps_work:
+                # Ready with failed checks, which apply refuses: no release saved
+                # that before, and an earlier one keeps such a run too.
+                facts["state"], facts["reason"] = "ready", None
             runs.append(facts)
         return {"version": 1, "runs": runs}
 
@@ -680,6 +686,7 @@ class Orchestrator:
         # (the engine, an agent, a check), the stop is why.
         if (
             state == "failed"
+            and not run.keeps_work  # its checks were done and its work is there
             and run.stop_baseline is not None
             and not self._host.stop_unchanged(run.stop_baseline)
         ):
@@ -691,7 +698,7 @@ class Orchestrator:
             if agent.state not in protocol.FINISHED_AGENT_STATES:
                 agent.state = "stopped"
         run.requests.clear()
-        self._close_link(run, keep=False)
+        self._close_link(run, keep=run.keeps_work)
         self._touch(run)
 
     # ---- engine -----------------------------------------------------------------
@@ -1011,7 +1018,7 @@ class Orchestrator:
         except Exception:  # nothing may leave a run looking unfinished
             self._fail(run, "engine")
         finally:
-            self._close_link(run, keep=run.state == "ready")
+            self._close_link(run, keep=_holds_results(run))
 
     def _explain(self, run, error):
         """Show the engine's fixed refusal text with the stage that failed."""
@@ -1241,6 +1248,13 @@ class Orchestrator:
             self._touch(run)
             return
         reason = outcome.reason if outcome.reason in protocol.REASONS else "engine"
+        if reason == "checks":
+            # A failed check blocks apply, but the finished work is not lost.
+            run.keeps_work = run.head is not None and run.checks_passed is False
+            named = _check_failure(run) or "A check failed"
+            run.details["verify"] = protocol.clip(
+                named, protocol.DETAIL_BYTES, shown=True
+            )
         self._end(run, "failed", reason)
 
     def _build(self, run, agent):
@@ -1741,6 +1755,8 @@ class Orchestrator:
             "build": counts,
             "apply": "Your decision" if state == "ready" else "",
         }
+        if run.keeps_work and _unloaded(run):
+            defaults["verify"] = self._unloaded_text()
         stages = []
         for index, stage in enumerate(protocol.STAGES):
             detail = run.details.get(stage) or defaults.get(stage, "")
@@ -1775,11 +1791,13 @@ class Orchestrator:
         }
         return _shown_result(result)
 
-    def _row(self, run):
-        unloaded = "Open the workspace to load the results"
+    def _unloaded_text(self):
         if self.owner:
-            unloaded = "Loading saved results"
-        return _run_row(run, _summary(run, unloaded))
+            return "Loading saved results"
+        return "Open the workspace to load the results"
+
+    def _row(self, run):
+        return _run_row(run, _summary(run, self._unloaded_text()))
 
     def _view(self, run):
         waiting = {request.agent_id for request in run.requests}
@@ -2022,7 +2040,7 @@ class Orchestrator:
             self._keys[key] = (digest, run.id)
             self.lost = False
             for other in self.runs.values():
-                if other.state == "ready":  # now kept for today's container
+                if _holds_results(other):  # now kept for today's container
                     other.identity = None
             self._touch(run)
             if self.broken:
@@ -2035,11 +2053,12 @@ class Orchestrator:
 
     def _evict(self):
         # A run that still needs recovery is never forgotten: its record is what
-        # offers the recovery.
+        # offers the recovery. Kept work is removed only by the user.
         finished = [
             r
             for r in self.runs.values()
-            if r.state in protocol.FINISHED_STATES and not _recoverable(r)
+            if r.state in protocol.FINISHED_STATES
+            and not (_recoverable(r) or r.keeps_work)
         ]
         if not finished:
             raise FactoryError("orch-limit")
@@ -2181,7 +2200,7 @@ class Orchestrator:
             if run.removing or (run.removed and run.state in ("applied", "discarded")):
                 raise FactoryError("not-stoppable")
             run.result, run.diff, run.outputs = None, "", {}
-            run.verify = False
+            run.verify = run.keeps_work = False
             if run.state != "applied":
                 run.state, run.reason = "discarded", None
             self._touch(run)
@@ -2435,7 +2454,7 @@ class Orchestrator:
             if link is not None:
                 self._discard_link(link)
         with self.lock:
-            if run.state != "ready" or not run.verify:
+            if not (run.verify and _holds_results(run)):
                 return
             if result is None:
                 run.verify_tried = time.monotonic()
@@ -2447,7 +2466,11 @@ class Orchestrator:
                 return
             run.verify, run.verify_failed = False, 0
             if result is False:
-                self._end(run, "failed", "artifact")
+                if run.keeps_work:  # nothing is left that could be read
+                    run.keeps_work, run.reason = False, "artifact"
+                    self._touch(run)
+                else:
+                    self._end(run, "failed", "artifact")
                 return
             run.result, run.diff = result, protocol.visible(diff)
             self._touch(run)
@@ -2474,7 +2497,7 @@ class Orchestrator:
             due = [
                 run
                 for run in self.runs.values()
-                if run.verify and run.state == "ready" and run.verify_after <= now
+                if run.verify and _holds_results(run) and run.verify_after <= now
             ]
             if due:  # what a user waits for first, then the newest
                 run = max(due, key=lambda r: (r.wanted, r.order))
@@ -2566,13 +2589,13 @@ class Orchestrator:
                 lease[0].__exit__(None, None, None)
 
     def _anchor(self):
-        """Watch the container for ready runs none was noted for: saved and
+        """Watch the container for waiting results none was noted for: saved and
         recovered ones keep a coordinator only while that container stays."""
         with self.lock:
             loose = [
                 run
                 for run in self.runs.values()
-                if run.state == "ready" and run.identity is None
+                if _holds_results(run) and run.identity is None
             ]
         if not loose or self.lost:
             return
@@ -2593,7 +2616,7 @@ class Orchestrator:
             watched = [
                 (run, run.identity, run.stop_baseline)
                 for run in self.runs.values()
-                if run.state not in protocol.FINISHED_STATES
+                if (run.state not in protocol.FINISHED_STATES or run.keeps_work)
                 and run.state != "applying"
                 and run.identity is not None
             ]
@@ -2723,6 +2746,9 @@ def _restored(saved, order):
             state=item["state"],
         )
         run.agents[agent.id] = agent
+    # How a failed run that keeps its work is saved (``_facts``).
+    if run.state == "ready" and run.checks_passed is False:
+        run.state, run.reason, run.keeps_work = "failed", "checks", True
     # Nothing is resumed: whatever ran is over.
     if run.state == "applying":
         run.state, run.reason = "uncertain", "uncertain"
@@ -2734,10 +2760,10 @@ def _restored(saved, order):
             agent.state = "stopped"
     if run.failed_stage is None and run.state in ("failed", "stopped", "uncertain"):
         run.failed_stage = _STAGE_OF_REASON.get(run.reason, 1)
-    run.verify = run.state == "ready"
+    run.verify = _holds_results(run)
     run.restored = True
     run.removed = saved.get("removed", False)
-    run.leftover = run.state in _DISCARDABLE and not run.removed
+    run.leftover = run.state in _DISCARDABLE and not (run.removed or run.keeps_work)
     run.revision = 1
     return run
 
@@ -2828,6 +2854,13 @@ def _summary(run, unloaded):
     if state == "building":
         count = sum(a.state == "working" for a in run.agents.values())
         return f"{count} agent{'s' * (count != 1)} working"
+    if state == "failed" and run.reason == "checks":
+        named = _check_failure(run) or protocol.REASON_TEXT["checks"]
+        if not run.keeps_work:
+            return named
+        suffix = protocol.KEPT_SUFFIX
+        room = protocol.SUMMARY_BYTES - len(suffix)
+        return protocol.clip(named.rstrip("."), room, shown=True) + suffix
     if state == "failed" and run.reason == "model" and run.failed_stage is not None:
         # Why the model could not be used, where that is known.
         if detail := run.details.get(protocol.STAGES[run.failed_stage]):
@@ -2856,9 +2889,29 @@ def _summary(run, unloaded):
     }[state]
 
 
+def _holds_results(run):
+    """Whether its results wait for the user: to apply, or after failed checks."""
+    return run.state == "ready" or run.keeps_work
+
+
 def _unloaded(run):
-    """Whether a ready run's results are still to be read after a restart."""
-    return run.state == "ready" and run.result is None and run.verify
+    """Whether waiting results are still to be read after a restart."""
+    return _holds_results(run) and run.result is None and run.verify
+
+
+def _check_failure(run):
+    """The failed checks by name, or "" where the names were not kept."""
+    result = run.result
+    if result is None or result["details_lost"]:
+        return ""
+    names = [
+        protocol.clip(check["name"], protocol.NAME_BYTES)
+        for check in result["checks"]
+        if check["state"] in ("failed", "timeout")
+    ]
+    if not names:
+        return ""
+    return f"Check{'s' * (len(names) > 1)} failed: {', '.join(names)}"
 
 
 def _recoverable(run):

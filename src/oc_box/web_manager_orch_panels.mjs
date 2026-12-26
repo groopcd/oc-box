@@ -700,6 +700,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     let summary = current.plan?.summary ?? "";
     if (current.state === "awaiting_plan") summary += " Read the plan, then approve it.";
     if (current.state === "applied") summary = "Applied to your checkout as uncommitted changes.";
+    else if (words.kept) summary = `${words.reason}. ${words.kept}`;
     else if (["failed", "stopped", "uncertain"].includes(current.state)) summary = words.reason || current.summary;
     else if (current.state !== "discarded") summary += " Your checkout is unchanged until you apply.";
     setText(ui["run-summary"], summary.trim());
@@ -711,7 +712,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     actions.stop.hidden = !active;
     actions.recover.hidden = current.recoverable !== true;
     actions.discard.hidden = current.recoverable === true ||
-      !(current.state === "ready" || (finished && current.result && !["applied", "discarded"].includes(current.state)));
+      !(current.state === "ready" || (finished && (current.result || words.kept) &&
+        !["applied", "discarded"].includes(current.state)));
     for (const node of Object.values(actions)) node.disabled = !mayWrite();
     actions.recover.disabled ||= !snapshot().owner;  // it writes into the checkout
     if (confirm?.box === "run" && confirm.opener.hidden) confirm = null;
@@ -968,7 +970,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }
 
   // After a restart, a ready run's saved results are read again before they show.
-  const loading = current => current.state === "ready" && !current.result;
+  const loading = current => (current.state === "ready" || Boolean(view.words.kept)) && !current.result;
 
   function renderAttention() {
     const current = run();
@@ -1038,7 +1040,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         ["Waiting", "quiet"] : ["Ready", "ok"];
     list(ui["results-rows"], [
       // A restarted coordinator keeps no plan, but these runs had theirs approved.
-      ["Plan", !current.plan && !["ready", "applying", "applied"].includes(current.state) ? absent :
+      ["Plan", !current.plan && !["ready", "applying", "applied"].includes(current.state) && !view.words.kept ? absent :
         current.state === "awaiting_plan" ? ["Needs you", "warn"] : ["Approved", "ok"]],
       ["Combined diff", result ? ["Ready", "ok"] : absent],
       ["Test and review report", report],
@@ -1355,7 +1357,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }));
   on(actions.discard, "click", () => askConfirm({
     box: "run", action: "orch_discard", payload: { run_id: selectedRun }, opener: actions.discard,
-    text: "Discard this run's results? They cannot be brought back.",
+    text: view.words.kept ? "Discard the kept changes, check output and reviews? They cannot be brought back." :
+      "Discard this run's results? They cannot be brought back.",
     yes: "Discard", no: "Keep them", done: "Discarded.",
   }));
   on(actions.recover, "click", () => askConfirm({

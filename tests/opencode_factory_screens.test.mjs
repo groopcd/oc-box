@@ -12,7 +12,7 @@ import {
   approvable, ARM_MS, binding, builders, confirmationGone, refusedText,
   capable, channelName, checksWithOutput, clampTop, clearText, confirmOptions, cover, covered,
   counted, createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, DWELL_MS,
-  headerText, restored,
+  headerText, keepsWork, restored,
   ensureFactory, gate, HIDDEN_NOTICE, HIDDEN_PATTERNS_NOTICE, joinPages, modelList, normalize,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, removable, resultText, runLines,
   runRows, startRun, startText, stateText, stoppable, stopOptions, textProblem, track,
@@ -303,6 +303,18 @@ test("counts, states and lost titles are worded as they are", () => {
 })
 
 // ---- what is offered, and how a change is sent ----------------------------------
+
+test("a failed run that keeps its work can be discarded and says what goes", () => {
+  const kept = { ...run, state: "failed", reason: "checks", result: null, summary: "Check failed: Unit; changes kept" }
+  const old = { ...kept, summary: "A check failed on the combined changes." }
+  assert.ok(keepsWork(kept) && !keepsWork(old))
+  // Offered while its results are still loading; an older run with none is only removed.
+  assert.ok(discardable(kept) && removable(kept))
+  assert.ok(!discardable(old) && removable(old))
+  assert.equal(stateText(kept), "Check failed: Unit; changes kept. " +
+    "They cannot be applied. Discard them when you are done.")
+  assert.match(clearText([kept, old]), /· failed · its kept changes go too\n {2}.*· failed\n/)
+})
 
 test("a plan says how each check did on the unchanged code", () => {
   const checks = [

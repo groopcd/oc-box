@@ -608,7 +608,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     and the planner none.
   - Checks run offline, and model-written code is checked out only after the
     registry route is closed. A failed check, or a missing or invalid review,
-    blocks apply.
+    blocks apply, with no acknowledgement that lifts it.
+  - A failed check never discards finished work (`keeps_work`): the run is
+    `failed`, names the checks, and keeps its results until the user discards,
+    deletes or clears it. Making room never drops it, and it holds no lease and
+    counts against no unfinished-run limit. Its summary ends with
+    `KEPT_SUFFIX`, which surfaces use to offer and word removal honestly.
   - The planner's checks are tried on the unchanged code, in the same kind of
     copy as the base side of verification, before the plan is offered or any
     agent starts. The planner hears each failure, its output clipped and given
@@ -621,7 +626,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   logs, argv or project files. An agent's own database holds its prompts only in
   its sandbox folder, which goes when the agent finishes. The combined bundle and
   diff stay in the workspace home until apply or discard; after a restart `ready`
-  results are derived from them again, and what was only in memory is gone.
+  and kept results are derived from them again, and what was only in memory is
+  gone. A kept run is saved as `ready` with `checks_passed` false, which no
+  release saved before, so an earlier release keeps it with apply blocked rather
+  than removing it.
   2.1.338.dev0 ran the engine without HOME and stored them below the passwd home.
   When the workspace home has no state for a run, the engine copies the bundle
   and state from there: plain files of its own user, through no link, the state
@@ -639,14 +647,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Never start or stop a container. A run is bound to the container ID, start
     time, PID and stop request captured when it began; any change fails every
     unfinished run that is not `ready`. A requested workspace stop is the reason
-    (`container`), whatever failed first.
+    (`container`), whatever failed first, but not for checks that had already
+    concluded, whose work is kept.
   - Hold the owner's lease only while a run works or waits for the user, not for
     a `ready` one. Factory labels its holds, so a waiting owner does not ask to
     close them.
-  - Refuse `shutdown` while any run is unfinished, `ready` included. With its
-    launching owner, exit after 30 idle minutes with nothing unfinished.
-  - Without that owner, a detached coordinator serves while any run is
-    unfinished, a ready one only while its container is watched (saved and
+  - Refuse `shutdown` while any run is unfinished, `ready` included, or keeps
+    work. With its launching owner, exit after 30 idle minutes with no such run.
+  - Without that owner, a detached coordinator serves while any such run is
+    left, a ready or kept one only while its container is watched (saved and
     recovered ones included), then `GRACE_SECONDS` more for clients to read the
     outcome. What it refuses meanwhile names why (`owner-gone`,
     `already-serving`), and `status` reports what it holds, only reading. A
@@ -674,8 +683,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     no process names them and every process can be read. Stored runs stay.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
-  - A reload fails a `ready` run, which lets its results be removed, only on
-    `artifact` or another head. Any other error is retried, each time later, up
+  - A reload fails a `ready` or kept run, which lets its results be removed,
+    only on `artifact` or another head. Any other error is retried, each time later, up
     to an hour apart; a waiting screen brings the next try forward a little.
 - **Factory screens approve only what was shown (`tui_orch.py`,
   `factory_tui.tsx`, `factory_tui_rules.mjs`, `factory_terminal_orch.py`,

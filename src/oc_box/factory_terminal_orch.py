@@ -185,6 +185,10 @@ def state_text(run, recover):
         text = "Discarded."
     elif run["reason"] == "budget":
         text = run["summary"]  # names whose limit it was
+    elif run["reason"] == "checks":
+        text = run["summary"]  # names the failed checks
+        if protocol.keeps_work(run):
+            text += f". {protocol.KEPT_TEXT}"
     elif state in protocol.FINISHED_STATES:
         text = protocol.REASON_TEXT.get(run["reason"]) or state.capitalize() + "."
     else:

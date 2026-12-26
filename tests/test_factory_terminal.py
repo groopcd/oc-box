@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from oc_box import factory_orch_protocol
 from oc_box import factory_terminal as menu
 
 
@@ -71,15 +72,24 @@ class OwnerTests(unittest.TestCase):
             ("running", "shutdown-ready", ("ready",), True, [saved, stopping]),
             # A window that did not start Factory may still be what stops it.
             ("complete", None, ("ready",), False, [saved]),
+            ("complete", "shutdown-ready", ("kept",), True, ["keeps its work"]),
         ):
             view = {**self.snapshot, "runs": [{"id": RUN, "state": state}]}
+            kept = {
+                "state": "failed",
+                "reason": "checks",
+                "summary": "x" + factory_orch_protocol.KEPT_SUFFIX,
+            }
 
             def orch(workspace, action, payload=None, **options):
                 if action == "orch_shutdown" and refusal:
                     raise menu.factory_client.FactoryError(refusal)
                 return {
                     "generation": GENERATION,
-                    "runs": [{"state": value} for value in agents],
+                    "runs": [
+                        kept if value == "kept" else {"state": value}
+                        for value in agents
+                    ],
                 }
 
             with (

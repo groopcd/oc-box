@@ -135,7 +135,7 @@ def _plan(tasks=TASKS, checks=(CHECK,)):
             {"id": task, "name": name, "goal": goal, "paths": list(paths)}
             for task, name, goal, paths in tasks
         ],
-        "checks": copy.deepcopy(list(checks)),
+        "checks": [{"baseline": "passed", **copy.deepcopy(c)} for c in checks],
         "prepare": [["uv", "sync", "--frozen"]],
     }
 
@@ -537,6 +537,10 @@ class FakeOrchestrator:
         view["revision"] += 1
         self.revision += 1
 
+    def _failed_check(self, view):
+        names = ", ".join(c["name"] for c in view["result"]["checks"])
+        return f"Check failed: {names}"
+
     def _summary(self, view):
         state = view["state"]
         if view["requests"]:
@@ -547,6 +551,8 @@ class FakeOrchestrator:
         if state == "building":
             count = sum(a["state"] == "working" for a in view["agents"])
             return f"{count} agent{'s' * (count != 1)} working"
+        if state == "failed" and view["reason"] == "checks" and view["result"]:
+            return self._failed_check(view)[:60] + protocol.KEPT_SUFFIX
         if state in ("failed", "uncertain"):
             return protocol.REASON_TEXT[view["reason"] or "uncertain"]
         return _SUMMARY[state]
@@ -576,6 +582,8 @@ class FakeOrchestrator:
             "verify": "Checks and 2 reviews",
             "apply": "Your decision",
         }
+        if view["reason"] == "checks" and view["result"]:
+            details["verify"] = self._failed_check(view)
         return [
             {
                 "id": stage,

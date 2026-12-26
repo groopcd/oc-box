@@ -2326,6 +2326,204 @@ class StoredResultsCase(OrchestratorCase):
         return run_id
 
 
+class KeptWorkTests(StoredResultsCase):
+    """A failed check blocks apply; the finished work stays until discarded."""
+
+    def checks_failed(self):
+        self.result_options = {"check": "failed"}
+        run_id = self.start()
+        run = self.in_state(run_id, "failed")
+        self.until(lambda: self.engines.called("end"))
+        return run_id, run
+
+    def state_file(self):
+        return self.registration.parent / "factory" / protocol.STATE_FILE
+
+    def refused_apply(self, run_id):
+        self.refused(
+            "not-appliable",
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            ack_flags=True,
+            ack_findings=True,
+        )
+
+    def test_a_run_whose_checks_failed_keeps_its_work(self):
+        run_id, run = self.checks_failed()
+        self.assertEqual(self.engines.called("end"), [{"keep": True}])
+        self.assertEqual(self.engines.called("remove"), [])
+        self.assertEqual(run["reason"], "checks")
+        self.assertEqual(run["summary"], "Check failed: Unit; changes kept")
+        self.assertTrue(protocol.keeps_work(run))
+        # The failed stage names the check, not the last review step.
+        self.assertEqual(run["stages"][3]["detail"], "Check failed: Unit")
+        self.assertEqual(run["result"]["apply"]["blockers"], ["checks"])
+        self.assertFalse(run["result"]["apply"]["allowed"])
+        self.assertEqual(self.call("orch_diff", run_id=run_id, offset=0)["text"], DIFF)
+        output = self.call("orch_output", run_id=run_id, check="Unit", offset=0)
+        self.assertEqual(output["text"], "ok\n")
+        self.refused_apply(run_id)
+        # Finished: it holds no lease, keeps no quit waiting and leaves room for
+        # as many unfinished runs as before. Shutting down needs a discard first.
+        self.until(lambda: self.host.leases == 0)
+        state_root = self.root / "state"
+        self.assertFalse(factory_orch_daemon.working(WORKSPACE, state_root=state_root))
+        self.refused("shutdown-ready", "orch_shutdown")
+        self.building()
+        for _ in range(protocol.UNFINISHED_RUNS - 1):
+            self.start(approval="ask")
+        self.refused("orch-limit", "orch_start", **self.start_arguments())
+
+    def test_kept_work_survives_a_restart_and_still_refuses_apply(self):
+        run_id, _ = self.checks_failed()
+        self.shut_down()
+        (saved,) = json.loads(self.state_file().read_text())["runs"]
+        # Known words only, so that an earlier release loads and keeps it too,
+        # with apply blocked by its failed checks.
+        self.assertEqual(set(saved), set(factory_orch._SAVED))
+        self.assertEqual(
+            (saved["state"], saved["reason"], saved["checks_passed"]),
+            ("ready", None, False),
+        )
+        directory = os.open(self.state_file().parent, os.O_RDONLY)
+        self.addCleanup(os.close, directory)
+        (row,) = factory_orch.saved_rows(directory)
+        self.assertEqual((row["state"], row["reason"]), ("failed", "checks"))
+        self.assertTrue(protocol.keeps_work(row))
+
+        self.gate.clear()
+        self.start_coordinator()
+        run = self.view(run_id)
+        self.assertEqual((run["state"], run["result"]), ("failed", None))
+        self.assertEqual(run["stages"][3]["detail"], "Loading saved results")
+        self.gate.set()
+        run = self.until(lambda: (r := self.view(run_id))["result"] and r)
+        self.assertEqual((run["state"], run["reason"]), ("failed", "checks"))
+        self.assertEqual(
+            run["summary"], "A check failed on the combined changes; changes kept"
+        )
+        self.assertTrue(run["result"]["details_lost"])
+        self.assertEqual(run["result"]["apply"]["blockers"], ["checks"])
+        self.assertEqual(self.call("orch_diff", run_id=run_id, offset=0)["text"], DIFF)
+        self.refused(
+            "output-lost", "orch_output", run_id=run_id, check="Unit", offset=0
+        )
+        self.refused_apply(run_id)
+        self.assertEqual(self.engines.called("remove"), [])
+
+    def test_only_the_user_removes_kept_work(self):
+        for action, payload in (
+            ("orch_discard", lambda run_id: {"run_id": run_id}),
+            ("orch_delete", lambda run_id: {"run_id": run_id}),
+            ("orch_clear", lambda run_id: {"run_ids": [run_id]}),
+        ):
+            with self.subTest(action=action):
+                run_id, _ = self.checks_failed()
+                removed = len(self.engines.called("remove"))
+                self.call(action, **payload(run_id))
+                self.until(lambda: len(self.engines.called("remove")) > removed)
+                self.assertEqual(self.engines.called("remove")[-1], {"for_good": True})
+                if action == "orch_discard":
+                    run = self.view(run_id)
+                    self.assertEqual((run["state"], run["result"]), ("discarded", None))
+                    self.assertFalse(protocol.keeps_work(run))
+                else:
+                    self.refused("not-found", "orch_run", run_id=run_id)
+
+    def test_kept_work_is_never_dropped_to_make_room(self):
+        kept, _ = self.checks_failed()
+        self.result_options = {}
+        done = self.ready()
+        self.apply_run(done)
+        self.in_state(done, "applied")
+        with patch.object(factory_orch.protocol, "KEPT_RUNS", 2):
+            third = self.ready()  # the newer finished run goes, not the kept one
+            self.refused("orch-limit", "orch_start", **self.start_arguments())
+        listed = {row["id"] for row in self.call("orch_snapshot")["runs"]}
+        self.assertEqual(listed, {kept, third})
+
+    def apply_run(self, run_id):
+        self.call(
+            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+        )
+
+    def test_kept_work_keeps_the_coordinator_as_a_ready_run_does(self):
+        run_id, _ = self.checks_failed()
+        with patch.object(protocol, "IDLE_SECONDS", 0):
+            self.assertFalse(self.orchestrator.idle_expired())
+        self.window = False
+        time.sleep(1.5)  # several turns of the serve loop
+        output = self.call("orch_output", run_id=run_id, check="Unit", offset=0)
+        self.assertEqual(output["text"], "ok\n")  # only in memory
+        with patch.object(protocol, "GRACE_SECONDS", 1):
+            self.call("orch_discard", run_id=run_id)
+            self.serving.join(15)
+        self.assertFalse(self.serving.is_alive())
+
+    def test_kept_work_that_cannot_be_read_again_is_dropped(self):
+        run_id, _ = self.checks_failed()
+        self.shut_down()
+        self.engines.override["stage-describe"] = lambda link, args: {
+            "error": "artifact"
+        }
+        self.start_coordinator()
+        run = self.until(lambda: (r := self.view(run_id))["reason"] == "artifact" and r)
+        self.assertEqual(run["state"], "failed")
+        self.assertFalse(protocol.keeps_work(run))
+
+    def test_failed_runs_saved_by_earlier_releases_are_removed_as_before(self):
+        run_id, _ = self.checks_failed()
+        self.shut_down()
+        saved = json.loads(self.state_file().read_text())
+        saved["runs"][0].update(state="failed", reason="checks", removed=False)
+        self.state_file().write_text(json.dumps(saved))
+        self.start_coordinator()
+        self.until(lambda: self.engines.called("remove"))
+        run = self.view(run_id)
+        self.assertEqual((run["state"], run["reason"]), ("failed", "checks"))
+        self.assertFalse(protocol.keeps_work(run))
+        self.assertEqual(run["summary"], protocol.REASON_TEXT["checks"])
+
+    def test_the_command_line_says_what_kept_work_is_lost(self):
+        run_id, _ = self.checks_failed()
+
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+
+        def command(action, **options):
+            args = argparse.Namespace(action=action, json=False, **options)
+            output = io.StringIO()
+            error = None
+            with contextlib.redirect_stdout(output):
+                try:
+                    factory_cli._orchestrate(
+                        box, factory_client, self.registration, {"id": WORKSPACE}, args
+                    )
+                except RuntimeError as refused:
+                    error = str(refused)
+            return output.getvalue() + (error or "")
+
+        shown = command("show", run_id=run_id)
+        self.assertIn("Reason: Check failed: Unit; changes kept\n", shown)
+        self.assertIn(protocol.KEPT_TEXT, shown)
+        self.assertIn(f"oc-box factory discard {run_id}", shown)
+        refused = command("delete-run", run_id=run_id, confirm=False)
+        self.assertIn("and the changes it keeps", refused)
+        self.assertIn(
+            "(its kept changes go too)", command("clear-finished", confirm=False)
+        )
+
+    def test_every_failed_check_is_named(self):
+        view = result(check="failed")
+        view["checks"] += [{**view["checks"][0], "name": "Lint", "state": "timeout"}]
+        run = SimpleNamespace(result=view)
+        self.assertEqual(factory_orch._check_failure(run), "Checks failed: Unit, Lint")
+        view["details_lost"] = True
+        self.assertEqual(factory_orch._check_failure(run), "")
+
+
 class ReopenTests(StoredResultsCase):
     """After the coordinator stopped: what is saved, read again on request."""
 
@@ -2775,8 +2973,12 @@ class CommandLineTests(unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             factory_cli._print_run(protocol, run)
-        self.assertIn("  Check A (passes on the unchanged code): true\n", output.getvalue())
-        self.assertIn("  Check B (fails on the unchanged code): false\n", output.getvalue())
+        self.assertIn(
+            "  Check A (passes on the unchanged code): true\n", output.getvalue()
+        )
+        self.assertIn(
+            "  Check B (fails on the unchanged code): false\n", output.getvalue()
+        )
 
     def test_show_says_when_a_list_of_files_is_cut(self):
         view = result(flags=[f"f{n}" for n in range(protocol.FLAGS)])

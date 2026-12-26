@@ -66,7 +66,7 @@ ERRORS = {
     "digest-mismatch": "The patch digest does not match the candidate. Inspect the proposal before approving it.",
     "storage": "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
     "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
-    "orch-limit": "Factory has as many unfinished or unrecovered runs as it allows. Finish, stop, recover or discard one first.",
+    "orch-limit": "Factory has as many unfinished, unrecovered or kept runs as it allows. Finish, stop, recover or discard one first.",
     "orch-project-model": "The project's config defines or changes the chosen model's endpoint or key, so Factory will not use it. Choose a model from your own setup.",
     "output-lost": "That check's output was not kept after a restart.",
     "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",

@@ -364,12 +364,12 @@ def _orchestrator_commands(command, run_command):
     )
     delete = run_command(
         "delete-run",
-        "Remove an applied, discarded, failed or stopped run from the list.",
+        "Remove an applied, discarded, failed or stopped run from the list, with any changes it keeps.",
     )
     delete.add_argument("--confirm", action="store_true", help="remove it")
     clear = command(
         "clear-finished",
-        "Remove every applied, discarded, failed and stopped run from the list, and old Factory program folders.",
+        "Remove every applied, discarded, failed and stopped run from the list, with any changes they keep, and old Factory program folders.",
     )
     clear.add_argument("--confirm", action="store_true", help="remove them")
     command("shutdown", "Stop the Factory coordinator when no run is unfinished.")
@@ -425,9 +425,9 @@ def _print_run(protocol, run):
     for warning in run["warnings"]:
         print("Warning: " + protocol.WARNING_TEXT[warning])
     if run["reason"]:
-        # A spent budget's summary names whose limit it was.
-        spent = run["reason"] == "budget"
-        text = run["summary"] if spent else protocol.REASON_TEXT[run["reason"]]
+        # A spent budget or a failed check is named in the run's summary.
+        named = run["reason"] in ("budget", "checks")
+        text = run["summary"] if named else protocol.REASON_TEXT[run["reason"]]
         print("Reason: " + text)
     if plan := run["plan"]:
         print(f"Plan (revision {plan['revision']}): {_indent(plan['summary'])}")
@@ -480,6 +480,9 @@ def _print_run(protocol, run):
         _print_result(protocol, run, result)
     if run["state"] == "awaiting_plan":
         print(f"Start the agents: oc-box factory approve-plan {run['id']}")
+    if protocol.keeps_work(run):
+        print(protocol.KEPT_TEXT)
+        print(f"Discard them: oc-box factory discard {run['id']}")
     if run["recoverable"]:
         print(f"Recover the unfinished apply: oc-box factory recover {run['id']}")
         print("It can be discarded once the apply is recovered.")
@@ -737,9 +740,10 @@ def _orchestrate(box, client, path, data, args):
         if not protocol.removable(row):
             raise client.FactoryError("not-removable")
         if not args.confirm:
+            kept = " and the changes it keeps" * protocol.keeps_work(row)
             raise box.BoxError(
-                f"{row['id']} ({row['state']}) would be removed from the run list; "
-                "your checkout is not changed. Add --confirm to remove it."
+                f"{row['id']} ({row['state']}) would be removed from the run list"
+                f"{kept}; your checkout is not changed. Add --confirm to remove it."
             )
         write("orch_delete", run, view)
         print("Run removed from the list.")
@@ -747,7 +751,8 @@ def _orchestrate(box, client, path, data, args):
         rows = [row for row in view["runs"] if protocol.removable(row)]
         for row in rows:
             named = (row["id"], row["state"], protocol.own_title(row))
-            print("  ".join(filter(None, named)))
+            kept = "  (its kept changes go too)" * protocol.keeps_work(row)
+            print("  ".join(filter(None, named)) + kept)
         if not rows:
             print("No finished run to remove.")
         if not args.confirm:
@@ -890,7 +895,11 @@ def _held_runs(client, workspace_id, state_root):
         view = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
     except client.FactoryError:
         return None
-    return [row for row in view["runs"] if row["state"] not in protocol.FINISHED_STATES]
+    return [
+        row
+        for row in view["runs"]
+        if row["state"] not in protocol.FINISHED_STATES or protocol.keeps_work(row)
+    ]
 
 
 def _print_held(runs):
@@ -920,13 +929,19 @@ def _print_held(runs):
             "Apply or discard each ready run; 'oc-box factory show RUN_ID' gives "
             "the command."
         )
-    if len(ready) < len(runs):
+    kept = [row for row in runs if protocol.keeps_work(row)]
+    if kept:
+        print(
+            "Discard each run whose checks failed once you have read it: "
+            "'oc-box factory discard RUN_ID'."
+        )
+    if len(ready) + len(kept) < len(runs):
         print(
             "Let the others finish, or end one with 'oc-box factory stop-run RUN_ID'."
         )
     print(
         "Or end it all with 'oc-box stop': working runs are interrupted, and ready "
-        "results stay saved without their plan and review details."
+        "results and kept changes stay saved without their plan and review details."
     )
     print(
         "Until it ends, the review and implementation workflows and "

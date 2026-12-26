@@ -194,6 +194,23 @@ class StudioOrchestratorTests(unittest.TestCase):
             self.assertEqual(view["words"]["answers"][permission["id"]], answers)
             self.assertEqual(view["words"]["answers"][network["id"]], protocol.ANSWERS)
 
+    def test_the_words_name_failed_checks_and_say_what_is_kept(self):
+        run = {
+            "reason": "checks",
+            "state": "failed",
+            "summary": f"Check failed: Unit{protocol.KEPT_SUFFIX}",
+            "result": None,
+            "warnings": [],
+            "requests": [],
+        }
+        words = web_manager_orch._words(run)
+        self.assertEqual(
+            (words["reason"], words["kept"]), (run["summary"], protocol.KEPT_TEXT)
+        )
+        old = {**run, "summary": protocol.REASON_TEXT["checks"]}
+        words = web_manager_orch._words(old)
+        self.assertEqual((words["reason"], words["kept"]), (old["summary"], ""))
+
     def test_view_reports_why_there_is_nothing_to_show(self):
         self.assertEqual(
             self.read(self.text("view")),

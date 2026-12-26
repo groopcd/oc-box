@@ -51,10 +51,13 @@ def _words(run):
     result = run["result"] or {}
     apply = result.get("apply", {})
     reason = protocol.REASON_TEXT.get(run["reason"], "")
-    if run["reason"] == "budget":
-        reason = run["summary"]  # names whose limit it was
+    if run["reason"] in ("budget", "checks"):
+        reason = run["summary"]  # names whose limit it was, or the failed checks
+    kept = protocol.keeps_work(run)
     return {
         "reason": reason,
+        # Set only for a failed run whose work stays until it is discarded.
+        "kept": protocol.KEPT_TEXT if kept else "",
         "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]],
         "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
         "network": protocol.NETWORK_WARNING,

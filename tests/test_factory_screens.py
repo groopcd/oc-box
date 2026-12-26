@@ -133,7 +133,8 @@ class ScreenRuleTests(unittest.TestCase):
             "REASON_TEXT WARNING_TEXT BLOCKER_TEXT NEEDS_TEXT FLAG_WORDS DECISIONS "
             "SANDBOX_TEXT STAGE_NAMES GROUPS FINISHED_STATES DETAILS_LOST_TEXT "
             "NETWORK_WARNING HIDDEN_NOTICE HIDDEN_PATTERNS_NOTICE DIRECTORY "
-            "ACTIVE_STATES GOAL_BYTES ANSWER_BYTES MESSAGE_BYTES BASELINE_TEXT"
+            "ACTIVE_STATES GOAL_BYTES ANSWER_BYTES MESSAGE_BYTES BASELINE_TEXT "
+            "KEPT_SUFFIX KEPT_TEXT"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("
@@ -190,6 +191,12 @@ class ScreenRuleTests(unittest.TestCase):
             for role in protocol.ROLES
             for agent in protocol.AGENT_STATES
         ]
+        runs_ += [
+            {**run, "reason": "checks", "summary": summary}
+            for run in runs_
+            if run["state"] == "failed"
+            for summary in ("x", f"x{protocol.KEPT_SUFFIX}")
+        ]
         got = node(
             "console.log(JSON.stringify(input.map((run) => [rules.stoppable(run), "
             "rules.discardable(run), rules.removable(run), rules.approvable(run), "
@@ -224,7 +231,11 @@ class ScreenRuleTests(unittest.TestCase):
                         run["state"] in (*protocol.FINISHED_STATES, "ready")
                         and run["state"] not in ("applied", "discarded")
                         and not run["recoverable"]
-                        and not (protocol.removable(run) and run["result"] is None),
+                        and not (
+                            protocol.removable(run)
+                            and run["result"] is None
+                            and not (run.get("reason") and protocol.keeps_work(run))
+                        ),
                         protocol.removable(run),
                         run["state"] == "awaiting_plan",
                         expected[1],
