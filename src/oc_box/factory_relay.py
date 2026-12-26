@@ -2466,6 +2466,8 @@ class McpRelay(_Server):
         except Refusal:
             return self._fail(handler, 400, "header")
         number = int(found[1])
+        if handler.command == "POST":
+            headers["content-type"] = "application/json"  # strict servers need it
         headers.update(self._added[number])  # what the user set wins
         headers["accept-encoding"] = "identity"  # keys are looked for in replies
         with contextlib.ExitStack() as held:

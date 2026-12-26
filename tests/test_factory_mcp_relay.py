@@ -149,6 +149,7 @@ class RequestTests(RelayFixture):
             "X-Forwarded-Host": "attacker.example",
             "Proxy-Authorization": "Basic x",
             "Accept-Encoding": "gzip",
+            "Content-Type": "text/xml",
         }
         status, _, _ = self.ask(relay, body=b'{"a":1}', headers=protocol | hostile)
         self.assertEqual(status, 200)
@@ -163,6 +164,7 @@ class RequestTests(RelayFixture):
                 "host": f"127.0.0.1:{self.upstream.server_port}",
                 "accept-encoding": "identity",
                 "content-length": "7",
+                "content-type": "application/json",
             },
         )
 
