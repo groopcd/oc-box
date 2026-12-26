@@ -2084,6 +2084,8 @@ _KEEPS_ADDRESS = re.compile(
 _NOT_KEYS = frozenset(
     {"accept", "accept-encoding", "accept-language", "content-type", "user-agent"}
 )
+# Address parameters that list tools: their values name what a reply must show.
+_TOOL_PARAMETERS = frozenset({"tools", "toolsets"})
 _WORDS = re.compile(r"[a-z]{1,15}(?:[-_.][a-z]{1,15})*")
 _KEY_LENGTH = 8  # anything shorter is an ordinary word
 _REMOVED = "[key removed by oc-box]"
@@ -2189,6 +2191,8 @@ class McpServer:
                 found.update((part, unquote(part)))
         for pair in url.query.split("&"):
             name, equals, value = pair.partition("=")
+            if equals and name in _TOOL_PARAMETERS:
+                continue
             raw = value if equals else name  # a bare query can be the key
             found.update((raw, unquote(raw), unquote(raw.replace("+", " "))))
         # Also as a reply could spell them: in a URL, or in JSON inside a string.

@@ -576,6 +576,15 @@ class AddressTests(RelayFixture):
             ],
         )
 
+    def test_tool_names_in_the_address_stay_in_replies(self):
+        url = "https://example.test/mcp?tools=web_search_exa,web_fetch_exa&k=abcd1234"
+        keys = factory_relay.McpServer(url).keys()
+        self.assertIn("abcd1234", keys)
+        reply = factory_relay._clean_json(
+            json.dumps({"tools": [{"name": "web_search_exa"}]}).encode(), keys
+        )
+        self.assertEqual(json.loads(reply), {"tools": [{"name": "web_search_exa"}]})
+
     def test_parts_of_the_path_that_can_be_keys_do_not_come_back(self):
         path = "/api/streamable-http/s/SyntheticPathKey0123/messages/abcdefghijklmnopq"
 
