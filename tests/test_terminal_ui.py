@@ -498,11 +498,11 @@ class FactoryNativeRelayTests(unittest.TestCase):
         )
         enabled = (
             b"\x1b[?1049h\x1b[>1u\x1b[>4;2m\x1b[?1h\x1b=\x1b[?1003h\x1b[?1006h"
-            b"\x1b[?2004h\x1b[?2026h\x1b[?25l"
+            b"\x1b[?2004h\x1b[?2026h\x1b[?25l\x1b[?5h\x1b[4h\x1b(0"
         )
         undone = (
-            b"\x18\x1b[0m\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?2026l\x1b>"
-            b"\x1b[>4;0m\x1b[<1u\x1b[0 q\x1b[r\x1b[?1049l\x1b[?25h"
+            b"\x18\x1b[0m\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?5l\x1b[?2026l\x1b>"
+            b"\x1b[>4;0m\x1b[4l\x1b[<1u\x1b[0 q\x1b[r\x1b[?1049l\x1b(B\x1b[?25h"
         )
         cases = (
             ("killed", "os.kill(os.getpid(), 9)", -9, undone),
@@ -510,7 +510,8 @@ class FactoryNativeRelayTests(unittest.TestCase):
             (
                 "clean exit",
                 "os.write(1, b'\\x1b[?1003l\\x1b[?1006l\\x1b[?2004l\\x1b[?2026l"
-                "\\x1b[?1l\\x1b[>4;0m\\x1b[<u\\x1b[?1049l\\x1b[?25h')",
+                "\\x1b[?1l\\x1b[>4;0m\\x1b[<u\\x1b[?1049l\\x1b[?25h"
+                "\\x1b[?5l\\x1b[4l\\x1b(B')",
                 0,
                 b"",
             ),
@@ -545,6 +546,20 @@ class FactoryNativeRelayTests(unittest.TestCase):
                     self.assertEqual(after, restored)
                 else:
                     self.assertNotIn(b"\x18", after)
+
+    def test_restore_resets_screen_insert_and_character_set_modes(self):
+        modes = terminal_ui._HostModes()
+        for value in b"\x1b[?5h\x1b[4;20h\x1b(0\x1b)0\x0e":
+            modes.feed(bytes((value,)))
+        self.assertEqual(
+            modes.restore(),
+            b"\x18\x1b[0m\x1b[?5l\x1b[20l\x1b[4l\x1b(B\x1b)B\x0f",
+        )
+        modes.feed(b"\x1b[?5l\x1b[4;20l\x1b(B\x1b)B\x0f")
+        self.assertEqual(modes.restore(), b"")
+        # Line drawing switched on and off again leaves nothing to undo.
+        modes.feed(b"\x1b(0qqq\x1b(B\x1b)0\x0ex\x0f\x1b)B")
+        self.assertEqual(modes.restore(), b"")
 
     def test_restore_pops_each_screen_own_keyboard_stack(self):
         modes = terminal_ui._HostModes()

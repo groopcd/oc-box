@@ -112,7 +112,9 @@ _REPORTING_MODES = frozenset(
     (9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048, 9001)
 )
 _CSI = re.compile(rb"\x1b\[([<=>?]?)([0-9;:]*)[ -/]*([@-~])")
-_CSI_TAIL = re.compile(rb"\x1b(?:\[[<=>?]?[0-9;:]*[ -/]*)?\Z")
+_CSI_TAIL = re.compile(rb"\x1b(?:\[[<=>?]?[0-9;:]*[ -/]*|[()][^\x18\x1a\x1b0-~]*)?\Z")
+# A G0 or G1 character set designation, or a shift between the two.
+_CHARSET = re.compile(rb"\x1b([()])[^\x18\x1a\x1b0-~]*([0-~])|[\x0e\x0f]")
 
 
 class _HostModes:
@@ -122,10 +124,12 @@ class _HostModes:
         self._tail = b""
         self._reporting = {}
         self._hidden_cursor = self._no_wrap = self._kitty_keys = False
-        self._newline = False
+        self._newline = self._insert = self._shifted = False
         self._modify_keys = b""
         self._alternate = None
-        self._other = set()  # application cursor keys and synchronized update
+        # Application cursor keys, reverse video and synchronized update.
+        self._other = set()
+        self._charsets = set()  # G0 and G1 when left other than ASCII
         # Each screen has its own kitty keyboard stack: main, then alternate.
         self._kitty_depth = [0, 0]
         self._kitty_flags = [False, False]
@@ -138,6 +142,14 @@ class _HostModes:
             # Guest output: tracking may miss a mode, never stop forwarding.
             with contextlib.suppress(Exception):
                 self._apply(*match.groups())
+        for match in _CHARSET.finditer(data):
+            slot, charset = match.groups()
+            if slot is None:
+                self._shifted = match[0] == b"\x0e"
+            elif charset == b"B":
+                self._charsets.discard(slot)
+            else:
+                self._charsets.add(slot)
         tail = _CSI_TAIL.search(data, end)
         self._tail = tail.group() if tail and len(tail.group()) <= 64 else b""
 
@@ -154,15 +166,19 @@ class _HostModes:
                     if not enabled:
                         self._kitty_depth[1], self._kitty_flags[1] = 0, False
                     self._alternate = mode if enabled else None
-                elif mode in (1, 2026):
+                elif mode in (1, 5, 2026):
                     (self._other.add if enabled else self._other.discard)(mode)
                 elif mode in _REPORTING_MODES:
                     # Mouse modes replace each other, so keep the latest last.
                     self._reporting.pop(mode, None)
                     if enabled:
                         self._reporting[mode] = None
-        elif not prefix and final in (b"h", b"l") and b"20" in parameters.split(b";"):
-            self._newline = final == b"h"
+        elif not prefix and final in (b"h", b"l"):
+            numbers = parameters.split(b";")
+            if b"20" in numbers:
+                self._newline = final == b"h"
+            if b"4" in numbers:
+                self._insert = final == b"h"
         elif prefix in (b">", b"=", b"<") and final == b"u":
             screen = self._alternate is not None
             if prefix == b"<":
@@ -220,11 +236,17 @@ class _HostModes:
             output += b"\x1b[?7h"
         if self._newline:
             output += b"\x1b[20l"
+        if self._insert:
+            output += b"\x1b[4l"
         if alternate is not None:
             # Cursor shape and scroll region, then the screen and its keyboard.
             output += self._keyboard_off(1) + b"\x1b[0 q\x1b[r"
             output += f"\x1b[?{alternate}l".encode()
         output += self._keyboard_off(0)
+        # After the screen switch, which brings back a saved cursor's sets.
+        output += b"".join(b"\x1b" + slot + b"B" for slot in sorted(self._charsets))
+        if self._shifted:
+            output += b"\x0f"
         if self._hidden_cursor:
             output += b"\x1b[?25h"
         # CAN ends a sequence cut off by the app's death.
