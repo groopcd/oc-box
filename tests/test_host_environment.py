@@ -151,8 +151,9 @@ class WslWindowsFolderTests(Fixture):
         _, bridge, _, _ = self.run_wsl(("/usr/bin", self.system))
         self.assertEqual(bridge, [])
         (self.system / "xdg-open").unlink()
-        # Even at the top of a drive, a project is not Windows' own folder.
-        (self.drive / "Windows" / ".oc-box-id").touch()
+        # Even at the top of a drive, a project is not Windows' own folder. A
+        # registered one counts without its marker, which a container can delete.
+        self.register(self.drive / "Windows")
         inside, bridge, _, _ = self.run_wsl(("/usr/bin", self.system))
         self.assertEqual((inside, bridge), (["/usr/bin"], []))
 
