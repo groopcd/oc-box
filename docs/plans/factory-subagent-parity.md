@@ -2,9 +2,46 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 26 December 2026: **approved, being built**. A failed check still blocks
-apply: applying changes whose check also failed before them was proposed and
-declined.
+Status, 26 December 2026: **approved, mostly built, paused; not publishable
+yet**. A failed check still blocks apply: applying changes whose check also
+failed before them was proposed and declined.
+
+## Where it stands
+
+Built on `feat/factory-subagent-parity`, tested at `a6d9acbe`: the setup
+snapshot, subagent rules and subagents, `ask` confirming shell commands and
+configuration edits, the open network with host and local addresses refused, keys
+kept outside or given only to listed local servers, kept work after failed
+checks, checks tried before building, package and service requests with the
+planner as supervisor, and removal of the old workflows.
+
+Checked at `a6d9acbe`: openSUSE Tumbleweed and Fedora virtual machines with real
+rootless Podman and a fake model (no SELinux denial from Factory), including
+`ask`, host addresses, requests and an upgrade from the development branch. Real
+model runs used an earlier commit, `fc83ffc9`.
+
+Unfinished, not on the feature branch:
+
+- `wip/parity-2g`: the approval screen's list of MCP servers is committed. The
+  documentation corrections, and requiring listing for local servers defined by
+  a project's own configuration, are a work-in-progress commit, not tested.
+- `wip/parity-sec2`: an independent check found fixes only partly closed.
+  Commits there start the agent's server from committed content after installing,
+  keep the virtual environment off the server's `PATH`, share only skill folders
+  and allow only listed plugin options. The last commit is work in progress, not
+  tested.
+
+**Blocks publishing:** until `wip/parity-sec2` lands, a dependency installation
+can leave plugins or configuration in an agent's checkout that run at startup
+with the listed servers' keys. The documentation also still describes
+restrictions that no longer exist.
+
+To close phase 2: finish and combine both branches, run the full suite and the
+smokes, repeat the virtual machine check on the final commit, then report.
+
+The full suite has three failures that the development branch also has: the
+thread count in `test_podman_uninstall_guest` and two release pruning tests in
+`test_installation_prune`.
 
 ## Goal
 
