@@ -17,6 +17,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import os
 import re
+import select
 import signal
 from subprocess import TimeoutExpired
 from threading import Event
@@ -390,6 +391,19 @@ class ManagerTerminal:
             and self._io(self._pty.send, content) is True
             and self._status.state == "local-client"
         )
+
+    def output_fileno(self):
+        """A descriptor to wait on; reading still goes through read()."""
+        fd = self._pty.fd
+        return fd if type(fd) is int and self._status.state == "local-client" else None
+
+    def output_ready(self):
+        fd = self.output_fileno()
+        if fd is None:
+            return False
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        return bool(poller.poll(0))
 
     def resize(self, columns, rows):
         """Resize the local client; the return value is not a native ack."""

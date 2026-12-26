@@ -212,6 +212,32 @@ class ViewportTests(WorkerFixture):
         self.assertIsNone(projection._emulator.send)
         self.pty.send.assert_not_called()
 
+    def test_one_poll_drains_all_waiting_output_before_projecting(self):
+        projection = self.new_view()
+        self.open()
+        self.assertIsNotNone(projection.poll())
+        self.pty.read.reset_mock()
+        self.pty.read.side_effect = [b"ab", b"cd", b"ef"]
+        fed = projection._emulator.feed_hook = Mock()
+        with patch.object(
+            terminal.ManagerTerminal, "output_ready", side_effect=[True, True, False]
+        ):
+            self.assertIsNotNone(projection.poll())
+        self.assertEqual(self.pty.read.call_count, 3)
+        self.assertEqual(
+            [call.args[0] for call in fed.call_args_list], ["ab", "cd", "ef"]
+        )
+
+    def test_drain_keeps_output_for_a_later_viewport(self):
+        projection = self.new_view()
+        self.open()
+        self.assertIsNotNone(projection.poll())
+        self.pty.read.side_effect = [b"ab", b""]
+        projection.drain()
+        self.assertTrue(projection.unpublished)
+        self.assertIsNotNone(projection.poll())
+        self.assertFalse(projection.unpublished)
+
     def test_only_stubs_following_a_wide_lead_are_projected(self):
         projection = self.new_view()
         self.open()

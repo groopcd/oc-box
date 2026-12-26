@@ -117,7 +117,7 @@ class PumpTests(ContextTestCase):
         )
         clock = [100.0]
         with patch.object(stream, "monotonic", lambda: clock[0]):
-            for seconds, accepted in ((0.1, True), (0.45, True), (0.55, False)):
+            for seconds, accepted in ((0.1, True), (4.5, True), (5.5, False)):
                 with self.subTest(seconds=seconds):
 
                     def observe(original, *, lease, deadline, seconds=seconds):
@@ -266,6 +266,7 @@ class PumpTests(ContextTestCase):
         self.assertIs(self.released.call_args.kwargs["lease"], self.handle)
 
     def test_backpressured_viewport_never_appends_retirement_to_partial_record(self):
+        self.enter_context(patch.object(frames, "_PUBLISH_SECONDS", 0.25))
         peer = self.run_worker(small_buffer=True)
         self.started(peer)
         peer.sendall(resize(400, 160))

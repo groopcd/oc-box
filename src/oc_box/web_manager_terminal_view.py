@@ -17,6 +17,7 @@ links, a source of inputs, or instructions. Do not persist or log it.
 
 from dataclasses import dataclass
 import json
+from time import monotonic
 from unicodedata import category, combining, east_asian_width
 
 if __package__:
@@ -28,6 +29,7 @@ else:
 
 
 MAX_CELL_CODEPOINTS = tui_terminal.MAX_CELL_CODEPOINTS
+_DRAIN_SECONDS = 0.008  # Longest pass over waiting output before looking again.
 # UTF-8 replacement, one prior partial UTF-8 character, and one released CSI.
 _MAX_FILTERED_BYTES = 3 * (MAX_READ + 3) + 128
 # Ceiling for the fixed schema in compact JSON, ensure_ascii=False, encoded
@@ -615,22 +617,41 @@ class ManagerTerminalView:
             tuple(cells),
         )
 
-    def _poll(self):
-        if not self._active():
-            return None
-        filtered = self._worker.read(MAX_READ)
-        if not self._active():
-            return None
-        if type(filtered) is not str or len(filtered) > _MAX_FILTERED_BYTES:
-            raise ValueError
-        if filtered:
-            data = filtered.encode("utf-8")
-            if len(data) > _MAX_FILTERED_BYTES:
+    @property
+    def unpublished(self):
+        return self._dirty
+
+    def _drain(self):
+        end = monotonic() + _DRAIN_SECONDS
+        while self._active():
+            filtered = self._worker.read(MAX_READ)
+            if not self._active():
+                break
+            if type(filtered) is not str or len(filtered) > _MAX_FILTERED_BYTES:
                 raise ValueError
-            # TerminalEmulator applies the same bounded ControlFilter again;
-            # raw VT does not cross the projection.
-            self._emulator.feed(data)
-        elif not self._dirty:
+            if filtered:
+                data = filtered.encode("utf-8")
+                if len(data) > _MAX_FILTERED_BYTES:
+                    raise ValueError
+                # TerminalEmulator applies the same bounded ControlFilter again;
+                # raw VT does not cross the projection.
+                self._emulator.feed(data)
+                self._dirty = True
+            if not self._worker.output_ready() or monotonic() >= end:
+                return True
+        return False
+
+    def drain(self) -> None:
+        """Keep the screen current without projecting it."""
+        try:
+            self._drain()
+            return
+        except Exception:
+            pass
+        self._unavailable()
+
+    def _poll(self):
+        if not self._drain() or not self._dirty:
             return None
         frame = self._snapshot()
         self._dirty = False

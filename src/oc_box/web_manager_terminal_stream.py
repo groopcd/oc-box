@@ -41,11 +41,12 @@ _REASONS = frozenset(tui_backend.TERMINAL_REFUSALS) | {
     "client-launch",
     "client-contract",
 }
-_RECORD_SECONDS = 0.5
-# Time for one owner and authority check. A busy computer can need well over
-# 50 ms; a check that still misses this closes the terminal.
-_CHECK_SECONDS = 0.5
-_POLL_SECONDS = 0.025
+# Bounds on one stalled step: a record, or one owner and authority check. A
+# loaded computer can take seconds; a step that misses these closes the terminal.
+_RECORD_SECONDS = 5.0
+_CHECK_SECONDS = 5.0
+_POLL_SECONDS = 0.025  # Idle interval between authority checks.
+_FRAME_SECONDS = 1 / 30  # Pace of viewports under sustained output.
 _GONE = select.POLLERR | select.POLLHUP | select.POLLNVAL | select.POLLRDHUP
 _ACTIVE = local()
 
@@ -205,7 +206,8 @@ class _Pump:
         self.issued = self.attach(workspace, session, existing_only=True)
         return self.issued
 
-    def _flags(self, event, milliseconds):
+    def _flags(self, event, milliseconds, also=None):
+        """Socket events; output on ``also`` only ends the wait early."""
         if not self.admission.workers.current(self.use):
             raise TerminalStreamError()
         buffered = (
@@ -216,6 +218,8 @@ class _Pump:
         poller = select.poll()
         fd = self.stream.fileno()
         poller.register(fd, event | _GONE)
+        if also is not None:
+            poller.register(also, select.POLLIN)
         result = dict(poller.poll(0 if buffered else milliseconds)).get(fd, 0)
         if result & _GONE or not self.admission.workers.current(self.use):
             raise TerminalStreamError()
@@ -339,16 +343,26 @@ class _Pump:
         self._write(
             _parts(Record.LOCAL_CLIENT), end, lambda: self.authorized(end, self.issued)
         )
+        published, urgent = 0.0, True
         while True:
-            attempt.poll()
+            # Output is drained on every pass. Viewports are paced, except that
+            # the first one after a command, such as its echo, goes out at once.
+            due = urgent or monotonic() - published >= _FRAME_SECONDS
+            if attempt.poll(publish=due):
+                published, urgent = monotonic(), False
             if attempt.status.state != "local-client":
                 return 0
             if not self.authorized(self.end, self.issued):
                 raise TerminalStreamError()
-            wait = math.ceil(max(0, min(_POLL_SECONDS, self.end - monotonic())) * 1000)
-            if not self._flags(select.POLLIN, wait) & select.POLLIN:
+            left = min(_POLL_SECONDS, self.end - monotonic())
+            if attempt.unpublished:
+                left = min(left, published + _FRAME_SECONDS - monotonic())
+            wait = math.ceil(max(0, left) * 1000)
+            ready = self._flags(select.POLLIN, wait, attempt.output_fileno())
+            if not ready & select.POLLIN:
                 continue
             result = dispatch.dispatch(self.command(), binding=binding)
+            urgent = True
             if type(result) is commands.DetachReceipt:
                 return result.command
             if result is not True:

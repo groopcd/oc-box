@@ -18,7 +18,7 @@ else:
 
 _COLUMNS, _ROWS = 80, 24
 _MAX_COUNTER = (1 << 53) - 1  # Exact JavaScript integers.
-_PUBLISH_SECONDS = 0.25
+_PUBLISH_SECONDS = 5.0  # A loaded computer can stall a delivery for seconds.
 
 
 class TerminalFramesError(ValueError):
@@ -322,14 +322,30 @@ class ManagerTerminalFrames:
             return self._fail("terminal-delivery-unverified")
         return True
 
-    def poll(self):
-        """Publish at most one fresh viewport; False is not a delivery receipt."""
+    @property
+    def unpublished(self):
+        """Whether drained output still waits for its viewport."""
+        return self._view is not None and self._view.unpublished
+
+    def output_fileno(self):
+        """Where new output will appear, for the supervisor to wait on."""
+        return None if self._view is None else self._worker.output_fileno()
+
+    def poll(self, *, publish=True):
+        """Drain output and publish at most one fresh viewport.
+
+        ``publish=False`` only keeps the screen current, except before the first
+        viewport of a revision. False is not a delivery receipt.
+        """
         with self._operation():
             if not self._active():
                 return False
             if self._sequence == _MAX_COUNTER:
                 return self._fail("terminal-counter-exhausted")
             try:
+                if not publish and self._has_frame:
+                    self._view.drain()
+                    return False
                 snapshot = self._view.poll()
                 if snapshot is None:
                     if self._active() and not self._has_frame:
