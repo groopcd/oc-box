@@ -451,8 +451,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     workspace stop was asked for.
   - The private copy holds only what is reachable from the pinned commit. Do not
     use a local clone: it copies staged and stashed content.
-  - The only ways out are coordinator sockets (model relay, note tool, approved
-    hosts).
+  - The only ways out are coordinator sockets (model relay, note tool, and
+    either approved hosts or an open agent's proxy and resolver). Never share the
+    container's network. Inside, the forwarder serves them on loopback, port 53
+    included, and an open launch mounts its own `resolv.conf` in its own mount
+    namespace; if any of it cannot be set up, nothing runs.
   - Never run host Git or any unsandboxed process in an agent's folder, and
     never read a file there by path. Results leave as a bundle from the
     sandbox's standard output, checked in a second throwaway sandbox.
@@ -512,10 +515,24 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     402 budget used up, 400 refused request). Unknown cost
     counts as the reservation. Never leave a relay without a budget, and report
     a spent budget from the relay's own codes, not from OpenCode's error type.
-  - Agents' other network access is HTTPS `CONNECT` on port 443 to approved host
-    names that resolve to public addresses, enforced outside the sandbox.
-    Package registries are reachable only during preparation, before the agent
-    first starts.
+  - Restricted network access (`EgressProxy`: dependency preparation, and
+    asking per website) is HTTPS `CONNECT` on port 443 to approved host names,
+    with the TLS server name checked. Preparation's registry route is closed
+    before the agent first starts.
+  - Open network access (`OpenProxy`) is for the planner, builders and the
+    resolver only, never reviewers, preparation or checks: `CONNECT` to any
+    port, and plain HTTP with one request per connection.
+    - Look a name up once per connection, dial only a judged address and judge
+      `getpeername()` again. Never dial a name.
+    - Public means `public_address`: global unicast, a NAT64 address judged by
+      its inner one, and not assigned to this machine. Anything else opens only
+      for an exact enabled host and port (`Services`).
+    - Keep only outcomes, never hosts, URLs or headers; bound connections, head
+      sizes and silence.
+  - `DnsResolver` reads only the question and asks the system resolver for A and
+    AAAA of the fully qualified name. Never pass an agent's bytes to a name
+    server. A name with no public address does not exist inside. Names are still
+    a way to send data out, which open agents have anyway.
 - **Factory orchestrator (`factory_orch.py`, `factory_orch_protocol.py`,
   `factory_orch_stages.py`, `factory_engine*.py`, `factory_note.py`):** The host
   coordinator makes every decision; the engine in the workspace container only
@@ -547,9 +564,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A run's time counts while its turn goes on and no question holds it.
   - Session rules deny each Code Mode tool family by name: those tools run even
     with `execute` denied. Reviewers run with project configuration disabled.
-  - A note's sender is the socket it arrived on. Only builders (and the
-    resolver) get a network gate; approval is enforced there, outside the agent.
-    Reviewers and the planner get no notes and no network.
+  - A note's sender is the socket it arrived on. Reviewers and the planner get
+    no notes, and reviewers no network. The planner, builders and the resolver
+    get open network access; with `ask_websites`, builders and the resolver
+    instead get a gate that asks about each website, enforced outside the agent,
+    and the planner none.
   - Checks run offline, and model-written code is checked out only after the
     registry route is closed. A failed check, or a missing or invalid review,
     blocks apply.

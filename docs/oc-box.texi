@@ -786,7 +786,7 @@ Permissions decide what builders, and the agent that resolves conflicts, ask you
 @item
 @code{ask} (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do.
 @item
-@code{auto}: commands and tools run without asking. Other websites still ask.
+@code{auto}: commands and tools run without asking.
 @end itemize
 
 In both modes agents cannot put free-form questions to you, start subagents, or use web search, web fetch, Code Mode, automation, browser or image tools.
@@ -799,22 +799,20 @@ In Studio, the dashboard and the @code{/factory} screens you allow, approve and 
 
 These prompts are not a security boundary: an agent with a shell could change its own permission rules. The sandbox is the boundary, and neither @code{auto} nor @code{start} widens it. Plan approvals and answers given in the @code{/factory} screens can also be forged by other programs in the workspace; see @code{factory — the /factory screens}.
 
-@section factory — websites and notes
+@section factory — network and notes
 
-Agents have no network except their model. When a builder or the conflict resolver tries to reach another HTTPS host, you are asked, in both permission modes:
+The planner, builders and the conflict resolver can reach every public website and server, on any port, over HTTPS or plain HTTP, without asking you, in both permission modes. Reviewers and checks have no network.
 
 @itemize @bullet
 @item
-@code{once} lets that agent reach the host until it finishes.
+Each agent keeps a private network of its own. Name lookups work inside it, and traffic leaves through a proxy set in the @code{HTTP_PROXY} and @code{HTTPS_PROXY} variables. SSH, other raw TCP or UDP clients and programs that ignore these variables have no network.
 @item
-@code{run} lets every builder of the run reach it.
+Local and private addresses are refused: the workspace container, your computer (also as @code{host.containers.internal}) and your local network. So a model server or database that runs there is not reachable. Only an exact host and port that was enabled for the run would open, and no command or screen enables one yet.
 @item
-@code{deny} refuses it for that agent.
+An agent that reads a hostile web page, package or tool result can send anything it can read to any public server, including your committed files and their history. Use Factory only on projects for which you accept that.
 @end itemize
 
-The connection waits up to two minutes for your answer and then fails. The question stays, and allowing it later tells the agent to try again. Only port 443 on public addresses is reachable, through the @code{HTTPS_PROXY} variable set for the agent. Plain HTTP, SSH and programs that ignore the proxy have no network. An agent may ask about at most 20 different hosts. A site you allow can receive anything the agent can read, including your code.
-
-Package registries are not open to working agents either, unless you allow them like any other host. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: @code{uv.lock} uses @code{uv sync --frozen --all-extras}, so checks can import optional extras, and @code{uv sync --frozen} if that fails (for example when extras conflict). Otherwise @code{requirements.txt} is installed into a virtual environment. @code{package-lock.json} uses @code{npm ci --ignore-scripts}. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
+Agents can install Python and npm packages for themselves, which do not reach the check copy. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: @code{uv.lock} uses @code{uv sync --frozen --all-extras}, so checks can import optional extras, and @code{uv sync --frozen} if that fails (for example when extras conflict). Otherwise @code{requirements.txt} is installed into a virtual environment. @code{package-lock.json} uses @code{npm ci --ignore-scripts}. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
 
 Builders can send short notes through the coordinator: a finding, a changed interface, a blocker or a question, to one task, all builders or the coordinator. An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A received note is labelled as information from another agent, not from you. The planner and reviewers get none. @code{message RUN_ID AGENT_ID} sends a builder your own message. @code{show} lists notes and whether they were delivered.
 
@@ -971,7 +969,7 @@ Not protected:
 
 @itemize @bullet
 @item
-Anything an agent can read, including your committed history, can reach its model provider and any site you allow.
+Anything an agent can read, including your committed history, can reach its model provider. A planner or builder can also send it to any public server.
 @item
 The sandbox relies on the host kernel. It is not a virtual machine.
 @item

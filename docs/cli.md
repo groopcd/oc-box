@@ -2162,7 +2162,7 @@ while they work. The planner and reviewers can only read and never ask.
 
 * `ask` (default): reading, searching and editing files in the agent's own copy
   need no approval. Shell commands and other tools do.
-* `auto`: commands and tools run without asking. Other websites still ask.
+* `auto`: commands and tools run without asking.
 
 In both modes agents cannot put free-form questions to you, start subagents, or
 use web search, web fetch, Code Mode, automation, browser or image tools.
@@ -2192,25 +2192,27 @@ own permission rules. The sandbox is the boundary, and neither `auto` nor
 also be forged by other programs in the workspace; see
 `factory — the /factory screens`.
 
-### factory — websites and notes
+### factory — network and notes
 
-Agents have no network except their model. When a builder or the conflict
-resolver tries to reach another HTTPS host, you are asked, in both permission
-modes:
+The planner, builders and the conflict resolver can reach every public website
+and server, on any port, over HTTPS or plain HTTP, without asking you, in both
+permission modes. Reviewers and checks have no network.
 
-* `once` lets that agent reach the host until it finishes.
-* `run` lets every builder of the run reach it.
-* `deny` refuses it for that agent.
+* Each agent keeps a private network of its own. Name lookups work inside it,
+  and traffic leaves through a proxy set in the `HTTP_PROXY` and `HTTPS_PROXY`
+  variables. SSH, other raw TCP or UDP clients and programs that ignore these
+  variables have no network.
+* Local and private addresses are refused: the workspace container, your
+  computer (also as `host.containers.internal`) and your local network. So a
+  model server or database that runs there is not reachable. Only an exact host
+  and port that was enabled for the run would open, and no command or screen
+  enables one yet.
+* An agent that reads a hostile web page, package or tool result can send
+  anything it can read to any public server, including your committed files and
+  their history. Use Factory only on projects for which you accept that.
 
-The connection waits up to two minutes for your answer and then fails. The
-question stays, and allowing it later tells the agent to try again. Only port 443
-on public addresses is reachable, through the `HTTPS_PROXY` variable set for the
-agent. Plain HTTP, SSH and programs that ignore the proxy have no network. An
-agent may ask about at most 20 different hosts. A site you allow can receive
-anything the agent can read, including your code.
-
-Package registries are not open to working agents either, unless you allow them
-like any other host. Dependencies are installed before a builder or a check copy
+Agents can install Python and npm packages for themselves, which do not reach
+the check copy. Dependencies are installed before a builder or a check copy
 starts working, from the public Python and npm registries, by fixed rules for
 files in the project's top folder: `uv.lock` uses
 `uv sync --frozen --all-extras`, so checks can import optional extras, and
@@ -2513,7 +2515,7 @@ Inside an agent's sandbox:
 Not protected:
 
 * Anything an agent can read, including your committed history, can reach its
-  model provider and any site you allow.
+  model provider. A planner or builder can also send it to any public server.
 * The sandbox relies on the host kernel. It is not a virtual machine.
 * Agents can read the command lines of other processes in the workspace. Do not
   put passwords or tokens in command arguments while agents run.

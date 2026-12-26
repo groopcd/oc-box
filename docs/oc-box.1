@@ -737,7 +737,7 @@ Permissions decide what builders, and the agent that resolves conflicts, ask you
 .IP "\(bu" 2
 \fBask\fR (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do.
 .IP "\(bu" 2
-\fBauto\fR: commands and tools run without asking. Other websites still ask.
+\fBauto\fR: commands and tools run without asking.
 .PP
 In both modes agents cannot put free\-form questions to you, start subagents, or use web search, web fetch, Code Mode, automation, browser or image tools.
 .PP
@@ -748,19 +748,17 @@ Nothing is allowed that cannot be shown to you in full. A request with more than
 In Studio, the dashboard and the \fB/\:factory\fR screens you allow, approve and apply what has been shown to you. Allowing and approving a plan need the whole request or plan to have been on screen. Applying needs the flagged files and reviewers' objections on screen, and in the dashboard the whole results window. Buttons in Studio and the dashboard also stay inactive for 0.8 seconds after they appear or change, so a repeated key or a double click cannot act on unread text.
 .PP
 These prompts are not a security boundary: an agent with a shell could change its own permission rules. The sandbox is the boundary, and neither \fBauto\fR nor \fBstart\fR widens it. Plan approvals and answers given in the \fB/\:factory\fR screens can also be forged by other programs in the workspace; see \fBfactory — the /\:factory screens\fR\&.
-.SS factory — websites and notes
+.SS factory — network and notes
 .PP
-Agents have no network except their model. When a builder or the conflict resolver tries to reach another HTTPS host, you are asked, in both permission modes:
+The planner, builders and the conflict resolver can reach every public website and server, on any port, over HTTPS or plain HTTP, without asking you, in both permission modes. Reviewers and checks have no network.
 .IP "\(bu" 2
-\fBonce\fR lets that agent reach the host until it finishes.
+Each agent keeps a private network of its own. Name lookups work inside it, and traffic leaves through a proxy set in the \fBHTTP_PROXY\fR and \fBHTTPS_PROXY\fR variables. SSH, other raw TCP or UDP clients and programs that ignore these variables have no network.
 .IP "\(bu" 2
-\fBrun\fR lets every builder of the run reach it.
+Local and private addresses are refused: the workspace container, your computer (also as \fBhost.containers.internal\fR) and your local network. So a model server or database that runs there is not reachable. Only an exact host and port that was enabled for the run would open, and no command or screen enables one yet.
 .IP "\(bu" 2
-\fBdeny\fR refuses it for that agent.
+An agent that reads a hostile web page, package or tool result can send anything it can read to any public server, including your committed files and their history. Use Factory only on projects for which you accept that.
 .PP
-The connection waits up to two minutes for your answer and then fails. The question stays, and allowing it later tells the agent to try again. Only port 443 on public addresses is reachable, through the \fBHTTPS_PROXY\fR variable set for the agent. Plain HTTP, SSH and programs that ignore the proxy have no network. An agent may ask about at most 20 different hosts. A site you allow can receive anything the agent can read, including your code.
-.PP
-Package registries are not open to working agents either, unless you allow them like any other host. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: \fBuv.lock\fR uses \fBuv sync \-\-frozen \-\-all\-extras\fR, so checks can import optional extras, and \fBuv sync \-\-frozen\fR if that fails (for example when extras conflict). Otherwise \fBrequirements.txt\fR is installed into a virtual environment. \fBpackage\-lock.json\fR uses \fBnpm ci \-\-ignore\-scripts\fR\&. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
+Agents can install Python and npm packages for themselves, which do not reach the check copy. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: \fBuv.lock\fR uses \fBuv sync \-\-frozen \-\-all\-extras\fR, so checks can import optional extras, and \fBuv sync \-\-frozen\fR if that fails (for example when extras conflict). Otherwise \fBrequirements.txt\fR is installed into a virtual environment. \fBpackage\-lock.json\fR uses \fBnpm ci \-\-ignore\-scripts\fR\&. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
 .PP
 Builders can send short notes through the coordinator: a finding, a changed interface, a blocker or a question, to one task, all builders or the coordinator. An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A received note is labelled as information from another agent, not from you. The planner and reviewers get none. \fBmessage RUN_ID AGENT_ID\fR sends a builder your own message. \fBshow\fR lists notes and whether they were delivered.
 .SS factory — following and steering a run
@@ -894,7 +892,7 @@ CPU, memory and disk are shared with the workspace, not limited per agent.
 .PP
 Not protected:
 .IP "\(bu" 2
-Anything an agent can read, including your committed history, can reach its model provider and any site you allow.
+Anything an agent can read, including your committed history, can reach its model provider. A planner or builder can also send it to any public server.
 .IP "\(bu" 2
 The sandbox relies on the host kernel. It is not a virtual machine.
 .IP "\(bu" 2
