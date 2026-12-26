@@ -1267,6 +1267,11 @@ one-use Studio link without launching a host browser, and `--port N` selects the
 loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
 terminal) to disconnect Studio cleanly.
 
+The one-use link waits about 30 seconds for a browser to connect, or 5 minutes
+with `--ssl`, `--ssh` or `--ssh-host`. If none finishes connecting, `oc-box web`
+says so on the same terminal and ends with exit status 0; run it again for a new
+link.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on `127.0.0.1` (`manager` and
@@ -4941,12 +4946,25 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
   associated application. Markdown is not sanitized like HTML; a Markdown
   viewer can render active content or fetch resources. Use a plain-text
   editor for untrusted drafts.
+- Source, data and configuration files that Studio shows as text, such as
+  `.py`, `.json`, `.yaml`, `Makefile` or `README`: open the same way as a `.txt`
+  copy, which is not run. From the terminal they open only inside the project
+  folder, because such files elsewhere often hold sign-ins.
+- A text file that starts with `#!`, as most shell scripts do, or with a byte
+  order mark is refused, from Studio too. Where the desktop judges a file's type
+  by its content, as on WSL 2, a copy that looks like a script or data format is
+  also refused (`mime-type-rejected`).
 - HTML: opens a safe static copy of the article structure and text in the
   browser. Scripts, styles, links and remote resources do not carry over.
   This is not a test of the original page's appearance or behavior.
 
 Other formats, special files, filesystem links, unsafe paths, changing files
-and unexpected mounts are refused. Workspaces created with `--podman-arg`
+and unexpected mounts are refused. So are names that usually hold secrets, from
+the terminal and Studio alike: anything under `.ssh`, `.gnupg`, `.aws` or
+`.kube`, files such as `.env`, `auth.json` or `credentials.json`, and keys or
+certificates such as `id_ed25519` or `*.pem`. This guards against a link to a
+secret; it is not a boundary against a program that already runs in the
+container. Workspaces created with `--podman-arg`
 follow [`--host-file-open-podman-args`](#--host-file-open-podman-args). Use direct Konsole, Yakuake, or Windows Terminal on WSL 2 with mouse
 reporting enabled.
 Kitty is not supported by this experiment: its optional terminal remote control

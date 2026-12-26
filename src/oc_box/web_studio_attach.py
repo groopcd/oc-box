@@ -3367,6 +3367,14 @@ def run_live_studio(
                     else:
                         sleep(_SLICE)
                 else:
+                    # Losing the owner or listeners ends this wait too.
+                    if monotonic() >= state._expires:
+                        terminal.write(
+                            "\noc-box: Studio closed because no browser finished connecting "
+                            "before the one-use link expired.\n"
+                            "Run the command again for a new link, and open it right away.\n",
+                            deadline=monotonic() + 5,
+                        )
                     return 0
 
                 # Auto-approve read capabilities immediately in default live mode;

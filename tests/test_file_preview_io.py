@@ -208,6 +208,23 @@ class ReaderTests(unittest.TestCase):
                 path.write_bytes(content)
                 self.assert_reply(self.run_reader(path=path), content)
 
+    def test_secret_looking_names_are_never_read(self):
+        for name in (
+            ".ssh/notes.txt",
+            ".aws/config.txt",
+            "Credentials.json",
+            ".env.local",
+            "server.pem",
+        ):
+            with self.subTest(name=name):
+                path = self.directory / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"synthetic, never sent\n")
+                self.assert_reply(self.run_reader(path=path))
+        ordinary = self.directory / "my secrets of cooking.txt"
+        ordinary.write_bytes(b"recipe\n")
+        self.assert_reply(self.run_reader(path=ordinary), b"recipe\n")
+
     def test_bad_requests_are_silent(self):
         for frame in (
             b"",

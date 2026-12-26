@@ -793,6 +793,21 @@ test("createLiveComposerView animates Send spinner while in flight and stops on 
   assert.deepEqual(parsePreviewableFileRef("uploaded_deck.pdf"), { path: "uploaded_deck.pdf", line: null });
   assert.deepEqual(parsePreviewableFileRef("src/oc_box/app.py:12", { requirePath: true }), { path: "src/oc_box/app.py", line: 12 });
   assert.deepEqual(parsePreviewableFileRef("README.md", { requirePath: true }), { path: "README.md", line: null });
+
+  // A link target may hold spaces; a path picked out of a sentence may not.
+  assert.equal(parsePreviewableFileRef("notes/my file.txt"), null);
+  const link = { link: true };
+  for (const target of ["notes/my file.txt", "notes/my%20file.txt"]) {
+    assert.deepEqual(parsePreviewableFileRef(target, link), { path: "notes/my file.txt", line: null });
+  }
+  for (const target of ["%2e%2e/out.txt", "javascript%3Ax.txt", "%2F%2Fhost/x.txt", ".ssh/a b.txt", "a%0Ab.txt", "dir/my%2F.env"]) {
+    assert.equal(parsePreviewableFileRef(target, link), null, target);
+  }
+  const rendered = renderMarkdown(fakeDocument(), "[One](<notes/my file (1).txt>) and [Two](notes/other%20file.md \"title\")");
+  assert.deepEqual(
+    rendered.querySelectorAll(".studio-file-link").map(button => button.getAttribute("data-file-path")),
+    ["notes/my file (1).txt", "notes/other file.md"],
+  );
 });
 
 test("createLiveTranscriptView renders draft welcome state and staged revert banner", () => {

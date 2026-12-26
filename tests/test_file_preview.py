@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oc_box import file_preview, file_preview_host, oc_box as box, workspace_service
+from oc_box import (
+    file_preview,
+    file_preview_host,
+    oc_box as box,
+    web_studio_file_preview,
+    workspace_service,
+)
 
 RETIRED_SWITCH = "OC_BOX_EXPERIMENTAL_FILE_OPEN"
 
@@ -160,6 +167,18 @@ class WindowsPathTests(unittest.TestCase):
                     result = file_preview_host.without_windows_path({"PATH": path})
                     # None: left exactly as it was, never emptied.
                     self.assertEqual(result, {"PATH": expected or path})
+
+
+class TerminalTypeTests(unittest.TestCase):
+    def test_terminal_offers_the_text_types_studio_offers(self):
+        source = Path(file_preview.__file__).with_name("file_preview_tui.tsx")
+        script = source.read_text(encoding="utf-8")
+        for name, expected in (
+            ("TEXT_EXTENSIONS", web_studio_file_preview._TEXT_EXTS),
+            ("TEXT_NAMES", web_studio_file_preview._TEXT_BASENAMES),
+        ):
+            body = re.search(rf"const {name} = new Set\(\[(.*?)\]\)", script, re.S)
+            self.assertEqual(set(re.findall(r'"([^"]+)"', body[1])), set(expected))
 
 
 class PreviewAdmissionTests(unittest.TestCase):
