@@ -7,24 +7,21 @@ import os
 from pathlib import Path
 import pty
 import select
-import socket
 import subprocess
 import sys
 import termios
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from oc_box import (
     factory_client,
     factory_edit,
-    factory_mcp,
     factory_service,
     oc_box as box,
 )
 
 
 WORKSPACE = "a" * 32
-CALLER = "ses_native_caller"
 RUN = "F-" + "b" * 16
 OTHER_RUN = "F-" + "c" * 16
 VERSION = "2.6.6"
@@ -241,18 +238,6 @@ class FactoryCliTests(unittest.TestCase):
                 call.assert_called_once_with(
                     WORKSPACE, action, payload, state_root=state
                 )
-
-    def test_bridge_requires_two_full_commits_to_approve_a_start(self):
-        for revisions in (["--base", "HEAD"], ["--base", "a" * 40, "--head", "b" * 64]):
-            with (
-                self.subTest(revisions=revisions),
-                patch.dict(os.environ, {"OC_BOX_CONTAINER": "0"}),
-                patch.object(
-                    box, "find_workspace", side_effect=AssertionError("selector")
-                ),
-                self.assertRaisesRegex(box.BoxError, "full commit IDs"),
-            ):
-                box.main(["factory", "bridge", "--session", CALLER, *revisions])
 
 
 class FactoryEditCliTests(unittest.TestCase):
@@ -735,175 +720,6 @@ sys.exit(box.main(sys.argv[1:]))
                 self.assertIn(f"required: {missing}", errors.getvalue())
         self.find_workspace.assert_not_called()
         self.call.assert_not_called()
-
-
-class FactoryMcpTests(unittest.TestCase):
-    def setUp(self):
-        self.verify = Mock(return_value=True)
-        self.snapshot = Mock(return_value=view())
-        self.start = Mock(return_value={"run_id": RUN})
-        self.approved = {
-            "base": "a" * 40,
-            "head": "b" * 40,
-            "coder": "fixture/one",
-            "reviewer": "fixture/two#deep",
-        }
-
-    def protocol(self, *, session=CALLER, approve=True):
-        mcp = factory_mcp.MCP(
-            session,
-            VERSION,
-            verify_native=self.verify,
-            snapshot=self.snapshot,
-            start_review=self.start,
-            preset=self.approved if approve else None,
-        )
-        mcp.reply(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "clientInfo": {"name": "opencode", "version": VERSION},
-                    "protocolVersion": "2025-03-26",
-                },
-            }
-        )
-        mcp.reply({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        mcp.reply({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        mcp.activate()
-        return mcp
-
-    @staticmethod
-    def call(mcp, tool, args, *, caller=CALLER):
-        result = mcp.reply(
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": tool,
-                    "arguments": args,
-                    "_meta": {"ai.opencode/sessionID": caller},
-                },
-            }
-        )["result"]
-        text = result["content"][0]["text"]
-        return text if result.get("isError") else json.loads(text)
-
-    def test_only_the_admitted_session_can_start_one_fixed_review_or_read_its_status(
-        self,
-    ):
-        mcp = self.protocol()
-        start = {"preset": "diff-review"}
-        for caller, arguments in (
-            (None, start),
-            ("ses_other", start),
-            (CALLER, {**start, "workspace": WORKSPACE}),
-            (CALLER, {**start, "_meta": {"ai.opencode/sessionID": CALLER}}),
-        ):
-            self.assertIsInstance(
-                self.call(mcp, "start_preset", arguments, caller=caller), str
-            )
-        self.start.assert_not_called()
-        self.verify.assert_not_called()
-        self.assertEqual(self.call(mcp, "start_preset", start), {"run_id": RUN})
-        self.start.assert_called_once_with(self.approved)
-        self.snapshot.return_value = view(
-            {"id": RUN, "state": "complete", "steps": [], "private": "hidden"},
-            {"id": OTHER_RUN, "state": "running", "steps": []},
-        )
-        self.assertIsInstance(self.call(mcp, "run_status", {"run_id": OTHER_RUN}), str)
-        self.assertIsInstance(
-            self.call(mcp, "run_status", {"run_id": RUN}, caller="ses_other"), str
-        )
-        self.assertEqual(
-            self.call(mcp, "run_status", {"run_id": RUN}),
-            {"run_id": RUN, "state": "complete"},
-        )
-        self.assertIsInstance(self.call(mcp, "start_preset", start), str)
-        self.assertEqual(self.verify.call_count, 2)
-
-    def test_factory_owned_or_unverified_roots_fall_closed(self):
-        for session, steps, verified in (
-            ("ses_" + "a" * 32, [], True),
-            (CALLER, [{"session_id": CALLER}], True),
-            (CALLER, [], False),
-        ):
-            with self.subTest(session=session, steps=steps, verified=verified):
-                self.verify.return_value = verified
-                self.snapshot.return_value = view(
-                    {"id": RUN, "state": "queued", "steps": steps}
-                )
-                mcp = self.protocol(session=session)
-                self.assertEqual(
-                    self.call(mcp, "list_presets", {}, caller=session),
-                    factory_mcp.DENIED,
-                )
-        self.start.assert_not_called()
-
-    def test_preset_freezes_the_same_model_for_both_roles(self):
-        current = view()
-        models = current["workflows"][0]["models"]
-        models["reviewer"] = models["coder"]
-        captured = factory_mcp._review_models(current)
-        self.assertEqual(captured, models)
-        self.approved.update(captured)
-        self.snapshot.return_value = current
-        mcp = self.protocol()
-
-        models["coder"] = "fixture/changed"
-        self.assertNotEqual(captured, models)
-        self.assertEqual(
-            self.call(mcp, "list_presets", {})["presets"][0]["label"],
-            "Two-role diff review",
-        )
-        self.assertEqual(
-            self.call(mcp, "start_preset", {"preset": "diff-review"}), {"run_id": RUN}
-        )
-        self.start.assert_called_once_with({**self.approved, **captured})
-
-    def test_missing_approval_expiry_and_uncertainty_never_retry(self):
-        mcp = self.protocol(approve=False)
-        self.assertFalse(
-            self.call(mcp, "list_presets", {})["presets"][0]["start_allowed"]
-        )
-        self.assertIsInstance(
-            self.call(mcp, "start_preset", {"preset": "diff-review"}), str
-        )
-        mcp = self.protocol()
-        with patch.object(factory_mcp.time, "monotonic", return_value=mcp.deadline()):
-            self.assertIn(
-                "expired", self.call(mcp, "start_preset", {"preset": "diff-review"})
-            )
-        self.start.assert_not_called()
-        self.start.side_effect = factory_client.FactoryError("unverified")
-        self.assertEqual(
-            self.call(mcp, "start_preset", {"preset": "diff-review"}),
-            factory_mcp.START_UNVERIFIED,
-        )
-        self.assertIsInstance(
-            self.call(mcp, "start_preset", {"preset": "diff-review"}), str
-        )
-        self.start.assert_called_once()
-
-    def test_host_pump_stops_when_its_private_lease_closes(self):
-        mcp = self.protocol()
-        lease, owner = socket.socketpair()
-        process = subprocess.Popen(
-            [sys.executable, "-I", "-c", "import sys; sys.stdin.read()"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            start_new_session=True,
-        )
-        try:
-            with lease, owner:
-                owner.close()
-                with self.assertRaisesRegex(factory_mcp.BridgeError, "lease ended"):
-                    factory_mcp._pump(process, lease, mcp, Mock())
-        finally:
-            factory_mcp._stop(process)
-        self.assertIsNotNone(process.poll())
 
 
 if __name__ == "__main__":

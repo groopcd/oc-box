@@ -245,26 +245,6 @@ def parser():
     command("pause", "Pause the Factory queue.")
     command("resume", "Resume the Factory queue.")
     _orchestrator_commands(command, run_command)
-    bridge = command(
-        "bridge",
-        "Temporarily expose Factory tools to one existing native V2 root session.",
-    )
-    bridge.add_argument(
-        "--session",
-        metavar="ID",
-        required=True,
-        help="explicit native caller session ID",
-    )
-    bridge.add_argument(
-        "--base",
-        metavar="COMMIT",
-        help="base full commit ID (with --head, authorize one review)",
-    )
-    bridge.add_argument(
-        "--head",
-        metavar="COMMIT",
-        help="head full commit ID (with --base, authorize one review)",
-    )
     return result
 
 
@@ -1076,13 +1056,6 @@ def cli(box, arguments):
             raise box.BoxError(
                 "Pass an already-local trusted image as sha256:IMAGE_ID."
             )
-    if action == "bridge" and (args.base is not None or args.head is not None):
-        if not all(
-            _FULL_COMMIT.fullmatch(value or "") for value in (args.base, args.head)
-        ) or len(args.base) != len(args.head):
-            raise box.BoxError(
-                "A Factory bridge review requires both --base and --head as full commit IDs of the same length."
-            )
 
     try:
         path, data = box.find_workspace(args.project, args.workspace)
@@ -1181,14 +1154,6 @@ def cli(box, arguments):
                 flush=True,
             )
             factory_service.serve(box, path, data)
-        elif action == "bridge":
-            if __package__:
-                from . import factory_mcp
-            else:
-                import factory_mcp
-            factory_mcp.bridge(
-                box, path, data, args.session, base=args.base, head=args.head
-            )
         else:
             payload = models
             if action == "start-review":

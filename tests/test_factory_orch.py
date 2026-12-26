@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 from oc_box import activity_log, factory_cli, factory_client, factory_native
 from oc_box import factory_orch
-from oc_box import factory_mcp, factory_orch_daemon, factory_orch_host
+from oc_box import factory_orch_daemon, factory_orch_host
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
 from oc_box import oc_box, workspace_control, workspace_service
@@ -2821,20 +2821,6 @@ class WindowClosedTests(StoredResultsCase):
             with factory_service._state_directory(self.registration, WORKSPACE):
                 pass  # what ``factory serve`` does first
         self.assertEqual(refused.exception.code, "already-serving")
-        box = SimpleNamespace(state_root=lambda: state_root, BoxError=ValueError)
-        terminal = SimpleNamespace(isatty=lambda: True, write=sys.stderr.write)
-        with (
-            patch.object(sys, "stdin", terminal),
-            patch.object(sys, "stderr", terminal),
-        ):
-            with self.assertRaisesRegex(ValueError, "window that started it"):
-                factory_mcp.bridge(
-                    box,
-                    self.registration,
-                    {"id": WORKSPACE, "opencode_version": "2.6.7"},
-                    "ses_abc123",
-                )
-
         # With none running it is unavailable, and asking starts none.
         self.shut_down()
         self.assertIn("Factory is unavailable", self.status())

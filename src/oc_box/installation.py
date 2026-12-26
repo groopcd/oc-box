@@ -43,7 +43,6 @@ CORE_RUNTIME_FILES = (
     "factory_service.py",
     "factory_cli.py",
     "factory_terminal.py",
-    "factory_mcp.py",
     "factory_native.py",
     "factory_edit.py",
     "factory_test_input.py",
