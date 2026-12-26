@@ -33,6 +33,7 @@ from urllib.parse import quote, urlparse
 
 if __package__:
     from . import (
+        host_environment,
         native_tabs,
         opencode_compat,
         session_terminal,
@@ -68,6 +69,7 @@ if __package__:
     from .web_manager_access import Capability
     from .web_manager_stock_session import is_active_root, valid_session
 else:
+    import host_environment
     import native_tabs
     import opencode_compat
     import session_terminal
@@ -2748,7 +2750,7 @@ def open_browser_link(url, box):
             input=url,
             text=True,
             cwd="/",
-            env=env,
+            env=host_environment.with_windows_bridge(env),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=15,
@@ -3383,6 +3385,14 @@ def run_live_studio(
                     else:
                         sleep(_SLICE)
                 else:
+                    # Losing the owner or listeners ends this wait too.
+                    if monotonic() >= state._expires:
+                        terminal.write(
+                            "\noc-box: Studio closed because no browser finished connecting "
+                            "before the one-use link expired.\n"
+                            "Run the command again for a new link, and open it right away.\n",
+                            deadline=monotonic() + 5,
+                        )
                     return 0
 
                 # Auto-approve read capabilities immediately in default live mode;

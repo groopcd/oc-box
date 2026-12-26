@@ -976,7 +976,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   nothing, so a later failure of that opener is not reported. Filter `PATH` only
   when the same absolute `podman` is still found, and never leave it empty. Validate
   mount/descriptor boundaries, bound each read and transfer, and
-  open only verified private PNG/text/Markdown/static HTML copies. Avoid
+  open only verified private PNG/text/Markdown/static HTML copies. The terminal
+  offers the same text types as Studio, as `.txt` copies; keep the two lists
+  equal. Beyond `.txt`, Markdown, HTML and PNG it opens them from the project
+  only: the container home holds sign-in files under ordinary names. `file_preview_io.is_sensitive_path` is the one list of secret-looking
+  names for both. It runs inside the container for the terminal, so it guards
+  against a link, not against the container. Avoid
   clipboard coupling, active HTML, arbitrary protocol dispatch, and mainline
   patches. Native PTY evidence is not physical Yakuake/Podman acceptance.
 - **Studio container image previews**: A trusted click in full live Studio can
@@ -1238,7 +1243,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `entrypoint()` or the installer looks anything up; `install.sh` has the shell
   equivalent, using only builtins and `readlink` by full path. Both follow one
   link at a time: a link inside a project counts even when it points outside.
-  Add any new fixed tool name to `_HOST_TOOLS`. Run oc-box's own code again with
+  Add any new fixed tool name to `_HOST_TOOLS`. On WSL 2 the Windows drive
+  folders leave `PATH` before these checks: each check there is slow, and
+  searching fewer folders cannot admit a project. Only browser launches get the
+  Windows system folders back (`with_windows_bridge`). Run oc-box's own code again with
   `host_environment.ISOLATED`, and refuse new workspaces with `shared_folder`. A new release under an earlier
   wrapper warns and never rewrites it, because the private vault/TUI packages
   belong to the installing interpreter. Verification accepts byte-exact wrappers

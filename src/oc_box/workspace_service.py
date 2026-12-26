@@ -33,8 +33,9 @@ from urllib.parse import urlparse
 from urllib.request import Request, build_opener, ProxyHandler
 
 if __package__:
-    from . import lifecycle_output, startup_output
+    from . import host_environment, lifecycle_output, startup_output
 else:
+    import host_environment
     import lifecycle_output
     import startup_output
 
@@ -4063,7 +4064,7 @@ def open_web_session(box, data, connection, args):
                 input=link,
                 text=True,
                 cwd="/",
-                env=clean,
+                env=host_environment.with_windows_bridge(clean),
                 check=False,
                 timeout=15,
                 stdout=subprocess.DEVNULL,

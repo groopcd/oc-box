@@ -14,6 +14,7 @@ from time import monotonic, sleep
 
 if __package__:
     from . import (
+        host_environment,
         secret_prompt,
         startup_output,
         web_accounts,
@@ -24,6 +25,7 @@ if __package__:
         web_tls,
     )
 else:
+    import host_environment
     import secret_prompt
     import startup_output
     import web_accounts
@@ -370,7 +372,7 @@ def _activate_browser(box, url):
             input=url,
             text=True,
             cwd="/",
-            env=env,
+            env=host_environment.with_windows_bridge(env),
             check=False,
             timeout=15,
             stdout=subprocess.DEVNULL,

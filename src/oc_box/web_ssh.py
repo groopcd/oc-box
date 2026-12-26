@@ -22,6 +22,11 @@ from threading import Thread
 from time import monotonic
 import tty
 
+if __package__:
+    from . import host_environment
+else:
+    import host_environment
+
 
 PORT_HINTS_ENV = "OC_BOX_SSH_PORT_HINTS"
 NONCE_ENV = "OC_BOX_SSH_NONCE"
@@ -460,7 +465,7 @@ def _sanitized_browser_env(box):
         value = os.environ.get(key)
         if value:
             env[key] = value
-    return env
+    return host_environment.with_windows_bridge(env)
 
 
 def _sanitized_ssh_env():

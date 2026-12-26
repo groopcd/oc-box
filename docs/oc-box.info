@@ -1417,6 +1417,11 @@ browser, and ‘--port N’ selects the manager loopback port (‘0’ by
 default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to
 disconnect Studio cleanly.
 
+The one-use link waits about 30 seconds for a browser to connect, or 5
+minutes with ‘--ssl’, ‘--ssh’ or ‘--ssh-host’.  If none finishes
+connecting, ‘oc-box web’ says so on the same terminal and ends with exit
+status 0; run it again for a new link.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on ‘127.0.0.1’ (‘manager’ and
@@ -5387,14 +5392,27 @@ fit within 5 MiB. Animation and interlacing are refused.  - TXT and
 Markdown: opens the UTF-8 snapshot, up to 256 KiB, in the host's
 associated application.  Markdown is not sanitized like HTML; a Markdown
 viewer can render active content or fetch resources.  Use a plain-text
-editor for untrusted drafts.  - HTML: opens a safe static copy of the
+editor for untrusted drafts.  - Source, data and configuration files
+that Studio shows as text, such as ‘.py’, ‘.json’, ‘.yaml’, ‘Makefile’
+or ‘README’: open the same way as a ‘.txt’ copy, which is not run.  From
+the terminal they open only inside the project folder, because such
+files elsewhere often hold sign-ins.  - A text file that starts with
+‘#!’, as most shell scripts do, or with a byte order mark is refused,
+from Studio too.  Where the desktop judges a file's type by its content,
+as on WSL 2, a copy that looks like a script or data format is also
+refused (‘mime-type-rejected’).  - HTML: opens a safe static copy of the
 article structure and text in the browser.  Scripts, styles, links and
 remote resources do not carry over.  This is not a test of the original
 page's appearance or behavior.
 
 Other formats, special files, filesystem links, unsafe paths, changing
-files and unexpected mounts are refused.  Workspaces created with
-‘--podman-arg’ follow
+files and unexpected mounts are refused.  So are names that usually hold
+secrets, from the terminal and Studio alike: anything under ‘.ssh’,
+‘.gnupg’, ‘.aws’ or ‘.kube’, files such as ‘.env’, ‘auth.json’ or
+‘credentials.json’, and keys or certificates such as ‘id_ed25519’ or
+‘*.pem’.  This guards against a link to a secret; it is not a boundary
+against a program that already runs in the container.  Workspaces
+created with ‘--podman-arg’ follow
 [‘--host-file-open-podman-args’](#-host-file-open-podman-args).  Use
 direct Konsole, Yakuake, or Windows Terminal on WSL 2 with mouse
 reporting enabled.  Kitty is not supported by this experiment: its
@@ -7053,7 +7071,11 @@ Projects are the current folder's project, the ‘--project’ folder,
 registered workspaces and folders holding ‘.oc-box-id’.  ‘/’, your home
 folder, its parents and system folders are not treated as projects.
 When standard error is a terminal, one line names the ignored folders.
-- ‘PYTHONPATH’, ‘PYTHONHOME’, ‘PYTHONSTARTUP’, ‘PYTHONUSERBASE’,
+- On WSL 2, ‘oc-box’ also does not search the folders on Windows drives
+that WSL adds to ‘PATH’, unless its ‘podman’ is found only there.
+Checking them took over ten seconds per command.  The Windows system
+folders stay available to the program that opens a browser.  -
+‘PYTHONPATH’, ‘PYTHONHOME’, ‘PYTHONSTARTUP’, ‘PYTHONUSERBASE’,
 ‘PYTHONPYCACHEPREFIX’ and ‘__PYVENV_LAUNCHER__’ are not passed on to
 host programs.  - ‘TMPDIR’, ‘TEMP’ and ‘TMP’ are ignored when relative
 or inside a project, so temporary files go to the system's temporary
@@ -7872,20 +7894,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options250122
-Node: Lifecycle and persistence352889
-Node: Distribution images355543
-Node: Sessions and recovery361202
-Node: Devices and host permissions368172
-Node: Resource reports370529
-Node: Configuration and environment372891
-Node: Files389502
-Node: Exit status400500
-Node: Examples401908
-Node: Troubleshooting404076
-Node: Installation and manuals416747
-Node: Authors and license427538
-Node: See also428145
+Node: Options250387
+Node: Lifecycle and persistence354146
+Node: Distribution images356800
+Node: Sessions and recovery362459
+Node: Devices and host permissions369429
+Node: Resource reports371786
+Node: Configuration and environment374148
+Node: Files391039
+Node: Exit status402037
+Node: Examples403445
+Node: Troubleshooting405613
+Node: Installation and manuals418284
+Node: Authors and license429075
+Node: See also429682
 
 End Tag Table
 
