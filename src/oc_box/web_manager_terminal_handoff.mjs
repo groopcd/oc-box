@@ -9,6 +9,9 @@ const byteLengthOf = Object.getOwnPropertyDescriptor(
 const token = () => Object.freeze(Object.create(null));
 const object = value => value !== null && typeof value === "object";
 const counter = value => Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+// Plain text may share one delivery. Control keys keep their own, so a program
+// can still tell Escape followed by a letter from Alt with that letter.
+const printable = bytes => bytes.every(byte => byte >= 0x20 && byte !== 0x7f);
 
 function probe(callback, ...args) {
   try { return callback(...args); } catch { return null; }
@@ -70,11 +73,9 @@ function inputEvent(event) {
  * not run alongside a separate dock input or resize dispatcher.
  * send/resize/reportViewport use that worker's contracts.
  * resize gets the current host revision and settles with its next exact
- * acknowledged revision before that revision's projected frame. There is
- * one command in flight. Keystrokes verified while input awaits its ack are
- * held, within one frame, on that operation and lease only, then sent once
- * in order; retiring the surface or view drops them. There is no replay.
- * Transport bounds decoded snapshot bytes before reportViewport.
+ * acknowledged revision before that revision's projected frame. Keys typed
+ * while earlier ones are being delivered wait and are sent once, in order.
+ * There is no replay. Transport bounds decoded snapshot bytes before reportViewport.
  * Leaving or fencing hides/disposes this view, not evidence of worker
  * retirement. The supervisor still owns disconnect/revocation and cleanup.
  */
@@ -140,7 +141,6 @@ export function createManagerTerminalHandoff(binding, dock, {
     if (stopped || moving || painting) return false;
     moving = true;
     active = preparation = fitIntent = null;
-    operation?.held?.splice(0);
     mount.hidden = true;
     try {
       if (retiring !== null) {
@@ -242,56 +242,44 @@ export function createManagerTerminalHandoff(binding, dock, {
     return switchTo(dock) ? active.lease : null;
   }
 
-  // A lone Escape ends its frame, or later text would read as an Alt chord.
-  function takeHeld(held) {
-    if (held.length === 0) return null;
-    let count = 0, length = 0;
-    while (count < held.length) {
-      const chunk = held[count++];
-      length += chunk.length;
-      if (chunk.length === 1 && chunk[0] === 0x1b) break;
-    }
-    const bytes = new Uint8Array(length);
-    let offset = 0;
-    for (const chunk of held.splice(0, count)) {
-      bytes.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return bytes;
-  }
-
   async function sendUpdate(pending, args) {
     const options = { signal: pending.controller.signal };
     if (pending.kind === "resize") options.revision = revision;
     try {
-      for (;;) {
-        const accepted = await (pending.kind === "resize" ? resize : send)(...args, Object.freeze(options));
-        if (operation !== pending || !current() || operation !== pending) return false;
-        if (pending.kind === "resize") {
-          if (accepted !== pending.revision) return fence();
-          pending.acknowledged = true;
-          return true;
-        }
+      const accepted = await (pending.kind === "resize" ? resize : send)(...args, Object.freeze(options));
+      if (operation !== pending || !current() || operation !== pending) return false;
+      if (pending.kind === "resize") {
+        if (accepted !== pending.revision) return fence();
+        pending.acknowledged = true;
+      } else {
         if (accepted !== true) return fence();
-        const next = takeHeld(pending.held);
-        if (next === null) {
-          operation = null;
-          return true;
-        }
-        args = [next];
+        // Waiting keys belong to the surface they were typed on; drop them if it is gone.
+        if (pending.queue.length && owns(pending.lease) && operation === pending &&
+            preparation === null && displayed) return sendUpdate(pending, [pending.queue.shift()]);
+        operation = null;
       }
+      return true;
     } catch {
       return operation === pending && fence();
     }
   }
 
+  function enqueue(pending, chunk) {
+    const waiting = pending.queue.reduce((total, bytes) => total + bytes.length, 0);
+    if (waiting + chunk.length > maxInput) return false;
+    const last = pending.queue.at(-1);
+    if (last && printable(last) && printable(chunk)) {
+      const joined = new Uint8Array(last.length + chunk.length);
+      joined.set(last);
+      joined.set(chunk, last.length);
+      pending.queue[pending.queue.length - 1] = joined;
+    } else pending.queue.push(chunk);
+    return true;
+  }
+
   function input(lease, event, bytes, refused) {
     if (!owns(lease) || preparation !== null || !displayed || !inputEvent(event) ||
         !gesture(lease, "input", event) || preparation !== null || !displayed) return false;
-    if (operation !== null && (operation.kind !== "input" || operation.lease !== lease)) {
-      refused?.("busy");
-      return false;
-    }
     const length = ArrayBuffer.isView(bytes) && Object.getPrototypeOf(bytes) === Uint8Array.prototype
       ? byteLengthOf.call(bytes) : 0;
     if (length === 0 || length > maxInput) {
@@ -302,16 +290,18 @@ export function createManagerTerminalHandoff(binding, dock, {
       refused?.("detach-disabled");
       return false;
     }
+    const chunk = new Uint8Array(bytes);
     if (operation !== null) {
-      if (operation.held.reduce((total, chunk) => total + chunk.length, length) > maxInput) {
+      if (operation.kind !== "input" || operation.lease !== lease || !enqueue(operation, chunk)) {
         refused?.("busy");
         return false;
       }
-      operation.held.push(new Uint8Array(bytes));
-      return true; // The in-flight operation's promise covers it.
+      return operation.done;
     }
-    operation = { kind: "input", lease, held: [], controller: new AbortController() };
-    return sendUpdate(operation, [new Uint8Array(bytes)]);
+    operation = { kind: "input", controller: new AbortController(), lease, queue: [] };
+    const pending = operation;
+    pending.done = sendUpdate(pending, [chunk]);
+    return pending.done;
   }
 
   function windowResized(lease, event) {

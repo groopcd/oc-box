@@ -564,9 +564,8 @@ test("only focused trusted keyboard or IME input can send one bounded copied fra
   bytes.fill(7);
   assert.deepEqual(f.calls[1].args, [Uint8Array.of(3, 10, 0x61)]);
   assert.notEqual(f.calls[1].args[0], bytes);
-  f.key(bytes);
-  assert.equal(f.calls.length, 2); // Held behind the pending frame, not refused.
-  assert.equal(f.notices()[1], "");
+  f.key(bytes); // Waits for the delivery in flight instead of being lost.
+  assert.equal(f.calls.length, 2);
   await f.respond(true);
   assert.deepEqual(f.calls[2].args, [Uint8Array.of(7, 7, 7)]);
   await f.respond(true);

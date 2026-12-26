@@ -2163,6 +2163,28 @@ def run_browser_smoke(
                 page.wait_for_timeout(450)
                 term_1440 = _measure_terminal(page)
 
+                # A status message must never resize the terminal: a resize
+                # blanks the screen and keys typed meanwhile are lost.
+                heights = page.evaluate(
+                    """() => {
+                      const term = document.getElementById("studio-terminal");
+                      const dock = term.querySelector(".workspace-manager-terminal-dock");
+                      const line = term.querySelector(".workspace-manager-terminal-action-status");
+                      const shown = line.textContent;
+                      const long = "Local resize and viewport confirmed; native size was not verified. ";
+                      const result = ["", long, long.repeat(3)].map(text => {
+                        line.textContent = text;
+                        return dock.getBoundingClientRect().height;
+                      });
+                      line.textContent = shown;
+                      return result;
+                    }"""
+                )
+                assert len(set(heights)) == 1, (
+                    "terminal height follows status",
+                    heights,
+                )
+
                 for label, t in (
                     ("term_1600", term_1600),
                     ("term_1440", term_1440),

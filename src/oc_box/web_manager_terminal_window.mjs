@@ -208,7 +208,6 @@ export function createManagerTerminalWindow(binding, {
       return false;
     }
     notify();
-    if (result === true) return true; // Held behind the input already watched.
     void result.then(accepted => notify(accepted ? null : `${kind}-unverified`));
     return true;
   }

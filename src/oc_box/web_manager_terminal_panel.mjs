@@ -133,7 +133,6 @@ const boundSize = (value, max) => Math.min(max, Math.max(1, value));
  *   The panel requires a new projected frame at the acknowledged geometry
  *   before restoring display/input. Neither operation proves native readiness.
  *   The same arbiter gates dock and pop-out; a move is not a host operation.
- *   The transport queues nothing (the handoff holds type-ahead for one frame).
  *   No replay or auto-reconnect. A reconnect needs a fresh
  *   host-reviewed attachment, not reuse of this consumed panel.
  * - detach({signal}) requests retirement of the exact attempt (including a
@@ -523,7 +522,7 @@ export function createManagerTerminalPanel(mount, {
     const [rowField, rows] = reattachMode ? [null, null] : dimension(document, "Rows", rowsDefault, maxRows);
     const status = element(document, "p");
     status.setAttribute("role", "status");
-    const actionStatus = element(document, "p");
+    const actionStatus = element(document, "p", "workspace-manager-terminal-action-status");
     actionStatus.setAttribute("role", "status");
     const windowNotice = element(document, "p", "workspace-manager-terminal-window-status");
     windowNotice.setAttribute("role", "status");

@@ -351,6 +351,77 @@ test("exact surface retirement redocks the same viewport and keeps the in-flight
   assert.deepEqual(f.calls.map(call => call.kind), ["resize", "send"]);
 });
 
+const text = value => new TextEncoder().encode(value);
+const sent = f => f.calls.map(call => new TextDecoder().decode(call.args[0]));
+const next = async f => { f.calls.at(-1).resolve(true); await new Promise(setImmediate); };
+
+test("keys typed during a delivery are all sent once, in order", async () => {
+  const f = fixture();
+  f.open();
+  const refused = [];
+  const results = [..."echo ok"].map(key =>
+    f.flow.input(f.dockLease, f.gesture(f.dock, "input"), text(key), issue => refused.push(issue)));
+  assert.deepEqual(sent(f), ["e"]);
+  await next(f);
+  assert.deepEqual(sent(f), ["e", "cho ok"]); // Waiting text shares one delivery.
+  assert.equal(f.flow.view().operation, "input");
+  await next(f);
+  assert.equal(f.flow.view().operation, null);
+  assert.deepEqual(await Promise.all(results), Array(7).fill(true));
+  assert.deepEqual(refused, []);
+  assert.equal(sent(f).join(""), "echo ok");
+});
+
+test("control keys that wait keep their own delivery", async () => {
+  const f = fixture();
+  f.open();
+  for (const key of ["a", "\x1b", "j", "k", "\r", "l"]) {
+    f.flow.input(f.dockLease, f.gesture(f.dock, "input"), text(key));
+  }
+  while (f.flow.view().operation !== null) await next(f);
+  assert.deepEqual(sent(f), ["a", "\x1b", "jk", "\r", "l"]);
+});
+
+test("waiting keys are dropped, never sent, after a failed delivery or a move", async () => {
+  const failed = fixture();
+  failed.open();
+  const first = failed.flow.input(failed.dockLease, failed.gesture(failed.dock, "input"), text("a"));
+  failed.flow.input(failed.dockLease, failed.gesture(failed.dock, "input"), text("b"));
+  failed.calls[0].resolve(false);
+  assert.equal(await first, false);
+  assert.deepEqual(sent(failed), ["a"]);
+  assert.equal(failed.flow.lease(), null);
+
+  const moved = fixture();
+  const { proof, lease } = moved.popout();
+  const delivering = moved.flow.input(lease, moved.gesture(proof, "input"), text("a"));
+  moved.flow.input(lease, moved.gesture(proof, "input"), text("b"));
+  assert.ok(moved.flow.returnToDock(lease, moved.gesture(proof, "return")));
+  await next(moved);
+  assert.equal(await delivering, true);
+  assert.deepEqual(sent(moved), ["a"]);
+  assert.equal(moved.flow.view().operation, null);
+});
+
+test("the waiting keys are bounded and a pending resize still refuses input", async () => {
+  const f = fixture();
+  f.open();
+  const refused = [];
+  const type = bytes => f.flow.input(
+    f.dockLease, f.gesture(f.dock, "input"), bytes, issue => refused.push(issue));
+  type(text("a"));
+  type(new Uint8Array(64 * 1024).fill(0x61));
+  assert.equal(type(text("b")), false);
+  assert.deepEqual(refused, ["busy"]);
+
+  const resizing = fixture();
+  resizing.open();
+  assert.ok(resizing.flow.resizeDock(resizing.dockLease, resizing.gesture(resizing.dock, "dock-resize"), 100, 30));
+  assert.equal(resizing.flow.input(
+    resizing.dockLease, resizing.gesture(resizing.dock, "input"), text("a")), false);
+  assert.deepEqual(resizing.calls.map(call => call.kind), ["resize"]);
+});
+
 test("return never replays input already submitted by the old surface", async () => {
   const f = fixture();
   const { proof, lease } = f.popout();
@@ -412,42 +483,6 @@ test("a removed source mount or changed manager proof during retirement cannot r
     assert.deepEqual(f.revoked, [proof]);
     assert.equal(f.dock.slot.hasChildNodes(), false);
     assert.equal(f.viewportMount.textContent, "");
-  }
-});
-
-test("typing faster than acknowledgments is sent once, in order, one command at a time", async () => {
-  const f = fixture();
-  f.open();
-  const type = byte => f.flow.input(f.dockLease, f.gesture(f.dock, "input"), Uint8Array.of(byte));
-  const sent = () => f.calls.map(call => [...call.args[0]]);
-  const settle = async index => { f.calls[index].resolve(true); await new Promise(setImmediate); };
-  const first = type(97);
-  assert.equal(type(98), true);
-  assert.equal(type(27), true);
-  assert.equal(type(99), true);
-  assert.equal(f.flow.input(f.dockLease, f.gesture(f.dock, "input", { focus: false }), Uint8Array.of(100)), false);
-  assert.deepEqual(sent(), [[97]]);
-  await settle(0);
-  assert.deepEqual(sent(), [[97], [98, 27]]); // A lone Escape never prefixes later text.
-  assert.equal(f.flow.view().operation, "input");
-  await settle(1);
-  await settle(2);
-  assert.equal(await first, true);
-  assert.deepEqual(sent(), [[97], [98, 27], [99]]);
-  assert.equal(f.flow.view().operation, null);
-});
-
-test("held typing is dropped when its surface or view is retired", async () => {
-  for (const loss of ["return", "destroy", "refused ack"]) {
-    const f = fixture();
-    const { proof, lease } = f.popout();
-    const first = f.flow.input(lease, f.gesture(proof, "input"), Uint8Array.of(65));
-    assert.equal(f.flow.input(lease, f.gesture(proof, "input"), Uint8Array.of(66)), true);
-    if (loss === "return") assert.ok(f.flow.returnToDock(lease, f.gesture(proof, "return")));
-    if (loss === "destroy") f.flow.destroy();
-    f.calls[0].resolve(loss !== "refused ack");
-    assert.equal(await first, loss === "return");
-    assert.deepEqual(f.calls.map(call => call.args), [[Uint8Array.of(65)]]);
   }
 });
 
