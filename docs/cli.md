@@ -4897,6 +4897,8 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
   `.py`, `.json`, `.yaml`, `Makefile` or `README`: open the same way as a `.txt`
   copy, which is not run. From the terminal they open only inside the project
   folder, because such files elsewhere often hold sign-ins.
+- A project that is itself inside `.ssh`, `.gnupg`, `.aws` or `.kube` can open
+  no file from the terminal, although Studio can.
 - A text file that starts with `#!`, as most shell scripts do, or with a byte
   order mark is refused, from Studio too. Where the desktop judges a file's type
   by its content, as on WSL 2, a copy that looks like a script or data format is
@@ -6415,8 +6417,9 @@ programs found there on the host.
   a terminal, one line names the ignored folders.
 - On WSL 2, `oc-box` also does not search the folders on Windows drives that WSL
   adds to `PATH`, unless its `podman` is found only there. Checking them took
-  over ten seconds per command. The Windows system folders stay available to the
-  program that opens a browser.
+  over ten seconds per command. The Windows system folders at the top of a
+  drive stay available to the program that opens a browser and to `ssh`, after
+  the same check as other `PATH` folders.
 - `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`,
   `PYTHONPYCACHEPREFIX` and `__PYVENV_LAUNCHER__` are not passed on to host
   programs.

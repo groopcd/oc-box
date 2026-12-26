@@ -33,9 +33,8 @@ from urllib.parse import urlparse
 from urllib.request import Request, build_opener, ProxyHandler
 
 if __package__:
-    from . import host_environment, lifecycle_output, startup_output
+    from . import lifecycle_output, startup_output
 else:
-    import host_environment
     import lifecycle_output
     import startup_output
 
@@ -4041,6 +4040,10 @@ def open_web_session(box, data, connection, args):
         if not args.no_open:
             # Browser activation is explicit, but must not inherit decrypted
             # vault values or provider tokens from the launching host shell.
+            if __package__:
+                from . import host_environment
+            else:
+                import host_environment
             clean = box.maintenance_host_env()
             for key in (
                 "DISPLAY",

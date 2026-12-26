@@ -1245,8 +1245,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   link at a time: a link inside a project counts even when it points outside.
   Add any new fixed tool name to `_HOST_TOOLS`. On WSL 2 the Windows drive
   folders leave `PATH` before these checks: each check there is slow, and
-  searching fewer folders cannot admit a project. Only browser launches get the
-  Windows system folders back (`with_windows_bridge`). Run oc-box's own code again with
+  searching fewer folders cannot admit a project. Only browser and ssh children
+  get the Windows system folders back (`with_windows_bridge`): only those
+  directly under a drive that then pass `_safe_entry` like any other folder. Run oc-box's own code again with
   `host_environment.ISOLATED`, and refuse new workspaces with `shared_folder`. A new release under an earlier
   wrapper warns and never rewrites it, because the private vault/TUI packages
   belong to the installing interpreter. Verification accepts byte-exact wrappers
