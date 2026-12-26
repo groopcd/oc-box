@@ -179,7 +179,7 @@ REASONS = (
 )
 STAGES = ("plan", "build", "combine", "verify", "apply")
 STAGE_STATES = ("waiting", "active", "done", "failed")
-WARNINGS = ("uncommitted", "prepare", "skipped")
+WARNINGS = ("uncommitted", "prepare", "skipped", "tools")
 # The codes of factory_sandbox.REASONS, which also holds their text.
 UNAVAILABLE = (
     "platform",
@@ -246,6 +246,7 @@ WARNING_TEXT = {
     "uncommitted": "Agents do not see the uncommitted changes in your checkout.",
     "prepare": "Installing dependencies failed; packages may be missing.",
     "skipped": "A task was skipped because its agent was stopped.",
+    "tools": "Agents lack some of your tools; their timelines say which.",
 }
 BLOCKER_TEXT = {
     "checks": "A check failed.",

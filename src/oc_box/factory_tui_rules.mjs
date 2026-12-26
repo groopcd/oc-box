@@ -460,6 +460,7 @@ export const WARNING_TEXT = {
   uncommitted: "Agents do not see the uncommitted changes in your checkout.",
   prepare: "Installing dependencies failed; packages may be missing.",
   skipped: "A task was skipped because its agent was stopped.",
+  tools: "Agents lack some of your tools; their timelines say which.",
 }
 export const BLOCKER_TEXT = {
   checks: "A check failed.",

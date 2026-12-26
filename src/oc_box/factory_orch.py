@@ -794,6 +794,17 @@ class Orchestrator:
             4 * protocol.STEP_SECONDS,
         )
 
+    def _report_setup(self, run, agent, opened):
+        """Say in an agent's timeline what of the workspace's setup it lacks."""
+        left_out = opened.get("left_out")
+        if not isinstance(left_out, list) or not left_out:
+            return
+        with self.lock:
+            for text in left_out[:32]:
+                if isinstance(text, str):
+                    self._log(run, agent, "status", _line(f"Not available: {text}"))
+        self._warn(run, "tools")
+
     def _send(self, run, agent, text, kind):
         with self.lock:
             agent.sent += 1
@@ -969,7 +980,9 @@ class Orchestrator:
             access="read-only",
             rules=session_rules("read-only"),
             project_config=True,
+            setup=True,
         )
+        self._report_setup(run, planner, opened)
         base = opened.get("commit")
         if not isinstance(base, str) or not protocol.OBJECT_ID.fullmatch(base):
             raise _Fail("engine")
@@ -1089,9 +1102,11 @@ class Orchestrator:
                 notes=True,
                 hosts=sorted(run.hosts),
                 project_config=True,
+                setup=True,
             )
             if not opened.get("prepared"):
                 self._warn(run, "prepare")
+            self._report_setup(run, agent, opened)
             with self.lock:
                 self._check(run, agent)
                 if run.state == "preparing":
@@ -1165,13 +1180,15 @@ class Orchestrator:
                     "network": True,
                     "hosts": sorted(run.hosts),
                     "project_config": True,
+                    "setup": True,
                 }
             else:  # a reviewer takes no setup or instructions from the checkout
                 options = {
                     "rules": session_rules("read-only"),
                     "project_config": False,
                 }
-            self._open(run, agent, access=access, source=source, **options)
+            opened = self._open(run, agent, access=access, source=source, **options)
+            self._report_setup(run, agent, opened)
             reply = self._turn(run, agent, prompt)
             if again is not None and (follow_up := again(reply)):
                 reply = self._turn(run, agent, follow_up)

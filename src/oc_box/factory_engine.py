@@ -31,12 +31,14 @@ if __package__:
         factory_engine_stages,
         factory_relay,
         factory_sandbox,
+        factory_setup,
     )
 else:
     import factory_agent
     import factory_engine_stages
     import factory_relay
     import factory_sandbox
+    import factory_setup
 
 
 LINE_LIMIT = 1024 * 1024
@@ -46,6 +48,7 @@ HOLD_SECONDS = 120
 PENDING_HOSTS = 8  # questions waiting at once, per agent
 ASKED_HOSTS = 20  # distinct hosts one agent may ask about
 NOTE_PORT = 47814
+SERVERS_SECONDS = 60  # for an agent's MCP servers before its first prompt
 NOTES_PER_AGENT, NOTES_PER_RUN = 10, 40
 _NOTE_BYTES = 500
 _NOTE_TARGETS = ("coordinator", "all", "t1", "t2", "t3", "t4", "t5", "t6")
@@ -161,7 +164,7 @@ class Workspace:
             f"opencode:{password}".encode()
         ).decode("ascii")
 
-    def get(self, path, *, location=False):
+    def get(self, path, *, location=False, kind=dict):
         if location:  # True: the project; else that directory
             directory = self.project if location is True else location
             path += "?" + urlencode({"location[directory]": directory})
@@ -184,7 +187,7 @@ class Workspace:
             raise Fault("server") from None
         finally:
             connection.close()
-        if not isinstance(value, dict):
+        if not isinstance(value, kind):
             raise Fault("server")
         return value
 
@@ -888,6 +891,7 @@ class Engine:
         self.project = self.home = self.root = self.run_dir = self.run_id = None
         self.old_home = None
         self.workspace = None
+        self.setup, self._loading = None, threading.Lock()
         self.routes = {}  # model reference: (route, variant entry)
         self.members = {}
         self.copies = []  # agents made for the stages
@@ -958,11 +962,53 @@ class Engine:
     def _catalog(self, wanted=()):
         if self.workspace is None:
             raise Fault("server")
+        return Catalog(self.workspace, self._neutral(), wanted)
+
+    def _neutral(self):
+        """A folder of the workspace without any project configuration."""
         neutral = os.path.join(self.home, _NEUTRAL)
         if factory_sandbox.inside(neutral, self.project):
             raise Fault("sandbox", "layout")
         os.makedirs(neutral, 0o700, exist_ok=True)
-        return Catalog(self.workspace, neutral, wanted)
+        return neutral
+
+    def _workspace_setup(self):
+        with self._loading:
+            if self.setup is None:
+                if self.workspace is None:
+                    raise Fault("server")
+                try:
+                    self.setup = factory_setup.load(
+                        self.workspace,
+                        self._neutral(),
+                        home=self.home,
+                        project=self.project,
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError, OSError):
+                    raise Fault("server") from None
+            return self.setup
+
+    def _await_servers(self, agent, names):
+        """Wait until the agent's MCP servers answer; return those that do not."""
+        query = urlencode({"location[directory]": agent.clone})
+        deadline = time.monotonic() + SERVERS_SECONDS
+        states = {}
+        while time.monotonic() < deadline:
+            status, data = agent.request("GET", "/api/mcp?" + query)
+            with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):
+                if status == 200:
+                    states = {
+                        str(server["name"]): server["status"]["status"]
+                        for server in _items(json.loads(data).get("data"))
+                    }
+            if all(states.get(name) not in (None, "pending") for name in names):
+                break
+            time.sleep(_SETTLE_POLL)
+        return [
+            f"MCP server {name}: it did not start"
+            for name in names
+            if states.get(name) != "connected"
+        ]
 
     def op_models(self, args):
         return {"models": self._catalog().listing()}
@@ -999,21 +1045,23 @@ class Engine:
         variant = args["ref"].partition("#")[2] or None
         directory = os.path.join(os.path.realpath(self.root), self.run_id, ident)
         config, env, forward = {}, {}, {}
+        setup = self._workspace_setup() if args.get("setup") else None
+        if setup:
+            config = setup.for_agent(os.path.join(directory, "box"))
         if args.get("notes"):
-            config["mcp"] = {
-                "servers": {
-                    "factory": {
-                        "type": "local",
-                        "command": [
-                            "/usr/bin/python3",
-                            "-I",
-                            "-B",
-                            os.path.join(directory, "box", "config", "factory_note.py"),
-                        ],
-                        "codemode": False,
-                    }
-                }
+            mcp = dict(config.get("mcp", {}))
+            mcp["servers"] = dict(mcp.get("servers", {}))
+            mcp["servers"]["factory"] = {
+                "type": "local",
+                "command": [
+                    "/usr/bin/python3",
+                    "-I",
+                    "-B",
+                    os.path.join(directory, "box", "config", "factory_note.py"),
+                ],
+                "codemode": False,
             }
+            config["mcp"] = mcp
             forward[NOTE_PORT] = os.path.join(directory, "ctl", "note.sock")
         if args.get("network"):
             proxy = f"http://127.0.0.1:{factory_agent.PROXY_PORT}"
@@ -1035,6 +1083,7 @@ class Engine:
             project_config=args.get("project_config", True),
             variant=variant,
             variant_entry=variant_entry,
+            read=setup.folders if setup else (),
         )
         member = Member(ident, agent)
         with self.lock:
@@ -1043,11 +1092,17 @@ class Engine:
             self.members[ident] = member
         try:
             checkout = agent.create(args["base"])
-            if args.get("notes"):
+            if args.get("notes") and not setup:
                 _write_note_tool(agent)
             steps = agent.prepare(args["prepare"]) if args.get("prepare") else []
             if args.get("source"):
                 factory_engine_stages.load_bundle(self, agent, args["source"])
+            if setup:
+                # Only now: an installation ran in the box and could have left
+                # something for OpenCode to load with the agent's keys.
+                factory_setup.write(agent.box, setup, factory_agent._remove_tree)
+                if args.get("notes"):
+                    _write_note_tool(agent)
             if args.get("notes"):
                 member.listener = NoteSocket(
                     forward[NOTE_PORT], lambda value: self._note(member, value)
@@ -1059,6 +1114,9 @@ class Engine:
                     decide=lambda host: self._decide(member, host),
                 )
             agent.start()
+            left_out = []
+            if setup:
+                left_out = setup.left_out + self._await_servers(agent, setup.servers)
             member.session = agent.session(
                 permissions=args["rules"], variant=agent.variant
             )
@@ -1073,6 +1131,7 @@ class Engine:
             "commit": checkout.commit,
             "dirty": checkout.dirty,
             "prepared": all(step.returncode == 0 for step in steps),
+            "left_out": [text[:300] for text in left_out[:32]],
         }
 
     def _api(self, member, method, path, body=None):

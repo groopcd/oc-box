@@ -310,6 +310,32 @@ def toolchain_dirs(home, project):
     return found
 
 
+def readable_dirs(paths, project, home):
+    """Those of ``paths`` a launch may read: real folders below the home, none of
+    them holding or held by the project."""
+    return [
+        path
+        for path in paths
+        if os.path.realpath(path) == path
+        and os.path.isdir(path)
+        and path != home
+        and os.path.commonpath([path, home]) == home
+        and not _overlaps(path, project)
+    ]
+
+
+def parent_dirs(paths, home):
+    """The folders from each of ``paths`` up to the home. In a sandbox they hold
+    only what is bound into them; some resolvers list them to find packages."""
+    found = []
+    for path in paths:
+        while path != home:
+            path = os.path.dirname(path)
+            if path not in found:
+                found.append(path)
+    return found
+
+
 def landlock_rules(agent_dir, toolchains=()):
     """Every folder a sandboxed command may use. Anything absent is denied.
 
@@ -1114,7 +1140,8 @@ def enter(spec, report_fd):
             int(port): os.open(path, os.O_PATH)
             for port, path in spec.get("forward", {}).items()
         }
-        toolchains = toolchain_dirs(home, project)
+        readable = readable_dirs(spec.get("read", ()), project, home)
+        toolchains = toolchain_dirs(home, project) + readable
         with open("/proc/self/mountinfo") as handle:
             points = mount_points(handle.read())
     with _step("setup", "walk"):
@@ -1151,6 +1178,7 @@ def enter(spec, report_fd):
         empty = _build_mounts(
             agent_dir, project, home, toolchains, masked, accounts, processes
         )
+        empty += parent_dirs(readable, home)
     with _step("network"):
         _loopback_up()
     with _step("setup", "fork"):

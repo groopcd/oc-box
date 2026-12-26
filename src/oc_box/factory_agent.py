@@ -554,6 +554,7 @@ class Agent:
         budget=None,
         run_budget=None,
         project_config=True,
+        read=(),
     ):
         if not all(_NAME.fullmatch(part) for part in (run, name)):
             raise AgentError("agent")
@@ -562,6 +563,7 @@ class Agent:
         )
         self.name, self.route = name, route
         self.project_config = bool(project_config)
+        self.readable = list(read)  # folders of the home its server may read
         self.home = os.path.realpath(home or os.path.expanduser("~"))
         self.project = os.path.realpath(project)
         self.opencode = os.path.realpath(opencode)
@@ -613,6 +615,10 @@ class Agent:
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
             "OPENCODE_DISABLE_MODELS_FETCH": "1",
             "OPENCODE_DISABLE_LSP_DOWNLOAD": "true",
+            # As in the workspace: the container stands in for a command sandbox
+            # plugin, which would otherwise block every command here.
+            "OPENCODE_DISABLE_SANDBOX": "1",
+            "OC_BOX_CONTAINER": "1",
         }
         for kind in ("config", "data", "cache", "state"):
             env[f"XDG_{kind.upper()}_HOME"] = os.path.join(box, kind)
@@ -1065,6 +1071,7 @@ class Agent:
                 api_fd=listener.fileno(),
             )
             spec["command_processes"] = factory_sandbox.PROCESS_LIMIT - _SERVER_THREADS
+            spec["read"] = self.readable
             # Closing stdin stops the server, also if this process dies.
             self._server = factory_sandbox.spawn(
                 spec,
