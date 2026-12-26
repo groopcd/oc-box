@@ -451,8 +451,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     workspace stop was asked for.
   - The private copy holds only what is reachable from the pinned commit. Do not
     use a local clone: it copies staged and stashed content.
-  - The only ways out are coordinator sockets (model relay, note tool, and
-    either approved hosts or an open agent's proxy and resolver). Never share the
+  - The only ways out are coordinator sockets (model relay, note tool, the
+    relay to keyed MCP servers, and either approved hosts or an open agent's
+    proxy and resolver). Never share the
     container's network. Inside, the forwarder serves them on loopback, port 53
     included, and an open launch mounts its own `resolv.conf` in its own mount
     namespace; if any of it cannot be set up, nothing runs.
@@ -482,7 +483,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   workspace or host, and refuses other OAuth sign-ins.
   - Keys never reach the host coordinator, an agent's config, environment or
     files, argv or logs. `factory_engine.read_provider_secret` is the only code
-    that reads a secret, and only the chosen provider's. Catalog entries lose
+    that reads a model secret, and only the chosen provider's. Catalog entries lose
     configured keys, headers and request bodies on arrival, and listing decides
     support without reading any secret.
   - GitHub Copilot uses the workspace sign-in only through `CopilotRoute`: an
@@ -539,6 +540,36 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     AAAA of the fully qualified name. Never pass an agent's bytes to a name
     server. A name with no public address does not exist inside. Names are still
     a way to send data out, which open agents have anyway.
+- **Factory agents' MCP servers and their keys (`factory_setup.py`,
+  `factory_relay.McpRelay`, `factory_engine.py`):** The workspace server's
+  `/api/config` answers with keys filled in, so only the engine sees it. Only the
+  planner, builders and resolver get MCP servers.
+  - A remote server with headers, or with `@`, `?` or a backslash in its
+    address, is reached only through a relay of the agent's own. Address and
+    headers stay in engine memory: never in `Setup.config` or `files`, a `repr`,
+    the box, argv, logs or a reply to the coordinator. The box holds the relay's
+    loopback address and token.
+  - The upstream is HTTPS, or HTTP on the workspace or host; a private address is
+    allowed. The agent chooses only the server's number: path, query and
+    configured headers are the user's, its request headers are an allowlist of
+    what stock OpenCode's MCP client sends, and redirects are never followed. The
+    one rewrite is OpenCode's own `codemode=false`, with its fallback on 400 or
+    404 (it never applies either to the relay's loopback address).
+  - No reply byte passes as received. Errors are rebuilt from the code, protocol
+    versions and two session texts OpenCode reads. JSON and each server-sent
+    event are parsed, have every key replaced and are written anew; what cannot
+    be parsed or is content-encoded is withheld. Reply headers are allowlisted.
+    A server that returns a key transformed can still disclose it, and the relay
+    is no permission boundary.
+  - A stored sign-in or an `identity` leaves a server out. Find sign-ins from the
+    connection types of `/api/integration`, never `/api/credential`, after the
+    cold folder lists its servers.
+  - A local server with an `environment` block reaches agents only when its name
+    is in the `keyed` list the coordinator sends from the user's private
+    `tool-keys.json`. Those values are readable in the box. Copy only the web
+    search provider, and no formatter or language server environment.
+  - Check what OpenCode sends again when the image moves to a new OpenCode:
+    a header the relay drops makes a server fail, not leak.
 - **Factory orchestrator (`factory_orch.py`, `factory_orch_protocol.py`,
   `factory_orch_stages.py`, `factory_engine*.py`, `factory_note.py`):** The host
   coordinator makes every decision; the engine in the workspace container only

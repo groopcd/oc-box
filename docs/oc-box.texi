@@ -807,7 +807,7 @@ The planner, builders and the conflict resolver can reach every public website a
 @item
 Each agent keeps a private network of its own. Name lookups work inside it, and traffic leaves through a proxy set in the @code{HTTP_PROXY} and @code{HTTPS_PROXY} variables. SSH, other raw TCP or UDP clients and programs that ignore these variables have no network.
 @item
-Local and private addresses are refused: the workspace container, your computer (also as @code{host.containers.internal}) and your local network, including directly connected networks and gateways that use public addresses. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable. Only an exact host and port that was enabled for the run would open, and no command or screen enables one yet.
+Local and private addresses are refused: the workspace container, your computer (also as @code{host.containers.internal}) and your local network, including directly connected networks and gateways that use public addresses. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable. Only an exact host and port that was enabled for the run would open, and no command or screen enables one yet. An MCP server with keys that your configuration puts there is reached through its relay; see @code{factory — MCP servers and their keys}.
 @item
 An agent that reads a hostile web page, package or tool result can send anything it can read to any public server, including your committed files and their history. Use Factory only on projects for which you accept that.
 @end itemize
@@ -815,6 +815,54 @@ An agent that reads a hostile web page, package or tool result can send anything
 Agents can install Python and npm packages for themselves, which do not reach the check copy. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: @code{uv.lock} uses @code{uv sync --frozen --all-extras}, so checks can import optional extras, and @code{uv sync --frozen} if that fails (for example when extras conflict). Otherwise @code{requirements.txt} is installed into a virtual environment. @code{package-lock.json} uses @code{npm ci --ignore-scripts}. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
 
 Builders can send short notes through the coordinator: a finding, a changed interface, a blocker or a question, to one task, all builders or the coordinator. An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A received note is labelled as information from another agent, not from you. The planner and reviewers get none. @code{message RUN_ID AGENT_ID} sends a builder your own message. @code{show} lists notes and whether they were delivered.
+
+@section factory — MCP servers and their keys
+
+The planner, builders and the conflict resolver get the MCP servers of the workspace's OpenCode configuration; reviewers get none. What happens to a server depends on where its key is:
+
+@itemize @bullet
+@item
+A remote server without keys is used as configured.
+@item
+A remote server with @code{headers}, or with a user name or a query in its address, is used through a relay. Its address and keys stay outside the sandbox.
+@item
+A remote server with a stored sign-in (OAuth) or an @code{identity} is left out.
+@item
+A local server without an @code{environment} block is used as configured.
+@item
+A local server with an @code{environment} block is left out unless you allow it with @code{tool-keys}.
+@end itemize
+
+An agent's timeline names each server it lacks and why.
+
+Through the relay, the agent gets only a loopback address and a token of its own. The relay, inside the workspace and outside the sandbox, adds your headers (and @code{Authorization: Basic} for a user name and password in the address) and connects to the address you configured:
+
+@itemize @bullet
+@item
+The address must be HTTPS, or HTTP to the workspace or host (@code{127.0.0.1}, @code{localhost}, @code{host.containers.internal}). A private address you configured is allowed. Redirects are not followed, so configure the final address.
+@item
+The agent chooses neither the address nor your headers. Of its own request headers only those of the MCP protocol are passed on.
+@item
+A key that the server sends back is replaced with @code{[key removed by oc-box]}, and error pages are not passed on at all. Any configured header value of 8 characters or more counts as a key, so a project name sent in a header is also removed from results. A server whose tools return a key in another form, such as encoded or in pieces, can still disclose it.
+@item
+A request is limited to 4 MiB, a reply or one event of a stream to 8 MiB, ten minutes of silence and one hour in all.
+@item
+The relay does not apply your permission rules. A shell command in the sandbox can call it directly, and so use everything the server allows your key to do.
+@end itemize
+
+A key inside the path of an address (@code{https://host/KEY/mcp}) or on a command line is not recognized and is copied into the agent's configuration.
+
+For local servers, @code{oc-box factory tool-keys [--allow SERVER] [--remove SERVER]} lists, or changes, the servers whose keys agents get. Both options can be repeated; @code{SERVER} is the name in your configuration, and at most 32 are kept.
+
+@example
+oc-box factory tool-keys
+oc-box factory tool-keys --allow github
+oc-box factory tool-keys --remove github
+@end example
+
+The list is private state on your computer, one per workspace. Changing it starts nothing and applies to runs started from then on. Agents can read the @code{environment} values of a server you allow and, with open network access, could send them to any public server. Allow only keys with the least rights that do the job.
+
+Of the web search setting only the provider is copied, and formatter and language server settings are copied without their environment variables.
 
 @section factory — following and steering a run
 
@@ -954,7 +1002,7 @@ System folders are read-only, so system packages cannot be installed.
 @item
 Of your workspace home, only language toolchain folders such as @code{~/.nvm/versions} or @code{~/.rustup} are visible: no Git, SSH, npm or cargo settings or credentials.
 @item
-Services listening in the workspace or on the host are not reachable.
+Services listening in the workspace or on the host are not reachable, except an MCP server with keys that you configured there, through its relay.
 @item
 Only committed files are there. Uncommitted changes and untracked or ignored files such as @code{.env} are not copied, and submodules and Git LFS content are not fetched.
 @item
@@ -980,6 +1028,8 @@ System files are checked when an agent starts. A file under @code{/etc}, @code{/
 Factory protects your project from its own agents, not from the rest of the workspace: the ordinary OpenCode session runs outside the sandbox. It can read the same keys, edit your OpenCode configuration and change Factory's files.
 @item
 The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox.
+@item
+The environment of a server you allowed with @code{tool-keys} is inside the sandbox, where agents can read it and send it away.
 @item
 Applied changes are ordinary code in your project. Read the diff and the flagged files; checks and reviewers can miss problems or be misled.
 @end itemize

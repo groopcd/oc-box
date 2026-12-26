@@ -2455,7 +2455,9 @@ network.
      a further router by a public address counts as public.  So a model
      server or database that runs locally is not reachable.  Only an
      exact host and port that was enabled for the run would open, and no
-     command or screen enables one yet.
+     command or screen enables one yet.  An MCP server with keys that
+     your configuration puts there is reached through its relay; see
+     ‘factory — MCP servers and their keys’.
    • An agent that reads a hostile web page, package or tool result can
      send anything it can read to any public server, including your
      committed files and their history.  Use Factory only on projects
@@ -2480,7 +2482,72 @@ another agent, not from you.  The planner and reviewers get none.
 ‘message RUN_ID AGENT_ID’ sends a builder your own message.  ‘show’
 lists notes and whether they were delivered.
 
-4.20 factory — following and steering a run
+4.20 factory — MCP servers and their keys
+=========================================
+
+The planner, builders and the conflict resolver get the MCP servers of
+the workspace's OpenCode configuration; reviewers get none.  What
+happens to a server depends on where its key is:
+
+   • A remote server without keys is used as configured.
+   • A remote server with ‘headers’, or with a user name or a query in
+     its address, is used through a relay.  Its address and keys stay
+     outside the sandbox.
+   • A remote server with a stored sign-in (OAuth) or an ‘identity’ is
+     left out.
+   • A local server without an ‘environment’ block is used as
+     configured.
+   • A local server with an ‘environment’ block is left out unless you
+     allow it with ‘tool-keys’.
+
+An agent's timeline names each server it lacks and why.
+
+Through the relay, the agent gets only a loopback address and a token of
+its own.  The relay, inside the workspace and outside the sandbox, adds
+your headers (and ‘Authorization: Basic’ for a user name and password in
+the address) and connects to the address you configured:
+
+   • The address must be HTTPS, or HTTP to the workspace or host
+     (‘127.0.0.1’, ‘localhost’, ‘host.containers.internal’).  A private
+     address you configured is allowed.  Redirects are not followed, so
+     configure the final address.
+   • The agent chooses neither the address nor your headers.  Of its own
+     request headers only those of the MCP protocol are passed on.
+   • A key that the server sends back is replaced with ‘[key removed by
+     oc-box]’, and error pages are not passed on at all.  Any configured
+     header value of 8 characters or more counts as a key, so a project
+     name sent in a header is also removed from results.  A server whose
+     tools return a key in another form, such as encoded or in pieces,
+     can still disclose it.
+   • A request is limited to 4 MiB, a reply or one event of a stream to
+     8 MiB, ten minutes of silence and one hour in all.
+   • The relay does not apply your permission rules.  A shell command in
+     the sandbox can call it directly, and so use everything the server
+     allows your key to do.
+
+A key inside the path of an address (‘https://host/KEY/mcp’) or on a
+command line is not recognized and is copied into the agent's
+configuration.
+
+For local servers, ‘oc-box factory tool-keys [--allow SERVER] [--remove
+SERVER]’ lists, or changes, the servers whose keys agents get.  Both
+options can be repeated; ‘SERVER’ is the name in your configuration, and
+at most 32 are kept.
+
+     oc-box factory tool-keys
+     oc-box factory tool-keys --allow github
+     oc-box factory tool-keys --remove github
+
+The list is private state on your computer, one per workspace.  Changing
+it starts nothing and applies to runs started from then on.  Agents can
+read the ‘environment’ values of a server you allow and, with open
+network access, could send them to any public server.  Allow only keys
+with the least rights that do the job.
+
+Of the web search setting only the provider is copied, and formatter and
+language server settings are copied without their environment variables.
+
+4.21 factory — following and steering a run
 ===========================================
 
 ‘show’ lists the plan, agents, open questions, notes, changed and
@@ -2524,7 +2591,7 @@ it waits for your answer: 15 minutes for the planner and each reviewer,
 45 for a builder or the resolver, and 15 for each installation or check
 command.
 
-4.21 factory — the ‘/factory’ screens
+4.22 factory — the ‘/factory’ screens
 =====================================
 
 ‘/factory’, or **Open Factory** in the command palette, shows Factory as
@@ -2584,7 +2651,7 @@ host commands.
 OpenCode cannot show the screens, when Factory cannot be reached, or
 when the running Factory is from an older release.
 
-4.22 factory — checks, reviews and apply
+4.23 factory — checks, reviews and apply
 ========================================
 
 When the builders finish, their commits are merged in task order; work
@@ -2650,7 +2717,7 @@ Your original files are still in ‘oc-box-apply’ inside the Git folder:
 take another run as far as ‘apply’, which then reports the unfinished
 apply and offers ‘recover’.
 
-4.23 factory — closing, quitting and stopping
+4.24 factory — closing, quitting and stopping
 =============================================
 
 A background coordinator on the host drives the runs, not the window you
@@ -2730,7 +2797,7 @@ The screens list saved runs while Factory is stopped, and start it only
 when you ask: ‘g’ or a new goal in the dashboard, ‘n’ or ‘s’ on the
 ‘/factory’ screens, or **Start Factory** in Studio.
 
-4.24 factory — models, sign-ins and spending
+4.25 factory — models, sign-ins and spending
 ============================================
 
 ‘agent-models’ lists the workspace's chat models and marks those agents
@@ -2778,7 +2845,7 @@ money limit: there is no daily or per-workspace cap, several runs can be
 unfinished at once, and your provider bills or counts every request.
 Watch your provider's usage page.
 
-4.25 factory — sandbox limits and what is not protected
+4.26 factory — sandbox limits and what is not protected
 =======================================================
 
 Inside an agent's sandbox:
@@ -2794,7 +2861,8 @@ Inside an agent's sandbox:
      ‘~/.nvm/versions’ or ‘~/.rustup’ are visible: no Git, SSH, npm or
      cargo settings or credentials.
    • Services listening in the workspace or on the host are not
-     reachable.
+     reachable, except an MCP server with keys that you configured
+     there, through its relay.
    • Only committed files are there.  Uncommitted changes and untracked
      or ignored files such as ‘.env’ are not copied, and submodules and
      Git LFS content are not fetched.
@@ -2826,11 +2894,13 @@ Not protected:
      configuration and change Factory's files.
    • The planner and builders load the project's OpenCode configuration,
      including plugins and MCP servers, inside their sandbox.
+   • The environment of a server you allowed with ‘tool-keys’ is inside
+     the sandbox, where agents can read it and send it away.
    • Applied changes are ordinary code in your project.  Read the diff
      and the flagged files; checks and reviewers can miss problems or be
      misled.
 
-4.26 factory — review and implementation workflows
+4.27 factory — review and implementation workflows
 ==================================================
 
 These fixed workflows predate the orchestrator.  They use the
@@ -3024,7 +3094,7 @@ not merged: a rolled-back release does not see newer runs or model
 choices, and runs made while rolled back do not appear after upgrading
 again.
 
-4.27 terminal
+4.28 terminal
 =============
 
 On V2, the default uses an eligible open workspace session.  If
@@ -3112,7 +3182,7 @@ For example, after mapping an NPU in an earlier reset:
      xrt-smi examine
      exit
 
-4.28 reset
+4.29 reset
 ==========
 
 Use ‘reset --plan’ with the intended options to see which action is
@@ -3199,7 +3269,7 @@ run.  Live changes do not change the saved workspace baseline.  Podman
 may retain a live change across a stop/start of the same container;
 recreation uses the saved limits.
 
-4.29 repair
+4.30 repair
 ===========
 
 Explicitly accept the current directory identity for an existing
@@ -3255,7 +3325,7 @@ identity or an unfinished transition cannot be repaired this way.  When
 already recorded, a matching persistent identity allows ordinary device
 renumbering without another repair.
 
-4.30 purge
+4.31 purge
 ==========
 
 Remove this workspace's labeled containers, owned volumes, owned
@@ -3452,7 +3522,7 @@ apply only to purge.
      oc-box purge --project ~/devel/disposable --all
      oc-box purge --workspace WORKSPACE_ID --all --yes
 
-4.31 list
+4.32 list
 =========
 
 List all registered workspaces with aligned headers: WORKSPACE ID,
@@ -3480,7 +3550,7 @@ machine-readable output.
 
      oc-box list
 
-4.32 distros
+4.33 distros
 ============
 
 List supported distro names, image references, and the detected host
@@ -3491,7 +3561,7 @@ workspace.
      oc-box distros
      oc-box --project ~/devel/demo --distro fedora
 
-4.33 status
+4.34 status
 ===========
 
 Alias of ‘--status’.  Report all registered environments unless
@@ -3510,7 +3580,7 @@ See Resource reports for metric interpretation.
      oc-box --status --json
      oc-box status --project ~/devel/demo --table
 
-4.34 logs
+4.35 logs
 =========
 
 Read the [oc-box activity
@@ -3608,7 +3678,7 @@ journal](#dashboard-state-and-activity-journal).
      oc-box logs --journald --level warn --follow --json
      oc-box logs --table --level warn --follow
 
-4.35 upgrade
+4.36 upgrade
 ============
 
 Update the installed launcher/modules and prebuilt manuals from a
@@ -3776,7 +3846,7 @@ for a reviewed alternate deployment.  Updates inside a container are
 refused because its private HOME is not the host installation.  Git is
 required for public updates; build tools are not.
 
-4.36 uninstall
+4.37 uninstall
 ==============
 
 Run ‘oc-box --uninstall’ as the regular host user from the verified
@@ -3819,7 +3889,7 @@ ownership checks and typed confirmation still apply.  For a
 Python-package installation, use the package manager that owns it
 instead.  Neither option completes Podman cleanup.
 
-4.37 secrets
+4.38 secrets
 ============
 
 Manage an optional encrypted credential vault on the host.  This command
@@ -3995,7 +4065,7 @@ This is not a general redaction filter for OpenCode, provider logs, tool
 output, or session archives: an agent can still print, save, or transmit
 a credential it has received.
 
-4.38 credentials
+4.39 credentials
 ================
 
 View or change **names-only** forwarding policy for an existing
@@ -4099,7 +4169,7 @@ container data.  Selection is reduced forwarding, not an isolation
 boundary from secrets already inside the container.  Delivered keys
 remain readable by the agent/tools with normal container permissions.
 
-4.39 backup
+4.40 backup
 ===========
 
 Create one encrypted ‘.ocbox’ file for an existing workspace (available
@@ -4182,7 +4252,7 @@ file may remain: inspect it with ‘backup-info’ before retrying.  The
 source remains stopped, not reset/deleted.  The temporary capture image
 is removed by its unique tag; shared base images remain.
 
-4.40 Include host settings for migration
+4.41 Include host settings for migration
 ========================================
 
 On supporting stable and development releases, ‘backup --host --output
@@ -4221,7 +4291,7 @@ Treat this archive and its age identity/passphrase as sensitive.  The
 vault remains separately encrypted with its original passphrase.  This
 is neither a whole-machine backup nor a credential revocation mechanism.
 
-4.41 backup-info
+4.42 backup-info
 ================
 
 Decrypt/verify a backup's manifest and ciphertext checksums without
@@ -4257,7 +4327,7 @@ through its final authentication chunk.  Wrong keys, corruption,
 missing/extra components, unsupported versions, or unsafe outer envelope
 paths are rejected before restore activation.
 
-4.42 restore
+4.43 restore
 ============
 
 Streaming failures identify the producer/consumer exit code and a fixed
@@ -4409,7 +4479,7 @@ Orphan staging directories may need manual host removal after
 inspection; the launcher never deletes a caller-supplied tree on marker
 alone.
 
-4.43 Restore host settings on a new machine
+4.44 Restore host settings on a new machine
 ===========================================
 
 Install oc-box, age and the required OpenCode version on the destination
@@ -8065,20 +8135,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options256225
-Node: Lifecycle and persistence360521
-Node: Distribution images363175
-Node: Sessions and recovery368834
-Node: Devices and host permissions375804
-Node: Resource reports378161
-Node: Configuration and environment380523
-Node: Files401714
-Node: Exit status412712
-Node: Examples414120
-Node: Troubleshooting416288
-Node: Installation and manuals429043
-Node: Authors and license439834
-Node: See also440441
+Node: Options259821
+Node: Lifecycle and persistence364117
+Node: Distribution images366771
+Node: Sessions and recovery372430
+Node: Devices and host permissions379400
+Node: Resource reports381757
+Node: Configuration and environment384119
+Node: Files405310
+Node: Exit status416308
+Node: Examples417716
+Node: Troubleshooting419884
+Node: Installation and manuals432639
+Node: Authors and license443430
+Node: See also444037
 
 End Tag Table
 

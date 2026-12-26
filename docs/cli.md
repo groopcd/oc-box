@@ -2208,7 +2208,9 @@ permission modes. Reviewers and checks have no network.
   A machine that your network reaches through a further router by a public
   address counts as public. So a model server or database that runs locally is
   not reachable. Only an exact host and port that was enabled for the run would
-  open, and no command or screen enables one yet.
+  open, and no command or screen enables one yet. An MCP server with keys that
+  your configuration puts there is reached through its relay; see
+  `factory — MCP servers and their keys`.
 * An agent that reads a hostile web page, package or tool result can send
   anything it can read to any public server, including your committed files and
   their history. Use Factory only on projects for which you accept that.
@@ -2229,6 +2231,64 @@ An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A
 received note is labelled as information from another agent, not from you. The
 planner and reviewers get none. `message RUN_ID AGENT_ID` sends a builder your
 own message. `show` lists notes and whether they were delivered.
+
+### factory — MCP servers and their keys
+
+The planner, builders and the conflict resolver get the MCP servers of the
+workspace's OpenCode configuration; reviewers get none. What happens to a server
+depends on where its key is:
+
+* A remote server without keys is used as configured.
+* A remote server with `headers`, or with a user name or a query in its address,
+  is used through a relay. Its address and keys stay outside the sandbox.
+* A remote server with a stored sign-in (OAuth) or an `identity` is left out.
+* A local server without an `environment` block is used as configured.
+* A local server with an `environment` block is left out unless you allow it
+  with `tool-keys`.
+
+An agent's timeline names each server it lacks and why.
+
+Through the relay, the agent gets only a loopback address and a token of its own.
+The relay, inside the workspace and outside the sandbox, adds your headers (and
+`Authorization: Basic` for a user name and password in the address) and connects
+to the address you configured:
+
+* The address must be HTTPS, or HTTP to the workspace or host (`127.0.0.1`,
+  `localhost`, `host.containers.internal`). A private address you configured is
+  allowed. Redirects are not followed, so configure the final address.
+* The agent chooses neither the address nor your headers. Of its own request
+  headers only those of the MCP protocol are passed on.
+* A key that the server sends back is replaced with `[key removed by oc-box]`,
+  and error pages are not passed on at all. Any configured header value of 8
+  characters or more counts as a key, so a project name sent in a header is also
+  removed from results. A server whose tools return a key in another form, such
+  as encoded or in pieces, can still disclose it.
+* A request is limited to 4 MiB, a reply or one event of a stream to 8 MiB, ten
+  minutes of silence and one hour in all.
+* The relay does not apply your permission rules. A shell command in the sandbox
+  can call it directly, and so use everything the server allows your key to do.
+
+A key inside the path of an address (`https://host/KEY/mcp`) or on a command line
+is not recognized and is copied into the agent's configuration.
+
+For local servers, `oc-box factory tool-keys [--allow SERVER] [--remove SERVER]`
+lists, or changes, the servers whose keys agents get. Both options can be
+repeated; `SERVER` is the name in your configuration, and at most 32 are kept.
+
+```sh
+oc-box factory tool-keys
+oc-box factory tool-keys --allow github
+oc-box factory tool-keys --remove github
+```
+
+The list is private state on your computer, one per workspace. Changing it starts
+nothing and applies to runs started from then on. Agents can read the
+`environment` values of a server you allow and, with open network access, could
+send them to any public server. Allow only keys with the least rights that do
+the job.
+
+Of the web search setting only the provider is copied, and formatter and language
+server settings are copied without their environment variables.
 
 ### factory — following and steering a run
 
@@ -2505,7 +2565,8 @@ Inside an agent's sandbox:
 * Of your workspace home, only language toolchain folders such as
   `~/.nvm/versions` or `~/.rustup` are visible: no Git, SSH, npm or cargo
   settings or credentials.
-* Services listening in the workspace or on the host are not reachable.
+* Services listening in the workspace or on the host are not reachable, except
+  an MCP server with keys that you configured there, through its relay.
 * Only committed files are there. Uncommitted changes and untracked or ignored
   files such as `.env` are not copied, and submodules and Git LFS content are not
   fetched.
@@ -2529,6 +2590,8 @@ Not protected:
   the same keys, edit your OpenCode configuration and change Factory's files.
 * The planner and builders load the project's OpenCode configuration, including
   plugins and MCP servers, inside their sandbox.
+* The environment of a server you allowed with `tool-keys` is inside the sandbox,
+  where agents can read it and send it away.
 * Applied changes are ordinary code in your project. Read the diff and the
   flagged files; checks and reviewers can miss problems or be misled.
 
