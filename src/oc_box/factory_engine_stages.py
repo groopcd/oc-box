@@ -2143,7 +2143,8 @@ def _checks_open(engine, args):
         agent.create(args["base"])
         steps = []
         if args["prepare"]:
-            steps = agent.prepare(args["prepare"], timeout=_WORK_TIMEOUT)
+            # No server starts here, and checks may need what installing built.
+            steps = agent.prepare(args["prepare"], timeout=_WORK_TIMEOUT, serve=False)
         if side == "head":
             _checkout(engine, agent, "head")
     except BaseException:

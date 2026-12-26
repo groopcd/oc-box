@@ -352,6 +352,28 @@ mkdir -p .git/info
 printf 'node_modules/\n__pycache__/\n.venv/\n' >>.git/info/exclude
 rm -rf ../setup
 """
+# After packages' code ran: what npm installed moves from the old checkout, given
+# as argument, into the new one. Without a committed lockfile npm installed nothing
+# and any node_modules was planted.
+_KEEP_SCRIPT = r"""
+import os, sys
+
+old = sys.argv[1]
+if os.path.isfile("clone/package-lock.json") and not os.path.islink(old):
+    for folder, names, _ in os.walk(old):
+        new = os.path.normpath(os.path.join("clone", os.path.relpath(folder, old)))
+        source = os.path.join(folder, "node_modules")
+        target = os.path.join(new, "node_modules")
+        if (
+            "node_modules" in names
+            and not os.path.islink(source)
+            and os.path.isfile(os.path.join(new, "package.json"))
+            and os.path.realpath(new) == os.path.abspath(new)
+            and not os.path.lexists(target)
+        ):
+            os.rename(source, target)
+        names[:] = [n for n in names if n != "node_modules" and n[:1] != "."]
+"""
 _STATUS_SCRIPT = r"""set -eu
 cd clone
 g() {
@@ -600,6 +622,7 @@ class Agent:
         self._password = secrets.token_urlsafe(32)
         self._gids = set()
         self._launching = threading.Lock()  # one launch, or stopping, at a time
+        self._as_installed = False  # packages' code ran and its leftovers remain
         self._steps = set()  # commands running to completion
         self._stops, self._cancelled = 0, False
         self._server = self._relay = self._original = self._drain = None
@@ -646,6 +669,7 @@ class Agent:
             "LANG": "C.UTF-8",
             "TMPDIR": "/tmp",
             "UV_PROJECT_ENVIRONMENT": venv,
+            "UV_CACHE_DIR": os.path.join(box, "uv-cache"),
             "UV_PYTHON_DOWNLOADS": "never",
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
             "OPENCODE_DISABLE_MODELS_FETCH": "1",
@@ -862,14 +886,17 @@ class Agent:
     def _public_addresses(self, host):
         return factory_relay.public_addresses(host, self._public)
 
-    def prepare(self, commands, *, timeout=900):
+    def prepare(self, commands, *, timeout=900, serve=True):
         """Run dependency commands that may reach the package registries only.
 
         Only possible before the agent first starts, so model-written code never
-        runs with that route open.
+        runs with that route open. Installing runs the packages' own code, so the
+        copy is then made anew, keeping the installed dependencies. Without
+        ``serve``, for a copy that never starts a server, it stays as installed.
         """
         self._require("ready")
         stops = self._stops
+        self._as_installed = True
         path = os.path.join(self._ctl, "registry.sock")
         proxy = factory_relay.EgressProxy(
             path, factory_relay.REGISTRY_HOSTS, resolve=self._public_addresses
@@ -900,7 +927,38 @@ class Agent:
         finally:
             proxy.close()
             self.egress_events = list(proxy.events)
+        if serve:
+            self._discard_leftovers(stops)
         return steps
+
+    def _discard_leftovers(self, stops):
+        """Leave only committed content and installed dependencies in the box.
+
+        The rest could hold configuration, plugins, Git settings or programs that
+        the server would load with the model relay and the network.
+        """
+        old = "installed-" + secrets.token_hex(8)
+        try:
+            _unlock(self.box)
+            os.rename(self.clone, os.path.join(self.box, old))  # follows no link
+        except OSError:
+            raise AgentError("clone") from None
+        for name in os.listdir(self.box):
+            if name not in (old, "venv", "node_modules", "uv-cache"):
+                _remove_tree(os.path.join(self.box, name))
+        for name in _SETUP_FOLDERS:
+            os.mkdir(os.path.join(self.box, name), 0o700)
+        self._copy(stops)
+        status, _, _ = self._run(
+            ["/usr/bin/python3", "-I", "-B", "-c", _KEEP_SCRIPT, old],
+            env=_STEP_ENV,
+            timeout=600,
+            stops=stops,
+        )
+        if status != 0:
+            raise AgentError("clone")
+        _remove_tree(os.path.join(self.box, old))
+        self._as_installed = False
 
     def run_step(
         self,
@@ -1049,6 +1107,8 @@ class Agent:
         """Start this agent's private, unmodified OpenCode server."""
         self._require("ready")
         stops = self._stops
+        if self._as_installed:
+            raise AgentError("state")
         if not self.project_config and self._steps:
             raise AgentError("state")  # before anything that would stop them
         try:
@@ -1081,6 +1141,7 @@ class Agent:
             _remove_tree(path)
             os.mkdir(path, 0o700)
         _remove_tree(self.venv)  # its programs would come first on PATH
+        _remove_tree(os.path.join(self.box, "uv-cache"))
 
     def _launch_server(self):
         """Start the relay and the server; return a descriptor of its output."""

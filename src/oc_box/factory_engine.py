@@ -651,12 +651,12 @@ class EngineAgent(factory_agent.Agent):
             models[self.route.model]["variants"] = [self._variant_entry]
         return config
 
-    def prepare(self, commands, *, timeout=900):
+    def prepare(self, commands, **options):
         def filled(part):
             return part.replace("{venv}", self.venv).replace("{box}", self.box)
 
         return super().prepare(
-            [[filled(part) for part in argv] for argv in commands], timeout=timeout
+            [[filled(part) for part in argv] for argv in commands], **options
         )
 
     def _spec(self, argv, **spec):
@@ -746,7 +746,7 @@ class NoteSocket:
 
 
 def _write_note_tool(agent):
-    """Copy the agent's tools into its box before anything untrusted ran."""
+    """Copy the agent's tools into its box, after any installation in it."""
     with open(os.path.join(os.path.dirname(__file__), "factory_note.py"), "rb") as file:
         source = file.read()
     folder = os.open(
@@ -1168,18 +1168,13 @@ class Engine:
             self.members[ident] = member
         try:
             checkout = agent.create(args["base"])
-            if tools and not setup:
-                _write_note_tool(agent)
             steps = agent.prepare(args["prepare"]) if args.get("prepare") else []
             if args.get("source"):
                 factory_engine_stages.load_bundle(self, agent, args["source"])
             if setup:
-                # Only now: an installation ran in the box and could have left
-                # something for OpenCode to load with the agent's keys.
                 factory_setup.write(agent.box, setup, factory_agent._remove_tree)
-                if tools:
-                    _write_note_tool(agent)
             if tools:
+                _write_note_tool(agent)
                 member.listener = NoteSocket(
                     forward[NOTE_PORT], lambda value: self._tool(member, value)
                 )

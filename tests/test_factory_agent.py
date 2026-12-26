@@ -780,6 +780,57 @@ class AgentLifecycleTests(AgentFixture):
         self.assertIn("403", steps[0].output)
         self.assertEqual(agent.egress_events, [("attacker.example", "denied")])
 
+    PLANT = (
+        "mkdir -p .opencode/plugins node_modules/dep ../venv/bin ../uv-cache\n"
+        "echo x >.opencode/plugins/x.js; echo {} >opencode.json; echo x >>app.py\n"
+        "echo opencode.json >>.git/info/exclude\n"
+        "git config core.fsmonitor /bin/false\n"
+        "for name in ../AGENTS.md ../package.json ../home/.gitconfig"
+        " ../config/x ../data/x ../venv/bin/tool; do echo x >$name; done\n"
+        "ln -s / ../link\n"
+    )
+
+    def installed(self, *, lockfile):
+        self.checkout()
+        if lockfile:
+            for name in ("package.json", "package-lock.json"):
+                (self.project / name).write_text("{}\n")
+                git(self.project, "add", name)
+            git(self.project, "commit", "-qm", "npm")
+        agent = self.agent()
+        agent.create()
+        return agent
+
+    def test_installing_leaves_only_committed_content_and_dependencies(self):
+        agent = self.installed(lockfile=True)
+        (step,) = agent.prepare([["sh", "-ec", self.PLANT]], timeout=60)
+        self.assertEqual(step.returncode, 0, step.output)
+        box, clone = Path(agent.box), Path(agent.clone)
+        self.assertFalse((clone / ".opencode").exists())
+        self.assertFalse((clone / "opencode.json").exists())
+        self.assertEqual((clone / "app.py").read_text(), "value = 2\n")
+        self.assertNotIn("fsmonitor", (clone / ".git/config").read_text())
+        self.assertNotIn("opencode", (clone / ".git/info/exclude").read_text())
+        self.assertTrue((clone / "node_modules/dep").is_dir())
+        self.assertTrue((box / "venv/bin/tool").is_file())
+        kept = set(factory_agent._SETUP_FOLDERS) - {"setup"}
+        self.assertEqual(set(os.listdir(box)), kept | {"clone", "uv-cache", "venv"})
+        for name in ("home", "config", "data"):
+            self.assertEqual(os.listdir(box / name), [], name)
+
+    def test_node_modules_without_a_lockfile_was_planted(self):
+        agent = self.installed(lockfile=False)
+        agent.prepare([["sh", "-ec", self.PLANT]], timeout=60)
+        self.assertFalse(Path(agent.clone, "node_modules").exists())
+
+    def test_a_copy_left_as_installed_never_starts_a_server(self):
+        agent = self.installed(lockfile=False)
+        agent.prepare([["sh", "-ec", self.PLANT]], timeout=60, serve=False)
+        self.assertTrue(Path(agent.clone, "opencode.json").is_file())
+        with self.assertRaises(factory_agent.AgentError) as raised:
+            agent.start()
+        self.assertEqual(raised.exception.code, "state")
+
     def test_one_agents_folder_cannot_be_taken_over_by_a_second(self):
         self.checkout()
         first = self.agent()
