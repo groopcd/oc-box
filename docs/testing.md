@@ -588,8 +588,10 @@ applications as handlers through `wslview`, and browser launch from
 `test/host-open-desktop-wsl2` branch.
 
 On 2026-12-26 the maintainer reported that every supported file type opened from
-Studio on their own computer. The version and desktop were not recorded, and
-terminal click opening was not part of that report.
+Studio on their own computer. The same day, with `2.1.523.dev0`, terminal click
+opening there opened `.txt`, `.md`, `.markdown`, PNG, `.html` and `.htm` files,
+including a name with spaces, and did not open an oversized text file, a `.py`
+file or a symbolic link. The desktop and terminal were not recorded.
 
 ### Experimental browser attachment adapter
 
