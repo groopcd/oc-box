@@ -285,6 +285,11 @@ def _print_run(protocol, run):
             tried = protocol.BASELINE_TEXT.get(check.get("baseline"))
             name = check["name"] + (f" ({tried})" if tried else "")
             print(f"  Check {name}: {command_text(check['argv'])}")
+            if "replaced" in check:
+                before = command_text(check["replaced"])
+                print(f"    {protocol.CHECK_REPLACED_TEXT}: {before}")
+            if check.get("restored"):
+                print("    " + protocol.CHECK_RESTORED_TEXT)
         for argv in plan["prepare"]:
             print(f"  Prepare: {command_text(argv)}")
     if run["agents"]:

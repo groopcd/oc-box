@@ -1246,6 +1246,54 @@ class PlannedCheckTests(OrchestratorCase):
         self.assertEqual(run["plan"]["checks"][0]["baseline"], "failed")
         self.assertEqual(len(self.engines.called("prompt", "planner")), 2)
 
+    def test_a_revision_replaces_failing_checks_but_drops_none(self):
+        asked, broken = ("python", "-m", "asked"), ("python", "-m", "broken")
+        unit = ["python", "-m", "unittest"]
+        self.engines.base_fails = {asked, broken}
+        # It leaves out the check the user asked for, rewrites a passing one,
+        # replaces a failing one and adds one.
+        self.engines.revised = [
+            {"name": "C0", "argv": ["false"]},
+            {"name": "C2", "argv": unit},
+            {"name": "New", "argv": ["git", "status"]},
+        ]
+        run_id, run = self.planned(self.checks(["true"], asked, broken))
+        passed = {"baseline": "passed"}
+        self.assertEqual(
+            run["plan"]["checks"],
+            [
+                {"name": "C0", "argv": ["true"], **passed},
+                {
+                    "name": "C1",
+                    "argv": list(asked),
+                    "baseline": "failed",
+                    "restored": True,
+                },
+                {"name": "C2", "argv": unit, **passed, "replaced": list(broken)},
+                {"name": "New", "argv": ["git", "status"], **passed},
+            ],
+        )
+        self.assertNotIn(["false"], self.tried())
+
+    def test_an_empty_revision_keeps_every_check(self):
+        self.engines.base_fails = {("false",)}
+        self.engines.revised = []
+        run_id, run = self.planned(self.checks(["true"], ["false"]))
+        self.assertEqual(
+            [(c["argv"], c.get("restored")) for c in run["plan"]["checks"]],
+            [(["true"], True), (["false"], True)],
+        )
+
+    def test_added_checks_never_push_one_out(self):
+        self.engines.base_fails = {("false",)}
+        self.engines.revised = [
+            {"name": f"N{n}", "argv": ["true", str(n)]} for n in range(4)
+        ]
+        run_id, run = self.planned(self.checks(["false"], ["true"], ["true", "x"]))
+        self.assertEqual(
+            [c["name"] for c in run["plan"]["checks"]], ["C0", "C1", "C2", "N0"]
+        )
+
     def test_an_unreadable_revision_keeps_the_first_checks(self):
         self.engines.base_fails = {("false",)}
         for reply in ("I cannot.", '```json\n{"checks": [{"argv": []}]}\n```'):

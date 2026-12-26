@@ -296,6 +296,9 @@ BASELINE_TEXT = {
     "passed": "passes on the unchanged code",
     "failed": "fails on the unchanged code",
 }
+# For a check the planner changed or tried to drop after seeing it fail there.
+CHECK_REPLACED_TEXT = "The planner replaced"
+CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
 # For a result with ``details_lost``, reopened after a restart.
 DETAILS_LOST_TEXT = (
     "Review and check details were not kept after a restart; read the diff."
@@ -627,10 +630,16 @@ _PLAN_CHECKS = _list(_object(_CHECK_FIELDS, _has_command), CHECKS, unique=("name
 
 def _viewed_check(value):
     # ``baseline`` says how it did on the unchanged code; an older coordinator
-    # sends none.
+    # sends none. ``replaced`` is the command the planner changed, and
+    # ``restored`` marks one it left out of its revision.
+    optional = {
+        "baseline": _choice(BASELINES),
+        "replaced": _ARGV,
+        "restored": _bool,
+    }
     fields = _CHECK_FIELDS
-    if type(value) is dict and "baseline" in value:
-        fields = {**fields, "baseline": _choice(BASELINES)}
+    if type(value) is dict:
+        fields = {**fields, **{key: optional[key] for key in optional if key in value}}
     return _object(fields, _has_command)(value)
 
 
@@ -942,11 +951,17 @@ def shown_plan(plan):
 
 
 def _shown_checks(checks):
+    def shown(argv):
+        return [visible(arg, raw=True) for arg in argv]
+
     return [
         {
             **check,
             "name": visible(check["name"], raw=True),
-            "argv": [visible(arg, raw=True) for arg in check["argv"]],
+            "argv": shown(check["argv"]),
+            **(
+                {"replaced": shown(check["replaced"])} if "replaced" in check else {}
+            ),
         }
         for check in checks
     ]

@@ -49,6 +49,27 @@ class RequestWordingTests(unittest.TestCase):
         self.assertIn(protocol.REQUEST_WARNINGS["system"], content)
         self.assertNotIn("For this run", content)
 
+    def test_a_plan_shows_what_the_planner_replaced_or_tried_to_drop(self):
+        checks = [
+            {"name": "A", "argv": ["true"], "replaced": ["make", "asked"]},
+            {"name": "B", "argv": ["false"], "restored": True},
+        ]
+        run = {
+            "plan": {
+                "revision": 1,
+                "summary": "",
+                "tasks": [],
+                "checks": checks,
+                "prepare": [],
+            },
+            "max_agents": 3,
+            "permissions": "ask",
+            "models": {role: "a/b" for role in protocol.ROLES},
+        }
+        content = str(tui_orch.plan_content(run))
+        self.assertIn(f"{protocol.CHECK_REPLACED_TEXT}: make asked", content)
+        self.assertIn(protocol.CHECK_RESTORED_TEXT, content)
+
 
 @unittest.skipUnless(AVAILABLE, "Textual is not installed")
 class OrchestratorViewTests(OrchestratorViewCase):

@@ -328,6 +328,16 @@ test("a plan says how each check did on the unchanged code", () => {
   assert.match(text, /^ {2}C: true$/m)
 })
 
+test("a plan gives the original of a replaced or dropped check", () => {
+  const checks = [
+    { name: "A", argv: ["true"], baseline: "passed", replaced: ["make", "asked for"] },
+    { name: "B", argv: ["false"], baseline: "failed", restored: true },
+  ]
+  const text = planText({ ...run.plan, checks })
+  assert.match(text, /^ {4}The planner replaced: make 'asked for'$/m)
+  assert.match(text, /^ {4}The planner tried to drop this check, so it stays\.$/m)
+})
+
 test("actions are offered only where the coordinator would take them", () => {
   const agent = { id: "t1", role: "builder", state: "working" }
   const of = (state, extra = {}) => ({ ...run, state, agents: [agent], plan: run.plan, ...extra })

@@ -750,6 +750,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         const tone = check.baseline === "passed" ? "ok" : "warn";
         item.append(" ", element("span", tried, `studio-orch-pill studio-orch-${tone}`));
       }
+      if (check?.replaced) {
+        const before = element("p", `${view.words.check_replaced}: `, "studio-orch-warning");
+        before.append(element("code", commandText(check.replaced)));
+        item.append(before);
+      }
+      if (check?.restored) item.append(element("p", view.words.check_restored, "studio-orch-warning"));
       return item;
     });
     list(ui["plan-prepare"], plan.prepare.map(commandText), command => {

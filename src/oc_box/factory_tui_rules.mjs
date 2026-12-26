@@ -518,6 +518,9 @@ export const BASELINE_TEXT = {
   passed: "passes on the unchanged code",
   failed: "fails on the unchanged code",
 }
+// For a check the planner changed or tried to drop after seeing it fail there.
+export const CHECK_REPLACED_TEXT = "The planner replaced"
+export const CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
 // A request that cannot be shown whole says so in its message.
 export const HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
 export const HIDDEN_PATTERNS_NOTICE =
@@ -682,9 +685,13 @@ export function planText(plan, systemInstalls = false) {
     if (task.paths.length) lines.push(`  Paths: ${task.paths.map(name).join(", ")}`)
   })
   lines.push("", "Checks, run offline on the combined changes")
-  lines.push(...plan.checks.map((check) => {
+  lines.push(...plan.checks.flatMap((check) => {
     const tried = BASELINE_TEXT[check.baseline]
-    return `  ${name(check.name)}${tried ? ` (${tried})` : ""}: ${commandText(check.argv)}`
+    return [
+      `  ${name(check.name)}${tried ? ` (${tried})` : ""}: ${commandText(check.argv)}`,
+      ...(check.replaced ? [`    ${CHECK_REPLACED_TEXT}: ${commandText(check.replaced)}`] : []),
+      ...(check.restored ? [`    ${CHECK_RESTORED_TEXT}`] : []),
+    ]
   }))
   if (!plan.checks.length) lines.push("  None: the result will not be tested.")
   if (plan.prepare.length) {

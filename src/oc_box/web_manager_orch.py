@@ -62,6 +62,8 @@ def _words(run):
         "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]] + option,
         "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
         "network": protocol.NETWORK_WARNING,
+        "check_replaced": protocol.CHECK_REPLACED_TEXT,
+        "check_restored": protocol.CHECK_RESTORED_TEXT,
         "details_lost": (
             protocol.DETAILS_LOST_TEXT if result.get("details_lost") else ""
         ),

@@ -274,6 +274,30 @@ class ProtocolTests(unittest.TestCase):
         claimed = {**PLAN, "checks": [{**check, "baseline": "passed"}]}
         self.assertIsNone(protocol.parse_plan(json.dumps(claimed)))
 
+    def test_a_viewed_check_may_give_the_command_it_replaced(self):
+        check = {"name": "Unit", "argv": ["true"], "baseline": "passed"}
+        view = {
+            "revision": 1,
+            "summary": "",
+            "tasks": PLAN["tasks"],
+            "prepare": [],
+        }
+        for marked in ({"replaced": ["make", "test"]}, {"restored": True}):
+            self.assertTrue(
+                protocol._PLAN_VIEW({**view, "checks": [{**check, **marked}]})
+            )
+        for bad in ({"replaced": []}, {"replaced": "x"}, {"restored": "yes"}):
+            self.assertFalse(
+                protocol._PLAN_VIEW({**view, "checks": [{**check, **bad}]})
+            )
+        # It is shown as strictly as the command that will run.
+        hidden = {**check, "replaced": ["rm\u202e"]}
+        [shown] = protocol.shown_plan({**view, "checks": [hidden]})["checks"]
+        self.assertNotIn("\u202e", shown["replaced"][0])
+        for marked in ({"replaced": ["true"]}, {"restored": True}):
+            claimed = {**PLAN, "checks": [{"name": "U", "argv": ["a"], **marked}]}
+            self.assertIsNone(protocol.parse_plan(json.dumps(claimed)))
+
     def test_the_plan_is_the_last_json_block_or_the_whole_reply(self):
         expected = {key: PLAN[key] for key in PLAN if key != "version"}
         block = f"```json\n{json.dumps(PLAN, indent=2)}\n```"

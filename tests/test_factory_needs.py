@@ -406,6 +406,47 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn(protocol.SYSTEM_INSTALLS_TEXT, shown)
         self.assertIn(f"factory answer {run['id']} q7 once|deny\n", shown)
 
+    def test_show_gives_the_original_of_a_replaced_or_dropped_check(self):
+        plan = {
+            "revision": 1,
+            "summary": "s",
+            "tasks": [],
+            "checks": [
+                {
+                    "name": "A",
+                    "argv": ["true"],
+                    "baseline": "passed",
+                    "replaced": ["python3", "-m", "asked for"],
+                },
+                {
+                    "name": "B",
+                    "argv": ["false"],
+                    "baseline": "failed",
+                    "restored": True,
+                },
+            ],
+            "prepare": [],
+        }
+        run = collections.defaultdict(
+            lambda: None,
+            id="F-" + "0" * 16,
+            state="awaiting_plan",
+            warnings=[],
+            agents=[],
+            requests=[],
+            notes=[],
+            stages=[],
+            plan=plan,
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        self.assertIn(
+            f"    {protocol.CHECK_REPLACED_TEXT}: python3 -m 'asked for'\n",
+            output.getvalue(),
+        )
+        self.assertIn(f"    {protocol.CHECK_RESTORED_TEXT}\n", output.getvalue())
+
     def test_system_packages_by_the_supervisor_are_opted_into_on_the_command_line(self):
         options = factory_cli.parser()
         goal = options.parse_args(["goal", "--model", "a/b"])
@@ -542,6 +583,15 @@ class SupervisorTests(RequestCase):
         run_id = self.start(max_agents=1, **changes)
         self.until(lambda: self.engines.agents.get((run_id, "t1"), [0, 0, 0])[2] == 1)
         return run_id
+
+    def test_planner_and_builders_are_told_to_request_a_new_dependency(self):
+        run_id = self.building()
+        planner = self.engines.prompts[run_id, "planner"][0]
+        builder = self.engines.prompts[run_id, "t1"][0]
+        for prompt in (planner, builder):
+            self.assertIn("factory_request", prompt)
+            self.assertIn("requirements.txt, pyproject.toml or package.json", prompt)
+        self.assertIn("name it in your summary", planner)
 
     def test_a_turn_ends_only_after_its_answer(self):
         run_id = self.building()

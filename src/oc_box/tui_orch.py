@@ -307,6 +307,12 @@ def plan_content(run):
             name += f" ({note})"
         row = f"  {name}: {_line(command_text(check['argv']))}\n"
         parts.append((row, "$warning") if tried == "failed" else row)
+        if "replaced" in check:
+            before = _line(command_text(check["replaced"]))
+            row = f"    {protocol.CHECK_REPLACED_TEXT}: {before}\n"
+            parts.append((row, "$warning"))
+        if check.get("restored"):
+            parts.append((f"    {protocol.CHECK_RESTORED_TEXT}\n", "$warning"))
     if not plan["checks"]:
         parts.append(("  None: the result will not be tested.\n", "$warning"))
     if plan["prepare"]:

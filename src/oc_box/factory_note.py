@@ -42,10 +42,10 @@ _TOOL = {
 _REQUEST = {
     "name": "request",
     "description": (
-        "Ask for what your copy lacks: a package the project does not install "
-        "(a test tool too), a system package or a local service. Ask before you "
-        "depend on it: a package you only install yourself is missing where the "
-        "checks run. The answer arrives as a message."
+        "Ask for a package the project does not already declare (one you add to "
+        "its dependency files and a test tool too), a system package or a local "
+        "service. Ask before you depend on it: the checks do not have a package "
+        "you only installed or declared yourself. The answer arrives as a message."
     ),
     "inputSchema": {
         "type": "object",

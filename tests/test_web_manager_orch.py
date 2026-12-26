@@ -220,6 +220,10 @@ class StudioOrchestratorTests(unittest.TestCase):
             },
         )
         self.assertIn(protocol.SYSTEM_INSTALLS_TEXT, words["warnings"])
+        self.assertEqual(
+            (words["check_replaced"], words["check_restored"]),
+            (protocol.CHECK_REPLACED_TEXT, protocol.CHECK_RESTORED_TEXT),
+        )
 
     def test_the_words_name_failed_checks_and_say_what_is_kept(self):
         run = {
