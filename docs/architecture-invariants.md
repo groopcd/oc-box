@@ -387,7 +387,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   anything but `1`: an unrecognised value must turn it off. See
   [the design](plans/factory-native-ui.md).
   - Any process in the container can use it. By decision, that includes starting
-    runs, approving plans and answering permission and network requests. Apply
+    runs, approving plans and answering permission, network, package and service
+    requests. Apply
     is the exception: only the host's own screen may send `orch_apply`. Never
     forward it, or accept `ack_flags`/`ack_findings`, from the channel.
   - The relay is not a security boundary. The gateway treats every byte as
@@ -439,7 +440,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     workspace stop was asked for.
   - The private copy holds only what is reachable from the pinned commit. Do not
     use a local clone: it copies staged and stashed content.
-  - The only ways out are coordinator sockets (model relay, note tool, the
+  - The only ways out are coordinator sockets (model relay, note and request tools, the
     relay to keyed MCP servers, and either approved hosts or an open agent's
     proxy and resolver). Never share the
     container's network. Inside, the forwarder serves them on loopback, port 53
@@ -625,9 +626,33 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     as data, and may revise the checks once, never again; a reply that cannot be
     read keeps them. A plan view's `baseline` is optional, as older coordinators
     send none; a known one is not run again after the build.
+- **Factory requests for packages and services (`factory_needs.py`,
+  `factory_orch.py`, `factory_engine.py`, `factory_note.py`):** Only builders and
+  the resolver get `factory_request`. The coordinator decides; the engine only
+  reports and carries out. Nothing is approved without the supervisor's parsed
+  verdict or the user's answer, whatever `ask` or `auto` say, and a supervisor
+  that cannot decide leaves it to the user.
+  - Check every name with `factory_needs.parse` at the tool, in the coordinator
+    and again before an install: registry or repository names and exact versions
+    only, never an address, path, file, option or range, and never through a
+    shell. apt-get reads an unknown name as a pattern and `name-` as a removal.
+  - The supervisor is the planner's own read-only session, kept open until the
+    reviewers start. It holds no slot, spends the run's budget, takes one request
+    at a time and never ends the run. A turn waits for its answers. Reviewers
+    take no part; they are only told what was added.
+  - System packages go to the user unless the run was started with
+    `system_installs`, services unless they are on the user's list
+    (`services.json`, read at planning). The engine installs as root in the
+    workspace container: it never stops or repeats a package manager, stays until
+    one ends, and an unconfirmed install is never tried again.
+  - Approved Python and npm packages are added to the preparation of later agents
+    and check copies, so they arrive over the registry route before model-written
+    code is checked out: wheels only, no npm scripts, and outside the checkout
+    (`{venv}`, `{box}`).
 - **Factory goals, plans and notes stay in memory:** Persist only run facts
   (`factory/orch-v1.json`): never goals, titles, plans, task text, notes,
-  questions, commands, grants, transcripts, findings, output or keys, there or in
+  questions, requests, package names or reasons, commands, grants, transcripts,
+  findings, output or keys, there or in
   logs, argv or project files. An agent's own database holds its prompts only in
   its sandbox folder, which goes when the agent finishes. The combined bundle and
   diff stay in the workspace home until apply or discard; after a restart `ready`

@@ -716,6 +716,8 @@ Options of \fBgoal\fR:
 .IP "\(bu" 2
 \fB\-\-agents 1\fR to \fB4\fR sets how many of the run's agents work at once (default 3).
 .IP "\(bu" 2
+\fB\-\-supervisor\-installs\fR lets the run's supervisor approve system packages; by default you decide each one. See \fBfactory — package and service requests\fR\&. The screens do not offer this option.
+.IP "\(bu" 2
 \fB\-\-base\fR takes \fBHEAD\fR (default) or a full commit ID.
 .PP
 The goal, up to 4000 UTF\-8 bytes, is read from stdin and never from arguments; at a terminal, finish it with Ctrl\-D. The text of \fBmessage\fR (2000 bytes) and of \fBanswer \-\-reply\fR (1000 bytes) is read the same way.
@@ -752,11 +754,11 @@ The planner, builders and the conflict resolver can reach every public website a
 .IP "\(bu" 2
 Each agent keeps a private network of its own. Name lookups work inside it, and traffic leaves through a proxy set in the \fBHTTP_PROXY\fR and \fBHTTPS_PROXY\fR variables. SSH, other raw TCP or UDP clients and programs that ignore these variables have no network.
 .IP "\(bu" 2
-Local and private addresses are refused: the workspace container, your computer (also as \fBhost.containers.internal\fR) and your local network, including directly connected networks and gateways that use public addresses, on any of your computer's interfaces. The run checks them again every few seconds; if it cannot, agents reach nothing public. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable. Only an exact host and port that was enabled for the run would open, and no command or screen enables one yet. A remote MCP server that your configuration puts there is reached through its relay; see \fBfactory — MCP servers and their keys\fR\&.
+Local and private addresses are refused: the workspace container, your computer (also as \fBhost.containers.internal\fR) and your local network, including directly connected networks and gateways that use public addresses, on any of your computer's interfaces. The run checks them again every few seconds; if it cannot, agents reach nothing public. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable until an agent asks for its exact host and port and that is approved; see \fBfactory — package and service requests\fR\&. A remote MCP server that your configuration puts there is reached through its relay; see \fBfactory — MCP servers and their keys\fR\&.
 .IP "\(bu" 2
 An agent that reads a hostile web page, package or tool result can send anything it can read to any public server, including your committed files and their history. Use Factory only on projects for which you accept that.
 .PP
-Agents can install Python and npm packages for themselves, which do not reach the check copy. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: \fBuv.lock\fR uses \fBuv sync \-\-frozen \-\-all\-extras\fR, so checks can import optional extras, and \fBuv sync \-\-frozen\fR if that fails (for example when extras conflict). Otherwise \fBrequirements.txt\fR is installed into a virtual environment. \fBpackage\-lock.json\fR uses \fBnpm ci \-\-ignore\-scripts\fR\&. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
+Agents can install Python and npm packages for themselves, which reach the check copy only when requested and approved. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: \fBuv.lock\fR uses \fBuv sync \-\-frozen \-\-all\-extras\fR, so checks can import optional extras, and \fBuv sync \-\-frozen\fR if that fails (for example when extras conflict). Otherwise \fBrequirements.txt\fR is installed into a virtual environment. \fBpackage\-lock.json\fR uses \fBnpm ci \-\-ignore\-scripts\fR\&. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
 .PP
 Builders can send short notes through the coordinator: a finding, a changed interface, a blocker or a question, to one task, all builders or the coordinator. An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A received note is labelled as information from another agent, not from you. The planner and reviewers get none. \fBmessage RUN_ID AGENT_ID\fR sends a builder your own message. \fBshow\fR lists notes and whether they were delivered.
 .SS factory — MCP servers and their keys
@@ -798,6 +800,37 @@ oc\-box factory tool\-keys \-\-remove github
 The list is private state on your computer, one per workspace. Changing it starts nothing and applies to runs started from then on. Agents can read the \fBenvironment\fR values of a server you allow and, with open network access, could send them to any public server. Allow only keys with the least rights that do the job.
 .PP
 Of the rest of your setup, what could hold a key is left out: of the web search setting only the provider is copied, formatter and language server settings only when they are just on or off, and a subagent's definition without its \fBrequest\fR headers and body. Plugin options lose fields named like a key, token, secret, password, auth, cookie or header, and URLs with a user name or a query. Instruction, skill and plugin addresses with either are not used at all.
+.SS factory — package and service requests
+.PP
+Builders and the conflict resolver can ask for what their copy lacks with the \fBfactory_request\fR tool: a Python or npm package the project does not install (a test tool too), a system package or a local service, with a one\-line reason. The planner's session stays open as the run's supervisor. It only reads, holds no agent slot and spends the same model budgets. Reviewers take no part; they are told which packages were added, to see that the changes declare what they need. An agent gets the answer as a message, its turn is not over while it waits, and it may ask again.
+.PP
+| Request | When approved | Who decides | | \-\-\- | \-\-\- | \-\-\- | | Python or npm package | Installed into the check copies and into agents started later; the agent that asked installs it in its own copy | The supervisor | | System package | Installed into the workspace container, which your OpenCode session shares, and kept until \fBoc\-box reset\fR | You; the supervisor with \fB\-\-supervisor\-installs\fR | | Local service, \fBHOST:PORT\fR | Opened to every agent of the run | The supervisor for services on your list; otherwise you |
+.PP
+The supervisor approves, refuses with a reason or suggests something else. When it cannot decide, because it stopped, ran out of its budget, took over five minutes or twice gave a reply that could not be read, the request comes to you. Nothing is approved without a decision, and \fBask\fR or \fBauto\fR permissions change nothing about who decides. Answer yours with \fBanswer RUN_ID REQUEST_ID once\fR or \fBdeny\fR; \fB\-\-reply\fR adds your message, such as what to use instead. The screens offer **Approve** and **Deny**. Every request and decision is among the run's notes.
+.PP
+Approving a package does not add it to your project: the change has to declare it, for example in \fBrequirements.txt\fR or \fBpackage.json\fR\&.
+.PP
+Whatever a model says, these limits hold:
+.IP "\(bu" 2
+Only plain names from the public Python and npm registries or the distribution's configured repositories: no addresses, paths, files, options, version ranges or extras. A Python or npm name may carry an exact version, \fBname==1.2.3\fR or \fBname@1.2.3\fR; a system package may not.
+.IP "\(bu" 2
+At most 8 names in a request, 5 requests of an agent and 12 of a run.
+.IP "\(bu" 2
+The check copies take Python packages as prebuilt wheels only, and run no npm install scripts.
+.IP "\(bu" 2
+System packages need \fBzypper\fR, \fBdnf\fR or \fBapt\-get\fR in the workspace container. Their scripts run as root there, outside the agents' sandbox. An installation whose outcome could not be confirmed is not tried again.
+.PP
+\fBoc\-box factory services [\-\-allow HOST:PORT] [\-\-remove HOST:PORT]\fR lists, or changes, the local services the supervisor may open. Both options can be repeated, an IPv6 address is written \fB[ADDRESS]:PORT\fR, and at most 32 are kept.
+.PP
+.nf
+.fam C
+oc\-box factory services
+oc\-box factory services \-\-allow host.containers.internal:11434
+oc\-box factory services \-\-remove host.containers.internal:11434
+.fam T
+.fi
+.PP
+The list is private state on your computer, one per workspace, and applies to runs started from then on. Agents reach an opened service through the proxy variables, as websites; for a loopback name such as \fBlocalhost\fR they have to clear \fBNO_PROXY\fR, which skips it. A service that runs commands, such as a remote shell, a container engine or another agent server, is a way out of the sandbox: do not list or approve one.
 .SS factory — following and steering a run
 .PP
 \fBshow\fR lists the plan, agents, open questions, notes, changed and flagged files, checks and reviews; \fBruns\fR, \fBshow\fR and \fBagent\-models\fR accept \fB\-\-json\fR\&. \fBtranscript RUN_ID AGENT_ID\fR prints an agent's activity. \fBstatus\fR says whether Factory is running and lists its runs, without starting anything; it accepts \fB\-\-json\fR too.
@@ -813,7 +846,7 @@ A builder that fails, reaches a limit, or reports a blocker without changing any
 .PP
 \fB/\:factory\fR, or **Open Factory** in the command palette, shows Factory as screens of the running OpenCode terminal. \fBesc\fR goes back.
 .PP
-| Screen | Keys | | \-\-\- | \-\-\- | | Runs, grouped by what they need | arrows and \fBenter\fR open a run; \fBn\fR new goal; \fBo\fR models; \fBc\fR clear finished runs; \fBs\fR start Factory when it is not running | | New goal, several lines of text | \fBctrl+s\fR, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions | | One run | read \fBp\fR plan, \fBr\fR results, \fBd\fR changes, \fBw\fR waiting questions, \fBt\fR transcripts, \fBo\fR check output, \fBn\fR notes; \fBz\fR pause or resume; \fBg\fR message an agent; \fBs\fR stop an agent or the run; \fBy\fR apply; \fBx\fR discard; \fBX\fR remove | | A question | \fBo\fR allow once, \fBR\fR allow for this run, \fBd\fR deny, with an optional reply |
+| Screen | Keys | | \-\-\- | \-\-\- | | Runs, grouped by what they need | arrows and \fBenter\fR open a run; \fBn\fR new goal; \fBo\fR models; \fBc\fR clear finished runs; \fBs\fR start Factory when it is not running | | New goal, several lines of text | \fBctrl+s\fR, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions | | One run | read \fBp\fR plan, \fBr\fR results, \fBd\fR changes, \fBw\fR waiting questions, \fBt\fR transcripts, \fBo\fR check output, \fBn\fR notes; \fBz\fR pause or resume; \fBg\fR message an agent; \fBs\fR stop an agent or the run; \fBy\fR apply; \fBx\fR discard; \fBX\fR remove | | A question | \fBo\fR allow once (approve a package or service), \fBR\fR allow for this run, \fBd\fR deny, with an optional reply |
 .PP
 A plan or a question is approved or allowed only after all of it has been on screen, a second after the last row. Jumping to the end does not count, nor do rows under a dialog or a toast. Stop, discard and remove use a list that starts on keeping what there is. A finished run that keeps no results is only removed.
 .PP
@@ -821,7 +854,7 @@ A plan or a question is approved or allowed only after all of it has been on scr
 .PP
 An apply that did not finish is recovered on your computer. The run's screen shows the command, \fBoc\-box factory recover RUN_ID\fR, to run in the project folder.
 .PP
-**This is on by default, even if you never use Factory.** While a window that offers \fB/\:factory\fR is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission and network questions**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and \fBoc\-box stop\fR ends it. It can also draw a look\-alike over your terminal. It cannot apply changes.
+**This is on by default, even if you never use Factory.** While a window that offers \fB/\:factory\fR is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission and network questions and package and service requests**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and \fBoc\-box stop\fR ends it. It can also draw a look\-alike over your terminal. It cannot apply changes.
 .PP
 To turn this off, save \fBoc\-box preferences \-\-factory off\fR for the workspace, or start once with \fB\-\-no\-factory\fR; there is then no \fB/\:factory\fR\&. To turn off only the channel, set \fBOC_BOX_FACTORY_CHANNEL\fR to any value but \fB1\fR, such as \fB0\fR, before \fBoc\-box start\fR; \fB/\:factory\fR then says that its screens are off, and you use the dashboard or the host commands.
 .PP
@@ -915,11 +948,11 @@ Inside an agent's sandbox:
 .IP "\(bu" 2
 There are no new pseudo\-terminals, no \fB/\:dev/\:tty\fR and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
 .IP "\(bu" 2
-System folders are read\-only, so system packages cannot be installed.
+System folders are read\-only, so an agent cannot install system packages itself; it can ask for them.
 .IP "\(bu" 2
 Of your workspace home, only language toolchain folders such as \fB~/\:.nvm/\:versions\fR or \fB~/\:.rustup\fR are visible: no Git, SSH, npm or cargo settings or credentials.
 .IP "\(bu" 2
-Services listening in the workspace or on the host are not reachable, except a remote MCP server that you configured there, through its relay.
+Services listening in the workspace or on the host are not reachable, except one approved for the run and a remote MCP server that you configured there, through its relay.
 .IP "\(bu" 2
 Only committed files are there. Uncommitted changes and untracked or ignored files such as \fB\&.env\fR are not copied, and submodules and Git LFS content are not fetched.
 .IP "\(bu" 2

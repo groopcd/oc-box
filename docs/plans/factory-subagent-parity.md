@@ -168,6 +168,11 @@ as root in the workspace container, outside the agent sandbox, which is why it i
 not the supervisor's by default. A local service that runs commands would be a way
 out of the sandbox, which is why the supervisor cannot open an unlisted one.
 
+As built (step 2f): the tool is `factory_request`; a decision the supervisor cannot
+give goes to the user; package copies take Python wheels only and no npm scripts;
+system packages take no version. See the [CLI reference](../cli.md#factory--package-and-service-requests)
+and [the invariants](../architecture-invariants.md).
+
 ### Network
 
 The private network namespace stays. The changes are a DNS forwarder, a proxy

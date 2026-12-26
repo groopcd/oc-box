@@ -2127,6 +2127,9 @@ Options of `goal`:
 * `--approval ask` (default) waits for you to approve the plan; `start` does not.
 * `--permissions ask` (default) or `auto`.
 * `--agents 1` to `4` sets how many of the run's agents work at once (default 3).
+* `--supervisor-installs` lets the run's supervisor approve system packages; by
+  default you decide each one. See `factory — package and service requests`. The
+  screens do not offer this option.
 * `--base` takes `HEAD` (default) or a full commit ID.
 
 The goal, up to 4000 UTF-8 bytes, is read from stdin and never from arguments; at
@@ -2215,16 +2218,17 @@ permission modes. Reviewers and checks have no network.
   seconds; if it cannot, agents reach nothing public.
   A machine that your network reaches through a further router by a public
   address counts as public. So a model server or database that runs locally is
-  not reachable. Only an exact host and port that was enabled for the run would
-  open, and no command or screen enables one yet. A remote MCP server that
-  your configuration puts there is reached through its relay; see
+  not reachable until an agent asks for its exact host and port and that is
+  approved; see `factory — package and service requests`. A remote MCP server
+  that your configuration puts there is reached through its relay; see
   `factory — MCP servers and their keys`.
 * An agent that reads a hostile web page, package or tool result can send
   anything it can read to any public server, including your committed files and
   their history. Use Factory only on projects for which you accept that.
 
-Agents can install Python and npm packages for themselves, which do not reach
-the check copy. Dependencies are installed before a builder or a check copy
+Agents can install Python and npm packages for themselves, which reach the check
+copy only when requested and approved. Dependencies are installed before a
+builder or a check copy
 starts working, from the public Python and npm registries, by fixed rules for
 files in the project's top folder: `uv.lock` uses
 `uv sync --frozen --all-extras`, so checks can import optional extras, and
@@ -2305,6 +2309,64 @@ headers and body. Plugin options lose fields named like a key, token, secret,
 password, auth, cookie or header, and URLs with a user name or a query.
 Instruction, skill and plugin addresses with either are not used at all.
 
+### factory — package and service requests
+
+Builders and the conflict resolver can ask for what their copy lacks with the
+`factory_request` tool: a Python or npm package the project does not install (a
+test tool too), a system package or a local service, with a one-line reason. The
+planner's session stays open as the run's supervisor. It only reads, holds no
+agent slot and spends the same model budgets. Reviewers take no part; they are
+told which packages were added, to see that the changes declare what they need.
+An agent gets the answer as a message, its turn is not over while it waits, and
+it may ask again.
+
+| Request | When approved | Who decides |
+| --- | --- | --- |
+| Python or npm package | Installed into the check copies and into agents started later; the agent that asked installs it in its own copy | The supervisor |
+| System package | Installed into the workspace container, which your OpenCode session shares, and kept until `oc-box reset` | You; the supervisor with `--supervisor-installs` |
+| Local service, `HOST:PORT` | Opened to every agent of the run | The supervisor for services on your list; otherwise you |
+
+The supervisor approves, refuses with a reason or suggests something else. When it
+cannot decide, because it stopped, ran out of its budget, took over five minutes
+or twice gave a reply that could not be read, the request comes to you. Nothing is
+approved without a decision, and `ask` or `auto` permissions change nothing about
+who decides. Answer yours with `answer RUN_ID REQUEST_ID once` or `deny`;
+`--reply` adds your message, such as what to use instead. The screens offer
+**Approve** and **Deny**. Every request and decision is among the run's notes.
+
+Approving a package does not add it to your project: the change has to declare
+it, for example in `requirements.txt` or `package.json`.
+
+Whatever a model says, these limits hold:
+
+* Only plain names from the public Python and npm registries or the
+  distribution's configured repositories: no addresses, paths, files, options,
+  version ranges or extras. A Python or npm name may carry an exact version,
+  `name==1.2.3` or `name@1.2.3`; a system package may not.
+* At most 8 names in a request, 5 requests of an agent and 12 of a run.
+* The check copies take Python packages as prebuilt wheels only, and run no npm
+  install scripts.
+* System packages need `zypper`, `dnf` or `apt-get` in the workspace container.
+  Their scripts run as root there, outside the agents' sandbox. An installation
+  whose outcome could not be confirmed is not tried again.
+
+`oc-box factory services [--allow HOST:PORT] [--remove HOST:PORT]` lists, or
+changes, the local services the supervisor may open. Both options can be
+repeated, an IPv6 address is written `[ADDRESS]:PORT`, and at most 32 are kept.
+
+```sh
+oc-box factory services
+oc-box factory services --allow host.containers.internal:11434
+oc-box factory services --remove host.containers.internal:11434
+```
+
+The list is private state on your computer, one per workspace, and applies to runs
+started from then on. Agents reach an opened service through the proxy variables,
+as websites; for a loopback name such as `localhost` they have to clear
+`NO_PROXY`, which skips it. A service that runs commands, such as a remote shell,
+a container engine or another agent server, is a way out of the sandbox: do not
+list or approve one.
+
 ### factory — following and steering a run
 
 `show` lists the plan, agents, open questions, notes, changed and flagged files,
@@ -2356,7 +2418,7 @@ of the running OpenCode terminal. `esc` goes back.
 | Runs, grouped by what they need | arrows and `enter` open a run; `n` new goal; `o` models; `c` clear finished runs; `s` start Factory when it is not running |
 | New goal, several lines of text | `ctrl+s`, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions |
 | One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `s` stop an agent or the run; `y` apply; `x` discard; `X` remove |
-| A question | `o` allow once, `R` allow for this run, `d` deny, with an optional reply |
+| A question | `o` allow once (approve a package or service), `R` allow for this run, `d` deny, with an optional reply |
 
 A plan or a question is approved or allowed only after all of it has been on
 screen, a second after the last row. Jumping to the end does not count, nor do
@@ -2381,7 +2443,8 @@ shows the command, `oc-box factory recover RUN_ID`, to run in the project folder
 offers `/factory` is open, any program in the workspace, outside the agents'
 sandboxes, can use what these screens use. It can start Factory and paid runs on
 your host, read runs, **approve plans and answer permission and network
-questions**, message, stop, discard and remove finished runs. Its runs keep the
+questions and package and service requests**, message, stop, discard and remove
+finished runs. Its runs keep the
 workspace running until they end; one that waits for you or is paused does not
 end by itself, and `oc-box stop` ends it. It can also draw a look-alike over your
 terminal. It cannot apply changes.
@@ -2592,12 +2655,14 @@ Inside an agent's sandbox:
 * `ps`, `pkill` and libraries such as `psutil` fail, so tests that use them fail.
 * There are no new pseudo-terminals, no `/dev/tty` and no GPU, KVM or other
   special devices, and no mounting, new namespaces or containers.
-* System folders are read-only, so system packages cannot be installed.
+* System folders are read-only, so an agent cannot install system packages
+  itself; it can ask for them.
 * Of your workspace home, only language toolchain folders such as
   `~/.nvm/versions` or `~/.rustup` are visible: no Git, SSH, npm or cargo
   settings or credentials.
 * Services listening in the workspace or on the host are not reachable, except
-  a remote MCP server that you configured there, through its relay.
+  one approved for the run and a remote MCP server that you configured there,
+  through its relay.
 * Only committed files are there. Uncommitted changes and untracked or ignored
   files such as `.env` are not copied, and submodules and Git LFS content are not
   fetched.

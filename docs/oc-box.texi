@@ -758,6 +758,8 @@ Options of @code{goal}:
 @item
 @code{--agents 1} to @code{4} sets how many of the run's agents work at once (default 3).
 @item
+@code{--supervisor-installs} lets the run's supervisor approve system packages; by default you decide each one. See @code{factory — package and service requests}. The screens do not offer this option.
+@item
 @code{--base} takes @code{HEAD} (default) or a full commit ID.
 @end itemize
 
@@ -802,12 +804,12 @@ The planner, builders and the conflict resolver can reach every public website a
 @item
 Each agent keeps a private network of its own. Name lookups work inside it, and traffic leaves through a proxy set in the @code{HTTP_PROXY} and @code{HTTPS_PROXY} variables. SSH, other raw TCP or UDP clients and programs that ignore these variables have no network.
 @item
-Local and private addresses are refused: the workspace container, your computer (also as @code{host.containers.internal}) and your local network, including directly connected networks and gateways that use public addresses, on any of your computer's interfaces. The run checks them again every few seconds; if it cannot, agents reach nothing public. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable. Only an exact host and port that was enabled for the run would open, and no command or screen enables one yet. A remote MCP server that your configuration puts there is reached through its relay; see @code{factory — MCP servers and their keys}.
+Local and private addresses are refused: the workspace container, your computer (also as @code{host.containers.internal}) and your local network, including directly connected networks and gateways that use public addresses, on any of your computer's interfaces. The run checks them again every few seconds; if it cannot, agents reach nothing public. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable until an agent asks for its exact host and port and that is approved; see @code{factory — package and service requests}. A remote MCP server that your configuration puts there is reached through its relay; see @code{factory — MCP servers and their keys}.
 @item
 An agent that reads a hostile web page, package or tool result can send anything it can read to any public server, including your committed files and their history. Use Factory only on projects for which you accept that.
 @end itemize
 
-Agents can install Python and npm packages for themselves, which do not reach the check copy. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: @code{uv.lock} uses @code{uv sync --frozen --all-extras}, so checks can import optional extras, and @code{uv sync --frozen} if that fails (for example when extras conflict). Otherwise @code{requirements.txt} is installed into a virtual environment. @code{package-lock.json} uses @code{npm ci --ignore-scripts}. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
+Agents can install Python and npm packages for themselves, which reach the check copy only when requested and approved. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: @code{uv.lock} uses @code{uv sync --frozen --all-extras}, so checks can import optional extras, and @code{uv sync --frozen} if that fails (for example when extras conflict). Otherwise @code{requirements.txt} is installed into a virtual environment. @code{package-lock.json} uses @code{npm ci --ignore-scripts}. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
 
 Builders can send short notes through the coordinator: a finding, a changed interface, a blocker or a question, to one task, all builders or the coordinator. An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A received note is labelled as information from another agent, not from you. The planner and reviewers get none. @code{message RUN_ID AGENT_ID} sends a builder your own message. @code{show} lists notes and whether they were delivered.
 
@@ -855,6 +857,39 @@ The list is private state on your computer, one per workspace. Changing it start
 
 Of the rest of your setup, what could hold a key is left out: of the web search setting only the provider is copied, formatter and language server settings only when they are just on or off, and a subagent's definition without its @code{request} headers and body. Plugin options lose fields named like a key, token, secret, password, auth, cookie or header, and URLs with a user name or a query. Instruction, skill and plugin addresses with either are not used at all.
 
+@section factory — package and service requests
+
+Builders and the conflict resolver can ask for what their copy lacks with the @code{factory_request} tool: a Python or npm package the project does not install (a test tool too), a system package or a local service, with a one-line reason. The planner's session stays open as the run's supervisor. It only reads, holds no agent slot and spends the same model budgets. Reviewers take no part; they are told which packages were added, to see that the changes declare what they need. An agent gets the answer as a message, its turn is not over while it waits, and it may ask again.
+
+| Request | When approved | Who decides | | --- | --- | --- | | Python or npm package | Installed into the check copies and into agents started later; the agent that asked installs it in its own copy | The supervisor | | System package | Installed into the workspace container, which your OpenCode session shares, and kept until @code{oc-box reset} | You; the supervisor with @code{--supervisor-installs} | | Local service, @code{HOST:PORT} | Opened to every agent of the run | The supervisor for services on your list; otherwise you |
+
+The supervisor approves, refuses with a reason or suggests something else. When it cannot decide, because it stopped, ran out of its budget, took over five minutes or twice gave a reply that could not be read, the request comes to you. Nothing is approved without a decision, and @code{ask} or @code{auto} permissions change nothing about who decides. Answer yours with @code{answer RUN_ID REQUEST_ID once} or @code{deny}; @code{--reply} adds your message, such as what to use instead. The screens offer **Approve** and **Deny**. Every request and decision is among the run's notes.
+
+Approving a package does not add it to your project: the change has to declare it, for example in @code{requirements.txt} or @code{package.json}.
+
+Whatever a model says, these limits hold:
+
+@itemize @bullet
+@item
+Only plain names from the public Python and npm registries or the distribution's configured repositories: no addresses, paths, files, options, version ranges or extras. A Python or npm name may carry an exact version, @code{name==1.2.3} or @code{name@@1.2.3}; a system package may not.
+@item
+At most 8 names in a request, 5 requests of an agent and 12 of a run.
+@item
+The check copies take Python packages as prebuilt wheels only, and run no npm install scripts.
+@item
+System packages need @code{zypper}, @code{dnf} or @code{apt-get} in the workspace container. Their scripts run as root there, outside the agents' sandbox. An installation whose outcome could not be confirmed is not tried again.
+@end itemize
+
+@code{oc-box factory services [--allow HOST:PORT] [--remove HOST:PORT]} lists, or changes, the local services the supervisor may open. Both options can be repeated, an IPv6 address is written @code{[ADDRESS]:PORT}, and at most 32 are kept.
+
+@example
+oc-box factory services
+oc-box factory services --allow host.containers.internal:11434
+oc-box factory services --remove host.containers.internal:11434
+@end example
+
+The list is private state on your computer, one per workspace, and applies to runs started from then on. Agents reach an opened service through the proxy variables, as websites; for a loopback name such as @code{localhost} they have to clear @code{NO_PROXY}, which skips it. A service that runs commands, such as a remote shell, a container engine or another agent server, is a way out of the sandbox: do not list or approve one.
+
 @section factory — following and steering a run
 
 @code{show} lists the plan, agents, open questions, notes, changed and flagged files, checks and reviews; @code{runs}, @code{show} and @code{agent-models} accept @code{--json}. @code{transcript RUN_ID AGENT_ID} prints an agent's activity. @code{status} says whether Factory is running and lists its runs, without starting anything; it accepts @code{--json} too.
@@ -871,7 +906,7 @@ A builder that fails, reaches a limit, or reports a blocker without changing any
 
 @code{/factory}, or **Open Factory** in the command palette, shows Factory as screens of the running OpenCode terminal. @code{esc} goes back.
 
-| Screen | Keys | | --- | --- | | Runs, grouped by what they need | arrows and @code{enter} open a run; @code{n} new goal; @code{o} models; @code{c} clear finished runs; @code{s} start Factory when it is not running | | New goal, several lines of text | @code{ctrl+s}, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions | | One run | read @code{p} plan, @code{r} results, @code{d} changes, @code{w} waiting questions, @code{t} transcripts, @code{o} check output, @code{n} notes; @code{z} pause or resume; @code{g} message an agent; @code{s} stop an agent or the run; @code{y} apply; @code{x} discard; @code{X} remove | | A question | @code{o} allow once, @code{R} allow for this run, @code{d} deny, with an optional reply |
+| Screen | Keys | | --- | --- | | Runs, grouped by what they need | arrows and @code{enter} open a run; @code{n} new goal; @code{o} models; @code{c} clear finished runs; @code{s} start Factory when it is not running | | New goal, several lines of text | @code{ctrl+s}, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions | | One run | read @code{p} plan, @code{r} results, @code{d} changes, @code{w} waiting questions, @code{t} transcripts, @code{o} check output, @code{n} notes; @code{z} pause or resume; @code{g} message an agent; @code{s} stop an agent or the run; @code{y} apply; @code{x} discard; @code{X} remove | | A question | @code{o} allow once (approve a package or service), @code{R} allow for this run, @code{d} deny, with an optional reply |
 
 A plan or a question is approved or allowed only after all of it has been on screen, a second after the last row. Jumping to the end does not count, nor do rows under a dialog or a toast. Stop, discard and remove use a list that starts on keeping what there is. A finished run that keeps no results is only removed.
 
@@ -879,7 +914,7 @@ A plan or a question is approved or allowed only after all of it has been on scr
 
 An apply that did not finish is recovered on your computer. The run's screen shows the command, @code{oc-box factory recover RUN_ID}, to run in the project folder.
 
-**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission and network questions**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot apply changes.
+**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission and network questions and package and service requests**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot apply changes.
 
 To turn this off, save @code{oc-box preferences --factory off} for the workspace, or start once with @code{--no-factory}; there is then no @code{/factory}. To turn off only the channel, set @code{OC_BOX_FACTORY_CHANNEL} to any value but @code{1}, such as @code{0}, before @code{oc-box start}; @code{/factory} then says that its screens are off, and you use the dashboard or the host commands.
 
@@ -991,11 +1026,11 @@ Inside an agent's sandbox:
 @item
 There are no new pseudo-terminals, no @code{/dev/tty} and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
 @item
-System folders are read-only, so system packages cannot be installed.
+System folders are read-only, so an agent cannot install system packages itself; it can ask for them.
 @item
 Of your workspace home, only language toolchain folders such as @code{~/.nvm/versions} or @code{~/.rustup} are visible: no Git, SSH, npm or cargo settings or credentials.
 @item
-Services listening in the workspace or on the host are not reachable, except a remote MCP server that you configured there, through its relay.
+Services listening in the workspace or on the host are not reachable, except one approved for the run and a remote MCP server that you configured there, through its relay.
 @item
 Only committed files are there. Uncommitted changes and untracked or ignored files such as @code{.env} are not copied, and submodules and Git LFS content are not fetched.
 @item
