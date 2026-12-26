@@ -1472,12 +1472,19 @@ class PlannedCheckTests(OrchestratorCase):
 class PlannedSetupTests(OrchestratorCase):
     """The plan says what builders get of the workspace's MCP servers."""
 
-    REMOTE = {"name": "docs", "type": "remote", "program": "", "variables": []}
+    REMOTE = {
+        "name": "docs",
+        "type": "remote",
+        "program": "",
+        "variables": [],
+        "project": False,
+    }
     LOCAL = {
         "name": "search",
         "type": "local",
         "program": "npx",
         "variables": ["SEARCH_API_KEY"],
+        "project": False,
     }
     LEFT_OUT = ["MCP server files: it has no command"]
 
@@ -1491,7 +1498,8 @@ class PlannedSetupTests(OrchestratorCase):
         reply = {"servers": [self.REMOTE, self.LOCAL], "left_out": self.LEFT_OUT}
         run_id, run = self.offered(reply)
         self.assertEqual(run["plan"]["setup"], {**reply, "more": 0})
-        self.assertEqual(self.engines.called("setup"), [{"keyed": ["search"]}])
+        asked = {"keyed": ["search"], "agent": "planner"}
+        self.assertEqual(self.engines.called("setup"), [asked])
         # The planner is still given none, and no builder is open.
         self.assertFalse(self.engines.called("open", "planner")[0]["mcp"])
         self.assertEqual(self.engines.called("open", "t1"), [])

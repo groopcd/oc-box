@@ -566,12 +566,26 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **Factory agents' MCP servers and their keys (`factory_setup.py`,
   `factory_relay.McpRelay`, `factory_engine.py`):** The workspace server's
   `/api/config` answers with keys filled in, so only the engine sees it. Only
-  builders and the resolver get MCP servers.
+  builders and the resolver get MCP servers, the resolver only remote ones.
   - The planner, also as the run's supervisor, is opened with `mcp` false, so its
-    setup has no server, relay, script or key, and its session rules deny all but
-    reading, skills and the web (`_PLANNER_TOOLS`), whatever the subagent rules
-    say. That also refuses the tools of a server the committed project config
-    defines, which OpenCode may still start in the planner's box.
+    setup has no server, relay, script or key, a user-level policy denies every
+    MCP server, and its session rules deny all but reading, skills and the web
+    (`_PLANNER_TOOLS`), whatever the subagent rules say.
+  - The committed project config can define local servers too. Only listed names
+    may run. Every server that reads the project's config (never the resolver's,
+    so nothing builders add there starts) gets the guard plugin (`factory_agent`),
+    loaded last, which removes each server that is neither remote nor listed,
+    whatever file or plugin defined it. Keep it a package folder: OpenCode skips
+    a plugin it cannot load without an error. A user-level policy lets it load
+    against a project's, and a server that does not list it as active is refused.
+    A planner needs no plugin, so a guard that a new OpenCode breaks stops a run
+    before any server starts. When the image moves to a new OpenCode, check the
+    order of the guard, the policy precedence and that no server starts before
+    plugins are active with `tests/smoke_factory_agent_mcp.py`.
+  - A plan lists the servers (`setup`) by name, program and variable names only,
+    never a value, argument or address. The workspace's come from the very setup
+    builders are later given, made once; the project's from what the planner's
+    own server reports for the base commit, never from a read of its files.
   - Every remote server is reached only through a relay of the agent's own: a
     key can sit anywhere in its address. Address and headers stay in engine
     memory: never in `Setup.config` or `files`, a `repr`, the box, argv, logs or

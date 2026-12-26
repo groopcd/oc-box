@@ -128,12 +128,19 @@ def _agent(agent_id, name, state, *, task="", latest="", changes=()):
 
 SETUP = {
     "servers": [
-        {"name": "docs", "type": "remote", "program": "", "variables": []},
+        {
+            "name": "docs",
+            "type": "remote",
+            "program": "",
+            "variables": [],
+            "project": False,
+        },
         {
             "name": "search",
             "type": "local",
             "program": "npx",
             "variables": ["SEARCH_API_KEY"],
+            "project": False,
         },
     ],
     "left_out": ["MCP server files: it does not run in the workspace"],
@@ -1182,6 +1189,7 @@ class FakeOrchestrator:
             "type": "local",
             "program": full(protocol.PROGRAM_BYTES),
             "variables": [full(protocol.VARIABLE_BYTES)] * protocol.SERVER_VARIABLES,
+            "project": True,
         }
         plan["setup"] = protocol.listed_setup(
             {"servers": [server] * 20, "left_out": []}

@@ -73,8 +73,20 @@ class RequestWordingTests(unittest.TestCase):
 
         run["plan"]["setup"] = {
             "servers": [
-                {"name": "docs", "type": "remote", "program": "", "variables": []},
-                {"name": "search", "type": "local", "program": "npx", "variables": []},
+                {
+                    "name": "docs",
+                    "type": "remote",
+                    "program": "",
+                    "variables": [],
+                    "project": False,
+                },
+                {
+                    "name": "search",
+                    "type": "local",
+                    "program": "npx",
+                    "variables": [],
+                    "project": False,
+                },
             ],
             "left_out": ["MCP server files: it has no command"],
             "more": 2,

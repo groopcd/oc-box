@@ -102,11 +102,12 @@ class BuildTests(SetupFixture):
         }
         keyed = ["local", "plain", "factory"]
         setup = self.build({"mcp": {"servers": servers}}, keyed=keyed)
-        local = {"type": "local", "variables": []}
+        local = {"type": "local", "variables": [], "project": False}
+        remote = {"name": "remote", "type": "remote", "program": "", "variables": []}
         self.assertEqual(
             setup.listing,
             [
-                {"name": "remote", "type": "remote", "program": "", "variables": []},
+                {**remote, "project": False},
                 {
                     **local,
                     "name": "local",
@@ -125,6 +126,60 @@ class BuildTests(SetupFixture):
             [name for name in setup.config["mcp"]["servers"]],
             ["remote", "local", "plain"],
         )
+
+    def test_a_plan_says_what_the_projects_configuration_adds(self):
+        secret = "SYNTHETIC-KEY"
+
+        def document(path, **servers):
+            info = {"mcp": {"servers": servers}}
+            return {"type": "document", "path": path, "info": info}
+
+        local = {"type": "local", "command": ["/x/npx", secret]}
+        remote = {"type": "remote", "url": f"https://a.test/?k={secret}"}
+        documents = [
+            document("/user/opencode.json", outside=local),
+            document("/box/clone/opencode.json", a=local, b=local, c=remote, d=local),
+            document(
+                "/box/clone/.opencode/opencode.json",
+                a={**local, "environment": {"TOOL_KEY": secret}},
+                c=local,  # the later definition is the one that counts
+                d={**local, "disabled": True},
+                off={**local, "enabled": False},
+                factory=local,
+                shared=local,
+                web=remote,
+            ),
+            {"type": "document", "info": {"mcp": {"servers": {"content": local}}}},
+            {"type": "directory", "path": "/box/clone/.opencode"},
+            {"type": "document", "path": "/box/clone/x.json", "info": {}},
+        ]
+        servers, left_out = factory_setup.project_servers(
+            documents, "/box/clone", ["shared"], {"a"}
+        )
+        self.assertEqual(
+            servers,
+            [
+                {
+                    "name": "a",
+                    "type": "local",
+                    "program": "npx",
+                    "variables": ["TOOL_KEY"],
+                    "project": True,
+                },
+                {
+                    "name": "web",
+                    "type": "remote",
+                    "program": "",
+                    "variables": [],
+                    "project": True,
+                },
+            ],
+        )
+        named = [text.split(":")[0] for text in left_out]
+        self.assertEqual(named, ["MCP server b", "MCP server c"])
+        self.assertIn("the project's config defines it", left_out[0])
+        self.assertIn("oc-box factory tool-keys --allow b", left_out[0])
+        self.assertNotIn(secret, json.dumps([servers, left_out]))
 
     def test_folders_are_read_in_place_and_instructions_copied(self):
         setup = self.build({})

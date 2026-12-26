@@ -77,6 +77,10 @@ _LAUNCH_NOTE = re.compile(
     rb"\n*^# oc-box environment for this launch\n[^\n]*\n?", re.MULTILINE
 )
 _UNUSABLE = frozenset({"failed", "needs_auth", "needs_client_registration", "disabled"})
+_UNLISTED = (
+    "local servers are used only when you list them; allow it with: "
+    "oc-box factory tool-keys --allow {}"
+)
 # Stand for an agent's box and its relay token until the configuration is made
 # for one agent.
 _BOX = "@OC_BOX_AGENT@"
@@ -530,10 +534,7 @@ class _Builder:
         # Before its files are copied. Its environment and command line can hold
         # keys, so the user names every local server agents get.
         if name not in self.keyed:
-            return (
-                "local servers are used only when you list them; allow it with: "
-                f"oc-box factory tool-keys --allow {shlex.quote(name)}"
-            )
+            return _UNLISTED.format(shlex.quote(name))
         kept = {key: server[key] for key in _LOCAL if key in server}
         words = []
         for number, word in enumerate(command):
@@ -557,17 +558,50 @@ class _Builder:
         return {"type": "local", **kept, "command": words}
 
 
-def _listing(name, server):
-    """What a plan shows of one server: never a value, argument or address."""
+def _listing(name, server, project=False):
+    """What a plan shows of one server: never a value, argument or address.
+    ``project`` says that the checkout's configuration defines it."""
+    listed = {"name": name, "type": "remote", "program": "", "variables": []}
+    listed["project"] = project
     if server.get("type") == "remote":
-        return {"name": name, "type": "remote", "program": "", "variables": []}
-    variables = server.get("environment")
-    return {
-        "name": name,
-        "type": "local",
-        "program": os.path.basename(server["command"][0]),
-        "variables": sorted(variables) if isinstance(variables, dict) else [],
-    }
+        return listed
+    command, variables = server.get("command"), server.get("environment")
+    word = command[0] if isinstance(command, list) and command else ""
+    listed["type"] = "local"
+    listed["program"] = os.path.basename(word) if isinstance(word, str) else ""
+    if isinstance(variables, dict):
+        listed["variables"] = sorted(variables)
+    return listed
+
+
+def project_servers(documents, checkout, given, keyed):
+    """What the checkout's configuration adds to the servers ``given`` by name:
+    (what a plan lists, why the others are left out). ``documents`` are what an
+    OpenCode server in the checkout reports, and as there a later one replaces a
+    server of the same name."""
+    servers = {}
+    for document in documents:
+        path = document.get("path") if isinstance(document, dict) else None
+        if not (isinstance(path, str) and path.startswith(checkout + os.sep)):
+            continue
+        with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):
+            servers.update(document["info"]["mcp"].get("servers") or {})
+    listing, left_out = [], []
+    for name, server in servers.items():
+        if not isinstance(server, dict):
+            continue
+        if server.get("disabled") is True or server.get("enabled") is False:
+            continue
+        if name == "factory" or name in given:  # Factory's takes its place
+            continue
+        if server.get("type") == "remote" or name in keyed:
+            listing.append(_listing(name, server, True))
+        else:
+            left_out.append(
+                f"MCP server {name}: the project's config defines it; "
+                + _UNLISTED.format(shlex.quote(name))
+            )
+    return listing, left_out
 
 
 def build(

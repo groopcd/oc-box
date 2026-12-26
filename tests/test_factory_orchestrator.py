@@ -283,6 +283,7 @@ class ProtocolTests(unittest.TestCase):
             "prepare": [],
         }
         server = {"name": "a", "type": "local", "program": "npx", "variables": []}
+        server["project"] = False
         setup = {"servers": [server], "left_out": ["MCP server b: no"], "more": 0}
         self.assertTrue(protocol._PLAN_VIEW(view))  # an older coordinator's
         self.assertTrue(protocol._PLAN_VIEW({**view, "setup": setup}))

@@ -519,11 +519,13 @@ export const BASELINE_TEXT = {
   failed: "fails on the unchanged code",
 }
 // For a check the planner changed or tried to drop after seeing it fail there.
-export const SERVERS_TITLE = "MCP servers from the workspace, for builders and the resolver"
+export const SERVERS_TITLE = "MCP servers for builders"
 export const SERVERS_WARNING = "Tools your permission rules allow run without asking, " +
   "also ones that post or delete."
 export const NO_SERVERS_TEXT = "None."
 export const RELAYED_TEXT = "remote, through Factory's relay"
+export const PROJECT_REMOTE_TEXT = "remote, from the project's config"
+export const PROJECT_LOCAL_TEXT = ", from the project's config"
 export const LEFT_OUT_TITLE = "Not given to agents (a change needs a new run)"
 export const CHECK_REPLACED_TEXT = "The planner replaced"
 export const CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
@@ -686,10 +688,13 @@ export function runLines(run) {
 // [title, lines, warning] of each list of a plan's ``setup``.
 export function setupSections(setup) {
   const servers = setup.servers.map((server) => {
-    if (server.type === "remote") return `${server.name}: ${RELAYED_TEXT}`
+    if (server.type === "remote") {
+      return `${server.name}: ${server.project ? PROJECT_REMOTE_TEXT : RELAYED_TEXT}`
+    }
     const names = server.variables.join(", ")
     const given = names ? `environment variables ${names}` : "no environment variables"
-    return `${server.name}: runs ${server.program} with ${given}`
+    const from = server.project ? PROJECT_LOCAL_TEXT : ""
+    return `${server.name}: runs ${server.program} with ${given}${from}`
   })
   const sections = [
     [SERVERS_TITLE, servers.length ? servers : [NO_SERVERS_TEXT], servers.length ? SERVERS_WARNING : ""],

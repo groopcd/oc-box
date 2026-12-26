@@ -341,13 +341,15 @@ test("a plan gives the original of a replaced or dropped check", () => {
 test("a plan lists what builders get of the workspace's servers, as plain text", () => {
   const setup = {
     servers: [
-      { name: HIDDEN, type: "local", program: HIDDEN, variables: ["TOKEN", HIDDEN] },
-      { name: "docs", type: "remote", program: "", variables: [] },
+      { name: HIDDEN, type: "local", program: HIDDEN, variables: ["TOKEN", HIDDEN], project: false },
+      { name: "docs", type: "remote", program: "", variables: [], project: false },
+      { name: "own", type: "remote", program: "", variables: [], project: true },
     ],
     left_out: [`MCP server x: ${HIDDEN}`], more: 0,
   }
   const text = planText({ ...run.plan, setup })
-  assert.match(text, /^MCP servers from the workspace, for builders and the resolver$/m)
+  assert.match(text, /^MCP servers for builders$/m)
+  assert.match(text, /^ {2}own: remote, from the project's config$/m)
   assert.match(text, /^ {2}evil\u27e6U\+202E\u27e7.*: runs evil.* with environment variables TOKEN, evil/m)
   assert.match(text, /^ {2}docs: remote, through Factory's relay$/m)
   assert.match(text, /^Not given to agents \(a change needs a new run\)\n {2}MCP server x: /m)

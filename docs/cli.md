@@ -2265,21 +2265,29 @@ own message. `show` lists notes and whether they were delivered.
 
 ### factory — MCP servers and their keys
 
-Builders and the conflict resolver get the MCP servers of the workspace's
-OpenCode configuration, the resolver only the remote ones; the planner and
-reviewers get none. The planner is also
-refused every MCP and plugin tool, including those of a server that your
-project's own configuration defines, though OpenCode may still start such a
-server inside the planner's sandbox. What happens to a server depends on what it
-is:
+Builders get the MCP servers of the workspace's
+OpenCode configuration and of your project's committed configuration. The
+conflict resolver gets only your remote ones. The planner and reviewers use none;
+the planner is also refused every MCP and plugin tool. What happens to a server
+depends on what it is:
 
-* A remote server is used through a relay. Its address and headers, which can
-  hold keys anywhere, stay outside the sandbox.
-* A remote server with a stored sign-in (OAuth) or an `identity` is left out.
-* A local server is left out unless you allow it with `tool-keys`: its
-  environment and its command line can hold keys.
+* A local server, from either configuration or added by a plugin, starts only
+  when you list its name with `tool-keys`: it runs the program it names, and its
+  environment and command line can hold keys. One you have not listed never
+  starts in an agent. If OpenCode cannot load Factory's block on such servers,
+  no agent runs.
+* A remote server of the workspace's configuration is used through a relay. Its
+  address and headers, which can hold keys anywhere, stay outside the sandbox.
+* A remote server of the workspace with a stored sign-in (OAuth) or an `identity`
+  is left out.
+* A remote server of the project's configuration is connected to from the agent's
+  sandbox, with what the committed files say, over the network agents have.
 
-An agent's timeline names each server it lacks and why.
+The plan you approve lists each server builders get, for a local one with its
+program and the names of its environment variables, never their values or its
+arguments, and each one left out with its reason. That list is fixed for the run.
+An agent's timeline names each server of yours that it lacks, also one that did
+not start.
 
 Through the relay, the agent gets only a loopback address and a token of its own.
 The relay, inside the workspace and outside the sandbox, adds your headers (and
@@ -2311,7 +2319,7 @@ configuration's `agents`, `plugins`, `skills` and `tools` folders.
 
 `oc-box factory tool-keys [--allow SERVER] [--remove SERVER]` lists, or changes,
 the local servers agents get. Both options can be repeated; `SERVER` is the name
-in your configuration, and at most 32 are kept.
+in the configuration, yours or the project's, and at most 32 are kept.
 
 ```sh
 oc-box factory tool-keys

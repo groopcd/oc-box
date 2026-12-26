@@ -2517,22 +2517,32 @@ lists notes and whether they were delivered.
 4.20 factory — MCP servers and their keys
 =========================================
 
-Builders and the conflict resolver get the MCP servers of the
-workspace's OpenCode configuration, the resolver only the remote ones;
-the planner and reviewers get none.  The planner is also refused every
-MCP and plugin tool, including those of a server that your project's own
-configuration defines, though OpenCode may still start such a server
-inside the planner's sandbox.  What happens to a server depends on what
-it is:
+Builders get the MCP servers of the workspace's OpenCode configuration
+and of your project's committed configuration.  The conflict resolver
+gets only your remote ones.  The planner and reviewers use none; the
+planner is also refused every MCP and plugin tool.  What happens to a
+server depends on what it is:
 
-   • A remote server is used through a relay.  Its address and headers,
-     which can hold keys anywhere, stay outside the sandbox.
-   • A remote server with a stored sign-in (OAuth) or an ‘identity’ is
-     left out.
-   • A local server is left out unless you allow it with ‘tool-keys’:
-     its environment and its command line can hold keys.
+   • A local server, from either configuration or added by a plugin,
+     starts only when you list its name with ‘tool-keys’: it runs the
+     program it names, and its environment and command line can hold
+     keys.  One you have not listed never starts in an agent.  If
+     OpenCode cannot load Factory's block on such servers, no agent
+     runs.
+   • A remote server of the workspace's configuration is used through a
+     relay.  Its address and headers, which can hold keys anywhere, stay
+     outside the sandbox.
+   • A remote server of the workspace with a stored sign-in (OAuth) or
+     an ‘identity’ is left out.
+   • A remote server of the project's configuration is connected to from
+     the agent's sandbox, with what the committed files say, over the
+     network agents have.
 
-An agent's timeline names each server it lacks and why.
+The plan you approve lists each server builders get, for a local one
+with its program and the names of its environment variables, never their
+values or its arguments, and each one left out with its reason.  That
+list is fixed for the run.  An agent's timeline names each server of
+yours that it lacks, also one that did not start.
 
 Through the relay, the agent gets only a loopback address and a token of
 its own.  The relay, inside the workspace and outside the sandbox, adds
@@ -2569,7 +2579,8 @@ folders.
 
 ‘oc-box factory tool-keys [--allow SERVER] [--remove SERVER]’ lists, or
 changes, the local servers agents get.  Both options can be repeated;
-‘SERVER’ is the name in your configuration, and at most 32 are kept.
+‘SERVER’ is the name in the configuration, yours or the project's, and
+at most 32 are kept.
 
      oc-box factory tool-keys
      oc-box factory tool-keys --allow github
@@ -8120,20 +8131,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options259885
-Node: Lifecycle and persistence364181
-Node: Distribution images366835
-Node: Sessions and recovery372494
-Node: Devices and host permissions379464
-Node: Resource reports381821
-Node: Configuration and environment384183
-Node: Files405374
-Node: Exit status416372
-Node: Examples417780
-Node: Troubleshooting419948
-Node: Installation and manuals432703
-Node: Authors and license443494
-Node: See also444101
+Node: Options260520
+Node: Lifecycle and persistence364816
+Node: Distribution images367470
+Node: Sessions and recovery373129
+Node: Devices and host permissions380099
+Node: Resource reports382456
+Node: Configuration and environment384818
+Node: Files406009
+Node: Exit status417007
+Node: Examples418415
+Node: Troubleshooting420583
+Node: Installation and manuals433338
+Node: Authors and license444129
+Node: See also444736
 
 End Tag Table
 

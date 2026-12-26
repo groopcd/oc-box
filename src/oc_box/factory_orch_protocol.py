@@ -107,7 +107,7 @@ STATE_FILE = "orch-v1.json"
 # MCP servers whose keys the user lets agents have; only the CLI changes it.
 TOOL_SERVERS_FILE = "tool-keys.json"
 TOOL_SERVERS, _SERVER_NAME = 32, 100
-# What a plan lists of the workspace's MCP servers, for the agents that build.
+# What a plan lists of the MCP servers of the agents that build.
 SERVER_TYPES = ("local", "remote")
 SETUP_BYTES = 16 * 1024  # the whole list; what does not fit is counted
 SERVER_VARIABLES = 32
@@ -258,6 +258,8 @@ REASON_TEXT = {
     "budget": "The model spending limit of an agent or of the run was reached.",
     "project": "Factory needs the project to be a Git repository with that commit.",
 }
+# The stage detail when an agent's server would not block unlisted MCP servers.
+GUARD_TEXT = "OpenCode did not load the block on unlisted MCP servers."
 WARNING_TEXT = {
     "uncommitted": "Agents do not see the uncommitted changes in your checkout.",
     "prepare": "Installing dependencies failed; packages may be missing.",
@@ -304,14 +306,16 @@ BASELINE_TEXT = {
 # For a check the planner changed or tried to drop after seeing it fail there.
 CHECK_REPLACED_TEXT = "The planner replaced"
 CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
-# A plan's list of the workspace's MCP servers (``setup``).
-SERVERS_TITLE = "MCP servers from the workspace, for builders and the resolver"
+# A plan's list of the MCP servers builders get (``setup``).
+SERVERS_TITLE = "MCP servers for builders"
 SERVERS_WARNING = (
     "Tools your permission rules allow run without asking, "
     "also ones that post or delete."
 )
 NO_SERVERS_TEXT = "None."
 RELAYED_TEXT = "remote, through Factory's relay"
+PROJECT_REMOTE_TEXT = "remote, from the project's config"
+PROJECT_LOCAL_TEXT = ", from the project's config"
 LEFT_OUT_TITLE = "Not given to agents (a change needs a new run)"
 # For a result with ``details_lost``, reopened after a restart.
 DETAILS_LOST_TEXT = (
@@ -663,6 +667,7 @@ _SERVER = _object(
         "type": _choice(SERVER_TYPES),
         "program": _text(PROGRAM_BYTES),
         "variables": _list(_text(VARIABLE_BYTES), SERVER_VARIABLES),
+        "project": _bool,  # defined by the committed project config
     }
 )
 _SETUP = _object(
@@ -682,7 +687,7 @@ _PLAN_FIELDS = {
 
 
 def _PLAN_VIEW(value):
-    # ``setup`` lists the workspace's MCP servers; an older coordinator sends none.
+    # ``setup`` lists the builders' MCP servers; an older coordinator sends none.
     fields = _PLAN_FIELDS
     if type(value) is dict and "setup" in value:
         fields = {**fields, "setup": _SETUP}
@@ -1065,6 +1070,7 @@ def listed_setup(reply):
             "type": server["type"],
             "program": clip(server["program"], PROGRAM_BYTES),
             "variables": [clip(name, VARIABLE_BYTES) for name in shown],
+            "project": server.get("project") is True,
         }
         add("servers", item, len(variables) - len(shown))
     for text in left_out:
@@ -1076,12 +1082,13 @@ def setup_sections(setup):
     """The words of a plan's ``setup``: [title, lines, warning] of each list."""
     servers = []
     for server in setup["servers"]:
-        words = RELAYED_TEXT
+        words = PROJECT_REMOTE_TEXT if server["project"] else RELAYED_TEXT
         if server["type"] == "local":
             names = ", ".join(server["variables"])
             given = f"environment variables {names}" if names else None
             words = f"runs {server['program']} with "
             words += given or "no environment variables"
+            words += PROJECT_LOCAL_TEXT if server["project"] else ""
         servers.append(f"{server['name']}: {words}")
     warning = SERVERS_WARNING if servers else ""
     sections = [[SERVERS_TITLE, servers or [NO_SERVERS_TEXT], warning]]

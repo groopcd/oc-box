@@ -68,6 +68,29 @@ _STEP_ENV = {
     "GIT_NO_REPLACE_OBJECTS": "1",
 }
 
+# A committed project config can define local MCP servers, which OpenCode would
+# start with the agent. Only listed ones may run, so every server that reads that
+# config gets this plugin, loaded last: it removes every other server that is not
+# remote, whatever defined it. OpenCode loads it only as a package folder, and
+# skips a plugin it cannot load without an error, so ``start`` checks that it runs.
+_GUARD = """export default {
+  id: %s,
+  async setup(ctx) {
+    const listed = new Set(%s)
+    await ctx.mcp.transform(servers => {
+      for (const [name, server] of servers.list())
+        if (server?.type !== "remote" && !listed.has(name)) servers.remove(name)
+    })
+  },
+}
+"""
+_GUARD_PACKAGE = {
+    "name": "oc-box-factory-guard",
+    "version": "1.0.0",
+    "type": "module",
+    "main": "index.js",
+}
+
 REASONS = {
     "agent": "Use short run and agent names made of letters, digits, '.', '_' or '-'.",
     "project": "The project must be the top folder of a Git repository.",
@@ -87,6 +110,7 @@ REASONS = {
     "changes": "The agent's changes could not be listed.",
     "stopped": "The agent was stopped while this was running.",
     "network": "The agent's network setting is not valid.",
+    "guard": "OpenCode did not load the block on unlisted MCP servers.",
 }
 
 
@@ -546,6 +570,10 @@ class Agent:
     can be extended while the agent runs. ``prepare`` and ``run_step`` never get
     this.
 
+    Of the local MCP servers a server reads in the checkout's configuration, only
+    those named in ``local_servers`` or given in ``config_extra`` ever start.
+    With ``mcp=False`` no MCP server is used at all.
+
     With ``project_config=False`` OpenCode loads no configuration, instructions,
     skills, plugins or MCP servers from the checkout, except that it still adds a
     nested ``AGENTS.md`` when it reads a file beside or below it. Keep content
@@ -580,6 +608,8 @@ class Agent:
         project_config=True,
         keep_setup=False,
         read=(),
+        local_servers=(),
+        mcp=True,
     ):
         if not all(_NAME.fullmatch(part) for part in (run, name)):
             raise AgentError("agent")
@@ -589,6 +619,11 @@ class Agent:
         self.name, self.route = name, route
         self.project_config = bool(project_config)
         self.keep_setup = bool(keep_setup)
+        self.mcp = bool(mcp)
+        servers = self._config_extra.get("mcp", {}).get("servers", {})
+        given = (n for n, server in servers.items() if server.get("type") == "local")
+        self._local_servers = sorted({*local_servers, *given}) if self.mcp else []
+        self._guard = f"oc-box.factory-guard-{secrets.token_hex(8)}"
         self.readable = list(read)  # folders of the home its server may read
         self.home = os.path.realpath(home or os.path.expanduser("~"))
         self.project = os.path.realpath(project)
@@ -1040,8 +1075,13 @@ class Agent:
         shell = {"shell": "/bin/bash"} if os.path.exists("/bin/bash") else {}
         # With open network access a project could have its sessions published.
         share = {"share": "disabled"} if self.network else {}
+        guard = {}
+        if self.project_config:
+            plugins = self._config_extra.get("plugins", [])
+            guard = {"plugins": [*plugins, os.path.join(self.box, "guard")]}
         return {
             **self._config_extra,
+            **guard,
             **shell,
             **share,
             "update": "disable",
@@ -1105,6 +1145,8 @@ class Agent:
                 self._check_stopped(stops)
                 if forget:
                     self._forget_setup()
+                elif self.project_config:
+                    self._write_guard()
                 output = self._launch_server()
             self._await_server(output, time.monotonic() + timeout)
             with self._launching:
@@ -1112,6 +1154,8 @@ class Agent:
                 self._discard_output(self._server.stdout)
             query = urlencode({"location[directory]": self.clone})
             self._json("GET", "/api/location?" + query)
+            if self.project_config:
+                self._check_guard(query, time.monotonic() + timeout)
         except BaseException as error:
             stopped = self._cancelled or stops != self._stops
             if not stopped and isinstance(error, AgentError):
@@ -1148,6 +1192,55 @@ class Agent:
             found["PATH"] = env["PATH"]
             env["PATH"] = ":".join(path for path in paths if path != own)
         return found
+
+    def _write_file(self, relative, value):
+        """Write a file the launch relies on into real folders of the box, after
+        whatever ran there before. Only while nothing runs in the box."""
+        *folders, name = relative.split("/")
+        folder = self.box
+        for part in folders:
+            folder = os.path.join(folder, part)
+            if os.path.islink(folder) or not os.path.isdir(folder):
+                _remove_tree(folder)
+                os.mkdir(folder, 0o700)
+        path = os.path.join(folder, name)
+        _remove_tree(path)
+        with open(path, "x", encoding="utf-8") as handle:
+            handle.write(value if isinstance(value, str) else json.dumps(value))
+
+    def _write_guard(self):
+        """The guard, and in the user-level configuration, whose policies outrank
+        the project's, leave to load it. Without MCP servers there is also a
+        refusal of all of them, which needs no plugin."""
+        guard = os.path.join(self.box, "guard")
+        _remove_tree(guard)
+        source = _GUARD % (json.dumps(self._guard), json.dumps(self._local_servers))
+        self._write_file("guard/index.js", source)
+        self._write_file("guard/package.json", _GUARD_PACKAGE)
+        policies = [{"action": "plugin.use", "resource": guard, "effect": "allow"}]
+        if not self.mcp:
+            deny = {"action": "mcp.use", "resource": "*", "effect": "deny"}
+            policies.append(deny)
+        self._write_file("config/opencode/opencode.json", {"policies": policies})
+
+    def _check_guard(self, query, deadline):
+        """Refuse a server that does not run the guard. OpenCode lists plugins
+        once it has activated them, which is before any MCP server starts."""
+        listed = []
+        while not listed:
+            if time.monotonic() > deadline:
+                raise AgentError("guard", "timeout")
+            listed = self._json("GET", "/api/plugin?" + query).get("data")
+            if not isinstance(listed, list):
+                raise AgentError("guard", "invalid")
+            if not listed:
+                time.sleep(0.1)
+        for plugin in listed:
+            if isinstance(plugin, dict) and plugin.get("id") == self._guard:
+                state = plugin.get("state")
+                if isinstance(state, dict) and state.get("status") == "active":
+                    return
+        raise AgentError("guard", "check")
 
     def _launch_server(self):
         """Start the relay and the server; return a descriptor of its output."""

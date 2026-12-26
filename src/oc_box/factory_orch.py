@@ -1249,6 +1249,8 @@ class Orchestrator:
                 text = factory_sandbox.REASONS.get(detail)
                 if detail in protocol.UNAVAILABLE:
                     self.available, self.unavailable = False, detail
+            elif error.code == "server" and detail == "guard":
+                text = protocol.GUARD_TEXT
             if text:
                 stage = protocol.STAGES[_STAGE_OF[run.state]]
                 run.details[stage] = protocol.clip(text, protocol.DETAIL_BYTES)
@@ -1310,7 +1312,8 @@ class Orchestrator:
         )
         self._report_setup(run, planner, opened)
         # Listed in the plan: the user approves what builders are given.
-        setup = protocol.listed_setup(link.call("setup", {"keyed": run.keyed}, 150))
+        asked = {"keyed": run.keyed, "agent": planner.id}
+        setup = protocol.listed_setup(link.call("setup", asked, 150))
         if setup is None:
             raise _Fail("engine")
         base = opened.get("commit")

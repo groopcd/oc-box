@@ -392,14 +392,82 @@ class ServerSetupTests(AgentFixture):
                     None if loads else "1",
                 )
                 if name != "reviewer":  # these keep what was prepared for them
+                    # Only a server that reads the project's configuration gets
+                    # the launcher's user-level one.
+                    launcher = ["config/opencode/opencode.json"] if loads else []
                     self.assertEqual(
                         left,
-                        ["config/opencode/AGENTS.md", "home/.bashrc", "venv/bin/git"],
+                        [
+                            "config/opencode/AGENTS.md",
+                            *launcher,
+                            "home/.bashrc",
+                            "venv/bin/git",
+                        ],
                     )
                     continue
                 self.assertEqual(left, [])
                 self.assertFalse((box / "data").is_symlink())
                 self.assertNotIn(str(box / "venv"), spec["env"]["PATH"])
+
+    def test_a_server_reading_the_projects_configuration_gets_the_guard(self):
+        self.checkout()
+        given = {"type": "local", "command": ["true"]}
+        remote = {"type": "remote", "url": "http://127.0.0.1:1/mcp"}
+        extra = {
+            "plugins": ["their-plugin"],
+            "mcp": {"servers": {"factory": given, "relayed": remote}},
+        }
+        for name, options, listed, denied in (
+            ("builder", {"local_servers": ["listed"]}, ["factory", "listed"], False),
+            ("planner", {"local_servers": ["listed"], "mcp": False}, [], True),
+            ("reviewer", {"project_config": False}, None, False),
+        ):
+            with self.subTest(name):
+                agent = self.agent(name, config_extra=extra, **options)
+                agent.create()
+                # What a command left there is replaced, not written through.
+                (Path(agent.box) / "config/opencode").symlink_to("/etc")
+                spec = self.started_with(agent)
+                config = json.loads(spec["env"]["OPENCODE_CONFIG_CONTENT"])
+                guard = Path(agent.box) / "guard"
+                if listed is None:
+                    self.assertEqual(config["plugins"], ["their-plugin"])
+                    self.assertFalse(guard.exists())
+                    continue
+                self.assertEqual(config["plugins"], ["their-plugin", str(guard)])
+                source = (guard / "index.js").read_text()
+                self.assertIn(f"new Set({json.dumps(listed)})", source)
+                path = Path(agent.box) / "config/opencode/opencode.json"
+                policies = json.loads(path.read_text())["policies"]
+                self.assertEqual(
+                    policies[0],
+                    {"action": "plugin.use", "resource": str(guard), "effect": "allow"},
+                )
+                self.assertEqual(
+                    [p for p in policies if p["action"] == "mcp.use"],
+                    [{"action": "mcp.use", "resource": "*", "effect": "deny"}] * denied,
+                )
+
+    def test_a_server_without_the_guard_is_refused(self):
+        self.checkout()
+        agent = self.agent("one")
+        active = {"id": agent._guard, "state": {"status": "active"}}
+        other = {"id": "other", "state": {"status": "active"}}
+        failed = {**active, "state": {"status": "failed"}}
+        with unittest.mock.patch.object(
+            agent, "_json", side_effect=[{"data": []}, {"data": [other, active]}]
+        ):
+            agent._check_guard("q", time.monotonic() + 5)
+        for listed, cause in (([other], "check"), ([failed], "check"), ({}, "invalid")):
+            with self.subTest(listed=listed):
+                with unittest.mock.patch.object(
+                    agent, "_json", return_value={"data": listed}
+                ):
+                    with self.assertRaises(factory_agent.AgentError) as raised:
+                        agent._check_guard("q", time.monotonic() + 5)
+                self.assertEqual(
+                    (raised.exception.code, raised.exception.cause), ("guard", cause)
+                )
 
     def test_a_server_that_will_not_start_leaves_its_cause(self):
         self.checkout()

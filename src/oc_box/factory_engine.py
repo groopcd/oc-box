@@ -1108,10 +1108,28 @@ class Engine:
 
     def op_setup(self, args):
         """What builders get of the workspace's setup, for the plan to list.
-        They are later given the very setup listed here."""
-        setup = self._workspace_setup(_server_names(args.get("keyed", [])), True)
-        left_out = [text[:300] for text in setup.left_out]
-        return {"servers": setup.listing, "left_out": left_out}
+        They are later given the very setup listed here. ``agent`` is one in a
+        checkout of the run's base, whose server says what the project's
+        configuration adds."""
+        keyed = _server_names(args.get("keyed", []))
+        setup = self._workspace_setup(keyed, True)
+        servers, left_out = list(setup.listing), list(setup.left_out)
+        if "agent" in args:
+            agent = self._member(args["agent"]).agent
+            query = urlencode({"location[directory]": agent.clone})
+            status, data = agent.request("GET", "/api/config?" + query)
+            try:
+                documents = json.loads(data) if status == 200 else None
+            except (ValueError, RecursionError):
+                documents = None
+            if not isinstance(documents, list):
+                raise factory_agent.AgentError("api")
+            added = factory_setup.project_servers(
+                documents, agent.clone, setup.servers, keyed
+            )
+            servers += added[0]
+            left_out += added[1]
+        return {"servers": servers, "left_out": [text[:300] for text in left_out]}
 
     # ---- agents --------------------------------------------------------------
     def _member(self, agent_id):
@@ -1207,6 +1225,8 @@ class Engine:
             variant=variant,
             variant_entry=variant_entry,
             read=setup.folders if setup else (),
+            local_servers=keyed,
+            mcp=args.get("mcp") is not False,
         )
         member = Member(ident, agent)
         member.tools = tools
@@ -1739,9 +1759,12 @@ class Engine:
         except factory_sandbox.Refused as refused:
             reply = _failure(sequence, "sandbox", refused.code)
         except factory_agent.AgentError as error:
-            code = {"opencode": "sandbox", "server": "server", "api": "server"}.get(
-                error.code, "artifact" if error.code == "bundle" else "engine"
-            )
+            code = {
+                "opencode": "sandbox",
+                "server": "server",
+                "api": "server",
+                "guard": "server",
+            }.get(error.code, "artifact" if error.code == "bundle" else "engine")
             reply = _failure(sequence, code, error.code)
         except Exception as error:
             factory_sandbox.note("engine", factory_sandbox.cause_of(error))

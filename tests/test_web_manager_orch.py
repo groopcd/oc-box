@@ -236,8 +236,20 @@ class StudioOrchestratorTests(unittest.TestCase):
         self.assertEqual(web_manager_orch._words(run)["setup"], [])
         setup = {
             "servers": [
-                {"name": "docs", "type": "remote", "program": "", "variables": []},
-                {"name": "search", "type": "local", "program": "npx", "variables": []},
+                {
+                    "name": "docs",
+                    "type": "remote",
+                    "program": "",
+                    "variables": [],
+                    "project": False,
+                },
+                {
+                    "name": "search",
+                    "type": "local",
+                    "program": "npx",
+                    "variables": [],
+                    "project": True,
+                },
             ],
             "left_out": ["MCP server files: it has no command"],
             "more": 2,

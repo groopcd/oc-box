@@ -152,7 +152,8 @@ class ScreenRuleTests(unittest.TestCase):
             "ACTIVE_STATES GOAL_BYTES ANSWER_BYTES MESSAGE_BYTES BASELINE_TEXT "
             "KEPT_SUFFIX KEPT_TEXT REQUEST_WORDS REQUEST_WARNINGS SYSTEM_INSTALLS_TEXT "
             "CHECK_REPLACED_TEXT CHECK_RESTORED_TEXT SERVERS_TITLE SERVERS_WARNING "
-            "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE"
+            "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE PROJECT_REMOTE_TEXT "
+            "PROJECT_LOCAL_TEXT"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("
@@ -178,11 +179,13 @@ class ScreenRuleTests(unittest.TestCase):
 
     def test_a_plan_words_the_workspace_servers_as_the_coordinator_does(self):
         remote = {"name": "docs", "type": "remote", "program": "", "variables": []}
-        local = {"name": "s", "type": "local", "program": "npx", "variables": []}
+        remote["project"] = False
+        local = {**remote, "name": "s", "type": "local", "program": "npx"}
         keyed = {**local, "variables": ["A", "B"]}
+        project = [{**server, "project": True} for server in (remote, keyed)]
         setups = [
             {"servers": [], "left_out": [], "more": 0},
-            {"servers": [remote, local, keyed], "left_out": [], "more": 3},
+            {"servers": [remote, local, keyed, *project], "left_out": [], "more": 3},
             {"servers": [], "left_out": ["MCP server x: no"], "more": 1},
         ]
         self.assertEqual(
