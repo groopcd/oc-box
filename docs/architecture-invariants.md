@@ -1264,8 +1264,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   project, so the wrapper (`host_file_open_policy.launcher_bytes`) names a
   recorded base interpreter absolutely, falls back only to `/usr/bin/python3`,
   and never searches `PATH`. `host_environment` drops relative and project
-  `PATH` entries, temporary-folder variables and Python hook variables before
-  `entrypoint()` or the installer looks anything up; `install.sh` has the shell
+  `PATH` entries, temporary-folder variables, XDG folder settings and Python
+  hook variables before `entrypoint()` or the installer looks anything up (an
+  empty, relative or project XDG folder setting always means the default); `install.sh` has the shell
   equivalent, using only builtins and `readlink` by full path. Both follow one
   link at a time: a link inside a project counts even when it points outside.
   Add any new fixed tool name to `_HOST_TOOLS`. On WSL 2 the Windows drive

@@ -29,6 +29,15 @@ from oc_box import oc_box as box
 APP = Path(__file__).resolve().parents[1]
 
 
+FOLDER_VARIABLES = (
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+)
+
+
 class Terminal(io.StringIO):
     def isatty(self):
         return True
@@ -360,6 +369,141 @@ class PathRuleTests(Fixture):
         ):
             _, message = self.run_sanitized(path, arguments, Terminal(), **extra)
             self.assertEqual(message, "")
+
+    def test_folder_settings_outside_the_rules_give_way_to_the_defaults(self):
+        (self.project / "settings").mkdir()
+        inward = self.root / "inward"
+        inward.symlink_to(self.project / "settings")
+        self.chdir(self.project)
+        outside = str(self.tools)
+        for name in FOLDER_VARIABLES:
+            for folder in (
+                "",
+                ".",
+                "settings",
+                str(self.project),
+                str(self.project / "settings"),
+                str(inward),
+            ):
+                with self.subTest(name=name, folder=folder):
+                    inside, _ = self.run_sanitized("/usr/bin", **{name: folder})
+                    self.assertNotIn(name, inside)
+            inside, _ = self.run_sanitized("/usr/bin", **{name: outside})
+            self.assertEqual(inside[name], outside)
+
+    def test_folder_lists_keep_only_entries_within_the_rules(self):
+        self.chdir(self.project)
+        for name in ("XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
+            with self.subTest(name=name):
+                inside, message = self.run_sanitized(
+                    "/usr/bin",
+                    stream=Terminal(),
+                    **{name: f"{self.tools}:.:rel:{self.project}/share:/usr/share:"},
+                )
+                self.assertEqual(inside[name], f"{self.tools}:/usr/share")
+                self.assertIn(name, message)
+                inside, _ = self.run_sanitized("/usr/bin", **{name: ".:rel"})
+                self.assertNotIn(name, inside)
+                # An extra separator alone is tidied without a note.
+                inside, message = self.run_sanitized(
+                    "/usr/bin", stream=Terminal(), **{name: f"{self.tools}:"}
+                )
+                self.assertEqual((inside[name], message), (str(self.tools), ""))
+
+    def test_one_line_names_ignored_settings_only_on_a_terminal(self):
+        self.chdir(self.project)
+        extra = {"XDG_CONFIG_HOME": "", "XDG_CACHE_HOME": "cache"}
+        _, message = self.run_sanitized("/usr/bin", stream=Terminal(), **extra)
+        self.assertEqual(
+            message,
+            "oc-box: using default folders; not absolute or inside a project: "
+            "XDG_CONFIG_HOME, XDG_CACHE_HOME\n",
+        )
+        self.assertEqual(self.run_sanitized("/usr/bin", **extra)[1], "")
+        _, message = self.run_sanitized(
+            "/usr/bin", ["completion", "bash"], Terminal(), **extra
+        )
+        self.assertEqual(message, "")
+
+    def test_registered_projects_are_known_without_a_usable_state_setting(self):
+        self.register(self.project)
+        self.chdir(self.home)
+        other = self.root / "selected"
+        (other / "state").mkdir(parents=True)
+        path = f"{self.project}/.venv/bin:{self.tools}"
+        for name, folder in (
+            ("XDG_STATE_HOME", ""),
+            ("XDG_STATE_HOME", "relative"),
+            ("OC_BOX_STATE_HOME", ""),
+        ):
+            with self.subTest(name=name, folder=folder):
+                inside, _ = self.run_sanitized(path, **{name: folder})
+                self.assertEqual(inside["PATH"], str(self.tools))
+                self.assertNotIn(name, inside)
+        inside, _ = self.run_sanitized(
+            path,
+            ["--project", str(other)],
+            XDG_STATE_HOME=str(other / "state"),
+        )
+        self.assertEqual(inside["PATH"], str(self.tools))
+        self.assertNotIn("XDG_STATE_HOME", inside)
+        # A registered project is marked, so no registry is needed to know it.
+        (self.project / ".oc-box-id").write_text("a" * 32)
+        inside, _ = self.run_sanitized(path, XDG_STATE_HOME=str(self.project / "s"))
+        self.assertEqual(inside["PATH"], str(self.tools))
+        self.assertNotIn("XDG_STATE_HOME", inside)
+
+    def test_host_children_get_only_usable_folder_settings(self):
+        self.chdir(self.project)
+        seen = {}
+
+        def work(_arguments):
+            seen.update(box.maintenance_host_env())
+            return 0
+
+        environment = self.environment(
+            "/usr/bin", **{name: "" for name in FOLDER_VARIABLES}
+        )
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(sys, "argv", ["oc-box", "list"]),
+            patch.object(box, "_entrypoint", side_effect=work),
+        ):
+            self.assertEqual(box.entrypoint(), 0)
+        self.assertEqual(seen["HOME"], str(self.home))
+        self.assertFalse(set(FOLDER_VARIABLES) & set(seen))
+
+    def test_installer_filter_applies_the_same_folder_rules(self):
+        (self.project / "settings").mkdir()
+        (self.project / ".oc-box-id").write_text("a" * 32)
+        # Indented as oc-box writes it, which is what the script reads.
+        record = self.home / ".local/state/oc-box/workspaces" / ("a" * 32)
+        record.mkdir(parents=True)
+        (record / "workspace.json").write_text(
+            json.dumps({"project": str(self.project)}, indent=2) + "\n"
+        )
+        show = '"' + " ".join("${%s-default}" % name for name in FOLDER_VARIABLES) + '"'
+        for folder in ("", ".", "settings", str(self.project / "settings")):
+            with self.subTest(folder=folder):
+                shown = self.shell_path(
+                    "/usr/bin",
+                    show,
+                    **{name: folder for name in FOLDER_VARIABLES},
+                )
+                self.assertEqual(shown.split(), ["default"] * len(FOLDER_VARIABLES))
+        shown = self.shell_path(
+            "/usr/bin", show, **{name: str(self.tools) for name in FOLDER_VARIABLES}
+        )
+        self.assertEqual(shown.split(), [str(self.tools)] * len(FOLDER_VARIABLES))
+        # The registry is still found when the state setting cannot be used.
+        for folder in ("", "relative", str(self.project / "settings")):
+            with self.subTest(state=folder):
+                self.assertEqual(
+                    self.shell_path(
+                        f"{self.project}/.venv/bin:{self.tools}", XDG_STATE_HOME=folder
+                    ),
+                    str(self.tools),
+                )
 
     def test_entrypoint_never_runs_a_planted_tool(self):
         self.plant("podman", "git")

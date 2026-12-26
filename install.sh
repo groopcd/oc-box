@@ -75,7 +75,11 @@ safe_path() {
     done
     # Registered projects, as oc-box writes them.
     unread=false
-    state=${OC_BOX_STATE_HOME-"${XDG_STATE_HOME-"$HOME/.local/state"}/oc-box"}
+    # The registry is found through this setting, so judge it before reading it.
+    if [ -n "${XDG_STATE_HOME+yes}" ] && into_project "$XDG_STATE_HOME"; then
+        unset XDG_STATE_HOME
+    fi
+    state=${OC_BOX_STATE_HOME:-"${XDG_STATE_HOME-"$HOME/.local/state"}/oc-box"}
     case $state in
         '~') state=$HOME ;;
         '~/'*) state=$HOME/${state#??} ;;
@@ -138,6 +142,13 @@ safe_path() {
     export PATH
     # An unknown or unmarked project could hold these; none of them is used.
     unset TMPDIR TEMP TMP
+    # A folder setting that is not absolute or is inside a project: use the default.
+    for name in XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR; do
+        eval "present=\${$name+yes} value=\${$name-}"
+        if [ -n "$present" ] && into_project "$value"; then
+            unset "$name"
+        fi
+    done
     if [ -n "$ignored" ] && [ -t 2 ]; then
         printf 'oc-box: ignoring PATH folders that are relative or lead into a project:%s\n' "$ignored" >&2
     fi
@@ -209,11 +220,7 @@ main() {
         printf '%s\n' 'Run the oc-box installer as your regular host user, without sudo.' >&2
         exit 1
     fi
-    # An empty or relative setting would read a file from the current project.
-    case "${XDG_CONFIG_HOME-}" in
-        /*) config_home=$XDG_CONFIG_HOME ;;
-        *) config_home=$HOME/.config ;;
-    esac
+    config_home=${XDG_CONFIG_HOME-$HOME/.config}
     for tool in python3 git mktemp; do
         command -v "$tool" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$tool" >&2; exit 1; }
     done
