@@ -330,6 +330,26 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("--privileged", command)
         self.assertNotIn(f"{Path.home()}:{Path.home()}:rw", volumes)
 
+    def test_local_addresses_are_rewritten_with_or_without_user_information(self):
+        for value, expected in (
+            ("http://127.0.0.1:1", "http://host.containers.internal:1"),
+            ("http://u:p@127.0.0.1:1", "http://u:p@host.containers.internal:1"),
+            ("https://u@localhost/x", "https://u@host.containers.internal/x"),
+            ("http://u:p%40q@[::1]:1/", "http://u:p%40q@host.containers.internal:1/"),
+            ("http://u:p@q@localhost", "http://u:p@q@host.containers.internal"),
+            ("socks5h://u:p@localhost:1", "socks5h://u:p@host.containers.internal:1"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(box.rewrite_localhost(value), expected)
+        for value in (
+            "http://localhost@example.com",
+            "http://u@localhost.example.com",
+            "http://example.com/?next=a@localhost",
+            "localhost,127.0.0.1",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(box.rewrite_localhost(value), value)
+
     def test_new_containers_do_not_inherit_host_proxies(self):
         for extra in ({}, {"restored_from": "a" * 12}):
             args = box.container_create_args({**self.data, **extra}, self.project)
@@ -343,8 +363,8 @@ class WorkspaceTests(unittest.TestCase):
     def test_only_listed_proxies_reach_the_container_and_its_setup(self):
         settings = Path(os.environ["XDG_CONFIG_HOME"]) / "oc-box/config.json"
         settings.parent.mkdir(parents=True)
-        proxy = "http://localhost:3128/synthetic"
-        mapped = "http://host.containers.internal:3128/synthetic"
+        proxy = "http://user:synthetic@127.0.0.1:3128"
+        mapped = "http://user:synthetic@host.containers.internal:3128"
         host = {"HTTPS_PROXY": proxy, "http_proxy": proxy, "NO_PROXY": "example.com"}
         for listed in ([], ["HTTPS_PROXY", "http_proxy"]):
             settings.write_text(json.dumps({"pass_env": listed}))
