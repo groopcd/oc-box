@@ -670,9 +670,7 @@ _PENDING = _object(
         "held": _bool,
         "created_at": _int(),
     },
-    lambda request: (
-        request["kind"] not in ("network", "service") or bool(request["host"])
-    ),
+    lambda request: request["kind"] != "network" or bool(request["host"]),
 )
 
 _NOTE = _object(
