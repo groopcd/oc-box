@@ -1790,19 +1790,28 @@ class Orchestrator:
                 run, agent, ask, "coordinator", "It could not be decided."
             )
 
-    def _route(self, run, agent, ask):
-        while not run.supervision.acquire(timeout=0.5):
+    @contextlib.contextmanager
+    def _turn_to_decide(self, run, supervised):
+        """The supervisor takes one request at a time; the user's need not wait."""
+        while supervised and not run.supervision.acquire(timeout=0.5):
             self._check(run)
         try:
+            yield
+        finally:
+            if supervised:
+                run.supervision.release()
+
+    def _route(self, run, agent, ask):
+        with self.lock:
+            supervised = self._supervised(run, ask)
+        with self._turn_to_decide(run, supervised):
             with self.lock:
                 if not self._waits(run, agent):
                     return
                 if answer := self._settled_already(run, ask):
                     self._close_request(run, agent, ask, "coordinator", answer)
                     return
-            verdict = None
-            if self._supervised(run, ask):
-                verdict = self._consult(run, agent, ask)
+            verdict = self._consult(run, agent, ask) if supervised else None
             with self.lock:
                 if not self._waits(run, agent):
                     return
@@ -1819,8 +1828,6 @@ class Orchestrator:
                 # Inside, so that the same request from another agent sees it.
                 self._grant(run, agent, ask, "planner", verdict["message"])
                 return
-        finally:
-            run.supervision.release()
         # An installation can take long; other decisions need not wait for it.
         self._grant(run, agent, ask, "planner", verdict["message"])
 

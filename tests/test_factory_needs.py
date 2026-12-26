@@ -636,6 +636,15 @@ class SupervisorTests(RequestCase):
         self.until(lambda: len(self.view(run_id)["requests"]) == 2)
         self.assertEqual(len(self.consulted()), 1)
 
+    def test_the_users_questions_do_not_wait_for_the_supervisor(self):
+        run_id = self.building()
+        self.engines.hold.add("planner")
+        self.ask(run_id)
+        self.until(lambda: self.consulted())
+        self.ask(run_id, "t2", kind="system", names=["tree"])
+        self.assertEqual(self.question(run_id)["agent_id"], "t2")
+        self.assertEqual(len(self.consulted()), 1)
+
     def test_stopping_an_agent_drops_what_it_asked(self):
         run_id = self.building()
         self.engines.emit("gone", "planner", run=run_id)

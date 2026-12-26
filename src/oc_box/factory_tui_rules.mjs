@@ -599,8 +599,7 @@ const asks = (run, request) => {
   if (request.kind === "network") return [`${who} asks to reach`, exact(request.host)]
   const action = name(request.action)
   if (asked(request)) {
-    return [`${who} ${REQUEST_WORDS[action] ?? "asks for something"}`,
-      request.resources.map(exact).join("\n")]
+    return [`${who} ${word(REQUEST_WORDS, action)}`, request.resources.map(exact).join("\n")]
   }
   const verb = action === "bash" || action === "shell" ? "run" : `use ${action || "a tool"} on`
   return [`${who} asks to ${verb}`, request.resources.map(exact).join("\n")]
@@ -750,7 +749,7 @@ export function questionText(run, request) {
   const lines = limited ? [`! ${one(request.message)}`] : []
   lines.push(`${heading}:`, ...(network ? [quote(wanted)] : blocks(request.resources)))
   if (asked(request)) {
-    lines.push("Reason:", quote(request.message), REQUEST_WARNINGS[request.action] ?? "")
+    lines.push("Reason:", quote(request.message), word(REQUEST_WARNINGS, request.action))
   } else if (request.message && !limited && !(network && request.message === NETWORK_WARNING)) {
     lines.push("Sent with the request:", quote(request.message))
   }
