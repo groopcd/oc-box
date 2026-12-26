@@ -781,7 +781,7 @@ Permissions decide what builders, and the agent that resolves conflicts, ask you
 
 @itemize @bullet
 @item
-@code{ask} (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do.
+@code{ask} (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do, and so do edits of OpenCode or git configuration (such as @code{opencode.json}, @code{.opencode} or @code{.git}) and of the agent's own settings outside its copy. Their formatters and language servers are off, because those load a project's own settings and run them.
 @item
 @code{auto}: commands and tools run without asking.
 @end itemize
@@ -855,7 +855,11 @@ oc-box factory tool-keys --remove github
 
 The list is private state on your computer, one per workspace. Changing it starts nothing and applies to runs started from then on. Agents can read the @code{environment} values of a server you allow and, with open network access, could send them to any public server. Allow only keys with the least rights that do the job.
 
-Of the rest of your setup, what could hold a key is left out: of the web search setting only the provider is copied, formatter and language server settings only when they are just on or off, and a subagent's definition without its @code{request} headers and body. Plugin options lose fields named like a key, token, secret, password, auth, cookie or header, and URLs with a user name or a query. Instruction, skill and plugin addresses with either are not used at all.
+Of the rest of your setup, what could hold a key is left out: of the web search setting only the provider is copied, formatter and language server settings only when they are just on or off, and a subagent's definition without its @code{request} headers and body. Plugin options lose fields and arguments named like a key, token, secret, password, credential, auth, cookie or header, and URLs with a user name or a query. Instruction, skill and plugin addresses with either are not used at all. Of the experimental settings only @code{todo} and @code{subagent_depth} are copied.
+
+A skill folder your settings name is shared only when it is one of the @code{.claude}, @code{.agents} or @code{.opencode} skill folders, or when it is in no hidden folder of your home and is named @code{skill} or @code{skills}, holds a @code{SKILL.md} or holds only folders with one each.
+
+Agents never get what oc-box adds to your workspace for its own session: its plugins, its @code{oc-box-guide} skill and the launch note about the container that it appends to your global instructions. Your own instructions are kept.
 
 @section factory — package and service requests
 

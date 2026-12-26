@@ -735,7 +735,7 @@ The planner is told that a check copy holds only the system's tools and what the
 .PP
 Permissions decide what builders, and the agent that resolves conflicts, ask you while they work. The planner can read and use the web, as far as your \fBgeneral\fR subagent's rules allow that, reviewers can only read, and neither asks you.
 .IP "\(bu" 2
-\fBask\fR (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do.
+\fBask\fR (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do, and so do edits of OpenCode or git configuration (such as \fBopencode.json\fR, \fB\&.opencode\fR or \fB\&.git\fR) and of the agent's own settings outside its copy. Their formatters and language servers are off, because those load a project's own settings and run them.
 .IP "\(bu" 2
 \fBauto\fR: commands and tools run without asking.
 .PP
@@ -799,7 +799,11 @@ oc\-box factory tool\-keys \-\-remove github
 .PP
 The list is private state on your computer, one per workspace. Changing it starts nothing and applies to runs started from then on. Agents can read the \fBenvironment\fR values of a server you allow and, with open network access, could send them to any public server. Allow only keys with the least rights that do the job.
 .PP
-Of the rest of your setup, what could hold a key is left out: of the web search setting only the provider is copied, formatter and language server settings only when they are just on or off, and a subagent's definition without its \fBrequest\fR headers and body. Plugin options lose fields named like a key, token, secret, password, auth, cookie or header, and URLs with a user name or a query. Instruction, skill and plugin addresses with either are not used at all.
+Of the rest of your setup, what could hold a key is left out: of the web search setting only the provider is copied, formatter and language server settings only when they are just on or off, and a subagent's definition without its \fBrequest\fR headers and body. Plugin options lose fields and arguments named like a key, token, secret, password, credential, auth, cookie or header, and URLs with a user name or a query. Instruction, skill and plugin addresses with either are not used at all. Of the experimental settings only \fBtodo\fR and \fBsubagent_depth\fR are copied.
+.PP
+A skill folder your settings name is shared only when it is one of the \fB\&.claude\fR, \fB\&.agents\fR or \fB\&.opencode\fR skill folders, or when it is in no hidden folder of your home and is named \fBskill\fR or \fBskills\fR, holds a \fBSKILL.md\fR or holds only folders with one each.
+.PP
+Agents never get what oc\-box adds to your workspace for its own session: its plugins, its \fBoc\-box\-guide\fR skill and the launch note about the container that it appends to your global instructions. Your own instructions are kept.
 .SS factory — package and service requests
 .PP
 Builders and the conflict resolver can ask for what their copy lacks with the \fBfactory_request\fR tool: a Python or npm package the project does not install (a test tool too), a system package or a local service, with a one\-line reason. The planner's session stays open as the run's supervisor. It only reads, holds no agent slot and spends the same model budgets. Reviewers take no part; they are told which packages were added, to see that the changes declare what they need. An agent gets the answer as a message, its turn is not over while it waits, and it may ask again.

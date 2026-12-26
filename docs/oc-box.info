@@ -2415,7 +2415,10 @@ and neither asks you.
 
    • ‘ask’ (default): reading, searching and editing files in the
      agent's own copy need no approval.  Shell commands and other tools
-     do.
+     do, and so do edits of OpenCode or git configuration (such as
+     ‘opencode.json’, ‘.opencode’ or ‘.git’) and of the agent's own
+     settings outside its copy.  Their formatters and language servers
+     are off, because those load a project's own settings and run them.
    • ‘auto’: commands and tools run without asking.
 
 In both modes agents cannot put free-form questions to you, start
@@ -2568,9 +2571,21 @@ Of the rest of your setup, what could hold a key is left out: of the web
 search setting only the provider is copied, formatter and language
 server settings only when they are just on or off, and a subagent's
 definition without its ‘request’ headers and body.  Plugin options lose
-fields named like a key, token, secret, password, auth, cookie or
-header, and URLs with a user name or a query.  Instruction, skill and
-plugin addresses with either are not used at all.
+fields and arguments named like a key, token, secret, password,
+credential, auth, cookie or header, and URLs with a user name or a
+query.  Instruction, skill and plugin addresses with either are not used
+at all.  Of the experimental settings only ‘todo’ and ‘subagent_depth’
+are copied.
+
+A skill folder your settings name is shared only when it is one of the
+‘.claude’, ‘.agents’ or ‘.opencode’ skill folders, or when it is in no
+hidden folder of your home and is named ‘skill’ or ‘skills’, holds a
+‘SKILL.md’ or holds only folders with one each.
+
+Agents never get what oc-box adds to your workspace for its own session:
+its plugins, its ‘oc-box-guide’ skill and the launch note about the
+container that it appends to your global instructions.  Your own
+instructions are kept.
 
 4.21 factory — package and service requests
 ===========================================
@@ -8075,20 +8090,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options257025
-Node: Lifecycle and persistence361321
-Node: Distribution images363975
-Node: Sessions and recovery369634
-Node: Devices and host permissions376604
-Node: Resource reports378961
-Node: Configuration and environment381323
-Node: Files402514
-Node: Exit status413512
-Node: Examples414920
-Node: Troubleshooting417088
-Node: Installation and manuals429843
-Node: Authors and license440634
-Node: See also441241
+Node: Options257933
+Node: Lifecycle and persistence362229
+Node: Distribution images364883
+Node: Sessions and recovery370542
+Node: Devices and host permissions377512
+Node: Resource reports379869
+Node: Configuration and environment382231
+Node: Files403422
+Node: Exit status414420
+Node: Examples415828
+Node: Troubleshooting417996
+Node: Installation and manuals430751
+Node: Authors and license441542
+Node: See also442149
 
 End Tag Table
 
