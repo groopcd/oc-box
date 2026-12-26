@@ -398,7 +398,9 @@ class SpentTests(unittest.TestCase):
             return {"data": pages[member.id] if "/message" in path else []}
 
         def member(ident, refusals):
-            agent = SimpleNamespace(take_spent=lambda: refusals.pop(0))
+            agent = SimpleNamespace(
+                take_spent=lambda: refusals.pop(0), clone="/box/clone"
+            )
             found = factory_engine.Member(ident, agent)
             found.session, found.prompts = "s", ["m1"]
             found.seen.add("m1")
@@ -407,14 +409,18 @@ class SpentTests(unittest.TestCase):
 
         refused = member("t1", ["run-tokens", ""])
         other = member("t2", [""])
+        def ends(member):  # an end counts once it is seen quiet twice
+            engine._poll(member)
+            engine._poll(member)
+
         with patch.object(engine, "_api", api):
-            engine._poll(refused)
-            engine._poll(other)
+            ends(refused)
+            ends(other)
             refused.prompts.append("m2")  # the same end, reported once more
             refused.seen.add("m2")
-            engine._poll(refused)
+            ends(refused)
             pages["t1"] = [{"id": "i2", "type": "idle", "outcome": "failed"}]
-            engine._poll(refused)
+            ends(refused)
         events = [json.loads(line) for line in sink.getvalue().splitlines()]
         self.assertEqual(
             [(e["agent"], e["spent"]) for e in events if e["event"] == "idle"],
@@ -444,14 +450,17 @@ class Server:
 
     def __init__(self):
         self.requests, self.active, self.shells, self.children = [], {}, [], []
-        self.replies = []
+        self.replies, self.ends = [], ["msg_2"]
+
+    def take_spent(self):
+        return ""
 
     def request(self, method, path, body=None):
         route = path.partition("?")[0]
         if method == "POST":
             self.replies.append(route)
             return 200, b"{}"
-        idle = {"id": "msg_2", "type": "idle", "outcome": "succeeded"}
+        idle = {"id": self.ends[-1], "type": "idle", "outcome": "succeeded"}
         data = {
             "/api/permission/request": self.requests,
             "/api/session": self.children,
@@ -500,6 +509,13 @@ class TurnEndTests(unittest.TestCase):
         self.server.active = {}
         self.assertEqual(self.poll(), [])  # its report may not be queued yet
         self.assertEqual(len(self.poll()), 1)
+
+    def test_every_end_of_a_turn_is_looked_at_twice(self):
+        self.assertEqual(len(self.poll(2)), 1)
+        self.server.ends.append("msg_9")  # a later turn that was never seen busy
+        self.member.prompts = ["msg_1"]
+        self.assertEqual(len(self.poll()), 1)
+        self.assertEqual(len(self.poll()), 2)
 
     def test_a_command_left_running_holds_an_agent_only_for_a_while(self):
         self.server.shells = [{"status": "running"}]

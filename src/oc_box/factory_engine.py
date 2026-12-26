@@ -678,7 +678,7 @@ class Member:
         self.parts = set()  # reported (message, part)
         self.requests = ()
         self.asking = {}  # request: the session that asked
-        self.quiet, self.background = 0, None
+        self.quiet, self.background = None, None  # an end seen quiet once
         self.reported = None
         self.latest = ""
         self.stopping = threading.Event()
@@ -1370,7 +1370,7 @@ class Engine:
             self._report(member, page)
             self._report_subagents(member)
             if pending or not sent or not page or page[0].get("type") != "idle":
-                member.quiet = 0
+                member.quiet = None
                 return
             key = (page[0]["id"], sent)
             if key == member.reported or not all(
@@ -1378,9 +1378,9 @@ class Engine:
             ):
                 return
             if self._api(member, "GET", base + "/inbox").get("data"):
-                member.quiet = 0
+                member.quiet = None
                 return  # more input waits: the turn is not over
-            if not self._settled(member, where):
+            if not self._settled(member, where, key):
                 return
             member.reported = key
             if page[0]["id"] != member.ended[0]:  # a later report repeats it
@@ -1404,23 +1404,23 @@ class Engine:
                 spent=member.ended[1],
             )
 
-    def _settled(self, member, where):
+    def _settled(self, member, where, key):
         """Whether nothing of an agent still works: no session, and no command in
         the background unless it has been left running."""
         if self._api(member, "GET", "/api/session/active").get("data"):
-            member.quiet, member.background = 0, None
+            member.quiet, member.background = None, None
             return False  # a subagent is at work
         shells = self._api(member, "GET", "/api/shell" + where).get("data")
         if any(shell.get("status") == "running" for shell in _items(shells)):
             member.background = member.background or time.monotonic()
             if time.monotonic() - member.background < BACKGROUND_SECONDS:
-                member.quiet = 0
+                member.quiet = None
                 return False
         else:
             member.background = None
         # A subagent that just ended may not have queued its report: look again.
-        member.quiet += 1
-        return member.quiet > 1
+        seen, member.quiet = member.quiet == key, key
+        return seen
 
     def _report_subagents(self, member):
         query = f"/api/session?parentID={member.session}&limit={_SUBAGENTS}"
