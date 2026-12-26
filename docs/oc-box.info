@@ -50,7 +50,7 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
 **********
 
      oc-box create [--project PATH] [--standalone] [--opencode-version VERSION] [--verify-runtime] [--seed-config] [--no-start] [CREATE-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
-     oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [--factory | --no-factory] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+     oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
      oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
      oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
      oc-box sync --repair-interrupted [--project PATH | --workspace ID]
@@ -58,14 +58,11 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
      oc-box repair [--project PATH | --workspace ID]
      oc-box repair --workspace ID --private-home
      oc-box terminal [--project PATH | --workspace ID] [--session ID | --maintenance] [LIFECYCLE-LOG-OPTIONS]
-     oc-box factory ACTION [--project PATH | --workspace ID] [ACTION-OPTIONS]
      oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
      oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
      oc-box attach --broker --session ID [--project PATH | --workspace ID]
-     oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
+     oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--startup-logo ascii|graphics] [--json | --table]
      oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
-     oc-box purge --workspace ID --discard-guarded
-     oc-box purge --cleanup
      oc-box list
      oc-box distros
      oc-box doctor [--json | --table] [--feature FEATURE]...
@@ -104,28 +101,27 @@ The command defaults to ‘start’.  For the shared launcher commands, such
 as ‘create’, ‘start’, ‘reset’, ‘stop’, ‘sync’ and ‘terminal’, options
 may appear before or after the command.  Put dedicated commands
 (‘addon’, ‘attach’, ‘backup’, ‘backup-info’, ‘completion’, ‘doctor’,
-‘factory’, ‘logs’, ‘preferences’, ‘restore’, ‘runtime-check’, ‘secrets’,
-‘share’, ‘tui’ and ‘web’) first.  Run the launcher on the host as your
-regular user, without sudo.  It manages rootless Podman; container root
-is mapped to the unprivileged host user.
+‘logs’, ‘preferences’, ‘restore’, ‘secrets’, ‘share’, ‘tui’ and ‘web’)
+first.  Run the launcher on the host as your regular user, without sudo.
+It manages rootless Podman; container root is mapped to the unprivileged
+host user.
 
 ‘CREATE-OPTIONS’ cover container setup, initial model, native TUI
 features, and vault/history choices for a brand-new workspace.
 ‘START-OPTIONS’ cover session selection, model, container setup, native
 TUI features and credential delivery.  ‘RESET-OPTIONS’ use the
-corresponding reset options (plus ‘--opencode-version’ and
-‘--verify-runtime’/‘--no-verify-runtime’ for standalone workspaces) but
-do not import a host session.  See [create](#create), [start](#start)
-and [reset](#reset) for their effects, or ‘oc-box create --help’,
-‘oc-box start --help’ and ‘oc-box reset --help’ for the scoped flags.
-‘CREDENTIAL-OPTIONS’ are ‘--credential-mode’, ‘--env-secret’,
+corresponding reset options (plus ‘--opencode-version’ for standalone
+workspaces) but do not import a host session.  See [create](#create),
+[start](#start) and [reset](#reset) for their effects, or ‘oc-box create
+--help’, ‘oc-box start --help’ and ‘oc-box reset --help’ for the scoped
+flags.  ‘CREDENTIAL-OPTIONS’ are ‘--credential-mode’, ‘--env-secret’,
 ‘--vault-secret’ and ‘--clear-credentials’; see
 [credentials](#credentials).
 
 ‘LIFECYCLE-LOG-OPTIONS’ are ‘[--journald | --no-journald] [--log-dir
 PATH] [--lifecycle-diagnostics] [--verbose[=LEVEL]]’.  They apply only
 to the current invocation and are not accepted with ‘sync
---repair-interrupted’ or ‘reset --plan’.  See the [activity journal
+--repair-interrupted’.  See the [activity journal
 settings](#dashboard-state-and-activity-journal).
 
 
@@ -149,18 +145,16 @@ the OS persist in the container's writable layer until that container is
 reset or removed.
 
 On normal exit, oc-box exports conversation history to separate archive
-sessions in the normal host OpenCode database, then stops the container
-([standalone](#create) workspaces skip the export and keep conversations
-only in their private volume).  Launching oc-box again restores the
-native terminal's saved open-session set when supported; closing a tab
-does not delete its synchronized history.  Running processes do not
-survive a stop.  Host OpenCode and its configuration are unchanged.  On
-V2, ordinary tool permission asks for the actual container Build agent
-are auto-allowed; explicit session/mandatory-policy denials remain
-denied, and Plan/subagents retain their own rules.  Copied ordinary
-global/Build-agent rules are overridden by the existing final Build
-wildcard, as before.  V1's existing Build permission behavior is
-unchanged.
+sessions in the normal host OpenCode database, then stops the container.
+Launching oc-box again restores the native terminal's saved open-session
+set when supported; closing a tab does not delete its synchronized
+history.  Running processes do not survive a stop.  Host OpenCode and
+its configuration are unchanged.  On V2, ordinary tool permission asks
+for the actual container Build agent are auto-allowed; explicit
+session/mandatory-policy denials remain denied, and Plan/subagents
+retain their own rules.  Copied ordinary global/Build-agent rules are
+overridden by the existing final Build wildcard, as before.  V1's
+existing Build permission behavior is unchanged.
 
 The default resource limits are 4 CPU cores, 8 GiB RAM, and 2048
 processes.  These are ceilings, not reservations: resources are consumed
@@ -216,20 +210,18 @@ task guides focus on 2.x.  This complete reference retains both
 versions' conditional rules so legacy behavior, history preservation and
 downgrade constraints remain discoverable.
 
-oc-box retains OpenCode 1.x and 2.x support, tested with 1.19.5 and
+oc-box 1.7 retains OpenCode 1.x and 2.x support, tested with 1.19.5 and
 2.2.6.  The host release selects the exact container package:
 ‘opencode-ai’ for 1.x, ‘@opencode/cli’ for 2.x.  V2 uses a
 workspace-owned private stdio server with native ‘--server’ clients and
 current credentials at each new owning startup.  Without an explicit
 workspace policy, V2 defaults to all current global vault entries when
 the host vault is present; V1 retains legacy env-file forwarding.
-Standalone workspaces instead default to mode ‘none’.  Isolated
-setup/history probes use native OpenCode ‘--standalone’, which is
-unrelated to oc-box's ‘create --standalone’.  The host shared service is
-never restarted or exposed inside the container.  Its service settings
-are not copied.  V2 uses a separate container database/resume state
-seeded from a consistent V1 snapshot and migrated by upstream; V1
-history is retained for downgrade.
+Isolated setup/history probes use native OpenCode ‘--standalone’, not an
+oc-box flag.  The host shared service is never restarted or exposed
+inside the container.  Its service settings are not copied.  V2 uses a
+separate container database/resume state seeded from a consistent V1
+snapshot and migrated by upstream; V1 history is retained for downgrade.
 
 Native V2 plugins use the new API; copied V1 local plugins get bounded
 adapters for shell environment, tool execution/output/definition, text
@@ -588,9 +580,9 @@ An optional, opt-in read-only runtime-slot layout (‘digest-slot’, schema
 --runtime-slots’.  It runs natively on stock rootless Podman and stock
 ‘crun’ without a custom OCI runtime, and never modifies or converts
 existing schema-1 ‘npm-global’ workspaces.  Host-side stopped slot
-staging requires an audited local Podman 6.2.0 or 6.2.1 overlay/SQLite
-store profile (matching ‘purge --discard-guarded’) and fails closed
-before creating any workspace or Podman resources on unsupported stores.
+staging requires the audited local Podman 6.2.0 overlay/SQLite store
+profile (matching ‘purge --discard-guarded’) and fails closed before
+creating any workspace or Podman resources on unsupported stores.
 Slot-capable containers run with ‘--security-opt=no-new-privileges’,
 ‘--ulimit=core=0:0’, and a dedicated private local volume
 (‘oc-box-slots-<id>’) mounted read-only (‘:ro,Z,nocopy,nosuid,nodev’,
@@ -672,10 +664,10 @@ ineligible.  Containers changed outside oc-box (for example with ‘podman
 update --ulimit’) are not supported migration sources; those changes are
 not always detectable.
 
-For an eligible stopped stable OpenCode 2.x workspace that positively
-lacks a container init, a foreground owning ‘oc-box start’ can also
-offer preparation for Web Studio.  The single ‘Convert now? [y/N]’
-review identifies the existing container, explains what is retained, and
+For an eligible stopped OpenCode 2.4.1 workspace that positively lacks a
+container init, a foreground owning ‘oc-box start’ can also offer
+preparation for Web Studio.  The single ‘Convert now? [y/N]’ review
+identifies the existing container, explains what is retained, and
 approves the same safeguard's snapshot-and-replacement transaction.  ‘N’
 or Enter continues the normal start without recording a preference, so
 the next eligible start can ask again.  There is no offer for attached
@@ -772,23 +764,9 @@ refreshing native configuration or unlocking credentials:
      oc-box preferences --project ~/devel/demo --live-history-sync off
      oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
      oc-box preferences --project ~/devel/demo --features-sidebar off
-     oc-box preferences --project ~/devel/demo --factory off
      oc-box preferences --project ~/devel/demo --startup-logo graphics
      oc-box preferences --project ~/devel/demo --json
      oc-box preferences --project ~/devel/demo --table
-
-Web Studio Settings and the TUI Settings tab show every setting listed
-here, together with the [‘addon’](#addon) switches.  They read the list
-when they start, load the saved values when Settings is opened, and save
-only the values you changed.  Choosing **Inherit** for host file opening
-there removes the saved choice.
-
-Web Studio file previews offer **Open on host** when this setting, or
-the inherited installation policy, allows it as ‘oc-box web’ starts.
-Turning it off applies at once.  Turning it on applies the next time
-‘oc-box web’ starts, unless it was already allowed when this one
-started.  A terminal client's ‘--no-host-file-open’ does not apply to
-Studio.  Files open on the machine that runs ‘oc-box web’.
 
 ‘--project’ and ‘--workspace’ are mutually exclusive.  With no change
 option this is read-only.  The independent settings accept ‘on’/‘off’
@@ -805,9 +783,8 @@ image-preview override; keep native settings | | ‘--live-history-sync’ |
 ‘--live-history-sync-sidebar’ | ‘on’: show live history sync status in
 the right sidebar when live sync is enabled | | ‘--features-sidebar’ |
 ‘on’: show active oc-box features in the right sidebar on native V2 TUI
-clients | | ‘--factory’ | ‘on’: offer the ‘/factory’ menu on launches
-that start the workspace | | ‘--startup-logo ascii\|graphics’ |
-‘graphics’: cube PNG where supported; otherwise ‘[/]’ |
+clients | | ‘--startup-logo ascii\|graphics’ | ‘graphics’: cube PNG
+where supported; otherwise ‘[/]’ |
 
 The symlink preference can be saved independently, even while clipboard
 importing is off; it takes effect on a later enabled client.  The strict
@@ -841,12 +818,12 @@ Corrupt, unsafe or mismatched preferences refuse rather than silently
 granting access.  Changes apply to future clients only.  Preferences
 survive ordinary stop/start and reset in a private host
 ‘ui-preferences.json’ beside workspace metadata, with an independent
-lock so an active owning launcher need not exit.  Only policy booleans,
-the startup logo choice and Studio display choices are saved, never
-clipboard contents or a helper path.  They are not native CLI settings,
-credential policy or archived authority: backup/restore into a fresh
-workspace does not reactivate these host preferences.  The new workspace
-uses the defaults above until explicitly changed.
+lock so an active owning launcher need not exit.  Only policy booleans
+and the startup logo choice are saved, never clipboard contents or a
+helper path.  They are not native CLI settings, credential policy or
+archived authority: backup/restore into a fresh workspace does not
+reactivate these host preferences.  The new workspace uses the defaults
+above until explicitly changed.
 
 4.8 stop
 ========
@@ -869,11 +846,6 @@ not delete control files to bypass that refusal; verify the host state
 before repairing the control condition.  Older launchers or direct
 Podman commands do not participate in this coordination protocol.  V1
 stop behavior is unchanged.
-
-Stopping the container also fails Factory runs that are working or
-waiting for your approval or answer.  Factory changes already waiting to
-be applied are kept.  The Factory coordinator ends, and with it the
-plans, notes and findings it held.
 
      oc-box stop --project ~/devel/demo
 
@@ -1017,9 +989,7 @@ queueing plus ‘resume: true’.  An already active native execution may
 consume queued input even without ‘--send’: neither mode promises that
 inference stays stopped.  Direct mode requires PATH. Direct mode is
 restricted to releases with verified queue behavior: 2.2.6, 2.2.7,
-2.3.0, 2.3.2, 2.4.0, and 2.4.1 are accepted directly.  On another stable
-2.x release it first tests that behavior with a temporary isolated
-server inside the container; if the test fails, it refuses before
+2.3.0, 2.3.2, 2.4.0, and 2.4.1.  On another release it refuses before
 selecting a file and recommends broker mode.  If native admission cannot
 be confirmed, inspect the target session before retrying; oc-box does
 not retry the operation.
@@ -1245,10 +1215,10 @@ attaches to that owner to review interrupted subagent sessions:
      guide refuses activity in the child or parent, queued input,
      further descendants, revert state, shell work or compaction.
    • If the read-only snapshot also sees running ‘shell’ or
-     settled/missing-child ‘subagent’ job rows, the guide prints a note:
-     quitting the workspace can clear dead rows automatically; otherwise
-     stop the workspace and run ‘oc-box sync --repair-interrupted
-     --workspace ID’ to clear them safely.
+     settled/missing-child ‘subagent’ job rows, the guide prints a note
+     advising you to quit the workspace and re-run ‘oc-box sync
+     --repair-interrupted --workspace ID’ while stopped to clear them
+     safely.
    • All eligible candidates are listed in a numbered summary table
      showing the child session ID, immediate parent ID, agent name and
      age.  From the interactive review prompt, choose how to handle
@@ -1326,8 +1296,8 @@ the lifecycle lock, unlocking the vault, refreshing credentials, or
 stopping the owner.  Otherwise it performs a normal V2 startup (creating
 a new workspace if unregistered, unlocking the vault unless ‘--no-vault’
 is given, and starting a foreground V2 owner) and serves Studio against
-it.  Requires OpenCode 2.x (the host's, or a standalone workspace's
-pinned release); 1.x has no web command through this launcher.
+it.  Requires host OpenCode 2.x; 1.x has no web command through this
+launcher.
 
      oc-box --project ~/devel/demo
      # While it runs, attach Studio from another host terminal:
@@ -1358,23 +1328,16 @@ collapsed.  Studio can preview PNG links from the active container's
 filesystem and verified private home.  Choose or type answers, or
 dismiss the question.  Questions answered in the TUI also clear from
 Studio.  Completed questions and their answers stay visible in the
-conversation timeline.  The composer accepts up to 4 attachments per
-message (PNG, JPEG, GIF or WebP images, PDF, or text files), at most 20
-MiB each and 25 MiB in total.  Attachments need the default full mode,
-not ‘--read-only’ or ‘--send-only’.  - **Status**, **Sessions**
-(paginated workspace catalog, favorites, archive, unarchive, tree
-inspection, session-tree delete with host-TTY confirmation, and
-‘.ocsession’ backup), **Logs** (private activity and preparation rings),
-and **Storage** (with explicit measurement).  - **Terminals**
-(persistent native session shell PTY with resize, pop-out, docking,
-detach, and reconnect).  - **Settings** (saves of Studio display choices
-and future-client workspace preferences in ‘ui-preferences.json’, host
-logging settings and automatic resource ceilings).  - **Backup/Restore**
-(live read-only ‘.ocbox’/‘.ocsession’ inspection, live ‘.ocsession’
-backup/restore, and new-directory workspace restore).  - **Factory** (a
-view next to Chat, with a session open; not with ‘--ssh’ or
-‘--ssh-host’): orchestrator runs and the review workflows.  See
-[factory](#factory).
+conversation timeline.  - **Status**, **Sessions** (paginated workspace
+catalog, favorites, archive, unarchive, tree inspection, session-tree
+delete with host-TTY confirmation, and ‘.ocsession’ backup), **Logs**
+(private activity and preparation rings), and **Storage** (with explicit
+measurement).  - **Terminals** (persistent native session shell PTY with
+resize, pop-out, docking, detach, and reconnect).  - **Settings**
+(host-reviewed saves of the five future-client workspace preference
+booleans in ‘ui-preferences.json’).  - **Backup/Restore** (live
+read-only ‘.ocbox’/‘.ocsession’ inspection, live ‘.ocsession’
+backup/restore, and new-directory workspace restore).
 
 Stopped-only mutations remain strictly enforced: **Workspace backup**
 (‘full’/‘portable’) and **Workspace purge** never stop or mutate an
@@ -1453,50 +1416,30 @@ the owner.
 The retired single-origin ‘/auth/oc-box-sessions’ iframe wrapper and
 ‘--studio’, ‘--attachments’, and ‘--workspace-layout’ flags have been
 removed.  Browser-side Studio UI external acceptance currently covers
-Brave (‘studio-workspace-only-v2-brave’); the automated browser tests
-run in both Chromium and Firefox.
+Brave (‘studio-workspace-only-v2-brave’); Firefox support remains
+deferred for a follow-up release.
 
-When the OpenCode 2.x UI of ‘oc-box start’, ‘reset’ or ‘web’ ends while
-conversation turns, background commands or subagents are still running,
-the launcher says what is running and asks whether to wait or stop.
-Pressing Enter waits until that work has finished; typing ‘s’, at the
-question or at any later point, stops it and syncs history.  Work that
-needs an answer in the closed UI cannot finish, so stop it.  Nothing is
-asked when nothing is running, and without a terminal to ask on the
-launcher stops the work.  Closing the terminal window skips the exit
-steps, including this question and history synchronization.
-
-‘oc-box stop’ from another terminal also ends the wait, but it is not
-the same as typing ‘s’: it stops the container at once, as it does while
-the UI is open.  History is then not synced, and ‘oc-box sync’ alone
-does not settle work that was interrupted this way.  The conversations
-stay in the workspace.
-
-Stopping interrupts running turns and cancels background jobs.  Their
-remaining output is not produced, and ‘oc-box’ does not resume them at
-the next start.
-
-After the last client exits and any wait or stop above, V2 final sync
-waits up to 30 seconds for the same private server's foreground sessions
-and unconsumed background jobs to settle.  An idle persistent shell
-terminal does not block this wait.  Timeout or an invalid activity
-response refuses live history export.  Unless the guarded post-stop path
-below completes in full, history remains pending and the command returns
-nonzero.  Normal cleanup still stops the container, so running work is
-not promised to continue.  This is bounded checking, not an atomic
-freeze of every possible history producer.  With
-[‘--lifecycle-diagnostics’](#launcher-diagnostics), the ‘History wait
-timeout:’ diagnostic reports the wait phase (‘foreground-query’,
-‘background-query’ or ‘poll-delay’) and counts from the last complete,
-validated activity/job observation.  Job counts distinguish running,
-completed, error and cancelled entries, with separate allowlisted
-shell/subagent/image kind counts; counts above 9999 appear as ‘9999+’.
-If no complete pair was validated, the observation is ‘unavailable’, not
-zero.  These are previous observations, not proof of the current state
-or that a native request succeeded: a request failure at the deadline
-also retains the ‘activity-timeout’ category.  In this diagnostic mode
-the existing line keeps its format.  A separate ‘History wait timing:’
-line is emitted only for ‘activity-timeout’, not on normal success:
+After the last client exits, V2 final sync waits up to 30 seconds for
+the same private server's foreground sessions and unconsumed background
+jobs to settle.  An idle persistent shell terminal does not block this
+wait.  Timeout or an invalid activity response refuses live history
+export.  Unless the guarded post-stop path below completes in full,
+history remains pending and the command returns nonzero.  Normal cleanup
+still stops the container, so running work is not promised to continue.
+This is bounded checking, not an atomic freeze of every possible history
+producer.  With [‘--lifecycle-diagnostics’](#launcher-diagnostics), the
+‘History wait timeout:’ diagnostic reports the wait phase
+(‘foreground-query’, ‘background-query’ or ‘poll-delay’) and counts from
+the last complete, validated activity/job observation.  Job counts
+distinguish running, completed, error and cancelled entries, with
+separate allowlisted shell/subagent/image kind counts; counts above 9999
+appear as ‘9999+’.  If no complete pair was validated, the observation
+is ‘unavailable’, not zero.  These are previous observations, not proof
+of the current state or that a native request succeeded: a request
+failure at the deadline also retains the ‘activity-timeout’ category.
+In this diagnostic mode the existing line keeps its format.  A separate
+‘History wait timing:’ line is emitted only for ‘activity-timeout’, not
+on normal success:
 
    • ‘complete-pairs=N’ counts all fully validated foreground/background
      pairs, not just quiet or recovery-eligible pairs.
@@ -1547,8 +1490,8 @@ export/import timeout or a duration limit for the entire
 synchronization.  This grace remains unchanged.  The two paths differ:
 
    • Automatic owner exit waits up to 30 seconds before live export.  An
-     eligible timeout, or a qualifying live-sync failure on stable 2.3.x
-     or 2.4 and later 2.x, can then use one guarded post-stop reader
+     eligible timeout, or a qualifying live-sync failure on stable
+     2.3.x, 2.4.x, or 2.5.x, can then use one guarded post-stop reader
      attempt.  Checked exports, host imports and native verification
      take additional time.
    • Explicit ‘oc-box sync’ has no original owner's live-readiness wait.
@@ -1603,12 +1546,8 @@ For supported native owners, an eligible live-sync failure can trigger
      the ‘codemode_repl_*’ tables when present) and exact 2.5
      ‘session_inbox’ schema validation (including valid integer
      ‘wake_on_restart’ flags without resuming or clearing queued rows on
-     unregistered ‘serve --stdio’).
-   • Stable native **2.6 and later 2.x** releases share one ‘2.x’
-     profile with the same shell/subagent recovery and the 2.5.x checks.
-     This selects the checks; it does not certify untested releases.
-     Prereleases, build suffixes and ‘3.x’ do not inherit these
-     contracts.
+     unregistered ‘serve --stdio’).  Unknown minor series (such as
+     ‘2.6.x’ or ‘3.x’) do not inherit the 2.4 or 2.5 contracts.
 
 Other native integrations retain their independently documented version
 limits.
@@ -1629,20 +1568,20 @@ foreground/background pairs with no foreground activity and at least one
 job, all allowed by that storage profile.  Native 2.2.6/2.2.7 keeps this
 rule: foreground activity still refuses its automatic snapshot route.
 
-On supported 2.3.x and later stable 2.x releases, two consecutive
-complete validated pairs with nonempty foreground activity and only
-supported shell/subagent jobs can instead request post-stop archival,
-including when there are no jobs.  A later empty foreground response
-resets this foreground-interruption hint; malformed responses or
-unsupported job kinds invalidate it.  Known non-timeout API errors
-invalidate the observation hints; an actual query timeout may retain
-prior qualifying pairs, but cannot manufacture another pair.  **Neither
-hint permits live export or establishes that work finished.**
+On supported 2.3.x, 2.4.x, and 2.5.x, two consecutive complete validated
+pairs with nonempty foreground activity and only supported
+shell/subagent jobs can instead request post-stop archival, including
+when there are no jobs.  A later empty foreground response resets this
+foreground-interruption hint; malformed responses or unsupported job
+kinds invalidate it.  Known non-timeout API errors invalidate the
+observation hints; an actual query timeout may retain prior qualifying
+pairs, but cannot manufacture another pair.  **Neither hint permits live
+export or establishes that work finished.**
 
 Supported 2.3.x can also route positively classified transport or
 unsettled-history failures during live wait/sync through this same
-one-shot reader when a safe source was captured.  Stable 2.4 and later
-releases also retain their unsettled-history route.  On ordinary
+one-shot reader when a safe source was captured.  The 2.4 and 2.5
+profiles also retain their unsettled-history route.  On ordinary
 workspaces with an audited stock Linux x64 OpenCode 2.4.3 or 2.5.0
 executable, a confirmed live connection loss during inventory or export
 after the quiet check can request the same one-attempt recovery.  This
@@ -1678,8 +1617,8 @@ image/unknown jobs, unknown recovery forms, legacy background state and
 incompatible schemas refuse rather than starting managed job recovery.
 Retained jobs, execution claims and queued input are not acknowledged,
 cleared or replayed.  The transition budget is 35 seconds.  The snapshot
-budget is 180 seconds, except for automatic recovery on ordinary 2.4 and
-later 2.x workspaces, which can take up to 600 seconds for large
+budget is 180 seconds, except for automatic recovery on ordinary 2.4.x
+and 2.5.x workspaces, which can take up to 600 seconds for large
 histories.  Each Reader export request, including its response transfer,
 has a separate 180-second cap.  Cleanup has its own budget.  The
 container is stopped again before exit.  An unresolved host archive
@@ -1699,15 +1638,14 @@ comparisons for every session, including unchanged ones.  Each request
 is admitted separately against stop intent and the remaining snapshot
 deadline; session IDs are not sent as a bulk work queue.  Pending
 sessions do not prevent verified progress on their neighbors.  The
-helper handles one response at a time (at most 512 MiB per session
-export, less on hosts short of free memory), never starts a native
-service, and is reaped before overall sync success.  Malformed or failed
-transport is not automatically restarted or replayed; data and retry
-guidance remain.  Destination imports and independent native
-verification remain unchanged.  Ordinary live/manual sync and V1 retain
-their existing transports.  Guarded manual sync uses the admitted
-executable and skips the ordinary unbound quiet-source optimization for
-native 2.3.0.
+helper handles one response at a time (at most 1 GiB per response),
+never starts a native service, and is reaped before overall sync
+success.  Malformed or failed transport is not automatically restarted
+or replayed; data and retry guidance remain.  Destination imports and
+independent native verification remain unchanged.  Ordinary live/manual
+sync and V1 retain their existing transports.  Guarded manual sync uses
+the admitted executable and skips the ordinary unbound quiet-source
+optimization for native 2.3.0.
 
 This conservative path requires a passive container entrypoint, no
 custom Podman arguments or automatic health/restart/shell-loader hooks,
@@ -1736,22 +1674,22 @@ detected.  Check for an oc-box update first; upgrade OpenCode too if it
 is older than a supported release.  If both are current, report the
 fixed refusal category.  Do not reset or downgrade workspace data to
 bypass a compatibility refusal.  A matching schema alone cannot certify
-unknown native startup behavior; unrecognized series remain refused.
-Column-layout checks cover names, types, non-primary-column
+unknown native startup behavior; unrecognized minor/major series remain
+refused.  Column-layout checks cover names, types, non-primary-column
 requiredness, primary-key membership and generated-column flags, but do
 not fingerprint defaults, triggers, indexes or foreign keys.  They
 cannot detect every schema-preserving behavioral change.  Source and
 destination helpers use isolated configuration, execution denials and
-disabled scheduling/warming.  On stable 2.4 and later 2.x they also
+disabled scheduling/warming.  On stable 2.4.x and 2.5.x they also
 disable machines, background FTS indexing, experimental flag catch-alls
 (‘experimental.all_flags’), Code Mode REPL, artifacts, console watches,
 home memory, and project overlays.  Flags alone are insufficient: native
 automation rewake and the video/push/workspace/blob startup paths can
 still act on stored data.  Other failures retain the normal
 pending-history/manual-sync behavior.  The workspace lock does not
-coordinate independent OpenCode processes on the host.  The profiles for
-2.4 and later refuse a host service registration (even a stale marker)
-or an indeterminate registration check before each standalone archive
+coordinate independent OpenCode processes on the host.  The 2.4 and 2.5
+profiles refuse a host service registration (even a stale marker) or an
+indeterminate registration check before each standalone archive
 operation.  It does not read the registration, join or stop a host
 service.  Keep other OpenCode processes stopped during recovery; the
 bounded metadata checks cannot exclude an unmanaged process, another
@@ -1859,17 +1797,17 @@ registry/log access or host/workspace actions.  Refreshing demo data
 does not animate those sample values; use normal host mode (optionally
 ‘--read-only’) for live measurements.
 
-The eight sections are Status, Settings, Sessions, Terminals, Logs,
-Storage, Backup/restore and [Factory](#factory).  ‘1’–‘8’ select them;
-‘r’ refreshes and ‘q’ quits outside a focused embedded terminal.  A left
-navigation rail is used on wide terminals; below 118 columns or 32 rows
-it becomes a header section picker.  The header keeps case-insensitive
-literal log search available from every section, including while follow
-is paused; ‘Ctrl+L’ opens Logs and focuses search.  ‘s’ or ‘F2’
-navigates to the Settings tab outside focused text inputs or the native
-shell.  A focused terminal keeps its keys, including ‘s’, ‘F2’ and
-‘Ctrl+L’; use ‘Ctrl-]’ to detach its client without ending the native
-shell before using dashboard shortcuts.
+The seven sections are Status, Settings, Sessions, Terminals, Logs,
+Storage and Backup/restore.  ‘1’–‘7’ select them; ‘r’ refreshes and ‘q’
+quits outside a focused embedded terminal.  A left navigation rail is
+used on wide terminals; below 118 columns or 32 rows it becomes a header
+section picker.  The header keeps case-insensitive literal log search
+available from every section, including while follow is paused; ‘Ctrl+L’
+opens Logs and focuses search.  ‘s’ or ‘F2’ navigates to the Settings
+tab outside focused text inputs or the native shell.  A focused terminal
+keeps its keys, including ‘s’, ‘F2’ and ‘Ctrl+L’; use ‘Ctrl-]’ to detach
+its client without ending the native shell before using dashboard
+shortcuts.
 
 Nonempty editable search and form inputs have a double-width red ‘❌’
 inside the field's reserved right padding.  Both icon cells are
@@ -2010,10 +1948,10 @@ refreshes.  Use Connect / refresh (or ‘r’ on an already-connected
 Sessions tab) to fetch a new snapshot.  Explicit filters/project
 selection and session actions can update the displayed rows.
 
-All dashboard settings appear directly in the Settings tab, without an
-extra window or duplicate monitoring controls.  The categorized inline
-form covers Monitoring (auto-refresh/interval), Display (built-in
-Textual theme/details), Sessions (scope/text filter only, no automatic
+All preferences appear directly in the Settings tab, without an extra
+window or duplicate monitoring controls.  The categorized inline form
+covers Monitoring (auto-refresh/interval), Display (built-in Textual
+theme/details), Sessions (scope/text filter only, no automatic
 connection), Logs (follow/source/severity/search), and read-only
 Safety/terminals (CLI-selected mode).  **Reset to defaults** fills the
 form with factory dashboard preferences; click Apply to activate them,
@@ -2026,13 +1964,6 @@ changes only allowlisted dashboard preferences **for this session**,
 with no persistence or logging.  Search text is never persisted.  These
 preferences cannot weaken ‘--read-only’, modify OpenCode ‘cli.json’ or
 host settings, or change workspace resources or credentials.
-
-Settings → **Workspace preferences** shows every
-[‘preferences’](#preferences) setting and [‘addon’](#addon) switch for
-the workspace selected in the header.  **Save preferences** writes only
-the values you changed; they apply to future client launches.  Unsaved
-edits stay when you leave and reopen Settings, and are discarded when
-you select another workspace.  Demo and read-only views cannot save.
 
 In Settings → **Workspace limits**, select a stopped workspace in the
 header, enter any fixed CPU (cores), RAM, task count, or swap-only
@@ -2232,699 +2163,7 @@ disable search.  See ‘docs/tui.md’ for design, installation and safety
 boundaries.  Demo/headless/native offline checks are not host
 acceptance.
 
-4.15 factory
-============
-
-Factory runs additional agents for an existing private OpenCode 2.x
-workspace.  It is opt-in: nothing runs until you ask for it.  It does
-two kinds of work:
-
-   • The orchestrator: you state a goal, a planner splits it into one to
-     six tasks, builder agents work in parallel, each on its own
-     sandboxed copy of your committed files, and the combined changes
-     are checked and reviewed.  Nothing reaches your project until you
-     apply it.
-   • Fixed review and Python implementation workflows, described under
-     ‘factory — review and implementation workflows’.
-
-The syntax is ‘oc-box factory ACTION’.  Each action accepts ‘--project
-PATH’ or ‘--workspace ID’ after the action name, and otherwise selects
-the registered current directory.  Run the commands in a host terminal,
-not inside the workspace.  You can follow and steer orchestrator runs
-from these commands, the Factory tab in Studio, the Factory tab in the
-dashboard (‘oc-box tui’) and the ‘/factory’ terminal menu.
-
-4.16 factory — requirements
-===========================
-
-The orchestrator needs:
-
-   • An OpenCode 2.x workspace, opened with ‘oc-box start’ or ‘oc-box
-     web’.
-   • A project folder that is the top folder of a Git repository with at
-     least one commit.
-   • On the host, Linux 7.1 or later on x86_64, with Landlock enabled
-     (ABI 9 or later).  The container uses the host kernel; check with
-     ‘uname -r’.
-   • A rootless Podman workspace container that allows its user to
-     create unprivileged user namespaces, private mounts and networks,
-     and a system call filter.
-   • A model agents can use; see ‘factory — models, sign-ins and
-     spending’.
-
-There is no weaker fallback.  If any part of the sandbox cannot be set
-up, the run fails with a fixed reason, for example that the agent
-sandbox needs Linux 7.1 or later, and no agent runs.  ‘auto’ permissions
-and starting right away change nothing about this.  The orchestrator has
-been exercised with rootless Podman on openSUSE Tumbleweed only; other
-distributions may restrict user namespaces.
-
-4.17 factory — starting a run
-=============================
-
-Open the workspace first.  The orchestrator commands start a background
-coordinator when needed, so ‘oc-box factory serve’ is not required.
-
-     oc-box factory agent-models
-     printf '%s\n' 'Add a summary command with tests' |
-       oc-box factory goal --model provider-a/coding-model
-     oc-box factory runs
-     oc-box factory show RUN_ID
-     oc-box factory approve-plan RUN_ID
-     oc-box factory answer RUN_ID q1 once
-     oc-box factory diff RUN_ID
-     oc-box factory apply RUN_ID --head HEAD_COMMIT
-
-Options of ‘goal’:
-
-   • ‘--model’ sets the model for all roles.  ‘--planner’, ‘--builder’
-     and ‘--reviewer’ override one role.  Without ‘--model’, give all
-     three.  A model is ‘provider/model’ or ‘provider/model#variant’.
-   • ‘--approval ask’ (default) waits for you to approve the plan;
-     ‘start’ does not.
-   • ‘--permissions ask’ (default) or ‘auto’.
-   • ‘--agents 1’ to ‘4’ sets how many of the run's agents work at once
-     (default 3).
-   • ‘--base’ takes ‘HEAD’ (default) or a full commit ID.
-
-The goal, up to 4000 UTF-8 bytes, is read from stdin and never from
-arguments; at a terminal, finish it with Ctrl-D. The text of ‘message’
-(2000 bytes) and of ‘answer --reply’ (1000 bytes) is read the same way.
-
-In Studio, open the Factory tab, describe the goal, choose a model and
-press **Start agents**.  In the dashboard, open Factory (key ‘8’) and
-press ‘n’.  For the ‘/factory’ menu, use the OpenCode 2.x terminal of
-the ‘oc-box start’ that started the workspace (see ‘--factory’); the
-menu asks you to type a one-time code before anything starts.
-
-A workspace keeps at most four unfinished runs, including runs whose
-changes wait to be applied, and at most 12 runs in total; a finished run
-is dropped to make room, but never one that still needs recovery.  At
-most four agents work at once across all runs.  A run shows the stages
-plan, build, combine, verify and apply.
-
-4.18 factory — plan approval and permissions
-============================================
-
-Both are chosen for each run.
-
-With plan approval ‘ask’, the run waits after planning.  The plan lists
-the tasks, the paths each expects to change, the checks that will run
-and the commands that install dependencies.  Start the agents with
-‘approve-plan’ or with the approve action in the screens.  A plan cannot
-be edited: stop the run and start again with a clearer goal.  With
-‘start’, agents start as soon as the plan is made.
-
-Permissions decide what builders, and the agent that resolves conflicts,
-ask you while they work.  The planner and reviewers can only read and
-never ask.
-
-   • ‘ask’ (default): reading, searching and editing files in the
-     agent's own copy need no approval.  Shell commands and other tools
-     do.
-   • ‘auto’: commands and tools run without asking.  Other websites
-     still ask.
-
-In both modes agents cannot put free-form questions to you, start
-subagents, or use web search, web fetch, Code Mode, automation, browser
-or image tools.
-
-Answer with ‘answer RUN_ID REQUEST_ID once’, ‘run’ or ‘deny’, using the
-request ID that ‘show’ prints.  ‘once’ allows this request.  ‘run’ also
-allows later requests from any agent of the run that match the patterns
-shown.  ‘deny’ refuses and tells the agent.  ‘--reply’ adds your own
-message to an answer.
-
-Nothing is allowed that cannot be shown to you in full.  A request with
-more than 8 commands, or with a command over 1000 bytes or containing
-control or format characters, such as zero-width or direction override
-characters, offers only ‘deny’; denying it tells the agent to split it.
-When only the patterns for ‘run’ do not fit, it offers ‘once’ and
-‘deny’.  Four questions are shown at once; others wait their turn.
-
-In Studio, the dashboard and the ‘/factory’ menu you allow, approve and
-apply what has been shown to you.  Allowing and approving a plan need
-the whole request or plan to have been on screen.  Applying needs the
-flagged files and reviewers' objections on screen, and in the dashboard
-the whole results window.  Buttons in Studio and the dashboard also stay
-inactive for 0.8 seconds after they appear or change, so a repeated key
-or a double click cannot act on unread text.
-
-These prompts are not a security boundary: an agent with a shell could
-change its own permission rules.  The sandbox is the boundary, and
-neither ‘auto’ nor ‘start’ widens it.
-
-4.19 factory — websites and notes
-=================================
-
-Agents have no network except their model.  When a builder or the
-conflict resolver tries to reach another HTTPS host, you are asked, in
-both permission modes:
-
-   • ‘once’ lets that agent reach the host until it finishes.
-   • ‘run’ lets every builder of the run reach it.
-   • ‘deny’ refuses it for that agent.
-
-The connection waits up to two minutes for your answer and then fails.
-The question stays, and allowing it later tells the agent to try again.
-Only port 443 on public addresses is reachable, through the
-‘HTTPS_PROXY’ variable set for the agent.  Plain HTTP, SSH and programs
-that ignore the proxy have no network.  An agent may ask about at most
-20 different hosts.  A site you allow can receive anything the agent can
-read, including your code.
-
-Package registries are not open to working agents either, unless you
-allow them like any other host.  Dependencies are installed before a
-builder or a check copy starts working, from the public Python and npm
-registries, by fixed rules for files in the project's top folder:
-‘uv.lock’ uses ‘uv sync --frozen’, otherwise ‘requirements.txt’ is
-installed into a virtual environment, and ‘package-lock.json’ uses ‘npm
-ci --ignore-scripts’.  Private registries and other package managers are
-not set up.  If installation fails, the run continues with a warning.
-
-Builders can send short notes through the coordinator: a finding, a
-changed interface, a blocker or a question, to one task, all builders or
-the coordinator.  An agent sends at most 10 notes of up to 500 bytes,
-and a run at most 40.  A received note is labelled as information from
-another agent, not from you.  The planner and reviewers get none.
-‘message RUN_ID AGENT_ID’ sends a builder your own message.  ‘show’
-lists notes and whether they were delivered.
-
-4.20 factory — following and steering a run
-===========================================
-
-‘show’ lists the plan, agents, open questions, notes, changed and
-flagged files, checks and reviews; ‘runs’, ‘show’ and ‘agent-models’
-accept ‘--json’.  ‘transcript RUN_ID AGENT_ID’ prints an agent's
-activity.
-
-Commands, patterns, paths, hosts, names, diffs and check output are
-shown with control, invisible and right-to-left characters written out,
-for example as ‘⟦U+3164⟧’, so nothing can hide in what you read or
-change its order.  A ‘⟦’ that is really there is written out too, so the
-two never look alike.  Goals, notes and review text keep right-to-left
-letters.  Tabs show as spaces.  A diff shown this way is for reading;
-apply writes the real content.
-
-‘stop-agent RUN_ID AGENT_ID’ stops one builder and skips its task.
-‘pause-run’ starts nothing new while running turns finish, and
-‘resume-run’ continues.  ‘stop-run’ ends every agent and removes the
-results.
-
-‘delete-run RUN_ID --confirm’ removes an applied, discarded, failed or
-stopped run from the list, and ‘clear-finished --confirm’ removes all of
-those at once.  Without ‘--confirm’ they only say what would go.  A run
-that is unfinished, waits to be applied or still needs recovery is never
-removed: discard a waiting one first.  Neither command changes your
-checkout.  ‘clear-finished’ also removes the program folders that
-earlier releases left in the workspace home (and under ‘/root’, where
-‘v2.1.338.dev0’ kept them), where no process can still be using them.
-
-A builder that fails, reaches a limit, or reports a blocker without
-changing anything fails the whole run.  A plan or review that cannot be
-read is asked for once more, saying what was wrong, within the same
-limits.  Asking again never takes an objection back: if the first reply
-asked for changes or listed findings, the review requests changes, and a
-second reply can approve only if the first one already plainly did.  A
-reviewer whose reply still cannot be read, or that fails or reaches a
-limit, counts as a missing review, which blocks apply; a review is not
-repeated otherwise.  Time limits count while an agent works, not while
-it waits for your answer: 15 minutes for the planner and each reviewer,
-45 for a builder or the resolver, and 15 for each installation or check
-command.
-
-4.21 factory — the ‘/factory’ menu
-==================================
-
-The run list and a run's screen keep themselves current: about every two
-seconds, while nothing is typed, they are read again and drawn anew if
-something changed.  A screen that asks for a code, a ‘yes’ or an answer
-is never redrawn.
-
-The menu closes after ten minutes without input; its own redraws are not
-input.  When it ends that way, or because the workspace or OpenCode is
-stopping, it cannot read what you typed or it fails, it says why and
-stays: what you type is discarded, and an Enter on an empty line after a
-short pause returns you to OpenCode.  While the workspace is stopping it
-waits at most 15 seconds.
-
-A new goal asks for a model in two steps: the model, listed once, and
-then its variant if it has any, where Enter takes the model's default.
-Type a number, text to search for, or a full ‘provider/model#variant’.
-More than 20 models, or more than fit the terminal, are shown in pages:
-turn them with PageDown and PageUp, or type ‘n’ and ‘p’ if your terminal
-keeps those keys for scrolling.  The review and implementation workflows
-choose models the same way.
-
-‘[x] Discard’ removes what a ready, failed or stopped run keeps, after
-you type a ‘DISCARD’ code.  While an apply can still be recovered it is
-offered only once you have recovered it.
-
-‘[r] Remove’ takes a finished run off the list after you type a ‘DELETE’
-code.  ‘[c] Clear finished runs’, on the run list, does that for all of
-them after a ‘CLEAR’ code, like ‘clear-finished’.
-
-4.22 factory — checks, reviews and apply
-========================================
-
-When the builders finish, their commits are merged in task order; work
-they left uncommitted is committed for them.  Text conflicts go to a
-resolver agent.  Binary conflicts and unresolved conflicts fail the run.
-
-The checks in the plan, at most four, run offline on a fresh copy:
-dependencies are installed at the base commit, then the combined changes
-are checked out.  A failed check is also run on the base commit, to show
-whether it failed before.  A failed check fails the run: those changes
-cannot be applied, although ‘diff’ and ‘output RUN_ID CHECK’ show what
-happened until the coordinator exits.  A plan without checks is reported
-as not tested.  Checks run the combined code, including tests the agents
-changed, so a pass is only as good as those tests.
-
-Two reviewer agents then read the project as it was before the changes,
-together with the diff.  They get no notes and do not load the project's
-OpenCode configuration.  When a review requests changes, applying needs
-‘--ack-findings’.  A missing or unreadable review blocks apply.
-
-Files that could run or instruct later are flagged: for example OpenCode
-settings and plugins, Git hooks, CI, build files, scripts, executables,
-symbolic links, ignore rules, files your ignore rules hide, and content
-that is binary or too large to show.  Read them; applying then needs
-‘--ack-flags’.  At most 100 flagged entries are listed, most pressing
-first, with folders of many files summed up.  You can still apply when
-there are more, and the diff shows every changed file, binary and very
-large ones by size and hash.  A submodule change, an unsafe path, a link
-leaving the project or a diff over 8 MiB fails the run.
-
-‘apply RUN_ID --head HEAD_COMMIT’, with the head that ‘show’ prints,
-writes the reviewed changes into your working tree.  Nothing is staged
-or committed; new files appear as untracked.  The workspace must be
-open.  Apply refuses and leaves your files unchanged when:
-
-   • ‘HEAD’ is no longer the commit the run started from.
-   • A merge, rebase, cherry-pick or revert is in progress.
-   • A file it would change has staged or unstaged edits.
-   • An untracked or ignored file is in the way.
-   • A file cannot be replaced safely, for example because of its
-     filesystem or access rules.
-
-Edits to other files are fine.  A replaced file keeps its access control
-lists and ordinary extended attributes, and apply refuses rather than
-lose access rules.  It gets the system's default security label: a
-custom SELinux label, or an IMA or EVM signature, on it is not kept.
-Apply refuses a file with any other ‘security.’ attribute, such as Samba
-or Smack access rules or file capabilities, and also a file whose
-SELinux label does not let the workspace replace it.
-
-If an apply was interrupted, ‘show’ offers ‘recover RUN_ID’.  It puts
-your original files back, or confirms that the apply had finished.
-Files you changed since are kept, and an original that cannot return to
-its place is saved in ‘oc-box-saved’ inside the Git folder.  Do not
-delete the ‘oc-box-apply’ files there by hand.  An apply whose outcome
-could not be confirmed leaves the run ‘uncertain’: check your checkout,
-then recover.  ‘discard’ removes the results of a finished run or of one
-waiting to be applied; a run that still needs recovery cannot be
-discarded until it is recovered.
-
-‘v2.1.338.dev0’ could discard such a run, which took away its ‘recover’.
-Your original files are still in ‘oc-box-apply’ inside the Git folder:
-take another run as far as ‘apply’, which then reports the unfinished
-apply and offers ‘recover’.
-
-4.23 factory — closing, quitting and stopping
-=============================================
-
-A background coordinator on the host drives the runs, not the window you
-started them from.  If you run ‘oc-box factory serve’ yourself and start
-runs through it, that terminal is the coordinator: closing it or
-pressing Ctrl+C interrupts them.
-
-   • Closing the terminal window, or losing an SSH connection, does not
-     stop working runs.  The container keeps running, and you can follow
-     and answer from another terminal.  That launch's normal exit steps,
-     such as history synchronization, do not happen.
-   • Quitting OpenCode normally waits while a run is working or waiting
-     for your plan approval or answer, and says that Factory is working.
-     Answer from another terminal, Studio or the dashboard, or use
-     ‘oc-box stop’.  Runs whose changes wait to be applied do not keep
-     the workspace open: it quits and stops the container.
-   • ‘oc-box stop’, and anything else that stops or replaces the
-     container, such as ‘reset’ or restarting the computer, fails every
-     run that is working or waiting for your plan approval or answer.
-     Changes already waiting to be applied are kept.  An apply in
-     progress finishes first.
-   • Starting a run, applying and recovering need the workspace open.
-
-Logging out of the host may end the coordinator or the container; this
-depends on the system and has not been tested.
-
-The coordinator saves only run facts, such as state, models, commits and
-check and review verdicts, in ‘orch-v1.json’.  Goals, titles, plans,
-notes, questions, transcripts, check output and review findings are held
-in memory only.  Changes waiting to be applied are kept in the
-workspace's private home.
-
-While the container keeps running, the coordinator stays as long as a
-run is unfinished, including one whose changes wait for you, so that its
-plan, findings and check output are there when you come back.  It holds
-up neither quitting nor starting, ‘reset’ or ‘backup’.  It exits:
-
-   • When the workspace container stops or is replaced.  A normal exit
-     of the workspace does this, and so do ‘oc-box stop’ and ‘reset’.
-   • On ‘factory shutdown’, which is refused while a run is unfinished.
-   • While its window is open, after 30 idle minutes with nothing
-     unfinished.
-   • Once its window is closed, when no run is unfinished any more and
-     no command or screen has asked it anything for a minute.
-
-So read the plan, findings and check output you care about before you
-quit OpenCode.  The changes are kept, but those details end with the
-coordinator.
-
-If the window closed without a normal quit, a coordinator that still
-holds runs serves only the orchestrator.  In a new window the review and
-implementation workflows, ‘factory serve’ and ‘factory bridge’ are
-unavailable until it ends.  ‘oc-box factory status’ says so, lists the
-runs it holds and how to finish them, and starts nothing: recover any
-unfinished apply, apply or discard each ready run, let the others finish
-or end one with ‘stop-run’, or end everything with ‘oc-box stop’.
-
-Upgrading does not restart a running coordinator, which keeps running
-the old code until it ends.  Before relying on the new version, apply or
-discard the waiting runs and run ‘oc-box factory shutdown’, or run
-‘oc-box stop’.
-
-Once the coordinator has ended, ‘runs’ lists the saved runs, by ID,
-without starting anything.  With the workspace open, ‘show RUN_ID’
-starts a coordinator again, which first rereads the saved changes.  You
-can still read the diff and apply.  The file list, flagged files and the
-verdicts of checks and reviews are kept; the plan, notes, check commands
-and output and review findings are not, and the result says so.  Runs
-that were working are marked interrupted, and nothing resumes by itself.
-
-The screens list saved runs while Factory is stopped, and start it only
-when you ask: ‘g’ or a new goal in the dashboard, a new goal, saved run
-or review workflow in the ‘/factory’ menu, or **Start Factory** in
-Studio.
-
-4.24 factory — models, sign-ins and spending
-============================================
-
-‘agent-models’ lists the workspace's chat models and marks those agents
-cannot use.  Agents can use:
-
-   • API-key providers, when the workspace's model list gives the model
-     an endpoint address and it uses the Anthropic Messages, OpenAI
-     Responses or OpenAI-compatible chat format.  The key may be stored
-     by OpenCode in the workspace, configured for the model, or set in
-     the environment of the workspace's OpenCode server.  The endpoint
-     must use HTTPS, or HTTP to the workspace itself or the host, such
-     as a local model server with a configured key.
-   • GitHub Copilot, with the sign-in made in OpenCode inside the
-     workspace, or ‘COPILOT_GITHUB_TOKEN’ in the environment of the
-     workspace's OpenCode server.  A stored sign-in is used first.
-     Choose a specific model, not Auto.
-
-The project's own OpenCode configuration cannot choose where a key goes.
-A model must be reachable the same way without it.  So a provider or
-model that only the project defines, such as a gateway or a local model
-server set up there, and a project override of a model's endpoint,
-package, key or model ID, do not work in Factory.  Define them in your
-own OpenCode configuration instead.
-
-GitHub's token variables, ‘COPILOT_GITHUB_TOKEN’, ‘GITHUB_TOKEN’ and
-‘GH_TOKEN’, sign no other provider in.  Copilot uses only the first of
-them, and only at a GitHub Copilot address.
-
-Other OAuth sign-ins cannot be used.  Keys stay in the workspace
-container and are never sent to the host coordinator or placed in an
-agent sandbox.  An agent reaches its model only through a relay, outside
-the sandbox, that adds the key.  Your goal and code go to the providers
-you choose.
-
-Each agent may make at most 100 model requests or use about 3 million
-tokens, and each run 300 requests or 8 million tokens.  Every request
-reserves at least the model's largest reply before it is sent, so a
-limit can be reached before that much is used.  A spent limit fails the
-run, or counts as a missing review when a reviewer spends it.  The
-limits are fixed and are not a money limit: there is no daily or
-per-workspace cap, several runs can be unfinished at once, and your
-provider bills or counts every request.  Watch your provider's usage
-page.
-
-4.25 factory — sandbox limits and what is not protected
-=======================================================
-
-Inside an agent's sandbox:
-
-   • ‘ps’, ‘pkill’ and libraries such as ‘psutil’ fail, so tests that
-     use them fail.
-   • There are no new pseudo-terminals, no ‘/dev/tty’ and no GPU, KVM or
-     other special devices, and no mounting, new namespaces or
-     containers.
-   • System folders are read-only, so system packages cannot be
-     installed.
-   • Of your workspace home, only language toolchain folders such as
-     ‘~/.nvm/versions’ or ‘~/.rustup’ are visible: no Git, SSH, npm or
-     cargo settings or credentials.
-   • Services listening in the workspace or on the host are not
-     reachable.
-   • Only committed files are there.  Uncommitted changes and untracked
-     or ignored files such as ‘.env’ are not copied, and submodules and
-     Git LFS content are not fetched.
-   • A symbolic link that points back into your checkout with an
-     absolute path finds nothing: the checkout is hidden, shown as an
-     empty folder or not at all.
-   • Commands run as a user named ‘agent’, not as you, and cannot become
-     root.
-   • CPU, memory and disk are shared with the workspace, not limited per
-     agent.
-
-Not protected:
-
-   • Anything an agent can read, including your committed history, can
-     reach its model provider and any site you allow.
-   • The sandbox relies on the host kernel.  It is not a virtual
-     machine.
-   • Agents can read the command lines of other processes in the
-     workspace.  Do not put passwords or tokens in command arguments
-     while agents run.
-   • System files are checked when an agent starts.  A file under
-     ‘/etc’, ‘/opt’ or ‘/usr/local’ that is made private by changing it
-     in place stays readable to agents that are already running;
-     replaced and new files do not.
-   • Factory protects your project from its own agents, not from the
-     rest of the workspace: the ordinary OpenCode session runs outside
-     the sandbox.  It can read the same keys, edit your OpenCode
-     configuration and change Factory's files.
-   • The planner and builders load the project's OpenCode configuration,
-     including plugins and MCP servers, inside their sandbox.
-   • Applied changes are ordinary code in your project.  Read the diff
-     and the flagged files; checks and reviewers can miss problems or be
-     misled.
-
-4.26 factory — review and implementation workflows
-==================================================
-
-These fixed workflows predate the orchestrator.  They use the
-workspace's own native sessions, not the agent sandbox or the spending
-limits above.  The first runs two independent, read-only review sessions
-against the same committed Git diff.  The sessions can use one shared
-model or different models.  They do not edit the checkout or run tests.
-The diff is sent to the selected providers, and review replies stay in
-the native sessions.
-
-Run the workspace normally, then start ‘oc-box factory serve’ in another
-host terminal.  Open a third terminal to configure and queue work, or
-use the Factory tab in the workspace interfaces, where Studio and the
-dashboard keep these workflows in a collapsed section.  The tab remains
-visible when Factory is offline; it clears run information and disables
-actions.  Looking at the tab never starts Factory, starts a workspace,
-or unlocks the vault.  The Studio tab appears only in full local Studio
-with a session open, not with ‘--read-only’, ‘--send-only’, ‘--ssh’, or
-‘--ssh-host’.
-
-     oc-box factory serve --workspace WORKSPACE_ID
-     oc-box factory models --workspace WORKSPACE_ID
-     oc-box factory configure --workspace WORKSPACE_ID \
-       --coder provider-a/coding-model --reviewer provider-b/review-model
-     oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD \
-       --model provider-a/coding-model
-     oc-box factory status --workspace WORKSPACE_ID --json
-
-The Factory tabs and terminal menu load the enabled chat models from the
-active workspace.  Pick one default model for the run, with optional
-overrides per role.  At the host CLI, ‘--model’ sets the default for all
-roles; ‘--coder’ and ‘--reviewer’ can override it for one run.  A model
-may include ‘#variant’.  If you omit the choices for a review, Factory
-can use its saved defaults.  ‘pause’ and ‘resume’ control queue
-admission.  ‘status’ also shows, where they apply, the isolated test
-result, a fixed reason for a run that did not succeed, and for a run
-awaiting approval a reminder that the tested code reports its own
-result.  Select a completed review role in the Factory tab to read its
-findings.  The view shows bounded text from that role's verified native
-reply.  On the host, ‘oc-box factory findings RUN_ID --role reviewer’
-reads the same result; use ‘--role coder’ for the implementation review.
-A failed read leaves the recorded review outcome intact.  ‘cancel
-RUN_ID’ requests cancellation of that run.  ‘reconcile RUN_ID’ checks an
-unconfirmed native outcome without resending the prompt.  After an
-uncertain submission, check the run list before starting another review.
-
-From a host terminal, ‘propose-edit’ requests a patch for one Python
-file in a full pinned Git commit.  Provide the file's
-repository-relative path.  Supply a nonempty, printable goal on stdin,
-up to 1024 UTF-8 bytes.  At a terminal, enter one line with input
-hidden; a pipe can supply multiple lines and ends at EOF. The goal is
-not a command-line argument.  Use the configured model pair or override
-either role with ‘--coder’ or ‘--reviewer’.
-
-     oc-box factory propose-edit --workspace WORKSPACE_ID \
-       --base BASE_COMMIT --path src/example.py
-     oc-box factory inspect-edit RUN_ID --workspace WORKSPACE_ID
-
-The coder and independent reviewer use separate native sessions with
-deny-all tool permissions.  Factory verifies the file against the pinned
-commit before sending source and prompt material to the selected model
-providers.  The native sessions are retained.  Factory checks Python
-syntax without executing the proposed file.  The proposal and
-independent review do not run tests.
-
-Use ‘status’ to find the run and its progress.  ‘inspect-edit’ writes
-only the patch to stdout; its verified SHA-256 digest and state go to
-stderr.  The digest binds the base commit, file path, and patch.  The
-patch is available through ‘inspect-edit’ only while the current Factory
-coordinator retains it in memory.  After the independent review accepts
-the patch, the proposal is ‘awaiting_test’.  If the reviewer requests
-changes, the proposal is ‘changes_requested’.
-
-Use ‘test-edit’ to queue tests for the exact lowercase SHA-256 digest
-reported by ‘inspect-edit’.  Select a trusted image in your login
-account's default rootless Podman store, with ‘/usr/bin/python3’ and the
-project's test dependencies already installed.  Factory does not pull
-images.  ‘--image’ takes the full image content ID in ‘sha256:’ form.
-Get the actual ID from ‘podman image inspect’; image names, tags, and
-abbreviated IDs are not accepted by ‘test-edit’.
-
-     IMAGE_ID=$(podman image inspect --format '{{.Id}}' localhost/factory-python-tests:local)
-     oc-box factory test-edit RUN_ID --digest SHA256 \
-       --image "sha256:${IMAGE_ID#sha256:}" --workspace WORKSPACE_ID
-
-Factory tests the pinned proposal in a separate rootless container, with
-no network, host mounts, inherited privileges, or provider credentials.
-It checks the effective cgroup resource limits before running project
-code.  It runs fixed Python ‘unittest’ discovery under ‘tests/’, with
-imports from the project root, ‘src/’, and the image's system
-site-package directories.  Factory does not run ‘.pth’ startup hooks or
-accept a custom test command.  The snapshot contains the pinned tree and
-the sealed replacement, with up to 1,024 committed regular files and an
-8 MiB final archive.  Committed Python bytecode and cache directories
-are refused.  Tests do not write to the original checkout.  Factory does
-not put the goal, source, or patch in command arguments or logs.
-
-Check ‘status’ for ‘test_queued’ and ‘testing’.  The suite must report
-success, including at least one successful test or subtest.  This
-records the suite's result, not an independent attestation of what
-arbitrary test code did.  A pass for that digest moves the proposal to
-‘awaiting_approval’; a known failure leaves it in ‘test_failed’ and you
-can explicitly queue another test with ‘test-edit’.  Factory holds an
-unverified outcome without retrying.  ‘retire-edit RUN_ID’ lets Factory
-reclaim an uncertain proposal record without repeating the job or
-modifying its native sessions.  Normal shutdown verifies runner cleanup.
-After a hard stop, the runner's engine timeout bounds a started test,
-but Factory does not assume the container was removed or try to recreate
-it on restart.
-
-After a verified pass, read the patch and explicitly approve its exact
-digest.  Approval records the decision as ‘approved’; it does not apply
-the patch, modify the working tree, push, or run tests.
-
-     oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
-
-To run planning, implementation, and verification together, use the
-built-in Python implementation workflow.  Choose one pinned Python file,
-a trusted already-local image, and a model to use for all roles.  The
-goal uses the same masked terminal input or bounded stdin as
-‘propose-edit’:
-
-     oc-box factory implement --base BASE_COMMIT --path src/example.py --image sha256:IMAGE_ID \
-       --model provider-a/coding-model
-
-Factory plans and proposes a replacement in separate tool-free native
-sessions.  It then runs the offline suite and two reviews of the exact
-candidate in parallel.  Optionally select different models with
-‘--implementer’, ‘--reviewer’, or ‘--independent-reviewer’.  Both
-reviews must accept the same digest, and the runner must report success
-and verify cleanup, before the retained patch can be approved.  The test
-receipt records the suite's reported outcome for the selected image; it
-is not an independent attestation of arbitrary project code.  Use
-‘inspect-edit’ and ‘approve-edit’ on the host.  A review result is
-available through ‘findings’ with ‘--role reviewer’ or ‘--role
-independent_reviewer’.
-
-Approval does not apply the patch.  The patch is held only in
-coordinator memory, so save it before the coordinator stops, then apply
-it yourself:
-
-     oc-box factory inspect-edit RUN_ID > factory.patch
-     oc-box factory approve-edit RUN_ID --digest SHA256
-     git apply factory.patch
-
-The implementation workflow is deliberately small.  It changes one
-existing committed Python file of at most 12,288 bytes, with a patch of
-at most 16 KiB, and cannot add files or tests.  The tested snapshot
-holds at most 1,024 committed files and 8 MiB, so larger repositories
-are refused, as are symlinks, submodules, and file names containing
-non-ASCII characters or spaces.  Tests run with ‘unittest’ discovery
-under ‘tests/’, on one CPU with 256 MiB of memory and a 60-second limit.
-Each model must reply with the requested JSON object and nothing else; a
-reply wrapped in a Markdown code fence is refused.  Diff reviews are
-limited to a 128 KiB diff.
-
-A test image needs ‘/usr/bin/python3’, so images that install Python
-only under ‘/usr/local’ do not work.  One way to build a suitable image:
-
-     mkdir factory-image
-     printf '%s\n' 'FROM docker.io/library/debian:stable-slim' \
-       'RUN apt-get update && apt-get install -y --no-install-recommends python3' \
-       > factory-image/Containerfile
-     podman build -t localhost/factory-python-tests:local factory-image
-
-In an ordinary conversation in the OpenCode 2.x terminal of the ‘oc-box
-start’ that started the workspace, use ‘/factory’ or **Open Factory** in
-the command palette (see ‘--factory’).  The host menu first lists
-orchestrator runs; choose the review and implementation workflows from
-there to list, inspect or cancel their runs, pause or resume the queue,
-and start a review or a Python implementation after you confirm its
-inputs.  Choose a run by its list number or ID. The menu closes after
-ten minutes without input.  If the menu had to start a coordinator, its
-window asks it to exit when OpenCode exits: unfinished reviews and
-implementations are then interrupted and unapproved patches are
-discarded.  See ‘factory — closing, quitting and stopping’ for a
-coordinator that stays for orchestrator runs.
-
-For model-assisted requests from an ordinary OpenCode session, authorize
-a temporary Client MCP bridge from the host.  A bridge without commits
-is read-only.  Passing both full commit IDs approves at most one start
-of the selected review, using the model choices captured when the bridge
-opened.  Git must resolve both inputs to the exact approved commit IDs:
-
-     oc-box factory bridge --workspace WORKSPACE_ID --session ses_example \
-       --base BASE_COMMIT --head HEAD_COMMIT
-
-The authorized session can discover the preset, request that review, and
-check its returned run ID. The bridge closes on disconnect, Ctrl+C, 90
-seconds of inactivity, or ten minutes total.  It does not change
-installed OpenCode configuration.  Ordinary subagents remain available
-for ad hoc work that does not need a tracked Factory run.
-
-Factory keeps the private run history of these workflows in
-‘runs-v2.json’.  History saved by an earlier release is imported from
-‘runs.json’, which is then left unchanged so that ‘oc-box upgrade
---rollback’ still has a file the earlier release accepts.  The two are
-not merged: a rolled-back release does not see newer runs or model
-choices, and runs made while rolled back do not appear after upgrading
-again.
-
-4.27 terminal
+4.15 terminal
 =============
 
 On V2, the default uses an eligible open workspace session.  If
@@ -3012,7 +2251,7 @@ For example, after mapping an NPU in an earlier reset:
      xrt-smi examine
      exit
 
-4.28 reset
+4.16 reset
 ==========
 
 Use ‘reset --plan’ with the intended options to see which action is
@@ -3022,34 +2261,33 @@ inspecting Podman, unlocking credentials, or writing state.  ‘reset
 
 | Action | Options and effect | |--|--| | **Save only** |
 ‘--auto-pids-max’, ‘--auto-cpus-max’, ‘--auto-memory-max’, and
-‘--auto-swap-max’ set host-only automatic ceilings.  Host drop and
-clipboard switches used on their own set future-client preferences.
-These operations do not start a client or change the container.  | |
-**Open a client using the existing container** | ‘--new’, ‘--resume’,
-‘--model’, ‘--no-vault’, live history sync switches, and
-features-sidebar, host file-open and image-preview switches use the
-corresponding ‘start’ semantics.  Start-only changes may require the
-existing owner and its clients to exit.  A client-scoped switch is never
-applied to a running client.  | | **Apply fixed limits in place** |
-‘--cpus’, ‘--memory’, ‘--swap’, and ‘--pids-limit’ apply supported
-settings to the verified **stopped** container and save them for future
-recreation.  No automatic start, rebuild, or vault unlock.  If the
-engine cannot prove the stopped settings, the command refuses.  After an
-interrupted update, the same options verify the exact stopped container
-and complete a pending registry write only if all limits match the
-intended result.  They do not dispatch the update again.  | | **Update
-standalone OpenCode version** | For a standalone workspace only,
-‘--opencode-version VERSION’ verifies that the container is **stopped**
-and updates the pinned canonical 1.x or 2.x release in workspace
-metadata without rebuilding the container OS. The next launch installs
-and activates that release inside the container.  ‘--verify-runtime’ /
-‘--no-verify-runtime’ save runtime verification the same way.  Change
-these separately from other reset options unless ‘--recreate’ is also
-passed.  Refused on ordinary host-linked workspaces.  | | **Recreate and
-launch** | Plain ‘reset’ (including selector-only reset) keeps its
-rebuild behavior.  Changed distro, device, and additional Podman create
-options require ‘--recreate’.  Use that flag when you deliberately want
-to rebuild while changing other settings.  |
+‘--auto-swap-max’ set host-only automatic ceilings.  Standalone host
+drop and clipboard switches set future-client preferences.  These
+operations do not start a client or change the container.  | | **Open a
+client using the existing container** | ‘--new’, ‘--resume’, ‘--model’,
+‘--no-vault’, live history sync switches, and host file-open and
+image-preview switches use the corresponding ‘start’ semantics.
+Start-only changes may require the existing owner and its clients to
+exit.  A client-scoped switch is never applied to a running client.  | |
+**Apply fixed limits in place** | ‘--cpus’, ‘--memory’, ‘--swap’, and
+‘--pids-limit’ apply supported settings to the verified **stopped**
+container and save them for future recreation.  No automatic start,
+rebuild, or vault unlock.  If the engine cannot prove the stopped
+settings, the command refuses.  After an interrupted update, the same
+options verify the exact stopped container and complete a pending
+registry write only if all limits match the intended result.  They do
+not dispatch the update again.  | | **Update standalone OpenCode
+version** | For a standalone workspace only, ‘--opencode-version
+VERSION’ verifies that the container is **stopped** and updates the
+pinned canonical 1.x or 2.x release in workspace metadata without
+rebuilding the container OS. The next launch installs and activates that
+release inside the container.  Change it separately from other reset
+options unless ‘--recreate’ is also passed.  Refused on ordinary
+host-linked workspaces.  | | **Recreate and launch** | Plain ‘reset’
+(including selector-only reset) keeps its rebuild behavior.  Changed
+distro, device, and additional Podman create options require
+‘--recreate’.  Use that flag when you deliberately want to rebuild while
+changing other settings.  |
 
 Save automatic ceilings separately from other reset changes.  Apply
 fixed limits separately from client or preference switches unless
@@ -3099,7 +2337,7 @@ run.  Live changes do not change the saved workspace baseline.  Podman
 may retain a live change across a stop/start of the same container;
 recreation uses the saved limits.
 
-4.29 repair
+4.17 repair
 ===========
 
 Explicitly accept the current directory identity for an existing
@@ -3155,7 +2393,7 @@ identity or an unfinished transition cannot be repaired this way.  When
 already recorded, a matching persistent identity allows ordinary device
 renumbering without another repair.
 
-4.30 purge
+4.18 purge
 ==========
 
 Remove this workspace's labeled containers, owned volumes, owned
@@ -3188,27 +2426,16 @@ copy.
 
 For a runtime-guarded workspace, plain purge is history-preserving only
 and rejects ‘--all’ and ‘--delete-sessions’.  It requires the original
-stopped container and private home on a verified local rootless Podman
-6.2.0 or 6.2.1 overlay/SQLite profile.  The native runtime must be
-ready, use the canonical CLI layout, and be a canonical stable OpenCode
-2.x (‘>= 2.4.0’) release that passes the audited closed-world SQLite
-schema, startup-work, wire, and projection capability checks
-(unrecognized tables, virtual/shadow tables, unsafe
-‘space’/‘blob_v2’/‘blobs’ state, pending migrations, or unsupported
-layouts fail closed before removal).  Device mappings, extra Podman
-options, and uncertain transitions are not admitted.  No runtime is
-installed and no vault or provider credentials are refreshed.
-
-Every stored conversation entry must be finished and of a recognized
-kind: messages, tool calls that completed or failed, attachments and
-tool files held inside their entry, ‘!’ commands, compaction results,
-and OpenCode's notices such as agent or model changes.  Each must be
-identical in the workspace, in OpenCode's export and in the host copy.
-An unfinished turn, a ‘skill’ entry, a file held outside its entry or
-anything unrecognized refuses, and nothing is removed.  OpenCode's file
-snapshots, used by undo and revert, live in the private home and are not
-kept; history synchronization does not copy them either.  One entry may
-be up to 32 MiB and all conversations together up to 64 MiB.
+stopped container and private home on the verified local rootless Podman
+6.2.0 overlay/SQLite profile.  The native runtime must be ready, use the
+canonical CLI layout, and be a canonical stable OpenCode 2.x (‘>=
+2.4.0’) release that passes the audited closed-world SQLite schema,
+startup-work, wire, and projection capability checks (unrecognized
+tables, virtual/shadow tables, unsafe ‘space’/‘blob_v2’/‘blobs’ state,
+pending migrations, or unsupported layouts fail closed before removal).
+Device mappings, extra Podman options, and uncertain transitions are not
+admitted.  No runtime is installed and no vault or provider credentials
+are refreshed.
 
 The guarded path uses one verified Podman store throughout the final
 history sync and stopped-state check.  Only then can it remove the exact
@@ -3286,19 +2513,19 @@ exports are retained.  The whole registration moves intact to private
 in the selected store, the review shows a metadata-only retirement; this
 does not prove absence in another store.
 
-Podman verification uses a local rootless Podman 6.2.0 or 6.2.1
-overlay/SQLite profile and host Python 3.11 or later with SQLite
-support.  Standard configuration layers and drop-ins are supported when
-the native store and effective options can be verified; cleanup does not
-change those files.  The store must already be initialized for the
-current host boot.  Cleanup skips workspaces that are active or
-ambiguous, have unresolved Studio custody or an incomplete restore or
-conversion, or are guarded with surviving resources.  Additional labeled
-volumes and networks require individual inspection; images, shared
-caches and unrelated resources are never pruned.  An unconfirmed removal
-stops the pass and keeps the remaining registration and resources for
-inspection.  Do not change the reviewed resources with other Podman or
-filesystem commands during cleanup.
+Podman verification uses the local rootless Podman 6.2.0 overlay/SQLite
+profile and host Python 3.11 or later with SQLite support.  Standard
+configuration layers and drop-ins are supported when the native store
+and effective options can be verified; cleanup does not change those
+files.  The store must already be initialized for the current host boot.
+Cleanup skips workspaces that are active or ambiguous, have unresolved
+Studio custody or an incomplete restore or conversion, or are guarded
+with surviving resources.  Additional labeled volumes and networks
+require individual inspection; images, shared caches and unrelated
+resources are never pruned.  An unconfirmed removal stops the pass and
+keeps the remaining registration and resources for inspection.  Do not
+change the reviewed resources with other Podman or filesystem commands
+during cleanup.
 
 To deliberately discard a guarded or fenced workspace without attempting
 startup or final history sync, use:
@@ -3319,11 +2546,11 @@ neither resumes the workspace nor makes its project eligible for
 automatic re-creation.
 
 This recovery mode requires host Python 3.11 or later with SQLite
-support and a checked Podman 6.2.0 or 6.2.1 rootless overlay/SQLite
-profile.  It uses sealed copies of the engine and storage configuration
-and verifies the existing database and boot marker before opening the
-store.  Standard layered configuration uses the audited Podman lookup
-order and verifies the sealed store and options.  Module and environment
+support and the checked Podman 6.2.0 rootless overlay/SQLite profile.
+It uses sealed copies of the engine and storage configuration and
+verifies the existing database and boot marker before opening the store.
+Standard layered configuration uses the audited Podman lookup order and
+verifies the sealed store and options.  Module and environment
 overrides, pre-exec hooks, custom event-log paths and unsupported merge
 forms still refuse.  The original container or a matching private home
 with a verified conversion receipt must identify the local store.  An
@@ -3352,7 +2579,7 @@ apply only to purge.
      oc-box purge --project ~/devel/disposable --all
      oc-box purge --workspace WORKSPACE_ID --all --yes
 
-4.31 list
+4.19 list
 =========
 
 List all registered workspaces with aligned headers: WORKSPACE ID,
@@ -3362,11 +2589,10 @@ they can be purged by ID. STATUS describes directory identity/marker
 health, not container running state: ‘present’, ‘identity changed’,
 ‘marker missing’, ‘marker mismatch’, ‘invalid marker’, ‘missing
 directory’, ‘replaced directory’ (not a regular directory), or
-‘inaccessible’.  Standalone workspaces add ‘(standalone)’ after the
-status.  Device-only changes with a matching recorded filesystem ID,
-persistent handle, and inode remain ‘present’; status does not rewrite
-the registry.  Unverified identity changes are not assumed to mean
-replacement: legacy records may lack a stable baseline.  A marker
+‘inaccessible’.  Device-only changes with a matching recorded filesystem
+ID, persistent handle, and inode remain ‘present’; status does not
+rewrite the registry.  Unverified identity changes are not assumed to
+mean replacement: legacy records may lack a stable baseline.  A marker
 mismatch means another workspace is selected for that path.
 Recovery/cleanup hints go to stderr and never delete or repair records
 automatically.
@@ -3380,7 +2606,7 @@ machine-readable output.
 
      oc-box list
 
-4.32 distros
+4.20 distros
 ============
 
 List supported distro names, image references, and the detected host
@@ -3391,7 +2617,7 @@ workspace.
      oc-box distros
      oc-box --project ~/devel/demo --distro fedora
 
-4.33 status
+4.21 status
 ===========
 
 Alias of ‘--status’.  Report all registered environments unless
@@ -3410,7 +2636,7 @@ See Resource reports for metric interpretation.
      oc-box --status --json
      oc-box status --project ~/devel/demo --table
 
-4.34 logs
+4.22 logs
 =========
 
 Read the [oc-box activity
@@ -3421,14 +2647,6 @@ running workspace is needed.  The command does not create, trim or
 rotate logs, start a container, or modify the workspace registry,
 project files or session history.  It does not read Podman output or
 native OpenCode logfiles.
-
-When a Factory sandbox, engine or agent server fails, the journal gets a
-‘factory.failed’ line that names only the step and an errno, signal or
-fixed word, such as ‘step=server-start cause=SIGABRT’.  Include these
-lines when you report a problem.  They are kept beside the activity
-files and are not sent to journald.  A failure that keeps repeating is
-written only a few times an hour, and these lines take at most a quarter
-of what ‘oc-box logs’ shows while there is other activity.
 
 Use ‘oc-box logs --tail’ for the preparation view: container creation
 and image pulls, baseline packages, runtime tools, the matching OpenCode
@@ -3508,7 +2726,7 @@ journal](#dashboard-state-and-activity-journal).
      oc-box logs --journald --level warn --follow --json
      oc-box logs --table --level warn --follow
 
-4.35 upgrade
+4.23 upgrade
 ============
 
 Update the installed launcher/modules and prebuilt manuals from a
@@ -3676,7 +2894,7 @@ for a reviewed alternate deployment.  Updates inside a container are
 refused because its private HOME is not the host installation.  Git is
 required for public updates; build tools are not.
 
-4.36 uninstall
+4.24 uninstall
 ==============
 
 Run ‘oc-box --uninstall’ as the regular host user from the verified
@@ -3719,7 +2937,7 @@ ownership checks and typed confirmation still apply.  For a
 Python-package installation, use the package manager that owns it
 instead.  Neither option completes Podman cleanup.
 
-4.37 secrets
+4.25 secrets
 ============
 
 Manage an optional encrypted credential vault on the host.  This command
@@ -3894,7 +3112,7 @@ This is not a general redaction filter for OpenCode, provider logs, tool
 output, or session archives: an agent can still print, save, or transmit
 a credential it has received.
 
-4.38 credentials
+4.26 credentials
 ================
 
 View or change **names-only** forwarding policy for an existing
@@ -3997,7 +3215,7 @@ container data.  Selection is reduced forwarding, not an isolation
 boundary from secrets already inside the container.  Delivered keys
 remain readable by the agent/tools with normal container permissions.
 
-4.39 backup
+4.27 backup
 ===========
 
 Create one encrypted ‘.ocbox’ file for an existing workspace (available
@@ -4079,7 +3297,7 @@ file may remain: inspect it with ‘backup-info’ before retrying.  The
 source remains stopped, not reset/deleted.  The temporary capture image
 is removed by its unique tag; shared base images remain.
 
-4.40 Include host settings for migration
+4.28 Include host settings for migration
 ========================================
 
 On supporting stable and development releases, ‘backup --host --output
@@ -4118,7 +3336,7 @@ Treat this archive and its age identity/passphrase as sensitive.  The
 vault remains separately encrypted with its original passphrase.  This
 is neither a whole-machine backup nor a credential revocation mechanism.
 
-4.41 backup-info
+4.29 backup-info
 ================
 
 Decrypt/verify a backup's manifest and ciphertext checksums without
@@ -4151,7 +3369,7 @@ authentication chunk.  Wrong keys, corruption, missing/extra components,
 unsupported versions, or unsafe outer envelope paths are rejected before
 restore activation.
 
-4.42 restore
+4.30 restore
 ============
 
 Streaming failures identify the producer/consumer exit code and a fixed
@@ -4258,7 +3476,7 @@ incomplete restores), and retry to a new destination.  Orphan staging
 directories may need manual host removal after inspection; the launcher
 never deletes a caller-supplied tree on marker alone.
 
-4.43 Restore host settings on a new machine
+4.31 Restore host settings on a new machine
 ===========================================
 
 Install oc-box, age and the required OpenCode version on the destination
@@ -4565,7 +3783,7 @@ Web only (requires ‘--ssh-host’).  Override the remote ‘oc-box’
 executable name or path (‘/...’, ‘~/...’, or command name) instead of
 searching remote ‘PATH’ and standard user install locations.
 
-     oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box '~/.local/bin/oc-box'
+     oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box ~/.local/bin/oc-box
      oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box /opt/oc-box/bin/oc-box
 
 5.17 -session ID
@@ -4639,10 +3857,9 @@ overview.  ‘tui’ accepts only one selector.  For ‘logs’, it filters
 journal entries by a registered project path, cannot be combined with
 ‘--workspace’, and does not default to the current directory.  The
 project must not be the host home, ‘/’, ‘/home’, the oc-box registry, or
-a directory containing trusted launcher/state files, and must not
-overlap ‘/etc’, ‘/proc’, ‘/sys’, ‘/dev’ or ‘/run’.  Colons, commas, and
-line breaks in the project path are unsupported because of Podman mount
-syntax.
+a directory containing trusted launcher/state files.  Colons, commas,
+and line breaks in the project path are unsupported because of Podman
+mount syntax.
 
      oc-box --project "$HOME/devel/my project"
 
@@ -4733,8 +3950,7 @@ Show recent environment preparation tasks and their results instead of
 general activity, then exit.  Add ‘-f’ (or ‘--follow’) to watch new
 preparation records live.  This is read-only, uses a separate ring under
 the same private log directory (including any ‘--log-dir’ override), and
-does not show raw installer streams.  It cannot be combined with
-‘--journald’ or ‘--path’.
+does not show raw installer streams.
 
 5.32 -details
 =============
@@ -4901,8 +4117,8 @@ database stay strictly inside the container's private home volume.  No
 host OpenCode installation is required, host history mirroring is
 disabled, and credential forwarding defaults to mode ‘none’.
 Incompatible with ‘--runtime-guard’, ‘--runtime-slots’,
-‘--convert-legacy-container’, ‘--rebuild-legacy-container’, and the live
-history sync and sync-sidebar switches.  See [create](#create).
+‘--live-history-sync’, and ‘--no-live-history-sync’.  See
+[create](#create).
 
 5.44 -opencode-version VERSION
 ==============================
@@ -4940,9 +4156,8 @@ OpenCode 1.x.
 
 With ‘create --standalone’ only, make a one-time initial copy of host
 ‘~/.config/opencode’ into the new standalone container's private home
-during creation.  Files whose names look like auth, credential, token,
-secret, env or private-key files are skipped.  Later launches do not
-re-sync host configuration automatically.
+during creation.  Later launches do not re-sync host configuration
+automatically.
 
 5.47 -no-start
 ==============
@@ -4984,15 +4199,19 @@ reconcile saved optional-feature preferences with that release.  With
 ‘--check’, preview the rollback target without modifying the
 installation.  Leaves the just-deactivated release intact as the new
 rollback target so running ‘--rollback’ again toggles back.  Does not
-roll back workspace or session state.  Because the retained release
-keeps its original install receipt, automatic updates and automated
-‘--uninstall’ pause until you run ‘oc-box upgrade’ or ‘oc-box upgrade
---force’.  Mutually exclusive with ‘--force’, ‘--prune’, ‘--stable’,
-‘--devel’, ‘--vault’, ‘--without-vault’, ‘--tui’, ‘--without-tui’,
-‘--studio’, ‘--without-studio’, and ‘--auto-update’.  Python-package
-installations should pin or reinstall an earlier version through ‘pipx’,
-‘uv tool’, or ‘pip’ instead.  Example: ‘oc-box upgrade --rollback
---check’ or ‘oc-box upgrade --rollback’.
+roll back workspace or session state.  A release from before the wrapper
+recorded its Python interpreter gets its earlier wrapper back, which
+looks ‘python3’ up on ‘PATH’; upgrade again, and until then keep project
+folders off ‘PATH’.  If that release then rolls forward again, the newer
+one prints the command that replaces the wrapper.  Because the retained
+release keeps its original install receipt, automatic updates and
+automated ‘--uninstall’ pause until you run ‘oc-box upgrade’ or ‘oc-box
+upgrade --force’.  Mutually exclusive with ‘--force’, ‘--prune’,
+‘--stable’, ‘--devel’, ‘--vault’, ‘--without-vault’, ‘--tui’,
+‘--without-tui’, ‘--studio’, ‘--without-studio’, and ‘--auto-update’.
+Python-package installations should pin or reinstall an earlier version
+through ‘pipx’, ‘uv tool’, or ‘pip’ instead.  Example: ‘oc-box upgrade
+--rollback --check’ or ‘oc-box upgrade --rollback’.
 
 5.51 -prune
 ===========
@@ -5132,11 +4351,11 @@ Example: ‘oc-box upgrade --auto-update on’.
 5.61 -new
 =========
 
-Select a new root conversation.  ‘start’ keeps the existing environment,
-and so does ‘reset’ unless ‘--recreate’ is also passed to rebuild the
-container OS first.  An additional client cannot use this option against
-an existing V2 owner.  Mutually exclusive with ‘--resume’ and
-‘--import-session’.  Example: ‘oc-box --project ~/devel/demo --new’.
+Select a new root conversation.  ‘start’ keeps the existing environment;
+‘reset’ still replaces its container OS before launching.  An additional
+client cannot use this option against an existing V2 owner.  Mutually
+exclusive with ‘--resume’ and ‘--import-session’.  Example: ‘oc-box
+--project ~/devel/demo --new’.
 
 5.62 -resume
 ============
@@ -5152,13 +4371,12 @@ with start/reset.  Mutually exclusive with ‘--new’ and
 
 Copy a host conversation from the selected project into the private
 container database, verify the transcript, select the exact ID, and
-launch it.  Start-only; mutually exclusive with ‘--new’ and ‘--resume’,
-and refused for standalone workspaces.  Quit the source host client
-first to include its final saved turn.  A subagent session cannot be
-imported as a root.  The original host conversation is retained.  See
-Sessions and recovery.  An oc-box host archive can also be imported into
-a fresh environment for that same project; the original registry and
-saved archive verify its project.
+launch it.  Start-only; mutually exclusive with ‘--new’ and ‘--resume’.
+Quit the source host client first to include its final saved turn.  A
+subagent session cannot be imported as a root.  The original host
+conversation is retained.  See Sessions and recovery.  An oc-box host
+archive can also be imported into a fresh environment for that same
+project; the original registry and saved archive verify its project.
 
      oc-box --project ~/devel/demo --import-session ses_HOST_SESSION_ID
 
@@ -5374,9 +4592,7 @@ disabled.  The flags are mutually exclusive.  An additional ‘start’
 client may attach to an existing owner without restarting it, refreshing
 credentials or changing native configuration.  It reads the preference
 for its own relay; **existing clients keep their setting**.  Running
-another ‘oc-box’ opens another TUI, not a live toggle.  A ‘reset’ that
-carries only host drop or clipboard switches just saves them: it opens
-no client and does not check terminal support.  See [reset](#reset).
+another ‘oc-box’ opens another TUI, not a live toggle.
 
 Automatic/default mode skips importing on unsupported terminals, native
 versions or noninteractive clients rather than preventing ordinary
@@ -5478,7 +4694,6 @@ guarantee, nor a new live-host acceptance result.  See ‘SECURITY.md’ and
 
      oc-box --project ~/devel/demo --host-drop
      oc-box start --project ~/devel/demo --host-drop
-     # Saves the choice only; no client opens:
      oc-box reset --project ~/devel/demo --host-drop
      oc-box --project ~/devel/demo --no-host-drop
      oc-box preferences --project ~/devel/demo --host-drop off
@@ -5693,24 +4908,24 @@ choice is retained.  To change only policy, use ‘oc-box preferences
 
 Save ordinary symlink following for clipboard file imports for this and
 future workspace native TUI clients.  This is also the default when no
-symlink choice is saved.  When it opens a client, it requires an
-effective enabled clipboard preference: a saved enable is enough, or
-combine with ‘--host-clipboard’.  Accepted only on ‘start’ or ‘reset’,
-and mutually exclusive with ‘--no-host-clipboard-symlinks’.
+symlink choice is saved.  Requires an effective enabled clipboard
+preference: a saved enable is enough, or combine with
+‘--host-clipboard’.  Accepted only on ‘start’ or ‘reset’, and mutually
+exclusive with ‘--no-host-clipboard-symlinks’.
 
 5.76 -no-host-clipboard-symlinks
 ================================
 
 Save strict no-symlink clipboard sources for this and future workspace
 native TUI clients.  Requires effective clipboard enable (saved or
-explicit) when ‘start’ or ‘reset’ opens a client.  A symlink in the
-selected file or any parent folder produces the same fixed source
-refusal as other denied sources.  PNG pixel imports are unchanged.  An
-additional client can save/use the choice without restarting the
-workspace owner; existing clients are not live-toggled.  Neither choice
-changes file-drop preferences or live sharing.  Use ‘preferences
---host-clipboard-symlinks on|off’ to save without opening a client, even
-while clipboard importing is off.
+explicit) on ‘start’ or ‘reset’.  A symlink in the selected file or any
+parent folder produces the same fixed source refusal as other denied
+sources.  PNG pixel imports are unchanged.  An additional client can
+save/use the choice without restarting the workspace owner; existing
+clients are not live-toggled.  Neither choice changes file-drop
+preferences or live sharing.  Use ‘preferences --host-clipboard-symlinks
+on|off’ to save without opening a client, even while clipboard importing
+is off.
 
      oc-box --project ~/devel/demo --host-clipboard --no-host-clipboard-symlinks
      # Saved clipboard enable and strict capture now apply without flags:
@@ -5762,10 +4977,10 @@ or ‘reset’.
 
 Owning ‘start’ only.  Create or launch a read-only ‘digest-slot’ (schema
 2) OpenCode 2.x workspace on stock rootless Podman and stock ‘crun’.
-Host-side stopped slot staging requires an audited local Podman 6.2.0 or
-6.2.1 overlay/SQLite store profile (matching ‘purge --discard-guarded’)
-and fails closed before workspace creation on unsupported stores.
-Mounts the verified host OpenCode binary read-only
+Host-side stopped slot staging requires the audited local Podman 6.2.0
+overlay/SQLite store profile (matching ‘purge --discard-guarded’) and
+fails closed before workspace creation on unsupported stores.  Mounts
+the verified host OpenCode binary read-only
 (‘:ro,Z,nocopy,nosuid,nodev’, ‘EROFS’ to container root) from a
 dedicated local volume (‘oc-box-slots-<id>’), stages binaries on the
 host while stopped via ‘openat2’ and ‘renameat2(RENAME_NOREPLACE)’ under
@@ -5909,51 +5124,7 @@ preferences --live-history-sync-sidebar off’.
      oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
      oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 
-5.88 -factory
-=============
-
-Offer the Factory menu in the OpenCode terminal: use ‘/factory’ or
-**Open Factory** in its command palette.  It is **on by default** for
-every launch that can offer it: an owning, foreground ‘oc-box start’
-with a stable OpenCode 2.x TUI, run on the host and not supervised by
-Studio.  Elsewhere the launch goes on without it, and a problem with the
-menu never stops a default launch.
-
-‘--factory’ asks for it explicitly: it overrides a saved choice and
-refuses to launch where the menu cannot be offered, for example on a
-workspace that is already running.  It applies to this launch only and
-saves nothing.  To keep the menu off (or on) without a flag, save the
-choice for the workspace:
-
-     oc-box preferences --project ~/devel/demo --factory off
-
-No coordinator starts at launch, so ‘oc-box factory serve’ still works
-while the menu has not been used.  The menu starts one when you choose
-something that needs it: a new goal, a saved run or the review and
-implementation workflows.  Opening the menu starts nothing, and starting
-a run requires a host confirmation of the exact inputs, a typed one-time
-code.  See ‘factory — closing, quitting and stopping’ for what happens
-to runs at exit.  The menu uses the native TUI command capability.  If
-the installed native client does not provide it, use the Factory tab or
-the host ‘oc-box factory’ commands.
-
-Any process in the workspace container can write the terminal sequence
-that asks for this menu, so the host opens it only within ten seconds
-after you press a key or click in that terminal, and once for each.
-What the terminal sends by itself, such as replies to queries, focus
-changes or mouse movement, does not count.  A process could still open
-it just after your own key press, interrupting what you type; the menu
-runs on the host, reads only what you type at it and starts nothing by
-itself.  If it does not open on a very slow machine, try again.
-
-5.89 -no-factory
-================
-
-Start without the ‘/factory’ menu this time, whatever the saved choice.
-Only ‘start’ accepts it.  Use ‘oc-box preferences --factory off’ to save
-the choice.
-
-5.90 -features-sidebar
+5.88 -features-sidebar
 ======================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -5972,7 +5143,7 @@ startup flags.
      oc-box preferences --project ~/devel/demo --features-sidebar on
      oc-box start --project ~/devel/demo --features-sidebar
 
-5.91 -no-features-sidebar
+5.89 -no-features-sidebar
 =========================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -5986,7 +5157,7 @@ launching a workspace, use ‘oc-box preferences --features-sidebar off’.
      oc-box start --project ~/devel/demo --no-features-sidebar
      oc-box reset --project ~/devel/demo --no-features-sidebar
 
-5.92 -env-secret NAME
+5.90 -env-secret NAME
 =====================
 
 With ‘credentials’, append an uppercase environment credential name to
@@ -5999,7 +5170,7 @@ per-name selections are refused in vault mode; choose an explicit
 env/selected mode to use them.  Example: ‘oc-box credentials
 --credential-mode selected --env-secret PERSONAL_GITHUB_TOKEN’.
 
-5.93 -vault-secret NAME
+5.91 -vault-secret NAME
 =======================
 
 With ‘credentials’, select an existing encrypted vault entry name to
@@ -6011,7 +5182,7 @@ selected with -env-secret.  Example: ‘oc-box credentials
 --credential-mode selected --vault-secret BRAVE_API_KEY’.  Vault mode
 instead uses every current entry and refuses nonempty per-name lists.
 
-5.94 -clear-credentials
+5.92 -clear-credentials
 =======================
 
 With ‘credentials’, clear both saved env-name and vault-name lists
@@ -6023,7 +5194,7 @@ workflow without deleting encrypted vault entries.  Use
 ‘--credential-mode vault --clear-credentials’ to replace selections with
 dynamic global V2 use.  Clearing alone does not change the mode.
 
-5.95 -output FILE
+5.93 -output FILE
 =================
 
 Backup-only.  Required new encrypted backup output pathname.  Its parent
@@ -6033,7 +5204,7 @@ destination created during capture.  Example: ‘oc-box backup --project
 ~/devel/demo --output /backup/demo.ocbox’.  The archive suffix is
 conventional; the versioned format is checked on restore.
 
-5.96 -portable
+5.94 -portable
 ==============
 
 Backup-only.  Omit the container OS image while retaining project,
@@ -6044,7 +5215,7 @@ packages and native-cache compatibility are the user's responsibility.
 Example: ‘oc-box backup --project ~/devel/demo --portable --output
 /backup/demo.ocbox’.
 
-5.97 -recipient AGE_KEY
+5.95 -recipient AGE_KEY
 =======================
 
 Backup-only, repeatable (up to 16).  Encrypt the backup key envelope to
@@ -6055,7 +5226,7 @@ recipients are not secret; private identities must be stored
 independently of the archive and project.  Example: ‘oc-box backup
 --recipient age1PUBLIC_KEY --output /backup/demo.ocbox’.
 
-5.98 -host
+5.96 -host
 ==========
 
 For ‘backup’, include the [host migration
@@ -6066,23 +5237,23 @@ vault; omit ‘--project’ for a host-only restore from either type of
 host-containing archive.  A host-only archive cannot be used with
 ‘--project’.
 
-5.99 -opencode-auth-export FILE
+5.97 -opencode-auth-export FILE
 ===============================
 
 For ‘backup --host’, include a native V2 credential export from a
 private file, or use ‘-’ for a binary stdin stream.  The export is
 encrypted separately and is never printed by ‘oc-box backup-info’.
 
-5.100 -include-opencode
-=======================
+5.98 -include-opencode
+======================
 
 For ‘restore --host’, additionally install the native OpenCode profile
 and saved credentials when present.  Requires separate typed
 confirmation and fresh destination paths.  It does not activate or start
 OpenCode.
 
-5.101 -identity FILE
-====================
+5.99 -identity FILE
+===================
 
 Restore/backup-info only, repeatable.  Read a native age X25519 private
 identity file owned by the host user with private permissions, no
@@ -6092,7 +5263,7 @@ backups instead use age's terminal prompt.  No identity text or
 passphrase is accepted through argv/environment.  Example: ‘oc-box
 backup-info /backup/demo.ocbox --identity ~/.config/backup-age-key.txt’.
 
-5.102 -persisted
+5.100 -persisted
 ================
 
 With ‘sync’ only, attempt a guarded snapshot from an existing, verified
@@ -6102,7 +5273,7 @@ are not admitted.  This option does not fall back to ordinary ‘sync’ if
 the snapshot is refused.  It cannot declare earlier unfinished work
 complete.
 
-5.103 -repair-interrupted
+5.101 -repair-interrupted
 =========================
 
 With ‘sync’ only, review eligible interrupted subagent sessions through
@@ -6118,7 +5289,7 @@ PATH’ or ‘--workspace ID’ may accompany the option; it cannot be
 combined with ‘--persisted’ or other sync options.  See [Guided repair
 of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
-5.104 -plan
+5.102 -plan
 ===========
 
 With ‘reset’ only, preview the action for the registered workspace and
@@ -6126,7 +5297,7 @@ the requested options, including ‘--recreate’ if supplied.  The preview
 validates the registration and options without inspecting Podman,
 unlocking credentials, or writing state.
 
-5.105 -recreate
+5.103 -recreate
 ===============
 
 With ‘reset’ only, explicitly rebuild the container OS and launch
@@ -6135,7 +5306,7 @@ additional Podman create options, or to apply fixed limits as part of a
 rebuild.  The project, private home, and session history are retained;
 OS-layer changes are discarded.
 
-5.106 -cpus NUMBER
+5.104 -cpus NUMBER
 ==================
 
 Set the CPU quota in core units; fractions such as ‘2.5’ are accepted by
@@ -6147,7 +5318,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --cpus 8
 
-5.107 -memory SIZE
+5.105 -memory SIZE
 ==================
 
 Set the memory limit using Podman size syntax, such as ‘512m’, ‘8g’, or
@@ -6161,7 +5332,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --memory 16g
 
-5.108 -pids-limit NUMBER
+5.106 -pids-limit NUMBER
 ========================
 
 Set the container's task limit (threads included); default ‘2048’.
@@ -6171,7 +5342,7 @@ new value when recreating a missing container for a registered
 workspace.  Example: ‘oc-box reset --project ~/devel/demo --pids-limit
 4096’.
 
-5.109 -swap SIZE
+5.107 -swap SIZE
 ================
 
 Reset-only.  Set the swap allowance independently of RAM. Use a
@@ -6180,7 +5351,7 @@ workspace needs a finite RAM limit, and the host must already support
 swap accounting.  Use ‘--auto-swap-max SIZE|off’ to control automatic
 increases separately.
 
-5.110 -auto-pids-max N|off
+5.108 -auto-pids-max N|off
 ==========================
 
 With ‘reset’ only, save a host-side ceiling for automatic task
@@ -6189,21 +5360,21 @@ threads), or ‘off’ to disable automatic task increases.  Automatic
 ceilings can be saved together, separately from other reset changes,
 without starting a client or changing the container.
 
-5.111 -auto-cpus-max N|off
+5.109 -auto-cpus-max N|off
 ==========================
 
 With ‘reset’ only, save a host-side ceiling for automatic CPU quota
 increases.  Use a positive number of cores up to 1024, with up to three
 decimal places, or ‘off’ to disable automatic CPU increases.
 
-5.112 -auto-memory-max SIZE|off
+5.110 -auto-memory-max SIZE|off
 ===============================
 
 With ‘reset’ only, save a host-side ceiling for automatic RAM increases.
 Use a positive binary size such as ‘16g’ that resolves to whole bytes,
 up to 1 PiB, or ‘off’ to disable automatic RAM increases.
 
-5.113 -auto-swap-max SIZE|off
+5.111 -auto-swap-max SIZE|off
 =============================
 
 With ‘reset’ only, save a host-side ceiling for automatic swap increases
@@ -6211,7 +5382,7 @@ independently of RAM. Use a positive binary size such as ‘4g’ that
 resolves to whole bytes, up to 1 PiB, or ‘off’ to disable automatic swap
 increases.
 
-5.114 -device MAPPING
+5.112 -device MAPPING
 =====================
 
 Add a persistent Podman mapping, repeatable.  Supports
@@ -6225,7 +5396,7 @@ does not install an NPU/GPU SDK.
      oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
      oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 
-5.115 -podman-arg=-OPTION[=VALUE]
+5.113 -podman-arg=-OPTION[=VALUE]
 =================================
 
 Append one literal long-option token to the Podman create command before
@@ -6238,19 +5409,10 @@ identical strings are deduplicated.  Remove old/conflicting options with
 
 The following are reserved by oc-box: ‘--name’, ‘--label’,
 ‘--label-file’, ‘--cidfile’, ‘--replace’, ‘--rm’, ‘--entrypoint’,
-‘--workdir’, ‘--user’, ‘--rootfs’, ‘--pod’, ‘--pod-id-file’,
-‘--env-host’, ‘--env-file’, ‘--volumes-from’, ‘--secret’,
-‘--hosts-file’, ‘--chrootdirs’, ‘--device-cgroup-rule’, ‘--init’,
-‘--init-path’, ‘--cgroup-conf’, ‘--conmon-pidfile’, ‘--pidfile’,
-‘--unsetenv’, ‘--unsetenv-all’, and ‘--hooks-dir’.  Only the boolean
-flags ‘--read-only’, ‘--read-only-tmpfs’, ‘--no-hosts’,
-‘--no-healthcheck’, ‘--http-proxy’, ‘--oom-kill-disable’,
-‘--privileged’, ‘--tty’, and ‘--interactive’ may omit ‘=VALUE’.
-‘--volume’ and ‘--mount’ values that would expose protected host paths,
-oc-box's own volumes or Podman secrets are refused.  Use oc-box's
-dedicated CPU, memory, swap, task and device flags instead of forwarding
-their Podman equivalents.  Options are for ‘podman create’, not global
-Podman flags or arguments after the image.
+‘--workdir’, ‘--user’, ‘--rootfs’, ‘--pod’, and ‘--pod-id-file’.  Use
+oc-box's dedicated CPU, memory, swap, and task flags instead of
+forwarding their Podman equivalents.  Options are for ‘podman create’,
+not global Podman flags or arguments after the image.
 
      oc-box reset --project ~/devel/demo --recreate \
        --podman-arg=--shm-size=1g \
@@ -6261,7 +5423,7 @@ options extend the default boundary as requested by the host operator.
 Podman and the host's rootless permissions determine which settings are
 available.
 
-5.116 -clear-devices
+5.114 -clear-devices
 ====================
 
 Clear all saved ‘--device’ mappings before adding any new ones on this
@@ -6272,7 +5434,7 @@ does not remove a device passed as a raw Podman option; use
      oc-box reset --project ~/devel/demo --recreate --clear-devices
      oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 
-5.117 -clear-podman-args
+5.115 -clear-podman-args
 ========================
 
 Clear saved additional Podman options before appending replacements.
@@ -6282,34 +5444,31 @@ dedicated device list unchanged.
      oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
        --podman-arg=--shm-size=2g
 
-5.118 -delete-sessions
+5.116 -delete-sessions
 ======================
 
 Purge-only.  Delete recorded host archive session copies as well as
 environment resources.  Project files remain unless ‘--all’ is used.  It
 never deletes an original host source conversation merely because that
-conversation was imported into this workspace.  Refused for standalone
-workspaces, which have no host archives, and for runtime-guarded
-workspaces.  Example: ‘oc-box purge --workspace WORKSPACE_ID
---delete-sessions’.
+conversation was imported into this workspace.  Example: ‘oc-box purge
+--workspace WORKSPACE_ID --delete-sessions’.
 
-5.119 -all
+5.117 -all
 ==========
 
 Purge-only.  Remove environment resources, recorded host session
 archives, metadata, and the entire original project directory, including
 untracked files.  The directory identity and marker must still match.
-Refused for runtime-guarded workspaces.  Example: ‘oc-box purge
---project ~/devel/disposable --all’.
+Example: ‘oc-box purge --project ~/devel/disposable --all’.
 
-5.120 -y, -yes
+5.118 -y, -yes
 ==============
 
 Skip purge's ID-prefix confirmation.  Purge-only; it does not answer
 OpenCode questions or bypass permissions on other commands.  Example:
 ‘oc-box purge --workspace WORKSPACE_ID --all --yes’.
 
-5.121 -discard-guarded
+5.119 -discard-guarded
 ======================
 
 Purge-only.  With ‘--workspace WORKSPACE_ID’ and no other options,
@@ -6320,7 +5479,7 @@ may contain unsynced conversations; the project, host archives,
 registration and original fence are preserved.  See [purge](#purge) for
 the supported host profile and refusal conditions.
 
-5.122 -cleanup
+5.120 -cleanup
 ==============
 
 Purge-only.  Review all registered workspaces with missing project
@@ -6356,19 +5515,15 @@ Default purge retains host archive copies; ‘--delete-sessions’ and
 conversations remain.  Shared base images are retained by all
 operations.  Stop/reset do not checkpoint running processes.  Packages
 installed in the private home survive reset; system-wide packages do
-not.  No command currently manages Btrfs snapshots.  Standalone
-workspaces have no host archives: exit does not export, ‘sync’ is
-refused, and ‘purge’ removes their conversations with the private
-volume.
+not.  No command currently manages Btrfs snapshots.
 
 CPU, RAM, swap and task limit changes can be saved on a verified stopped
 container in place.  Distro and mapping changes require ‘reset
 --recreate’.  A stop/start alone reuses the container's current
 settings; a Podman-only change does not update the saved workspace
 baseline.  An active launcher holds a nonblocking workspace lock; sync,
-reset (other than ‘--plan’ or only saving preferences or automatic
-ceilings), repair, maintenance terminals, and purge require that
-launcher to exit.  V1 start also requires that launcher to exit.  V2
+reset, repair, maintenance terminals, and purge require that launcher to
+exit.  V1 start also requires that launcher to exit.  V2
 TUI/terminal/web attach clients use same-user leases and can coexist
 without refreshing credentials or taking the exclusive lock.  Read-only
 list/status and explicit stop can run from a second terminal.  A crash
@@ -6442,9 +5597,9 @@ Host OpenCode is not supplied by these mappings; see
 https://opencode.ai/docs/#install.  On a supporting launcher release,
 use ‘oc-box upgrade --vault’ for vault dependencies through the verified
 existing owner; upgrade older channel-aware launchers normally first.
-First installations include it by default; ‘--no-vault’ opts a
-GitHub/source installation out.  Do not install Python dependencies into
-system Python to fix an isolated tool's missing dependency.
+First installations can request the package ‘[vault]’ extra or
+GitHub/source ‘--with-vault’.  Do not install Python dependencies into
+system Python to fix an isolated tool's missing extra.
 
 Inside each workspace, oc-box automatically installs Bash, CA
 certificates, curl, Git, Python, ripgrep, tar/gzip, Node/npm, and PDF
@@ -6481,21 +5636,19 @@ File: oc-box.info,  Node: Sessions and recovery,  Next: Devices and host permiss
 ***********************
 
 The live database is private container storage.  The normal host
-database is not mounted.  For host-linked workspaces, normal exit and
-‘sync’ export conversations using supported mainline commands, then
-import namespaced host archive IDs with titles prefixed ‘[oc-box
-project-name]’.  OpenCode 1.x exports root conversations; 2.x also
-exports archived, forked and subagent sessions at the project directory,
-each as a separate archive.  Repeated sync refreshes the archive copy.
-Resume uses the original container session, not that archive ID.
+database is not mounted.  Normal exit and ‘sync’ export root
+conversations using supported mainline commands, then import namespaced
+host archive IDs with titles prefixed ‘[oc-box project-name]’.  Repeated
+sync refreshes the archive copy.  Resume uses the original container
+session, not that archive ID.
 
 This is conversation-history sync, not live replication or a backup
-against disk loss.  Host archives omit snapshot stores, running
-processes, installed packages, and files outside the exported
-transcript; 1.x archives also omit separate subagent transcripts.  New
-work in a host archive is not merged back automatically.  Container/home
-storage normally survives a client crash or reboot; the last uncommitted
-turn can still be lost.  Retry missed archival with ‘oc-box sync’.
+against disk loss.  Host archives omit snapshot stores, separate
+subagent transcripts, running processes, installed packages, and files
+outside the exported transcript.  New work in a host archive is not
+merged back automatically.  Container/home storage normally survives a
+client crash or reboot; the last uncommitted turn can still be lost.
+Retry missed archival with ‘oc-box sync’.
 
 OpenCode 2.x history exports are checked for unsettled messages.  A
 running direct shell or compaction and an unfinished assistant message
@@ -6520,12 +5673,11 @@ the private history bridge can name one, otherwise only ‘podman failed
 
 For ‘--import-session’, quit the source client first.  Its project must
 match the selected directory.  A private source export is saved in
-‘imports/SESSION_ID.json’ (‘imports-v2/’ for OpenCode 2.x exports) under
-the workspace registry.  oc-box imports into the container, verifies
-every message/part, then launches that exact ID. Mainline's removal of
-obsolete nonpending tool ‘state.raw’ buffers is accepted, but tool
-inputs/outputs, pending raw buffers, text, IDs, and metadata remain
-checked.
+‘imports/SESSION_ID.json’ under the workspace registry.  oc-box imports
+into the container, verifies every message/part, then launches that
+exact ID. Mainline's removal of obsolete nonpending tool ‘state.raw’
+buffers is accepted, but tool inputs/outputs, pending raw buffers, text,
+IDs, and metadata remain checked.
 
 Do not routinely repeat the import flag.  An already verified ID is not
 merged or overwritten.  If verification was interrupted/rejected, retry
@@ -6555,7 +5707,7 @@ already created a replacement, to continue a previously synced
 conversation in the new environment, exit its active client, find the
 host archive title prefixed ‘[oc-box project-name]’, and import its ID:
 
-     opencode session list    # OpenCode 1.x: opencode --pure session list
+     opencode --pure session list
      oc-box --project ~/devel/demo --import-session ses_ARCHIVE_ID
 
 Mainline records host archive imports against oc-box's private
@@ -6666,8 +5818,8 @@ File: oc-box.info,  Node: Resource reports,  Next: Configuration and environment
 Status collects running state, CPU, RAM/limit, PIDs, uptime, configured
 limits, image, storage driver, restart/exit/OOM/health information when
 available, and the latest saved session and archive IDs.  Device
-mappings and saved Podman option names (values are omitted) are
-included.  No container commands run during collection.
+mappings and saved raw Podman options are included.  No container
+commands run during collection.
 
 It also checks the project's regular marker and recorded filesystem
 identity, identifies multiple registered workspaces for the same project
@@ -6714,9 +5866,7 @@ mounts.  Project configuration runs natively inside the container.
 Removed host plugins are removed from the copy.  Container dependency
 caches and generated SDK locks are reused when host dependency inputs
 and runtime version are unchanged.  Cold plugin resolution has its own
-timed setup stage before the TUI opens.  Standalone workspaces copy no
-host configuration or auth, except the one-time [‘create --standalone
---seed-config’](#-seed-config) copy.
+timed setup stage before the TUI opens.
 
 The generated profile selects Bash and enables native formatting when
 not configured, plus native LSP on 1.x only.  The V2 container-only
@@ -6735,20 +5885,6 @@ auth.  Global vault entries are environment variables, not replacements
 for structured OAuth refresh-token records.  Existing copied/container
 config/auth secrets remain independent; changing credential mode does
 not revoke them.
-
-On OpenCode 2.x, oc-box also sets ‘"disabled": true’ in ‘service.json’
-in the container's OpenCode config.  An ‘opencode’ command typed inside
-the container, such as ‘opencode api’, then uses its own temporary
-private server, which stops when the command exits, instead of starting
-OpenCode's background service.  That service resumes every unfinished
-session in the database, including sessions an open window is still
-running, so they run twice.  Such a command reads the same stored
-sessions but cannot see the window's live activity.  Host
-‘service*.json’ files are neither copied nor changed, a standalone
-workspace keeps its other service settings, and existing workspaces get
-the setting at their next owning launch.  ‘opencode service start’ and
-‘opencode service restart’ still start the service despite this setting;
-do not run them inside the container.
 
 The new V2 helper makes only a **final ‘ask’ to ‘allow’** conversion for
 the resolved actual Build agent; it never overwrites a deny passed to
@@ -6835,10 +5971,10 @@ configuration:
 Save that as ‘~/.config/oc-box/config.json’ (or its XDG equivalent).
 Only values present in the host environment are copied.  Forwarded HTTP
 localhost URLs are mapped to the host-service name.  The default
-‘LEMONADE_BASE_URL’ is ‘http://host.containers.internal:13305/api/v1’
-(not set for standalone workspaces or credential mode ‘none’).  ‘TERM’
-defaults to ‘xterm-256color’.  Host PATH, shell startup scripts, proxy
-variables, engine sockets, and SSH agents are not forwarded by default.
+‘LEMONADE_BASE_URL’ is ‘http://host.containers.internal:13305/api/v1’.
+‘TERM’ defaults to ‘xterm-256color’.  Host PATH, shell startup scripts,
+proxy variables, engine sockets, and SSH agents are not forwarded by
+default.
 
 Separate password creation minimums can be saved in the same JSON
 object:
@@ -6947,21 +6083,47 @@ it, plus its private profile/config.  OpenCode's existing Bubblewrap
 plugin is disabled only for this launch; Podman is the environment
 boundary.  No OpenCode fork is installed.
 
-11.3 The oc-box agent skill
-===========================
+11.3 Host programs and project folders
+======================================
 
-Every launch also adds an OpenCode skill named ‘oc-box-guide’ to the
-container's global configuration, so an agent can answer questions about
-using oc-box without reading its source.  The skill is a short guide
-plus this manual and the other user guides, split by command, option and
-topic from the files installed with the running version.  A line in the
-launch note tells the agent to load it.
+A project folder is writable from inside its container, so oc-box does
+not run programs found there on the host.
 
-‘oc-box’ commands run on the host and are not available inside the
-container; the skill says which command to run and what it keeps or
-destroys.  The name is reserved for oc-box: skills of your own,
-including one named ‘oc-box’, are left as they are.  It is not added
-when your host configuration already uses that name.
+- The wrapper of a GitHub installation starts the Python interpreter
+recorded at installation by its absolute path, or ‘/usr/bin/python3’ if
+that one is gone.  It does not search ‘PATH’, and it ignores
+‘PYTHONPATH’, the other Python variables and your user site-packages.
+The installer refuses an interpreter from a virtual environment or a
+project folder; run it again with a system Python.  - Before looking up
+any program, ‘oc-box’ removes ‘PATH’ entries that are relative or empty,
+that lead into a project at any link on the way, or where a tool it runs
+(‘python3’, ‘podman’, ‘git’, ‘age’, ‘xdg-open’ and similar) does.
+Projects are the current folder's project, the ‘--project’ folder,
+registered workspaces and folders holding ‘.oc-box-id’.  ‘/’, your home
+folder, its parents and system folders are not treated as projects.
+When standard error is a terminal, one line names the ignored folders.
+- ‘PYTHONPATH’, ‘PYTHONHOME’, ‘PYTHONSTARTUP’, ‘PYTHONUSERBASE’,
+‘PYTHONPYCACHEPREFIX’ and ‘__PYVENV_LAUNCHER__’ are not passed on to
+host programs.  - ‘TMPDIR’, ‘TEMP’ and ‘TMP’ are ignored when relative
+or inside a project, so temporary files go to the system's temporary
+folder instead.  - ‘install.sh’ applies the ‘PATH’ rules with the
+current folder's project and the registered ones.  It never uses
+‘TMPDIR’, ‘TEMP’ or ‘TMP’, and works from a private folder under
+‘~/.cache’ or ‘/tmp’.  If it cannot read a registration, such as a
+project path with non-ASCII characters, it searches only system folders.
+- A new workspace cannot be ‘/tmp’, ‘/var/tmp’, ‘/opt’ or another system
+folder itself; choose a folder inside one, or elsewhere.  Existing
+workspaces are unaffected.
+
+These rules cannot protect the names your own shell looks up.  With a
+project folder first on ‘PATH’ (an activated in-project ‘.venv’,
+‘direnv’), a file planted there as ‘oc-box’, ‘sh’, ‘curl’ or ‘git’ runs
+on the host when you type that name.  Keep project folders off your host
+‘PATH’, and never use ‘~/.local/bin’ as a project.  A ‘pipx’, ‘uv’ or
+‘pip’ installation also starts through that tool's own launcher, which
+honors the shell's Python variables.  Do not make a workspace around the
+Python installation that installed oc-box.  The security notes list what
+else stays open.
 
 
 File: oc-box.info,  Node: Files,  Next: Exit status,  Prev: Configuration and environment,  Up: Top
@@ -6977,20 +6139,19 @@ contains installed Python sources, documentation, LICENSE, NOTICE, and
 embedded ‘build-info.json’.  New installations stage complete versioned
 copies under ‘releases/’ and use a ‘current’ symlink plus compatibility
 pointers for the documented top-level files.  The launcher pins a
-release path so other active launchers keep their code unchanged.
-Installing a release keeps one previous release for rollback and removes
-older unused copies; copies held by running launchers stay.  When first
-switching from an older flat installation, exit old active launchers
-before reinstalling; only launchers installed with release-path pinning
-have this concurrent-update guarantee.  The source checkout and
-installation are independent; use ‘upgrade’ or reinstall after updates.
+release path so other active launchers keep their code unchanged.  Old
+copies are retained, not automatically deleted.  When first switching
+from an older flat installation, exit old active launchers before
+reinstalling; only launchers installed with release-path pinning have
+this concurrent-update guarantee.  The source checkout and installation
+are independent; use ‘upgrade’ or reinstall after updates.
 ‘~/.local/share/man/man1/oc-box.1’ and ‘~/.local/share/info/oc-box.info’
 are the installed manuals.  Installation requires no man/Info build
 tools.
 
 Optional GitHub TUI dependencies are private to each immutable release;
 they do not replace system Python packages.  See Installation and
-manuals for opt-out flags and the Python-package dependencies.
+manuals for opt-in flags and the Python-package extra.
 
 12.2 Host registry and archives
 ===============================
@@ -7379,12 +6540,11 @@ project's bind-mount location need not be the filesystem root.
 
 New workspaces record that baseline at creation.  Matching old
 registrations are upgraded during the next normal
-start/sync/reset/terminal/web, or by explicit repair.  If an old
-registry already differs after reboot and lacks the stored baseline, run
-one explicit repair after checking the directory; the launcher cannot
-safely infer the original filesystem from an old device number and
-matching inode.  Keeping the same inode on a different filesystem is not
-enough.
+start/sync/reset/terminal, or by explicit repair.  If an old registry
+already differs after reboot and lacks the stored baseline, run one
+explicit repair after checking the directory; the launcher cannot safely
+infer the original filesystem from an old device number and matching
+inode.  Keeping the same inode on a different filesystem is not enough.
 
 If persistent handles are unsupported (including some overlay/network
 mounts), or the filesystem ID is unavailable/zero, the existing strict
@@ -7519,12 +6679,11 @@ File: oc-box.info,  Node: Installation and manuals,  Next: Authors and license, 
 
 Requires Linux, Python 3.10 or later, rootless Podman with pasta
 networking, delegated cgroup CPU/memory/PIDs controllers, and host
-OpenCode 1.x or 2.x (not needed for [standalone](#create) workspaces).
-Session import/export compatibility was checked with OpenCode 1.19.5 and
-2.2.6.  Other major OpenCode versions are rejected rather than assuming
-database/CLI compatibility.  Podman must work from the regular host
-user, not through sudo.  Network access is needed for initial
-distribution, runtime, and dependency downloads.
+OpenCode 1.x or 2.x.  Session import/export compatibility was checked
+with OpenCode 1.19.5 and 2.2.6.  Other major OpenCode versions are
+rejected rather than assuming database/CLI compatibility.  Podman must
+work from the regular host user, not through sudo.  Network access is
+needed for initial distribution, runtime, and dependency downloads.
 
 16.1 Bash completion
 ====================
@@ -7561,30 +6720,28 @@ directly in Bash.
 
 Completion suggests commands, context-appropriate options, vault
 actions, distros/aliases, doctor features, auto-update and
-credential-mode choices.  Credential modes include ‘none’, ‘env’,
-‘selected’, and ‘vault’; ‘--no-vault’ is offered for
-default/create/start/reset and ‘web’ only.  Completion does not inspect
-the OpenCode major version or whether a service is already active; the
-command itself rejects V1 or attached-client use of ‘--no-vault’.  For
-‘web’, completion offers workspace selectors, ‘--session’,
-‘--read-only’, ‘--send-only’, ‘--port’, ‘--no-open’, the ‘--ssl’ and
-‘--ssh’ flags, ‘--remote-oc-box’, ‘--no-vault’, live history sync flags,
+credential-mode choices.  Credential modes include ‘env’, ‘selected’,
+and ‘vault’; ‘--no-vault’ is offered for default/start/reset and ‘web’
+only.  Completion does not inspect the OpenCode major version or whether
+a service is already active; the command itself rejects V1 or
+attached-client use of ‘--no-vault’.  For ‘web’, completion offers
+workspace selectors, ‘--session’, ‘--read-only’, ‘--send-only’,
+‘--port’, ‘--no-open’, ‘--no-vault’, live history sync flags,
 preparation capture, and lifecycle logging options.  ‘--host-drop’ and
-‘--no-host-drop’ startup flags are offered only for
-default/create/start/reset TUI clients, not web, terminal or the
-separate dashboard.  The clipboard enable/disable and symlink startup
-flags use the same command scope.  The separate ‘preferences
---host-drop’, ‘--host-clipboard’ and ‘--host-clipboard-symlinks’
-settings complete ‘on’/‘off’.  Direct-TTY, native-version and host-input
-requirements are checked by the command, not during completion.
-‘--project’ and ‘--log-dir’ complete directories; backup archive inputs,
-‘--output’, and ‘--identity’ complete paths, including spaces.  Both
-‘--option VALUE’ and ‘--option=VALUE’ are supported.  Press Tab after
-‘oc-box ’ or ‘oc-box backup --’ to see candidates.  Completion uses only
-Bash builtins and local pathname expansion: it does not run oc-box on
-each Tab, query Podman, contact providers, read vault contents, or guess
-passwords, credential names, session/workspace IDs, or model
-identifiers.
+‘--no-host-drop’ startup flags are offered only for default/start/reset
+TUI clients, not web, terminal or the separate dashboard.  The clipboard
+enable/disable and symlink startup flags use the same command scope.
+The separate ‘preferences --host-drop’, ‘--host-clipboard’ and
+‘--host-clipboard-symlinks’ settings complete ‘on’/‘off’.  Direct-TTY,
+native-version and host-input requirements are checked by the command,
+not during completion.  ‘--project’ and ‘--log-dir’ complete
+directories; backup archive inputs, ‘--output’, and ‘--identity’
+complete paths, including spaces.  Both ‘--option VALUE’ and
+‘--option=VALUE’ are supported.  Press Tab after ‘oc-box ’ or ‘oc-box
+backup --’ to see candidates.  Completion uses only Bash builtins and
+local pathname expansion: it does not run oc-box on each Tab, query
+Podman, contact providers, read vault contents, or guess passwords,
+credential names, session/workspace IDs, or model identifiers.
 
 16.2 Python package installations
 =================================
@@ -7617,15 +6774,18 @@ release tree or a competing global wrapper.  pipx/uv expose the
 package's console entrypoint in their normal bin directory.  ‘python -m
 oc_box’ is also available inside the package environment.
 
-From stable ‘2.0’ and development ‘2.1’, the bare package includes the
-experimental Textual manager (‘tui’), the vault and the ‘web’ interface
-by default, so no extra is needed; ‘'oc-box[tui,vault]'’ is still
-accepted.  The dashboard ranges are ‘textual>=8.2.8,<9’ and
-‘pyte>=0.8.2,<0.9’; normal non-TUI commands do not import them.  The
-‘--no-tui’, ‘--no-vault’ and ‘--no-studio’ opt-outs apply to
-[GitHub/curl and source installations](#githubcurl-installations), not
-Python packages.  Keep dependencies in the tool's isolated environment,
-not system/user-site Python.
+For a release containing the experimental Textual manager, install the
+optional extra instead of the bare package:
+
+     uv tool install 'oc-box[tui]'
+     # Or:
+     pipx install 'oc-box[tui]'
+
+Use ‘'oc-box[tui,vault]'’ to request both extras.  The initial dashboard
+ranges are ‘textual>=8.2.8,<9’ and ‘pyte>=0.8.2,<0.9’; normal non-TUI
+commands do not require them.  Existing published releases need not
+include this development feature.  Keep optional dependencies in the
+tool's isolated environment, not system/user-site Python.
 
 Upgrade through the owner of the installation:
 
@@ -7653,8 +6813,8 @@ relevant environment:
 
 No source checkout, setuptools, documentation build tools, or
 third-party Python runtime dependency is required for the default CLI in
-an installed wheel.  Vault/TUI dependencies are imported only by those
-features.  For building or publishing, see CONTRIBUTING.md: GitHub's
+an installed wheel.  Vault/TUI features have explicit optional
+dependencies.  For building or publishing, see CONTRIBUTING.md: GitHub's
 ‘publish.yml’ workflow uses the ‘pypi’ environment and PyPI Trusted
 Publishing without long-lived upload tokens.
 
@@ -7757,22 +6917,22 @@ Tag Table:
 Node: Top210
 Node: Name769
 Node: Synopsis930
-Node: Description7090
-Node: Commands13267
-Node: Options246944
-Node: Lifecycle and persistence349133
-Node: Distribution images351787
-Node: Sessions and recovery357446
-Node: Devices and host permissions364416
-Node: Resource reports366773
-Node: Configuration and environment369135
-Node: Files382918
-Node: Exit status393916
-Node: Examples395324
-Node: Troubleshooting397492
-Node: Installation and manuals410163
-Node: Authors and license420954
-Node: See also421561
+Node: Description6776
+Node: Commands12756
+Node: Options204381
+Node: Lifecycle and persistence303248
+Node: Distribution images305667
+Node: Sessions and recovery311323
+Node: Devices and host permissions318009
+Node: Resource reports320366
+Node: Configuration and environment322706
+Node: Files337233
+Node: Exit status348143
+Node: Examples349551
+Node: Troubleshooting351719
+Node: Installation and manuals364386
+Node: Authors and license374970
+Node: See also375577
 
 End Tag Table
 
