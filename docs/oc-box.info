@@ -2450,9 +2450,12 @@ network.
      network.
    • Local and private addresses are refused: the workspace container,
      your computer (also as ‘host.containers.internal’) and your local
-     network.  So a model server or database that runs there is not
-     reachable.  Only an exact host and port that was enabled for the
-     run would open, and no command or screen enables one yet.
+     network, including directly connected networks and gateways that
+     use public addresses.  A machine that your network reaches through
+     a further router by a public address counts as public.  So a model
+     server or database that runs locally is not reachable.  Only an
+     exact host and port that was enabled for the run would open, and no
+     command or screen enables one yet.
    • An agent that reads a hostile web page, package or tool result can
      send anything it can read to any public server, including your
      committed files and their history.  Use Factory only on projects
@@ -8062,20 +8065,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options256030
-Node: Lifecycle and persistence360326
-Node: Distribution images362980
-Node: Sessions and recovery368639
-Node: Devices and host permissions375609
-Node: Resource reports377966
-Node: Configuration and environment380328
-Node: Files401519
-Node: Exit status412517
-Node: Examples413925
-Node: Troubleshooting416093
-Node: Installation and manuals428848
-Node: Authors and license439639
-Node: See also440246
+Node: Options256225
+Node: Lifecycle and persistence360521
+Node: Distribution images363175
+Node: Sessions and recovery368834
+Node: Devices and host permissions375804
+Node: Resource reports378161
+Node: Configuration and environment380523
+Node: Files401714
+Node: Exit status412712
+Node: Examples414120
+Node: Troubleshooting416288
+Node: Installation and manuals429043
+Node: Authors and license439834
+Node: See also440441
 
 End Tag Table
 

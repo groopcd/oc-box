@@ -2203,10 +2203,12 @@ permission modes. Reviewers and checks have no network.
   variables. SSH, other raw TCP or UDP clients and programs that ignore these
   variables have no network.
 * Local and private addresses are refused: the workspace container, your
-  computer (also as `host.containers.internal`) and your local network. So a
-  model server or database that runs there is not reachable. Only an exact host
-  and port that was enabled for the run would open, and no command or screen
-  enables one yet.
+  computer (also as `host.containers.internal`) and your local network,
+  including directly connected networks and gateways that use public addresses.
+  A machine that your network reaches through a further router by a public
+  address counts as public. So a model server or database that runs locally is
+  not reachable. Only an exact host and port that was enabled for the run would
+  open, and no command or screen enables one yet.
 * An agent that reads a hostile web page, package or tool result can send
   anything it can read to any public server, including your committed files and
   their history. Use Factory only on projects for which you accept that.

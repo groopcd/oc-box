@@ -14,6 +14,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -199,7 +200,7 @@ class OpenTunnelTests(ProxyCase):
             (f"private.example:{first.port}", "200"),
             (f"PRIVATE.EXAMPLE.:{first.port}", "200"),
             (f"private.example:{second.port}", "403"),
-            (f"{PRIVATE}:{first.port}", "502"),  # the same place by another name
+            (f"{PRIVATE}:{first.port}", "403"),  # the same place by another name
         ):
             with self.subTest(target=target):
                 self.assertEqual(self.tunnel(target)[1], wanted)
@@ -235,6 +236,21 @@ class OpenTunnelTests(ProxyCase):
         time.sleep(0.2)
         self.assertEqual([bytes(record) for record in server.received], [b""])
 
+    def test_a_private_name_and_a_missing_one_get_the_same_answer(self):
+        server = Server(self, PRIVATE)
+        self.proxy()
+        for request in (
+            "CONNECT {}:{} HTTP/1.1\r\n\r\n",
+            "GET http://{}:{}/ HTTP/1.1\r\n\r\n",
+        ):
+            answers = [
+                self.ask(request.format(name, server.port).encode())
+                for name in ("private.example", "unknown.example")
+            ]
+            self.assertTrue(answers[0].startswith(b"HTTP/1.1 403 "), answers[0])
+            self.assertEqual(answers[0], answers[1])
+        self.assertEqual(server.received, [])
+
     def test_closing_cuts_open_tunnels(self):
         server = Server(self, PUBLIC)
         proxy = self.proxy()
@@ -263,7 +279,9 @@ class OpenTunnelTests(ProxyCase):
         proxy = self.proxy()
         self.tunnel(f"public.example:{server.port}")
         self.tunnel(f"private.example:{server.port}")
-        self.tunnel(f"unknown.example:{server.port}")
+        with socket.create_server((PUBLIC, 0)) as closed:
+            port = closed.getsockname()[1]
+        self.tunnel(f"public.example:{port}")
         self.ask(b"nonsense\r\n\r\n")
         self.assertEqual(
             proxy.stats, {"allowed": 1, "denied": 1, "unreachable": 1, "invalid": 1}
@@ -402,7 +420,49 @@ class PlainHttpTests(ProxyCase):
         self.assertEqual(set(proxy.stats), {"invalid"})
 
 
-class PublicAddressTests(unittest.TestCase):
+def routes4(*rows):
+    """A /proc/net/route table of (destination, gateway, mask)."""
+
+    def word(address):
+        return f"{int.from_bytes(socket.inet_aton(address), sys.byteorder):08X}"
+
+    return "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n" + "".join(
+        f"eth0\t{word(to)}\t{word(via)}\t0001\t0\t0\t0\t{word(mask)}\t0\t0\t0\n"
+        for to, via, mask in rows
+    )
+
+
+def routes6(*rows):
+    """A /proc/net/ipv6_route table of (destination, length, gateway)."""
+
+    def word(address):
+        return socket.inet_pton(socket.AF_INET6, address).hex()
+
+    return "".join(
+        f"{word(to)} {length:02x} {word('::')} 00 {word(via)} 00000100 00000001 "
+        "00000000 00000001     eth0\n"
+        for to, length, via in rows
+    )
+
+
+class RouteCase(unittest.TestCase):
+    def routes(self, four=(), six=()):
+        """Judge against these routes instead of this machine's."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        paths = {4: f"{directory.name}/route", 6: f"{directory.name}/ipv6_route"}
+        Path(paths[4]).write_text(routes4(*four))
+        Path(paths[6]).write_text(routes6(*six))
+        patcher = unittest.mock.patch.object(relay, "_ROUTES", paths)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return paths
+
+
+class PublicAddressTests(RouteCase):
+    def setUp(self):
+        self.routes()
+
     def test_only_addresses_on_the_public_internet_qualify(self):
         for address in (
             "1.1.1.1",
@@ -423,8 +483,11 @@ class PublicAddressTests(unittest.TestCase):
             "169.254.1.2",
             "172.16.0.1",
             "192.0.0.192",
+            "192.0.2.1",
             "192.88.99.1",
             "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
             "168.63.129.16",
             "224.0.0.1",
             "240.0.0.1",
@@ -436,6 +499,11 @@ class PublicAddressTests(unittest.TestCase):
             "::ffff:0:10.0.0.1",
             "64:ff9b::a00:1",
             "64:ff9b:1::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:20::1",
+            "3fff::1",
+            "100::1",
             "2002:a00:1::1",
             "2001:db8::1",
             "fc00::1",
@@ -449,11 +517,69 @@ class PublicAddressTests(unittest.TestCase):
             with self.subTest(address=address):
                 self.assertFalse(relay.public_address(address))
 
+    def test_an_older_pythons_address_tables_change_nothing(self):
+        claims = {"is_global": True, "is_private": False, "is_multicast": False}
+        with contextlib.ExitStack() as patches:
+            for kind in (ipaddress.IPv4Address, ipaddress.IPv6Address):
+                for name, value in claims.items():
+                    claim = property(lambda self, value=value: value)
+                    patches.enter_context(unittest.mock.patch.object(kind, name, claim))
+            for address in ("10.0.0.1", "192.0.0.8", "2001:20::1", "3fff::1"):
+                self.assertFalse(relay.public_address(address), address)
+            self.assertTrue(relay.public_address("1.1.1.1"))
+
     def test_this_machines_own_address_is_not_public(self):
         self.assertTrue(relay._assigned_here(ipaddress.ip_address("127.0.0.1")))
         self.assertFalse(relay._assigned_here(ipaddress.ip_address("1.1.1.1")))
         with unittest.mock.patch.object(relay, "_assigned_here", lambda ip: True):
             self.assertFalse(relay.public_address("1.1.1.1"))
+
+    def test_neighbours_and_gateways_are_not_public(self):
+        self.routes(
+            four=(
+                ("0.0.0.0", "93.184.100.1", "0.0.0.0"),
+                ("93.184.0.0", "0.0.0.0", "255.255.255.0"),
+                ("151.101.0.0", "93.184.100.2", "255.255.0.0"),
+                # A default route split in parts, as VPNs add it.
+                ("0.0.0.0", "0.0.0.0", "128.0.0.0"),
+                ("128.0.0.0", "0.0.0.0", "128.0.0.0"),
+            ),
+            six=(
+                ("::", 0, "2600:db0:2::1"),
+                ("2600:db0:1::", 64, "::"),
+                ("2000::", 3, "::"),
+                ("::", 0, "::"),
+            ),
+        )
+        for address in (
+            "93.184.0.7",
+            "93.184.100.1",
+            "93.184.100.2",
+            "::ffff:93.184.0.7",
+            "64:ff9b::5db8:7",
+            "2600:db0:1::2",
+            "2600:db0:2::1",
+        ):
+            with self.subTest(address=address):
+                self.assertFalse(relay.public_address(address))
+        for address in (
+            "1.1.1.1",
+            "93.184.1.7",
+            "151.101.1.1",  # reached through a router, so not a neighbour
+            "2606:4700::1",
+            "2600:db0:2::2",
+        ):
+            with self.subTest(address=address):
+                self.assertTrue(relay.public_address(address))
+
+    def test_without_its_routes_an_address_is_not_public(self):
+        paths = self.routes()
+        os.unlink(paths[4])
+        self.assertFalse(relay.public_address("1.1.1.1"))
+        self.assertTrue(relay.public_address("2606:4700::1"))
+        for broken in ("short line\n", "x" * 32 + " zz " + "0 " * 8 + "\n"):
+            Path(paths[6]).write_text(broken)
+            self.assertFalse(relay.public_address("2606:4700::1"), broken)
 
     def test_services_need_a_host_and_a_port_number(self):
         services = relay.Services([("::1", 8080), ("Model.Local.", 13305)])
@@ -474,6 +600,83 @@ class PublicAddressTests(unittest.TestCase):
             with self.subTest(host=host, port=port):
                 with self.assertRaises(ValueError):
                     services.enable(host, port)
+
+
+# In namespaces of its own: a veth pair on public prefixes, with gateways and a
+# default route split in parts. Prints what counts as public there.
+NEIGHBOURS = r"""
+import json, os, socket, struct, sys
+from oc_box import factory_relay, factory_sandbox
+
+def attr(kind, data):
+    size = 4 + len(data)
+    return struct.pack("HH", size, kind) + data + b"\0" * (-size % 4)
+
+def netlink(kind, body, flags=0x605):  # request, acknowledge, create
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as link:
+        link.send(struct.pack("IHHII", 16 + len(body), kind, flags, 1, 0) + body)
+        error = struct.unpack_from("i", link.recv(4096), 16)[0]
+        if error:
+            raise OSError(-error, os.strerror(-error))
+
+def route(family, to=None, length=0, via=None, scope=0):
+    body = struct.pack("BBBBBBBBI", family, length, 0, 0, 254, 3, scope, 1, 0)
+    body += attr(4, struct.pack("I", index))
+    for kind, address in ((1, to), (5, via)):
+        if address:
+            body += attr(kind, socket.inet_pton(family, address))
+    netlink(24, body)
+
+factory_sandbox._new_namespaces(os.getgid())
+factory_sandbox._loopback_up()
+empty = struct.pack("BBHiII", 0, 0, 0, 0, 0, 0)
+peer = attr(1, empty + attr(3, b"lan1\0"))
+kind = attr(18, attr(1, b"veth") + attr(2, peer))
+try:
+    netlink(16, empty + attr(3, b"lan0\0") + kind)
+except OSError:
+    sys.exit(77)
+for name in ("lan0", "lan1"):
+    number = socket.if_nametoindex(name)
+    netlink(16, struct.pack("BBHiII", 0, 0, 0, number, 1, 1), 0x5)  # up
+index = socket.if_nametoindex("lan0")
+for family, address, length in (
+    (socket.AF_INET, "93.184.0.1", 24),
+    (socket.AF_INET6, "2600:db0:1::1", 64),
+):
+    packed = socket.inet_pton(family, address)
+    body = struct.pack("BBBBI", family, length, 0x02, 0, index)
+    netlink(20, body + attr(1, packed) + attr(2, packed))
+route(socket.AF_INET, via="93.184.0.254")
+route(socket.AF_INET6, via="2600:db0:1::fe")
+route(socket.AF_INET, "0.0.0.0", 1, scope=253)
+route(socket.AF_INET6, "2000::", 3)
+print(json.dumps({a: factory_relay.public_address(a) for a in sys.argv[1:]}))
+"""
+
+
+@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
+class NeighbourTests(unittest.TestCase):
+    def test_a_neighbour_on_a_public_prefix_is_refused(self):
+        expected = {
+            "93.184.0.7": False,
+            "93.184.0.254": False,
+            "2600:db0:1::2": False,
+            "2600:db0:1::fe": False,
+            "1.1.1.1": True,
+            "93.184.216.34": True,
+            "2606:4700::1": True,
+        }
+        done = subprocess.run(
+            [sys.executable, "-B", "-c", NEIGHBOURS, *expected],
+            env={**os.environ, "PYTHONPATH": str(Path(relay.__file__).parents[1])},
+            capture_output=True,
+            timeout=60,
+        )
+        if done.returncode == 77:
+            self.skipTest("this kernel cannot make a veth pair here")
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        self.assertEqual(json.loads(done.stdout), expected)
 
 
 def query(name, kind=1, flags=0x0100, questions=1, group=1, ident=7):
@@ -576,6 +779,7 @@ class DnsReplyTests(unittest.TestCase):
             (socket.gaierror(socket.EAI_FAIL, "no"), 2),
             (OSError("down"), 2),
             (socket.gaierror(socket.EAI_NONAME, "no"), 3),
+            (socket.gaierror(socket.EAI_NODATA, "no addresses"), 3),
         ):
 
             def fail(name, error=error):

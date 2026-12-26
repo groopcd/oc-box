@@ -30,6 +30,7 @@ import select
 import socket
 import ssl
 import struct
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -1275,11 +1276,22 @@ def client_hello_sni(data):
 # ---- public destinations -------------------------------------------------------
 _GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
-# Listed as global, but not public destinations: 6to4, its old relays and the
-# address of an Azure virtual machine's host services.
+# What is not a public destination, listed here so that an older Python's tables
+# make no difference. IPv6 outside global unicast is refused anyway.
 _NOT_PUBLIC = tuple(
-    map(ipaddress.ip_network, ("2002::/16", "192.88.99.0/24", "168.63.129.16/32"))
+    map(
+        ipaddress.ip_network,
+        """0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16
+        172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16
+        198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4
+        168.63.129.16/32
+        2001::/23 2001:db8::/32 2002::/16 3fff::/20""".split(),
+    )
 )
+# This network namespace's routes. A prefix shorter than these is a default
+# route, whole or split in parts as VPNs add it, not a local network.
+_ROUTES = {4: "/proc/net/route", 6: "/proc/net/ipv6_route"}
+_LOCAL_PREFIX = {4: 8, 6: 16}
 
 
 def _assigned_here(ip):
@@ -1293,8 +1305,43 @@ def _assigned_here(ip):
     return True
 
 
+def _local_networks(version):
+    """The networks reached directly, and the gateways; raises when unreadable."""
+    found = []
+    with open(_ROUTES[version]) as table:
+        for line in table:
+            fields = line.split()
+            if version == 4:
+                if fields[0] == "Iface":
+                    continue
+                # Addresses are printed as the kernel holds them in memory.
+                destination, gateway, mask = (
+                    int(fields[at], 16).to_bytes(4, sys.byteorder) for at in (1, 2, 7)
+                )
+                length = bin(int.from_bytes(mask, "big")).count("1")
+            else:
+                destination, gateway = map(bytes.fromhex, (fields[0], fields[4]))
+                length = int(fields[1], 16)
+            if any(gateway):
+                found.append(ipaddress.ip_network(gateway))
+            elif length >= _LOCAL_PREFIX[version]:
+                found.append(ipaddress.ip_network((destination, length), strict=False))
+    return found
+
+
+def _on_local_network(ip):
+    """True for a neighbour or a gateway, and whenever the routes are unknown."""
+    try:
+        return any(ip in network for network in _local_networks(ip.version))
+    except (OSError, ValueError, IndexError):
+        return True
+
+
 def public_address(address):
-    """True only for another machine's address on the public Internet."""
+    """True only for another machine's address on the public Internet.
+
+    Neighbours and gateways do not count, whatever their addresses.
+    """
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
@@ -1307,10 +1354,9 @@ def public_address(address):
             return False
         ip = ip if inner is None else inner
     return (
-        ip.is_global
-        and not ip.is_multicast
-        and not any(ip in network for network in _NOT_PUBLIC)
+        not any(ip in network for network in _NOT_PUBLIC)
         and not _assigned_here(ip)
+        and not _on_local_network(ip)
     )
 
 
@@ -1458,8 +1504,8 @@ _REFUSALS = {
     "denied": (
         "403 Forbidden",
         (
-            "only public addresses are reachable, and local or private services "
-            "that were enabled"
+            "no public destination of that name; local and private services are "
+            "reachable only once enabled"
         ),
     ),
     "unreachable": ("502 Bad Gateway", "the destination could not be reached"),
@@ -1847,8 +1893,10 @@ class OpenProxy(_Server):
         try:
             found = self._resolve(host, port)
         except (OSError, UnicodeError):
-            return None, "unreachable"
+            found = []
         if not enabled:
+            # One answer for a private name and a missing one, so that private
+            # names cannot be told apart.
             found = [item for item in found if self._public(item[1][0])]
             if not found:
                 return None, "denied"
@@ -1935,9 +1983,9 @@ def dns_reply(query, lookup=_lookup, public=public_address):
     try:
         found = lookup(b".".join(labels).decode("ascii") + ".")
     except socket.gaierror as error:
-        if error.errno == getattr(socket, "EAI_NODATA", None):
-            return reply(0, question)
-        return reply(3 if error.errno == socket.EAI_NONAME else 2, question)
+        # A name without addresses answers like a private and a missing one.
+        missing = (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
+        return reply(3 if error.errno in missing else 2, question)
     except (OSError, UnicodeError):
         return reply(2, question)
     reachable = [ipaddress.ip_address(item) for item in found if public(item)]

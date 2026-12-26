@@ -524,9 +524,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     port, and plain HTTP with one request per connection.
     - Look a name up once per connection, dial only a judged address and judge
       `getpeername()` again. Never dial a name.
-    - Public means `public_address`: global unicast, a NAT64 address judged by
-      its inner one, and not assigned to this machine. Anything else opens only
-      for an exact enabled host and port (`Services`).
+    - Public means `public_address`: outside the special ranges it lists (never
+      Python's `is_global`, which differs by release), IPv6 in global unicast,
+      a NAT64 address judged by its inner one, not assigned to this machine, and
+      neither on an on-link prefix nor a gateway in this namespace's routes. A
+      default route, also one split into short prefixes, is not on-link.
+      Unreadable routes refuse. Anything else opens only for an exact enabled
+      host and port (`Services`).
+    - A refused name and one that does not exist answer alike, so private names
+      cannot be told apart.
     - Keep only outcomes, never hosts, URLs or headers; bound connections, head
       sizes and silence.
   - `DnsResolver` reads only the question and asks the system resolver for A and
