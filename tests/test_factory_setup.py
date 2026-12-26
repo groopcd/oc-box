@@ -301,7 +301,7 @@ class KeyTests(SetupFixture):
         )
         self.assertEqual(asked, [("/api/config", "/neutral"), ("/api/mcp", True)])
 
-    def test_a_local_server_gets_its_environment_only_when_listed(self):
+    def test_a_local_server_reaches_agents_only_when_listed(self):
         (self.directory / "run.py").write_text("# run\n")
         local = {
             "type": "local",
@@ -314,12 +314,14 @@ class KeyTests(SetupFixture):
             "plain": {"type": "local", "command": ["true"], "environment": {}},
         }
         setup = self.servers(servers, keyed=["listed", "other"])
-        self.assertEqual(setup.servers, ["listed", "plain"])
+        self.assertEqual(setup.servers, ["listed"])
+        reason = "local servers are used only when you list them; allow it with: "
         self.assertEqual(
             setup.left_out,
             [
-                "MCP server not listed: it has keys; allow it with: "
-                "oc-box factory tool-keys --allow 'not listed'"
+                f"MCP server not listed: {reason}"
+                "oc-box factory tool-keys --allow 'not listed'",
+                f"MCP server plain: {reason}oc-box factory tool-keys --allow plain",
             ],
         )
         listed = setup.for_agent("/box")["mcp"]["servers"]

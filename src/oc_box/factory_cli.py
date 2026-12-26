@@ -125,10 +125,10 @@ def _orchestrator_commands(command, run_command):
     )
     keys = command(
         "tool-keys",
-        "List or change the MCP servers whose keys agents get. A local server with an environment block is left out unless listed here. Agents can read those keys and could send them to any public server.",
+        "List or change the local MCP servers agents get. A local server is left out unless listed here. Agents can read any keys in its settings and command line, and could send them to any public server.",
     )
     keys.add_argument(
-        "--allow", action="append", default=[], metavar="SERVER", help="give its keys"
+        "--allow", action="append", default=[], metavar="SERVER", help="give it"
     )
     keys.add_argument(
         "--remove", action="append", default=[], metavar="SERVER", help="stop giving"
@@ -426,11 +426,11 @@ def _orchestrate(box, client, path, data, args):
             path, allow=args.allow, remove=args.remove
         )
         if not names:
-            print("Agents get no MCP server's keys.")
+            print("Agents get no local MCP server.")
         else:
-            print("Agents get the keys of: " + ", ".join(names))
+            print("Agents get these local MCP servers: " + ", ".join(names))
         if args.allow:
-            print("Agents can read these keys and could send them to a public server.")
+            print("Agents can read their keys and could send them to a public server.")
         if args.allow or args.remove:
             print("This applies to runs started from now on.")
         return

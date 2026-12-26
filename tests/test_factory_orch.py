@@ -2536,10 +2536,10 @@ class ReopenTests(StoredResultsCase):
 
     def test_only_listed_servers_give_agents_their_keys(self):
         self.assertIn(
-            "no MCP server's keys", self.cli("tool-keys", allow=[], remove=[])
+            "no local MCP server", self.cli("tool-keys", allow=[], remove=[])
         )
         shown = self.cli("tool-keys", allow=["search", "files"], remove=[])
-        self.assertIn("Agents get the keys of: files, search", shown)
+        self.assertIn("Agents get these local MCP servers: files, search", shown)
         self.assertIn("could send them", shown)
         self.cli("tool-keys", allow=[], remove=["files"])
         saved = self.registration.parent / "factory" / protocol.TOOL_SERVERS_FILE

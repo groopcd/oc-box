@@ -821,9 +821,7 @@ A remote server is used through a relay. Its address and headers, which can hold
 @item
 A remote server with a stored sign-in (OAuth) or an @code{identity} is left out.
 @item
-A local server without an @code{environment} block is used as configured.
-@item
-A local server with an @code{environment} block is left out unless you allow it with @code{tool-keys}.
+A local server is left out unless you allow it with @code{tool-keys}: its environment and its command line can hold keys.
 @end itemize
 
 An agent's timeline names each server it lacks and why.
@@ -836,16 +834,16 @@ The address must be HTTPS, or HTTP to the workspace or host (@code{127.0.0.1}, @
 @item
 The agent chooses neither the address nor your headers. Of its own request headers only those of the MCP protocol are passed on.
 @item
-A key that the server sends back is replaced with @code{[key removed by oc-box]}, and error pages are not passed on at all. Counted as keys, when 8 characters or longer: each header value (not @code{Accept}, @code{Content-Type} or @code{User-Agent}), what a @code{Basic} header encodes, the user name and password, every query value and each part of the path that does not read as words. So an ordinary value there, such as a project name, or a tool name in @code{?tools=}, is removed from results too. A server whose tools return a key in another form, such as encoded or in pieces, can still disclose it.
+A key that the server sends back is replaced with @code{[key removed by oc-box]}, and error pages are not passed on at all. Counted as keys, when 8 characters or longer: each header value (not @code{Accept}, @code{Content-Type} or @code{User-Agent}), what a @code{Basic} header encodes, the user name and password, every query value except the tool lists @code{tools} and @code{toolsets}, and each part of the path that does not read as words. So an ordinary value there, such as a project name, is removed from results too. A server whose tools return a key in another form, such as encoded or in pieces, can still disclose it.
 @item
 A request is limited to 4 MiB, a reply or one event of a stream to 8 MiB and 400,000 JSON commas and brackets, ten minutes of silence and one hour in all. Four large requests and four large replies are handled at once for each agent.
 @item
 The relay does not apply your permission rules. A shell command in the sandbox can call it directly, and so use everything the server allows your key to do.
 @end itemize
 
-A local server's command line is copied as it is, so a key written there is inside the sandbox. So is anything in the configuration's @code{agents}, @code{plugins}, @code{skills} and @code{tools} folders.
+An allowed local server's command line and environment are copied as they are, so a key written there is inside the sandbox. So is anything in the configuration's @code{agents}, @code{plugins}, @code{skills} and @code{tools} folders.
 
-For local servers, @code{oc-box factory tool-keys [--allow SERVER] [--remove SERVER]} lists, or changes, the servers whose keys agents get. Both options can be repeated; @code{SERVER} is the name in your configuration, and at most 32 are kept.
+@code{oc-box factory tool-keys [--allow SERVER] [--remove SERVER]} lists, or changes, the local servers agents get. Both options can be repeated; @code{SERVER} is the name in your configuration, and at most 32 are kept.
 
 @example
 oc-box factory tool-keys
@@ -1024,7 +1022,7 @@ Factory protects your project from its own agents, not from the rest of the work
 @item
 The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox.
 @item
-The environment of a server you allowed with @code{tool-keys} is inside the sandbox, where agents can read it and send it away.
+The environment and command line of a local server you allowed with @code{tool-keys} are inside the sandbox, where agents can read them and send them away.
 @item
 Applied changes are ordinary code in your project. Read the diff and the flagged files; checks and reviewers can miss problems or be misled.
 @end itemize

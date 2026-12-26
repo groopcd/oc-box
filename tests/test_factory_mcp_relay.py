@@ -739,8 +739,8 @@ class EngineTests(RelayFixture):
         self.assertEqual(
             opened["left_out"],
             [
-                "MCP server local: it has keys; allow it with: "
-                "oc-box factory tool-keys --allow local"
+                "MCP server local: local servers are used only when you list them; "
+                "allow it with: oc-box factory tool-keys --allow local"
             ],
         )
         tokens, paths = [], []

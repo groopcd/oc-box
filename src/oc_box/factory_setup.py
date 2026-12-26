@@ -310,10 +310,11 @@ class _Builder:
         command = server.get("command")
         if not (isinstance(command, list) and command):
             return "it has no command"
-        # Before its files are copied: the user names which may have their keys.
-        if server.get("environment") and name not in self.keyed:
+        # Before its files are copied. Its environment and command line can hold
+        # keys, so the user names every local server agents get.
+        if name not in self.keyed:
             return (
-                "it has keys; allow it with: "
+                "local servers are used only when you list them; allow it with: "
                 f"oc-box factory tool-keys --allow {shlex.quote(name)}"
             )
         kept = {key: server[key] for key in _LOCAL if key in server}

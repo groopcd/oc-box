@@ -2247,9 +2247,8 @@ depends on what it is:
 * A remote server is used through a relay. Its address and headers, which can
   hold keys anywhere, stay outside the sandbox.
 * A remote server with a stored sign-in (OAuth) or an `identity` is left out.
-* A local server without an `environment` block is used as configured.
-* A local server with an `environment` block is left out unless you allow it
-  with `tool-keys`.
+* A local server is left out unless you allow it with `tool-keys`: its
+  environment and its command line can hold keys.
 
 An agent's timeline names each server it lacks and why.
 
@@ -2267,23 +2266,23 @@ to the address you configured:
   and error pages are not passed on at all. Counted as keys, when 8 characters
   or longer: each header value (not `Accept`, `Content-Type` or `User-Agent`),
   what a `Basic` header encodes, the user name and password, every query value
-  and each part of the path that does not read as words. So an ordinary value
-  there, such as a project name, or a tool name in `?tools=`, is removed from
-  results too. A server whose tools return a key in another form, such as
-  encoded or in pieces, can still disclose it.
+  except the tool lists `tools` and `toolsets`, and each part of the path that
+  does not read as words. So an ordinary value there, such as a project name, is
+  removed from results too. A server whose tools return a key in another form,
+  such as encoded or in pieces, can still disclose it.
 * A request is limited to 4 MiB, a reply or one event of a stream to 8 MiB and
   400,000 JSON commas and brackets, ten minutes of silence and one hour in all.
   Four large requests and four large replies are handled at once for each agent.
 * The relay does not apply your permission rules. A shell command in the sandbox
   can call it directly, and so use everything the server allows your key to do.
 
-A local server's command line is copied as it is, so a key written there is
-inside the sandbox. So is anything in the configuration's `agents`, `plugins`,
-`skills` and `tools` folders.
+An allowed local server's command line and environment are copied as they are,
+so a key written there is inside the sandbox. So is anything in the
+configuration's `agents`, `plugins`, `skills` and `tools` folders.
 
-For local servers, `oc-box factory tool-keys [--allow SERVER] [--remove SERVER]`
-lists, or changes, the servers whose keys agents get. Both options can be
-repeated; `SERVER` is the name in your configuration, and at most 32 are kept.
+`oc-box factory tool-keys [--allow SERVER] [--remove SERVER]` lists, or changes,
+the local servers agents get. Both options can be repeated; `SERVER` is the name
+in your configuration, and at most 32 are kept.
 
 ```sh
 oc-box factory tool-keys
@@ -2620,8 +2619,9 @@ Not protected:
   the same keys, edit your OpenCode configuration and change Factory's files.
 * The planner and builders load the project's OpenCode configuration, including
   plugins and MCP servers, inside their sandbox.
-* The environment of a server you allowed with `tool-keys` is inside the sandbox,
-  where agents can read it and send it away.
+* The environment and command line of a local server you allowed with
+  `tool-keys` are inside the sandbox, where agents can read them and send them
+  away.
 * Applied changes are ordinary code in your project. Read the diff and the
   flagged files; checks and reviewers can miss problems or be misled.
 

@@ -767,9 +767,7 @@ A remote server is used through a relay. Its address and headers, which can hold
 .IP "\(bu" 2
 A remote server with a stored sign\-in (OAuth) or an \fBidentity\fR is left out.
 .IP "\(bu" 2
-A local server without an \fBenvironment\fR block is used as configured.
-.IP "\(bu" 2
-A local server with an \fBenvironment\fR block is left out unless you allow it with \fBtool\-keys\fR\&.
+A local server is left out unless you allow it with \fBtool\-keys\fR: its environment and its command line can hold keys.
 .PP
 An agent's timeline names each server it lacks and why.
 .PP
@@ -779,15 +777,15 @@ The address must be HTTPS, or HTTP to the workspace or host (\fB127.0.0.1\fR, \f
 .IP "\(bu" 2
 The agent chooses neither the address nor your headers. Of its own request headers only those of the MCP protocol are passed on.
 .IP "\(bu" 2
-A key that the server sends back is replaced with \fB[key removed by oc\-box]\fR, and error pages are not passed on at all. Counted as keys, when 8 characters or longer: each header value (not \fBAccept\fR, \fBContent\-Type\fR or \fBUser\-Agent\fR), what a \fBBasic\fR header encodes, the user name and password, every query value and each part of the path that does not read as words. So an ordinary value there, such as a project name, or a tool name in \fB?tools=\fR, is removed from results too. A server whose tools return a key in another form, such as encoded or in pieces, can still disclose it.
+A key that the server sends back is replaced with \fB[key removed by oc\-box]\fR, and error pages are not passed on at all. Counted as keys, when 8 characters or longer: each header value (not \fBAccept\fR, \fBContent\-Type\fR or \fBUser\-Agent\fR), what a \fBBasic\fR header encodes, the user name and password, every query value except the tool lists \fBtools\fR and \fBtoolsets\fR, and each part of the path that does not read as words. So an ordinary value there, such as a project name, is removed from results too. A server whose tools return a key in another form, such as encoded or in pieces, can still disclose it.
 .IP "\(bu" 2
 A request is limited to 4 MiB, a reply or one event of a stream to 8 MiB and 400,000 JSON commas and brackets, ten minutes of silence and one hour in all. Four large requests and four large replies are handled at once for each agent.
 .IP "\(bu" 2
 The relay does not apply your permission rules. A shell command in the sandbox can call it directly, and so use everything the server allows your key to do.
 .PP
-A local server's command line is copied as it is, so a key written there is inside the sandbox. So is anything in the configuration's \fBagents\fR, \fBplugins\fR, \fBskills\fR and \fBtools\fR folders.
+An allowed local server's command line and environment are copied as they are, so a key written there is inside the sandbox. So is anything in the configuration's \fBagents\fR, \fBplugins\fR, \fBskills\fR and \fBtools\fR folders.
 .PP
-For local servers, \fBoc\-box factory tool\-keys [\-\-allow SERVER] [\-\-remove SERVER]\fR lists, or changes, the servers whose keys agents get. Both options can be repeated; \fBSERVER\fR is the name in your configuration, and at most 32 are kept.
+\fBoc\-box factory tool\-keys [\-\-allow SERVER] [\-\-remove SERVER]\fR lists, or changes, the local servers agents get. Both options can be repeated; \fBSERVER\fR is the name in your configuration, and at most 32 are kept.
 .PP
 .nf
 .fam C
@@ -945,7 +943,7 @@ Factory protects your project from its own agents, not from the rest of the work
 .IP "\(bu" 2
 The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox.
 .IP "\(bu" 2
-The environment of a server you allowed with \fBtool\-keys\fR is inside the sandbox, where agents can read it and send it away.
+The environment and command line of a local server you allowed with \fBtool\-keys\fR are inside the sandbox, where agents can read them and send them away.
 .IP "\(bu" 2
 Applied changes are ordinary code in your project. Read the diff and the flagged files; checks and reviewers can miss problems or be misled.
 .SS factory — removed workflows

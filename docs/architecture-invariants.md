@@ -559,9 +559,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A stored sign-in or an `identity` leaves a server out. Find sign-ins from the
     connection types of `/api/integration`, never `/api/credential`, after the
     cold folder lists its servers.
-  - A local server with an `environment` block reaches agents only when its name
-    is in the `keyed` list the coordinator sends from the user's private
-    `tool-keys.json`. Those values are readable in the box.
+  - A local server reaches agents only when its name is in the `keyed` list the
+    coordinator sends from the user's private `tool-keys.json`. Its environment
+    and command line are readable in the box.
   - Copy nothing else that can hold a key: of web search only the provider,
     formatter and LSP settings only when boolean, no agent `request`, no plugin
     option named like a secret or holding a URL with a user name or query, and
