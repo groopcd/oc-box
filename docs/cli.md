@@ -1259,6 +1259,11 @@ one-use Studio link without launching a host browser, and `--port N` selects the
 loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
 terminal) to disconnect Studio cleanly.
 
+The one-use link waits about 30 seconds for a browser to connect, or 5 minutes
+with `--ssl`, `--ssh` or `--ssh-host`. If none finishes connecting, `oc-box web`
+says so on the same terminal and ends with exit status 0; run it again for a new
+link.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on `127.0.0.1` (`manager` and
