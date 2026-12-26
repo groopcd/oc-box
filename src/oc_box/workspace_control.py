@@ -470,28 +470,6 @@ def observe(path):
             return None
 
 
-def capture_reviewed(path, observed):
-    """Admit an accepted optional transition only under the reviewed token.
-
-    An absent baseline may initialize control only after the user accepted.
-    Stop-intent publication shares the gate, so initial creation by a racing
-    explicit stop is not silently adopted as approval.
-    """
-    if observed is not None and (
-        type(observed) is not str or _TOKEN.fullmatch(observed) is None
-    ):
-        raise ControlError("invalid-baseline")
-    with retirement_gate(path), _errors():
-        if observe(path) != observed:
-            raise ControlError("stop-requested")
-        if observed is not None:
-            return observed
-        with _control(path, create=True) as (directory, created):
-            if not created:
-                raise ControlError("stop-requested")
-            return _initialize(directory)
-
-
 def request_stop(path):
     """Publish and return a fresh opaque token without acquiring admission."""
     with (

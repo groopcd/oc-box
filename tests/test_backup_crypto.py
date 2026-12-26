@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+import errno
 import io
 from itertools import count
 import json
@@ -80,6 +81,78 @@ class AgeEnvelopeTests(unittest.TestCase):
                 crypto.decrypt_bytes(staging / "project.age", key),
                 b"synthetic-private-backup-data",
             )
+
+    def test_components_unpack_on_disk_unless_the_user_chose_a_directory(self):
+        output, _ = self.envelope()
+        large = self.root / "large"
+        chosen = self.root / "chosen"
+        large.mkdir()
+        chosen.mkdir()
+        plain = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("TMPDIR", "TEMP", "TMP")
+        }
+        for environment, expected in (
+            (plain, large),
+            ({**plain, "TMPDIR": str(chosen)}, chosen),
+        ):
+            with (
+                self.subTest(expected=expected.name),
+                patch.dict(os.environ, environment, clear=True),
+                patch.object(crypto, "_LARGE_TEMPORARY", str(large)),
+                patch.object(tempfile, "tempdir", None),
+            ):
+                with crypto.opened(output, [self.identity]) as (_, staging, _):
+                    self.assertEqual(staging.parent, expected)
+                    self.assertEqual(staging.stat().st_mode & 0o777, 0o700)
+                self.assertFalse(staging.exists())
+
+        with (
+            patch.dict(os.environ, plain, clear=True),
+            patch.object(crypto, "_LARGE_TEMPORARY", str(self.root / "missing")),
+        ):
+            self.assertIsNone(crypto.scratch_directory())
+
+    def test_a_full_scratch_directory_is_named_and_left_empty(self):
+        output, _ = self.envelope()
+        large = self.root / "large"
+        large.mkdir()
+        plain = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("TMPDIR", "TEMP", "TMP")
+        }
+        with (
+            patch.dict(os.environ, plain, clear=True),
+            patch.object(crypto, "_LARGE_TEMPORARY", str(large)),
+        ):
+            for code in (errno.ENOSPC, errno.EDQUOT):
+                with (
+                    self.subTest(code=errno.errorcode[code]),
+                    patch.object(
+                        crypto.shutil,
+                        "copyfileobj",
+                        side_effect=OSError(code, "private detail"),
+                    ),
+                    self.assertRaises(crypto.BackupError) as caught,
+                ):
+                    with crypto.opened(output, [self.identity]):
+                        self.fail("opened without room to unpack")
+                message = str(caught.exception)
+                self.assertIn(str(large), message)
+                self.assertIn("TMPDIR", message)
+                self.assertNotIn("private detail", message)
+                self.assertEqual(list(large.iterdir()), [])
+
+            with (
+                patch.object(
+                    crypto.shutil, "copyfileobj", side_effect=OSError(errno.EIO, "io")
+                ),
+                self.assertRaises(OSError),
+            ):
+                with crypto.opened(output, [self.identity]):
+                    self.fail("opened after a read error")
 
     def test_ciphertext_tamper_or_component_swap_is_rejected(self):
         output, staging = self.envelope()

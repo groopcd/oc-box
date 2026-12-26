@@ -776,7 +776,6 @@ export function createManagerReadPanels(mount, {
     if (destroyed || (active !== null && active.kind === kind)) return;
     if (active?.kind === "sessions") sessionFavorites?.hide();
     active?.cancelTree?.();
-    active?.cancelBackup?.();
     stopFollow(active);
     active = kind === null ? null : build(kind);
     if (active === null) mount.replaceChildren();
@@ -786,7 +785,6 @@ export function createManagerReadPanels(mount, {
 
   const cancelTree = () => {
     active?.cancelTree?.();
-    active?.cancelBackup?.();
   };
 
   function destroy() {
