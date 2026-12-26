@@ -1632,9 +1632,12 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 )
             except box.BoxError as exc:
                 # This refusal comes before anything on the host changes, so it
-                # need not stop the other sessions. A purge needs every one.
+                # need not stop the other sessions. A purge needs every one, and
+                # unverified cleanup must stop the whole sync.
                 if (
                     not getattr(exc, "history_host_children", False)
+                    or getattr(exc, "history_destination_cleanup_failed", False)
+                    or history_recovery.local_cleanup_unverified(exc)
                     or audited
                     or guarded_purge is not None
                 ):
