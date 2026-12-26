@@ -1,47 +1,77 @@
 #!/usr/bin/env bash
-# Measure the host-open mount check inside WSL 2 with a running workspace, with
-# the default PATH and with the Windows drive entries removed.
+# Time everyday oc-box commands inside WSL 2 for several versions of the source.
+# The workspaces come from host-open-test/setup.sh.
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 export PATH=$HOME/.local/bin:$PATH
 here=$HOME/src/oc-box/.github/host-open-diagnose
 linux_path=$(tr : '\n' <<<"$PATH" | grep -v '^/mnt/' | paste -sd:)
 echo "PATH entries: $(tr : '\n' <<<"$PATH" | wc -l), on Windows drives: $(tr : '\n' <<<"$PATH" | grep -c '^/mnt/')"
-git -C "$HOME/src/oc-box" worktree add -q --detach /tmp/previous v2.1.429.dev0
 
-measure() {
-  echo "=================== PATH: $1"
-  export PATH=$2
-  bash -c 'TIMEFORMAT="podman ps took %Rs"; for _ in 1 2 3; do time podman ps >/dev/null; done' 2>&1
-  cd "$HOME/demo"
+versions=()
+while read -r label ref; do
+  [ -n "$label" ] || continue
+  git -C "$HOME/src/oc-box" worktree add -q --detach "/tmp/src-$label" "$ref"
+  python3 -m venv "$HOME/venv-$label"
+  "$HOME/venv-$label/bin/pip" install -q "/tmp/src-$label"
+  versions+=("$label")
+done <"$here/versions.txt"
+
+timed() {
+  local start end
+  start=$(date +%s.%N)
+  "$@" >/dev/null 2>&1
+  local status=$?
+  end=$(date +%s.%N)
+  awk -v a="$start" -v b="$end" -v s="$status" 'BEGIN { printf "%.2fs%s", b - a, s ? " (exit " s ")" : "" }'
+}
+
+web_until_link() {
   rm -f "$HOME/web.log"
-  (sleep 600 | script -qfc "oc-box web --project $HOME/demo --no-open --no-vault" "$HOME/web.log" >/dev/null 2>&1) &
+  cd "$HOME/demo" || return
+  local start
+  start=$(date +%s.%N)
+  (sleep 600 | script -qfc "$1 web --project $HOME/demo --no-open --no-vault" "$HOME/web.log" >/dev/null 2>&1) &
   SECONDS=0
   while ((SECONDS < 300)); do
-    grep -qE 'manager\.|^oc-box: ' "$HOME/web.log" 2>/dev/null && break
-    sleep 2
+    grep -qE 'manager\.|^oc-box: Workspace container' "$HOME/web.log" 2>/dev/null && break
+    sleep 1
   done
-  echo "standalone web after ${SECONDS}s, link printed: $(grep -c 'manager\.' "$HOME/web.log")"
-  sed -E 's/#[A-Za-z0-9_-]{20,}/#<removed>/g; s/\x1b\[[0-9;?]*[a-zA-Z]//g' "$HOME/web.log" |
-    tr -d '\r' | grep '^oc-box' | tail -6 | cut -c1-200
-  if ! grep -q 'manager\.' "$HOME/web.log"; then
-    oc-box logs --project "$HOME/demo" --tail 2>&1 | tail -8 | cut -c1-200
-    name=$(podman ps -a --filter "volume=$HOME/demo" --format '{{.Names}}' | head -1)
-    [ -n "$name" ] || name=$(podman ps -a --sort created --format '{{.Names}}' | tail -1)
-    for name in $(podman ps -a --format '{{.Names}}'); do
-      podman inspect "$name" --format '{{range .Mounts}}{{.Destination}} {{end}}' | grep -q '/demo ' && podman start "$name" >/dev/null
-    done
-    echo "started the demo container directly for the measurement"
-  fi
-  for source in "$HOME/src/oc-box" /tmp/previous; do
-    echo "--- $(git -C "$source" describe --tags --always)"
-    PYTHONPATH=$source/src timeout 600 "$HOME/oc/bin/python3" -B "$here/diagnose.py" "$HOME/demo" 2>&1
-  done
+  awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1fs", b - a }'
+  grep -q 'manager\.' "$HOME/web.log" || printf ' (no link)'
   pkill -f '[o]c-box web'
-  sleep 10
+  sleep 8
   podman stop --all >/dev/null 2>&1
 }
 
-measure "default, as WSL provides it" "$PATH"
-measure "Windows drive entries removed" "$linux_path"
+for mode in default windows-free; do
+  if [ $mode = default ]; then use=$PATH; else use=$linux_path; fi
+  echo "=================== PATH: $mode"
+  printf '  podman ps: %s\n' "$(PATH=$use timed podman ps)"
+  for label in "${versions[@]}"; do
+    box=$HOME/venv-$label/bin/oc-box
+    printf '  [%s] --version %s | list %s | %s\n' "$label" \
+      "$(PATH=$use timed "$box" --version)" \
+      "$(PATH=$use timed "$box" list)" \
+      "status $(PATH=$use timed "$box" status --project "$HOME/demo")"
+    printf '  [%s] standalone web until link: %s\n' "$label" "$(PATH=$use web_until_link "$box")"
+  done
+done
+
+echo "=================== the PATH safety check alone"
+for label in "${versions[@]}"; do
+  "$HOME/venv-$label/bin/python3" - "$label" <<'PY'
+import sys
+import time
+
+try:
+    from oc_box import host_environment
+except ImportError:
+    print(f"  [{sys.argv[1]}] not present in this version")
+else:
+    start = time.monotonic()
+    dropped = host_environment.sanitize()
+    print(f"  [{sys.argv[1]}] {time.monotonic() - start:.2f}s, folders dropped: {len(dropped)}")
+PY
+done
 exit 0

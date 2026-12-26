@@ -1,8 +1,7 @@
 name: WSL2 host-open test (test branch only)
 
 on:
-  push:
-    branches: [test/host-open-desktop-wsl2]
+  workflow_dispatch:
 
 permissions:
   contents: read
