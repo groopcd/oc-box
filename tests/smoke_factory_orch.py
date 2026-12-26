@@ -1214,7 +1214,15 @@ def drive_package(box, config, project, *, open_network):
         "1",
         *(["--supervisor-installs"] if open_network else []),
     )
-    run = wait_for(box, run_id, settled, 420)
+
+    def refusing_websites(run):
+        # The workspace's formatter may fetch its program for a new Python file.
+        for request in run["requests"]:
+            if request["kind"] == "network":
+                cli(box, "answer", run_id, request["id"], "deny")
+        return settled(run)
+
+    run = wait_for(box, run_id, refusing_websites, 420)
     _, printed = cli(box, "show", run_id)
     check(f"{label}: the run is ready", run["state"] == "ready", printed)
     supervised = [
