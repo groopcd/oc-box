@@ -480,8 +480,8 @@ def run(args, work, upstream, model):
             sorted(opened["left_out"])
             == [
                 "MCP server signin: it uses a sign-in that agents cannot use",
-                "MCP server unlisted: it has keys; allow it with: "
-                "oc-box factory tool-keys --allow unlisted",
+                "MCP server unlisted: local servers are used only when you list them; "
+                "allow it with: oc-box factory tool-keys --allow unlisted",
                 "an instruction address: it can hold a key",
                 "custom lsp settings: they can hold keys",
                 "plugin quiet.js: options that can hold keys",
