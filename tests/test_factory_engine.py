@@ -442,6 +442,42 @@ class FailureNoteTests(unittest.TestCase):
         self.assertNotIn("diagnostics", second)
 
 
+class BaseTests(unittest.TestCase):
+    def test_a_commit_is_told_with_its_symbolic_links(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(os.path.realpath(folder))
+
+            def git(*args):
+                env = {"PATH": "/usr/bin:/bin", "HOME": folder}
+                run = subprocess.run(
+                    ["git", "-C", folder, "-c", "user.name=U", "-c", "user.email=u@x"]
+                    + list(args),
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return run.stdout.strip()
+
+            git("init", "-q")
+            (project / "conf").mkdir()
+            (project / "conf/oc.json").write_text("{}")
+            (project / "opencode.json").symlink_to("conf/oc.json")
+            (project / "conf/back").symlink_to("../conf")
+            git("add", "-A")
+            git("commit", "-qm", "first")
+            # Only the commit counts, not what the checkout holds now.
+            (project / "later").symlink_to("conf")
+            engine = factory_engine.Engine(io.BytesIO())
+            engine.project = str(project)
+            told = engine.op_base({"base": git("rev-parse", "HEAD")})
+        self.assertEqual(told["files"], ["conf", "opencode.json"])
+        self.assertEqual(
+            sorted(told["links"]),
+            [["conf/back", "../conf"], ["opencode.json", "conf/oc.json"]],
+        )
+
+
 class Server:
     """One agent's OpenCode server, as far as the engine's watcher asks it."""
 

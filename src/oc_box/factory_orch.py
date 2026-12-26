@@ -230,12 +230,13 @@ Other tasks:
 {others}"""
 
 
-def session_rules(kind, general=None):
+def session_rules(kind, general=None, linked=()):
     """OpenCode session permission rules; the last match wins.
 
     Builders follow the rules of the workspace's ``general`` subagent, so their
     own subagents inherit them. With ``ask``, a shell command and an edit of
-    configuration are confirmed even where those rules allow them. The planner,
+    configuration are confirmed even where those rules allow them; ``linked`` is
+    the further configuration of ``linked_configuration``. The planner,
     also as the run's supervisor, only reads and uses the web as far as those
     rules allow: everything else is denied, so no edit and no MCP or plugin tool
     is allowed whatever they say. Without the rules, stricter ones apply.
@@ -273,7 +274,7 @@ def session_rules(kind, general=None):
                 if wildcard("shell", item["action"]):
                     confirmed.append({**item, "action": "shell", "effect": "ask"})
                 if wildcard("edit", item["action"]):
-                    confirmed += _confirm_edits(item["resource"])
+                    confirmed += _confirm_edits(item["resource"], linked)
             rules = confirmed + [rule(action, "deny") for action in _ELSEWHERE]
         rules += [rule("factory_note", "allow"), rule("factory_request", "allow")]
         # Nobody answers free questions, and only the run's model is relayed.
@@ -286,22 +287,88 @@ def session_rules(kind, general=None):
         allowed = ("read", "glob", "grep", "edit", "external_directory")
         allowed += ("factory_note", "factory_request")
         rules = [rule("*", "ask")] + [rule(action, "allow") for action in allowed]
-        rules += _confirm_edits("*")
+        rules += _confirm_edits("*", linked)
     else:
         rules = [rule("*", "allow")]
     return rules + [rule(action, "deny") for action in _DENIED]
 
 
-def _confirm_edits(resource):
+def _confirm_edits(resource, linked):
     """Rules that ask for the configuration an edit rule for ``resource`` allows.
     A rule for only part of the paths is confirmed as a whole, so that no refusal
     before it is undone."""
-    patterns = _CONFIGURATION if resource == "*" else (resource,)
+    patterns = (*_CONFIGURATION, *linked) if resource == "*" else (resource,)
     return [{"action": "edit", "resource": p, "effect": "ask"} for p in patterns]
 
 
-def _is_configuration(action, resource):
-    return action == "edit" and any(wildcard(resource, p) for p in _CONFIGURATION)
+def _is_configuration(action, resource, linked=()):
+    patterns = (*_CONFIGURATION, *linked)
+    return action == "edit" and any(wildcard(resource, p) for p in patterns)
+
+
+def linked_configuration(links):
+    """Further patterns of configuration that the checkout's committed symbolic
+    links make: what linked configuration points at, and links that lead to
+    configuration, as an edit is named by the path the agent used. ``links`` is
+    the engine's list of [path, target]; when it is not one, every edit is."""
+    if not (
+        isinstance(links, list)
+        and all(
+            isinstance(link, list)
+            and len(link) == 2
+            and all(isinstance(part, str) for part in link)
+            for link in links
+        )
+    ):
+        return ("*",)
+    targets = dict(links)
+
+    def followed(path):
+        """``path`` with every link in it followed, or None outside the checkout."""
+        done, parts, hops = [], path.split("/"), 0
+        while parts:
+            part, current = parts.pop(0), ""
+            if part == "..":
+                if not done:
+                    return None
+                done.pop()
+            elif part not in ("", "."):
+                current = "/".join([*done, part])
+                if current not in targets:
+                    done.append(part)
+                    continue
+                hops += 1
+                if hops > 40 or targets[current].startswith("/"):
+                    return None
+                parts[:0] = targets[current].split("/")
+        return "/".join(done)
+
+    def configures(path):
+        return any(_is_configuration("edit", p) for p in (path, path + "/"))
+
+    pending = [p for p in targets if configures(p)]
+    found = []
+    while pending:
+        target = followed(pending.pop())
+        if target is None or target in found:
+            continue
+        found.append(target)
+        # Links in a folder of configuration are configuration as well.
+        pending += [p for p in targets if p.startswith(target + "/" if target else "")]
+    if "" in found:
+        return ("*",)
+    for path in targets:
+        target = followed(path)
+        if target is None:
+            continue
+        if configures(target) or any(f"{target}/".startswith(f"{t}/") for t in found):
+            found.append(path)
+        else:  # it may be a folder above linked configuration
+            below = f"{target}/" if target else ""
+            found += [
+                f"{path}/{t[len(below) :]}" for t in found if t.startswith(below)
+            ]
+    return tuple(p for t in dict.fromkeys(found) for p in (t, t + "/*"))
 
 
 def wildcard(value, pattern):
@@ -581,6 +648,7 @@ class Run:
         self.agent_notes = 0
         self.general = None  # the workspace's subagent rules, never saved
         self.keyed = []  # MCP servers whose keys its agents get
+        self.linked = ()  # see ``linked_configuration``
         self.details = {}
         self.revision = 0
         self.cancelled = self.approved = self.link_lost = False
@@ -1250,8 +1318,11 @@ class Orchestrator:
             run.base = base
         if opened.get("dirty"):
             self._warn(run, "uncommitted")
-        files = link.call("base", {"base": run.base}, 120).get("files")
+        reply = link.call("base", {"base": run.base}, 120)
+        files = reply.get("files")
         files = files if isinstance(files, list) else []
+        with self.lock:
+            run.linked = linked_configuration(reply.get("links"))
         prepare = prepare_commands(files)
         reply = self._turn(
             run,
@@ -1422,7 +1493,7 @@ class Orchestrator:
                 run,
                 agent,
                 access="build",
-                rules=session_rules(run.permissions, run.general),
+                rules=session_rules(run.permissions, run.general, run.linked),
                 prepare=self._prepare(run),
                 network=True,
                 notes=True,
@@ -1506,7 +1577,9 @@ class Orchestrator:
         try:
             if access == "build":
                 options = {
-                    "rules": session_rules(run.permissions, run.general),
+                    "rules": session_rules(
+                        run.permissions, run.general, run.linked
+                    ),
                     "network": True,
                     "hosts": sorted(run.hosts),
                     "project_config": True,
@@ -1646,7 +1719,9 @@ class Orchestrator:
             and all(
                 any(
                     # A configuration file only by a grant that names it.
-                    r == p if _is_configuration(action, r) else wildcard(r, p)
+                    r == p
+                    if _is_configuration(action, r, run.linked)
+                    else wildcard(r, p)
                     for p in patterns
                 )
                 for r in resources
@@ -1675,7 +1750,7 @@ class Orchestrator:
             resources = [str(r) for r in item.get("resources") or []]
             action = str(item.get("action", ""))
             # OpenCode offers "*" for edits; configuration is allowed file by file.
-            named = any(_is_configuration(action, r) for r in resources)
+            named = any(_is_configuration(action, r, run.linked) for r in resources)
             fields = {
                 "engine_id": engine_id,
                 "action": action,

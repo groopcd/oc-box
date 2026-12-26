@@ -72,6 +72,7 @@ _LOAD_SECONDS, _SETTLE_SECONDS, _SETTLE_POLL = 90, 10, 0.3
 _PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
 _WRITERS = ("stage-apply", "stage-recover")  # they change the user's checkout
 _CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
+_LINKS, _LINK_CHARS = 200, 1000  # of one commit, what the coordinator is told
 # An engine program folder, how a process shows which one it runs (a path in it,
 # or the digest in the loader's own code), and what such a folder holds.
 _PROGRAM = re.compile(r"engine-([0-9a-f]{32})")
@@ -1061,11 +1062,29 @@ class Engine:
         return {"rules": []}
 
     def op_base(self, args):
-        """The top-level names of one commit, for the preparation rules."""
+        """The top-level names of one commit, for the preparation rules, and its
+        symbolic links, through which configuration can be edited. ``links`` is
+        None when there are too many to tell."""
         names = factory_agent._original_git(
             self.project, "ls-tree", "--name-only", "-z", args["base"], "--"
         ).split("\0")
-        return {"files": [n for n in names if _CHECKOUT_FILES.fullmatch(n)][:2000]}
+        files = [n for n in names if _CHECKOUT_FILES.fullmatch(n)][:2000]
+        return {"files": files, "links": self._links(args["base"])}
+
+    def _links(self, commit):
+        def read(*arguments):
+            return factory_agent._original_git(self.project, *arguments)
+
+        listed = read("ls-tree", "-r", "-z", "--full-tree", commit).split("\0")
+        found = [e.partition("\t") for e in listed if e.startswith("120000 ")]
+        if len(found) > _LINKS:
+            return None
+        links = [
+            [path, read("cat-file", "blob", info.split()[2])]
+            for info, _, path in found
+        ]
+        short = all(len(p) + len(t) <= _LINK_CHARS for p, t in links)
+        return links if short else None
 
     # ---- agents --------------------------------------------------------------
     def _member(self, agent_id):

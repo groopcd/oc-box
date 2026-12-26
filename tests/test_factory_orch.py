@@ -137,7 +137,7 @@ class Engines:
                 "spend": {"used_requests": 2, "used_tokens": 30},
             }
         if op == "base":
-            return {"files": ["uv.lock"]}
+            return {"files": ["uv.lock"], "links": []}
         if op == "stage-checks-open":
             return {"prepared": True}
         if op == "stage-check":
@@ -634,6 +634,47 @@ class SubagentRuleTests(OrchestratorCase):
             self.assertEqual(self.effect(planner, "edit", path), "deny", path)
         auto = self.rules("auto")["t1"]
         self.assertEqual(self.effect(auto, "edit", "opencode.json"), "allow")
+
+    def test_ask_confirms_edits_under_the_names_of_linked_configuration(self):
+        linked = factory_orch.linked_configuration(
+            [
+                [".opencode", "tooling/opencode"],
+                ["tooling/opencode/plugins/x.js", "../../../scripts/x.js"],
+                ["sub/opencode.json", "../conf/oc.json"],
+                ["docs/latest", "v2"],
+                [".claude", "/elsewhere"],
+                ["loop/.agents", ".agents"],
+                # Links that lead there, or above it, under their own names.
+                ["alias", ".opencode/plugins"],
+                ["settings.json", "opencode.json"],
+                ["tools", "tooling"],
+            ]
+        )
+        builder = factory_orch.session_rules("ask", None, linked)
+        for path in (
+            "tooling/opencode/plugins/p.js",
+            "scripts/x.js",
+            "conf/oc.json",
+            "alias/p.js",
+            "settings.json",
+            "tools/opencode/plugins/p.js",
+        ):
+            self.assertEqual(self.effect(builder, "edit", path), "ask", path)
+        for path in ("docs/v2/a.md", "conf/other.json", "tooling/readme"):
+            self.assertEqual(self.effect(builder, "edit", path), "allow", path)
+        # To the checkout itself, or a list nothing can be made of: every edit.
+        for links in ([[".opencode", "."]], None, [["a"]]):
+            self.assertEqual(factory_orch.linked_configuration(links), ("*",))
+
+    def test_a_run_learns_the_linked_configuration_from_its_base(self):
+        links = [["opencode.json", "conf/oc.json"]]
+        self.engines.override["base"] = lambda link, args: {
+            "files": [],
+            "links": links,
+        }
+        builder = self.rules("ask")["t1"]
+        self.assertEqual(self.effect(builder, "edit", "conf/oc.json"), "ask")
+        self.assertEqual(self.effect(builder, "edit", "conf/x.json"), "allow")
 
     def test_confirming_edits_keeps_the_subagents_refusals(self):
         def rule(resource, effect):
