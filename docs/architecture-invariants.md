@@ -538,8 +538,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     a way to send data out, which open agents have anyway.
 - **Factory agents' MCP servers and their keys (`factory_setup.py`,
   `factory_relay.McpRelay`, `factory_engine.py`):** The workspace server's
-  `/api/config` answers with keys filled in, so only the engine sees it. Only the
-  planner, builders and resolver get MCP servers.
+  `/api/config` answers with keys filled in, so only the engine sees it. Only
+  builders and the resolver get MCP servers.
+  - The planner, also as the run's supervisor, is opened with `mcp` false, so its
+    setup has no server, relay, script or key, and its session rules deny all but
+    reading, skills and the web (`_PLANNER_TOOLS`), whatever the subagent rules
+    say. That also refuses the tools of a server the committed project config
+    defines, which OpenCode may still start in the planner's box.
   - Every remote server is reached only through a relay of the agent's own: a
     key can sit anywhere in its address. Address and headers stay in engine
     memory: never in `Setup.config` or `files`, a `repr`, the box, argv, logs or
@@ -624,8 +629,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     copy as the base side of verification, before the plan is offered or any
     agent starts. The planner hears each failure, its output clipped and given
     as data, and may revise the checks once, never again; a reply that cannot be
-    read keeps them. A plan view's `baseline` is optional, as older coordinators
-    send none; a known one is not run again after the build.
+    read keeps them. A revision may give a failed check a new command under its
+    name and add checks while there is room, but never drops or rewrites another
+    (`_revised_checks`). The plan view carries the command that was replaced
+    (`replaced`) and what was left out (`restored`): every surface shows them,
+    commands through `visible`. A plan view's `baseline` is optional, as older
+    coordinators send none; a known one is not run again after the build.
 - **Factory requests for packages and services (`factory_needs.py`,
   `factory_orch.py`, `factory_engine.py`, `factory_note.py`):** Only builders and
   the resolver get `factory_request`. The coordinator decides; the engine only

@@ -731,9 +731,9 @@ Both are chosen for each run.
 .PP
 With plan approval \fBask\fR, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run and the commands that install dependencies. Start the agents with \fBapprove\-plan\fR or with the approve action in the screens. A plan cannot be edited: stop the run and start again with a clearer goal. With \fBstart\fR, agents start as soon as the plan is made.
 .PP
-The planner is told that a check copy holds only the system's tools and what the dependency files in the project's top folder install. Before the plan is offered, or before agents start with \fBstart\fR, its checks run once on your committed code, unchanged, in such a copy. When one does not pass, the planner sees its name, exit status and the end of its output, and may revise the checks once; it may keep a check that should fail until the work is done. The plan says for each check whether it passes or fails on the unchanged code now.
+The planner is told that a check copy holds only the system's tools and what the dependency files in the project's top folder install. Before the plan is offered, or before agents start with \fBstart\fR, its checks run once on your committed code, unchanged, in such a copy. When one does not pass, the planner sees its name, exit status and the end of its output, and may revise the checks once. It can give a failing check a new command under the same name, and add checks while there is room for four; it may keep one that should fail until the work is done. It cannot drop a check: one it leaves out is kept. The plan says for each check whether it passes or fails on the unchanged code now, shows the original command of each one the planner replaced, and says which it tried to drop.
 .PP
-Permissions decide what builders, and the agent that resolves conflicts, ask you while they work. The planner and reviewers can only read and never ask.
+Permissions decide what builders, and the agent that resolves conflicts, ask you while they work. The planner can read and use the web, as far as your \fBgeneral\fR subagent's rules allow that, reviewers can only read, and neither asks you.
 .IP "\(bu" 2
 \fBask\fR (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do.
 .IP "\(bu" 2
@@ -763,7 +763,7 @@ Agents can install Python and npm packages for themselves, which reach the check
 Builders can send short notes through the coordinator: a finding, a changed interface, a blocker or a question, to one task, all builders or the coordinator. An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A received note is labelled as information from another agent, not from you. The planner and reviewers get none. \fBmessage RUN_ID AGENT_ID\fR sends a builder your own message. \fBshow\fR lists notes and whether they were delivered.
 .SS factory — MCP servers and their keys
 .PP
-The planner, builders and the conflict resolver get the MCP servers of the workspace's OpenCode configuration; reviewers get none. What happens to a server depends on what it is:
+Builders and the conflict resolver get the MCP servers of the workspace's OpenCode configuration; the planner and reviewers get none. The planner is also refused every MCP and plugin tool, including those of a server that your project's own configuration defines, though OpenCode may still start such a server inside the planner's sandbox. What happens to a server depends on what it is:
 .IP "\(bu" 2
 A remote server is used through a relay. Its address and headers, which can hold keys anywhere, stay outside the sandbox.
 .IP "\(bu" 2
@@ -808,7 +808,7 @@ Builders and the conflict resolver can ask for what their copy lacks with the \f
 .PP
 The supervisor approves, refuses with a reason or suggests something else. When it cannot decide, because it stopped, ran out of its budget, took over five minutes or twice gave a reply that could not be read, the request comes to you. Nothing is approved without a decision, and \fBask\fR or \fBauto\fR permissions change nothing about who decides. Answer yours with \fBanswer RUN_ID REQUEST_ID once\fR or \fBdeny\fR; \fB\-\-reply\fR adds your message, such as what to use instead. The screens offer **Approve** and **Deny**. Every request and decision is among the run's notes.
 .PP
-Approving a package does not add it to your project: the change has to declare it, for example in \fBrequirements.txt\fR or \fBpackage.json\fR\&.
+The checks install only what your project declared before the change, plus what was approved. So a change that adds a dependency has to request it as well, or its new tests cannot run: the planner is told to name such a package in the plan's summary, which you see before approving, and builders to request it. Approving a package does not add it to your project: the change has to declare it, for example in \fBrequirements.txt\fR or \fBpackage.json\fR\&.
 .PP
 Whatever a model says, these limits hold:
 .IP "\(bu" 2
@@ -974,7 +974,7 @@ System files are checked when an agent starts. A file under \fB/\:etc\fR, \fB/\:
 .IP "\(bu" 2
 Factory protects your project from its own agents, not from the rest of the workspace: the ordinary OpenCode session runs outside the sandbox. It can read the same keys, edit your OpenCode configuration and change Factory's files.
 .IP "\(bu" 2
-The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox.
+The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox; the planner cannot call their tools.
 .IP "\(bu" 2
 The environment and command line of a local server you allowed with \fBtool\-keys\fR are inside the sandbox, where agents can read them and send them away.
 .IP "\(bu" 2

@@ -775,9 +775,9 @@ Both are chosen for each run.
 
 With plan approval @code{ask}, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run and the commands that install dependencies. Start the agents with @code{approve-plan} or with the approve action in the screens. A plan cannot be edited: stop the run and start again with a clearer goal. With @code{start}, agents start as soon as the plan is made.
 
-The planner is told that a check copy holds only the system's tools and what the dependency files in the project's top folder install. Before the plan is offered, or before agents start with @code{start}, its checks run once on your committed code, unchanged, in such a copy. When one does not pass, the planner sees its name, exit status and the end of its output, and may revise the checks once; it may keep a check that should fail until the work is done. The plan says for each check whether it passes or fails on the unchanged code now.
+The planner is told that a check copy holds only the system's tools and what the dependency files in the project's top folder install. Before the plan is offered, or before agents start with @code{start}, its checks run once on your committed code, unchanged, in such a copy. When one does not pass, the planner sees its name, exit status and the end of its output, and may revise the checks once. It can give a failing check a new command under the same name, and add checks while there is room for four; it may keep one that should fail until the work is done. It cannot drop a check: one it leaves out is kept. The plan says for each check whether it passes or fails on the unchanged code now, shows the original command of each one the planner replaced, and says which it tried to drop.
 
-Permissions decide what builders, and the agent that resolves conflicts, ask you while they work. The planner and reviewers can only read and never ask.
+Permissions decide what builders, and the agent that resolves conflicts, ask you while they work. The planner can read and use the web, as far as your @code{general} subagent's rules allow that, reviewers can only read, and neither asks you.
 
 @itemize @bullet
 @item
@@ -815,7 +815,7 @@ Builders can send short notes through the coordinator: a finding, a changed inte
 
 @section factory — MCP servers and their keys
 
-The planner, builders and the conflict resolver get the MCP servers of the workspace's OpenCode configuration; reviewers get none. What happens to a server depends on what it is:
+Builders and the conflict resolver get the MCP servers of the workspace's OpenCode configuration; the planner and reviewers get none. The planner is also refused every MCP and plugin tool, including those of a server that your project's own configuration defines, though OpenCode may still start such a server inside the planner's sandbox. What happens to a server depends on what it is:
 
 @itemize @bullet
 @item
@@ -865,7 +865,7 @@ Builders and the conflict resolver can ask for what their copy lacks with the @c
 
 The supervisor approves, refuses with a reason or suggests something else. When it cannot decide, because it stopped, ran out of its budget, took over five minutes or twice gave a reply that could not be read, the request comes to you. Nothing is approved without a decision, and @code{ask} or @code{auto} permissions change nothing about who decides. Answer yours with @code{answer RUN_ID REQUEST_ID once} or @code{deny}; @code{--reply} adds your message, such as what to use instead. The screens offer **Approve** and **Deny**. Every request and decision is among the run's notes.
 
-Approving a package does not add it to your project: the change has to declare it, for example in @code{requirements.txt} or @code{package.json}.
+The checks install only what your project declared before the change, plus what was approved. So a change that adds a dependency has to request it as well, or its new tests cannot run: the planner is told to name such a package in the plan's summary, which you see before approving, and builders to request it. Approving a package does not add it to your project: the change has to declare it, for example in @code{requirements.txt} or @code{package.json}.
 
 Whatever a model says, these limits hold:
 
@@ -1055,7 +1055,7 @@ System files are checked when an agent starts. A file under @code{/etc}, @code{/
 @item
 Factory protects your project from its own agents, not from the rest of the workspace: the ordinary OpenCode session runs outside the sandbox. It can read the same keys, edit your OpenCode configuration and change Factory's files.
 @item
-The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox.
+The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox; the planner cannot call their tools.
 @item
 The environment and command line of a local server you allowed with @code{tool-keys} are inside the sandbox, where agents can read them and send them away.
 @item

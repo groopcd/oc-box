@@ -2162,12 +2162,16 @@ The planner is told that a check copy holds only the system's tools and what the
 dependency files in the project's top folder install. Before the plan is offered,
 or before agents start with `start`, its checks run once on your committed code,
 unchanged, in such a copy. When one does not pass, the planner sees its name,
-exit status and the end of its output, and may revise the checks once; it may
-keep a check that should fail until the work is done. The plan says for each
-check whether it passes or fails on the unchanged code now.
+exit status and the end of its output, and may revise the checks once. It can
+give a failing check a new command under the same name, and add checks while
+there is room for four; it may keep one that should fail until the work is done.
+It cannot drop a check: one it leaves out is kept. The plan says for each check
+whether it passes or fails on the unchanged code now, shows the original command
+of each one the planner replaced, and says which it tried to drop.
 
 Permissions decide what builders, and the agent that resolves conflicts, ask you
-while they work. The planner and reviewers can only read and never ask.
+while they work. The planner can read and use the web, as far as your `general`
+subagent's rules allow that, reviewers can only read, and neither asks you.
 
 * `ask` (default): reading, searching and editing files in the agent's own copy
   need no approval. Shell commands and other tools do.
@@ -2246,9 +2250,12 @@ own message. `show` lists notes and whether they were delivered.
 
 ### factory — MCP servers and their keys
 
-The planner, builders and the conflict resolver get the MCP servers of the
-workspace's OpenCode configuration; reviewers get none. What happens to a server
-depends on what it is:
+Builders and the conflict resolver get the MCP servers of the workspace's
+OpenCode configuration; the planner and reviewers get none. The planner is also
+refused every MCP and plugin tool, including those of a server that your
+project's own configuration defines, though OpenCode may still start such a
+server inside the planner's sandbox. What happens to a server depends on what it
+is:
 
 * A remote server is used through a relay. Its address and headers, which can
   hold keys anywhere, stay outside the sandbox.
@@ -2334,6 +2341,10 @@ who decides. Answer yours with `answer RUN_ID REQUEST_ID once` or `deny`;
 `--reply` adds your message, such as what to use instead. The screens offer
 **Approve** and **Deny**. Every request and decision is among the run's notes.
 
+The checks install only what your project declared before the change, plus what
+was approved. So a change that adds a dependency has to request it as well, or
+its new tests cannot run: the planner is told to name such a package in the
+plan's summary, which you see before approving, and builders to request it.
 Approving a package does not add it to your project: the change has to declare
 it, for example in `requirements.txt` or `package.json`.
 
@@ -2685,7 +2696,8 @@ Not protected:
   workspace: the ordinary OpenCode session runs outside the sandbox. It can read
   the same keys, edit your OpenCode configuration and change Factory's files.
 * The planner and builders load the project's OpenCode configuration, including
-  plugins and MCP servers, inside their sandbox.
+  plugins and MCP servers, inside their sandbox; the planner cannot call their
+  tools.
 * The environment and command line of a local server you allowed with
   `tool-keys` are inside the sandbox, where agents can read them and send them
   away.

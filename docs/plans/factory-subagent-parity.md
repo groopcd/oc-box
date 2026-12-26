@@ -22,8 +22,8 @@ while Factory keeps its file sandbox and its apply confirmation.
    Factory's own deny list.
 3. A tool gets only the keys the user names for it. The model key stays outside.
 4. Builders and the conflict resolver get the full set. The planner may read and
-   use the web and MCP tools, but not edit or run commands. Reviewers stay as
-   they are.
+   use the web, but not edit or run commands, and gets no MCP servers or tools.
+   Reviewers stay as they are.
 5. The old review and Python implementation workflows are removed. No stable
    release has shipped them.
 6. `opencode-sandbox` stays off in agents, as in the workspace. It is for
@@ -32,6 +32,8 @@ while Factory keeps its file sandbox and its apply confirmation.
 8. A local service is reachable only when the user or the run's model enables it.
 9. MCP tools run without asking where the subagent rules allow it.
 10. Agents can get packages they need, agreed with whatever controls the run.
+11. The planner may replace a check that fails on the unchanged code, but drop
+    none, and the plan shows what it replaced.
 
 ## Trial
 
@@ -107,7 +109,8 @@ the same pattern twice.
 ### Setup snapshot
 
 The engine builds it inside the workspace for each builder, resolver and
-planner. The host never reads it. It copies listed things only:
+planner (for the planner without the MCP servers). The host never reads it. It
+copies listed things only:
 
 - `AGENTS.md`, skills and plugins, and the packages plugins import (bound read
   only rather than copied, since they can be large);
@@ -129,10 +132,11 @@ address and its named variables. Reviewers get none of this.
 | `ask` | The `general` subagent's rules, with every shell command confirmed |
 | `auto` | The same, with every `ask` turned into `allow`; `deny` stays |
 
-The planner also denies editing and shell commands. MCP tools follow the same
-rules, so they run without asking where the rules allow them, including tools
-that post or delete something. Adding an `ask` rule to the OpenCode
-configuration covers subagents and Factory alike.
+The planner's session allows only reading and the web, as far as those rules do.
+For builders and the resolver, MCP tools follow the same rules, so they run
+without asking where the rules allow them, including tools that post or delete
+something. Adding an `ask` rule to the OpenCode configuration covers subagents
+and Factory alike.
 
 ### Subagents and background work
 

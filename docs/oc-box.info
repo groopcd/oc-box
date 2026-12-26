@@ -2400,13 +2400,18 @@ what the dependency files in the project's top folder install.  Before
 the plan is offered, or before agents start with ‘start’, its checks run
 once on your committed code, unchanged, in such a copy.  When one does
 not pass, the planner sees its name, exit status and the end of its
-output, and may revise the checks once; it may keep a check that should
-fail until the work is done.  The plan says for each check whether it
-passes or fails on the unchanged code now.
+output, and may revise the checks once.  It can give a failing check a
+new command under the same name, and add checks while there is room for
+four; it may keep one that should fail until the work is done.  It
+cannot drop a check: one it leaves out is kept.  The plan says for each
+check whether it passes or fails on the unchanged code now, shows the
+original command of each one the planner replaced, and says which it
+tried to drop.
 
 Permissions decide what builders, and the agent that resolves conflicts,
-ask you while they work.  The planner and reviewers can only read and
-never ask.
+ask you while they work.  The planner can read and use the web, as far
+as your ‘general’ subagent's rules allow that, reviewers can only read,
+and neither asks you.
 
    • ‘ask’ (default): reading, searching and editing files in the
      agent's own copy need no approval.  Shell commands and other tools
@@ -2496,9 +2501,12 @@ lists notes and whether they were delivered.
 4.20 factory — MCP servers and their keys
 =========================================
 
-The planner, builders and the conflict resolver get the MCP servers of
-the workspace's OpenCode configuration; reviewers get none.  What
-happens to a server depends on what it is:
+Builders and the conflict resolver get the MCP servers of the
+workspace's OpenCode configuration; the planner and reviewers get none.
+The planner is also refused every MCP and plugin tool, including those
+of a server that your project's own configuration defines, though
+OpenCode may still start such a server inside the planner's sandbox.
+What happens to a server depends on what it is:
 
    • A remote server is used through a relay.  Its address and headers,
      which can hold keys anywhere, stay outside the sandbox.
@@ -2595,8 +2603,13 @@ with ‘answer RUN_ID REQUEST_ID once’ or ‘deny’; ‘--reply’ adds your
 message, such as what to use instead.  The screens offer **Approve** and
 **Deny**.  Every request and decision is among the run's notes.
 
-Approving a package does not add it to your project: the change has to
-declare it, for example in ‘requirements.txt’ or ‘package.json’.
+The checks install only what your project declared before the change,
+plus what was approved.  So a change that adds a dependency has to
+request it as well, or its new tests cannot run: the planner is told to
+name such a package in the plan's summary, which you see before
+approving, and builders to request it.  Approving a package does not add
+it to your project: the change has to declare it, for example in
+‘requirements.txt’ or ‘package.json’.
 
 Whatever a model says, these limits hold:
 
@@ -2993,7 +3006,8 @@ Not protected:
      the sandbox.  It can read the same keys, edit your OpenCode
      configuration and change Factory's files.
    • The planner and builders load the project's OpenCode configuration,
-     including plugins and MCP servers, inside their sandbox.
+     including plugins and MCP servers, inside their sandbox; the
+     planner cannot call their tools.
    • The environment and command line of a local server you allowed with
      ‘tool-keys’ are inside the sandbox, where agents can read them and
      send them away.
@@ -8061,20 +8075,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options256123
-Node: Lifecycle and persistence360419
-Node: Distribution images363073
-Node: Sessions and recovery368732
-Node: Devices and host permissions375702
-Node: Resource reports378059
-Node: Configuration and environment380421
-Node: Files401612
-Node: Exit status412610
-Node: Examples414018
-Node: Troubleshooting416186
-Node: Installation and manuals428941
-Node: Authors and license439732
-Node: See also440339
+Node: Options257025
+Node: Lifecycle and persistence361321
+Node: Distribution images363975
+Node: Sessions and recovery369634
+Node: Devices and host permissions376604
+Node: Resource reports378961
+Node: Configuration and environment381323
+Node: Files402514
+Node: Exit status413512
+Node: Examples414920
+Node: Troubleshooting417088
+Node: Installation and manuals429843
+Node: Authors and license440634
+Node: See also441241
 
 End Tag Table
 
