@@ -494,6 +494,23 @@ export const DECISIONS = {
 }
 export const DETAILS_LOST_TEXT = "Review and check details were not kept after a restart; read the diff."
 export const NETWORK_WARNING = "The agent can send data to this site."
+// What an agent asks for and what approving it does, by the request's action.
+export const REQUEST_WORDS = {
+  python: "asks for Python packages",
+  npm: "asks for npm packages",
+  system: "asks for system packages",
+  service: "asks to reach a local service",
+}
+const PACKAGE_WARNING = "It also goes into the check copies and into agents started later."
+export const REQUEST_WARNINGS = {
+  python: PACKAGE_WARNING,
+  npm: PACKAGE_WARNING,
+  system: "Root installs it and runs its scripts in your workspace container, " +
+    "where it stays until 'oc-box reset'.",
+  service: "Opens it to the whole run. A service that runs commands lets agents " +
+    "leave their sandbox.",
+}
+export const SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages."
 export const KEPT_SUFFIX = "; changes kept" // ends the summary of a run keeping failed work
 export const KEPT_TEXT = "They cannot be applied. Discard them when you are done."
 // How a plan's check did when it was tried before the plan was offered.
@@ -572,12 +589,19 @@ export function stageDetail(run) {
   return `${word(STAGE_NAMES, stage.id)}: ${one(stage.detail)}`
 }
 
+// What an agent asked for with its request tool: a package or a service.
+export const asked = (request) => request.kind === "package" || request.kind === "service"
+
 const asks = (run, request) => {
   const agent = run.agents.find((item) => item.id === request.agent_id)
   const label = agent ? name(agent.name) : name(request.agent_id)
   const who = agent?.role === "builder" ? `${label} agent` : label
   if (request.kind === "network") return [`${who} asks to reach`, exact(request.host)]
   const action = name(request.action)
+  if (asked(request)) {
+    return [`${who} ${REQUEST_WORDS[action] ?? "asks for something"}`,
+      request.resources.map(exact).join("\n")]
+  }
   const verb = action === "bash" || action === "shell" ? "run" : `use ${action || "a tool"} on`
   return [`${who} asks to ${verb}`, request.resources.map(exact).join("\n")]
 }
@@ -645,12 +669,13 @@ export function runLines(run) {
     }
   }
   add("")
+  if (run.system_installs) add(SYSTEM_INSTALLS_TEXT, "warn")
   add(`Permissions: ${word(PERMISSIONS, run.permissions)} · up to ${counted(run.max_agents, "agent")}` +
     (run.truncated ? " · some details are left out" : ""), "muted")
   return lines
 }
 
-export function planText(plan) {
+export function planText(plan, systemInstalls = false) {
   const lines = [`Plan · revision ${plan.revision}`]
   if (plan.summary) lines.push(quote(plan.summary))
   plan.tasks.forEach((task, index) => {
@@ -667,6 +692,7 @@ export function planText(plan) {
     lines.push("", "Prepare, reaching package registries only")
     lines.push(...plan.prepare.map((argv) => `  ${commandText(argv)}`))
   }
+  if (systemInstalls) lines.push("", SYSTEM_INSTALLS_TEXT)
   return lines.join("\n")
 }
 
@@ -705,6 +731,7 @@ export function resultText(run) {
 
 // The answers a request can take, as factory_orch_protocol.request_answers.
 export function answersFor(request) {
+  if (asked(request)) return ["once", "deny"]
   const message = request.kind === "permission" ? request.message : ""
   if (message === HIDDEN_NOTICE) return ["deny"]
   return message === HIDDEN_PATTERNS_NOTICE ? ["once", "deny"] : ["once", "run", "deny"]
@@ -718,11 +745,13 @@ export function questionTitle(run, request) {
 export function questionText(run, request) {
   const [heading, wanted] = asks(run, request)
   const allowed = answersFor(request)
-  const limited = allowed.length < 3
+  const limited = !asked(request) && allowed.length < 3
   const network = request.kind === "network"
   const lines = limited ? [`! ${one(request.message)}`] : []
   lines.push(`${heading}:`, ...(network ? [quote(wanted)] : blocks(request.resources)))
-  if (request.message && !limited && !(network && request.message === NETWORK_WARNING)) {
+  if (asked(request)) {
+    lines.push("Reason:", quote(request.message), REQUEST_WARNINGS[request.action] ?? "")
+  } else if (request.message && !limited && !(network && request.message === NETWORK_WARNING)) {
     lines.push("Sent with the request:", quote(request.message))
   }
   if (!request.held) lines.push("It was refused for now. Allowing lets it retry.")

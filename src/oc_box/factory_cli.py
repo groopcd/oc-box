@@ -32,6 +32,7 @@ _ORCH_ACTIONS = {
     "clear-finished",
     "shutdown",
     "tool-keys",
+    "services",
 }
 _APPLY_WAIT = 600
 _LOAD_WAIT = 60  # for saved results after the coordinator starts
@@ -123,6 +124,11 @@ def _orchestrator_commands(command, run_command):
         default=3,
         help="agents at once (default: 3)",
     )
+    goal.add_argument(
+        "--supervisor-installs",
+        action="store_true",
+        help="let the run's supervisor approve system packages, which root installs into your workspace container; by default you decide each one",
+    )
     keys = command(
         "tool-keys",
         "List or change the local MCP servers agents get. A local server is left out unless listed here. Agents can read any keys in its settings and command line, and could send them to any public server.",
@@ -133,6 +139,24 @@ def _orchestrator_commands(command, run_command):
     keys.add_argument(
         "--remove", action="append", default=[], metavar="SERVER", help="stop giving"
     )
+    services = command(
+        "services",
+        "List or change the local services a run's supervisor may open for its agents when they ask. You decide any other. A service that runs commands lets agents leave their sandbox.",
+    )
+    services.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        metavar="HOST:PORT",
+        help="let the supervisor open it",
+    )
+    services.add_argument(
+        "--remove",
+        action="append",
+        default=[],
+        metavar="HOST:PORT",
+        help="remove it from the list",
+    )
     models = command("agent-models", "List the models Factory agents can use.")
     models.add_argument("--json", action="store_true", help="emit the model list")
     runs = command("runs", "List the orchestrator runs.")
@@ -140,12 +164,12 @@ def _orchestrator_commands(command, run_command):
     show = run_command("show", "Show a run's plan, agents, questions and results.")
     show.add_argument("--json", action="store_true", help="emit one JSON object")
     run_command("approve-plan", "Start the agents on the shown plan.")
-    answer = run_command("answer", "Answer an agent's question.")
+    answer = run_command("answer", "Answer an agent's question or request.")
     answer.add_argument("request_id", metavar="REQUEST_ID", help="shown by 'show'")
     answer.add_argument(
         "answer",
         choices=("once", "run", "deny"),
-        help="allow once, allow for this run, or deny",
+        help="allow once, allow for this run, or deny; a request for a package or service takes once or deny",
     )
     answer.add_argument(
         "--reply", action="store_true", help="also send a message read from stdin"
@@ -235,6 +259,8 @@ def _print_run(protocol, run):
         f"Base: {run['base']}  Plan: {run['approval']}  Permissions: "
         f"{run['permissions']}  Agents at once: {run['max_agents']}"
     )
+    if run.get("system_installs"):
+        print(protocol.SYSTEM_INSTALLS_TEXT)
     print(
         "Stages: "
         + ", ".join(
@@ -277,6 +303,13 @@ def _print_run(protocol, run):
                 f"{request['host']}. {protocol.NETWORK_WARNING}"
                 + ("" if request["held"] else " (the connection already gave up)")
             )
+        elif request["kind"] in protocol.ASKED_KINDS:
+            words = protocol.REQUEST_WORDS.get(request["action"], "asks for something")
+            named = ", ".join(request["resources"])
+            print(f"Question {request['id']} from {request['agent_id']}: {words}: {named}")
+            print("  Reason: " + request["message"])
+            if warning := protocol.REQUEST_WARNINGS.get(request["action"]):
+                print("  " + warning)
         else:
             asked = _indent("; ".join(request["resources"]))
             print(
@@ -419,6 +452,32 @@ def _orchestrate(box, client, path, data, args):
     elif action == "answer":
         text = _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
 
+    if action == "services":
+        if __package__:
+            from . import factory_needs
+        else:
+            import factory_needs
+        spelled = {}
+        for name in args.allow + args.remove:
+            found = factory_needs.parse("service", [name])
+            if found is None:
+                raise box.BoxError("Name a service as HOST:PORT or [ADDRESS]:PORT.")
+            spelled[name] = found[0]
+        names = factory_orch_daemon.services(
+            path,
+            allow=[spelled[n] for n in args.allow],
+            remove=[spelled[n] for n in args.remove],
+        )
+        if not names:
+            print("The supervisor opens no local service; you decide each request.")
+        else:
+            print("The supervisor may open: " + ", ".join(names))
+        if args.allow:
+            print("Agents could send what they can read to these services.")
+        if args.allow or args.remove:
+            print("This applies to runs started from now on.")
+        return
+
     if action == "tool-keys":
         if not all(map(protocol.server_name, args.allow + args.remove)):
             raise box.BoxError("A server name is 1 to 100 printable characters.")
@@ -475,6 +534,8 @@ def _orchestrate(box, client, path, data, args):
             "source": "cli",
             **{role + "_model": model for role, model in models.items()},
         }
+        if args.supervisor_installs:
+            payload["system_installs"] = True
         run_id = write("orch_start", payload, view)["run_id"]
         print(f"Factory run started: {run_id}")
         print(f"Follow it with: oc-box factory show {run_id}")

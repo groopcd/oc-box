@@ -856,7 +856,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     title.id = id;
     title.tabIndex = -1;
     const network = request.kind === "network";
-    const once = guardControl(button(network ? "Allow for this agent" : "Allow once", "studio-orch-primary"));
+    const sought = request.kind === "package" || request.kind === "service";
+    const once = guardControl(button(sought ? "Approve" :
+      network ? "Allow for this agent" : "Allow once", "studio-orch-primary"));
     const all = guardControl(button("Allow for this run"));
     const deny = guardControl(button("Deny", "studio-orch-danger"));
     const reply = button("Reply…");
@@ -920,17 +922,18 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         const network = request.kind === "network";
         // Only what the coordinator says can be allowed; unknown means deny.
         const answers = view.words.answers?.[request.id] ?? ["deny"];
-        const limited = !answers.includes("once") || !answers.includes("run");
+        const sought = view.words.asked?.[request.id];
+        const limited = !sought && (!answers.includes("once") || !answers.includes("run"));
         const [once, all] = buttons.children;
         once.hidden = !answers.includes("once");
         all.hidden = !answers.includes("run");
         const who = `${agentName(request.agent_id)} agent`;
-        setText(title, network ? `${who} wants to reach a website` :
+        setText(title, network ? `${who} wants to reach a website` : sought ? `${who} ${sought.title}` :
           ["bash", "shell"].includes(request.action) ? `${who} asks to run` : `${who} asks: ${request.action}`);
         // Commands and patterns appear whole: what is offered must all be readable.
         list(subjects, (network ? [request.host] : request.resources).filter(Boolean),
           value => element("pre", value));
-        setText(asked, request.message);
+        setText(asked, sought ? `Reason: ${request.message}` : request.message);
         asked.hidden = !request.message;
         asked.classList.toggle("studio-orch-warning", limited);
         const shownPatterns = network ? [] : request.patterns;
@@ -941,8 +944,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
           ...shownPatterns.map(value => ({ value })),
         ], value => typeof value === "string" ? element("p", value) : element("code", value.value));
         setText(refusal, refusals.get(card.dataset.key) ?? "");
-        setText(warning, network ? view.words.network : "");
-        warning.hidden = !network;
+        setText(warning, network ? view.words.network : sought?.warning ?? "");
+        warning.hidden = !network && !sought?.warning;
         setText(hold, request.held ? "The agent waits until you answer." :
           "The connection was already refused. If you allow it, the agent is told to retry.");
         for (const node of [...buttons.children, card.querySelector("form button")]) {

@@ -194,6 +194,33 @@ class StudioOrchestratorTests(unittest.TestCase):
             self.assertEqual(view["words"]["answers"][permission["id"]], answers)
             self.assertEqual(view["words"]["answers"][network["id"]], protocol.ANSWERS)
 
+    def test_a_request_for_a_package_or_service_is_worded_and_not_for_a_run(self):
+        run = {
+            "reason": None,
+            "system_installs": True,
+            "result": None,
+            "warnings": [],
+            "requests": [
+                {
+                    "id": "q1",
+                    "kind": "package",
+                    "action": "system",
+                    "resources": ["tree"],
+                    "message": "To list files",
+                }
+            ],
+        }
+        words = web_manager_orch._words(run)
+        self.assertEqual(words["answers"]["q1"], ("once", "deny"))
+        self.assertEqual(
+            words["asked"]["q1"],
+            {
+                "title": protocol.REQUEST_WORDS["system"],
+                "warning": protocol.REQUEST_WARNINGS["system"],
+            },
+        )
+        self.assertIn(protocol.SYSTEM_INSTALLS_TEXT, words["warnings"])
+
     def test_the_words_name_failed_checks_and_say_what_is_kept(self):
         run = {
             "reason": "checks",

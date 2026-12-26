@@ -54,11 +54,12 @@ def _words(run):
     if run["reason"] in ("budget", "checks"):
         reason = run["summary"]  # names whose limit it was, or the failed checks
     kept = protocol.keeps_work(run)
+    option = [protocol.SYSTEM_INSTALLS_TEXT] if run.get("system_installs") else []
     return {
         "reason": reason,
         # Set only for a failed run whose work stays until it is discarded.
         "kept": protocol.KEPT_TEXT if kept else "",
-        "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]],
+        "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]] + option,
         "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
         "network": protocol.NETWORK_WARNING,
         "details_lost": (
@@ -68,6 +69,17 @@ def _words(run):
         "answers": {
             request["id"]: protocol.request_answers(request)
             for request in run["requests"]
+        },
+        # How to word a request for a package or service.
+        "asked": {
+            request["id"]: {
+                "title": protocol.REQUEST_WORDS.get(
+                    request["action"], "asks for something"
+                ),
+                "warning": protocol.REQUEST_WARNINGS.get(request["action"], ""),
+            }
+            for request in run["requests"]
+            if request["kind"] in protocol.ASKED_KINDS
         },
     }
 

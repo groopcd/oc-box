@@ -271,7 +271,13 @@ NEEDS_TEXT = {
     "findings": "Confirm the reviewers' objections.",
 }
 NETWORK_WARNING = "The agent can send data to this site."
-# What approving an agent's request does, by the request's action.
+# What an agent asks for and what approving it does, by the request's action.
+REQUEST_WORDS = {
+    "python": "asks for Python packages",
+    "npm": "asks for npm packages",
+    "system": "asks for system packages",
+    "service": "asks to reach a local service",
+}
 _PACKAGE_WARNING = "It also goes into the check copies and into agents started later."
 REQUEST_WARNINGS = {
     "python": _PACKAGE_WARNING,

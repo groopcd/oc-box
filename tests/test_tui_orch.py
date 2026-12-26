@@ -29,6 +29,28 @@ if AVAILABLE:
 
 
 @unittest.skipUnless(AVAILABLE, "Textual is not installed")
+class RequestWordingTests(unittest.TestCase):
+    def test_a_package_request_shows_its_names_reason_and_effect(self):
+        request = {
+            "kind": "package",
+            "action": "system",
+            "resources": ["tree", "jq"],
+            "patterns": [],
+            "message": "To list the files",
+            "held": True,
+            "host": "",
+        }
+        agent = {"name": "Tests", "role": "builder"}
+        content = str(tui_orch.question_content(request, agent))
+        self.assertIn("Tests agent asks for system packages:", content)
+        self.assertIn("tree\n", content)
+        self.assertIn("jq\n", content)
+        self.assertIn("Reason: To list the files", content)
+        self.assertIn(protocol.REQUEST_WARNINGS["system"], content)
+        self.assertNotIn("For this run", content)
+
+
+@unittest.skipUnless(AVAILABLE, "Textual is not installed")
 class OrchestratorViewTests(OrchestratorViewCase):
     async def test_groups_agents_question_notes_and_badge(self):
         async with self.dashboard() as (app, pilot, fake, panel):

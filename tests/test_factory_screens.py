@@ -101,8 +101,24 @@ def requests():
         "host": "index.example.test",
         "message": protocol.NETWORK_WARNING,
     }
+    package = {
+        **base,
+        "kind": "package",
+        "action": "python",
+        "resources": ["tabulate==0.9.0", "rich"],
+        "patterns": [],
+        "message": "For the table output",
+    }
     shapes = [
         base,
+        package,
+        {**package, "action": "system", "resources": ["tree"]},
+        {
+            **package,
+            "kind": "service",
+            "action": "service",
+            "resources": ["db.local:5432"],
+        },
         {**base, "resources": ["echo a\nrm b", "ls"], "message": "Tidy the folder."},
         {**base, "action": "write", "resources": ["notes.txt"], "patterns": []},
         {**base, "message": protocol.HIDDEN_NOTICE},
@@ -134,7 +150,7 @@ class ScreenRuleTests(unittest.TestCase):
             "SANDBOX_TEXT STAGE_NAMES GROUPS FINISHED_STATES DETAILS_LOST_TEXT "
             "NETWORK_WARNING HIDDEN_NOTICE HIDDEN_PATTERNS_NOTICE DIRECTORY "
             "ACTIVE_STATES GOAL_BYTES ANSWER_BYTES MESSAGE_BYTES BASELINE_TEXT "
-            "KEPT_SUFFIX KEPT_TEXT"
+            "KEPT_SUFFIX KEPT_TEXT REQUEST_WORDS REQUEST_WARNINGS SYSTEM_INSTALLS_TEXT"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("

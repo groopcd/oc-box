@@ -5,7 +5,7 @@
 import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show } from "solid-js"
 import {
   AGENT_OPTIONS, agentWord, allows, ANSWER_BYTES, answers, answersFor, appliable, applyRun,
-  APPROVAL_OPTIONS, approvable, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText,
+  APPROVAL_OPTIONS, approvable, asked, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText,
   confirmationGone, confirmOptions, counted, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
   errorText, gate, GOAL_BYTES, headerText, keepsWork, MESSAGE_BYTES, modelList, normalize, notesText,
@@ -702,7 +702,9 @@ function answerActions(app, { run, generation }, request) {
   }
   const allowed = answersFor(request)
   return [
-    allowed.includes("once") && { key: "o", label: "allow once", run: () => send("once", "", "Allowed once.") },
+    allowed.includes("once") && (asked(request)
+      ? { key: "o", label: "approve", run: () => send("once", "", "Approved.") }
+      : { key: "o", label: "allow once", run: () => send("once", "", "Allowed once.") }),
     allowed.includes("run") &&
       { key: "shift+r", label: "allow for this run", run: () => send("run", "", "Allowed for this run.") },
     // Denying allows nothing, so it needs no reading.
@@ -727,7 +729,7 @@ function readDocument(app, kind, reply, id) {
   const title = (heading) => `${heading} · ${runTitle(run)}`
   const document = {
     plan: () => run.plan && {
-      title: title("Plan"), load: still(planText(run.plan)),
+      title: title("Plan"), load: still(planText(run.plan, run.system_installs)),
       actions: approvable(run) ? [approveAction(app, reply)] : [],
     },
     result: () => run.result && { title: title("Results"), load: still(resultText(run)) },

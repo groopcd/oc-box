@@ -1,5 +1,8 @@
 """Packages and services Factory agents ask for: who decides and what is allowed."""
 
+import collections
+import contextlib
+import io
 import json
 from pathlib import Path
 import socket
@@ -9,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import (
+    factory_cli,
     factory_client,
     factory_engine,
     factory_needs,
@@ -365,6 +369,66 @@ class EngineRequestTests(unittest.TestCase):
             with self.assertRaises(factory_engine.Fault):
                 self.engine.op_install({"names": ["tree"]})
         install.assert_called_once_with(("tree",))
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_show_says_what_was_asked_and_how_to_answer(self):
+        run = collections.defaultdict(
+            lambda: None,
+            id="F-" + "0" * 16,
+            state="building",
+            warnings=[],
+            agents=[],
+            notes=[],
+            stages=[],
+            system_installs=True,
+            requests=[
+                {
+                    "id": "q7",
+                    "agent_id": "t1",
+                    "kind": "package",
+                    "action": "system",
+                    "resources": ["tree"],
+                    "patterns": [],
+                    "host": "",
+                    "message": "To list files",
+                    "held": True,
+                }
+            ],
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        shown = output.getvalue()
+        self.assertIn("Question q7 from t1: asks for system packages: tree\n", shown)
+        self.assertIn("  Reason: To list files\n", shown)
+        self.assertIn(protocol.REQUEST_WARNINGS["system"], shown)
+        self.assertIn(protocol.SYSTEM_INSTALLS_TEXT, shown)
+        self.assertIn(f"factory answer {run['id']} q7 once|deny\n", shown)
+
+    def test_system_packages_by_the_supervisor_are_opted_into_on_the_command_line(self):
+        options = factory_cli.parser()
+        goal = options.parse_args(["goal", "--model", "a/b"])
+        self.assertFalse(goal.supervisor_installs)
+        goal = options.parse_args(["goal", "--supervisor-installs"])
+        self.assertTrue(goal.supervisor_installs)
+        start = {
+            "request_key": "a" * 32 + "." + "b" * 32,
+            "base": "HEAD",
+            "goal": "g",
+            "approval": "ask",
+            "permissions": "ask",
+            "max_agents": 3,
+            "planner_model": "a/b",
+            "builder_model": "a/b",
+            "reviewer_model": "a/b",
+            "source": "cli",
+        }
+        # Older clients leave it out, and only a yes or no is accepted.
+        self.assertTrue(protocol.valid_request("orch_start", start))
+        for value, valid in ((True, True), (False, True), ("yes", False), (1, False)):
+            payload = {**start, "system_installs": value}
+            self.assertEqual(protocol.valid_request("orch_start", payload), valid)
 
 
 class Supervised(Engines):

@@ -141,6 +141,20 @@ _KIND_WORDS = {
     "status": "Status",
 }
 _ANSWERED = {"once": "Allowed once.", "run": "Allowed for this run.", "deny": "Denied."}
+
+
+def _asked(request):
+    """Whether the agent asked for a package or service with its request tool."""
+    return request["kind"] in protocol.ASKED_KINDS
+
+
+def _limited(request):
+    """Whether its message says why some answers are missing."""
+    return not _asked(request) and protocol.request_answers(request) != protocol.ANSWERS
+
+
+def _answered(request, answer):
+    return "Approved." if _asked(request) and answer == "once" else _ANSWERED[answer]
 _UNCONFIRMED = "Not confirmed: check the run before trying again. Nothing was retried."
 _STATUS_LOST = (
     "Factory status is unavailable. Your input is kept; this action is disabled "
@@ -218,6 +232,9 @@ def request_parts(request, agent):
             f"This run: {host} for every builder."
         )
         return f"{who} asks to reach:", host, grant
+    if _asked(request):
+        words = protocol.REQUEST_WORDS.get(request["action"], "asks for something")
+        return f"{who} {words}:", "\n".join(request["resources"]), ""
     action = _line(request["action"])
     verb = "run" if action in ("bash", "shell") else f"use {action or 'a tool'} on"
     if "run" not in protocol.request_answers(request):
@@ -234,7 +251,7 @@ def question_content(request, agent):
     """Everything a yes or no would cover."""
     heading, wanted, grant = request_parts(request, agent)
     parts = []
-    if protocol.request_answers(request) != protocol.ANSWERS:
+    if _limited(request):
         # First, so a long command cannot push the reason out of sight.
         parts.append((_line(request["message"]) + "\n", "bold $error"))
     parts.append((heading, "bold $warning"))
@@ -249,7 +266,11 @@ def question_content(request, agent):
 
 def request_details(request):
     lines = []
-    if protocol.request_answers(request) != protocol.ANSWERS:
+    if _asked(request):
+        lines.append((f"Reason: {_line(request['message'])}\n", "$text-muted"))
+        if warning := protocol.REQUEST_WARNINGS.get(request["action"]):
+            lines.append((warning + "\n", "$warning"))
+    elif _limited(request):
         pass  # its message is the reason, shown above the request
     elif request["message"]:
         lines.append((_block(request["message"], "") + "\n", "$text-muted"))
@@ -293,6 +314,8 @@ def plan_content(run):
         for argv in plan["prepare"]:
             parts.append(f"  {_line(command_text(argv))}\n")
     models = run["models"]
+    if run.get("system_installs"):
+        parts.append((f"\n{protocol.SYSTEM_INSTALLS_TEXT}", "$warning"))
     parts.append(
         (
             f"\nUp to {_count(run['max_agents'], 'agent')} · permissions: "
@@ -939,6 +962,7 @@ class _AnswerReview(_OrchModal):
     def __init__(self, scope, generation, run_id, request, content):
         super().__init__(scope, generation, run_id)
         self.request_id, self.content = request["id"], content
+        self.request = request
         self.answers = protocol.request_answers(request)
 
     def compose(self):
@@ -952,6 +976,8 @@ class _AnswerReview(_OrchModal):
             with _WrapRow(classes="orch-modal-buttons"):
                 for answer, label in self.ANSWERS:
                     if answer in self.answers:
+                        if answer == "once" and _asked(self.request):
+                            label = "Approve"
                         yield Button(label, id=f"orch-answer-{answer}")
                 yield Button("Close", id="orch-cancel")
 
@@ -1001,7 +1027,7 @@ class _AnswerReview(_OrchModal):
                     "answer": answer,
                     "message": "",
                 },
-                _ANSWERED[answer],
+                _answered(self.request, answer),
             )
 
     def on_button_pressed(self, event):
@@ -2028,6 +2054,8 @@ class OrchPanel(Vertical, can_focus=True):
                 "$warning" if run.get("recoverable") else "$text-muted",
             ),
         ]
+        if run.get("system_installs"):
+            parts.append(Content.styled(protocol.SYSTEM_INSTALLS_TEXT, "$warning"))
         if detail := stage_detail(run):
             parts.append(Content.styled(_line(detail), "$warning"))
         if waiting:
@@ -2270,8 +2298,14 @@ class OrchPanel(Vertical, can_focus=True):
             "Approve plan" if run and run["state"] == "awaiting_plan" else "Apply",
         )
         short = self.has_class("-short") or self.has_class("-medium")
+        asked = run is not None and any(
+            _asked(item) and (run["id"], item["id"]) == self._request
+            for item in run["requests"]
+        )
         for name, key, label, brief in (
-            ("once", "y", "Allow once", "Once"),
+            ("once", "y", "Approve", "Approve")
+            if asked
+            else ("once", "y", "Allow once", "Once"),
             ("run", "Y", "Allow for this run", "This run"),
         ):
             self.query_one(f"#orch-do-answer-{name}", _Action).label = _key_label(
@@ -2507,8 +2541,8 @@ class OrchPanel(Vertical, can_focus=True):
             self.app._message("The question just changed: read it, then answer.")
             return
         run_id, request_id = self._request
+        request = self._shown_request()
         if not seen:
-            request = self._shown_request()
             self._push(
                 _AnswerReview(
                     self._scope,
@@ -2528,7 +2562,7 @@ class OrchPanel(Vertical, can_focus=True):
                 "message": "",
             },
             self.snapshot["generation"],
-            success=_ANSWERED[answer],
+            success=_answered(request, answer),
         )
 
     def _logged(self):
