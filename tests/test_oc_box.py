@@ -290,6 +290,26 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("--privileged", command)
         self.assertNotIn(f"{Path.home()}:{Path.home()}:rw", volumes)
 
+    def test_local_addresses_are_rewritten_with_or_without_user_information(self):
+        for value, expected in (
+            ("http://127.0.0.1:1", "http://host.containers.internal:1"),
+            ("http://u:p@127.0.0.1:1", "http://u:p@host.containers.internal:1"),
+            ("https://u@localhost/x", "https://u@host.containers.internal/x"),
+            ("http://u:p%40q@[::1]:1/", "http://u:p%40q@host.containers.internal:1/"),
+            ("http://u:p@q@localhost", "http://u:p@q@host.containers.internal"),
+            ("socks5h://u:p@localhost:1", "socks5h://u:p@host.containers.internal:1"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(box.rewrite_localhost(value), expected)
+        for value in (
+            "http://localhost@example.com",
+            "http://u@localhost.example.com",
+            "http://example.com/?next=a@localhost",
+            "localhost,127.0.0.1",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(box.rewrite_localhost(value), value)
+
     def test_unreadable_project_is_reported_before_opencode_starts(self):
         self.data["ready"] = True
         info = {

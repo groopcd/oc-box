@@ -3879,8 +3879,10 @@ def container_cli(data, arguments):
 
 
 def rewrite_localhost(value):
+    # A user name and password may stand between the scheme and the host.
     return re.sub(
-        r"(https?://)(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/]|$)",
+        r"((?:https?|socks[45]h?)://(?:[^/?#\s]*@)?)"
+        r"(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?#]|$)",
         r"\1host.containers.internal",
         value,
     )
