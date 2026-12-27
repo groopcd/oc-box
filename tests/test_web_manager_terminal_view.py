@@ -295,6 +295,33 @@ class ViewportTests(WorkerFixture):
         self.assertEqual(self.pty.read.call_count, 3)
         fed.assert_called_once_with("abcdef")  # Gathered, then emulated once.
 
+    def test_output_left_out_still_returns_the_cursor(self):
+        projection = self.new_view()
+        self.open()
+        projection._emulator = view._StdlibTerminalEmulator(8, 3)
+        projection._emulator.feed(b"\x1b[1;6H")
+        rows = projection._rows
+        projection._feed("x\r\n" * 100 + "\n" * (2 * rows) + "Z")
+        # The bare line feeds keep the column the last Return left.
+        self.assertEqual(projection._emulator.screen.cursor.x, 1)
+
+    def test_a_flood_is_emulated_in_bounded_passes(self):
+        projection = self.new_view()
+        self.open()
+        self.assertIsNotNone(projection.poll())
+        self.pty.read.reset_mock()
+        self.pty.read.side_effect = [b"y" * terminal.MAX_READ] * 32
+        fed = projection._emulator.feed_hook = Mock()
+        with (
+            patch.object(terminal.ManagerTerminal, "output_ready", return_value=True),
+            patch.object(view, "monotonic", return_value=0.0),
+        ):
+            projection.drain()
+        self.assertLessEqual(
+            sum(len(call.args[0]) for call in fed.call_args_list),
+            view._GATHER_CHARS + terminal.MAX_READ,
+        )
+
     def test_drain_keeps_output_for_a_later_viewport(self):
         projection = self.new_view()
         self.open()

@@ -49,6 +49,7 @@ _UNPLAIN_OUTPUT = re.compile(
     "[\x00-\x07\x0e-\x1a\x1c-\x1f\x7f-\x9f]|\x1b(?!\\[[0-9;:]*m)"
 )
 _FEED_CHARS = 2048  # Output emulated between two authority checks.
+_GATHER_CHARS = 64 * 1024  # Most output collected before keys are looked at.
 
 
 def unseen_output(text, rows):
@@ -692,7 +693,10 @@ class ManagerTerminalView:
             getattr(screen, "_bottom", self._rows - 1),
         )
         if tuple(region) == (0, self._rows - 1):
-            text = text[unseen_output(text, self._rows) :]
+            skipped = unseen_output(text, self._rows)
+            if skipped:
+                # What is left out ends in a Return that the rest may rely on.
+                text = "\r" + text[skipped:]
         # Costly sequences must not put off the next authority check for long.
         for at in range(0, len(text), _FEED_CHARS):
             if at and not self._active():
@@ -705,6 +709,7 @@ class ManagerTerminalView:
     def _drain(self):
         end = monotonic() + _DRAIN_SECONDS
         waiting = []
+        gathered = 0
         while self._active():
             filtered = self._worker.read(MAX_READ)
             if not self._active():
@@ -715,10 +720,12 @@ class ManagerTerminalView:
                 if len(filtered.encode("utf-8")) > _MAX_FILTERED_BYTES:
                     raise ValueError
                 waiting.append(filtered)
+                gathered += len(filtered)
             # Gather plain output, which mostly need not be emulated at all.
             if (
                 not self._worker.output_ready()
                 or monotonic() >= end
+                or gathered >= _GATHER_CHARS
                 or _UNPLAIN_OUTPUT.search(filtered)
             ):
                 self._feed("".join(waiting))
