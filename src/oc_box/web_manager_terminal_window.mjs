@@ -24,7 +24,7 @@ function click(event, button, document) {
 
 function key(event, input, document) {
   const view = document.defaultView;
-  if (event.isTrusted !== true || !input.contains(event.target) || !input.contains(event.currentTarget) ||
+  if ((event.isTrusted !== true && event.type !== "compositionend") || !input.contains(event.target) || !input.contains(event.currentTarget) ||
       input.ownerDocument !== document || !input.isConnected || !input.contains(document.activeElement) ||
       !document.hasFocus()) return false;
   if (event.type === "beforeinput") return event instanceof view.InputEvent;

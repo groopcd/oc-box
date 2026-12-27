@@ -983,10 +983,9 @@ export function mountTerminalInput(surface, { input, copy, signal }) {
   control.rows = 1;
   surface.append(control);
   const options = { signal };
+  let composed = null; // What the user's own composition last showed.
   const commit = (event, text) => {
-    if (event.isTrusted && typeof text === "string" && text.length > 0 && text.length <= inputLimit) {
-      input(event, encoder.encode(text));
-    }
+    if (typeof text === "string" && text.length > 0 && text.length <= inputLimit) input(event, encoder.encode(text));
   };
   control.addEventListener("keydown", event => {
     if (!event.isTrusted) return;
@@ -1005,13 +1004,19 @@ export function mountTerminalInput(surface, { input, copy, signal }) {
   control.addEventListener("beforeinput", event => {
     // A composition (dead keys, input methods) must run undisturbed; only its
     // result is sent, from compositionend.
-    if (event.isComposing || event.inputType === "insertCompositionText") return;
+    if (event.isComposing || event.inputType === "insertCompositionText") {
+      if (event.isTrusted) composed = event.data;
+      return;
+    }
     event.preventDefault();
     // Forward only typed text. No drop or autofill.
-    if (event.inputType === "insertText" && event.dataTransfer == null) commit(event, event.data);
+    if (event.isTrusted && event.inputType === "insertText" && event.dataTransfer == null) commit(event, event.data);
   }, options);
   control.addEventListener("compositionend", event => {
-    commit(event, event.data);
+    // Chromium does not mark this event trusted, so it must repeat exactly what
+    // the trusted events of this composition showed.
+    if (event.data === composed) commit(event, event.data);
+    composed = null;
     control.value = "";
   }, options);
   control.addEventListener("input", event => { if (!event.isComposing) control.value = ""; }, options);

@@ -194,8 +194,12 @@ export function createManagerTerminalHandoff(binding, dock, {
     return current() && active.lease === lease;
   }
 
+  // Chromium leaves compositionend untrusted; the input adapter admits it only
+  // for text the user's own composition showed.
+  const genuine = event => event.isTrusted === true || event.type === "compositionend";
+
   function gesture(lease, kind, event) {
-    if (!owns(lease) || !object(event) || event.isTrusted !== true || usedEvents.has(event) ||
+    if (!owns(lease) || !object(event) || !genuine(event) || usedEvents.has(event) ||
         !object(event.currentTarget) || ![1, 2, 3].includes(event.eventPhase) ||
         probe(verifyGesture, active.surface, kind, event) !== true || !owns(lease) ||
         usedEvents.has(event)) return false;

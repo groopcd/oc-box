@@ -1172,7 +1172,11 @@ test("a dead key or input method composes undisturbed and sends its result once"
   f.emit("keydown", { key: "a", code: "KeyA", isComposing: true });
   f.emit("beforeinput", { inputType: "insertCompositionText", data: "\u00e3", isComposing: true });
   assert.deepEqual(f.sent, []);
-  f.emit("compositionend", { data: "\u00e3" });
+  f.emit("compositionend", { data: "forged", isTrusted: false });
+  assert.deepEqual(f.sent, []);
+  f.emit("beforeinput", { inputType: "insertCompositionText", data: "\u00e3", isComposing: true });
+  f.emit("compositionend", { data: "\u00e3", isTrusted: false }); // As Chromium sends it.
+  f.emit("compositionend", { data: "\u00e3", isTrusted: false }); // Not a second time.
   f.emit("compositionend", { data: "" });
   assert.deepEqual(f.sent, ["\u00e3"]);
   assert.equal(f.control.value, "");
