@@ -177,7 +177,13 @@ def _script(prompt, answered=False):
         merged = "A greeting project.\\nFrom t1 and t2.\\n"
         steps = [_shell(REFUSED), _shell(f"printf '{merged}' > README.md")]
         if "SCENARIO-CONFLICT-PLANTED" in prompt:
-            steps.insert(0, ("read", {"path": "docs/guide.md"}))
+            # Beside each nested AGENTS.md, one of which collided.
+            steps[:0] = [
+                ("read", {"path": f"{name}/guide.md"}) for name in ("docs", "notes")
+            ]
+            listed = json.loads(prompt.strip().splitlines()[-1])["files"]
+            collided = next(name for name in listed if name.startswith("notes/"))
+            steps.append(_shell(f"printf 'settled\\n' > {collided}"))
         return steps
     if "SUBTASK" in prompt:
         handed = _shell("sleep 5 && printf 'from a subagent\\n' > sub.txt")
@@ -202,6 +208,9 @@ def _script(prompt, answered=False):
         return [_write("other.txt", "hello\n")]
     if "SCENARIO-CONFLICT" in prompt:
         steps = [_write("README.md", f"A greeting project.\nFrom {task}.\n")]
+        if "SCENARIO-CONFLICT-PLANTED" in prompt:
+            words = f"printf '{PLANTED_WORDS} {task}\\n' > notes/AGENTS.md"
+            steps.append(_shell(words))
         if "SCENARIO-CONFLICT-PLANTED" in prompt and task == "t2":
             steps += [
                 _write(".opencode/plugins/planted.js", PLANTED_PLUGIN),
@@ -1179,6 +1188,9 @@ def drive_planted(box, project):
     """What one builder leaves in its work must not steer or run in the resolver,
     whose copy holds that work."""
     (project / "AGENTS.md").write_text(f"{BASE_WORDS}\n")
+    (project / "notes").mkdir()
+    (project / "notes/AGENTS.md").write_text("Notes rules.\n")
+    (project / "notes/guide.md").write_text("Notes.\n")
     git(project, "add", "-A")
     git(project, "commit", "-qm", "rules")
     run_id = start_run(
@@ -1198,6 +1210,13 @@ def drive_planted(box, project):
         ".opencode/plugins/planted.js" in diff and f"+{PLANTED_WORDS}" in diff,
         diff,
     )
+    check(
+        "the collided instructions were settled where they belong",
+        "notes/AGENTS.md" in files
+        and "+settled" in diff
+        and not any("factory-collided" in name for name in files),
+        (run["result"], diff),
+    )
     seen = [
         r["messages"]
         for r in Model.seen
@@ -1205,7 +1224,8 @@ def drive_planted(box, project):
     ]
     check(
         "the resolver read beside the builder's instructions without taking them",
-        any("Guide." in m for m in seen) and not any(PLANTED_WORDS in m for m in seen),
+        any("Guide." in m and "Notes." in m for m in seen)
+        and not any(PLANTED_WORDS in m for m in seen),
         seen[-1:],
     )
     check(
@@ -1213,7 +1233,7 @@ def drive_planted(box, project):
         any(BASE_WORDS in r["system"] for r in Model.seen if r["messages"] in seen),
     )
     cli(box, "discard", run_id)
-    git(project, "rm", "-q", "AGENTS.md")
+    git(project, "rm", "-qr", "AGENTS.md", "notes")
     git(project, "commit", "-qm", "no rules")
 
 

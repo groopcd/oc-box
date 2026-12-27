@@ -341,29 +341,17 @@ class VerifyTests(SeamFixture):
         self.assertEqual(stages.run_apply(ctx).state, "applied")
         self.assertEqual((self.project / "app.py").read_text(), merged)
 
-    def test_a_resolver_reads_no_instructions_the_agents_changed(self):
-        (self.project / "sub").mkdir()
-        (self.project / "sub/AGENTS.md").write_text("base\n")
+    ASIDE = "docs/AGENTS.md.factory-collided"
+
+    def collided_instructions(self, resolver):
+        """Both builders change an AGENTS.md of the base commit, and app.py."""
+        for name in ("sub", "docs"):
+            (self.project / name).mkdir()
+            (self.project / name / "AGENTS.md").write_text("base\n")
         git(self.project, "add", "-A")
         git(self.project, "commit", "-qm", "rules")
         self.base = git(self.project, "rev-parse", "HEAD")
-        merged = LINES.replace("line 2\n", "both\n")
-        seen = {}
-
-        def resolver(agent, prompt):
-            # A copy that would take configuration from it is never given it.
-            other = self.box.new_agent("reads")
-            other.create(self.base)
-            other.project_config = True
-            with self.assertRaises(engine_stages.StageError):
-                engine_stages.load_bundle(self.box, other, "combined")
-            self.assertEqual(Path(other.clone, "app.py").read_text(), LINES)
-            for name in ("sub/AGENTS.md", "new/AGENTS.md", "docs/AGENTS.md"):
-                path = Path(agent.clone, name)
-                seen[name] = path.read_text() if path.is_file() else None
-            self.write(agent, {"app.py": merged, "docs/AGENTS.md": "settled\n"})
-
-        ctx = self.context(
+        return self.context(
             {
                 "app.py": LINES.replace("line 2\n", "mine\n"),
                 "sub/AGENTS.md": "planted\n",
@@ -376,11 +364,37 @@ class VerifyTests(SeamFixture):
             },
             agents={"resolver": resolver},
         )
+
+    def test_a_resolver_reads_no_instructions_the_agents_changed(self):
+        merged = LINES.replace("line 2\n", "both\n")
+        seen = {}
+
+        def resolver(agent, prompt):
+            # A copy that would take configuration from it is never given it.
+            other = self.box.new_agent("reads")
+            other.create(self.base)
+            other.project_config = True
+            with self.assertRaises(engine_stages.StageError):
+                engine_stages.load_bundle(self.box, other, "combined")
+            self.assertEqual(Path(other.clone, "app.py").read_text(), LINES)
+            names = ("sub/AGENTS.md", "new/AGENTS.md", "docs/AGENTS.md", self.ASIDE)
+            for name in names:
+                path = Path(agent.clone, name)
+                seen[name] = path.read_text() if path.is_file() else None
+            # The collided one is listed under the name it is settled in.
+            self.assertIn(f'"{self.ASIDE}"', prompt)
+            self.assertNotIn('"docs/AGENTS.md"', prompt)
+            self.write(agent, {"app.py": merged, self.ASIDE: "settled\n"})
+
+        ctx = self.collided_instructions(resolver)
         self.assertEqual(self.run_stages(ctx).state, "ready")
+        self.assertEqual(ctx.result["conflicts"], ["app.py", "docs/AGENTS.md"])
+        self.assertNotIn("factory-collided", ctx.diff)
         self.assertEqual(
-            (seen["sub/AGENTS.md"], seen["new/AGENTS.md"]), ("base\n", None)
+            (seen["sub/AGENTS.md"], seen["new/AGENTS.md"], seen["docs/AGENTS.md"]),
+            ("base\n", None, "base\n"),
         )
-        self.assertIn("<<<<<<< ", seen["docs/AGENTS.md"])  # its own to resolve
+        self.assertIn("<<<<<<< ", seen[self.ASIDE])
         self.assertEqual(stages.run_apply(ctx).state, "applied")
         for name, text in (
             ("sub/AGENTS.md", "planted\n"),
@@ -388,6 +402,24 @@ class VerifyTests(SeamFixture):
             ("docs/AGENTS.md", "settled\n"),
         ):
             self.assertEqual((self.project / name).read_text(), text, name)
+        self.assertFalse((self.project / self.ASIDE).exists())
+
+    def test_collided_instructions_left_or_settled_elsewhere_fail(self):
+        merged = LINES.replace("line 2\n", "both\n")
+        for edit in (
+            {"app.py": merged},  # left as it was
+            {"app.py": merged, "docs/AGENTS.md": "settled\n"},  # not where asked
+            {"app.py": merged, self.ASIDE: None},  # removed
+        ):
+            with self.subTest(edit=edit):
+                self.setUp()
+                ctx = self.collided_instructions(
+                    lambda agent, prompt, edit=edit: self.write(agent, edit)
+                )
+                outcome = self.run_stages(ctx)
+                self.assertEqual(
+                    (outcome.state, outcome.reason), ("failed", "conflicts")
+                )
 
     def test_an_unfinished_or_widened_resolution_fails(self):
         def marker_lines_left(text):

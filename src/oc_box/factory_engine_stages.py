@@ -1193,6 +1193,14 @@ _STEP_TIMEOUT = 1800
 _WORK_TIMEOUT = 900  # each preparation or check
 _COMBINED, _SHOWN, _STATE = "combined.bundle", "combined.diff", "combined.json"
 
+
+def _settled_in(path):
+    """The file in which a resolver settles the collided ``path``. OpenCode takes
+    a nested AGENTS.md as instructions, so one is settled under another name."""
+    aside = os.path.basename(path) == "AGENTS.md"
+    return path + ".factory-collided" if aside else path
+
+
 # Shared start of the scripts below, run with python3 -I. argv: clone, arguments.
 # Bundles arrive on standard input.
 _PRELUDE = r"""
@@ -1337,11 +1345,23 @@ _RESOLVE_SCRIPT = (
     _PRELUDE
     + r"""
 base, conflicted = args[0], set(json.loads(args[1]))
+settled_in = json.loads(args[2])
 marker_data, resolved_data = frames()
 marker = fetch(marker_data, "refs/factory/marker")
 resolved = fetch(resolved_data, "refs/factory/resolved")
 if not descends(base, resolved):
     done({"error": "artifact"})
+if settled_in:  # back where they belong, before anything is compared
+    env["GIT_INDEX_FILE"] = os.path.join(clone, ".git", "factory-index")
+    git("read-tree", resolved)
+    for path, aside in settled_in.items():
+        fields = git("--literal-pathspecs", "ls-files", "-s", "-z", "--", aside).split()
+        if not fields or fields[0] not in (b"100644", b"100755"):
+            done({"error": "conflicts"})
+        entry = "%s,%s,%s" % (fields[0].decode(), fields[1].decode(), path)
+        git("update-index", "--add", "--cacheinfo", entry)
+        git("update-index", "--force-remove", "--", aside)
+    resolved = commit_on(base, text("write-tree"))
 changed = git("diff-tree", "-r", "-z", "--no-renames", "--name-only",
               tree(marker), tree(resolved)).split(b"\0")
 # The resolver may only touch what collided, so it cannot drop other work.
@@ -1540,16 +1560,23 @@ def entries(commit):
 
 # For an agent: its OpenCode reads an AGENTS.md beside what it reads, so those the
 # builders changed stand as at base in the working tree. The index, and so the
-# result, keeps theirs; one that collided is the agent's to resolve.
+# result, keeps theirs. A collided one is the agent's to resolve, in the file
+# that ``listed`` names for it, which OpenCode reads as data only.
 if mode == "head" and listed is not None:
-    before = entries(base)
-    for path, (new_mode, oid) in entries(head).items():
-        if os.path.basename(path) != "AGENTS.md" or path in listed:
+    before, after = entries(base), entries(head)
+    for path, (new_mode, oid) in after.items():
+        if os.path.basename(path) != "AGENTS.md":
             continue
-        was = before.get(path)
-        if was == (new_mode, oid) and new_mode != "120000":
+        was, aside = before.get(path), listed.get(path)
+        if aside is None and was == (new_mode, oid) and new_mode != "120000":
             continue
         target = os.path.join(clone, path)
+        if aside is not None:
+            if aside in after:
+                done({"error": "conflicts"})
+            os.rename(target, os.path.join(clone, aside))
+            entry = "%s,%s,%s" % (new_mode, oid, aside)
+            git("update-index", "--add", "--cacheinfo", entry)
         clear(target)
         if was and was[0] != "120000":
             with open(target, "xb") as handle:
@@ -2019,6 +2046,7 @@ def _combine(engine, args):
     return {
         "head": report["head"],
         "conflicts": report["conflicts"][:200],
+        "settle": [_settled_in(path) for path, _ in report["conflicts"][:200]],
         "resolvable": report["resolvable"],
     }
 
@@ -2037,7 +2065,17 @@ def _resolved(engine, args):
             engine,
             agent,
             _RESOLVE_SCRIPT,
-            [base, json.dumps(state["conflicts"])],
+            [
+                base,
+                json.dumps(state["conflicts"]),
+                json.dumps(
+                    {
+                        path: aside
+                        for path in state["conflicts"]
+                        if (aside := _settled_in(path)) != path
+                    }
+                ),
+            ],
             blobs,
         )
         if report.get("empty"):
@@ -2116,7 +2154,8 @@ def _diff_page(engine, args):
 
 
 def _checkout(engine, agent, mode, listed=None):
-    """``listed`` names the collided files for an agent that works in the copy."""
+    """``listed``, for an agent that works in the copy, has for each collided file
+    the one it is settled in."""
     state, shown = _state(engine), b""
     if mode == "review":
         if not state.get("described"):
@@ -2149,9 +2188,8 @@ def load_bundle(engine, agent, name):
     )
     if unresolved and agent.project_config:
         raise StageError("engine")
-    _checkout(
-        engine, agent, "head" if unresolved else "review", state.get("conflicts") or []
-    )
+    listed = {path: _settled_in(path) for path in state.get("conflicts") or []}
+    _checkout(engine, agent, "head" if unresolved else "review", listed)
 
 
 _CHECK_COPIES = {}
