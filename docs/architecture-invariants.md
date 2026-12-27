@@ -594,8 +594,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     never a value, argument or address. The workspace's come from the very setup
     builders are later given, made once; the project's from what the planner's
     own server reports for the base commit, never from a read of its files.
-  - Every remote server is reached only through a relay of the agent's own: a
-    key can sit anywhere in its address. Address and headers stay in engine
+  - A remote server the committed project config defines is not relayed: the
+    agent's OpenCode connects to it over the agent's network, with what the
+    committed files say. Factory adds no key of the user's to it.
+  - Every remote server of the workspace's configuration is reached only through
+    a relay of the agent's own: a key can sit anywhere in its address. Address and headers stay in engine
     memory: never in `Setup.config` or `files`, a `repr`, the box, argv, logs or
     a reply to the coordinator. The box holds the relay's loopback address and
     token.
