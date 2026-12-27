@@ -291,6 +291,17 @@ one-use transfer. The result is a private copy, not a share or a write-back.
 Use this feature only with a workspace you trust to honor the click. See the
 [format, mount and lifetime limits](docs/cli.md#experimental-ctrl-click-host-file-opening).
 
+Before each open, oc-box checks that no container can reach the staging folder:
+the mounts Podman reports for every container, and the mount table of each
+container that is not stopped. An overlay (`:O`) mount that cannot be checked
+also disables opening.
+
+Some limits remain. A deliberately hostile container can narrow the view it
+reports and hide a mount, and a redirected overlay lower folder is not visible
+in that view. Only mounts are checked. The checks run when a file is opened;
+staged copies are kept for about a day, so a mount redirected afterwards could
+reach earlier copies.
+
 ## Opt-in native TUI host clipboard
 
 `--host-clipboard` separately enables a host clipboard reader for this and future

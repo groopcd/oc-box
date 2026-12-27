@@ -14,6 +14,68 @@ from oc_box import file_preview, file_preview_host, oc_box as box, workspace_ser
 RETIRED_SWITCH = "OC_BOX_EXPERIMENTAL_FILE_OPEN"
 
 
+class LiveMountTests(unittest.TestCase):
+    """The mount table a container really has, against the staging folder."""
+
+    HOST = [("0:57", "/", "/run/user/1000", "tmpfs", "rw")]
+
+    def exposure(self, *entries, host=None):
+        tables = {"self": host or self.HOST, 7: list(entries)}
+        with (
+            patch.object(
+                file_preview_host, "_storage_root", return_value="/run/user/1000"
+            ),
+            patch.object(os, "geteuid", return_value=1000),
+            patch.object(
+                file_preview_host,
+                "_mount_table",
+                side_effect=lambda pid="self": tables[pid],
+            ),
+        ):
+            return file_preview_host.staging_exposure(7)
+
+    def test_only_a_mount_covering_the_staging_folder_is_exposure(self):
+        for device, source, exposed in (
+            ("0:57", "/oc-box-open-v2-1000", True),
+            ("0:57", "/oc-box-open-v2-1000/inner", True),
+            ("0:57", "/", True),
+            ("0:57", "/containers/userdata/hosts", False),
+            ("0:57", "/oc-box-open-v2-10001", False),
+            ("0:58", "/oc-box-open-v2-1000", False),
+            ("0:4", "net:[4026531840]", False),
+        ):
+            with self.subTest(device=device, source=source):
+                entry = (device, source, "/anywhere", "tmpfs", "rw")
+                self.assertIs(self.exposure(entry), exposed)
+
+    def test_runtime_folder_inside_a_larger_filesystem(self):
+        host = [
+            ("8:1", "/", "/", "ext4", "rw"),
+            ("8:1", "/srv/runtime", "/run/user/1000", "ext4", "rw"),
+        ]
+        for source, exposed in (("/srv", True), ("/home", False)):
+            entry = ("8:1", source, "/data", "ext4", "rw")
+            self.assertIs(self.exposure(entry, host=host), exposed)
+
+    def test_overlay_writing_into_the_staging_folder_is_exposure(self):
+        for folder, exposed in (
+            ("/run/user/1000/oc-box-open-v2-1000", True),
+            ("/run/user/1000", True),
+            ("/synthetic/upper", False),
+        ):
+            for options in (
+                f"rw,upperdir={folder},workdir=/synthetic/work",
+                f"rw,lowerdir=/synthetic/base:{folder}",
+                f"rw,lowerdir+={folder}",
+            ):
+                entry = ("0:60", "/", "/data", "overlay", options)
+                self.assertIs(self.exposure(entry), exposed, options)
+
+    def test_this_process_mount_table_is_readable(self):
+        points = [entry[2] for entry in file_preview_host._mount_table()]
+        self.assertIn("/", points)
+
+
 class WindowsPathTests(unittest.TestCase):
     """WSL appends Windows folders to PATH; the mount check must not search them."""
 
@@ -122,7 +184,7 @@ class PreviewAdmissionTests(unittest.TestCase):
         self.info = {
             "Id": self.container_id,
             "Config": {"Labels": {box.LABEL: self.data["id"]}},
-            "State": {"Running": True},
+            "State": {"Running": True, "Pid": 4242},
             "Mounts": [
                 {
                     "Type": "bind",
@@ -146,6 +208,10 @@ class PreviewAdmissionTests(unittest.TestCase):
             "Mountpoint": "/synthetic/volume",
             "Labels": {box.LABEL: self.data["id"]},
         }
+
+        live = patch.object(file_preview_host, "staging_exposure", return_value=False)
+        live.start()
+        self.addCleanup(live.stop)
 
     def command(self, args=None, **kwargs):
         return workspace_service.client_command(
@@ -555,6 +621,130 @@ class PreviewAdmissionTests(unittest.TestCase):
             )
             self.assertEqual(mounts.call_count, 3)
 
+            def exposed(*args, refusals, **kwargs):
+                refusals.append("container-mount-exposes-staging")
+
+            mounts.side_effect = exposed
+            with self.assertRaises(file_preview_host.PreviewError) as refused:
+                command.preview_host_open("txt", b"synthetic")
+            self.assertEqual(
+                file_preview_host.safe_open_failure(refused.exception),
+                "container-mount-exposes-staging",
+            )
+            open_artifact.assert_called_once()
+
+    def test_running_containers_are_judged_by_what_is_really_mounted(self):
+        merge = "/synthetic/storage/userdata/overlay/1/merge"
+        managed = "/synthetic/storage/userdata/overlay/1/upper"
+        chosen = self.data["project"] + "/upper"
+        for binds, exposure, state, expected in (
+            ([], False, {}, []),
+            ([], True, {}, ["container-mount-exposes-staging"]),
+            # Podman's own upper folder is beside the mount source.
+            ([f"{merge}:/o:lowerdir=/x,upperdir={managed},workdir=/w"], False, {}, []),
+            # A chosen one that a container could redirect proves nothing.
+            (
+                [f"{merge}:/o:lowerdir=/x,upperdir={chosen},workdir=/w"],
+                False,
+                {},
+                ["overlay-upper-unverified"],
+            ),
+            (
+                [f"{merge}:/o:lowerdir=/x,upperdirx={chosen},workdirx=/w"],
+                False,
+                {},
+                ["overlay-upper-unverified"],
+            ),
+            # Not every storage driver reports the upper folder in the mount table.
+            (
+                [f"{merge}:/o:lowerdir=/x,upperdir=/synthetic/spool,workdir=/w"],
+                False,
+                {},
+                ["overlay-upper-unverified"],
+            ),
+            # fuse-overlayfs reports only Podman's merge folder.
+            ([f"{merge}:/o:bind,slave"], False, {}, ["overlay-mount-unverified"]),
+            ([], False, {"Pid": 0}, ["container-mounts-unverified"]),
+            ([], OSError("gone"), {}, ["container-mounts-unverified"]),
+        ):
+            info = {
+                **self.info,
+                "State": {**self.info["State"], **state},
+                "HostConfig": {"Binds": binds},
+            }
+            entries = [info]
+            if binds:
+                # The overlay appears in the mounts as a bind of its merge folder.
+                entries = [
+                    self.info,
+                    {
+                        **info,
+                        "Id": "e" * 64,
+                        "Mounts": [
+                            {"Type": "bind", "Source": merge, "Destination": "/o"}
+                        ],
+                    },
+                ]
+            listing = "\n".join(entry["Id"] for entry in entries)
+            replies = (
+                listing,
+                json.dumps(entries),
+                json.dumps([self.volume]),
+                listing,
+            )
+            with (
+                self.subTest(expected=expected, binds=binds),
+                patch.object(
+                    file_preview_host,
+                    "staging_exposure",
+                    side_effect=[False, exposure] if binds else [exposure],
+                ),
+                patch.object(
+                    file_preview_host,
+                    "overlaps_staging",
+                    side_effect=lambda path: path == "/synthetic/spool",
+                ),
+                patch.object(box, "workspace_paths", return_value=[]),
+                patch.object(
+                    box,
+                    "podman",
+                    side_effect=[
+                        SimpleNamespace(returncode=0, stdout=reply) for reply in replies
+                    ],
+                ),
+            ):
+                refusals = []
+                # The overlay may belong to any container; the workspace's own
+                # mounts must still be the ordinary ones.
+                sources = file_preview.host_export_mounts(
+                    box, self.data, self.container_id, refusals=refusals
+                )
+                self.assertEqual(
+                    (sources is None, refusals), (bool(expected), expected)
+                )
+
+    def test_every_mount_check_query_gets_the_filtered_path(self):
+        environments = []
+
+        def podman(*args, **kwargs):
+            environments.append(kwargs["env"]["PATH"])
+            return SimpleNamespace(returncode=1, stdout="")
+
+        with (
+            patch.object(
+                box, "maintenance_host_env", return_value={"PATH": "/a:/windows"}
+            ),
+            patch.object(
+                file_preview_host,
+                "without_windows_path",
+                side_effect=lambda env: {**env, "PATH": "/a"},
+            ),
+            patch.object(box, "podman", side_effect=podman),
+        ):
+            file_preview._inspect(box, "container", "synthetic")
+            file_preview.host_export_mounts(box, self.data, self.container_id)
+        self.assertEqual(environments, ["/a", "/a"])
+
     def test_inventory_lists_stopped_mounts_and_refuses_churn_or_external_volume(self):
         other = "e" * 64
         info2 = {
@@ -635,6 +825,7 @@ class PreviewAdmissionTests(unittest.TestCase):
                             "Status": "running",
                             "Running": True,
                             "Paused": False,
+                            "Pid": 8,
                         },
                         "Mounts": [{"Type": "bind", "Source": source}],
                     }
@@ -663,10 +854,10 @@ class PreviewAdmissionTests(unittest.TestCase):
         stopped = {"Status": "exited", "Running": False, "Paused": False}
         self.assertIn(file_preview_host.InactiveMountSource(source), inventory(stopped))
         for state in (
-            {"Status": "paused", "Running": True, "Paused": True},
-            {"Status": "restarting", "Running": False, "Paused": False},
-            {"Status": "exited", "Running": False},
-            {**stopped, "Restarting": True},
+            {"Status": "paused", "Running": True, "Paused": True, "Pid": 7},
+            {"Status": "restarting", "Running": False, "Paused": False, "Pid": 7},
+            {"Status": "exited", "Running": False, "Pid": 7},
+            {**stopped, "Restarting": True, "Pid": 7},
         ):
             with self.subTest(state=state):
                 self.assertIn(source, inventory(state))

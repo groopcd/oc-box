@@ -4124,7 +4124,13 @@ Kitty is not supported by this experiment: its optional terminal remote control
 can inject raw input. The host must have trusted `/usr/bin/xdg-open` and
 `/usr/bin/xdg-mime`, a desktop session (WSLg on Windows), and a private
 `XDG_RUNTIME_DIR`. Incomplete mount inspection
-disables host opening. The check covers the current local Podman store and
+disables host opening. Besides the configured mounts, oc-box reads the mount
+table of every container that is not stopped, and refuses to open when one has
+the staging folder mounted (`container-mount-exposes-staging`), uses an overlay
+upper folder that cannot be checked (`overlay-upper-unverified`), or has an
+overlay mount whose folders Podman does not report, as with fuse-overlayfs
+(`overlay-mount-unverified`). A deliberately hostile container can still narrow
+the view it reports. The check covers the current local Podman store and
 registered projects; it is not a census of other engines or atomic with
 container starts. If a stopped container references a missing mount source,
 oc-box checks the path and its nearest existing parent for overlap. Missing
