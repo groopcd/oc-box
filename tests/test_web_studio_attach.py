@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 from threading import Lock
 from time import monotonic
@@ -118,6 +119,22 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                 owning=owning,
                 control_socket=control_socket,
             )
+
+    def test_a_slow_podman_is_not_reported_as_a_failed_container_check(self):
+        slow = box.BoxError("podman exceeded its 15s timeout; operation stopped.")
+        slow.__cause__ = subprocess.TimeoutExpired("podman", 15)
+        for failure, expected in (
+            (slow, "Podman did not answer in time"),
+            (web_named_protocol.OwnerLeaseError(), "failed validation"),
+        ):
+            with (
+                self.subTest(expected=expected),
+                patch.object(
+                    web_named_protocol, "_running_instance", side_effect=failure
+                ),
+                self.assertRaisesRegex(attach.AttachedStudioError, expected),
+            ):
+                attach.AttachedStudioOwner(box, self.path, self.data, self.connection)
 
     def test_owner_pins_identity_and_tracks_control_socket_liveness(self):
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)

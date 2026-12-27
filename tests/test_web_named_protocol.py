@@ -133,7 +133,7 @@ class OwnerProtocolTests(unittest.TestCase):
             ),
         )
         self.assertTrue(kwargs["private"])
-        self.assertEqual(kwargs["timeout"], 2)
+        self.assertEqual(kwargs["timeout"], 15)
         self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
         self.assertNotIn("SYNTHETIC_PROVIDER_TOKEN", kwargs["env"])
         kwargs["stdout"].write(json.dumps([self.info]).encode())
