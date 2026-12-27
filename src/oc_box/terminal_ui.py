@@ -1,11 +1,13 @@
 """Relay the normal TUI through a PTY, showing progress until it renders text."""
 
 import codecs
+import contextlib
 import errno
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -19,6 +21,135 @@ if __package__:
 else:
     import host_drop_input
     import startup_output
+
+
+# Modes under which the host terminal sends input that the user did not type, or
+# sends Enter as something else (9001, win32 input).
+_REPORTING_MODES = frozenset(
+    (9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048, 9001)
+)
+_CSI = re.compile(rb"\x1b\[([<=>?]?)([0-9;:]*)[ -/]*([@-~])")
+_CSI_TAIL = re.compile(rb"\x1b(?:\[[<=>?]?[0-9;:]*[ -/]*|[()][^\x18\x1a\x1b0-~]*)?\Z")
+# A G0 or G1 character set designation, or a shift between the two.
+_CHARSET = re.compile(rb"\x1b([()])[^\x18\x1a\x1b0-~]*([0-~])|[\x0e\x0f]")
+
+
+class _HostModes:
+    """Follow the modes that the native app left on the host terminal."""
+
+    def __init__(self):
+        self._tail = b""
+        self._reporting = {}
+        self._hidden_cursor = self._no_wrap = False
+        self._newline = self._insert = self._shifted = False
+        self._modify_keys = b""
+        self._alternate = None
+        # Application cursor keys, reverse video and synchronized update.
+        self._other = set()
+        self._charsets = set()  # G0 and G1 when left other than ASCII
+        # Each screen has its own kitty keyboard stack: main, then alternate.
+        self._kitty_depth = [0, 0]
+        self._kitty_flags = [False, False]
+
+    def feed(self, content):
+        data = self._tail + content
+        end = 0
+        for match in _CSI.finditer(data):
+            end = match.end()
+            # Guest output: tracking may miss a mode, never stop forwarding.
+            with contextlib.suppress(Exception):
+                self._apply(*match.groups())
+        for match in _CHARSET.finditer(data):
+            slot, charset = match.groups()
+            if slot is None:
+                self._shifted = match[0] == b"\x0e"
+            elif charset == b"B":
+                self._charsets.discard(slot)
+            else:
+                self._charsets.add(slot)
+        tail = _CSI_TAIL.search(data, end)
+        self._tail = tail.group() if tail and len(tail.group()) <= 64 else b""
+
+    def _apply(self, prefix, parameters, final):
+        if prefix == b"?" and final in (b"h", b"l"):
+            enabled = final == b"h"
+            for number in parameters.split(b";"):
+                mode = int(number) if number.isdigit() and len(number) <= 5 else None
+                if mode == 25:
+                    self._hidden_cursor = not enabled
+                elif mode == 7:
+                    self._no_wrap = not enabled
+                elif mode in (47, 1047, 1049):
+                    if not enabled:
+                        self._kitty_depth[1], self._kitty_flags[1] = 0, False
+                    self._alternate = mode if enabled else None
+                elif mode in (1, 5, 2026):
+                    (self._other.add if enabled else self._other.discard)(mode)
+                elif mode in _REPORTING_MODES:
+                    # Mouse modes replace each other, so keep the latest last.
+                    self._reporting.pop(mode, None)
+                    if enabled:
+                        self._reporting[mode] = None
+        elif not prefix and final in (b"h", b"l"):
+            numbers = parameters.split(b";")
+            if b"20" in numbers:
+                self._newline = final == b"h"
+            if b"4" in numbers:
+                self._insert = final == b"h"
+        elif prefix in (b">", b"=", b"<") and final == b"u":
+            screen = self._alternate is not None
+            if prefix == b"<":
+                count = int(parameters[:5]) if parameters.isdigit() else 1
+                self._kitty_depth[screen] = max(0, self._kitty_depth[screen] - count)
+            elif prefix == b">":
+                self._kitty_depth[screen] += 1
+            else:
+                flags = parameters.partition(b";")[0]
+                self._kitty_flags[screen] = flags not in (b"", b"0")
+        elif prefix == b">" and final == b"m":
+            resource, _, value = parameters.partition(b";")
+            if resource == b"4" and len(value) <= 5:
+                self._modify_keys = b"" if value == b"0" else value
+
+    def _keyboard_off(self, screen):
+        depth = self._kitty_depth[screen]
+        if depth:
+            return b"\x1b[<%du" % depth
+        return b"\x1b[=0u" if self._kitty_flags[screen] else b""
+
+    def restore(self):
+        """Return bytes undoing what an app left on, as when it was killed.
+
+        Nothing is written after an app that switched its own modes off: leaving
+        an alternate screen or keyboard stack it never entered would disturb
+        the user's terminal.
+        """
+        alternate = self._alternate
+        output = "".join(f"\x1b[?{mode}l" for mode in self._reporting).encode()
+        output += "".join(f"\x1b[?{mode}l" for mode in sorted(self._other)).encode()
+        if 1 in self._other:
+            output += b"\x1b>"
+        if self._modify_keys:
+            output += b"\x1b[>4;0m"
+        if self._no_wrap:
+            output += b"\x1b[?7h"
+        if self._newline:
+            output += b"\x1b[20l"
+        if self._insert:
+            output += b"\x1b[4l"
+        if alternate is not None:
+            # Cursor shape and scroll region, then the screen and its keyboard.
+            output += self._keyboard_off(1) + b"\x1b[0 q\x1b[r"
+            output += f"\x1b[?{alternate}l".encode()
+        output += self._keyboard_off(0)
+        # After the screen switch, which brings back a saved cursor's sets.
+        output += b"".join(b"\x1b" + slot + b"B" for slot in sorted(self._charsets))
+        if self._shifted:
+            output += b"\x0f"
+        if self._hidden_cursor:
+            output += b"\x1b[?25h"
+        # CAN ends a sequence cut off by the app's death.
+        return b"\x18\x1b[0m" + output if output else b""
 
 
 class VisibleOutput:
@@ -105,6 +236,7 @@ def run_tui(
         raise ValueError("Host file drops require interactive terminal input/output.")
     if preview_relay is not None and (not interactive or not callable(preview_open)):
         raise ValueError("Host preview opening requires an interactive terminal.")
+    host_modes = _HostModes() if interactive else None
     relay_errors = ()
     if preview_relay is not None:
         if __package__:
@@ -262,6 +394,7 @@ def run_tui(
                         trailing += file_drops.finish_output()
                     trailing = osc52_filter.feed(trailing) + osc52_filter.finish()
                     if trailing:
+                        host_modes.feed(trailing)
                         write_all(output_fd, trailing)
                     break
                 # Clear in the previous, already-forwarded state. The Kitty
@@ -276,6 +409,7 @@ def run_tui(
                 if loading and detector.feed(output):
                     loading = False
                 if output:
+                    host_modes.feed(output)
                     write_all(output_fd, output)
             if input_fd in ready:
                 content = os.read(input_fd, 65536)
@@ -338,6 +472,12 @@ def run_tui(
         if file_drops is not None:
             try:
                 write_all(output_fd, file_drops.stop())
+            except OSError:
+                pass
+        if host_modes is not None:
+            # A stopped or killed app cannot switch its own modes off.
+            try:
+                write_all(output_fd, host_modes.restore())
             except OSError:
                 pass
         if preview_framing_failed:
