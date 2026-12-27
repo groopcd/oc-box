@@ -396,6 +396,10 @@ test("a failed agent gets exactly what the coordinator offers", () => {
   assert.deepEqual(offeredFor(held, "retry"), [failed])
   assert.deepEqual(stoppableAgents(held), [other, failed])
   assert.deepEqual(stopOptions(held).map((option) => option.value), ["keep", "run", "agent:t2", "agent:t1"])
+  const metered = { ...held, usage: { text: "5 of 300 requests" },
+    agents: [{ ...failed, usage: { text: "3 requests" } }, other] }
+  const texts = runLines(metered).map((line) => line.text)
+  assert.ok(texts.includes("Used: 5 of 300 requests") && texts.includes("  3 requests"))
   const older = { ...held, offers: undefined }
   assert.deepEqual([offeredFor(older, "retry"), stoppableAgents(older)], [[], [other]])
   const shown = runLines(held).map((line) => line.text).join("\n")

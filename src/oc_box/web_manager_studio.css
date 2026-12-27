@@ -2764,6 +2764,15 @@ details.studio-orch-card {
   display: none;
 }
 
+.studio-orch tbody td small {
+  display: block;
+  color: var(--workspace-muted);
+}
+
+.studio-orch tbody td small:empty {
+  display: none;
+}
+
 .studio-orch-notes li {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;

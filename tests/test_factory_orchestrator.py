@@ -103,6 +103,20 @@ class ProtocolTests(unittest.TestCase):
         for payload in ({"model": "m"}, {"model": "x/m", "extra": 1}, {"other": 1}):
             self.assertFalse(protocol.valid_request("orch_models", payload))
 
+    def test_usage_is_worded_as_about_so_much(self):
+        for used, words in (
+            ((1, 999), "1 request \u00b7 about 999 tokens"),
+            ((12, 80_400), "12 requests \u00b7 about 80k tokens"),
+            (
+                (111, 713_000, 300, 8_000_000),
+                "111 of 300 requests \u00b7 about 713k of 8M tokens",
+            ),
+            ((2, 999_700), "2 requests \u00b7 about 1M tokens"),
+            ((2, 2_540_000), "2 requests \u00b7 about 2.5M tokens"),
+        ):
+            with self.subTest(used=used):
+                self.assertEqual(protocol.usage_text(*used), words)
+
     def test_request_values_are_bounded_and_printable(self):
         start = {**START, "request_key": request_key("2" * 32)}
 

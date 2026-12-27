@@ -74,7 +74,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   const find = name => panel.querySelector(`[data-orch-${name}]`);
   const ui = Object.fromEntries([
     "connection", "slots", "run-list", "goal", "goal-status", "ack", "notice", "notice-text", "connect",
-    "feedback", "run", "eyebrow", "run-title", "run-summary", "run-confirm", "warnings", "stages",
+    "feedback", "run", "eyebrow", "run-title", "run-summary", "run-usage", "run-confirm", "warnings", "stages",
     "plan", "plan-details", "plan-title", "plan-summary", "plan-tasks", "plan-checks", "plan-prepare", "plan-setup",
     "approve", "agents", "agent-rows", "notes", "note-list", "viewer", "viewer-title", "viewer-status",
     "viewer-body", "viewer-more", "viewer-close", "requests", "attention", "attention-title",
@@ -705,6 +705,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     else if (["failed", "stopped", "uncertain"].includes(current.state)) summary = words.reason || current.summary;
     else if (current.state !== "discarded") summary += " Your checkout is unchanged until you apply.";
     setText(ui["run-summary"], summary.trim());
+    ui["run-usage"].hidden = !current.usage;
+    setText(ui["run-usage"], current.usage ? `Used: ${current.usage.text}` : "");
     const finished = FINISHED.includes(current.state);
     // A write into the checkout cannot be paused or stopped.
     const active = !finished && !["ready", "applying"].includes(current.state);
@@ -804,6 +806,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       open.append(element("strong"), element("small"));
       name.append(open);
       row.append(name, element("td"), element("td"), element("td"));
+      row.cells[1].append(element("span"), element("small"));
       row.cells[2].append(element("span"));
       row.addEventListener("click", event => {
         if (!event.isTrusted || selectedAgent === agent.id) return;
@@ -817,7 +820,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       setText(open.firstElementChild, agent.name);
       setText(open.lastElementChild, agent.name === label(ROLES, agent.role) ? "" : label(ROLES, agent.role));
       open.setAttribute("aria-pressed", String(agent.id === selectedAgent));
-      setText(row.cells[1], modelName(agent.model));
+      setText(row.cells[1].firstElementChild, modelName(agent.model));
+      setText(row.cells[1].lastElementChild, agent.usage?.text ?? "");
       const tones = { needs_you: "warn", working: agent.state === "queued" ? "quiet" : "info", done: "ok", failed: "bad" };
       pill(row.cells[2].firstElementChild, agent.group === "needs_you" ? "Needs you" : label(AGENT_STATES, agent.state),
         tones[agent.group]);

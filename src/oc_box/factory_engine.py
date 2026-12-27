@@ -694,6 +694,7 @@ class Member:
         self.stopping = threading.Event()
         self.watcher = None
         self.attempt = 1  # which try at its task this is
+        self.used = (0, 0)  # model requests and tokens last reported
         self.notes = 0
         self.tools, self.requests_made = (), 0
         self.proxy = self.listener = self.mcp = None
@@ -1537,8 +1538,17 @@ class Engine:
         self._tell(member, "note", to=to, kind=kind, text=text)
         return None
 
+    def _meter(self, member):
+        """Tell the coordinator what the agent has used, when that changed."""
+        spend = member.agent.spend()["agent"]
+        used = spend["used_requests"], spend["used_tokens"]
+        if used != member.used:
+            member.used = used
+            self._tell(member, "update", spend=spend)
+
     def _watch(self, member):
         while not member.stopping.wait(POLL_SECONDS):
+            self._meter(member)
             if not member.agent.alive:
                 self._tell(member, "gone")
                 return

@@ -105,6 +105,7 @@ FINDING_BYTES = 400
 REVIEW_NOTES_BYTES = 1000
 LABEL_BYTES = 80
 FAILURE_BYTES = 200  # why an agent failed, or cannot be retried
+USAGE_BYTES = 100  # what an agent or a run used, in words
 ENTRY_BYTES = 8192  # one transcript entry
 PLAN_REPLY_BYTES = 128 * 1024
 
@@ -496,6 +497,26 @@ def agent_group(state, waiting=False):
     return "needs_you" if waiting else AGENT_GROUPS[state]
 
 
+def _about(tokens):
+    if tokens < 1000:
+        return str(tokens)
+    if tokens < 999_500:
+        return f"{round(tokens / 1000)}k"
+    return f"{tokens / 1_000_000:.1f}".removesuffix(".0") + "M"
+
+
+def usage_text(requests, tokens, max_requests=None, max_tokens=None):
+    """What was used, for every surface. Tokens are "about": a request of unknown
+    size counts as what was reserved for it."""
+    if max_requests is None:
+        plural = "s" * (requests != 1)
+        return f"{requests} request{plural} \u00b7 about {_about(tokens)} tokens"
+    return (
+        f"{requests} of {max_requests} requests \u00b7 about {_about(tokens)} of "
+        f"{_about(max_tokens)} tokens"
+    )
+
+
 # ---- schema -------------------------------------------------------------------
 def _text(limit, *, lines=False, empty=True):
     return lambda value: is_text(value, limit, lines=lines, empty=empty)
@@ -663,6 +684,13 @@ def _run_grouped(run):
     return run["group"] in (RUN_GROUPS[run["state"]], "needs_you")
 
 
+_USED = {
+    "requests": _int(),
+    "tokens": _int(),
+    "text": _text(USAGE_BYTES, empty=False),
+}
+
+
 def _agent_grouped(agent):
     return agent["group"] in (AGENT_GROUPS[agent["state"]], "needs_you")
 
@@ -770,6 +798,7 @@ _AGENT = _object(
     },
     _agent_grouped,
     optional={
+        "usage": _null_or(_object(_USED)),
         "attempt": _int(1, ATTEMPTS),
         "failure": _null_or(
             _object(
@@ -936,6 +965,9 @@ _viewed_run = _object(
     optional={
         # Present only in a run started with it.
         "system_installs": _bool,
+        "usage": _null_or(
+            _object({**_USED, "max_requests": _int(), "max_tokens": _int()})
+        ),
         "offers": _list(
             _object({"action": _choice(OFFERS), "agent_id": _choice(AGENT_IDS)}),
             len(OFFERS) * RUN_AGENTS,

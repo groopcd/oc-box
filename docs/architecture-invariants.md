@@ -783,6 +783,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     client drops when an older coordinator calls the request invalid. Attempts
     and failures are never saved. Dropped tasks are the builders that ended
     stopped, and reviewers, the result and the apply screen name them.
+  - Usage shown per agent and run (`_meter`) is what the engine reports: accept
+    only whole numbers, never let them go down, and use them for nothing but
+    showing; the relay alone enforces the limits. It is kept in memory, and
+    where there is none show nothing rather than zero.
 - **Factory requests for packages and services (`factory_needs.py`,
   `factory_orch.py`, `factory_engine.py`, `factory_note.py`):** Only builders and
   the resolver get `factory_request`. The coordinator decides; the engine only

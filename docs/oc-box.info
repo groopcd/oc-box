@@ -3174,11 +3174,19 @@ fails the run; a builder or the resolver that spends one waits for you,
 and a reviewer that does counts as a missing review.  The run or agent
 says whose limit it was, an agent's or the run's, and whether requests
 or tokens ran out; after the coordinator restarts a failed run says only
-that a limit was reached.  Builders, the resolver and reviewers are told
-these numbers.  The limits are fixed and are not a money limit: there is
-no daily or per-workspace cap, several runs can be unfinished at once,
-and your provider bills or counts every request.  Watch your provider's
-usage page.
+that a limit was reached.
+
+While a run goes on, ‘show’, Studio, the dashboard and the ‘/factory’
+screens say what each agent and the whole run used so far, for example
+‘111 of 300 requests · about 713k of 8M tokens’, and the apply screen
+says it for the run.  The run's numbers include every attempt.  Tokens
+are "about", because a request whose size the provider did not report
+counts as what was reserved for it.  They are not prices.  They are kept
+only while the coordinator runs; after a restart nothing is shown.
+Builders, the resolver and reviewers are told these numbers.  The limits
+are fixed and are not a money limit: there is no daily or per-workspace
+cap, several runs can be unfinished at once, and your provider bills or
+counts every request.  Watch your provider's usage page.
 
 4.27 factory — sandbox limits and what is not protected
 =======================================================
@@ -8357,20 +8365,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options271880
-Node: Lifecycle and persistence376186
-Node: Distribution images379625
-Node: Sessions and recovery385284
-Node: Devices and host permissions392372
-Node: Resource reports394729
-Node: Configuration and environment397091
-Node: Files418282
-Node: Exit status429280
-Node: Examples430688
-Node: Troubleshooting432856
-Node: Installation and manuals446358
-Node: Authors and license457149
-Node: See also457756
+Node: Options272385
+Node: Lifecycle and persistence376691
+Node: Distribution images380130
+Node: Sessions and recovery385789
+Node: Devices and host permissions392877
+Node: Resource reports395234
+Node: Configuration and environment397596
+Node: Files418787
+Node: Exit status429785
+Node: Examples431193
+Node: Troubleshooting433361
+Node: Installation and manuals446863
+Node: Authors and license457654
+Node: See also458261
 
 End Tag Table
 

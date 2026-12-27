@@ -612,6 +612,7 @@ class RunAgent:
         self.failure = None  # its reason
         self.why = ""
         self.confirmed = None  # whether its attempt is known to be stopped
+        self.used = None  # (model requests, tokens) of this attempt
 
 
 class Request:
@@ -717,6 +718,7 @@ class Run:
         self.failure = self.failed_stage = None
         self.limit = ""  # whose budget ran out; names a task, so never saved
         self.spent = False  # the run's own budget is used up
+        self.used = None  # (model requests, tokens) of all its attempts
         self.link = None
         self.identity = self.stop_baseline = None
         self.verify = False  # stored results to check again after a restart
@@ -1250,6 +1252,7 @@ class Orchestrator:
         with self.lock:
             self._set_changes(agent, finished.get("changes"), finished.get("total"))
             spend = finished.get("spend")
+            self._meter(run, agent, spend)
             if isinstance(spend, dict):
                 self._log(
                     run,
@@ -1259,6 +1262,22 @@ class Orchestrator:
                     f"{spend.get('used_tokens', 0)} tokens",
                 )
         return finished
+
+    def _meter(self, run, agent, spend):
+        """Count what an engine says an attempt has used so far; True when that
+        grew. For showing only: the engine's relay enforces the limits."""
+        spend = spend if isinstance(spend, dict) else {}
+        used = spend.get("used_requests"), spend.get("used_tokens")
+        if not all(type(value) is int and 0 <= value < 10**12 for value in used):
+            return False
+        before = agent.used or (0, 0)
+        after = max(used[0], before[0]), max(used[1], before[1])
+        if after == agent.used:
+            return False
+        agent.used = after
+        total = run.used or (0, 0)
+        run.used = tuple(t + new - old for t, new, old in zip(total, after, before))
+        return True
 
     def _set_changes(self, agent, changes, total):
         if agent.id not in protocol.TASK_IDS:
@@ -1283,9 +1302,23 @@ class Orchestrator:
         agent.changes_total = total if type(total) is int and total >= 0 else len(found)
 
     def _discard_agent(self, run, agent):
+        def done(data, error):
+            with self.lock:
+                if error is None and self._last_spend(run, agent, data):
+                    self._touch(run)
+
         link = run.link
         if link is not None:
-            link.post("discard", {"agent": agent.id})
+            link.post("discard", {"agent": agent.id}, done)
+
+    def _last_spend(self, run, agent, discarded):
+        """What a discard's reply says the attempt and its run used."""
+        spend = discarded.get("spend")
+        spend = spend if isinstance(spend, dict) else {}
+        budget = spend.get("run")
+        if isinstance(budget, dict) and budget.get("exhausted"):
+            run.spent = True
+        return self._meter(run, agent, spend.get("agent"))
 
     def _drive(self, run):
         try:
@@ -1673,11 +1706,11 @@ class Orchestrator:
 
         def done(data, error):
             with self.lock:
+                if error is None:
+                    self._last_spend(run, agent, data)
                 if run.agents.get(agent.id) is not agent or run.cancelled:
                     return
                 agent.confirmed = error is None and data.get("stopped") is True
-                if error is None:
-                    self._note_spend(run, data.get("spend"))
                 self._touch(run)
 
         if link is None:
@@ -1685,12 +1718,6 @@ class Orchestrator:
         else:
             link.post("discard", {"agent": agent.id}, done)
         self._touch(run)
-
-    def _note_spend(self, run, spend):
-        """What an engine says was used; untrusted."""
-        budget = spend.get("run") if isinstance(spend, dict) else None
-        if isinstance(budget, dict) and budget.get("exhausted"):
-            run.spent = True
 
     def _builder_prompt(self, run, agent):
         task = next(t for t in run.plan["tasks"] if t["id"] == agent.id)
@@ -1860,6 +1887,11 @@ class Orchestrator:
             elif kind == "requests" and isinstance(event.get("requests"), list):
                 self._reconcile(run, agent, event["requests"])
             elif kind == "update":
+                grew = self._meter(run, agent, event.get("spend"))
+                if "latest" not in event:  # only the numbers moved
+                    if grew:
+                        self._touch(run)
+                    return
                 if not agent.failure:
                     latest = str(event.get("latest", ""))
                     agent.latest = latest[: protocol.LATEST_BYTES + 1]
@@ -2635,10 +2667,13 @@ class Orchestrator:
             "result": self._result_view(run),
         }
         if extras:
+            limits = factory_relay.RUN_REQUESTS, factory_relay.RUN_TOKENS
+            view["usage"] = _usage(run.used, *limits)
             view["offers"] = _offers(run)
             held = _held(run)
             for item, agent in zip(view["agents"], run.agents.values()):
                 why = _no_retry(run, agent) if agent in held else ""
+                item["usage"] = _usage(agent.used)
                 item["attempt"] = agent.attempt
                 item["failure"] = agent.failure and {
                     "reason": agent.failure,
@@ -3858,6 +3893,18 @@ def _summary(run, unloaded):
 def _may_apply(run):
     """Whether its results can still reach the checkout."""
     return run.state in ("ready", "applying", "uncertain")
+
+
+def _usage(used, max_requests=None, max_tokens=None):
+    """A view's ``usage``: nothing rather than zero where nothing was reported,
+    as after a restart."""
+    if used is None:
+        return None
+    view = {"requests": used[0], "tokens": used[1]}
+    if max_requests is not None:
+        view |= {"max_requests": max_requests, "max_tokens": max_tokens}
+    view["text"] = protocol.usage_text(*used, max_requests, max_tokens)
+    return view
 
 
 def _held(run):

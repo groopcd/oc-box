@@ -1791,6 +1791,96 @@ class RetryTests(OrchestratorCase):
             self.assertNotIn("offers", self.extras(run_id))
 
 
+class UsageTests(OrchestratorCase):
+    @staticmethod
+    def spend(requests, tokens, **run):
+        return {
+            "used_requests": requests,
+            "used_tokens": tokens,
+            "run": run,
+        }
+
+    def used(self, run_id):
+        """What each agent and the run are said to have used."""
+        run = self.extras(run_id)
+        numbers = {
+            agent["id"]: (agent["usage"]["requests"], agent["usage"]["tokens"])
+            for agent in run["agents"]
+            if agent["usage"]
+        }
+        usage = run["usage"]
+        return numbers, usage and (usage["requests"], usage["tokens"])
+
+    def emit(self, run_id, agent, **spend):
+        self.engines.emit("update", agent, run=run_id, spend=spend)
+
+    def test_numbers_move_during_a_turn_and_never_go_down(self):
+        run_id = self.building()
+        self.assertEqual(self.used(run_id), ({}, None))  # nothing told yet
+        self.emit(run_id, "planner", used_requests=2, used_tokens=30)
+        planner = {"planner": (2, 30)}
+        self.until(lambda: self.used(run_id) == (planner, (2, 30)))
+        self.emit(run_id, "t1", used_requests=3, used_tokens=80_000)
+        t1 = {**planner, "t1": (3, 80_000)}
+        self.until(lambda: self.used(run_id) == (t1, (5, 80_030)))
+        revision = self.view(run_id)["revision"]
+        for spend in (
+            {"used_requests": 1, "used_tokens": 10},
+            {"used_requests": 9},
+            {"used_requests": -1, "used_tokens": 1},
+            {"used_requests": True, "used_tokens": 1},
+            {"used_requests": "9", "used_tokens": 1},
+            {"used_requests": 1e30, "used_tokens": 1},
+        ):
+            self.emit(run_id, "t1", **spend)
+        self.assertEqual(self.used(run_id), (t1, (5, 80_030)))
+        self.assertEqual(self.view(run_id)["revision"], revision)
+        self.assertEqual(
+            self.extras(run_id)["usage"],
+            {
+                "requests": 5,
+                "tokens": 80_030,
+                "max_requests": 300,
+                "max_tokens": 8_000_000,
+                "text": "5 of 300 requests \u00b7 about 80k of 8M tokens",
+            },
+        )
+        agent = self.extras(run_id)["agents"][1]["usage"]
+        self.assertEqual(agent["text"], "3 requests \u00b7 about 80k tokens")
+        # An older client is sent none of it, and the line it has stays.
+        self.assertNotIn("usage", self.view(run_id))
+        self.assertNotIn("usage", self.view(run_id)["agents"][1])
+
+    def test_the_run_total_keeps_every_attempt_and_a_restart_shows_nothing(self):
+        self.engines.override["discard"] = lambda link, args: {
+            "stopped": True,
+            "spend": {"agent": {"used_requests": 4, "used_tokens": 500}, "run": {}},
+        }
+        run_id = self.building()
+        self.emit(run_id, "planner", used_requests=2, used_tokens=30)
+        self.emit(run_id, "t1", used_requests=3, used_tokens=400)
+        self.engines.idle("t1", run=run_id, outcome="failed")
+        self.held(run_id, "t1")
+        self.assertEqual(self.used(run_id)[1], (6, 530))  # the discard's numbers
+        self.call(
+            "orch_retry_agent", run_id=run_id, agent_id="t1", attempt=2, message=""
+        )
+        self.assertNotIn("t1", self.used(run_id)[0])  # a new attempt
+        self.engines.emit(
+            "update",
+            "t1",
+            run=run_id,
+            attempt=2,
+            spend={"used_requests": 1, "used_tokens": 100},
+        )
+        self.until(lambda: self.used(run_id)[1] == (7, 630))
+        self.shut_down()
+        self.start_coordinator()
+        run = self.extras(run_id)
+        self.assertIsNone(run["usage"])
+        self.assertEqual({agent["usage"] for agent in run["agents"]}, {None})
+
+
 class PlannedCheckTests(OrchestratorCase):
     """The planner's checks are tried on the unchanged code before anything else."""
 

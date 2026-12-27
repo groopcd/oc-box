@@ -202,6 +202,18 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             stopped = ("orch_stop_agent", {"run_id": run_id, "agent_id": "t1"})
             self.assertEqual(self.writes(fake)[1:], [stopped])
 
+    async def test_model_usage_is_shown_for_the_run_and_the_selected_agent(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            app.query_one("#orch-agents", DataTable).move_cursor(row=1)
+            await self.settle(app, pilot)
+            self.assertNotIn("Used:", text(app, "#orch-head"))
+            fake.meter(fake.run_ids[0])
+            await self.refresh(app, pilot, panel)
+            total = "12 of 300 requests \u00b7 about 80k of 8M tokens"
+            self.assertIn(f"Used: {total}", text(app, "#orch-head"))
+            own = "used 12 requests \u00b7 about 80k tokens"
+            self.assertIn(own, text(app, "#orch-agent"))
+
     async def test_pause_resume_and_stop_run(self):
         async with self.dashboard() as (app, pilot, fake, panel):
             await self.press(app, pilot, "space")

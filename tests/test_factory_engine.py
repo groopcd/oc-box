@@ -455,6 +455,19 @@ class DiscardTests(unittest.TestCase):
             self.engine.op_open({"agent": "t1"})
         self.assertIn("t1", self.engine.opening)
 
+    def test_usage_is_told_when_it_changes(self):
+        sent, spent = [], {"used_requests": 0, "used_tokens": 0}
+        self.engine.send = sent.append
+        agent = SimpleNamespace(spend=lambda: {"agent": dict(spent)})
+        member = factory_engine.Member("t1", agent)
+        self.engine._meter(member)
+        spent.update(used_requests=1, used_tokens=15)
+        self.engine._meter(member)
+        self.engine._meter(member)
+        self.assertEqual(
+            sent, [{"event": "update", "agent": "t1", "spend": spent}]
+        )
+
     def test_events_of_a_later_attempt_say_which(self):
         sent = []
         self.engine.send = sent.append

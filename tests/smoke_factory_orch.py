@@ -1287,6 +1287,14 @@ def drive_planted(box, project, *, retried=False):
         run["state"] == "ready" and "planted-ran.txt" not in files,
         run,
     )
+    used = {a["id"]: (a["usage"] or {}).get("requests", 0) for a in run["agents"]}
+    total = (run["usage"] or {}).get("requests", 0)
+    check(
+        "usage is said for each agent, and the run's total keeps every attempt",
+        all(used.values())
+        and (total > sum(used.values()) if retried else total == sum(used.values())),
+        (run["usage"], used),
+    )
     check(
         "the builder's files are still in the result",
         ".opencode/plugins/planted.js" in diff and f"+{PLANTED_WORDS}" in diff,

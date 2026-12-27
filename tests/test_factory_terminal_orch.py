@@ -127,6 +127,20 @@ class ConfirmationTests(unittest.TestCase):
     def applied(self, fake):
         return [payload for action, payload in fake.calls if action == "orch_apply"]
 
+    def test_usage_and_dropped_tasks_are_said_before_the_code(self):
+        with self.fake() as fake:
+            run = fake._runs[0]
+            fake.meter(run.view["id"])
+            builder = next(a for a in run.view["agents"] if a["id"] == "t1")
+            builder.update(state="stopped", group="failed")
+            seen = []
+            self.assertIs(
+                self.confirm(fake, at_code=lambda: seen.append(self.said())), True
+            )
+            used = "Used: 12 of 300 requests \u00b7 about 80k of 8M tokens"
+            self.assertIn(used, seen[0])
+            self.assertIn(f"{protocol.DROPPED_TEXT} t1", seen[0])
+
     def test_the_code_applies_after_making_sure_the_coordinator_runs(self):
         with self.fake() as fake:
             self.assertIs(self.confirm(fake), True)

@@ -671,6 +671,7 @@ export function runLines(run) {
   if (run.recoverable) add(`  oc-box factory recover ${name(run.id)}`, "warn")
   const detail = stageDetail(run)
   if (detail) add(detail, "muted")
+  if (run.usage) add(`Used: ${one(run.usage.text)}`, "muted")
   for (const warning of run.warnings) add(`! ${word(WARNING_TEXT, warning)}`, "warn")
   if (run.requests.length) {
     add("")
@@ -687,6 +688,7 @@ export function runLines(run) {
     for (const agent of run.agents) {
       add(`${name(agent.name).padEnd(column)}  ${agentWord(agent).padEnd(10)} ${one(agent.latest)}`,
         agent.group === "needs_you" ? "warn" : agent.state === "failed" ? "error" : "base")
+      if (agent.usage) add(`  ${one(agent.usage.text)}`, "muted")
       if (agent.failure) add(`  ${failureText(agent)}`, "warn")
     }
   }

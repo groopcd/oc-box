@@ -609,9 +609,11 @@ class _Confirm:
             return problem
         run = reply["run"]
         self.clear()
+        usage = run.get("usage")
         self.show(
             f"\nApply to your checkout: {_named(run)}\n"
-            "The Factory screens inside OpenCode asked for this. Any program in the\n"
+            + (f"Used: {usage['text']}\n" if usage else "")
+            + "The Factory screens inside OpenCode asked for this. Any program in the\n"
             "workspace can ask too. Nothing is applied unless you type the code\n"
             "shown at the end. Ctrl-C leaves.\n"
         )

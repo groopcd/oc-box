@@ -2094,6 +2094,8 @@ class OrchPanel(Vertical, can_focus=True):
         ]
         if run.get("system_installs"):
             parts.append(Content.styled(protocol.SYSTEM_INSTALLS_TEXT, "$warning"))
+        if usage := run.get("usage"):
+            parts.append(Content.styled(f"Used: {usage['text']}", "$text-muted"))
         if detail := stage_detail(run):
             parts.append(Content.styled(_line(detail), "$warning"))
         if waiting:
@@ -2241,11 +2243,16 @@ class OrchPanel(Vertical, can_focus=True):
         widget = self.query_one("#orch-agent", Static)
         agent = self._agent_record()
         failure = agent and agent.get("failure")
-        if agent is None or not (agent["task"] or agent["changes"] or failure):
+        usage = agent and agent.get("usage")
+        if agent is None or not (
+            agent["task"] or agent["changes"] or failure or usage
+        ):
             widget.display = False
             return
         widget.display = True
         parts = []
+        if usage:
+            parts.append(f"{_line(agent['name'])} used {usage['text']}\n")
         if failure:
             attempt = f"attempt {agent['attempt']} of {protocol.ATTEMPTS}"
             words = f"Failed ({attempt}): {failure['text']} {failure['no_retry']}"

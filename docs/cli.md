@@ -2858,7 +2858,15 @@ much is used. A limit a planner spends fails the run; a builder or the resolver
 that spends one waits for you, and a reviewer that does counts as a missing
 review. The run or agent says whose limit it was, an agent's or the run's, and
 whether requests or tokens ran out; after the coordinator restarts a failed run
-says only that a limit was reached. Builders, the resolver and
+says only that a limit was reached.
+
+While a run goes on, `show`, Studio, the dashboard and the `/factory` screens say
+what each agent and the whole run used so far, for example
+`111 of 300 requests · about 713k of 8M tokens`, and the apply screen says it for
+the run. The run's numbers include every attempt. Tokens are "about", because a
+request whose size the provider did not report counts as what was reserved for
+it. They are not prices. They are kept only while the coordinator runs; after a
+restart nothing is shown. Builders, the resolver and
 reviewers are told these numbers. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be
 unfinished at once, and your provider bills or counts every request. Watch your
 provider's usage page.

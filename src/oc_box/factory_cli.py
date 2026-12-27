@@ -283,6 +283,8 @@ def _print_run(protocol, run):
     )
     if run.get("system_installs"):
         print(protocol.SYSTEM_INSTALLS_TEXT)
+    if usage := run.get("usage"):
+        print("Used: " + usage["text"])
     print(
         "Stages: "
         + ", ".join(
@@ -328,6 +330,8 @@ def _print_run(protocol, run):
             f"  {agent['id']}  {agent['name']}  {agent['state']}{files}"
             f"  {agent['latest']}"
         )
+        if usage := agent.get("usage"):
+            print("    Used: " + usage["text"])
         if failure := agent.get("failure"):
             attempt = f"attempt {agent['attempt']} of {protocol.ATTEMPTS}"
             words = f"Failed ({attempt}): {failure['text']}"

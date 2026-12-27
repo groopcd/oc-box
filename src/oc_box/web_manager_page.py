@@ -157,6 +157,7 @@ _FACTORY = b"""\
         </div>
         <h3 id="studio-orch-run-title" data-orch-run-title tabindex="-1"></h3>
         <p class="studio-orch-muted" data-orch-run-summary></p>
+        <p class="studio-orch-muted" data-orch-run-usage hidden></p>
         <div class="studio-orch-confirm" data-orch-run-confirm hidden></div>
         <ul class="studio-orch-warnings" data-orch-warnings></ul>
         <ol class="studio-orch-stages" data-orch-stages aria-label="Stages"></ol>

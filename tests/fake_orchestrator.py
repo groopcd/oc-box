@@ -539,6 +539,21 @@ class FakeOrchestrator:
             )
             self._touch(run)
 
+    def meter(self, run_id, agent_id="t1"):
+        """An agent's and its run's model usage, as the coordinator words it."""
+        with self._lock:
+            run = self._find(run_id)
+            for holder, limits in (
+                (self._agent_of(run, agent_id), ()),
+                (run.view, (300, 8_000_000)),
+            ):
+                usage = {"requests": 12, "tokens": 80_000}
+                if limits:
+                    usage |= {"max_requests": limits[0], "max_tokens": limits[1]}
+                text = protocol.usage_text(12, 80_000, *limits)
+                holder["usage"] = {**usage, "text": text}
+            self._touch(run)
+
     def _held(self, view):
         return [
             agent
@@ -732,12 +747,15 @@ class FakeOrchestrator:
         view = copy.deepcopy(self._find(run_id).view)
         for agent in view["agents"]:
             if extras:
+                agent.setdefault("usage", None)
                 agent.setdefault("attempt", 1)
                 agent.setdefault("failure", None)
             else:
+                agent.pop("usage", None)
                 agent.pop("attempt", None)
                 agent.pop("failure", None)
         if extras:
+            view.setdefault("usage", None)
             view["offers"] = self._offers(view)
             if view["result"] is not None:
                 view["result"]["dropped"] = [
