@@ -884,7 +884,7 @@ Of the rest of your setup, what could hold a key is left out: of the web search 
 
 A skill folder your settings name is shared only when it is one of the @code{.claude}, @code{.agents} or @code{.opencode} skill folders, or when it is in no hidden folder of your home and is named @code{skill} or @code{skills}, holds a @code{SKILL.md} or holds only folders with one each. Outside those @code{.claude}, @code{.agents} and @code{.opencode} folders, agents read only the folders that hold a @code{SKILL.md}, not other files beside them.
 
-Skill folders are shared whole, and the plugin settings that agents get are passed to them as written. Beyond what is left out above, nothing filters either, so a secret you put in one of them reaches agents. This is a known, accepted limit.
+Agents get each shared skill folder whole, with everything in it, and the plugin settings they get are passed to them as written. Beyond what is left out above, nothing filters either, so a secret you put in one of them reaches agents. This is a known, accepted limit.
 
 Agents never get what oc-box adds to your workspace for its own session: its plugins, its @code{oc-box-guide} skill and the launch note about the container that it appends to your global instructions. Your own instructions are kept.
 
@@ -1082,7 +1082,7 @@ Not protected:
 
 @itemize @bullet
 @item
-Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. A planner or builder can also send it to any public server.
+Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. The planner, builders and the conflict resolver can also send it to any public server.
 @item
 @code{ask} does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
 @item

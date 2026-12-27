@@ -2653,10 +2653,10 @@ hidden folder of your home and is named ‘skill’ or ‘skills’, holds a
 ‘.claude’, ‘.agents’ and ‘.opencode’ folders, agents read only the
 folders that hold a ‘SKILL.md’, not other files beside them.
 
-Skill folders are shared whole, and the plugin settings that agents get
-are passed to them as written.  Beyond what is left out above, nothing
-filters either, so a secret you put in one of them reaches agents.  This
-is a known, accepted limit.
+Agents get each shared skill folder whole, with everything in it, and
+the plugin settings they get are passed to them as written.  Beyond what
+is left out above, nothing filters either, so a secret you put in one of
+them reaches agents.  This is a known, accepted limit.
 
 Agents never get what oc-box adds to your workspace for its own session:
 its plugins, its ‘oc-box-guide’ skill and the launch note about the
@@ -3104,8 +3104,9 @@ Not protected:
    • Anything an agent can read can reach its model provider: your
      committed files and their history, the parts of your OpenCode setup
      above with any key written in them, and, for builders, the command
-     lines and environment variables of the local servers you listed.  A
-     planner or builder can also send it to any public server.
+     lines and environment variables of the local servers you listed.
+     The planner, builders and the conflict resolver can also send it to
+     any public server.
    • ‘ask’ does not ask about every change.  Writes by MCP or plugin
      tools your rules allow, and edits of scripts that the project's
      existing configuration runs, need no approval.
@@ -8196,20 +8197,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options264080
-Node: Lifecycle and persistence368376
-Node: Distribution images371030
-Node: Sessions and recovery376689
-Node: Devices and host permissions383659
-Node: Resource reports386016
-Node: Configuration and environment388378
-Node: Files409569
-Node: Exit status420567
-Node: Examples421975
-Node: Troubleshooting424143
-Node: Installation and manuals436898
-Node: Authors and license447689
-Node: See also448296
+Node: Options264138
+Node: Lifecycle and persistence368434
+Node: Distribution images371088
+Node: Sessions and recovery376747
+Node: Devices and host permissions383717
+Node: Resource reports386074
+Node: Configuration and environment388436
+Node: Files409627
+Node: Exit status420625
+Node: Examples422033
+Node: Troubleshooting424201
+Node: Installation and manuals436956
+Node: Authors and license447747
+Node: See also448354
 
 End Tag Table
 

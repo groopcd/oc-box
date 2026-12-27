@@ -580,9 +580,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     a plugin it cannot load without an error. A user-level policy lets it load
     against a project's, and a server that does not list it as active is refused.
     A planner does not rely on it, so a guard that a new OpenCode breaks stops
-    the run before any server starts. When the image moves to a new OpenCode, check the
-    order of the guard, the policy precedence and that no server starts before
-    plugins are active with `tests/smoke_factory_agent_mcp.py`.
+    the run before any server starts. When the image moves to a new OpenCode,
+    check the order of the guard, the policy precedence and that no server starts
+    before plugins are active with `tests/smoke_factory_agent_mcp.py`.
   - A plan lists the servers (`setup`) by name, program and variable names only,
     never a value, argument or address. The workspace's come from the very setup
     builders are later given, made once; the project's from what the planner's

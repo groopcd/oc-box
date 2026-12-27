@@ -311,9 +311,9 @@ under `oc-box factory`;
 **What Factory agents can read and send:** your committed files with their
 history, your OpenCode instructions, skills and plugins, and, for builders, the
 command lines and environment variables of the local MCP servers you list. The
-planner and builders can reach public websites, so anything they can read can be
-sent there as well as to your model provider, and web searches go to Exa unless
-you name another provider. See
+planner, builders and the conflict resolver can reach public websites, so
+anything they can read can be sent there as well as to your model provider, and
+web searches go to Exa unless you name another provider. See
 [the limits and risks](docs/cli.md#factory--sandbox-limits-and-what-is-not-protected).
 
 <a id="integrations-and-permissions"></a>

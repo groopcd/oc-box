@@ -2,8 +2,9 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 27 December 2026: **approved, mostly built; not publishable yet**. A failed check still blocks apply: applying changes whose check also
-failed before them was proposed and declined.
+Status, 27 December 2026: **approved, mostly built; not publishable yet**. A
+failed check still blocks apply: applying changes whose check also failed before
+them was proposed and declined.
 
 ## Where it stands
 
@@ -263,9 +264,9 @@ The maintainer accepted these two after the security review.
   can still edit a script that the project's own plugin or MCP server runs, and
   it then runs without a prompt, with the listed servers' keys available.
   Formatters are not among them: they are off in `ask`.
-- Skill folders from the user's setup are shared whole, and allowed plugin
-  settings are passed to agents as written, so a secret placed in either reaches
-  agents. Nothing filters it.
+- Skill folders from the user's setup are shared whole (each folder that is
+  shared), and allowed plugin settings are passed to agents as written, so a
+  secret placed in either reaches agents. Nothing filters it.
 
 ## Build plan
 

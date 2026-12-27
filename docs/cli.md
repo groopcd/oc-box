@@ -2299,11 +2299,10 @@ own message. `show` lists notes and whether they were delivered.
 
 ### factory — MCP servers and their keys
 
-Builders get the MCP servers of the workspace's
-OpenCode configuration and of your project's committed configuration. The
-conflict resolver gets only your remote ones. The planner and reviewers use none;
-the planner is also refused every MCP and plugin tool. What happens to a server
-depends on what it is:
+Builders get the MCP servers of the workspace's OpenCode configuration and of
+your project's committed configuration. The conflict resolver gets only your
+remote ones. The planner and reviewers use none; the planner is also refused
+every MCP and plugin tool. What happens to a server depends on what it is:
 
 * A local server, from either configuration or added by a plugin, starts only
   when you list its name with `tool-keys`: it runs the program it names, and its
@@ -2391,10 +2390,10 @@ home and is named `skill` or `skills`, holds a `SKILL.md` or holds only folders
 with one each. Outside those `.claude`, `.agents` and `.opencode` folders, agents
 read only the folders that hold a `SKILL.md`, not other files beside them.
 
-Skill folders are shared whole, and the plugin settings that agents get are
-passed to them as written. Beyond what is left out above, nothing filters either,
-so a secret you put in one of them reaches agents. This is a known, accepted
-limit.
+Agents get each shared skill folder whole, with everything in it, and the plugin
+settings they get are passed to them as written. Beyond what is left out above,
+nothing filters either, so a secret you put in one of them reaches agents. This
+is a known, accepted limit.
 
 Agents never get what oc-box adds to your workspace for its own session: its
 plugins, its `oc-box-guide` skill and the launch note about the container that it
@@ -2790,8 +2789,8 @@ Not protected:
 * Anything an agent can read can reach its model provider: your committed files
   and their history, the parts of your OpenCode setup above with any key written
   in them, and, for builders, the command lines and environment variables of the
-  local servers you listed. A planner or builder can also send it to any public
-  server.
+  local servers you listed. The planner, builders and the conflict resolver can
+  also send it to any public server.
 * `ask` does not ask about every change. Writes by MCP or plugin tools your
   rules allow, and edits of scripts that the project's existing configuration
   runs, need no approval.

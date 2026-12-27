@@ -825,7 +825,7 @@ Of the rest of your setup, what could hold a key is left out: of the web search 
 .PP
 A skill folder your settings name is shared only when it is one of the \fB\&.claude\fR, \fB\&.agents\fR or \fB\&.opencode\fR skill folders, or when it is in no hidden folder of your home and is named \fBskill\fR or \fBskills\fR, holds a \fBSKILL.md\fR or holds only folders with one each. Outside those \fB\&.claude\fR, \fB\&.agents\fR and \fB\&.opencode\fR folders, agents read only the folders that hold a \fBSKILL.md\fR, not other files beside them.
 .PP
-Skill folders are shared whole, and the plugin settings that agents get are passed to them as written. Beyond what is left out above, nothing filters either, so a secret you put in one of them reaches agents. This is a known, accepted limit.
+Agents get each shared skill folder whole, with everything in it, and the plugin settings they get are passed to them as written. Beyond what is left out above, nothing filters either, so a secret you put in one of them reaches agents. This is a known, accepted limit.
 .PP
 Agents never get what oc\-box adds to your workspace for its own session: its plugins, its \fBoc\-box\-guide\fR skill and the launch note about the container that it appends to your global instructions. Your own instructions are kept.
 .SS factory — package and service requests
@@ -998,7 +998,7 @@ CPU, memory and disk are shared with the workspace, not limited per agent.
 .PP
 Not protected:
 .IP "\(bu" 2
-Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. A planner or builder can also send it to any public server.
+Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. The planner, builders and the conflict resolver can also send it to any public server.
 .IP "\(bu" 2
 \fBask\fR does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
 .IP "\(bu" 2
