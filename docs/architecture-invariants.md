@@ -678,7 +678,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     a read gate pass unread rows.
   - Showing them must not widen `ask`. A grant never allows unasked a list over
     16 resources or a resource over 1000 characters (`_GRANT_PARTS`,
-    `_GRANT_CHARS`), and only a request whose resources all fit
+    `_GRANT_CHARS`) or anything a question would offer only to deny (`_shown`),
+    and only a request whose resources all fit
     `REQUEST_ITEMS` and `RESOURCE_BYTES` offers `run`.
   - Match grant wildcards without backtracking.
   - Show what the user approves or compares (commands, patterns, paths, hosts,

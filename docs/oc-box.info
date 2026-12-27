@@ -2483,13 +2483,13 @@ control or format characters, such as zero-width or direction override
 characters, offers only ‘deny’; denying it tells the agent to split it.
 
 A long request, with more than 8 commands or a command over 1000 bytes,
-offers only ‘once’ and ‘deny’.  An earlier ‘run’ answer does not cover
-long commands either: a request with more than 16 commands, or a command
-over 1000 characters, is asked each time, even when it matches.  ‘run’
-also needs what it would allow to fit, at most 8 patterns of 1000 bytes
-each; otherwise the request offers ‘once’ and ‘deny’.  Up to four
-questions are shown at once, fewer when they are long; others wait their
-turn.
+offers only ‘once’ and ‘deny’.  An earlier ‘run’ answer never covers a
+request that would offer only ‘deny’, nor long commands: a request with
+more than 16 commands, or a command over 1000 characters, is asked each
+time, even when it matches.  ‘run’ also needs what it would allow to
+fit, at most 8 patterns of 1000 bytes each; otherwise the request offers
+‘once’ and ‘deny’.  Up to four questions are shown at once, fewer when
+they are long; others wait their turn.
 
 In Studio, the dashboard and the ‘/factory’ screens you allow, approve
 and apply what has been shown to you.  Allowing and approving a plan
@@ -8231,20 +8231,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options266087
-Node: Lifecycle and persistence370383
-Node: Distribution images373037
-Node: Sessions and recovery378696
-Node: Devices and host permissions385666
-Node: Resource reports388023
-Node: Configuration and environment390385
-Node: Files411576
-Node: Exit status422574
-Node: Examples423982
-Node: Troubleshooting426150
-Node: Installation and manuals438905
-Node: Authors and license449696
-Node: See also450303
+Node: Options266126
+Node: Lifecycle and persistence370422
+Node: Distribution images373076
+Node: Sessions and recovery378735
+Node: Devices and host permissions385705
+Node: Resource reports388062
+Node: Configuration and environment390424
+Node: Files411615
+Node: Exit status422613
+Node: Examples424021
+Node: Troubleshooting426189
+Node: Installation and manuals438944
+Node: Authors and license449735
+Node: See also450342
 
 End Tag Table
 

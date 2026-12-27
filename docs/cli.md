@@ -2241,8 +2241,8 @@ as zero-width or direction override characters, offers only `deny`; denying it
 tells the agent to split it.
 
 A long request, with more than 8 commands or a command over 1000 bytes, offers
-only `once` and `deny`. An earlier `run` answer does not cover long commands
-either: a request with more than 16 commands, or a command over 1000 characters,
+only `once` and `deny`. An earlier `run` answer never covers a request that would
+offer only `deny`, nor long commands: a request with more than 16 commands, or a command over 1000 characters,
 is asked each time, even when it matches. `run` also needs what it would allow to
 fit, at most 8 patterns of 1000 bytes each; otherwise the request offers `once`
 and `deny`. Up to four questions are shown at once, fewer when they are long;

@@ -2489,6 +2489,49 @@ class SafetyTests(OrchestratorCase):
             self.assertEqual(request["message"], protocol.LONG_NOTICE)
             self.assertEqual(protocol.request_answers(request), ("once", "deny"))
 
+    def test_a_run_grant_covers_nothing_that_would_only_offer_deny(self):
+        run_id = self.building()
+
+        def item(ident, resources):
+            return {
+                "id": ident,
+                "action": "shell",
+                "resources": resources,
+                "save": ["ls *"],
+                "complete": True,
+                "message": "",
+            }
+
+        control = ["ls \x1b[2K\rrm -rf /"]
+        # One is already waiting when the other is allowed for the run.
+        waiting = [item("per_1", ["ls -l"]), item("per_waiting", control)]
+        self.engines.emit("requests", "t1", requests=waiting)
+        first = self.question(run_id)
+        self.assertEqual(first["resources"], ["ls -l"])
+        self.answer(run_id, first, "run")
+        kept = self.orchestrator.runs[run_id].requests
+        self.assertEqual([r.engine_id for r in kept], ["per_waiting"])
+        self.until(lambda: self.engines.called("permission"))
+
+        seen = [first["id"], self.question(run_id, [first["id"]])["id"]]
+        hidden = {
+            "control": control,
+            "override": ["ls \u202e/ fr- mr"],
+            "zero-width": ["ls a\u200bb"],
+            # Within the count and length a grant takes, past what is shown.
+            "size": ["ls " + "\u4e00" * 997] * 16,
+        }
+        for name, resources in hidden.items():
+            with self.subTest(name):
+                self.ask(f"per_{name}", resources, save=["ls *"])
+                request = self.question(run_id, seen)
+                seen.append(request["id"])
+                self.assertEqual(protocol.request_answers(request), ("deny",))
+        self.assertEqual(len(self.engines.called("permission")), 1)
+        # The grant still covers what can be read.
+        self.ask("per_2", ["ls -a"], save=["ls *"])
+        self.until(lambda: len(self.engines.called("permission")) == 2)
+
     def test_long_questions_wait_for_room_in_the_view(self):
         run_id = self.building()
         long = "echo " + "a" * (protocol.COMMAND_BYTES - 5)

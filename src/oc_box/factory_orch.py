@@ -526,6 +526,11 @@ def _readable(commands):
     return sum(len(item.encode()) for item in shown) <= protocol.COMMAND_BYTES
 
 
+def _shown(action, resources, complete):
+    """Whether a view shows everything that allowing a question once allows."""
+    return complete and _exact(action, protocol.ACTION_BYTES) and _readable(resources)
+
+
 def _listed_requests(requests):
     """``(request, view)`` of the questions shown, oldest first. Long ones leave
     less room, so more wait their turn; the first is always shown."""
@@ -615,10 +620,8 @@ class Request:
     @functools.cached_property
     def shown(self):
         """Whether the view shows everything that answering ``once`` allows."""
-        return self.kind != "permission" or (
-            self.complete
-            and _exact(self.action, protocol.ACTION_BYTES)
-            and _readable(self.resources)
+        return self.kind != "permission" or _shown(
+            self.action, self.resources, self.complete
         )
 
     @property
@@ -1766,7 +1769,8 @@ class Orchestrator:
         patterns = [pattern for a, pattern in run.grants if a == action]
         return bool(
             patterns
-            and complete
+            # Never what could only be denied if asked, whatever the pattern.
+            and _shown(action, resources, complete)
             and resources
             and len(resources) <= _GRANT_PARTS
             and all(len(r) <= _GRANT_CHARS for r in resources)
