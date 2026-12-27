@@ -119,7 +119,7 @@ _AGENT_WORDS = {
     "failed": "Failed",
     "stopped": "Stopped",
 }
-_PERMISSION_WORDS = {"ask": "ask each time", "auto": "auto"}
+_PERMISSION_WORDS = {"ask": "ask before commands", "auto": "auto"}
 _DECISIONS = {
     "pending": ("Pending", "$text-muted"),
     "approve": ("Approves", "$success"),
@@ -1321,7 +1321,7 @@ class _GoalForm(_OrchModal):
                 )
                 yield Label("Permissions")
                 yield Select(
-                    [("Ask each time", "ask"), ("Auto", "auto")],
+                    [("Ask before commands", "ask"), ("Auto", "auto")],
                     value=self.permissions,
                     allow_blank=False,
                     id="orch-permissions",

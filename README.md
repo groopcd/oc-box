@@ -308,6 +308,14 @@ later on x86_64, and it spends model usage on every agent. Its commands are
 under `oc-box factory`;
 [read the requirements and limits](docs/cli.md#factory) before the first run.
 
+**What Factory agents can read and send:** your committed files with their
+history, your OpenCode instructions, skills and plugins, and, for builders, the
+command lines and environment variables of the local MCP servers you list. The
+planner and builders can reach public websites, so anything they can read can be
+sent there as well as to your model provider, and web searches go to Exa unless
+you name another provider. See
+[the limits and risks](docs/cli.md#factory--sandbox-limits-and-what-is-not-protected).
+
 <a id="integrations-and-permissions"></a>
 <a id="global-v2-vault-and-explicit-workspace-credential-overrides"></a>
 <a id="backup-and-restore"></a>

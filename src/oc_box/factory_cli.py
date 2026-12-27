@@ -115,7 +115,8 @@ def _orchestrator_commands(command, run_command):
         "--permissions",
         choices=("ask", "auto"),
         default="ask",
-        help="ask before agent commands (default) or allow them in the sandbox",
+        help="ask before shell commands and configuration edits (default), "
+        "or do not ask; your deny rules always stay",
     )
     goal.add_argument(
         "--agents",

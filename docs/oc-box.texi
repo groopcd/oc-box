@@ -754,7 +754,7 @@ Options of @code{goal}:
 @item
 @code{--approval ask} (default) waits for you to approve the plan; @code{start} does not.
 @item
-@code{--permissions ask} (default) or @code{auto}.
+@code{--permissions ask} (default) or @code{auto}; see @code{factory — plan approval and permissions}.
 @item
 @code{--agents 1} to @code{4} sets how many of the run's agents work at once (default 3).
 @item
@@ -773,20 +773,35 @@ A workspace keeps at most four unfinished runs, including runs whose changes wai
 
 Both are chosen for each run.
 
-With plan approval @code{ask}, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run and the commands that install dependencies. Start the agents with @code{approve-plan} or with the approve action in the screens. A plan cannot be edited: stop the run and start again with a clearer goal. With @code{start}, agents start as soon as the plan is made.
+With plan approval @code{ask}, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run, the commands that install dependencies and the MCP servers builders get (see @code{factory — MCP servers and their keys}). Start the agents with @code{approve-plan} or with the approve action in the screens. A plan cannot be edited: stop the run and start again with a clearer goal. With @code{start}, agents start as soon as the plan is made.
 
 The planner is told that a check copy holds only the system's tools and what the dependency files in the project's top folder install. Before the plan is offered, or before agents start with @code{start}, its checks run once on your committed code, unchanged, in such a copy. When one does not pass, the planner sees its name, exit status and the end of its output, and may revise the checks once. It can give a failing check a new command under the same name, and add checks while there is room for four; it may keep one that should fail until the work is done. It cannot drop a check: one it leaves out is kept. The plan says for each check whether it passes or fails on the unchanged code now, shows the original command of each one the planner replaced, and says which it tried to drop.
 
-Permissions decide what builders, and the agent that resolves conflicts, ask you while they work. The planner can read and use the web, as far as your @code{general} subagent's rules allow that, reviewers can only read, and neither asks you.
+Permissions decide what builders, and the agent that resolves conflicts, may do and ask you while they work. They follow the permission rules of your workspace's @code{general} subagent, so they can use what it can: file and shell tools, web search and fetch, Code Mode, subagents, skills, and MCP and plugin tools.
 
 @itemize @bullet
 @item
-@code{ask} (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do, and so do edits of OpenCode or git configuration (such as @code{opencode.json}, @code{.opencode} or @code{.git}) and of the agent's own settings outside its copy, also under the names that your committed symbolic links give them. A file that committed configuration only names, such as a script that starts an MCP server, is edited like any other. Their formatters and language servers are off, because those load a project's own settings and run them.
+@code{ask} (default): every shell command needs your approval, also those of subagents, and so does every edit of OpenCode or git configuration (such as @code{opencode.json}, @code{.opencode} or @code{.git}) and of the agent's own settings outside its copy, also under the names that your committed symbolic links give them, besides whatever your rules already ask about. Everything else your rules allow runs without asking.
 @item
-@code{auto}: commands and tools run without asking.
+@code{auto}: what your rules ask about is allowed without asking.
 @end itemize
 
-In both modes agents cannot put free-form questions to you, start subagents, or use web search, web fetch, Code Mode, automation, browser or image tools.
+In both modes what your rules deny stays denied, and agents cannot put free-form questions to you or use image generation or classification tools. Requests for packages and services are decided separately; see @code{factory — package and service requests}.
+
+@code{ask} also changes what agents can do:
+
+@itemize @bullet
+@item
+Formatters and language servers are off, because they load a project's own settings and run them.
+@item
+Agents cannot create or move sessions, which would change how their edits are named to the rules.
+@item
+When your rules allow edits of only some paths, every edit they allow needs your approval.
+@end itemize
+
+The planner, also as the run's supervisor, reads, uses skills and searches and fetches the web, as far as your rules allow that without asking. It cannot edit, run commands, start subagents or use Code Mode, MCP or plugin tools. Reviewers only read. Neither asks you anything.
+
+If Factory cannot read your @code{general} subagent's rules, the run warns you and stricter rules of its own apply: agents cannot start subagents or use web search, web fetch, Code Mode, automation or browser tools. With @code{ask}, reading and editing files in the agent's copy then need no approval, and other tools do.
 
 Answer with @code{answer RUN_ID REQUEST_ID once}, @code{run} or @code{deny}, using the request ID that @code{show} prints. @code{once} allows this request. @code{run} also allows later requests from any agent of the run that match the patterns shown. @code{deny} refuses and tells the agent. @code{--reply} adds your own message to an answer.
 
@@ -806,7 +821,9 @@ Each agent keeps a private network of its own. Name lookups work inside it, and 
 @item
 Local and private addresses are refused: the workspace container, your computer (also as @code{host.containers.internal}) and your local network, including directly connected networks and gateways that use public addresses, on any of your computer's interfaces. The run checks them again every few seconds; if it cannot, agents reach nothing public. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable until an agent asks for its exact host and port and that is approved; see @code{factory — package and service requests}. A remote MCP server that your configuration puts there is reached through its relay; see @code{factory — MCP servers and their keys}.
 @item
-An agent that reads a hostile web page, package or tool result can send anything it can read to any public server, including your committed files and their history. Use Factory only on projects for which you accept that.
+Web search uses the provider your OpenCode configuration names, and Exa when it names none; that provider receives the agents' queries. Agents get only the provider's name, so one that needs your key or sign-in does not work for them.
+@item
+An agent that reads a hostile web page, package or tool result can send anything it can read to any public server: your committed files and their history, the parts of your OpenCode setup it reads and, for builders, the keys of the local servers you listed. Use Factory only on projects for which you accept that.
 @end itemize
 
 Agents can install Python and npm packages for themselves, which reach the check copy only when requested and approved. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: @code{uv.lock} uses @code{uv sync --frozen --all-extras}, so checks can import optional extras, and @code{uv sync --frozen} if that fails (for example when extras conflict). Otherwise @code{requirements.txt} is installed into a virtual environment. @code{package-lock.json} uses @code{npm ci --ignore-scripts}. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
@@ -831,6 +848,8 @@ A remote server of the project's configuration is connected to from the agent's 
 @end itemize
 
 The plan you approve lists each server builders get, for a local one with its program and the names of its environment variables, never their values or its arguments, and each one left out with its reason. That list is fixed for the run. An agent's timeline names each server of yours that it lacks, also one that did not start.
+
+Their tools run without asking wherever your rules allow them, in @code{ask} too, including tools that post, change or delete things elsewhere. A @code{deny} rule blocks them. Plugins are code: yours and your project's run inside agents and can start programs themselves, whatever @code{tool-keys} lists.
 
 Through the relay, the agent gets only a loopback address and a token of its own. The relay, inside the workspace and outside the sandbox, adds your headers (and @code{Authorization: Basic} for a user name and password in the address) and connects to the address you configured:
 
@@ -904,6 +923,8 @@ The list is private state on your computer, one per workspace, and applies to ru
 
 Commands, patterns, paths, hosts, names, diffs and check output are shown with control, invisible and right-to-left characters written out, for example as @code{⟦U+3164⟧}, so nothing can hide in what you read or change its order. A @code{⟦} that is really there is written out too, so the two never look alike. Goals, notes and review text keep right-to-left letters. Tabs show as spaces. A diff shown this way is for reading; apply writes the real content.
 
+An agent's turn ends when it and its subagents are idle. A command it left running in the background is waited for, for two minutes, and then stopped with the agent.
+
 @code{stop-agent RUN_ID AGENT_ID} stops one builder and skips its task. @code{pause-run} starts nothing new while running turns finish, and @code{resume-run} continues. @code{stop-run} ends every agent and removes the results.
 
 @code{delete-run RUN_ID --confirm} removes an applied, discarded, failed or stopped run from the list, and @code{clear-finished --confirm} removes all of those at once. A run whose checks failed loses the work it keeps. Without @code{--confirm} they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. @code{clear-finished} also removes the program folders that earlier releases left in the workspace home (and under @code{/root}, where @code{v2.1.338.dev0} kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
@@ -922,7 +943,7 @@ A plan or a question is approved or allowed only after all of it has been on scr
 
 An apply that did not finish is recovered on your computer. The run's screen shows the command, @code{oc-box factory recover RUN_ID}, to run in the project folder.
 
-**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission and network questions and package and service requests**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot apply changes.
+**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission questions and package and service requests**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot apply changes.
 
 To turn this off, save @code{oc-box preferences --factory off} for the workspace, or start once with @code{--no-factory}; there is then no @code{/factory}. To turn off only the channel, set @code{OC_BOX_FACTORY_CHANNEL} to any value but @code{1}, such as @code{0}, before @code{oc-box start}; @code{/factory} then says that its screens are off, and you use the dashboard or the host commands.
 
@@ -1024,6 +1045,8 @@ GitHub's token variables, @code{COPILOT_GITHUB_TOKEN}, @code{GITHUB_TOKEN} and @
 
 Other OAuth sign-ins cannot be used. Keys stay in the workspace container and are never sent to the host coordinator or placed in an agent sandbox. An agent reaches its model only through a relay, outside the sandbox, that adds the key. Your goal and code go to the providers you choose.
 
+A subagent spends its agent's limits and uses the run's model, the only one an agent is given.
+
 Each agent may make at most 100 model requests or use about 3 million tokens, and each run 300 requests or 8 million tokens. Every request reserves at least the model's largest reply before it is sent, so a limit can be reached before that much is used. A spent limit fails the run, or counts as a missing review when a reviewer spends it. A run that fails this way says whose limit it was, an agent's or the run's, and whether requests or tokens ran out; after the coordinator restarts it says only that a limit was reached. Builders, the resolver and reviewers are told these numbers. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be unfinished at once, and your provider bills or counts every request. Watch your provider's usage page.
 
 @section factory — sandbox limits and what is not protected
@@ -1038,7 +1061,7 @@ There are no new pseudo-terminals, no @code{/dev/tty} and no GPU, KVM or other s
 @item
 System folders are read-only, so an agent cannot install system packages itself; it can ask for them.
 @item
-Of your workspace home, only language toolchain folders such as @code{~/.nvm/versions} or @code{~/.rustup} are visible: no Git, SSH, npm or cargo settings or credentials.
+Of your workspace home, agents see language toolchain folders such as @code{~/.nvm/versions} or @code{~/.rustup} and, read only, what they use of your OpenCode setup: the @code{agents}, @code{commands}, @code{plugins}, @code{skills}, @code{tools} and @code{node_modules} folders of its configuration folder, @code{~/.claude/skills}, @code{~/.agents/skills} and the skill folders your settings name. Your @code{AGENTS.md} and instruction files are copied in. Git, SSH, npm and cargo settings and credentials stay hidden. Reviewers get none of your OpenCode setup.
 @item
 Services listening in the workspace or on the host are not reachable, except one approved for the run and a remote MCP server that you configured there, through its relay.
 @item
@@ -1055,7 +1078,17 @@ Not protected:
 
 @itemize @bullet
 @item
-Anything an agent can read, including your committed history, can reach its model provider. A planner or builder can also send it to any public server.
+Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. A planner or builder can also send it to any public server.
+@item
+@code{ask} does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
+@item
+Your own plugins run inside agents and can answer their permission questions.
+@item
+A project's @code{policies} outrank yours in the planner and builders, unlike in your workspace.
+@item
+In @code{auto}, an agent that edits configuration can get around your @code{deny} rules.
+@item
+A Code Mode script can send requests to the agent's own OpenCode server without asking; they need the server's password.
 @item
 The sandbox relies on the host kernel. It is not a virtual machine.
 @item
@@ -1065,9 +1098,7 @@ System files are checked when an agent starts. A file under @code{/etc}, @code{/
 @item
 Factory protects your project from its own agents, not from the rest of the workspace: the ordinary OpenCode session runs outside the sandbox. It can read the same keys, edit your OpenCode configuration and change Factory's files.
 @item
-The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox; the planner cannot call their tools.
-@item
-The environment and command line of a local server you allowed with @code{tool-keys} are inside the sandbox, where agents can read them and send them away.
+The planner and builders load the project's OpenCode configuration, including its plugins, inside their sandbox.
 @item
 Applied changes are ordinary code in your project. Read the diff and the flagged files; checks and reviewers can miss problems or be misled.
 @end itemize

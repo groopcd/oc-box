@@ -11,7 +11,7 @@ updates are distinct; read its source and scope qualifications.
 - [Factory inside OpenCode](factory-native-ui.md): the native screens, the
   container-to-host channel, its security and the build plan.
 - [Subagent parity for Factory agents](factory-subagent-parity.md): trial
-  results, the proposed design, its threat model and the Factory roadmap.
+  results, the approved design, its threat model and the Factory roadmap.
 - [Exit-time history synchronization timeout](exit-sync-activity-timeout.md):
   investigation, recovery design and follow-up observations.
 - [Known-working native OpenCode fallback](native-runtime-fallback.md): update

@@ -712,7 +712,7 @@ Options of \fBgoal\fR:
 .IP "\(bu" 2
 \fB\-\-approval ask\fR (default) waits for you to approve the plan; \fBstart\fR does not.
 .IP "\(bu" 2
-\fB\-\-permissions ask\fR (default) or \fBauto\fR\&.
+\fB\-\-permissions ask\fR (default) or \fBauto\fR; see \fBfactory — plan approval and permissions\fR\&.
 .IP "\(bu" 2
 \fB\-\-agents 1\fR to \fB4\fR sets how many of the run's agents work at once (default 3).
 .IP "\(bu" 2
@@ -729,17 +729,29 @@ A workspace keeps at most four unfinished runs, including runs whose changes wai
 .PP
 Both are chosen for each run.
 .PP
-With plan approval \fBask\fR, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run and the commands that install dependencies. Start the agents with \fBapprove\-plan\fR or with the approve action in the screens. A plan cannot be edited: stop the run and start again with a clearer goal. With \fBstart\fR, agents start as soon as the plan is made.
+With plan approval \fBask\fR, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run, the commands that install dependencies and the MCP servers builders get (see \fBfactory — MCP servers and their keys\fR). Start the agents with \fBapprove\-plan\fR or with the approve action in the screens. A plan cannot be edited: stop the run and start again with a clearer goal. With \fBstart\fR, agents start as soon as the plan is made.
 .PP
 The planner is told that a check copy holds only the system's tools and what the dependency files in the project's top folder install. Before the plan is offered, or before agents start with \fBstart\fR, its checks run once on your committed code, unchanged, in such a copy. When one does not pass, the planner sees its name, exit status and the end of its output, and may revise the checks once. It can give a failing check a new command under the same name, and add checks while there is room for four; it may keep one that should fail until the work is done. It cannot drop a check: one it leaves out is kept. The plan says for each check whether it passes or fails on the unchanged code now, shows the original command of each one the planner replaced, and says which it tried to drop.
 .PP
-Permissions decide what builders, and the agent that resolves conflicts, ask you while they work. The planner can read and use the web, as far as your \fBgeneral\fR subagent's rules allow that, reviewers can only read, and neither asks you.
+Permissions decide what builders, and the agent that resolves conflicts, may do and ask you while they work. They follow the permission rules of your workspace's \fBgeneral\fR subagent, so they can use what it can: file and shell tools, web search and fetch, Code Mode, subagents, skills, and MCP and plugin tools.
 .IP "\(bu" 2
-\fBask\fR (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do, and so do edits of OpenCode or git configuration (such as \fBopencode.json\fR, \fB\&.opencode\fR or \fB\&.git\fR) and of the agent's own settings outside its copy, also under the names that your committed symbolic links give them. A file that committed configuration only names, such as a script that starts an MCP server, is edited like any other. Their formatters and language servers are off, because those load a project's own settings and run them.
+\fBask\fR (default): every shell command needs your approval, also those of subagents, and so does every edit of OpenCode or git configuration (such as \fBopencode.json\fR, \fB\&.opencode\fR or \fB\&.git\fR) and of the agent's own settings outside its copy, also under the names that your committed symbolic links give them, besides whatever your rules already ask about. Everything else your rules allow runs without asking.
 .IP "\(bu" 2
-\fBauto\fR: commands and tools run without asking.
+\fBauto\fR: what your rules ask about is allowed without asking.
 .PP
-In both modes agents cannot put free\-form questions to you, start subagents, or use web search, web fetch, Code Mode, automation, browser or image tools.
+In both modes what your rules deny stays denied, and agents cannot put free\-form questions to you or use image generation or classification tools. Requests for packages and services are decided separately; see \fBfactory — package and service requests\fR\&.
+.PP
+\fBask\fR also changes what agents can do:
+.IP "\(bu" 2
+Formatters and language servers are off, because they load a project's own settings and run them.
+.IP "\(bu" 2
+Agents cannot create or move sessions, which would change how their edits are named to the rules.
+.IP "\(bu" 2
+When your rules allow edits of only some paths, every edit they allow needs your approval.
+.PP
+The planner, also as the run's supervisor, reads, uses skills and searches and fetches the web, as far as your rules allow that without asking. It cannot edit, run commands, start subagents or use Code Mode, MCP or plugin tools. Reviewers only read. Neither asks you anything.
+.PP
+If Factory cannot read your \fBgeneral\fR subagent's rules, the run warns you and stricter rules of its own apply: agents cannot start subagents or use web search, web fetch, Code Mode, automation or browser tools. With \fBask\fR, reading and editing files in the agent's copy then need no approval, and other tools do.
 .PP
 Answer with \fBanswer RUN_ID REQUEST_ID once\fR, \fBrun\fR or \fBdeny\fR, using the request ID that \fBshow\fR prints. \fBonce\fR allows this request. \fBrun\fR also allows later requests from any agent of the run that match the patterns shown. \fBdeny\fR refuses and tells the agent. \fB\-\-reply\fR adds your own message to an answer.
 .PP
@@ -756,7 +768,9 @@ Each agent keeps a private network of its own. Name lookups work inside it, and 
 .IP "\(bu" 2
 Local and private addresses are refused: the workspace container, your computer (also as \fBhost.containers.internal\fR) and your local network, including directly connected networks and gateways that use public addresses, on any of your computer's interfaces. The run checks them again every few seconds; if it cannot, agents reach nothing public. A machine that your network reaches through a further router by a public address counts as public. So a model server or database that runs locally is not reachable until an agent asks for its exact host and port and that is approved; see \fBfactory — package and service requests\fR\&. A remote MCP server that your configuration puts there is reached through its relay; see \fBfactory — MCP servers and their keys\fR\&.
 .IP "\(bu" 2
-An agent that reads a hostile web page, package or tool result can send anything it can read to any public server, including your committed files and their history. Use Factory only on projects for which you accept that.
+Web search uses the provider your OpenCode configuration names, and Exa when it names none; that provider receives the agents' queries. Agents get only the provider's name, so one that needs your key or sign\-in does not work for them.
+.IP "\(bu" 2
+An agent that reads a hostile web page, package or tool result can send anything it can read to any public server: your committed files and their history, the parts of your OpenCode setup it reads and, for builders, the keys of the local servers you listed. Use Factory only on projects for which you accept that.
 .PP
 Agents can install Python and npm packages for themselves, which reach the check copy only when requested and approved. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: \fBuv.lock\fR uses \fBuv sync \-\-frozen \-\-all\-extras\fR, so checks can import optional extras, and \fBuv sync \-\-frozen\fR if that fails (for example when extras conflict). Otherwise \fBrequirements.txt\fR is installed into a virtual environment. \fBpackage\-lock.json\fR uses \fBnpm ci \-\-ignore\-scripts\fR\&. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
 .PP
@@ -776,6 +790,8 @@ A remote server of the workspace with a stored sign\-in (OAuth) or an \fBidentit
 A remote server of the project's configuration is connected to from the agent's sandbox, with what the committed files say, over the network agents have.
 .PP
 The plan you approve lists each server builders get, for a local one with its program and the names of its environment variables, never their values or its arguments, and each one left out with its reason. That list is fixed for the run. An agent's timeline names each server of yours that it lacks, also one that did not start.
+.PP
+Their tools run without asking wherever your rules allow them, in \fBask\fR too, including tools that post, change or delete things elsewhere. A \fBdeny\fR rule blocks them. Plugins are code: yours and your project's run inside agents and can start programs themselves, whatever \fBtool\-keys\fR lists.
 .PP
 Through the relay, the agent gets only a loopback address and a token of its own. The relay, inside the workspace and outside the sandbox, adds your headers (and \fBAuthorization: Basic\fR for a user name and password in the address) and connects to the address you configured:
 .IP "\(bu" 2
@@ -845,6 +861,8 @@ The list is private state on your computer, one per workspace, and applies to ru
 .PP
 Commands, patterns, paths, hosts, names, diffs and check output are shown with control, invisible and right\-to\-left characters written out, for example as \fB⟦U+3164⟧\fR, so nothing can hide in what you read or change its order. A \fB⟦\fR that is really there is written out too, so the two never look alike. Goals, notes and review text keep right\-to\-left letters. Tabs show as spaces. A diff shown this way is for reading; apply writes the real content.
 .PP
+An agent's turn ends when it and its subagents are idle. A command it left running in the background is waited for, for two minutes, and then stopped with the agent.
+.PP
 \fBstop\-agent RUN_ID AGENT_ID\fR stops one builder and skips its task. \fBpause\-run\fR starts nothing new while running turns finish, and \fBresume\-run\fR continues. \fBstop\-run\fR ends every agent and removes the results.
 .PP
 \fBdelete\-run RUN_ID \-\-confirm\fR removes an applied, discarded, failed or stopped run from the list, and \fBclear\-finished \-\-confirm\fR removes all of those at once. A run whose checks failed loses the work it keeps. Without \fB\-\-confirm\fR they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. \fBclear\-finished\fR also removes the program folders that earlier releases left in the workspace home (and under \fB/\:root\fR, where \fBv2.1.338.dev0\fR kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
@@ -862,7 +880,7 @@ A plan or a question is approved or allowed only after all of it has been on scr
 .PP
 An apply that did not finish is recovered on your computer. The run's screen shows the command, \fBoc\-box factory recover RUN_ID\fR, to run in the project folder.
 .PP
-**This is on by default, even if you never use Factory.** While a window that offers \fB/\:factory\fR is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission and network questions and package and service requests**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and \fBoc\-box stop\fR ends it. It can also draw a look\-alike over your terminal. It cannot apply changes.
+**This is on by default, even if you never use Factory.** While a window that offers \fB/\:factory\fR is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission questions and package and service requests**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and \fBoc\-box stop\fR ends it. It can also draw a look\-alike over your terminal. It cannot apply changes.
 .PP
 To turn this off, save \fBoc\-box preferences \-\-factory off\fR for the workspace, or start once with \fB\-\-no\-factory\fR; there is then no \fB/\:factory\fR\&. To turn off only the channel, set \fBOC_BOX_FACTORY_CHANNEL\fR to any value but \fB1\fR, such as \fB0\fR, before \fBoc\-box start\fR; \fB/\:factory\fR then says that its screens are off, and you use the dashboard or the host commands.
 .PP
@@ -949,6 +967,8 @@ GitHub's token variables, \fBCOPILOT_GITHUB_TOKEN\fR, \fBGITHUB_TOKEN\fR and \fB
 .PP
 Other OAuth sign\-ins cannot be used. Keys stay in the workspace container and are never sent to the host coordinator or placed in an agent sandbox. An agent reaches its model only through a relay, outside the sandbox, that adds the key. Your goal and code go to the providers you choose.
 .PP
+A subagent spends its agent's limits and uses the run's model, the only one an agent is given.
+.PP
 Each agent may make at most 100 model requests or use about 3 million tokens, and each run 300 requests or 8 million tokens. Every request reserves at least the model's largest reply before it is sent, so a limit can be reached before that much is used. A spent limit fails the run, or counts as a missing review when a reviewer spends it. A run that fails this way says whose limit it was, an agent's or the run's, and whether requests or tokens ran out; after the coordinator restarts it says only that a limit was reached. Builders, the resolver and reviewers are told these numbers. The limits are fixed and are not a money limit: there is no daily or per\-workspace cap, several runs can be unfinished at once, and your provider bills or counts every request. Watch your provider's usage page.
 .SS factory — sandbox limits and what is not protected
 .PP
@@ -960,7 +980,7 @@ There are no new pseudo\-terminals, no \fB/\:dev/\:tty\fR and no GPU, KVM or oth
 .IP "\(bu" 2
 System folders are read\-only, so an agent cannot install system packages itself; it can ask for them.
 .IP "\(bu" 2
-Of your workspace home, only language toolchain folders such as \fB~/\:.nvm/\:versions\fR or \fB~/\:.rustup\fR are visible: no Git, SSH, npm or cargo settings or credentials.
+Of your workspace home, agents see language toolchain folders such as \fB~/\:.nvm/\:versions\fR or \fB~/\:.rustup\fR and, read only, what they use of your OpenCode setup: the \fBagents\fR, \fBcommands\fR, \fBplugins\fR, \fBskills\fR, \fBtools\fR and \fBnode_modules\fR folders of its configuration folder, \fB~/\:.claude/\:skills\fR, \fB~/\:.agents/\:skills\fR and the skill folders your settings name. Your \fBAGENTS.md\fR and instruction files are copied in. Git, SSH, npm and cargo settings and credentials stay hidden. Reviewers get none of your OpenCode setup.
 .IP "\(bu" 2
 Services listening in the workspace or on the host are not reachable, except one approved for the run and a remote MCP server that you configured there, through its relay.
 .IP "\(bu" 2
@@ -974,7 +994,17 @@ CPU, memory and disk are shared with the workspace, not limited per agent.
 .PP
 Not protected:
 .IP "\(bu" 2
-Anything an agent can read, including your committed history, can reach its model provider. A planner or builder can also send it to any public server.
+Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. A planner or builder can also send it to any public server.
+.IP "\(bu" 2
+\fBask\fR does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
+.IP "\(bu" 2
+Your own plugins run inside agents and can answer their permission questions.
+.IP "\(bu" 2
+A project's \fBpolicies\fR outrank yours in the planner and builders, unlike in your workspace.
+.IP "\(bu" 2
+In \fBauto\fR, an agent that edits configuration can get around your \fBdeny\fR rules.
+.IP "\(bu" 2
+A Code Mode script can send requests to the agent's own OpenCode server without asking; they need the server's password.
 .IP "\(bu" 2
 The sandbox relies on the host kernel. It is not a virtual machine.
 .IP "\(bu" 2
@@ -984,9 +1014,7 @@ System files are checked when an agent starts. A file under \fB/\:etc\fR, \fB/\:
 .IP "\(bu" 2
 Factory protects your project from its own agents, not from the rest of the workspace: the ordinary OpenCode session runs outside the sandbox. It can read the same keys, edit your OpenCode configuration and change Factory's files.
 .IP "\(bu" 2
-The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox; the planner cannot call their tools.
-.IP "\(bu" 2
-The environment and command line of a local server you allowed with \fBtool\-keys\fR are inside the sandbox, where agents can read them and send them away.
+The planner and builders load the project's OpenCode configuration, including its plugins, inside their sandbox.
 .IP "\(bu" 2
 Applied changes are ordinary code in your project. Read the diff and the flagged files; checks and reviewers can miss problems or be misled.
 .SS factory — removed workflows

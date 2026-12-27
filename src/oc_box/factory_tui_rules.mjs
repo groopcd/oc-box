@@ -518,7 +518,7 @@ export const BASELINE_TEXT = {
   passed: "passes on the unchanged code",
   failed: "fails on the unchanged code",
 }
-// For a check the planner changed or tried to drop after seeing it fail there.
+// A plan's list of the MCP servers builders get (``setup``).
 export const SERVERS_TITLE = "MCP servers for builders"
 export const SERVERS_WARNING = "Tools your permission rules allow run without asking, " +
   "also ones that post or delete."
@@ -527,6 +527,7 @@ export const RELAYED_TEXT = "remote, through Factory's relay"
 export const PROJECT_REMOTE_TEXT = "remote, from the project's config"
 export const PROJECT_LOCAL_TEXT = ", from the project's config"
 export const LEFT_OUT_TITLE = "Not given to agents (a change needs a new run)"
+// For a check the planner changed or tried to drop after seeing it fail there.
 export const CHECK_REPLACED_TEXT = "The planner replaced"
 export const CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
 // A request that cannot be shown whole says so in its message.
@@ -544,7 +545,7 @@ export const SANDBOX_TEXT = {
   layout: "The agent folder overlaps the project or another protected folder.",
   setup: "The agent sandbox could not be set up.",
 }
-const PERMISSIONS = { ask: "ask each time", auto: "auto" }
+const PERMISSIONS = { ask: "ask before commands", auto: "auto" }
 const word = (table, key) => table[key] ?? name(key)
 const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1)
 export const counted = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`
@@ -865,7 +866,7 @@ export const APPROVAL_OPTIONS = [
   { title: "Start right away", value: "start", description: "Agents start without showing you the plan" },
 ]
 export const PERMISSION_OPTIONS = [
-  { title: "Ask each time", value: "ask" },
+  { title: "Ask before commands", value: "ask", description: "Also before configuration edits" },
   { title: "Auto", value: "auto", description: "Commands and tools run without asking" },
 ]
 export const AGENT_OPTIONS = [1, 2, 3, 4].map((count) => ({ title: String(count), value: count }))

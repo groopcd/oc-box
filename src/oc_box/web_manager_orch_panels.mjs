@@ -681,7 +681,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (!current) return;
     const words = view.words;
     const eyebrow = ["Run", label(RUN_STATES, current.state), current.paused ? "Paused" : "",
-      current.permissions === "auto" ? "Auto permissions" : "Asks each time"];
+      current.permissions === "auto" ? "Auto permissions" : "Asks before commands"];
     setText(ui.eyebrow, eyebrow.filter(Boolean).join(" · "));
     setText(ui["run-title"], current.title || current.id);
     let summary = current.plan?.summary ?? "";

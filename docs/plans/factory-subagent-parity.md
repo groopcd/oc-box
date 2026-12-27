@@ -2,8 +2,7 @@
 
 [Documentation](../README.md) / [Design records](README.md)
 
-Status, 26 December 2026: **approved, mostly built, paused; not publishable
-yet**. A failed check still blocks apply: applying changes whose check also
+Status, 27 December 2026: **approved, mostly built; not publishable yet**. A failed check still blocks apply: applying changes whose check also
 failed before them was proposed and declined.
 
 ## Where it stands
@@ -20,24 +19,21 @@ rootless Podman and a fake model (no SELinux denial from Factory), including
 `ask`, host addresses, requests and an upgrade from the development branch. Real
 model runs used an earlier commit, `fc83ffc9`.
 
-Unfinished, not on the feature branch:
+Built since, tested in a workspace container and not on a virtual machine:
 
-- `wip/parity-2g`: the approval screen's list of MCP servers is committed. The
-  documentation corrections, and requiring listing for local servers defined by
-  a project's own configuration, are a work-in-progress commit, not tested.
-- `wip/parity-sec2`: an independent check found fixes only partly closed.
-  Commits there start the agent's server from committed content after installing,
-  keep the virtual environment off the server's `PATH`, share only skill folders
-  and allow only listed plugin options. The last commit is work in progress, not
-  tested.
+- The fixes of an independent security check. An agent's server starts from
+  committed content after installing, the virtual environment is off its `PATH`,
+  only skill folders and listed plugin options are shared, edits through
+  committed links to configuration are asked about, and the conflict resolver
+  takes no configuration from agents' work.
+- The plan lists the MCP servers builders get, local servers of a project's own
+  configuration start only when listed, and the documentation describes what
+  agents can do.
 
-**Blocks publishing:** until `wip/parity-sec2` lands, a dependency installation
-can leave plugins or configuration in an agent's checkout that run at startup
-with the listed servers' keys. The documentation also still describes
-restrictions that no longer exist.
+**Blocks publishing:** the virtual machine check of the final commit.
 
-To close phase 2: finish and combine both branches, run the full suite and the
-smokes, repeat the virtual machine check on the final commit, then report.
+To close phase 2: repeat the virtual machine check on the final commit, then
+report.
 
 The full suite has three failures that the development branch also has: the
 thread count in `test_podman_uninstall_guest` and two release pruning tests in
@@ -58,9 +54,11 @@ while Factory keeps its file sandbox and its apply confirmation.
 2. Permission rules come from the workspace's `general` subagent, not from
    Factory's own deny list.
 3. A tool gets only the keys the user names for it. The model key stays outside.
-4. Builders and the conflict resolver get the full set. The planner may read and
-   use the web, but not edit or run commands, and gets no MCP servers or tools.
-   Reviewers stay as they are.
+4. Builders and the conflict resolver get the full set; since the security check
+   the resolver, which works on the builders' changes, takes no project
+   configuration and no local servers. The planner may read and use the web, but
+   not edit or run commands, and gets no MCP servers or tools. Reviewers stay as
+   they are.
 5. The old review and Python implementation workflows are removed. No stable
    release has shipped them.
 6. `opencode-sandbox` stays off in agents, as in the workspace. It is for
@@ -71,6 +69,8 @@ while Factory keeps its file sandbox and its apply confirmation.
 10. Agents can get packages they need, agreed with whatever controls the run.
 11. The planner may replace a check that fails on the unchanged code, but drop
     none, and the plan shows what it replaced.
+12. A local server starts only when the user listed it, also one that the
+    project's own configuration defines.
 
 ## Trial
 
@@ -146,21 +146,28 @@ the same pattern twice.
 ### Setup snapshot
 
 The engine builds it inside the workspace for each builder, resolver and
-planner (for the planner without the MCP servers). The host never reads it. It
+planner (for the planner without the MCP servers, for the resolver without local
+ones). The host never reads it. It
 copies listed things only:
 
-- `AGENTS.md`, skills and plugins, and the packages plugins import (bound read
-  only rather than copied, since they can be large);
-- from the configuration: `plugins`, `permissions` and `agents` rules,
-  `websearch`, and for each MCP server only its type, command or URL, timeout
-  and whether it is enabled;
-- never providers, credentials, sign-ins or the data folder.
+- `AGENTS.md` and instruction files, copied, and the skill, plugin and other
+  folders of the configuration with the packages plugins import, bound read only,
+  since they can be large;
+- from the configuration: `plugins`, `policies`, `instructions`, `skills`,
+  `agents` definitions, a few plain settings, `websearch`, and for each MCP
+  server how to start it, or a relay address;
+- never providers, credentials, sign-ins, permission rules or the data folder.
 
-Plugin paths are rewritten to the copy. The engine also sets
-`OC_BOX_CONTAINER`, `OPENCODE_DISABLE_SANDBOX` and `PIP_REQUIRE_VIRTUALENV` as
-the workspace has them. A command line or URL that itself contains a key would be
-copied with it, so the plan approval screen lists each server, its command or
-address and its named variables. Reviewers get none of this.
+Paths are rewritten to where the agent finds them. The engine also sets
+`OC_BOX_CONTAINER` and `OPENCODE_DISABLE_SANDBOX` as the workspace has them. A
+listed local server's command line is copied as it is, so the plan lists each
+server with, for a local one, its program and the names of its variables, never
+a command line or an address. Reviewers get none of this.
+
+The committed project configuration can define servers too, and the agent's own
+OpenCode reads it. So a guard plugin removes each local server that is not
+listed, and a planner also gets a policy denying every MCP server. See
+[the invariants](../architecture-invariants.md).
 
 ### Rules
 
@@ -178,11 +185,10 @@ and Factory alike.
 ### Subagents and background work
 
 An agent is done only when its session and every child session are idle, no
-background command is running, no approval waits on any of them and no input is
-queued. Approvals are read for all sessions of the agent's server and name the
-subagent that asked. Subagents spend the agent's model budget. A subagent that
-asks for another model fails with a fixed reason, because only the run's model
-is relayed.
+background command is running (one left for two minutes no longer counts), no
+approval waits on any of them and no input is queued. Approvals are read for all
+sessions of the agent's server and say when a subagent asked. Subagents spend the
+agent's model budget and can use only the run's model, the only one relayed.
 
 ### Packages and other requests
 
@@ -219,9 +225,10 @@ and [the invariants](../architecture-invariants.md).
 The private network namespace stays. The changes are a DNS forwarder, a proxy
 that also carries plain HTTP and other ports, and `NODE_USE_ENV_PROXY`. Only
 public addresses are reachable. A local or private service, such as a model
-server, is reachable only when its host and port are enabled (see above). Asking before a
-new website is off by default and stays available as a run option. Programs that
-ignore proxy settings, such as SSH and raw TCP or UDP clients, still do not work.
+server, is reachable only when its host and port are enabled (see above). The
+engine can still ask about each new website, but no run option turns that on.
+Programs that ignore proxy settings, such as SSH and raw TCP or UDP clients,
+still do not work.
 
 Sharing the container's network instead would fix those, but agents could then
 reach every service on the container's and host's loopback addresses, and one
@@ -271,9 +278,10 @@ run; and the engine may install packages in the workspace container.
 
 ## Not tested
 
-OAuth sign-ins, the header relay, stored web search sign-ins, image and
-classification tools, a local model server through a named address, the DNS
-forwarder, real models using these tools, and any host or virtual machine run.
+OAuth and stored web search sign-ins (agents do not get them), a local model
+server through a named address, and real models using MCP servers. No virtual
+machine run has used MCP servers or their relay, shown the plan's list or tried
+the block on unlisted servers, and none covers a commit after `a6d9acbe`.
 
 ## Roadmap
 

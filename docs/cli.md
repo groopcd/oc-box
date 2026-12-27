@@ -2125,7 +2125,8 @@ Options of `goal`:
   `--reviewer` override one role. Without `--model`, give all three. A model is
   `provider/model` or `provider/model#variant`.
 * `--approval ask` (default) waits for you to approve the plan; `start` does not.
-* `--permissions ask` (default) or `auto`.
+* `--permissions ask` (default) or `auto`; see
+  `factory — plan approval and permissions`.
 * `--agents 1` to `4` sets how many of the run's agents work at once (default 3).
 * `--supervisor-installs` lets the run's supervisor approve system packages; by
   default you decide each one. See `factory — package and service requests`. The
@@ -2153,10 +2154,12 @@ across all runs. A run shows the stages plan, build, combine, verify and apply.
 Both are chosen for each run.
 
 With plan approval `ask`, the run waits after planning. The plan lists the tasks,
-the paths each expects to change, the checks that will run and the commands that
-install dependencies. Start the agents with `approve-plan` or with the approve
-action in the screens. A plan cannot be edited: stop the run and start again with
-a clearer goal. With `start`, agents start as soon as the plan is made.
+the paths each expects to change, the checks that will run, the commands that
+install dependencies and the MCP servers builders get (see
+`factory — MCP servers and their keys`). Start the agents with `approve-plan` or
+with the approve action in the screens. A plan cannot be edited: stop the run and
+start again with a clearer goal. With `start`, agents start as soon as the plan
+is made.
 
 The planner is told that a check copy holds only the system's tools and what the
 dependency files in the project's top folder install. Before the plan is offered,
@@ -2169,22 +2172,43 @@ It cannot drop a check: one it leaves out is kept. The plan says for each check
 whether it passes or fails on the unchanged code now, shows the original command
 of each one the planner replaced, and says which it tried to drop.
 
-Permissions decide what builders, and the agent that resolves conflicts, ask you
-while they work. The planner can read and use the web, as far as your `general`
-subagent's rules allow that, reviewers can only read, and neither asks you.
+Permissions decide what builders, and the agent that resolves conflicts, may do
+and ask you while they work. They follow the permission rules of your
+workspace's `general` subagent, so they can use what it can: file and shell
+tools, web search and fetch, Code Mode, subagents, skills, and MCP and plugin
+tools.
 
-* `ask` (default): reading, searching and editing files in the agent's own copy
-  need no approval. Shell commands and other tools do, and so do edits of
-  OpenCode or git configuration (such as `opencode.json`, `.opencode` or `.git`)
-  and of the agent's own settings outside its copy, also under the names that
-  your committed symbolic links give them. A file that committed configuration
-  only names, such as a script that starts an MCP server, is edited like any
-  other. Their formatters and language servers are off, because those load a
-  project's own settings and run them.
-* `auto`: commands and tools run without asking.
+* `ask` (default): every shell command needs your approval, also those of
+  subagents, and so does every edit of OpenCode or git configuration (such as
+  `opencode.json`, `.opencode` or `.git`) and of the agent's own settings outside
+  its copy, also under the names that your committed symbolic links give them,
+  besides whatever your rules already ask about. Everything else your rules allow
+  runs without asking.
+* `auto`: what your rules ask about is allowed without asking.
 
-In both modes agents cannot put free-form questions to you, start subagents, or
-use web search, web fetch, Code Mode, automation, browser or image tools.
+In both modes what your rules deny stays denied, and agents cannot put free-form
+questions to you or use image generation or classification tools. Requests for
+packages and services are decided separately; see
+`factory — package and service requests`.
+
+`ask` also changes what agents can do:
+
+* Formatters and language servers are off, because they load a project's own
+  settings and run them.
+* Agents cannot create or move sessions, which would change how their edits are
+  named to the rules.
+* When your rules allow edits of only some paths, every edit they allow needs
+  your approval.
+
+The planner, also as the run's supervisor, reads, uses skills and searches and
+fetches the web, as far as your rules allow that without asking. It cannot edit,
+run commands, start subagents or use Code Mode, MCP or plugin tools. Reviewers
+only read. Neither asks you anything.
+
+If Factory cannot read your `general` subagent's rules, the run warns you and
+stricter rules of its own apply: agents cannot start subagents or use web search,
+web fetch, Code Mode, automation or browser tools. With `ask`, reading and
+editing files in the agent's copy then need no approval, and other tools do.
 
 Answer with `answer RUN_ID REQUEST_ID once`, `run` or `deny`, using the request
 ID that `show` prints. `once` allows this request. `run` also allows later
@@ -2232,9 +2256,14 @@ permission modes. Reviewers and checks have no network.
   approved; see `factory — package and service requests`. A remote MCP server
   that your configuration puts there is reached through its relay; see
   `factory — MCP servers and their keys`.
+* Web search uses the provider your OpenCode configuration names, and Exa when
+  it names none; that provider receives the agents' queries. Agents get only the
+  provider's name, so one that needs your key or sign-in does not work for them.
 * An agent that reads a hostile web page, package or tool result can send
-  anything it can read to any public server, including your committed files and
-  their history. Use Factory only on projects for which you accept that.
+  anything it can read to any public server: your committed files and their
+  history, the parts of your OpenCode setup it reads and, for builders, the keys
+  of the local servers you listed. Use Factory only on projects for which you
+  accept that.
 
 Agents can install Python and npm packages for themselves, which reach the check
 copy only when requested and approved. Dependencies are installed before a
@@ -2288,6 +2317,11 @@ program and the names of its environment variables, never their values or its
 arguments, and each one left out with its reason. That list is fixed for the run.
 An agent's timeline names each server of yours that it lacks, also one that did
 not start.
+
+Their tools run without asking wherever your rules allow them, in `ask` too,
+including tools that post, change or delete things elsewhere. A `deny` rule
+blocks them. Plugins are code: yours and your project's run inside agents and can
+start programs themselves, whatever `tool-keys` lists.
 
 Through the relay, the agent gets only a loopback address and a token of its own.
 The relay, inside the workspace and outside the sandbox, adds your headers (and
@@ -2433,6 +2467,10 @@ that is really there is written out too, so the two never look alike. Goals, not
 and review text keep right-to-left letters. Tabs show as spaces. A diff shown
 this way is for reading; apply writes the real content.
 
+An agent's turn ends when it and its subagents are idle. A command it left
+running in the background is waited for, for two minutes, and then stopped with
+the agent.
+
 `stop-agent RUN_ID AGENT_ID` stops one builder and skips its task. `pause-run`
 starts nothing new while running turns finish, and `resume-run` continues.
 `stop-run` ends every agent and removes the results.
@@ -2493,9 +2531,9 @@ shows the command, `oc-box factory recover RUN_ID`, to run in the project folder
 **This is on by default, even if you never use Factory.** While a window that
 offers `/factory` is open, any program in the workspace, outside the agents'
 sandboxes, can use what these screens use. It can start Factory and paid runs on
-your host, read runs, **approve plans and answer permission and network
-questions and package and service requests**, message, stop, discard and remove
-finished runs. Its runs keep the
+your host, read runs, **approve plans and answer permission questions and
+package and service requests**, message, stop, discard and remove finished runs.
+Its runs keep the
 workspace running until they end; one that waits for you or is paused does not
 end by itself, and `oc-box stop` ends it. It can also draw a look-alike over your
 terminal. It cannot apply changes.
@@ -2696,6 +2734,9 @@ never sent to the host coordinator or placed in an agent sandbox. An agent
 reaches its model only through a relay, outside the sandbox, that adds the key.
 Your goal and code go to the providers you choose.
 
+A subagent spends its agent's limits and uses the run's model, the only one an
+agent is given.
+
 Each agent may make at most 100 model requests or use about 3 million tokens, and
 each run 300 requests or 8 million tokens. Every request reserves at least the
 model's largest reply before it is sent, so a limit can be reached before that
@@ -2716,9 +2757,13 @@ Inside an agent's sandbox:
   special devices, and no mounting, new namespaces or containers.
 * System folders are read-only, so an agent cannot install system packages
   itself; it can ask for them.
-* Of your workspace home, only language toolchain folders such as
-  `~/.nvm/versions` or `~/.rustup` are visible: no Git, SSH, npm or cargo
-  settings or credentials.
+* Of your workspace home, agents see language toolchain folders such as
+  `~/.nvm/versions` or `~/.rustup` and, read only, what they use of your OpenCode
+  setup: the `agents`, `commands`, `plugins`, `skills`, `tools` and
+  `node_modules` folders of its configuration folder, `~/.claude/skills`,
+  `~/.agents/skills` and the skill folders your settings name. Your `AGENTS.md`
+  and instruction files are copied in. Git, SSH, npm and cargo settings and
+  credentials stay hidden. Reviewers get none of your OpenCode setup.
 * Services listening in the workspace or on the host are not reachable, except
   one approved for the run and a remote MCP server that you configured there,
   through its relay.
@@ -2732,8 +2777,20 @@ Inside an agent's sandbox:
 
 Not protected:
 
-* Anything an agent can read, including your committed history, can reach its
-  model provider. A planner or builder can also send it to any public server.
+* Anything an agent can read can reach its model provider: your committed files
+  and their history, the parts of your OpenCode setup above with any key written
+  in them, and, for builders, the command lines and environment variables of the
+  local servers you listed. A planner or builder can also send it to any public
+  server.
+* `ask` does not ask about every change. Writes by MCP or plugin tools your
+  rules allow, and edits of scripts that the project's existing configuration
+  runs, need no approval.
+* Your own plugins run inside agents and can answer their permission questions.
+* A project's `policies` outrank yours in the planner and builders, unlike in
+  your workspace.
+* In `auto`, an agent that edits configuration can get around your `deny` rules.
+* A Code Mode script can send requests to the agent's own OpenCode server without
+  asking; they need the server's password.
 * The sandbox relies on the host kernel. It is not a virtual machine.
 * Agents can read the command lines of other processes in the workspace. Do not
   put passwords or tokens in command arguments while agents run.
@@ -2744,11 +2801,7 @@ Not protected:
   workspace: the ordinary OpenCode session runs outside the sandbox. It can read
   the same keys, edit your OpenCode configuration and change Factory's files.
 * The planner and builders load the project's OpenCode configuration, including
-  plugins and MCP servers, inside their sandbox; the planner cannot call their
-  tools.
-* The environment and command line of a local server you allowed with
-  `tool-keys` are inside the sandbox, where agents can read them and send them
-  away.
+  its plugins, inside their sandbox.
 * Applied changes are ordinary code in your project. Read the diff and the
   flagged files; checks and reviewers can miss problems or be misled.
 

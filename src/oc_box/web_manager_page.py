@@ -123,7 +123,7 @@ _FACTORY = b"""\
             <option value="3" selected>Up to 3</option><option value="4">Up to 4</option>
           </select></label>
           <label>Permissions <select name="permissions">
-            <option value="ask">Ask each time</option><option value="auto">Auto</option>
+            <option value="ask">Ask before commands</option><option value="auto">Auto</option>
           </select></label>
           <label>Plan <select name="approval">
             <option value="ask">Approve first</option><option value="start">Start right away</option>
@@ -135,7 +135,7 @@ _FACTORY = b"""\
             <label>Reviewers <select name="reviewer_model"><option value="">Same as Model</option></select></label>
           </details>
         </div>
-        <p class="studio-orch-muted">Permission prompts are not a security boundary; the agent sandbox is. New websites always ask.</p>
+        <p class="studio-orch-muted">Permission prompts are not a security boundary; the agent sandbox is. Agents reach public websites without asking.</p>
         <p data-orch-goal-status role="status"></p>
         <button type="button" data-orch-ack hidden>I checked the run list</button>
       </form>

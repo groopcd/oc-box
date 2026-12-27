@@ -387,7 +387,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   anything but `1`: an unrecognised value must turn it off. See
   [the design](plans/factory-native-ui.md).
   - Any process in the container can use it. By decision, that includes starting
-    runs, approving plans and answering permission, network, package and service
+    runs, approving plans and answering permission, package and service
     requests. Apply
     is the exception: only the host's own screen may send `orch_apply`. Never
     forward it, or accept `ack_flags`/`ack_findings`, from the channel.
@@ -414,8 +414,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   network, IPC, UTS and PID namespaces, with Landlock ABI 9 (Linux 7.1) and a
   seccomp filter. Every step must succeed or nothing runs; never add a weaker
   fallback, and never let `auto` permissions or start-right-away widen it. The
-  project, the workspace home (except listed toolchain folders), added volumes
-  and private system files are hidden, and only the agent's folder is writable.
+  project, the workspace home (except toolchain folders and, read only, the
+  folders of the OpenCode setup that `factory_setup` names), added volumes and
+  private system files are hidden, and only the agent's folder is writable.
   - Never grant a tree that holds `/etc`, `/opt` or `/usr/local`. A mask is
     dropped when its file is replaced from outside, so only files public at
     launch get a rule, each checked on the descriptor the rule is made from.
@@ -578,8 +579,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     whatever file or plugin defined it. Keep it a package folder: OpenCode skips
     a plugin it cannot load without an error. A user-level policy lets it load
     against a project's, and a server that does not list it as active is refused.
-    A planner needs no plugin, so a guard that a new OpenCode breaks stops a run
-    before any server starts. When the image moves to a new OpenCode, check the
+    A planner does not rely on it, so a guard that a new OpenCode breaks stops
+    the run before any server starts. When the image moves to a new OpenCode, check the
     order of the guard, the policy precedence and that no server starts before
     plugins are active with `tests/smoke_factory_agent_mcp.py`.
   - A plan lists the servers (`setup`) by name, program and variable names only,
@@ -664,10 +665,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     findings (`_settle_review`).
   - Never resend after an unconfirmed prompt, reply or apply; only the user's
     answer to that question repeats a reply. A turn is over only when every sent
-    prompt was seen, no input waits and nothing is pending.
+    prompt was seen, no input waits, nothing is pending, no session of the
+    agent's server is active (a subagent has its own) and no command runs in the
+    background, unless it has for `BACKGROUND_SECONDS`.
   - A run's time counts while its turn goes on and no question holds it.
-  - Session rules deny each Code Mode tool family by name: those tools run even
-    with `execute` denied. Reviewers run with project configuration disabled.
+  - Builders and the resolver follow the rules of the `general` subagent. Where
+    session rules deny tools instead (without those rules, and for reviewers),
+    name each Code Mode tool family: those tools run even with `execute` denied.
+    Reviewers run with project configuration disabled.
   - With `ask`, an edit of what OpenCode or git loads (`_CONFIGURATION`, which
     includes every absolute path in the agent's box) is confirmed like a
     command: it can start programs that hold the agent's keys. OpenCode names an

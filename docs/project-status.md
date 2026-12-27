@@ -59,6 +59,10 @@ Known limits: providers and endpoint or key overrides that only a project's
 OpenCode configuration defines do not work in Factory, and a normal exit of the
 workspace ends the coordinator, with the plans, findings and check output it held.
 
+Open network access for agents and their parity with OpenCode subagents,
+including MCP servers, have had no release host acceptance yet; the
+[design record](plans/factory-subagent-parity.md) says what was checked.
+
 Not established: any real API-key provider, GitHub Copilot Enterprise, hosts
 other than openSUSE Tumbleweed, logout survival, and large real tasks. Real-model
 runs used a small synthetic project with local stand-ins for Podman and the

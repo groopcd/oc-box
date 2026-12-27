@@ -52,6 +52,17 @@ guarantee against kernel/runtime vulnerabilities.
   boundary. Extra mounts, engine sockets, privileged options, and capabilities
   can materially change isolation. Device-driver bugs remain a host-kernel risk.
 
+Factory's agents run in sandboxes of their own, not in your OpenCode session.
+Each gets a private copy of your committed files and their history. The planner
+and builders can also read your OpenCode instructions, skills, agents, commands,
+plugins and tools, with any key written in them, and builders the command lines
+and environment variables of the local MCP servers you list. They can reach any
+public website or server, so anything they can read can be sent there as well as
+to the model provider, and web searches go to Exa unless you name another
+provider. Model keys, uncommitted and ignored files and the rest of your home,
+except language toolchains, stay outside. Known gaps are listed in the
+[CLI reference](docs/cli.md#factory--sandbox-limits-and-what-is-not-protected).
+
 By default the host home, host OpenCode DB, private oc-box registry, engine
 socket, SSH agent, desktop sockets, host PID/network namespaces, and host devices
 are not mounted/exposed. The default container has resource ceilings but no disk
