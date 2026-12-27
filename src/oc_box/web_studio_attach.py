@@ -456,6 +456,11 @@ class AttachedStudioOwner:
                 box, data, container_target, env=env
             )
         except Exception as exc:
+            if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                raise AttachedStudioError(
+                    "Podman did not answer in time while checking the workspace "
+                    "container. Run 'oc-box web' again."
+                ) from exc
             raise AttachedStudioError(
                 "Workspace container is not running or failed validation."
             ) from exc
