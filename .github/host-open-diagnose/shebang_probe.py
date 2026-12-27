@@ -44,7 +44,8 @@ for folder in (apps, config, base / "bin", base / "runtime"):
 for kind, word in (("editor", "editor"), ("runner", "RAN")):
     program = base / "bin" / kind
     program.write_text(
-        f'#!/bin/sh\necho "{word} $(head -c 60 "$1" | tr "\\n" "|")" >>"{log}"\n'
+        "#!/bin/sh\n"
+        f'''printf '%s\\n' "{word} $(head -c 60 "$1" | tr '\\n\\\\' '|/')" >>"{log}"\n'''
     )
     program.chmod(0o755)
     (apps / f"probe-{kind}.desktop").write_text(
@@ -67,6 +68,10 @@ if desktop:
 else:
     os.environ.pop("XDG_CURRENT_DESKTOP", None)
 
+if desktop == "KDE":
+    # KDE finds applications through its own index.
+    subprocess.run(["kbuildsycoca5", "--noincremental"], check=False, timeout=120)
+
 from oc_box import file_preview_host as host  # noqa: E402
 
 
@@ -85,8 +90,17 @@ def handled(before):
 raw = base / "raw.txt"
 raw.write_text(SAMPLES["sh"])
 before = len(log.read_text().splitlines())
-subprocess.run(["/usr/bin/xdg-open", str(raw)], check=False, timeout=60)
+control = subprocess.run(
+    ["/usr/bin/xdg-open", str(raw)],
+    check=False,
+    timeout=60,
+    stdout=subprocess.DEVNULL,
+    stderr=(base / "control.err").open("w"),
+)
 got = handled(before)
+if not got:
+    errors = (base / "control.err").read_text().strip().splitlines()[-2:]
+    print(f"  [{label}] control exit {control.returncode}: {' / '.join(errors)[:200]}")
 print(f"  [{label}] control, raw script without oc-box: {got[0].split()[0] if got else 'nothing'}")
 
 ran = 0

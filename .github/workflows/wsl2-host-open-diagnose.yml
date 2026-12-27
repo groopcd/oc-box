@@ -63,7 +63,7 @@ jobs:
       - name: Open script text through oc-box with each desktop's opener
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends xvfb xdg-utils file shared-mime-info libglib2.0-bin dbus-x11 dbus-user-session kde-cli-tools exo-utils >/dev/null
+          sudo apt-get install -y -qq --no-install-recommends xvfb xdg-utils file shared-mime-info libglib2.0-bin dbus-x11 dbus-user-session kde-cli-tools libkf5service-bin exo-utils >/dev/null
           Xvfb :99 >/dev/null 2>&1 &
           sleep 3
           export DISPLAY=:99 PYTHONPATH=src
