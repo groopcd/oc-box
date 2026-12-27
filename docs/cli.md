@@ -4955,9 +4955,11 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
 - A text file that starts with `#!`, such as a shell script, opens too. Its copy
   gets an empty line at the top, so nothing takes it for a program from its
   first bytes. Where the desktop judges a file's type by its content, as on
-  WSL 2, a copy that still looks like a script or data format is refused
-  (`mime-type-rejected`), as some Python, JavaScript and Ruby files do. A text
-  file that starts with a byte order mark is refused, from Studio too.
+  WSL 2 or without a desktop environment, a copy that still looks like a
+  program or data format is refused (`mime-type-rejected`). Shell scripts
+  mostly open there; most Python and Perl scripts, and some JavaScript and
+  Ruby ones, do not. A text file that starts with a byte order mark is refused,
+  from Studio too.
 - HTML: opens a safe static copy of the article structure and text in the
   browser. Scripts, styles, links and remote resources do not carry over.
   This is not a test of the original page's appearance or behavior.

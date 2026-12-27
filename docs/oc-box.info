@@ -5459,13 +5459,15 @@ files elsewhere often hold sign-ins.  - A project that is itself inside
 although Studio can.  - A text file that starts with ‘#!’, such as a
 shell script, opens too.  Its copy gets an empty line at the top, so
 nothing takes it for a program from its first bytes.  Where the desktop
-judges a file's type by its content, as on WSL 2, a copy that still
-looks like a script or data format is refused (‘mime-type-rejected’), as
-some Python, JavaScript and Ruby files do.  A text file that starts with
-a byte order mark is refused, from Studio too.  - HTML: opens a safe
-static copy of the article structure and text in the browser.  Scripts,
-styles, links and remote resources do not carry over.  This is not a
-test of the original page's appearance or behavior.
+judges a file's type by its content, as on WSL 2 or without a desktop
+environment, a copy that still looks like a program or data format is
+refused (‘mime-type-rejected’).  Shell scripts mostly open there; most
+Python and Perl scripts, and some JavaScript and Ruby ones, do not.  A
+text file that starts with a byte order mark is refused, from Studio
+too.  - HTML: opens a safe static copy of the article structure and text
+in the browser.  Scripts, styles, links and remote resources do not
+carry over.  This is not a test of the original page's appearance or
+behavior.
 
 Other formats, special files, filesystem links, unsafe paths, changing
 files and unexpected mounts are refused.  So are names that usually hold
@@ -8001,19 +8003,19 @@ Node: Synopsis930
 Node: Description7161
 Node: Commands13338
 Node: Options253758
-Node: Lifecycle and persistence357959
-Node: Distribution images360613
-Node: Sessions and recovery366272
-Node: Devices and host permissions373242
-Node: Resource reports375599
-Node: Configuration and environment377961
-Node: Files397320
-Node: Exit status408318
-Node: Examples409726
-Node: Troubleshooting411894
-Node: Installation and manuals424649
-Node: Authors and license435440
-Node: See also436047
+Node: Lifecycle and persistence358054
+Node: Distribution images360708
+Node: Sessions and recovery366367
+Node: Devices and host permissions373337
+Node: Resource reports375694
+Node: Configuration and environment378056
+Node: Files397415
+Node: Exit status408413
+Node: Examples409821
+Node: Troubleshooting411989
+Node: Installation and manuals424744
+Node: Authors and license435535
+Node: See also436142
 
 End Tag Table
 
