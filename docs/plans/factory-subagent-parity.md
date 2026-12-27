@@ -28,8 +28,8 @@ Built since, tested in a workspace container and not on a virtual machine:
   committed links to configuration are asked about, and the conflict resolver
   takes no configuration from agents' work.
 - The plan lists the MCP servers builders get, local servers of a project's own
-  configuration start only when listed, and the documentation describes what
-  agents can do.
+  configuration start only when listed, your `policies` outrank the project's as
+  in the workspace, and the documentation describes what agents can do.
 
 **Blocks publishing:** the virtual machine check of the final commit.
 
@@ -156,7 +156,8 @@ copies listed things only:
   since they can be large;
 - from the configuration: `plugins`, `policies`, `instructions`, `skills`,
   `agents` definitions, a few plain settings, `websearch`, and for each MCP
-  server how to start it, or a relay address;
+  server how to start it, or a relay address; your `policies` go into the agent's
+  user-level configuration too, so that a project's cannot override them;
 - never providers, credentials, sign-ins, permission rules or the data folder.
 
 Paths are rewritten to where the agent finds them. The engine also sets

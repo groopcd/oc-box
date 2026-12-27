@@ -788,6 +788,8 @@ Permissions decide what builders, and the agent that resolves conflicts, may do 
 
 In both modes what your rules deny stays denied, and agents cannot put free-form questions to you or use image generation or classification tools. Requests for packages and services are decided separately; see @code{factory — package and service requests}.
 
+Your OpenCode @code{policies} apply in agents as in your workspace: where one of yours matches, it wins over the project's, and the project's apply where yours say nothing.
+
 @code{ask} also changes what agents can do:
 
 @itemize @bullet
@@ -849,7 +851,7 @@ A remote server of the workspace with a stored sign-in (OAuth) or an @code{ident
 A remote server of the project's configuration is connected to from the agent's sandbox, with what the committed files say, over the network agents have.
 @end itemize
 
-The plan you approve lists each server builders get, for a local one with its program and the names of its environment variables, never their values or its arguments, and each one left out with its reason. That list is fixed for the run. An agent's timeline names each server of yours that it lacks, also one that did not start.
+The plan you approve lists each server builders get, for a local one with its program and the names of its environment variables, never their values or its arguments, and each one left out with its reason. That list is fixed for the run. It does not apply @code{policies}: a server one refuses is listed, and agents do not get it. An agent's timeline names each server of yours that it lacks, also one that did not start.
 
 Their tools run without asking wherever your rules allow them, in @code{ask} too, including tools that post, change or delete things elsewhere. A @code{deny} rule blocks them. Plugins are code: yours and your project's run inside agents and can start programs themselves, whatever @code{tool-keys} lists.
 
@@ -1087,8 +1089,6 @@ Anything an agent can read can reach its model provider: your committed files an
 @code{ask} does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
 @item
 Your own plugins run inside agents and can answer their permission questions.
-@item
-A project's @code{policies} outrank yours in the planner and builders, unlike in your workspace.
 @item
 In @code{auto}, an agent that edits configuration can get around your @code{deny} rules.
 @item

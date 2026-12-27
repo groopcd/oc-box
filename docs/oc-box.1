@@ -741,6 +741,8 @@ Permissions decide what builders, and the agent that resolves conflicts, may do 
 .PP
 In both modes what your rules deny stays denied, and agents cannot put free\-form questions to you or use image generation or classification tools. Requests for packages and services are decided separately; see \fBfactory — package and service requests\fR\&.
 .PP
+Your OpenCode \fBpolicies\fR apply in agents as in your workspace: where one of yours matches, it wins over the project's, and the project's apply where yours say nothing.
+.PP
 \fBask\fR also changes what agents can do:
 .IP "\(bu" 2
 Formatters and language servers are off, because they load a project's own settings and run them.
@@ -791,7 +793,7 @@ A remote server of the workspace with a stored sign\-in (OAuth) or an \fBidentit
 .IP "\(bu" 2
 A remote server of the project's configuration is connected to from the agent's sandbox, with what the committed files say, over the network agents have.
 .PP
-The plan you approve lists each server builders get, for a local one with its program and the names of its environment variables, never their values or its arguments, and each one left out with its reason. That list is fixed for the run. An agent's timeline names each server of yours that it lacks, also one that did not start.
+The plan you approve lists each server builders get, for a local one with its program and the names of its environment variables, never their values or its arguments, and each one left out with its reason. That list is fixed for the run. It does not apply \fBpolicies\fR: a server one refuses is listed, and agents do not get it. An agent's timeline names each server of yours that it lacks, also one that did not start.
 .PP
 Their tools run without asking wherever your rules allow them, in \fBask\fR too, including tools that post, change or delete things elsewhere. A \fBdeny\fR rule blocks them. Plugins are code: yours and your project's run inside agents and can start programs themselves, whatever \fBtool\-keys\fR lists.
 .PP
@@ -1003,8 +1005,6 @@ Anything an agent can read can reach its model provider: your committed files an
 \fBask\fR does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
 .IP "\(bu" 2
 Your own plugins run inside agents and can answer their permission questions.
-.IP "\(bu" 2
-A project's \fBpolicies\fR outrank yours in the planner and builders, unlike in your workspace.
 .IP "\(bu" 2
 In \fBauto\fR, an agent that edits configuration can get around your \fBdeny\fR rules.
 .IP "\(bu" 2

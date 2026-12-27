@@ -72,6 +72,8 @@ _OWN_PLUGINS = {
 _OWN_RULES = [{"action": "*", "resource": "*", "effect": "allow"}]
 # The user may have a skill of the guide's name, so the guide is told by its text.
 _GUIDE, _GUIDE_TEXT = "oc-box-guide", b"the launcher that runs this OpenCode container"
+_LAUNCH_PROFILE = "oc-box-profile.json"
+_RULE = ("action", "resource", "effect")
 # Its note about the container, one paragraph after a heading, is untrue there.
 _LAUNCH_NOTE = re.compile(
     rb"\n*^# oc-box environment for this launch\n[^\n]*\n?", re.MULTILINE
@@ -98,6 +100,7 @@ class Setup:
     files: dict = field(default_factory=dict)  # {path below the box: bytes}
     servers: list = field(default_factory=list)
     listing: list = field(default_factory=list)  # what a plan shows of ``servers``
+    policies: list = field(default_factory=list)  # that outrank the project's
     left_out: list = field(default_factory=list)
     # ``factory_relay.McpServer`` of each server reached through the relay, by the
     # number in its address. They hold keys and never enter a box.
@@ -604,14 +607,53 @@ def project_servers(documents, checkout, given, keyed):
     return listing, left_out, unlisted
 
 
+def _within(path, top):
+    return os.path.commonpath([path, top]) == top
+
+
+def outranking_policies(documents, directory, project):
+    """The policies that outrank the project's in the workspace, from what its
+    server reports for the project: those of every document but the project's
+    own, so the user's, those of folders above the project and of the system,
+    and an organization's, which has no path. The launcher's inline content has
+    none either and sets no policy. OpenCode takes the last match, and of two
+    documents the earlier one counts, so the later come first here."""
+    rules = []
+    for document in reversed(documents):
+        path = document.get("path") if isinstance(document, dict) else None
+        if isinstance(path, str) and path:
+            path = os.path.normpath(path)
+            if path == os.path.join(directory, _LAUNCH_PROFILE):
+                continue
+            if _within(path, project) and not _within(path, directory):
+                continue
+        with contextlib.suppress(AttributeError, KeyError, TypeError):
+            rules += [
+                {key: item[key] for key in _RULE}
+                for item in document["info"]["policies"]
+                if all(isinstance(item[key], str) for key in _RULE)
+            ]
+    return rules
+
+
 def build(
-    documents, statuses, *, directory, home, project, signed_in=(), keyed=(), mcp=True
+    documents,
+    statuses,
+    *,
+    directory,
+    home,
+    project,
+    signed_in=(),
+    keyed=(),
+    mcp=True,
+    seen=(),
 ):
     """A ``Setup`` from the server's configuration files and MCP statuses.
 
     ``signed_in`` names the MCP servers with a stored sign-in, ``keyed`` the local
     ones the user allows their environment variables. With ``mcp`` false there is
-    no server, nor its script or key.
+    no server, nor its script or key. ``seen`` are the configuration documents
+    the server reports for the project.
     """
     builder = _Builder(
         os.path.realpath(directory),
@@ -623,6 +665,9 @@ def build(
     builder.folders_of_the_configuration()
     merged, agents, servers = _merged(documents)
     setup = builder.setup
+    setup.policies = outranking_policies(
+        seen, os.path.normpath(directory), os.path.normpath(project)
+    )
     config = _copied_values(merged, setup.left_out)
     plugins = [builder.plugin(value, base) for value, base in merged["plugins"]]
     # Also by ID: a configuration of the project could still name their files.
@@ -708,6 +753,8 @@ def load(workspace, neutral, *, home, project, keyed=(), mcp=True):
     """The setup, as the workspace server reports it for a folder of its own."""
     documents = workspace.get("/api/config", location=neutral, kind=list)
     documents = [d for d in documents if isinstance(d, dict)]
+    # For the policies only: with the folders above the project that rank over it.
+    seen = workspace.get("/api/config", location=True, kind=list)
     statuses, signed_in = {}, set()
     if mcp:
         with contextlib.suppress(AttributeError, KeyError, TypeError):
@@ -723,6 +770,7 @@ def load(workspace, neutral, *, home, project, keyed=(), mcp=True):
         signed_in=signed_in,
         keyed=keyed,
         mcp=mcp,
+        seen=seen,
     )
 
 

@@ -2191,6 +2191,10 @@ questions to you or use image generation or classification tools. Requests for
 packages and services are decided separately; see
 `factory — package and service requests`.
 
+Your OpenCode `policies` apply in agents as in your workspace: where one of
+yours matches, it wins over the project's, and the project's apply where yours
+say nothing.
+
 `ask` also changes what agents can do:
 
 * Formatters and language servers are off, because they load a project's own
@@ -2319,6 +2323,8 @@ every MCP and plugin tool. What happens to a server depends on what it is:
 The plan you approve lists each server builders get, for a local one with its
 program and the names of its environment variables, never their values or its
 arguments, and each one left out with its reason. That list is fixed for the run.
+It does not apply `policies`: a server one refuses is listed, and agents do not
+get it.
 An agent's timeline names each server of yours that it lacks, also one that did
 not start.
 
@@ -2795,8 +2801,6 @@ Not protected:
   rules allow, and edits of scripts that the project's existing configuration
   runs, need no approval.
 * Your own plugins run inside agents and can answer their permission questions.
-* A project's `policies` outrank yours in the planner and builders, unlike in
-  your workspace.
 * In `auto`, an agent that edits configuration can get around your `deny` rules.
 * A Code Mode script can send requests to the agent's own OpenCode server without
   asking; they need the server's password.

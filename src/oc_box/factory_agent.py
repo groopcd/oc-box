@@ -573,7 +573,9 @@ class Agent:
     Of the local MCP servers a server reads in the checkout's configuration, only
     those named in ``local_servers`` or given in ``config_extra`` ever start.
     With ``mcp=False`` no MCP server is used at all. ``denied`` names servers
-    that a user-level policy refuses, which needs no plugin.
+    that a user-level policy refuses, which needs no plugin. ``user_policies``,
+    the user's own, go into that user-level configuration too, where they outrank
+    the project's as they do in the workspace.
 
     With ``project_config=False`` OpenCode loads no configuration, instructions,
     skills, plugins or MCP servers from the checkout, except that it still adds a
@@ -612,6 +614,7 @@ class Agent:
         local_servers=(),
         mcp=True,
         denied=(),
+        user_policies=(),
     ):
         if not all(_NAME.fullmatch(part) for part in (run, name)):
             raise AgentError("agent")
@@ -626,6 +629,7 @@ class Agent:
         given = (n for n, server in servers.items() if server.get("type") == "local")
         self._local_servers = sorted({*local_servers, *given}) if self.mcp else []
         self._denied = sorted(denied) if self.mcp else ["*"]
+        self._user_policies = list(user_policies)
         self._guard = f"oc-box.factory-guard-{secrets.token_hex(8)}"
         self.readable = list(read)  # folders of the home its server may read
         self.home = os.path.realpath(home or os.path.expanduser("~"))
@@ -1148,8 +1152,8 @@ class Agent:
                 self._check_stopped(stops)
                 if forget:
                     self._forget_setup()
-                elif self.project_config:
-                    self._write_guard()
+                else:
+                    self._write_user_config()
                 output = self._launch_server()
             self._await_server(output, time.monotonic() + timeout)
             with self._launching:
@@ -1211,21 +1215,26 @@ class Agent:
         with open(path, "x", encoding="utf-8") as handle:
             handle.write(value if isinstance(value, str) else json.dumps(value))
 
-    def _write_guard(self):
-        """The guard, and in the user-level configuration, whose policies outrank
-        the project's, leave to load it and a refusal of the ``denied`` servers,
-        which does not depend on it."""
-        guard = os.path.join(self.box, "guard")
-        _remove_tree(guard)
-        source = _GUARD % (json.dumps(self._guard), json.dumps(self._local_servers))
-        self._write_file("guard/index.js", source)
-        self._write_file("guard/package.json", _GUARD_PACKAGE)
-        policies = [{"action": "plugin.use", "resource": guard, "effect": "allow"}]
-        policies += [
-            {"action": "mcp.use", "resource": name, "effect": "deny"}
-            for name in self._denied
-        ]
-        self._write_file("config/opencode/opencode.json", {"policies": policies})
+    def _write_user_config(self):
+        """The user-level configuration, whose policies outrank the project's:
+        the user's, then Factory's, the later of which wins. A server that reads
+        the project's configuration also gets the guard, leave to load it and a
+        refusal of the ``denied`` servers, which does not depend on it."""
+        policies = list(self._user_policies)
+        if self.project_config:
+            guard = os.path.join(self.box, "guard")
+            _remove_tree(guard)
+            source = _GUARD % (json.dumps(self._guard), json.dumps(self._local_servers))
+            self._write_file("guard/index.js", source)
+            self._write_file("guard/package.json", _GUARD_PACKAGE)
+            allow = {"action": "plugin.use", "resource": guard, "effect": "allow"}
+            policies.append(allow)
+            policies += [
+                {"action": "mcp.use", "resource": name, "effect": "deny"}
+                for name in self._denied
+            ]
+        if policies:
+            self._write_file("config/opencode/opencode.json", {"policies": policies})
 
     def _check_guard(self, query, deadline):
         """Refuse a server that does not run the guard. OpenCode lists plugins

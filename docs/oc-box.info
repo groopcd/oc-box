@@ -2430,6 +2430,10 @@ free-form questions to you or use image generation or classification
 tools.  Requests for packages and services are decided separately; see
 ‘factory — package and service requests’.
 
+Your OpenCode ‘policies’ apply in agents as in your workspace: where one
+of yours matches, it wins over the project's, and the project's apply
+where yours say nothing.
+
 ‘ask’ also changes what agents can do:
 
    • Formatters and language servers are off, because they load a
@@ -2574,8 +2578,9 @@ server depends on what it is:
 The plan you approve lists each server builders get, for a local one
 with its program and the names of its environment variables, never their
 values or its arguments, and each one left out with its reason.  That
-list is fixed for the run.  An agent's timeline names each server of
-yours that it lacks, also one that did not start.
+list is fixed for the run.  It does not apply ‘policies’: a server one
+refuses is listed, and agents do not get it.  An agent's timeline names
+each server of yours that it lacks, also one that did not start.
 
 Their tools run without asking wherever your rules allow them, in ‘ask’
 too, including tools that post, change or delete things elsewhere.  A
@@ -3112,8 +3117,6 @@ Not protected:
      existing configuration runs, need no approval.
    • Your own plugins run inside agents and can answer their permission
      questions.
-   • A project's ‘policies’ outrank yours in the planner and builders,
-     unlike in your workspace.
    • In ‘auto’, an agent that edits configuration can get around your
      ‘deny’ rules.
    • A Code Mode script can send requests to the agent's own OpenCode
@@ -8197,20 +8200,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options264138
-Node: Lifecycle and persistence368434
-Node: Distribution images371088
-Node: Sessions and recovery376747
-Node: Devices and host permissions383717
-Node: Resource reports386074
-Node: Configuration and environment388436
-Node: Files409627
-Node: Exit status420625
-Node: Examples422033
-Node: Troubleshooting424201
-Node: Installation and manuals436956
-Node: Authors and license447747
-Node: See also448354
+Node: Options264296
+Node: Lifecycle and persistence368592
+Node: Distribution images371246
+Node: Sessions and recovery376905
+Node: Devices and host permissions383875
+Node: Resource reports386232
+Node: Configuration and environment388594
+Node: Files409785
+Node: Exit status420783
+Node: Examples422191
+Node: Troubleshooting424359
+Node: Installation and manuals437114
+Node: Authors and license447905
+Node: See also448512
 
 End Tag Table
 

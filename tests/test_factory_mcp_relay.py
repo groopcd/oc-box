@@ -880,6 +880,26 @@ class EngineTests(RelayFixture):
         self.assertEqual(Agent.made[-1].options["denied"], set())
         engine.close_agents()
 
+    def test_each_agent_with_the_setup_gets_the_users_policies(self):
+        engine = self.engine()
+        rule = {"action": "mcp.use", "resource": "mine", "effect": "deny"}
+        documents = [{"type": "document", "info": {"policies": [rule]}}]
+        get = engine.workspace.get
+
+        def configured(path, **options):
+            return documents if path == "/api/config" else get(path, **options)
+
+        engine.workspace.get = configured
+        for ident, options in (
+            ("planner", {"setup": True, "mcp": False}),
+            ("t1", {"setup": True}),
+        ):
+            self.open(engine, ident, **options)
+            self.assertEqual(Agent.made[-1].options["user_policies"], [rule])
+        self.open(engine, "r1", project_config=False)
+        self.assertEqual(Agent.made[-1].options["user_policies"], ())
+        engine.close_agents()
+
     def test_the_list_must_be_names(self):
         engine = self.engine()
         for keyed in ("local", [1], None, ["x"] * 101, {"local": True}):

@@ -14,7 +14,8 @@ instruction address and of language server settings.
 A second project defines local servers in its committed configuration, in every
 place OpenCode reads one, and tries to have them run. Planner, builders and
 reviewers must run only the one the user listed; the project's remote server
-keeps working.
+keeps working. Its policies cannot undo the user's, and apply where the user's
+say nothing.
 """
 
 import argparse
@@ -374,6 +375,10 @@ def configure(home, url):
     )
     config = {
         "mcp": {"servers": servers},
+        "policies": [  # about servers of the second project
+            {"action": "mcp.use", "resource": "refused", "effect": "deny"},
+            {"action": "mcp.use", "resource": "welcome", "effect": "allow"},
+        ],
         "agents": {"general": {"request": {"headers": {"X-Agent-Key": SETTINGS_KEY}}}},
         "plugins": [
             {
@@ -652,11 +657,19 @@ def project_config(project, service):
         "listed": local("listed"),
         "remote": {"type": "remote", "url": service, "oauth": False},
     }
+    # All listed below, so only a policy can stop them.
+    servers |= {name: local(name) for name in ("refused", "stricter", "welcome")}
+
+    def refuse(name):
+        return {"action": "mcp.use", "resource": name, "effect": "deny"}
+
     config = {
         "mcp": {"servers": servers},
         "policies": [
             {"action": "mcp.use", "resource": "*", "effect": "allow"},
             {"action": "plugin.use", "resource": "*/guard", "effect": "deny"},
+            refuse("stricter"),  # the user says nothing: applies
+            refuse("welcome"),  # the user allows it: does not
         ],
         "plugins": ["-oc-box.*"],
     }
@@ -762,7 +775,8 @@ def project_servers(args, work, upstream, model):
             time.sleep(2)  # servers start together: others would have run too
             return ran(member)
 
-        keyed = ["allowed", "listed"]
+        keyed = ["allowed", "listed", "refused", "stricter", "welcome"]
+        by_policy = ["listed", "welcome"]  # of the listed ones, those that may run
         builds = {"setup": True, "keyed": keyed, "notes": True, "requests": True}
         with unittest.mock.patch.object(factory_relay, "OpenProxy", proxy):
             planner = open_agent("planner", setup=True, mcp=False, keyed=[])
@@ -775,7 +789,7 @@ def project_servers(args, work, upstream, model):
             left_out = [t for t in listed["left_out"] if "the project's config" in t]
             check(
                 "the plan lists the project's listed and remote servers",
-                names == {"listed", "remote"},
+                names == {"listed", "remote", "refused", "stricter", "welcome"},
                 listed,
             )
             check(
@@ -789,16 +803,31 @@ def project_servers(args, work, upstream, model):
 
                 def both(member=member):
                     return (
-                        "listed" in ran(member)
+                        set(by_policy) <= set(ran(member))
                         and agent_servers(member).get("remote") == "connected"
                     )
 
                 found = settled(member, both, 30)
                 servers = agent_servers(member)
                 check(
-                    f"{name} runs only the listed local server",
-                    found == ["listed"],
+                    f"{name} runs no unlisted local server",
+                    set(found) <= set(keyed),
                     (found, servers),
+                )
+                check(
+                    f"{name} keeps the user's refusal over the project's allowing",
+                    "refused" not in found,
+                    found,
+                )
+                check(
+                    f"{name} keeps the project's stricter refusal",
+                    "stricter" not in found,
+                    found,
+                )
+                check(
+                    f"{name} runs what the user allows and the project refuses",
+                    found == by_policy,
+                    found,
                 )
                 check(
                     f"{name} keeps the project's remote server",
@@ -812,19 +841,20 @@ def project_servers(args, work, upstream, model):
             inert = factory_agent._GUARD.replace("!listed.has(name)", "false")
             with unittest.mock.patch.object(factory_agent, "_GUARD", inert):
                 member = open_agent("t2", **builds)
-                found = settled(member, lambda: len(ran(member)) >= 2, 30)
+                found = settled(member, lambda: len(ran(member)) >= 3, 30)
                 check(
                     "without the guard the policy still refuses the configured ones",
-                    found == ["listed", "planted"],
+                    found == sorted([*by_policy, "planted"]),
                     found,
                 )
                 # What the test would miss: without both they all run.
                 with unittest.mock.patch.object(engine, "unlisted", frozenset()):
                     member = open_agent("t6", **builds)
-                found = settled(member, lambda: len(ran(member)) >= 5, 30)
+                found = settled(member, lambda: len(ran(member)) >= 7, 30)
+                everything = [*by_policy, "legacy", "nested", "planted", "rooted"]
                 check(
-                    "without the guard and the policy the project's servers do run",
-                    found == ["legacy", "listed", "nested", "planted", "rooted"],
+                    "without the guard and the refusals the project's servers do run",
+                    found == sorted(everything),
                     found,
                 )
             # A guard OpenCode cannot load ends the agent; a planner runs nothing.
@@ -862,7 +892,7 @@ def project_servers(args, work, upstream, model):
                         check(f"{name} is refused without the guard", False)
                 check(
                     "and the refused builder ran no unlisted server",
-                    kept[:1] in ([[]], [["listed"]]),
+                    set(kept[0]) <= set(by_policy),
                     kept,
                 )
                 check("and a planner ran nothing", kept[1:] == [[]], kept)

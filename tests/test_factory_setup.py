@@ -183,6 +183,58 @@ class BuildTests(SetupFixture):
         self.assertIn("oc-box factory tool-keys --allow b", left_out[0])
         self.assertNotIn(secret, json.dumps([servers, left_out]))
 
+    def test_the_users_policies_outrank_the_projects_as_in_the_workspace(self):
+        def rule(resource, effect="deny"):
+            return {"action": "mcp.use", "resource": resource, "effect": effect}
+
+        def document(path, *rules):
+            entry = {"type": "document", "info": {"policies": list(rules)}}
+            return entry | ({"path": str(path)} if path else {})
+
+        seen = [  # as OpenCode lists them
+            document("/etc/opencode/opencode.json", rule("system")),
+            document(None, rule("organization")),
+            document(self.directory / "opencode.json", rule("first")),
+            document(self.directory / "opencode.jsonc", rule("first", "allow")),
+            document(self.directory / "oc-box-profile.json", rule("launcher")),
+            {"type": "directory", "path": str(self.directory)},
+            document(self.root / "opencode.json", rule("above")),
+            document(self.project / "opencode.json", rule("theirs", "allow")),
+            document(self.project / ".opencode/opencode.json", rule("theirs")),
+            {"type": "document", "path": "/x/opencode.json", "info": {}},
+        ]
+        expected = [
+            rule("above"),
+            rule("first", "allow"),
+            rule("first"),  # the earlier file's, which is the one that counts
+            rule("organization"),
+            rule("system"),
+        ]
+        self.assertEqual(self.build({}, seen=seen).policies, expected)
+        # A project that holds the configuration folder does not make it its own.
+        mine = [document(self.directory / "opencode.json", rule("mine"))]
+        policies = factory_setup.outranking_policies(
+            mine, str(self.directory), str(self.home)
+        )
+        self.assertEqual(policies, [rule("mine")])
+        asked = []
+
+        class Server(Workspace):
+            def get(self, path, *, location=False, kind=dict):
+                if path == "/api/config" and location is True:
+                    asked.append(path)
+                    return seen
+                return super().get(path, location=location, kind=kind)
+
+        loaded = factory_setup.load(
+            Server(self.directory, {}, self.project),
+            str(self.root / "neutral"),
+            home=str(self.home),
+            project=str(self.project),
+            mcp=False,
+        )
+        self.assertEqual((asked, loaded.policies), (["/api/config"], expected))
+
     def test_folders_are_read_in_place_and_instructions_copied(self):
         setup = self.build({})
         self.assertEqual(setup.folders, [str(self.directory / "plugins")])
@@ -422,7 +474,10 @@ class KeyTests(SetupFixture):
         factory_setup.load(
             workspace, "/neutral", home=str(self.home), project=str(self.project)
         )
-        self.assertEqual(asked, [("/api/config", "/neutral"), ("/api/mcp", True)])
+        self.assertEqual(
+            asked,  # no sign-ins: only the two configurations and the statuses
+            [("/api/config", "/neutral"), ("/api/config", True), ("/api/mcp", True)],
+        )
 
     def test_a_local_server_reaches_agents_only_when_listed(self):
         (self.directory / "run.py").write_text("# run\n")

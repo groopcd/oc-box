@@ -590,6 +590,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     moves to a new OpenCode, check the order of the guard, the policy precedence
     and that no server starts before plugins are active with
     `tests/smoke_factory_agent_mcp.py`.
+  - The user's `policies` must beat the project's, as in the workspace. Config
+    content ranks below a project's, so they also go first into each agent's
+    user-level config, from the documents the workspace reports for the project:
+    all but the project's own and the launcher's profile, in OpenCode's order
+    (of two documents the earlier counts). Factory's own rules follow and win.
   - A plan lists the servers (`setup`) by name, program and variable names only,
     never a value, argument or address. The workspace's come from the very setup
     builders are later given, made once; the project's from what the planner's

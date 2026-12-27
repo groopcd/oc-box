@@ -417,10 +417,15 @@ class ServerSetupTests(AgentFixture):
             "plugins": ["their-plugin"],
             "mcp": {"servers": {"factory": given, "relayed": remote}},
         }
+        mine = {"action": "mcp.use", "resource": "mine", "effect": "deny"}
+        users = {"user_policies": [mine]}
         builder = {"local_servers": ["listed"], "denied": {"theirs", "more"}}
+        planner = {"local_servers": ["listed"], "mcp": False}
+        resolver = {"project_config": False, "keep_setup": True}
         for name, options, listed, denied in (
-            ("builder", builder, ["factory", "listed"], ["more", "theirs"]),
-            ("planner", {"local_servers": ["listed"], "mcp": False}, [], ["*"]),
+            ("builder", builder | users, ["factory", "listed"], ["more", "theirs"]),
+            ("planner", planner | users, [], ["*"]),
+            ("resolver", resolver | users, None, []),
             ("reviewer", {"project_config": False}, None, []),
         ):
             with self.subTest(name):
@@ -431,21 +436,35 @@ class ServerSetupTests(AgentFixture):
                 spec = self.started_with(agent)
                 config = json.loads(spec["env"]["OPENCODE_CONFIG_CONTENT"])
                 guard = Path(agent.box) / "guard"
+                path = Path(agent.box) / "config/opencode/opencode.json"
                 if listed is None:
                     self.assertEqual(config["plugins"], ["their-plugin"])
                     self.assertFalse(guard.exists())
+                    if "user_policies" in options:
+                        self.assertEqual(
+                            json.loads(path.read_text()), {"policies": [mine]}
+                        )
+                    else:
+                        self.assertFalse(path.exists())
                     continue
                 self.assertEqual(config["plugins"], ["their-plugin", str(guard)])
                 source = (guard / "index.js").read_text()
                 self.assertIn(f"new Set({json.dumps(listed)})", source)
-                path = Path(agent.box) / "config/opencode/opencode.json"
                 policies = json.loads(path.read_text())["policies"]
+                # The user's first: of two that match, the later one counts.
                 self.assertEqual(
-                    policies[0],
-                    {"action": "plugin.use", "resource": str(guard), "effect": "allow"},
+                    policies[:2],
+                    [
+                        mine,
+                        {
+                            "action": "plugin.use",
+                            "resource": str(guard),
+                            "effect": "allow",
+                        },
+                    ],
                 )
                 self.assertEqual(
-                    policies[1:],
+                    policies[2:],
                     [
                         {"action": "mcp.use", "resource": server, "effect": "deny"}
                         for server in denied

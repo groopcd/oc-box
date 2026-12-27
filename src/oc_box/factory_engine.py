@@ -1236,6 +1236,7 @@ class Engine:
             local_servers=keyed,
             mcp=mcp,
             denied=denied,
+            user_policies=setup.policies if setup else (),
         )
         member = Member(ident, agent)
         member.tools = tools
