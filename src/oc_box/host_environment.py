@@ -43,6 +43,8 @@ _PODMAN_CONFIG = (
     "mounts.conf",
     "auth.json",
 )
+# These never start Podman, so its configuration cannot act through them.
+_WITHOUT_PODMAN = ("list", "upgrade", "completion", "help")
 _PYTHON_VARIABLES = (
     "PYTHONPATH",
     "PYTHONHOME",
@@ -397,13 +399,73 @@ def _check_state_home(arguments):
 
 
 def _config_in_project(config, roots):
+    """The first Podman configuration path inside a project, and that project."""
     base = os.path.join(config, "containers")
     paths = [base, *(os.path.join(base, name) for name in _PODMAN_CONFIG)]
-    for name in ("containers.conf.d", "registries.conf.d"):
+    for name in ("containers.conf.d", "registries.conf.d", "oci/hooks.d", "certs.d"):
+        folder = os.path.join(base, name)
+        paths.append(folder)
         with contextlib.suppress(OSError):
-            folder = os.path.join(base, name)
             paths.extend(os.path.join(folder, item) for item in os.listdir(folder))
-    return any(os.path.lexists(path) and inside_project(path, roots) for path in paths)
+    # Certificates sit one level further down, in a folder for each registry.
+    certificates = os.path.join(base, "certs.d")
+    for folder in [path for path in paths if os.path.dirname(path) == certificates]:
+        with contextlib.suppress(OSError):
+            paths.extend(os.path.join(folder, item) for item in os.listdir(folder))
+    for path in paths:
+        if os.path.lexists(path):
+            for root in roots:
+                if inside_project(path, [root]):
+                    return path, root
+    return None
+
+
+def _runs_without_podman(arguments):
+    """Commands that never start Podman stay usable to look around and recover."""
+    head = list(arguments)
+    if "--" in head:
+        del head[head.index("--") :]
+    if any(argument in ("-h", "--help", "--version") for argument in head):
+        return True
+    return bool(head) and head[0] in _WITHOUT_PODMAN
+
+
+def _account_home():
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return None
+    return home if os.path.isabs(home) else None
+
+
+def _check_home(arguments):
+    """Refuse a HOME that a project supplies: host programs read settings there."""
+    home, account = os.environ.get("HOME"), _account_home()
+    if not home or account is None or os.path.realpath(home) == os.path.realpath(account):
+        return
+    # Only workspaces matter, as a container can write them; a dotfiles
+    # repository that HOME names does not. Judged from the account's own home,
+    # so that HOME cannot hide a workspace.
+    os.environ["HOME"] = account
+    try:
+        candidates = [*_argument_projects(arguments), *_registered_projects()]
+    finally:
+        os.environ["HOME"] = home
+    with contextlib.suppress(OSError):
+        current = Path(os.getcwd())
+        candidates.extend(
+            str(folder)
+            for folder in (current, *current.parents)
+            if os.path.lexists(folder / _MARKER)
+        )
+    real_account = os.path.realpath(account)
+    roots = {
+        root
+        for root in map(os.path.realpath, candidates)
+        if _can_be_project(root, real_account)
+    }
+    if inside_project(home, roots):
+        raise SystemExit("oc-box: HOME must not be inside a project folder.")
 
 
 def _drop_folder_settings(roots):
@@ -444,6 +506,8 @@ def sanitize(arguments=()):
     for name in _PYTHON_VARIABLES:
         os.environ.pop(name, None)
     settings = _fix_home()
+    if not _runs_without_podman(arguments):
+        _check_home(arguments)
     _check_state_home(arguments)
     roots = project_roots(arguments)
     known = project_roots(arguments, bare=False)
@@ -453,12 +517,16 @@ def sanitize(arguments=()):
         roots |= project_roots(arguments)
         known |= project_roots(arguments, bare=False)
         settings += _drop_folder_settings(known)
-    if "XDG_CONFIG_HOME" not in os.environ and _config_in_project(
-        os.path.join(os.path.expanduser("~"), ".config"), known
-    ):
+    found = None
+    if "XDG_CONFIG_HOME" not in os.environ and not _runs_without_podman(arguments):
+        found = _config_in_project(
+            os.path.join(os.path.expanduser("~"), ".config"), known
+        )
+    if found:
+        path, root = ("".join(c if c.isprintable() else "?" for c in s) for s in found)
         raise SystemExit(
-            "oc-box: the Podman configuration in ~/.config/containers is inside a "
-            "project folder; move it outside your projects."
+            f"oc-box: the Podman configuration {path} is inside the project folder "
+            f"{root}; replace the link with a real copy outside your projects."
         )
     for name in _TEMPORARY_VARIABLES:
         folder = os.environ.get(name)
