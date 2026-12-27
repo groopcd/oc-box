@@ -166,8 +166,9 @@ server with, for a local one, its program and the names of its variables, never
 a command line or an address. Reviewers get none of this.
 
 The committed project configuration can define servers too, and the agent's own
-OpenCode reads it. So a guard plugin removes each local server that is not
-listed, and a planner also gets a policy denying every MCP server. See
+OpenCode reads it. So builders get a policy denying by name each unlisted local
+server it declares, a guard plugin removes any other local server that is not
+listed, and a planner gets a policy denying every MCP server. See
 [the invariants](../architecture-invariants.md).
 
 ### Rules

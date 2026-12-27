@@ -758,6 +758,7 @@ class EngineTests(RelayFixture):
             },
         }
         engine.workspace = Workspace(servers)
+        engine.unlisted = frozenset()  # as read for a project without servers
         engine.routes["p/m"] = (None, None)
         engine._watch = lambda member: None
         Agent.made = []
@@ -851,6 +852,32 @@ class EngineTests(RelayFixture):
         self.assertEqual(set(given), {"keyed", "local"})
         with self.assertRaises(factory_engine.Fault):
             engine.op_setup({"keyed": "local"})
+        engine.close_agents()
+
+    def test_what_the_project_leaves_out_is_refused_to_builders_by_name(self):
+        engine = self.engine()
+        engine.unlisted = None
+        with self.assertRaises(factory_engine.Fault) as fault:
+            self.open(engine, "t1", setup=True)
+        self.assertEqual(
+            (fault.exception.code, fault.exception.detail), ("engine", "servers")
+        )
+        self.assertEqual(Agent.made, [])
+        self.open(engine, "planner", setup=True, mcp=False)
+        agent = engine.members["planner"].agent
+        theirs = {"theirs": {"type": "local", "command": ["x"]}}
+        document = {
+            "type": "document",
+            "path": agent.clone + "/opencode.json",
+            "info": {"mcp": {"servers": theirs}},
+        }
+        agent.request = lambda *args: (200, json.dumps([document]).encode())
+        engine.op_setup({"keyed": [], "agent": "planner"})
+        self.open(engine, "t1", setup=True)
+        self.assertEqual(Agent.made[-1].options["denied"], {"theirs"})
+        # Nothing of the project's configuration reaches a reviewer.
+        self.open(engine, "r1", project_config=False)
+        self.assertEqual(Agent.made[-1].options["denied"], set())
         engine.close_agents()
 
     def test_the_list_must_be_names(self):

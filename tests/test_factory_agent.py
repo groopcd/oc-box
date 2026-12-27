@@ -417,10 +417,11 @@ class ServerSetupTests(AgentFixture):
             "plugins": ["their-plugin"],
             "mcp": {"servers": {"factory": given, "relayed": remote}},
         }
+        builder = {"local_servers": ["listed"], "denied": {"theirs", "more"}}
         for name, options, listed, denied in (
-            ("builder", {"local_servers": ["listed"]}, ["factory", "listed"], False),
-            ("planner", {"local_servers": ["listed"], "mcp": False}, [], True),
-            ("reviewer", {"project_config": False}, None, False),
+            ("builder", builder, ["factory", "listed"], ["more", "theirs"]),
+            ("planner", {"local_servers": ["listed"], "mcp": False}, [], ["*"]),
+            ("reviewer", {"project_config": False}, None, []),
         ):
             with self.subTest(name):
                 agent = self.agent(name, config_extra=extra, **options)
@@ -444,8 +445,11 @@ class ServerSetupTests(AgentFixture):
                     {"action": "plugin.use", "resource": str(guard), "effect": "allow"},
                 )
                 self.assertEqual(
-                    [p for p in policies if p["action"] == "mcp.use"],
-                    [{"action": "mcp.use", "resource": "*", "effect": "deny"}] * denied,
+                    policies[1:],
+                    [
+                        {"action": "mcp.use", "resource": server, "effect": "deny"}
+                        for server in denied
+                    ],
                 )
 
     def test_a_server_without_the_guard_is_refused(self):

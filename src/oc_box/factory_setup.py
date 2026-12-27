@@ -576,9 +576,9 @@ def _listing(name, server, project=False):
 
 def project_servers(documents, checkout, given, keyed):
     """What the checkout's configuration adds to the servers ``given`` by name:
-    (what a plan lists, why the others are left out). ``documents`` are what an
-    OpenCode server in the checkout reports, and as there a later one replaces a
-    server of the same name."""
+    (what a plan lists, why the others are left out, their names). ``documents``
+    are what an OpenCode server in the checkout reports, and as there a later one
+    replaces a server of the same name."""
     servers = {}
     for document in documents:
         path = document.get("path") if isinstance(document, dict) else None
@@ -586,22 +586,22 @@ def project_servers(documents, checkout, given, keyed):
             continue
         with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):
             servers.update(document["info"]["mcp"].get("servers") or {})
-    listing, left_out = [], []
+    listing, left_out, unlisted = [], [], []
     for name, server in servers.items():
-        if not isinstance(server, dict):
-            continue
-        if server.get("disabled") is True or server.get("enabled") is False:
+        # OpenCode starts a server with "enabled": false; only this turns it off.
+        if not isinstance(server, dict) or server.get("disabled") is True:
             continue
         if name == "factory" or name in given:  # Factory's takes its place
             continue
         if server.get("type") == "remote" or name in keyed:
             listing.append(_listing(name, server, True))
         else:
+            unlisted.append(name)
             left_out.append(
                 f"MCP server {name}: the project's config defines it; "
                 + _UNLISTED.format(shlex.quote(name))
             )
-    return listing, left_out
+    return listing, left_out, unlisted
 
 
 def build(

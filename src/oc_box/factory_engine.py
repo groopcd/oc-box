@@ -911,6 +911,7 @@ class Engine:
         self.old_home = None
         self.workspace = None
         self.setups, self._loading = {}, threading.Lock()  # by (keyed, mcp)
+        self.unlisted = None  # the project's local servers that are not listed
         self.routes = {}  # model reference: (route, variant entry)
         self.services = factory_relay.Services()  # enabled for the run
         self.host_networks = (
@@ -1124,11 +1125,12 @@ class Engine:
                 documents = None
             if not isinstance(documents, list):
                 raise factory_agent.AgentError("api")
-            added = factory_setup.project_servers(
+            added, why, unlisted = factory_setup.project_servers(
                 documents, agent.clone, setup.servers, keyed
             )
-            servers += added[0]
-            left_out += added[1]
+            servers += added
+            left_out += why
+            self.unlisted = frozenset(unlisted)
         return {"servers": servers, "left_out": [text[:300] for text in left_out]}
 
     # ---- agents --------------------------------------------------------------
@@ -1166,12 +1168,18 @@ class Engine:
         # in it configures or starts with the agent.
         written = bool(args.get("source"))
         if args.get("setup"):
-            mcp = args.get("mcp") is not False
-            setup = self._workspace_setup(keyed, mcp)
+            setup = self._workspace_setup(keyed, args.get("mcp") is not False)
             if written:
                 own = self._committed_instructions(args["base"])
                 setup = setup.apart_from_checkout(own)
         relayed = setup.relayed if setup else []
+        mcp = args.get("mcp") is not False
+        project_config = args.get("project_config", True) and not written
+        denied = frozenset()
+        if setup and project_config and mcp:
+            if self.unlisted is None:  # planning reads them before any builder opens
+                raise Fault("engine", "servers")
+            denied = self.unlisted
         token = secrets.token_urlsafe(32)  # opens the MCP relay, not a server
         if setup:
             asks = any(rule.get("effect") == "ask" for rule in args["rules"])
@@ -1219,14 +1227,15 @@ class Engine:
             config_extra=config,
             env_extra=env,
             forward_extra=forward,
-            project_config=args.get("project_config", True) and not written,
+            project_config=project_config,
             # Only a reviewer, who is asked to have none, starts without a setup.
             keep_setup=args.get("project_config", True),
             variant=variant,
             variant_entry=variant_entry,
             read=setup.folders if setup else (),
             local_servers=keyed,
-            mcp=args.get("mcp") is not False,
+            mcp=mcp,
+            denied=denied,
         )
         member = Member(ident, agent)
         member.tools = tools

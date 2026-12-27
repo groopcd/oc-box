@@ -470,6 +470,18 @@ def run(args, work, upstream, model):
             ),
             None,
         )
+        # As in a run: the planner's server says what the project adds first.
+        engine.op_open(
+            {
+                "agent": "planner",
+                "ref": "fixture/gpt-smoke",
+                "base": git(project, "rev-parse", "HEAD"),
+                "rules": ALLOW_ALL,
+                "setup": True,
+                "mcp": False,
+            }
+        )
+        engine.op_setup({"keyed": ["allowed"], "agent": "planner"})
         Mcp.seen.clear()
         opened = engine.op_open(
             {
@@ -694,6 +706,11 @@ def project_servers(args, work, upstream, model):
     git(project, "add", "-A")
     git(project, "commit", "-qm", "built")
     built = git(project, "rev-parse", "HEAD")
+    # The plan's commit without the plugin: only configuration declares servers.
+    git(project, "checkout", "-q", base)
+    git(project, "rm", "-q", ".opencode/plugins/add.js")
+    git(project, "commit", "-qm", "declared")
+    declared = git(project, "rev-parse", "HEAD")
 
     def resolve(host, port):
         if host == "service.test":
@@ -791,19 +808,37 @@ def project_servers(args, work, upstream, model):
             reviewer = open_agent("r1", project_config=False)
             check("a reviewer runs none", settled(reviewer) == [], ran(reviewer))
 
-            # What the test would miss: without the guard they all run.
+            # What the guard alone covers: a server a plugin registers.
             inert = factory_agent._GUARD.replace("!listed.has(name)", "false")
             with unittest.mock.patch.object(factory_agent, "_GUARD", inert):
                 member = open_agent("t2", **builds)
+                found = settled(member, lambda: len(ran(member)) >= 2, 30)
+                check(
+                    "without the guard the policy still refuses the configured ones",
+                    found == ["listed", "planted"],
+                    found,
+                )
+                # What the test would miss: without both they all run.
+                with unittest.mock.patch.object(engine, "unlisted", frozenset()):
+                    member = open_agent("t6", **builds)
                 found = settled(member, lambda: len(ran(member)) >= 5, 30)
                 check(
-                    "without the guard the project's servers do run",
+                    "without the guard and the policy the project's servers do run",
                     found == ["legacy", "listed", "nested", "planted", "rooted"],
                     found,
                 )
             # A guard OpenCode cannot load ends the agent; a planner runs nothing.
             broken = "not javascript %s %s {"
-            with unittest.mock.patch.object(factory_agent, "_GUARD", broken):
+            check_guard = factory_agent.Agent._check_guard
+
+            def late(agent, *args):
+                time.sleep(3)  # whatever was going to start has by now
+                check_guard(agent, *args)
+
+            with (
+                unittest.mock.patch.object(factory_agent, "_GUARD", broken),
+                unittest.mock.patch.object(factory_agent.Agent, "_check_guard", late),
+            ):
                 kept = []
                 discard = engine._discard
 
@@ -812,7 +847,7 @@ def project_servers(args, work, upstream, model):
                     discard(member)
 
                 for name, options in (
-                    ("t3", builds),
+                    ("t3", {"revision": declared, **builds}),
                     ("t4", {"setup": True, "mcp": False, "keyed": []}),
                 ):
                     try:
@@ -825,6 +860,11 @@ def project_servers(args, work, upstream, model):
                         )
                     else:
                         check(f"{name} is refused without the guard", False)
+                check(
+                    "and the refused builder ran no unlisted server",
+                    kept[:1] in ([[]], [["listed"]]),
+                    kept,
+                )
                 check("and a planner ran nothing", kept[1:] == [[]], kept)
     finally:
         if engine is not None:

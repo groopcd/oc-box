@@ -153,7 +153,7 @@ class BuildTests(SetupFixture):
             {"type": "directory", "path": "/box/clone/.opencode"},
             {"type": "document", "path": "/box/clone/x.json", "info": {}},
         ]
-        servers, left_out = factory_setup.project_servers(
+        servers, left_out, unlisted = factory_setup.project_servers(
             documents, "/box/clone", ["shared"], {"a"}
         )
         self.assertEqual(
@@ -175,8 +175,10 @@ class BuildTests(SetupFixture):
                 },
             ],
         )
+        # "off" has "enabled": false, with which OpenCode still starts it.
+        self.assertEqual(unlisted, ["b", "c", "off"])
         named = [text.split(":")[0] for text in left_out]
-        self.assertEqual(named, ["MCP server b", "MCP server c"])
+        self.assertEqual(named, [f"MCP server {name}" for name in unlisted])
         self.assertIn("the project's config defines it", left_out[0])
         self.assertIn("oc-box factory tool-keys --allow b", left_out[0])
         self.assertNotIn(secret, json.dumps([servers, left_out]))

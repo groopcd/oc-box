@@ -573,16 +573,23 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     MCP server, and its session rules deny all but reading, skills and the web
     (`_PLANNER_TOOLS`), whatever the subagent rules say.
   - The committed project config can define local servers too. Only listed names
-    may run. Every server that reads the project's config (never the resolver's,
-    so nothing builders add there starts) gets the guard plugin (`factory_agent`),
-    loaded last, which removes each server that is neither remote nor listed,
-    whatever file or plugin defined it. Keep it a package folder: OpenCode skips
-    a plugin it cannot load without an error. A user-level policy lets it load
-    against a project's, and a server that does not list it as active is refused.
-    A planner does not rely on it, so a guard that a new OpenCode breaks stops
-    the run before any server starts. When the image moves to a new OpenCode,
-    check the order of the guard, the policy precedence and that no server starts
-    before plugins are active with `tests/smoke_factory_agent_mcp.py`.
+    may run. Each unlisted one that the planner's server reports, which the plan
+    shows as left out, is also denied to builders by name in a user-level policy:
+    it outranks the project's policies and needs no plugin. The engine refuses a
+    builder before it has read them. A name with `*` or `?` denies more, never
+    less.
+  - Every server that reads the project's config (never the resolver's, so
+    nothing builders add there starts) also gets the guard plugin
+    (`factory_agent`), loaded last, which removes each server that is neither
+    remote nor listed. It is all that stops what names cannot cover: a server a
+    plugin registers or an agent adds. Keep it a package folder: OpenCode skips a
+    plugin it cannot load without an error. A user-level policy lets it load
+    against a project's, and a server that does not list it as active is refused,
+    after it started. A planner denies every server by policy, so a guard that a
+    new OpenCode breaks stops the run before any server starts. When the image
+    moves to a new OpenCode, check the order of the guard, the policy precedence
+    and that no server starts before plugins are active with
+    `tests/smoke_factory_agent_mcp.py`.
   - A plan lists the servers (`setup`) by name, program and variable names only,
     never a value, argument or address. The workspace's come from the very setup
     builders are later given, made once; the project's from what the planner's

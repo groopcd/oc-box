@@ -572,7 +572,8 @@ class Agent:
 
     Of the local MCP servers a server reads in the checkout's configuration, only
     those named in ``local_servers`` or given in ``config_extra`` ever start.
-    With ``mcp=False`` no MCP server is used at all.
+    With ``mcp=False`` no MCP server is used at all. ``denied`` names servers
+    that a user-level policy refuses, which needs no plugin.
 
     With ``project_config=False`` OpenCode loads no configuration, instructions,
     skills, plugins or MCP servers from the checkout, except that it still adds a
@@ -610,6 +611,7 @@ class Agent:
         read=(),
         local_servers=(),
         mcp=True,
+        denied=(),
     ):
         if not all(_NAME.fullmatch(part) for part in (run, name)):
             raise AgentError("agent")
@@ -623,6 +625,7 @@ class Agent:
         servers = self._config_extra.get("mcp", {}).get("servers", {})
         given = (n for n, server in servers.items() if server.get("type") == "local")
         self._local_servers = sorted({*local_servers, *given}) if self.mcp else []
+        self._denied = sorted(denied) if self.mcp else ["*"]
         self._guard = f"oc-box.factory-guard-{secrets.token_hex(8)}"
         self.readable = list(read)  # folders of the home its server may read
         self.home = os.path.realpath(home or os.path.expanduser("~"))
@@ -1210,17 +1213,18 @@ class Agent:
 
     def _write_guard(self):
         """The guard, and in the user-level configuration, whose policies outrank
-        the project's, leave to load it. Without MCP servers there is also a
-        refusal of all of them, which needs no plugin."""
+        the project's, leave to load it and a refusal of the ``denied`` servers,
+        which does not depend on it."""
         guard = os.path.join(self.box, "guard")
         _remove_tree(guard)
         source = _GUARD % (json.dumps(self._guard), json.dumps(self._local_servers))
         self._write_file("guard/index.js", source)
         self._write_file("guard/package.json", _GUARD_PACKAGE)
         policies = [{"action": "plugin.use", "resource": guard, "effect": "allow"}]
-        if not self.mcp:
-            deny = {"action": "mcp.use", "resource": "*", "effect": "deny"}
-            policies.append(deny)
+        policies += [
+            {"action": "mcp.use", "resource": name, "effect": "deny"}
+            for name in self._denied
+        ]
         self._write_file("config/opencode/opencode.json", {"policies": policies})
 
     def _check_guard(self, query, deadline):
