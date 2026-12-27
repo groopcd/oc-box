@@ -1051,6 +1051,8 @@ MAX_OSC52_WRITE_BASE64 = 4 * ((1024 * 1024 + 2) // 3)
 MAX_KITTY_OSC52_WRITE_BASE64 = MAX_OUTPUT_CONTROL - 64
 _OSC52_SELECTION_BYTES = frozenset(b"cpsq01234567")
 _OSC52_MAX_SELECTION = 8
+# Not part of an introducer, like high bytes: these C0 bytes, BEL included, and DEL.
+_ESCAPE_IGNORED_C0 = _OSC_IGNORED_C0 | {_BEL}
 _OSC52_BASE64_DATA = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 )
@@ -1245,44 +1247,31 @@ class Osc52Filter:
         if self._state == "osc52":
             self._consume_osc52(code, raw, output)
             return
+        if self._state == "escape" and (
+            code is None or code >= 0x80 or code in _ESCAPE_IGNORED_C0
+        ):
+            self._header_dirty = True
+            return
+        if self._state == "header" and (
+            # Stray bytes neither belong to a selector nor end it.
+            code is None
+            or code in _OSC_IGNORED_C0
+            or (len(raw) == 1 and code >= 0x80 and code != _ST)
+        ):
+            self._header_dirty = True
+            if self._sig == b"52":
+                self._enter_osc52()
+            return
         if code is None:
-            from_osc = False
-            if self._state == "header":
-                if self._sig == b"52":
-                    self._enter_osc52()
-                    return
-                output.extend(self._flush_header_bytes())
-                self._held.clear()
-                self._zeros = 0
-                self._sig.clear()
-                self._header_dirty = False
-                self._state = "text"
-                self._prev_kind = "osc_digits"
-                from_osc = True
-            elif self._state == "escape":
-                output.extend(self._held)
-                self._held.clear()
-                self._header_dirty = False
-                self._state = "text"
-                self._prev_kind = "esc"
             if len(raw) > 1 and raw.endswith(b"\x9d"):
                 # Malformed UTF-8 ending in raw 0x9d may introduce C1 OSC 52.
                 self._emit_text(raw[:-1], output)
-                if from_osc:
-                    self._prev_kind = "osc_digits"
                 self._enter_header(raw[-1:])
             else:
                 self._emit_text(raw, output)
-                if from_osc:
-                    self._prev_kind = "osc_digits"
             return
 
         if self._state == "header":
-            if code in _OSC_IGNORED_C0:
-                self._header_dirty = True
-                if self._sig == b"52":
-                    self._enter_osc52()
-                return
             if ord("0") <= code <= ord("9"):
                 if not self._sig and code == ord("0"):
                     self._zeros += 1
@@ -1329,9 +1318,6 @@ class Osc52Filter:
             return
 
         if self._state == "escape":
-            if code in _OSC_IGNORED_C0:
-                self._header_dirty = True
-                return
             if code == ord("]"):
                 intro = bytes(self._held) + raw
                 dirty = self._header_dirty
@@ -1547,7 +1533,10 @@ class OutputFilter:
         elif self._state in ("header", "c1_header"):
             is_c1 = self._state == "c1_header"
             total_digits = self._zeros + len(self._sig)
-            if value in _OSC_IGNORED_C0:
+            # After a C1 introducer, high bytes may be the rest of UTF-8 text.
+            if value in _OSC_IGNORED_C0 or (
+                not is_c1 and value >= 0x80 and value != _ST
+            ):
                 self._header_dirty = True
                 if (
                     not is_c1
@@ -1629,12 +1618,13 @@ class OutputFilter:
                 self._state = "text"
                 self._consume(value, output)
         elif self._state == "escape":
-            if value == ord("]"):
+            if value >= 0x80 or value in _ESCAPE_IGNORED_C0:
+                self._header_dirty = True
+            elif value == ord("]"):
                 self._held.append(value)
                 self._state = "header"
                 self._zeros = 0
                 self._sig.clear()
-                self._header_dirty = False
             else:
                 self._emit(self._held, output)
                 self._held.clear()
@@ -1676,6 +1666,7 @@ class OutputFilter:
                 self._consume(value, output)
         elif value == _ESC:
             self._held.append(value)
+            self._header_dirty = False
             self._state = "escape"
         elif value == 0xC2 and not self._is_valid_utf8_continuation(value):
             self._held.append(value)

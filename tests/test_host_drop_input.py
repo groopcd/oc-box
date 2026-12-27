@@ -6,6 +6,7 @@ from oc_box.host_drop_input import (
     MAX_OSC72,
     MAX_OUTPUT_CONTROL,
     MAX_OUTPUT_PRIVATE,
+    Osc52Filter,
     OutputFilter,
     PasteInput,
     ReservationError,
@@ -1147,6 +1148,85 @@ class ReservedOSC72InputTests(FramingCase):
                     PasteInput(lambda payload: payload, reserve_osc72=value)
 
 
+class IntroducerTests(unittest.TestCase):
+    """Escape introducers are read the same way with bytes between their parts."""
+
+    FILTERS = (Osc52Filter, OutputFilter)
+
+    def outputs(self, factory, content):
+        for fragmentation, chunks in fragmentations(content):
+            parser = factory()
+            out = b"".join(parser.feed(chunk) for chunk in chunks)
+            yield fragmentation, out + parser.finish()
+
+    def test_bytes_after_escape_do_not_change_the_reading(self):
+        bodies = (
+            b"]52;c;?\x07",
+            b"]52;c;YWJj\x07",
+            b"]72;t=A;\x1b\\",
+            b"]0;title\x07",
+            b"P+q4d73\x1b\\",
+            b"[31m",
+        )
+        fillers = (
+            b"\x00",
+            b"\x07",
+            b"\x0a",
+            b"\x7f",
+            b"\x80",
+            b"\x9d",
+            b"\xc3\xa9",
+            b"\xff",
+            b"\xff\x00",
+        )
+        for factory in self.FILTERS:
+            for body in bodies:
+                [clean] = {
+                    out for _, out in self.outputs(factory, b"A\x1b" + body + b"Z")
+                }
+                for filler in fillers:
+                    content = b"A\x1b" + filler + body + b"Z"
+                    for fragmentation, out in self.outputs(factory, content):
+                        with self.subTest(
+                            cls=factory.__name__,
+                            content=content,
+                            fragmentation=fragmentation,
+                        ):
+                            self.assertIn(out, (clean, b"AZ"))
+
+    def test_stray_bytes_do_not_end_a_selector(self):
+        selectors = (b"52;c;?", b"52;c;YWJj")
+        fillers = (b"\x00", b"\x7f", b"\x80", b"\x9d", b"\xc0", b"\xff")
+        for factory in self.FILTERS:
+            for selector in selectors:
+                for filler in fillers:
+                    for split in (0, 1):
+                        content = (
+                            b"A\x1b]"
+                            + selector[:split]
+                            + filler
+                            + selector[split:]
+                            + b"\x07Z"
+                        )
+                        for fragmentation, out in self.outputs(factory, content):
+                            with self.subTest(
+                                cls=factory.__name__,
+                                content=content,
+                                fragmentation=fragmentation,
+                            ):
+                                self.assertEqual(out, b"AZ")
+
+    def test_text_in_strings_and_after_sequences_is_unchanged(self):
+        content = (
+            "\x1b]0;\u00dd\u00de\u00df \uff15\x07\x1b[m\u00e9\u2410\u0410 "
+            "\x1b^\u00dd\u00de\x1b\\"
+        ).encode()
+        for factory in self.FILTERS:
+            for fragmentation, out in self.outputs(factory, content):
+                with self.subTest(cls=factory.__name__, fragmentation=fragmentation):
+                    self.assertEqual(out, content)
+
+
 class OutputFilterTests(FramingCase):
     def test_only_reserved_protocol_is_removed_among_other_terminal_output(self):
         surrounding = (
@@ -1217,6 +1297,9 @@ class OutputFilterTests(FramingCase):
                 expected = (
                     prefix + NEUTRAL if selector in (b"072;", b"72x;") else content
                 )
+                if not selector.isascii():
+                    # High bytes are left out of an ESC ] selector.
+                    expected = prefix + b"\x1b];data\x07"
                 self.assert_output(content, expected)
 
     def test_kitty_graphics_apc_and_extended_keyboard_csi_pass_byte_exact(self):
@@ -1792,7 +1875,7 @@ class KittyWireReservationTests(FramingCase):
 
     def test_unknown_escape_byte_is_consumed_without_generic_escape_restart(self):
         for content in (
-            b"\x1b\x00",
+            b"\x1bz",
             b"\x1b\x1b]ordinary\x07",
             b"\x1b(\x1b",
             b"\x1b \x00",
@@ -1804,7 +1887,7 @@ class KittyWireReservationTests(FramingCase):
                     observed += parser.finish()
                     self.assertEqual(observed, content)
         parser = OutputFilter()
-        self.assertEqual(parser.feed(b"\x1b\x00"), b"\x1b\x00")
+        self.assertEqual(parser.feed(b"\x1bz"), b"\x1bz")
         self.assertTrue(parser.safe_to_inject())
         self.assertEqual(parser.feed(b"\x1b"), b"")
         self.assertFalse(parser.safe_to_inject())
