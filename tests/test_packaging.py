@@ -322,7 +322,6 @@ class PackagingTests(unittest.TestCase):
                     "update_channels.py",
                     "package_updates.py",
                     "docs/update-channels.md",
-                    "docs/web-shell.md",
                     "docs/tui.md",
                     "docs/cli.md",
                     "docs/opencode-2.md",

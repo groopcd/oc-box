@@ -28,7 +28,6 @@ class Operation(str, Enum):
     SESSION_ARCHIVE = "session-archive"
     SESSION_UNARCHIVE = "session-unarchive"
     SESSION_DELETE_TREE = "session-delete-tree"
-    WORKSPACE_PURGE = "workspace-purge"
 
 
 class State(str, Enum):

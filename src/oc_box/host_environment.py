@@ -278,7 +278,7 @@ def _safe_entry(entry, roots):
 # The Windows folders that tools bridging from WSL into Windows call programs in,
 # after the folder a drive is mounted on.
 _WINDOWS_SYSTEM = re.compile(
-    r"/windows(/system32(/windowspowershell/v1\.0)?)?/?$", re.IGNORECASE
+    r"/windows(/system32(/windowspowershell/v1\.0|/openssh)?)?/?$", re.IGNORECASE
 )
 # Those taken off PATH by sanitize(), for browser and ssh children only, and the
 # project roots to check them against.

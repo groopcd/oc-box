@@ -4,8 +4,6 @@
 > This page is kept as a design record.
 
 These are proposals and acceptance criteria. They do not enable a route.
-The [installed browser acceptance](studio-manager-browser-acceptance.md)
-still applies to the complete feature.
 
 ## Approved initial release scope
 

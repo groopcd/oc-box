@@ -13,16 +13,16 @@ The plain composer sends a browser-generated `id`, `text`, `delivery`
 (`modelID`, `providerID`, optional `variant`). It omits `resume`.
 
 The separate internal `OriginalPairTransport.bind(..., stock_session=<id>,
-stock_send=True)` opt-in requires the original selected-root mount and
-connected event stream. It admits only this request on the original native
-role with the exact Origin, original issued cookie, registered worker, and
-current owner. It accepts a bounded plain-text subset and sends the original
-validated body unchanged, with fixed headers and no owner credential. The
-same worker makes fresh counted `/api/info` and root detail checks. The root
-must still be unarchived, in the original project and directory, without a
-staged revert; a steer also requires the stock selection to match the
-already-current native agent and model. This is a preflight check, not a
-native atomic precondition. Native state may change after the check.
+stock_send=True)` opt-in, which `oc-box web --send-only` turns on, requires the
+original selected-root mount and connected event stream. It admits only this
+request on the original native role with the exact Origin, original issued
+cookie, registered worker, and current owner. It accepts a bounded plain-text
+subset and sends the original validated body unchanged, with fixed headers and
+no owner credential. The same worker makes fresh counted `/api/info` and root
+detail checks. The root must still be unarchived, in the original project and
+directory, without a staged revert; a steer also requires the stock selection
+to match the already-current native agent and model. This is a preflight check,
+not a native atomic precondition. Native state may change after the check.
 
 The 16 message IDs are non-evicting for that original launch, with one Send
 in flight. Stock tries the same ID again after an error; this does not

@@ -22,37 +22,29 @@ from pathlib import Path
 import re
 import secrets
 import select
-import signal
 import subprocess
 import sys
 import termios
 from threading import Event, Lock, current_thread, main_thread
 from time import monotonic, sleep
 from types import SimpleNamespace
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 if __package__:
     from . import (
         host_environment,
         native_tabs,
         opencode_compat,
-        session_terminal,
         studio_init_offer,
-        tui_operations,
         tui_sessions,
-        tui_storage,
         ui_state,
         web_guest_worker_drain as workers,
         web_manager_access as access,
-        web_manager_document_reads as document_reads,
         web_manager_foreground as foreground,
         web_manager_foreground_settings as settings_driver,
         web_manager_native_pair as pairing,
         web_manager_owner as owners,
-        web_manager_possession as possession,
         web_manager_reservations as ports,
-        web_manager_resident_sessions as resident_sessions,
-        web_manager_settings as manager_settings,
         web_manager_terminal as manager_terminal,
         web_manager_terminal_browser as terminal_wire,
         web_manager_terminal_frames as terminal_frames,
@@ -72,23 +64,16 @@ else:
     import host_environment
     import native_tabs
     import opencode_compat
-    import session_terminal
     import studio_init_offer
-    import tui_operations
     import tui_sessions
-    import tui_storage
     import ui_state
     import web_guest_worker_drain as workers
     import web_manager_access as access
-    import web_manager_document_reads as document_reads
     import web_manager_foreground as foreground
     import web_manager_foreground_settings as settings_driver
     import web_manager_native_pair as pairing
     import web_manager_owner as owners
-    import web_manager_possession as possession
     import web_manager_reservations as ports
-    import web_manager_resident_sessions as resident_sessions
-    import web_manager_settings as manager_settings
     import web_manager_terminal as manager_terminal
     import web_manager_terminal_browser as terminal_wire
     import web_manager_terminal_frames as terminal_frames
@@ -240,7 +225,6 @@ class _AttachedOwnerHandle:
         self.connection = connection
         self._guest_proof = guest_proof
         self._live_owner = owner
-        self._attached_studio = True
 
 
 def _probe_live_info(box, data, connection):
@@ -472,6 +456,11 @@ class AttachedStudioOwner:
                 box, data, container_target, env=env
             )
         except Exception as exc:
+            if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                raise AttachedStudioError(
+                    "Podman did not answer in time while checking the workspace "
+                    "container. Run 'oc-box web' again."
+                ) from exc
             raise AttachedStudioError(
                 "Workspace container is not running or failed validation."
             ) from exc

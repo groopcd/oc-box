@@ -1,5 +1,8 @@
 # Studio Chat: transcript check after Send
 
+This applies to `--send-only`, where Chat sits beside the Original OpenCode
+view. The full live Studio instead keeps refreshing the transcript itself.
+
 After an explicit Chat **Send** returns the existing authenticated `queued`
 receipt, Chat schedules one snapshot from the original native root. It uses
 the same document-bound, signed, read-only action as **Refresh transcript**.

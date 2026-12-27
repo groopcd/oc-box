@@ -47,10 +47,10 @@ jobs:
           python -m venv "$RUNNER_TEMP/tests"
           if [[ "$PYTHON_VERSION" == '3.13' ]]; then
             # Use the same hash-pinned package environment as publish.yml:build.
-            python tools/release_python_deps.py --verify-lock tools/release-build-requirements.lock
+            python tools/release_python_deps.py --verify-lock tools/release-build-requirements.txt
             "$RUNNER_TEMP/tests/bin/python" -m pip install \
               --require-hashes --only-binary=:all: --no-deps \
-              --upgrade -r tools/release-build-requirements.lock
+              --upgrade -r tools/release-build-requirements.txt
           else
             "$RUNNER_TEMP/tests/bin/python" -m pip install 'cryptography>=51.0.1' 'textual>=8.2.8,<9' 'pyte>=0.8.2,<0.9'
           fi

@@ -822,10 +822,37 @@ class M10bBootstrapUvHardeningTests(unittest.TestCase):
 @unittest.skipIf(release_python_deps is None, "tomllib requires Python 3.11+")
 class M10cReleaseBuildLockfileTests(unittest.TestCase):
     @unittest.skipIf(sys.version_info < (3, 11), "release tool uses stdlib tomllib")
+    def test_python_audit_installs_only_hash_pinned_scanner_dependencies(self):
+        lock = "tools/release-audit-requirements.txt"
+        packages = release_python_deps.parse_lockfile(APP / lock)
+        self.assertIn("pip-audit", packages)
+        self.assertIn("pip", packages)
+        self.assertNotIn("pillow", packages)
+        helper = (APP / "tools/audit_release_python.sh").read_text()
+        install = helper.split("-m pip --isolated install", 1)[1].split(
+            "-m pip_audit", 1
+        )[0]
+        self.assertIn("PIP_CONFIG_FILE=/dev/null", helper)
+        self.assertIn("--index-url https://pypi.org/simple", install)
+        self.assertIn("--require-hashes", install)
+        self.assertIn("--only-binary=:all:", install)
+        self.assertIn(f"--no-deps -r {lock}", install)
+        self.assertIn("-m pip --isolated check", install)
+
+        workflow = (APP / ".github/workflows/linkedin.yml").read_text()
+        for name in ("inspect", "artwork"):
+            with self.subTest(job=name):
+                job = _job_block(workflow, name)
+                archive = job.split('git archive "$GITHUB_WORKFLOW_SHA"', 1)[1].split(
+                    "|", 1
+                )[0]
+                self.assertIn(lock, archive)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "release tool uses stdlib tomllib")
     def test_committed_lockfile_matches_manifest_and_publish_workflow_enforces_hashes(
         self,
     ):
-        lockfile = APP / "tools/release-build-requirements.lock"
+        lockfile = APP / "tools/release-build-requirements.txt"
         self.assertTrue(lockfile.is_file() and not lockfile.is_symlink())
         result = subprocess.run(
             [
@@ -842,20 +869,20 @@ class M10cReleaseBuildLockfileTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("pillow", release_python_deps.parse_lockfile(lockfile))
         artwork = release_python_deps.parse_lockfile(
-            APP / "tools/release-artwork-requirements.lock"
+            APP / "tools/release-artwork-requirements.txt"
         )
         self.assertEqual(artwork.keys(), {"pillow", "pip"})
 
         workflow = (APP / ".github/workflows/publish.yml").read_text()
         build_job = _job_block(workflow, "build")
         self.assertIn(
-            "python tools/release_python_deps.py --verify-lock tools/release-build-requirements.lock",
+            "python tools/release_python_deps.py --verify-lock tools/release-build-requirements.txt",
             build_job,
         )
         self.assertIn("--require-hashes", build_job)
         self.assertIn("--only-binary=:all:", build_job)
         self.assertIn("--no-deps", build_job)
-        self.assertIn("-r tools/release-build-requirements.lock", build_job)
+        self.assertIn("-r tools/release-build-requirements.txt", build_job)
 
     @unittest.skipIf(sys.version_info < (3, 11), "release tool uses stdlib tomllib")
     def test_verify_lock_rejects_drift_unhashed_or_disallowed_entries(self):
@@ -900,7 +927,7 @@ class M10cReleaseBuildLockfileTests(unittest.TestCase):
                     "tools/release_python_deps.py",
                     str(drifted_manifest),
                     "--verify-lock",
-                    "tools/release-build-requirements.lock",
+                    "tools/release-build-requirements.txt",
                 ],
                 cwd=APP,
                 capture_output=True,
@@ -911,6 +938,31 @@ class M10cReleaseBuildLockfileTests(unittest.TestCase):
 
 
 class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
+    def test_dependabot_covers_website_and_release_tools_on_both_branches(self):
+        config = (APP / ".github/dependabot.yml").read_text()
+        jobs = {}
+        for block in config.split("  - package-ecosystem: ")[1:]:
+            ecosystem = block.splitlines()[0]
+            directory = re.search(r'^    directory: "([^"]+)"$', block, re.M)[1]
+            branch = "devel" if "    target-branch: devel\n" in block else "default"
+            key = ecosystem, directory, branch
+            self.assertNotIn(key, jobs)
+            jobs[key] = block
+        for branch in ("default", "devel"):
+            for ecosystem, directory in (("pip", "/tools"), ("npm", "/website")):
+                with self.subTest(ecosystem=ecosystem, branch=branch):
+                    self.assertIn(
+                        "interval: weekly", jobs[ecosystem, directory, branch]
+                    )
+            self.assertIn(
+                'exclude-paths:\n      - "tools/**"', jobs["pip", "/", branch]
+            )
+        self.assertTrue((APP / "website/package-lock.json").is_file())
+        for purpose in ("artwork", "audit", "build"):
+            self.assertTrue(
+                (APP / f"tools/release-{purpose}-requirements.txt").is_file()
+            )
+
     def test_l10a_every_ci_npm_install_disables_lifecycle_scripts(self):
         ci_text = (APP / ".github/workflows/ci.yml").read_text()
         npm_lines = [
@@ -1064,7 +1116,7 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
         self.assertNotIn("check_release_artwork", announcement)
         self.assertNotIn("audit_release_python", announcement)
         self.assertIn(
-            '"$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.lock"',
+            '"$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.txt"',
             announcement,
         )
         install = announcement.split(
@@ -1072,8 +1124,8 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
         )[1].split("      - name: ", 1)[0]
         self.assertEqual(
             textwrap.dedent(install.split("run: |\n", 1)[1]).strip(),
-            'lock="$RUNNER_TEMP/release-artwork-requirements.lock"\n'
-            'git show "$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.lock"'
+            'lock="$RUNNER_TEMP/release-artwork-requirements.txt"\n'
+            'git show "$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.txt"'
             ' > "$lock"\n'
             'python -I -m venv "$RUNNER_TEMP/linkedin-tools"\n'
             '"$RUNNER_TEMP/linkedin-tools/bin/python" -I -m pip --isolated install \\\n'

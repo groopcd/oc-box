@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -263,6 +264,45 @@ class WorkspaceTests(unittest.TestCase):
         ):
             self.assertNotIn(key, env)
 
+    def test_an_empty_or_relative_config_home_never_reads_the_project(self):
+        home = self.root / "home"
+        chosen = home / ".config"
+        (chosen / "oc-box").mkdir(parents=True)
+        (chosen / "oc-box/config.json").write_text('{"pass_env":["CHOSEN"]}')
+        (chosen / "opencode").mkdir()
+        (chosen / "opencode/opencode.json").write_text('{"model":"chosen/model"}')
+        # The same names a container can create in its project folder.
+        for base in (self.project, self.project / "relative"):
+            (base / "oc-box").mkdir(parents=True)
+            (base / "oc-box/config.json").write_text('{"pass_env":["PLANTED"]}')
+            (base / "opencode").mkdir()
+            (base / "opencode/opencode.json").write_text('{"model":"planted/model"}')
+        data = {**self.data, "credentials": {"mode": "env", "env": [], "vault": []}}
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(self.project)
+        for setting in ("", ".", "relative"):
+            with (
+                self.subTest(setting=setting),
+                patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(home),
+                        "XDG_CONFIG_HOME": setting,
+                        "CHOSEN": "chosen-value",
+                        "PLANTED": "host-value",
+                    },
+                ),
+            ):
+                env = box.container_env(data)
+                self.assertEqual(env.get("CHOSEN"), "chosen-value")
+                self.assertNotIn("PLANTED", env)
+                with tarfile.open(
+                    fileobj=io.BytesIO(box.config_archive(data)), mode="r:gz"
+                ) as archive:
+                    copied = json.load(archive.extractfile("opencode.json"))
+                self.assertEqual(copied["model"], "chosen/model")
+
     def test_container_binds_only_project_and_private_named_home(self):
         calls = []
 
@@ -289,6 +329,100 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(f"{self.data['home_volume']}:{self.data['home']}:rw", volumes)
         self.assertNotIn("--privileged", command)
         self.assertNotIn(f"{Path.home()}:{Path.home()}:rw", volumes)
+
+    def test_new_containers_do_not_inherit_host_proxies(self):
+        for extra in ({}, {"restored_from": "a" * 12}):
+            args = box.container_create_args({**self.data, **extra}, self.project)
+            self.assertEqual(args.count("--http-proxy=false"), 1)
+        # Podman takes the last value, so an explicit argument still opts in.
+        args = box.container_create_args(
+            {**self.data, "podman_args": ["--http-proxy"]}, self.project
+        )
+        self.assertLess(args.index("--http-proxy=false"), args.index("--http-proxy"))
+
+    def test_only_listed_proxies_reach_the_container_and_its_setup(self):
+        settings = Path(os.environ["XDG_CONFIG_HOME"]) / "oc-box/config.json"
+        settings.parent.mkdir(parents=True)
+        proxy = "http://localhost:3128/synthetic"
+        mapped = "http://host.containers.internal:3128/synthetic"
+        host = {"HTTPS_PROXY": proxy, "http_proxy": proxy, "NO_PROXY": "example.com"}
+        for listed in ([], ["HTTPS_PROXY", "http_proxy"]):
+            settings.write_text(json.dumps({"pass_env": listed}))
+            with (
+                self.subTest(listed=listed),
+                patch.dict(os.environ, host),
+                patch.object(box, "podman") as podman,
+            ):
+                env = box.container_env(self.data)
+                box.install_baseline(self.data)
+                expected = {name: mapped for name in listed}
+                self.assertEqual(
+                    {key: env[key] for key in box._PROXY_NAMES & env.keys()},
+                    expected,
+                )
+                self.assertEqual(len(podman.call_args_list), 2)
+                for call in podman.call_args_list:
+                    self.assertNotIn("synthetic", " ".join(call.args))
+                    names = [
+                        call.args[index + 1]
+                        for index, part in enumerate(call.args)
+                        if part == "--env" and "=" not in call.args[index + 1]
+                    ]
+                    self.assertEqual(sorted(names), sorted(listed))
+                    for name, value in expected.items():
+                        self.assertEqual(call.kwargs["env"][name], value)
+
+    def test_session_data_from_the_container_is_captured_up_to_a_limit(self):
+        # A container can answer with output that never ends.
+        flood = [
+            sys.executable,
+            "-c",
+            "import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)",
+        ]
+        v2 = {**self.data, "opencode_version": "2.5.1"}
+        routes = {
+            "v2 export": lambda: box.run_v2_history(v2, "export", session="ses_one"),
+            "v2 listing": lambda: box.list_container_sessions(v2),
+            "v1 export": lambda: box.export_container_session(self.data, "ses_one"),
+            "v1 listing": lambda: box.list_container_sessions(self.data),
+        }
+        for name, route in routes.items():
+            with (
+                self.subTest(route=name),
+                patch.object(box, "exec_command", return_value=flood),
+                patch.object(
+                    box.opencode_v2_io,
+                    "history_worker_payload_limit",
+                    return_value=1024 * 1024,
+                ),
+                self.assertRaisesRegex(box.BoxError, "exceeds oc-box's size limit"),
+            ):
+                route()
+
+    def test_limited_capture_keeps_ordinary_results_and_timeouts(self):
+        program = (
+            "import sys; sys.stdout.write(sys.stdin.read() + 'out');"
+            " sys.stderr.write('err'); sys.exit(3)"
+        )
+        result = box.run(
+            [sys.executable, "-c", program],
+            input="in-",
+            capture=True,
+            check=False,
+            timeout=30,
+            output_limit=6,
+        )
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr), (3, "in-out", "err")
+        )
+        with self.assertRaises(box.BoxError) as raised:
+            box.run(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                capture=True,
+                timeout=0.2,
+                output_limit=6,
+            )
+        self.assertIsInstance(raised.exception.__cause__, subprocess.TimeoutExpired)
 
     def test_unreadable_project_is_reported_before_opencode_starts(self):
         self.data["ready"] = True

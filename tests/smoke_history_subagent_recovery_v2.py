@@ -71,6 +71,9 @@ from oc_box import host_archive_service, runtime_safeguard
 # A routing hint needs two complete activity pairs, so four native CLI calls.
 # Production allows 30 s; a busy machine cannot always fit them into 3 s.
 HINT_WAIT_SECONDS = 15
+# Only a hang bound for the Reader section, which makes dozens of native cold
+# starts: a heavily loaded CPU needed up to 340 s. Command timeouts still apply.
+READER_BUDGET_SECONDS = 600
 
 
 class SubagentProvider(BackgroundProvider):
@@ -999,7 +1002,7 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
             "Initial standalone host exports resumed or changed destination work.",
         )
         no_execution()
-        deadline = time.monotonic() + 150
+        deadline = time.monotonic() + READER_BUDGET_SECONDS
 
         def remaining():
             budget = deadline - time.monotonic()
@@ -1033,7 +1036,7 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                 new=spy_direct_archive,
             ),
             box.workspace_lock(path),
-            history_recovery.budget(150),
+            history_recovery.budget(READER_BUDGET_SECONDS),
             history_recovery.commands(path, snapshot_source),
             history_reader.Reader(box, data, remaining=remaining) as reader,
         ):

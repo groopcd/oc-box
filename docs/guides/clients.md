@@ -84,15 +84,14 @@ oc-box web --project ~/devel/demo
 
 The wide **Studio** layout has the **Sessions** rail on the left, the **Chat**
 view for the selected session in the middle, and the **Workspace inspector** on
-the right: Status, Sessions, Logs, Storage, Terminals, Settings and
-Backup/Restore. **Chat focus** gives the conversation the full width, and
-**Workspace manager** shows the inspector sections at full width.
-**Original OpenCode** opens the native web view for the same session, with its
-own draft. The **Sessions**, **Sidebar** and **Inspector** buttons show or hide
-those panes. Development `2.1` also offers a [Factory](../cli.md#factory) view
-beside Chat in local Studio with a session open. `--read-only` and `--send-only`
-offer only the **Chat** and **Original OpenCode** views. See the
-[Studio tour](../web-studio.md) for screenshots.
+the right: Status, Sessions, Logs, Storage, Terminals and Settings. **Chat
+focus** gives the conversation the full width, and **Workspace manager** shows
+the inspector sections at full width. The **Sessions**, **Sidebar** and
+**Inspector** buttons show or hide those panes. Development `2.1` also offers a
+[Factory](../cli.md#factory) view beside Chat in local Studio with a session
+open. With `--read-only` or `--send-only`, the only views are **Chat** and
+**Original OpenCode**, the native web view of the same session with its own
+draft. See the [Studio tour](../web-studio.md) for screenshots.
 
 ## Enable the experimental dashboard
 

@@ -638,38 +638,6 @@ def archive_associations(
     return result
 
 
-def sessions_for_project(values, directory, *, origin, store, associations=()):
-    """Select native-location sessions and verified archive copies for a project.
-
-    ``associations`` must come from ``archive_associations``; project attribution
-    never rewrites the native location or follows the source endpoint for actions.
-    No title, namespace prefix or host-supplied metadata is project authority.
-    """
-    session_identity(origin, store, "ses_validation")
-    if not _directory(directory):
-        _fail("invalid-directory")
-    associated = set()
-    for relationship in associations:
-        if not isinstance(relationship, dict):
-            _fail("invalid-provenance")
-        identity = relationship.get("archive")
-        if not isinstance(identity, dict) or set(identity) != {"origin", "store", "id"}:
-            _fail("invalid-provenance")
-        session_identity(identity["origin"], identity["store"], identity["id"])
-        if (
-            relationship.get("project") == directory
-            and identity["origin"] == origin
-            and identity["store"] == store
-        ):
-            associated.add(identity["id"])
-    result = []
-    for raw in values:
-        item = normalize_session(raw)
-        if item["location"]["directory"] == directory or item["id"] in associated:
-            result.append(item)
-    return result
-
-
 class FavoriteStore:
     """Private UI-only favorites; independent of workspace lifecycle locks.
 

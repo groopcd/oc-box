@@ -25,7 +25,6 @@ MANUAL_SOURCE = "docs/" + MANUAL
 # Shipped user manuals copied whole next to the split command reference.
 GUIDES = (
     "tui.md",
-    "web-shell.md",
     "update-channels.md",
     "ui-state.md",
     "host-plugins.md",

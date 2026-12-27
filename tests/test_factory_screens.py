@@ -249,6 +249,16 @@ class ScreenRuleTests(unittest.TestCase):
             [],
         )
 
+    def test_a_spent_budget_is_shown_in_the_runs_own_words(self):
+        run = {
+            "state": "failed",
+            "reason": "budget",
+            "paused": False,
+            "summary": "The run used up its requests.",
+        }
+        shown = node("console.log(JSON.stringify(rules.stateText(input)))", run)
+        self.assertEqual(shown, run["summary"])
+
     def test_every_reason_a_confirmation_did_not_apply_has_words(self):
         texts = node(
             "console.log(JSON.stringify(input.map(rules.refusedText)))",

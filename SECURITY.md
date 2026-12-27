@@ -408,7 +408,8 @@ silently falling back. Vault support is installed by default since `2.0`/`2.1`;
 use `secrets init/set` before the first V2 project launch for global delivery;
 no per-project registration is needed. Native OpenCode saved/OAuth credential
 refresh and copying remain independent in every credential mode, including
-global vault mode. Global vault delivery concerns env-variable entries, not
+global vault mode; only mode `none` in a newly restored workspace (below) receives
+no saved login. Global vault delivery concerns env-variable entries, not
 structured OAuth refresh-token records. Configured global mode suppresses legacy
 ambient token/env overrides, including `OPENCODE_AUTH_CONTENT`, but retains
 ordinary supported native auth copying. No plaintext OpenCode JSON secrets are
@@ -535,6 +536,8 @@ container planted under a familiar name.
   `PYTHONPYCACHEPREFIX` or `__PYVENV_LAUNCHER__`.
 - `TMPDIR`, `TEMP` and `TMP` are dropped when relative or inside a project, so
   downloads and other temporary work stay out of container-writable folders.
+- oc-box and OpenCode configuration is never read through an empty or relative
+  `XDG_CONFIG_HOME`, which would resolve inside the current project.
 - `install.sh` applies the same `PATH` rules with the current folder's project
   and the registered ones. It never uses `TMPDIR`, `TEMP` or `TMP`, and runs
   programs from `/` or a private folder it creates, so that a version manager's
@@ -653,10 +656,15 @@ host vault is not included; its encrypted file needs an independent backup.
 OpenCode config and any native `auth.json`/`mcp-auth.json`, so protect such an
 archive as a credential store. Outside host env files are excluded, while env
 files inside the project are project data.
-Workspace credential modes/policies are preserved, with selections as names
-only. Restored default/global V2 uses the restoring host's current vault, not the
-old host vault or privileges, unless you explicitly restore host settings with
-`restore --host`. A full workspace backup may contain config/auth
+Workspace credential modes/policies are recorded, with selections as names
+only. Because the restored files come from the archive, a restored workspace
+starts with credential mode `none`: no host variables, vault entries or saved
+OpenCode logins reach it unless you approve the archived mode and names on your
+terminal or in the dashboard review, or choose later with `oc-box credentials`.
+Its `vault` policy also never falls back to host environment forwarding. A
+workspace restored by an earlier release keeps its previous fallback and login
+copying, and an earlier release run after a rollback ignores the newer rules.
+Restore only archives you trust. A full workspace backup may contain config/auth
 values already persisted inside it; forwarded credentials are readable by the
 agent/tools and may have been saved independently of the vault transport.
 
@@ -745,10 +753,9 @@ contents; maintain package/account ownership and review upstream changes.
 The guarded workflow binds the clean source/tag/channel/version to its exact
 wheel and sdist and rechecks the artifact identities. Development publication
 requires a `devel` GitHub prerelease and public `.dev0` version; neither a preview
-label nor manual dispatch may publish an unaccepted final `1.7.N` version.
+label nor manual dispatch may publish an unaccepted final version.
 Compare public GitHub/PyPI assets with that workflow's checksums and validated
-identity, not older local artifacts. Stable 1.6.94's source/tag/files remain
-unchanged by the approved experimental 1.7 publication.
+identity, not older local artifacts.
 
 ## Reporting issues
 

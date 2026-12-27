@@ -538,7 +538,7 @@ class HostDropTests(unittest.TestCase):
             relay.start()
             self.assertIsNone(relay.protocol)
             self.assertEqual(relay.pending_output(), b"")
-            output = b"\x90opaque\x1b]72;t=A;\x07\x1b\\"
+            output = b"\x9eopaque\x1b]72;t=A;\x07\x1b\\"
             self.assertEqual(relay.output_bytes(output), output)
             self.assertEqual(relay.stop(), b"")
 

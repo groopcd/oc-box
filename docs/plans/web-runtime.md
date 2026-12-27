@@ -1,15 +1,15 @@
 # Browser workspace runtime rollout
 
-The live `oc-box web` Studio shell includes Dashboard, Chat focus and a
-metadata-only browser manager. It retains one unmodified
-OpenCode iframe and the existing localhost one-use pairing. Open TUI tabs and
-project history are distinct; history is an explicit bounded read of the
-registered directory in the leased private service. The browser has no host
-registry, global catalog, host logs, storage operations or backup authority.
-It does not start a manager terminal or duplicate Textual. The initial 1.8/1.9
-releases used `--workspace-layout` to select Studio explicitly; the updated
-launcher opens it by default. See the
-[CLI reference](../cli.md#web--studio-browser-interface) and [shell contract](../web-shell.md).
+> **Removed:** the unused named sign-in launcher, its enrollment and TLS
+> preparation modules and their smoke tests were deleted. This page is kept as a
+> design record; some of the files and commands it names are gone.
+
+The initial 1.8/1.9 releases served a native-iframe shell (Studio, Dashboard,
+Chat focus and a metadata-only browser manager), selected with
+`--workspace-layout`. That flag has been removed: `oc-box web` now opens the
+[live 3-pane Studio](../web-studio.md), described in the
+[CLI reference](../cli.md#web--studio-browser-interface). The rest of this
+record concerns named sign-in.
 
 The guest-only release does not expose host certificate preparation or
 diagnostic commands. Their prototypes and tests remain in the source tree
@@ -28,7 +28,7 @@ required.
 
 The in-process approval gate reserves one live account bootstrap for one
 reviewed workspace registration and uses the same local PAKE identifiers.
-The [staged coordinator](web-enrollment-stage.md) validates the canonical
+The staged coordinator validated the canonical
 upload with OCOR and verifies possession with a separate OCOP exchange
 against the exact tentative setup and record. It issues no sign-in handoff.
 Only the one-time host result carries its live guard into the account
@@ -292,15 +292,6 @@ preparation; launch checks it again before attempting the owner attachment.
 Once an owner attach exists, a false close retains every path-bound resource;
 do not treat that as a normal client exit. No CLI calls this internal API yet.
 
-`load_named_inputs` accepts one explicit, owner-only regular JSON profile
-(`0400` or `0600`, at most 16 KiB, no symlink or additional hard link).
-Its exact v1 fields are `version: 1`, `tls` (the four absolute `account_cert`,
-`account_key`, `workspace_cert`, `workspace_key` paths), `wasm` and `verifier`
-(each `{path, size, sha256}` for an independently reviewed artifact), and
-the absolute `account_store` path. Unknown fields, including password or
-secret fields, refuse. The profile read does not open the referenced files,
-choose artifacts, update profile files or authorize distribution.
-
 `run_named_client` is the foreground loop for a prepared named Studio
 client. It opens only the fixed, token-free workspace entry in a sanitized
 browser subprocess, or prints it for explicit opening. A caller must handle
@@ -309,14 +300,6 @@ through ordinary cleanup that releases the owner would be unsafe. An interrupt
 or error during `close()` is also an unconfirmed drain, even if a prior
 interrupt already ended the client loop. The launcher integration and its real
 host cancellation tests remain gated.
-
-`run_retained_named_client` is the foreground seam for a future owning caller
-that holds both the workspace lifecycle lock and a durable named stop fence.
-It latches Ctrl-C instead of unwinding those scopes. If teardown was not
-confirmed, it retains the original owner/handle and checks only the existing
-drain; it cannot start again, declare success, or release the caller to history
-and container stop without a positive verdict. This does not route
-second-terminal `stop` or make a process exit a drain acknowledgement.
 
 A later LAN instance can use distinct existing sites and certificates under
 operator control. Isolated guest LAN tests can establish transport behavior
@@ -495,7 +478,7 @@ publication checks. The review pins and synthetic conformance are not approval.
 
 ### Synthetic two-site browser composition
 
-[`smoke_named_pake_browser.py`](../../tests/smoke_named_pake_browser.py) composes
+`smoke_named_pake_browser.py` composed
 the exact bootstrap handlers, `AccountIngress`, `LocalNamedSignIn`, and the
 Python worker with the pinned Rust verifier and real browser WASM. It now serves
 the unserved account bundle above using a synthetic workspace label. The positive

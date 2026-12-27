@@ -1,5 +1,10 @@
 # Studio integration gates
 
+> **Dated:** these gates predate the live Studio. The installed Studio path and
+> the private managed Gateway mentioned here have been removed; `oc-box web`
+> now serves the [live 3-pane Studio](../web-studio.md). The registry reader
+> and full-uninstall sections still describe current limits.
+
 The approved Studio layout and the chat behavior are not the outstanding
 design questions. The remaining gates concern who can authorize a browser
 request, what must have stopped before the launcher releases a workspace,
@@ -146,8 +151,8 @@ the compatibility fence through retirement and interrupted operations.
 Enrollment also needs a trusted browser entry and a separate local
 approval before atomically comparing and replacing the exact encrypted
 account store. The final reply gate only makes a proof eligible for review.
-The [unserved host commit](web-enrollment-stage.md#unserved-foreground-host-commit)
-requires that proof, foreground terminal confirmation and an independently
+The unserved host commit, since removed,
+required that proof, foreground terminal confirmation and an independently
 held exclusive scope. Its synthetic tests do not supply a production scope
 producer, enrollment route or host acceptance. Select and
 independently review the exact authentication artifacts, dependencies,

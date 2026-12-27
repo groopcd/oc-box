@@ -1,7 +1,9 @@
 # Original owning guest proof (unserved)
 
 > **Removed:** the installed Studio path was deleted. This page is kept as a
-> design record; some of the files and commands it names are gone.
+> design record; some of the files and commands it names are gone. The
+> `GuestOwnerProof` in the first section remains. The separate modules and
+> smoke tests named in the later sections have been removed.
 
 An internal opt-in on `workspace_service.Owner` exercises the producer side of
 one-use Studio's original workspace proof. There is no launcher or browser
@@ -9,7 +11,8 @@ caller. Legacy `lease`, named-only `named-lease`, native pairing and legacy
 control payloads retain their wire formats. The proof does not enable named
 mode or replace runtime-safeguard admission. The current proof profile refuses
 guarded and named owners, devices, custom Podman arguments, a present controller
-(including stale socket paths), and anything other than exact native 2.4.1.
+(including stale socket paths), and anything other than canonical stable
+native 2.x.
 
 Under the original exclusive workspace lifecycle lock, the host checks the
 path and kernel flock, the unchanged production stop token, the exact workspace

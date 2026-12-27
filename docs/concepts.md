@@ -51,7 +51,9 @@ plugins, MCP settings and auth are copied into private storage at startup. Host
 configuration changes apply on the next launch. Host-only executables must also
 be installed in the container. Standalone workspaces copy no host auth or
 configuration, except a one-time configuration copy without credential files
-when created with `--seed-config`.
+or typed-in secrets when created with `--seed-config`. A saved credential mode of
+`none` leaves typed-in secrets out of the copied configuration too
+([details](cli.md#configuration-and-environment)).
 
 The host Bubblewrap plugin is disabled for container launch rather than nesting
 a second sandbox. HTTP endpoints using localhost in global configuration are
@@ -105,7 +107,8 @@ current entry on a new owner and replaces automatic ambient token/API-key and
 `OPENCODE_AUTH_CONTENT` overrides. Standalone workspaces default to `none`, which
 delivers no vault entries. In host-linked workspaces, native saved/OAuth
 refresh/copy is independent: vault env entries do not replace structured OAuth
-records. Explicit env policies and V2 without a vault retain their documented
+records. A workspace restored under the current rules gets no saved login while
+its mode is `none`. Explicit env policies and V2 without a vault retain their documented
 fallback behavior.
 
 Delivered credentials are readable by the agent/tools. Copied auth/config may

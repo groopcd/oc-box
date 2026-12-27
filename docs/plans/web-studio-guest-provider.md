@@ -221,7 +221,7 @@ in the mounted project root, the private home and any project ancestors mapped
 inside that home, and the staged XDG OpenCode config directory. Even a dangling
 link or a special file at a competing name refuses; unrelated entries are not
 enumerated. The snapshot is foreground-bound, except for the private
-[Send choice prerequisite](studio-provider-endpoint.md) on the same retained
+Send choice prerequisite on the same retained
 resident lease. A failed recheck cannot adopt a new baseline. A copied global
 config file is deliberately a refusal, not something this check tries to
 merge.

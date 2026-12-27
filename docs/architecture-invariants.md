@@ -17,7 +17,14 @@ Module names below refer to `src/oc_box/` unless a path prefix is given.
 - **`sync_config.py`**: Container-only config refresh with dependency-cache
   reuse.
 - **`terminal_ui.py`**: Native TUI relay and startup loading indicator. Keep
-  native OpenCode output/UI unchanged. Launcher stage progress is transient on a
+  native OpenCode output/UI unchanged, except for clipboard control sequences:
+  only bounded OSC 52 writes reach the host terminal. OSC 52 reads and every
+  Kitty OSC 5113 (file transfer) and OSC 5522 (clipboard protocol) sequence are
+  stripped. Device control strings are an allowlist: the XTGETTCAP queries and
+  Sixel images native OpenCode sends. Everything else goes, including Kitty remote control and
+  tmux/screen passthrough, and 8-bit DCS introducers are replaced; never add a
+  DCS form whose body could carry another control sequence. Launcher stage
+  progress is transient on a
   capable TTY and has no default start/done lines in pipes or `TERM=dumb`.
   Preserve actionable warnings/prompts and one final history result per attempt,
   with interruption/unconfirmed-completion cautions on recovery. Report partial
@@ -297,6 +304,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
   native imports; CLI conflict success is not proof of synchronization.
+  Container exports are untrusted: before any archive or host import, require
+  unique message/part IDs and parts that belong to their message and session,
+  and refuse a 2.x-shaped export from a 1.x workspace. A 1.x host imports
+  `part.messageID` as given, so it could otherwise add text to an existing host
+  message. Archive remapping accepts only native `ses_`/`msg_`/`prt_` forms,
+  which keeps distinct source IDs distinct in the host database.
+- **Container output is bounded:** every session export or listing read from a
+  container is captured with the history worker's payload limits
+  (`run(..., output_limit=...)`) and refused past them with a fixed message.
+  Never capture it through an unbounded file or `memfd`.
 - **No in-container background service (V2):** only `serve --service` resumes
   claimed sessions, and it cannot see that another server on the same database
   is still running them. The copied config sets `disabled: true` in
@@ -1109,10 +1126,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   view. For native releases returning a JSON pairing token, keep the
   native token server-side and issue a listener-local HttpOnly cookie. Keep the
   selected root, asset bounds, and owner checks in place for restricted Studio.
-- **`web_sessions.py` / `web_sessions.js` / `web_attachments.py` /
-  `web_attachments.js`**: One first-party tabstrip around one unmodified native
-  iframe, never private native-store seeding, asset patches, or nested wrappers.
-  Preserve authenticated `/auth/` routing and native cookie/Origin checks.
+- **Saved tab membership (`native_tabs.py`, `web_sessions.py`)**: No private
+  native-store seeding, asset patches, or nested wrappers. Preserve
+  authenticated `/auth/` routing and native cookie/Origin checks.
   Explicit session selection wins; fresh reports supply ordered membership and
   exact selection. The web-only saved fallback attempts the pinned private
   native tab layout on canonical stable `2.x.y`, rechecks state, and
@@ -1131,14 +1147,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   It cannot replace native Home, supersede a usable live report, or update the
   owner's published binding.
   Keep history, recovery, sharing, and authentication guards independent. Public
-  SDK and private layout compatibility are not established for all 2.x. Browser
-  attachments remain explicitly enabled, trusted File-only, and manually sent.
-  Admit only native releases with tested real-browser draft scoping and
-  no-automatic-Send semantics; authenticated version or a DOM feature check
-  alone is not proof. Recheck exact live URL, document, original target, and
-  selection generation after asynchronous reads, including explicit away/back
-  changes. Silent SPA excursions between public observations remain a documented
-  residual race.
+  SDK and private layout compatibility are not established for all 2.x.
 
 ## Vault, credentials, and secret prompts
 
@@ -1162,6 +1171,19 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   integration. Never import plaintext `opencode.json` secrets or rewrite them
   into the vault. Existing copied/container config/auth secrets remain
   independent; mode changes do not revoke credentials.
+  Restore records `restored_from.strict_credentials`
+  (`credentials.strict_restore`), and only those workspaces get two exceptions:
+  `vault` never falls back to `env` (V1, `--no-vault`, absent vault), and mode
+  `none` neither reads nor copies a saved host login
+  (`credentials.withholds_logins`) until the policy is approved at restore or
+  another mode is saved. Never backfill the mark: earlier restores may rely on
+  the old behaviour and already received logins. Releases without it read only
+  the presence of `restored_from`, so after a rollback they load and launch such
+  an entry without the exceptions.
+- What is copied (saved logins, secrets typed into host config) follows the
+  saved policy (`credentials.policy`); only what is forwarded (environment and
+  vault values) follows `credentials.effective_policy`. An absent vault must not
+  strip what an approved or saved choice copies.
 - Empty initialized vaults unlock and deliver no vault entries. Wrong
   passphrases, corrupt configured vaults, missing crypto, and wrong/missing
   selected credentials must abort before setup/reset deletion, never silently
@@ -1195,10 +1217,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   reactivation. Unpacked envelope components are ciphertext only and can be many
   gigabytes, so they go to `/var/tmp` unless the user set a temporary directory. Restores retain original internal project paths via
   `container_project`; host destinations, physical identities, and resource IDs
-  are fresh, not DB path edits. Workspace-only backups retain credential
+  are fresh, not DB path edits. Workspace-only backups record credential
   modes/policies but exclude the global host vault and outside env files.
-  Restored default/global V2 uses the restoring host's vault, not old host
-  privileges; persisted workspace config/auth may still contain secrets. The
+  A restored workspace stores credential mode `none`, on 1.x and 2.x, unless the
+  user approves the shown archived mode and names (terminal phrase or dashboard
+  review). Never fall back to the launch default, which would give the archive's
+  container the vault or ambient tokens.
+  Persisted workspace config/auth may still contain secrets. The
   explicit `--host` component can carry the encrypted vault unchanged, with the
   original passphrase still required after restore.
 - **`session_backups.py`**: Encrypted bounded native V2 history, separate from

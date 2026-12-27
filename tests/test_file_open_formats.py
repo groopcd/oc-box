@@ -141,6 +141,75 @@ class FileOpenFormatsTests(unittest.TestCase):
         )
         self.assertEqual(formats.prepare("md", b""), b"")
 
+    def test_markdown_code_spans_do_not_reach_across_blocks(self):
+        link = "[x](javascript:alert(1))"
+        for name, source in {
+            "paragraphs": f"a `\n\n{link}\n\nb `",
+            "blank line with spaces": f"a `\r\n \t\r\n{link} `",
+            "heading": f"a `\n# ` {link} `",
+            "end of a heading": f"# a `\n{link} `",
+            "list item": f"- a `\n- ` {link} `",
+            "block quote": f"a `\n> {link} `",
+            "quoted blank line": f"> a `\n>\n> {link} `",
+            "table cells": f"| h | i | j |\n|---|---|---|\n| ` | {link} | ` |",
+            "after a fence": f"```\nx\n```\n{link} `",
+            "fence inside tildes": f"~~~\n```\n~~~\n\n{link}\n\n```",
+            "tilde fence": f"~~~\n{link}\n~~~\n",
+            "indented code": f"    ```\n\n{link}\n\n    ```",
+            "longer closing fence": f"```\n````\n\n{link}\n```",
+            "list item that ends": f"- ```\n  a\n\n{link}\n\n  ```\n",
+            # Skipped by neither the old pairing nor this one.
+            "used closing run": f"a `\n\n` {link} `",
+            "shifted pairing": f"a ` stray\n\nsee `{link}` here",
+        }.items():
+            with self.subTest(case=name):
+                output = formats.prepare("md", source.encode())
+                self.assertNotIn(b"](javascript:", output)
+
+    def test_markdown_code_within_one_block_is_unchanged(self):
+        link = "[x](javascript:alert(1))"
+        for name, source in {
+            "span": f"see `{link}` and ``a ` {link}``\n",
+            "soft break": f"a `code\r\n{link} more` b",
+            "quoted soft break": f"> a `x\n> {link}`",
+            "pipe in prose": f"run `a | {link}`",
+            "backtick fence": f"```js\n\n{link}\n`\n```\n",
+            "longer fence": f"````\n```\n\n{link}\n```\n````\n",
+            "quoted fence": f"> ```\n> a\n>\n> {link}\n> ```",
+            "fence in a list": f"1. a\n\n   ```\n   {link}\n\n   z\n   ```\n",
+            "fence opening a list item": f"- ```sh\n  a\n\n  {link}\n  ```\n",
+        }.items():
+            with self.subTest(case=name):
+                self.assertEqual(
+                    formats.prepare("md", source.encode()), source.encode()
+                )
+
+    def test_markdown_pipes_divide_code_only_where_a_cell_link_would_render(self):
+        link = "[x](./rel)"
+        table = "| a | b |\n|---|---|\n"
+        for name, source in {
+            "pipe in the link text": table + "| 1 | `[a|b](./x)` |\n",
+            "cell past the last column": table + f"| 1 | `a | {link}` |\n",
+            "header of no table": f"| h | `a | {link}` |\n|---|---|\n",
+            "column count mismatch": f"run `x | {link}`\n|---|\n",
+            "after the table, in a list": table + f"- run `x | {link}`\n",
+            "after the table, in a quote": table + f"> run `x | {link}`\n",
+            "after the table, in a heading": table + f"# run `x | {link}`\n",
+        }.items():
+            with self.subTest(case=name):
+                self.assertEqual(
+                    formats.prepare("md", source.encode()), source.encode()
+                )
+        for name, source in {
+            "link in its own cell": table + f"| `a | {link}` | 2 |\n",
+            "row without outer pipes": table + f"run `x | {link}`\n",
+            "header cell": f"| `a | {link}` |\n|---|---|\n",
+            "nested in a list": f"- a\n\n      | h | i |\n      |---|---|\n      | ` | {link}` |\n",
+        }.items():
+            with self.subTest(case=name):
+                output = formats.prepare("md", source.encode())
+                self.assertNotIn(b"](./rel)", output)
+
     def test_encoding_controls_and_input_bounds(self):
         for kind in ("txt", "md", "html"):
             for data in (

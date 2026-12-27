@@ -170,6 +170,16 @@ class StudioOrchestratorTests(unittest.TestCase):
         self.assertEqual(view["snapshot"]["runs"][0]["id"], row["id"])
         self.assertEqual(view["error"], factory_client.ERRORS["unverified"])
 
+    def test_a_spent_budget_is_worded_as_the_run_says(self):
+        run = {
+            "reason": "budget",
+            "summary": "The builder 'API' used up its tokens.",
+            "warnings": [],
+            "requests": [],
+            "result": None,
+        }
+        self.assertEqual(web_manager_orch._words(run)["reason"], run["summary"])
+
     def test_answers_follow_what_the_coordinator_can_show(self):
         fake = self.fake()
         row = self.read(self.text("view"))["snapshot"]["runs"][0]

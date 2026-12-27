@@ -1406,27 +1406,6 @@ class DashboardBackend:
             self.box, data, connection, method, target, value, timeout=30
         )
 
-    def workspace_request(self, workspace, method, target, value=None):
-        """A short explicit client lease; never creates/refreshes a workspace."""
-        path, data = self.selected(workspace)
-        if not str(data.get("opencode_version", "")).startswith("2."):
-            raise DashboardError("Live workspace browsing requires OpenCode V2.")
-        try:
-            with workspace_service.attach(self._queries, path, data) as connection:
-                return workspace_service.api(
-                    self.box,
-                    data,
-                    connection,
-                    method,
-                    target,
-                    value,
-                    timeout=30,
-                )
-        except (self.box.BoxError, OSError, ValueError, subprocess.SubprocessError):
-            raise DashboardError(
-                "Live workspace API unavailable; no workspace was started."
-            ) from None
-
     def terminal(self, workspace, session=None, *, existing_only: bool = False):
         """Explicit takeover. Existing-only requires an exact supplied session.
 

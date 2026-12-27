@@ -183,6 +183,8 @@ def state_text(run, recover):
         text = "Applied to your checkout as uncommitted changes."
     elif state == "discarded":
         text = "Discarded."
+    elif run["reason"] == "budget":
+        text = run["summary"]  # names whose limit it was
     elif state in protocol.FINISHED_STATES:
         text = protocol.REASON_TEXT.get(run["reason"]) or state.capitalize() + "."
     else:

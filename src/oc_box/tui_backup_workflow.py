@@ -344,6 +344,8 @@ class MetadataReview(_PrivateOperationModal):
         super().__init__()
         self.metadata = metadata
         self._native_confirmation = metadata.get("restore_opencode") is True
+        self._asks_credentials = "credential_mode" in metadata
+        self.keeps_credentials = False
         self._decision_sent = False
 
     def compose(self) -> ComposeResult:
@@ -368,6 +370,12 @@ class MetadataReview(_PrivateOperationModal):
                     "checks are process-local and cannot exclude other services.",
                     markup=False,
                 )
+                if self.metadata.get("format") == "workspace":
+                    yield Static(
+                        "The restored workspace gets no host variables, vault entries "
+                        "or saved logins until you choose with 'oc-box credentials'.",
+                        markup=False,
+                    )
                 if self.metadata.get("restore_host"):
                     yield Static(
                         "Host settings and the encrypted vault can change future forwarding, "
@@ -386,6 +394,18 @@ class MetadataReview(_PrivateOperationModal):
                     "Type restore-opencode to confirm native restoration.", markup=False
                 )
                 yield Input(id="metadata-opencode-confirmation", max_length=32)
+            if self._asks_credentials:
+                yield Static(
+                    "Type keep-credentials to give this archive's container the "
+                    "credentials listed above"
+                    + (
+                        "."
+                        if self.metadata.get("standalone")
+                        else ", your saved OpenCode logins and any secrets in its config."
+                    ),
+                    markup=False,
+                )
+                yield Input(id="metadata-credential-confirmation", max_length=32)
             with Horizontal():
                 yield Button("Cancel restore", id="metadata-cancel")
                 yield Button(
@@ -395,12 +415,24 @@ class MetadataReview(_PrivateOperationModal):
                     disabled=self._native_confirmation,
                 )
 
+    def _confirmed(self):
+        """Native restore needs its phrase; a half-typed one never passes."""
+        if self._native_confirmation and (
+            self.query_one("#metadata-opencode-confirmation", Input).value
+            != "restore-opencode"
+        ):
+            return False
+        return not self._asks_credentials or self.query_one(
+            "#metadata-credential-confirmation", Input
+        ).value in ("", "keep-credentials")
+
     def on_input_changed(self, event):
-        if event.input.id == "metadata-opencode-confirmation":
+        if event.input.id in (
+            "metadata-opencode-confirmation",
+            "metadata-credential-confirmation",
+        ):
             event.stop()
-            self.query_one("#metadata-approve", Button).disabled = (
-                event.value != "restore-opencode"
-            )
+            self.query_one("#metadata-approve", Button).disabled = not self._confirmed()
 
     def on_button_pressed(self, event):
         if event.button.id in {"metadata-cancel", "metadata-approve"}:
@@ -409,13 +441,14 @@ class MetadataReview(_PrivateOperationModal):
             # dismissed this review. Dismiss always pops the current top screen.
             if self._decision_sent or not self.is_active:
                 return
-            if (
-                event.button.id == "metadata-approve"
-                and self._native_confirmation
-                and self.query_one("#metadata-opencode-confirmation", Input).value
-                != "restore-opencode"
-            ):
+            if event.button.id == "metadata-approve" and not self._confirmed():
                 return
+            self.keeps_credentials = (
+                event.button.id == "metadata-approve"
+                and self._asks_credentials
+                and self.query_one("#metadata-credential-confirmation", Input).value
+                == "keep-credentials"
+            )
             self._decision_sent = True
             self.dismiss(event.button.id == "metadata-approve")
 
@@ -608,14 +641,19 @@ class BackupWorkflow(_PrivateOperationModal):
             ):
                 screen.dismiss()
         elif kind == "review":
+            review = MetadataReview(event["metadata"])
 
             def finish(approved):
                 try:
-                    self.transport.approve(event["id"], approved is True)
+                    self.transport.approve(
+                        event["id"],
+                        approved is True,
+                        keep_credentials=review.keeps_credentials,
+                    )
                 except Exception:
                     self.transport.cancel()
 
-            self.app.push_screen(MetadataReview(event["metadata"]), finish)
+            self.app.push_screen(review, finish)
         elif kind in {"inspection", "recovery"}:
             value = (
                 event["metadata"]

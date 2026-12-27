@@ -117,10 +117,6 @@ class RestorePlan:
     def file_count(self):
         return sum(entry.raw is not None for entry in self._entries)
 
-    @property
-    def directory_count(self):
-        return sum(entry.raw is None for entry in self._entries)
-
 
 def _selected(entries, include_opencode):
     # Consume the decoder's same bounded shape and path policy. Revalidate

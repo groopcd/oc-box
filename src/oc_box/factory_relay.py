@@ -283,16 +283,6 @@ class ModelRoute:
                 send[name] = value
         return send
 
-    @classmethod
-    def from_credential(cls, provider, model, api, base_url, credential, **limits):
-        """Accept a native ``{"type": "api", "key": ...}`` record and nothing else."""
-        kind = credential.get("type") if isinstance(credential, dict) else None
-        if provider in OAUTH_PROVIDERS or kind == "oauth":
-            raise RouteError("oauth")
-        if kind != "api":
-            raise RouteError("credential")
-        return cls(provider, model, api, base_url, credential.get("key"), **limits)
-
 
 # ---- GitHub Copilot -----------------------------------------------------------
 def copilot_origin(url, enterprise=""):
@@ -445,13 +435,10 @@ class CopilotRoute(ModelRoute):
     def check(self, body):
         canonical = check_request(self, body)
         request = json.loads(canonical)
-        # Paid priority tiers, server-side storage and references to stored items.
+        # Paid priority tiers and server-side storage.
         _require(request.keys().isdisjoint({"service_tier", "speed"}), "field")
-        _require(request.get("store") in (None, False), "field")
-        if self.api == "openai-responses" and isinstance(request.get("input"), list):
-            _require(
-                all(item.get("type") != "item_reference" for item in request["input"])
-            )
+        # The original body: the canonical one may have had store replaced.
+        _require(json.loads(body).get("store") in (None, False), "field")
         return canonical
 
     def headers(self, agent, body):
@@ -602,10 +589,8 @@ def _check_responses(request):
         elif kind in ("function_call_output", "custom_tool_call_output"):
             _check_response_parts(item.get("output"))
         else:
-            _require(
-                kind
-                in ("function_call", "custom_tool_call", "reasoning", "item_reference")
-            )
+            # Not item_reference: a stored item is billed but not in the request.
+            _require(kind in ("function_call", "custom_tool_call", "reasoning"))
 
 
 def _check_blocks(content, depth=0):
@@ -668,6 +653,9 @@ def check_request(route, body):
             for tool in _objects(tools):
                 _require(tool.get("type") in api.tool_types, "tool")
         _CHECKS[route.api](request)
+        if route.api == "openai-responses":
+            # Omitting it may mean true at the provider.
+            request["store"] = False
         if route.api == "openai-chat" and request.get("stream"):
             # Without this a chat stream reports no token usage.
             options = request.get("stream_options")
@@ -763,9 +751,11 @@ def _admit(budgets, cost, worst, usual):
                 raise Refusal(f"{scope}budget-wait")  # retry when one has settled
             else:
                 continue
+            refusal = Refusal(f"{scope}budget-{kind}")
             if spent:
                 budget.exhausted = kind
-            raise Refusal(f"{scope}budget-{kind}")
+                refusal.spent = scope + kind
+            raise refusal
         for budget in budgets:
             budget.used_requests += 1
             budget.reserved += worst
@@ -970,6 +960,7 @@ class ModelRelay(_Server):
         # "cut" counts replies ended early, for example by an interrupted session,
         # "held" requests that had to wait for the budget.
         self.stats = {"forwarded": 0, "cut": 0, "held": 0, "refused": {}}
+        self._spent = ""
         self._requests = threading.BoundedSemaphore(_REQUESTS_AT_ONCE)
         self._held = threading.BoundedSemaphore(_HELD_AT_ONCE)
         self._closed = False
@@ -993,6 +984,16 @@ class ModelRelay(_Server):
             else:
                 refused = self.stats["refused"]
                 refused[code] = refused.get(code, 0) + 1
+
+    def take_spent(self):
+        """The limit that refused this agent since the last call, or "".
+
+        "requests" or "tokens" is the agent's own, "run-..." the run's. Another
+        agent spending the run's budget leaves it empty here.
+        """
+        with self._lock:
+            spent, self._spent = self._spent, ""
+        return spent
 
     def _discard_body(self, handler):
         """Read what is left, so the refusal arrives instead of a broken pipe."""
@@ -1122,6 +1123,9 @@ class ModelRelay(_Server):
             settle = self._admit_when_free(handler, cost, worst, usual)
         except Refusal as refusal:
             code = str(refusal)
+            if spent := getattr(refusal, "spent", None):
+                with self._lock:
+                    self._spent = spent
             if code == "busy" or code.endswith("-wait"):
                 return self._fail(handler, 429, code)
             return self._fail(handler, 402 if "budget-" in code else 400, code)

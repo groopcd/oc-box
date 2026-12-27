@@ -144,7 +144,7 @@ for (const name of ["oc-box-mark.svg", "oc-box-mark.png"]) {
   }
 }
 
-// 2. Copy all documentation PNG/SVG/PDF assets (readme-*, tui/*, web/*, opencode/*, economics/*)
+// 2. Copy all documentation PNG/SVG/PDF assets (readme-*, tui/*, web/*, economics/*)
 copyTree(
   path.join(srcDocs, "assets"),
   outAssets,

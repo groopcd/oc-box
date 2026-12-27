@@ -597,11 +597,6 @@ class ClipboardInput(SelectableViewport, Input):
             1,
         )
 
-    @property
-    def _clear_offset(self):
-        region = self._clear_region
-        return region.offset if region is not None else None
-
     def render_lines(self, crop):
         lines = super().render_lines(crop)
         region = self._clear_region

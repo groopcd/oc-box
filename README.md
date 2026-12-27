@@ -38,8 +38,7 @@ compositor with synthetic read-only data. [Read the TUI guide](docs/tui.md#tui-g
 *The live 3-pane browser Studio (`oc-box web`, included in stable `2.0` and
 development `2.1`), captured from the real interface with unmodified OpenCode
 2.5.1 and synthetic `orbit-web` data — no host data, credentials, or live
-provider inference. [Web interface reference](docs/cli.md#web--studio-browser-interface) ·
-[See the earlier Dashboard capture](docs/assets/readme-web-interface.md).*
+provider inference. [Web interface reference](docs/cli.md#web--studio-browser-interface).*
 
 ![Unmodified OpenCode 2.5.1 TUI inside oc-box showing all 7 oc-box features active, live History sync progress in the right sidebar, and inline timestamps with synthetic orbit-web data](docs/assets/readme-opencode-tui.png)
 

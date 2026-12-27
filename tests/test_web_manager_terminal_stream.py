@@ -108,6 +108,25 @@ class PumpTests(ContextTestCase):
             with self.assertRaises(BlockingIOError):
                 peer.recv(1)
 
+    def test_slow_owner_check_is_tolerated_up_to_a_limit(self):
+        pump = object.__new__(stream._Pump)
+        pump.use = object()
+        pump.cancelled = Event()
+        pump.admission = SimpleNamespace(
+            workers=SimpleNamespace(current=lambda _: True)
+        )
+        clock = [100.0]
+        with patch.object(stream, "monotonic", lambda: clock[0]):
+            for seconds, accepted in ((0.1, True), (0.45, True), (0.55, False)):
+                with self.subTest(seconds=seconds):
+
+                    def observe(original, *, lease, deadline, seconds=seconds):
+                        clock[0] += seconds
+                        return original
+
+                    pump.observe = observe
+                    self.assertIs(pump.scope(clock[0] + 10, None), accepted)
+
     def run_worker(self, *, small_buffer=False, upgrade=None, single_lifetime=False):
         owned, peer = socket.socketpair()
         self.addCleanup(peer.close)

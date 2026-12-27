@@ -74,14 +74,14 @@ use cancellation:
   headers, cookies, or response bytes.
 
 The current legacy attach reply, a same-user PID/socket, and the optional TUI
-report generation do **not** prove the immutable owner run. Use the unserved
-[managed cookie verifier](web-studio-guest-native.md), not
-`web_sessions._authenticated`, which also accepts Authorization and cannot
-confirm its worker's retirement. The legacy `Gateway` still does not provide
-positive drain of all accepted browser workers. Original owner attestation
-and full gateway drain remain integration prerequisites. Do not trust a
-legacy `AttachedControl` as a substitute, invent a named owner/grant, or route
-to a standalone backend on failure.
+report generation do **not** prove the immutable owner run. The managed
+cookie verifier designed for this seam has been removed. Do not use
+`web_sessions._authenticated` in its place: it also accepts Authorization and
+cannot confirm its worker's retirement. The legacy `Gateway` still does not
+provide positive drain of all accepted browser workers. Original owner
+attestation and full gateway drain remain integration prerequisites. Do not
+trust a legacy `AttachedControl` as a substitute, invent a named owner/grant,
+or route to a standalone backend on failure.
 
 ## One-use confirmation and page admission
 

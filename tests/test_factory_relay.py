@@ -54,29 +54,16 @@ class UnixHTTP(http.client.HTTPConnection):
 
 
 class RouteTests(unittest.TestCase):
-    def test_oauth_and_other_sign_ins_are_refused_with_fixed_reasons(self):
-        def build(provider, credential):
-            return relay.ModelRoute.from_credential(
-                provider,
-                "fixture-model",
-                "openai-chat",
-                "https://api.example.invalid/v1",
-                credential,
-            )
-
-        self.assertEqual(build("openai", {"type": "api", "key": KEY}).key, KEY)
-        for provider, credential, code in (
-            ("openai", {"type": "oauth", "access": "a", "refresh": "r"}, "oauth"),
-            ("github-copilot", {"type": "api", "key": KEY}, "oauth"),
-            ("github-copilot-enterprise", {"type": "api", "key": KEY}, "oauth"),
-            ("openai", {"type": "wellknown", "key": KEY}, "credential"),
-            ("openai", {"type": "api"}, "credential"),
-            ("openai", {"type": "api", "key": "two words"}, "credential"),
+    def test_oauth_providers_and_invalid_keys_are_refused_with_fixed_reasons(self):
+        for provider, key, code in (
+            ("github-copilot", KEY, "oauth"),
+            ("github-copilot-enterprise", KEY, "oauth"),
             ("openai", None, "credential"),
+            ("openai", "two words", "credential"),
         ):
-            with self.subTest(provider=provider, credential=credential):
+            with self.subTest(provider=provider, key=key):
                 with self.assertRaises(relay.RouteError) as raised:
-                    build(provider, credential)
+                    route(provider=provider, key=key)
                 self.assertEqual(raised.exception.code, code)
                 self.assertNotIn(KEY, str(raised.exception))
 
@@ -245,6 +232,25 @@ class RequestPolicyTests(unittest.TestCase):
     def check(self, api, request, raw=None):
         body = raw if raw is not None else json.dumps(request).encode()
         return json.loads(relay.check_request(route(api), body))
+
+    def test_responses_requests_never_use_stored_items(self):
+        reference = {"type": "item_reference", "id": "msg_x"}
+        for target in (route("openai-responses"), copilot()):
+            request = {"model": target.model, "input": "x"}
+            for extra in ({}, {"store": None}, {"store": False}):
+                with self.subTest(route=target, extra=extra):
+                    body = json.dumps({**request, **extra}).encode()
+                    self.assertIs(json.loads(target.check(body))["store"], False)
+            with self.subTest(route=target, extra="reference"):
+                body = json.dumps({**request, "input": [reference]}).encode()
+                with self.assertRaises(relay.Refusal) as caught:
+                    target.check(body)
+                self.assertEqual(str(caught.exception), "content")
+        # An API-key route replaces store=true; Copilot refuses it (tested below).
+        sent = self.check(
+            "openai-responses", {"model": "fixture-model", "input": "x", "store": True}
+        )
+        self.assertIs(sent["store"], False)
 
     def test_ordinary_requests_are_forwarded_unchanged(self):
         function = {"type": "function", "function": {"name": "shell"}}
@@ -704,6 +710,23 @@ class BudgetTests(UpstreamTests):
         self.assertEqual(len(self.received), 2)
         self.assertEqual(budget.exhausted, "requests")
         self.assertEqual(served.stats["refused"], {"budget-requests": 2})
+
+    def test_only_the_refused_agent_learns_which_limit_it_hit(self):
+        run = relay.Budget(requests=1, tokens=10**6)
+        first = self.served([relay.Budget(), run], name="first.sock")
+        path = self.path
+        second = self.served([relay.Budget(), run], name="second.sock")
+        own = self.served([relay.Budget(tokens=999), relay.Budget()], name="own.sock")
+        own_path = self.path
+        self.reply = CHAT_REPLY
+        self.assertEqual(self.post(socket_path=path)[0].status, 200)
+        self.assertEqual(self.post(socket_path=path)[0].status, 402)
+        self.assertEqual(self.post(socket_path=own_path)[0].status, 402)
+        # The run's budget is spent, but the second agent was refused nothing.
+        self.assertEqual(second.take_spent(), "")
+        self.assertEqual(first.take_spent(), "run-requests")
+        self.assertEqual(first.take_spent(), "")
+        self.assertEqual(own.take_spent(), "tokens")
 
     def test_reported_tokens_are_charged_for_every_format(self):
         anthropic = events(

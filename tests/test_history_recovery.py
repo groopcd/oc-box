@@ -1529,6 +1529,47 @@ for line in sys.stdin.buffer:
                 self.assertEqual(acquire.call_count, 1)
         self.assertFalse(recovery.ADMITTED.get())
 
+    def test_command_stopped_by_the_budget_reports_the_time_limit(self):
+        run = box.run
+        for limit, guard, expected in (
+            (None, None, "snapshot-timeout"),
+            (None, "host-database-probe", "snapshot-timeout"),
+            (5, None, "sync-failed"),
+        ):
+            with self.subTest(limit=limit, guard=guard):
+                self.running = True
+                self.calls.clear()
+                now = [0.0]
+
+                def kill(command, **options):
+                    now[0] += options["timeout"]
+                    raise subprocess.TimeoutExpired(command, options["timeout"])
+
+                def sync(*_args, **_kwargs):
+                    try:
+                        run(["synthetic-private-command"], timeout=limit)
+                    except box.BoxError:
+                        if guard:
+                            raise recovery.history_reader._boxed(box, guard) from None
+                        raise
+
+                report = recovery.Report()
+                token = recovery.REPORT.set(report)
+                try:
+                    with (
+                        patch.object(
+                            recovery.time, "monotonic", side_effect=lambda: now[0]
+                        ),
+                        patch.object(recovery, "run_fenced", side_effect=kill),
+                    ):
+                        result, _, _ = self.recover(sync=sync)
+                finally:
+                    recovery.REPORT.reset(token)
+
+                self.assertFalse(result)
+                self.assertEqual(report.reason, expected)
+                self.assertEqual(self.calls[-2:], ["stop", "inspect-stopped"])
+
     def test_snapshot_timeout_has_separate_cleanup_budget(self):
         for failure_kind, cleanup_flag in (
             ("direct", None),

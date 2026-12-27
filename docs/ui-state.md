@@ -115,9 +115,9 @@ Already running owners do not install or refresh anything on attach. Without
 availability metadata the reader returns `missing/unavailable` without issuing
 native requests. A subsequent normal owning startup can enable reporting; do
 not unlock, refresh credentials, force a restart, or infer current selection to
-retrofit one. The web shell can use
-[compatible saved membership](web-shell.md#saved-membership-fallback) without
-the helper, but saved membership never establishes focus.
+retrofit one. Studio can use
+compatible saved terminal tabs without the helper, but saved membership never
+establishes focus.
 
 ## Validation scope
 

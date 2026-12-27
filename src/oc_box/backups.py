@@ -1206,6 +1206,71 @@ def validate_manifest(box, value):
         raise BackupError("Invalid extraction bound.")
 
 
+_CREDENTIAL_PHRASE = "keep-credentials"
+
+
+def _asked_policy(config):
+    """The archived policy, if it would give the restored container credentials.
+
+    The container's files come from the archive, so a restored workspace starts
+    with credential mode "none" unless the user approves this.
+    """
+    archived = credentials.policy({"credentials": config["credentials"]})
+    if archived["mode"] == "none" or (
+        archived["mode"] == "selected" and not (archived["env"] or archived["vault"])
+    ):
+        return None
+    return archived
+
+
+def _credential_review(manifest):
+    """Fields the dashboard shows before it may keep the archived policy."""
+    asked = _asked_policy(manifest["configuration"])
+    if asked is None:
+        return {}
+    return {
+        "credential_mode": asked["mode"],
+        "credential_env": asked["env"],
+        "credential_vault": asked["vault"],
+    }
+
+
+def _approve_credentials(asked, standalone):
+    """Ask on the controlling terminal; anything but the phrase means no."""
+    mode = asked["mode"]
+    environment = (
+        "every *_API_KEY and *_TOKEN variable, and pass_env"
+        if mode == "env"
+        else ", ".join(asked["env"]) or "none"
+    )
+    vaulted = (
+        "every entry (nothing on OpenCode 1.x or without a vault)"
+        if mode == "vault"
+        else ", ".join(asked["vault"]) or "none"
+    )
+    text = (
+        "The backup saved this credential policy:\n"
+        f"  mode: {mode}\n"
+        f"  host environment variables: {environment}\n"
+        f"  vault entries: {vaulted}\n"
+        + (
+            ""
+            if standalone
+            else "  saved OpenCode logins and secrets in its config: copied from this host\n"
+        )
+        + "Keeping it gives these host credentials to the restored container, whose "
+        "files come from the backup.\n"
+        f"Type {_CREDENTIAL_PHRASE} to keep it, or press Enter to forward nothing: "
+    )
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+        with os.fdopen(fd, "r+b", buffering=0) as tty:
+            tty.write(text.encode())
+            return tty.readline(64).strip() == _CREDENTIAL_PHRASE.encode()
+    except OSError:
+        return False
+
+
 def dashboard_summary(manifest):
     """Explicit metadata projection; unknown manifest/config fields stay private."""
     host_components = (
@@ -1458,6 +1523,7 @@ def restore_backup(box, args, *, interaction=None):
                     validate_manifest(box, manifest)
                     summary = {
                         **dashboard_summary(manifest),
+                        **_credential_review(manifest),
                         "destination": str(destination),
                     }
                 else:
@@ -1756,6 +1822,7 @@ def _restore_workspace(
             and not interaction.review(
                 {
                     **dashboard_summary(manifest),
+                    **_credential_review(manifest),
                     "destination": str(destination),
                 }
             )
@@ -1768,6 +1835,14 @@ def _restore_workspace(
             print(
                 "Archived device mappings/additional Podman options are NOT activated; reconfigure them explicitly after inspecting backup-info."
             )
+        policy = {"mode": "none", "env": [], "vault": []}
+        asked = _asked_policy(config)
+        if asked is not None and (
+            _approve_credentials(asked, config.get("standalone") is True)
+            if interaction is None
+            else getattr(interaction, "keeps_credentials", False) is True
+        ):
+            policy = asked
         ident = uuid.uuid4().hex
         parent_fd = stack.enter_context(
             crypto.reviewed_directory(destination.parent, reviewed_parent)
@@ -1801,7 +1876,7 @@ def _restore_workspace(
             "cpus": config["cpus"],
             "memory": config["memory"],
             "pids": config["pids"],
-            "credentials": config["credentials"],
+            "credentials": policy,
             "devices": [],
             "podman_args": [],
             "created": int(datetime.now(timezone.utc).timestamp()),
@@ -1812,6 +1887,7 @@ def _restore_workspace(
                 "kind": manifest["kind"],
                 "devices": config["devices"],
                 "podman_args": config["podman_args"],
+                "strict_credentials": True,
             },
             "restore_incomplete": True,
             "restore_staging_project": str(project_stage),
@@ -2091,8 +2167,16 @@ def _restore_workspace(
                 )
         if not host:
             print(
-                "The host vault was not restored/unlocked. Recreate required vault/env values before a selected-mode launch. Portable restores reinstall baseline/OS dependencies on their first normal start."
+                "The host vault was not restored/unlocked. Portable restores reinstall baseline/OS dependencies on their first normal start."
             )
+        if policy["mode"] == "none":
+            print(
+                "Credential mode is none: no host environment variables, vault entries or saved OpenCode logins reach it.\n"
+                f"To enable credentials: oc-box credentials --workspace {ident} --credential-mode MODE\n"
+                "MODE is vault (2.x), env, or selected with --env-secret/--vault-secret NAME."
+            )
+        else:
+            print(f"Keeping the archived credential mode: {policy['mode']}.")
 
 
 def parser_for(action):

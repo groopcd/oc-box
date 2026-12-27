@@ -14,6 +14,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
@@ -385,6 +386,40 @@ class ProgramFolderTests(unittest.TestCase):
                     factory_engine.prune_programs(str(self.base), str(own)), 0
                 )
         self.assertEqual(len(self.names()), 1)
+
+
+class SpentTests(unittest.TestCase):
+    def test_an_ended_turn_reports_only_its_own_agents_refusals(self):
+        sink = io.BytesIO()
+        engine = factory_engine.Engine(sink)
+        pages = {}
+
+        def api(member, method, path, body=None):
+            return {"data": pages[member.id] if "/message" in path else []}
+
+        def member(ident, refusals):
+            agent = SimpleNamespace(take_spent=lambda: refusals.pop(0))
+            found = factory_engine.Member(ident, agent)
+            found.session, found.prompts = "s", ["m1"]
+            found.seen.add("m1")
+            pages[ident] = [{"id": "i1", "type": "idle", "outcome": "failed"}]
+            return found
+
+        refused = member("t1", ["run-tokens", ""])
+        other = member("t2", [""])
+        with patch.object(engine, "_api", api):
+            engine._poll(refused)
+            engine._poll(other)
+            refused.prompts.append("m2")  # the same end, reported once more
+            refused.seen.add("m2")
+            engine._poll(refused)
+            pages["t1"] = [{"id": "i2", "type": "idle", "outcome": "failed"}]
+            engine._poll(refused)
+        events = [json.loads(line) for line in sink.getvalue().splitlines()]
+        self.assertEqual(
+            [(e["agent"], e["spent"]) for e in events if e["event"] == "idle"],
+            [("t1", "run-tokens"), ("t2", ""), ("t1", "run-tokens"), ("t1", "")],
+        )
 
 
 class FailureNoteTests(unittest.TestCase):

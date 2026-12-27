@@ -1,14 +1,14 @@
-# Native-side guest duplex worker (unserved)
+# Native-side guest duplex worker
 
 `web_guest_duplex_worker.py` is a standalone proof between two private,
 distinct pipes and at most one TCP socket to literal `127.0.0.1`. Its sole
 argument is a trusted, canonical decimal port. It does not authenticate that
-endpoint or choose a workspace: a future caller must supply the port from the
+endpoint or choose a workspace: the caller must supply the port from the
 original owning proof and run this fixed worker in the selected namespace.
-The [private managed Gateway](web-studio-managed-gateway.md) uses this worker;
-there is no launcher option or change to the named or legacy proxies. The
-worker does not accept or look up credentials, add a listener, parse HTTP,
-or interpret WebSocket bytes.
+`oc-box web` runs it through `web_guest_duplex_exec`; it adds no launcher
+option and does not change the named or legacy proxies. The worker does not
+accept or look up credentials, add a listener, parse HTTP, or interpret
+WebSocket bytes.
 
 ## Private wire
 
@@ -67,7 +67,7 @@ restart, fallback, payload diagnostic, or receipt on emergency pipe cleanup.
 (or that the worker never opened it); already-sent bytes, peer processing,
 and actions already admitted by OpenCode can survive that closure. It does
 not prove rollback, safe replay, native job completion, or history readiness.
-`web_guest_duplex_host.DuplexHost` implements the matching unserved consumer.
+`web_guest_duplex_host.DuplexHost` implements the matching consumer.
 It takes exclusive ownership of two distinct original unbuffered exec pipes
 and the original unreaped process, with a pidfd and bounded poll slices. It
 keeps one send and one receive data credit, permits cancellation before
@@ -122,5 +122,5 @@ already-delivered bytes or show that any admitted application work has ended.
 
 The pump tests use synthetic browser socket pairs and local native peers over
 private subprocess pipes. They are separate from the reported source-specific
-Podman stdio gate and the private Gateway composition. There is no launcher
-caller or owner/stop integration.
+Podman stdio gate and the private Gateway composition. `pump_worker` has no
+launcher caller or owner/stop integration.

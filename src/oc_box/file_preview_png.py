@@ -365,13 +365,3 @@ def validate_canonical(data: bytes | bytearray) -> None:
     produced by this host's particular zlib encoder.
     """
     _canonical_scanlines(data)
-
-
-def canonical_raster(data: bytes | bytearray) -> list[str]:
-    """Validate an export and derive the preview directly from its pixels."""
-    width, height, stride, decoded = _canonical_scanlines(data)
-    xs, ys = _raster_samples(width, height)
-    rows = memoryview(decoded)
-    return [
-        _raster_row(rows[y * stride + 1 : (y + 1) * stride], xs) for y in sorted(ys)
-    ]

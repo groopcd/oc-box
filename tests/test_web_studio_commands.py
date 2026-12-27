@@ -603,11 +603,53 @@ class LiveSlashCommandsAndTabsTests(unittest.TestCase):
 
 
 class WebStudioFilePreviewTests(unittest.TestCase):
+    def test_preview_follows_no_symlink_to_the_recorded_project_folder(self):
+        from oc_box import web_studio_file_preview as wfp
+        from oc_box import workspace_identity
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            parent, other = root / "parent", root / "other"
+            proj = parent / "proj"
+            proj.mkdir(parents=True)
+            (other / "proj").mkdir(parents=True)
+            (proj / "note.txt").write_text("mine\n", encoding="utf-8")
+            (other / "proj" / "note.txt").write_text("not mine\n", encoding="utf-8")
+            fake = _make_fake_owner(lambda *_a: {})
+            fake.data = {"id": "a" * 32, "project": str(proj)}
+
+            def preview():
+                return wfp.live_file_preview(fake, {"path": "note.txt"})
+
+            def assert_refused():
+                reply = preview()
+                self.assertEqual(reply["reason"], "refused")
+                self.assertNotIn("text", reply)
+
+            with patch.object(wfp, "_host_open_enabled", return_value=False):
+                assert_refused()  # No recorded identity.
+                workspace_identity.record(fake.data, *workspace_identity.snapshot(proj))
+                self.assertEqual(preview()["text"], "mine\n")
+                # The folder itself, then only an ancestor, becomes a link
+                # that still leads to the recorded folder.
+                for path in (proj, parent):
+                    moved = root / "moved"
+                    path.rename(moved)
+                    path.symlink_to(moved)
+                    assert_refused()
+                    path.unlink()
+                    moved.rename(path)
+                    self.assertEqual(preview()["text"], "mine\n")
+                parent.rename(root / "moved")
+                other.rename(parent)
+                assert_refused()  # A different folder at the same path.
+
     def test_confined_preview_formats_secret_refusal_and_optional_host_open(self):
         import base64
         import struct
         import zlib
         from oc_box import file_preview_host, web_studio_file_preview as wfp
+        from oc_box import workspace_identity
 
         def _tiny_png():
             def chunk(tag, data):
@@ -654,6 +696,7 @@ class WebStudioFilePreviewTests(unittest.TestCase):
                 "ready": True,
                 "opencode_version": "2.6.4",
             }
+            workspace_identity.record(fake.data, *workspace_identity.snapshot(proj))
             desktop = patch.object(
                 file_preview_host, "readiness_reason", return_value=None
             )

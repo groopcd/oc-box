@@ -1248,12 +1248,15 @@ def retry_full_restore(root):
                 "PASS: Complete image.age decrypted/authenticated without plaintext staging; retrying unchanged full backup.",
                 flush=True,
             )
-            backups.restore_backup(
-                box,
-                argparse.Namespace(
-                    project=root / "restored-full", file=archive, identity=[identity]
-                ),
-            )
+            with patch.object(backups, "_approve_credentials", return_value=True):
+                backups.restore_backup(
+                    box,
+                    argparse.Namespace(
+                        project=root / "restored-full",
+                        file=archive,
+                        identity=[identity],
+                    ),
+                )
             restored_path, restored = box.find_workspace(root / "restored-full")
             if restored_path is None or restored is None:
                 raise AssertionError("Retried full restore was not registered")
@@ -1572,12 +1575,15 @@ def run(root, v1, v2, distro, *, resume=False):
                         ),
                     )
                     destination = root / ("restored-" + kind)
-                    backups.restore_backup(
-                        box,
-                        argparse.Namespace(
-                            project=destination, file=output, identity=[identity]
-                        ),
-                    )
+                    with patch.object(
+                        backups, "_approve_credentials", return_value=True
+                    ):
+                        backups.restore_backup(
+                            box,
+                            argparse.Namespace(
+                                project=destination, file=output, identity=[identity]
+                            ),
+                        )
                 restored_path, restored = box.find_workspace(destination)
                 assert restored_path is not None and restored is not None
                 ids.append(restored["id"])

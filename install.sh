@@ -209,6 +209,11 @@ main() {
         printf '%s\n' 'Run the oc-box installer as your regular host user, without sudo.' >&2
         exit 1
     fi
+    # An empty or relative setting would read a file from the current project.
+    case "${XDG_CONFIG_HOME-}" in
+        /*) config_home=$XDG_CONFIG_HOME ;;
+        *) config_home=$HOME/.config ;;
+    esac
     for tool in python3 git mktemp; do
         command -v "$tool" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$tool" >&2; exit 1; }
     done
@@ -217,14 +222,17 @@ main() {
         base=$home/.cache
     fi
     work=$(mktemp -d "$base/oc-box-install.XXXXXXXX")
-    trap 'cd / && rm -rf -- "$work"' EXIT HUP INT TERM
+    trap 'cd / && rm -rf -- "$work"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     cd "$work"
     env -i PATH="$PATH" HOME="$HOME" PYTHONNOUSERSITE=1 \
         python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "Python 3.10+ is required")'
     # There is no trusted downloaded helper yet. Keep discovery stdlib-only,
     # anonymous, bounded and consistent with the installer's channel grammar.
     selection=$(env -i PATH="$PATH" HOME="$work" TMPDIR="$work" PYTHONNOUSERSITE=1 \
-        python3 -I - "$channel" "${XDG_CONFIG_HOME-"$HOME/.config"}/oc-box/config.json" <<'PY'
+        python3 -I - "$channel" "$config_home/oc-box/config.json" <<'PY'
 from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 import json
 import os
@@ -628,7 +636,7 @@ PY
             "OC_BOX_STATE_HOME=${OC_BOX_STATE_HOME-"$xdg_state/oc-box"}" "$@"
     fi
     env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 PYTHONNOUSERSITE=1 \
-        XDG_CONFIG_HOME="${XDG_CONFIG_HOME-"$HOME/.config"}" \
+        XDG_CONFIG_HOME="$config_home" \
         GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
         "$@"
 }

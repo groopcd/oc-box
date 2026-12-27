@@ -66,7 +66,6 @@ export default defineConfig({
             { label: "Live Web Studio Tour", slug: "docs/web-studio" },
             { label: "Textual Dashboard (TUI)", slug: "docs/tui" },
             { label: "CLI Reference", slug: "docs/cli" },
-            { label: "Browser Web Shell Contract", slug: "docs/web-shell" },
             { label: "OpenCode 2.x Compatibility", slug: "docs/opencode-2" },
             { label: "Core Concepts", slug: "docs/concepts" },
             { label: "UI State Reporting", slug: "docs/ui-state" },

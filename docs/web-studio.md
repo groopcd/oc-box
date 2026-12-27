@@ -1,7 +1,7 @@
 # Live 3-Pane Web Studio (`oc-box web`)
 
 [Documentation hub](README.md) · [CLI reference](cli.md#web--studio-browser-interface) ·
-[Browser shell contract](web-shell.md) · [Textual TUI guide](tui.md)
+[Textual TUI guide](tui.md)
 
 `oc-box web` opens the live 3-pane browser Studio directly against your private
 OpenCode 2.x workspace — verified across **Chromium / Brave** and **Firefox** —

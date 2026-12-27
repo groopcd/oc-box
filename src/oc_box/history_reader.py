@@ -2560,10 +2560,6 @@ def _stock_executable(binary, deadline, expected_digest):
         yield command
 
 
-def _stock_243_executable(binary, deadline):
-    return _stock_executable(binary, deadline, _DISCONNECT_READER_243_DIGEST)
-
-
 def _remote(argv):
     action, home, *arguments = argv
     password = os.environ.get("OPENCODE_PASSWORD") if action == "command" else None

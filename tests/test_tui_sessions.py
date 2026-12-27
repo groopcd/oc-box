@@ -675,31 +675,6 @@ class ArchiveAssociationTests(unittest.TestCase):
         )
         self.assertEqual(result[0]["archive"]["id"], host_id)
 
-    def test_project_selection_retains_native_identity_and_location(self):
-        relationships = self.associate()
-        values = [
-            session("ses_native"),
-            session(self.root, "/private/controller"),
-            session("ses_title_impostor", "/elsewhere", title="[oc-box project] Fake"),
-        ]
-        result = sessions.sessions_for_project(
-            values,
-            "/project",
-            origin="host",
-            store="synthetic-host",
-            associations=relationships,
-        )
-        self.assertEqual([item["id"] for item in result], ["ses_native", self.root])
-        self.assertEqual(result[1]["location"]["directory"], "/private/controller")
-        other_store = sessions.sessions_for_project(
-            values,
-            "/project",
-            origin="host",
-            store="other-host",
-            associations=relationships,
-        )
-        self.assertEqual([item["id"] for item in other_store], ["ses_native"])
-
 
 class FavoriteStoreTests(unittest.TestCase):
     def setUp(self):

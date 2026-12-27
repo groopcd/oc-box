@@ -243,6 +243,7 @@ class ChannelBootstrapTests(unittest.TestCase):
     def run_bootstrap(
         self, *args, xdg=True, cwd=None, first=None, tmpdir=None, state=None, extra=None
     ):
+        """xdg is True for the fixture's folder, False for unset, or a value."""
         self.api_spec.write_text(json.dumps(self.discovery))
         env = {
             **os.environ,
@@ -256,10 +257,10 @@ class ChannelBootstrapTests(unittest.TestCase):
         if state:
             env["OC_BOX_STATE_HOME"] = str(state)
         env.update(extra or {})
-        if xdg:
-            env["XDG_CONFIG_HOME"] = str(self.config)
-        else:
+        if xdg is False:
             env.pop("XDG_CONFIG_HOME", None)
+        else:
+            env["XDG_CONFIG_HOME"] = str(self.config) if xdg is True else xdg
         result = subprocess.run(
             ["sh", str(APP / "install.sh"), *args],
             check=False,
@@ -272,6 +273,25 @@ class ChannelBootstrapTests(unittest.TestCase):
         for parent in (self.root, self.home / ".cache"):
             self.assertEqual(list(parent.glob("oc-box-install.*")), [])
         return result
+
+    def test_signal_to_shell_stops_bootstrap_even_when_git_succeeds(self):
+        for name, status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+            with self.subTest(signal=name):
+                self.git_log.unlink(missing_ok=True)
+                self.executable(
+                    "git",
+                    f"#!{sys.executable} -I\n"
+                    "import json, os, signal, sys\n"
+                    f"with open({str(self.git_log)!r}, 'a') as log:\n"
+                    "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "if 'clone' in sys.argv[1:]:\n"
+                    f"    os.kill(os.getppid(), signal.SIG{name})\n",
+                )
+                result = self.run_bootstrap()
+                self.assertEqual(result.returncode, status, result.stderr)
+                (clone,) = self.records(self.git_log)
+                self.assertIn("clone", clone)
+                self.assertFalse(self.installed.exists())
 
     def test_tools_planted_in_the_current_project_are_never_run(self):
         project = self.root / "project"
@@ -496,6 +516,21 @@ class ChannelBootstrapTests(unittest.TestCase):
         self.assertEqual(
             json.loads(self.installed.read_text())["commit"], self.stable_commit
         )
+
+    def test_an_empty_or_relative_config_home_never_reads_the_current_folder(self):
+        project = self.root / "project"
+        for base in (project, project / "relative"):
+            (base / "oc-box").mkdir(parents=True)
+            (base / "oc-box/config.json").write_text('{"update_channel":"devel"}')
+        for setting in ("", ".", "relative"):
+            with self.subTest(setting=setting):
+                result = self.run_bootstrap(xdg=setting, cwd=project)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                installed = json.loads(self.installed.read_text())
+                self.assertEqual(installed["argv"][0], "--stable")
+                self.assertEqual(
+                    installed["env"]["XDG_CONFIG_HOME"], str(self.home / ".config")
+                )
 
     def test_invalid_saved_channel_preferences_refuse_before_discovery(self):
         target = self.config / "oc-box/config.json"

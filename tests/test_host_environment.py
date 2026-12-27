@@ -87,8 +87,9 @@ class WslWindowsFolderTests(Fixture):
         super().setUp()
         self.drive = self.root / "c"
         self.system = self.drive / "Windows" / "System32"
+        self.openssh = self.system / "OpenSSH"
         self.apps = self.drive / "Program Files" / "App" / "bin"
-        for folder in (self.system, self.apps):
+        for folder in (self.openssh, self.apps):
             folder.mkdir(parents=True)
 
     def run_wsl(self, path, podman="/usr/bin/podman"):
@@ -132,10 +133,11 @@ class WslWindowsFolderTests(Fixture):
 
     def test_windows_folders_are_not_checked_and_only_a_browser_gets_system_ones(self):
         inside, bridge, checked, stream = self.run_wsl(
-            (self.tools, "/usr/bin", self.system, self.apps)
+            (self.tools, "/usr/bin", self.system, self.openssh, self.apps)
         )
         self.assertEqual(inside, [str(self.tools), "/usr/bin"])
-        self.assertEqual(bridge, [str(self.system)])
+        # Windows' own ssh is among them, for SSH settings that call ssh.exe.
+        self.assertEqual(bridge, [str(self.system), str(self.openssh)])
         self.assertEqual(checked, [])
         self.assertEqual(stream.getvalue(), "")
 
@@ -151,8 +153,9 @@ class WslWindowsFolderTests(Fixture):
         _, bridge, _, _ = self.run_wsl(("/usr/bin", self.system))
         self.assertEqual(bridge, [])
         (self.system / "xdg-open").unlink()
-        # Even at the top of a drive, a project is not Windows' own folder.
-        (self.drive / "Windows" / ".oc-box-id").touch()
+        # Even at the top of a drive, a project is not Windows' own folder. A
+        # registered one counts without its marker, which a container can delete.
+        self.register(self.drive / "Windows")
         inside, bridge, _, _ = self.run_wsl(("/usr/bin", self.system))
         self.assertEqual((inside, bridge), (["/usr/bin"], []))
 

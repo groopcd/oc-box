@@ -549,6 +549,7 @@ export function stateText(run) {
   else if (run.state === "applying") text = "Applying to your checkout. Wait for the outcome."
   else if (run.state === "applied") text = "Applied to your checkout as uncommitted changes."
   else if (run.state === "discarded") text = "Discarded."
+  else if (run.reason === "budget") text = one(run.summary) // names whose limit it was
   else if (FINISHED_STATES.includes(run.state)) text = REASON_TEXT[run.reason] ?? `${capital(name(run.state))}.`
   else text = "Your checkout is unchanged until you apply."
   return run.paused ? `${text} Paused: nothing new starts; running turns finish.` : text

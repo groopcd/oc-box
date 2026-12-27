@@ -1,13 +1,11 @@
-# Accepted browser worker drain (unserved)
+# Accepted browser worker drain
 
 `web_guest_worker_drain.AcceptedWorkers` is private bookkeeping for **one**
-already-proven Gateway listener lifetime. The
-[managed Gateway composition](web-studio-managed-gateway.md) uses it privately;
-there is no launcher caller. The tracker does not listen, accept, spawn a
-native process, authenticate a request, store credentials, or release the
-original owner. It starts only
-explicitly dispatched host threads; the tests use local socket pairs and
-synthetic helpers.
+already-proven listener lifetime. `oc-box web` uses it through
+`web_manager_acceptors`. The tracker does not listen, accept, spawn a native
+process, authenticate a request, store credentials, or release the original
+owner. It starts only explicitly dispatched host threads; the tests use local
+socket pairs and synthetic helpers.
 
 ## Trusted integration contract
 
@@ -97,7 +95,7 @@ existing proxy's half-close/EOF behavior is insufficient, a separate managed
 tunnel needs explicit native-side retirement evidence, strict final EOF and
 exact clean reap. This tracker does not approximate that protocol.
 
-The [unserved native duplex worker and host verifier](web-guest-duplex-worker.md)
+The [native duplex worker and host verifier](web-guest-duplex-worker.md)
 exercise that handshake and exact local reap on synthetic pipes and loopback.
 Live Gateway/owner lifecycle acceptance remains separate from the private
 composition and from the source-specific Podman transport gate.

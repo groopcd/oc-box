@@ -22,7 +22,6 @@ from urllib.parse import quote_plus
 from oc_box import web_guest_duplex_exec as duplex
 from oc_box import web_manager_access as access
 from oc_box import web_manager_ingress as ingress
-from oc_box import web_manager_join as join
 from oc_box import web_manager_native_events as native_events
 from oc_box import web_manager_native_pair as pair_transport
 from oc_box import web_manager_operations as operations
@@ -44,11 +43,18 @@ _PASSWORD = "a" * 42 + "A"  # Synthetic guest readiness record.
 _BASIC = "Basic " + base64.b64encode(("opencode:" + _PASSWORD).encode()).decode()
 _COOKIE = "r" * 10 + "." + "s" * 43
 _ENTRY = b'<!doctype html><html><script type="module" src="/fixture-module.js"></script></html>'
-_ENTRY_REPLY = (
-    b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-    + f"Content-Length: {len(_ENTRY)}\r\nConnection: close\r\n\r\n".encode("ascii")
-    + _ENTRY
-)
+
+
+def _entry_reply(body):
+    return (
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+        "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n"
+        f"Content-Security-Policy: {pair_transport._ENTRY_CSP}\r\n"
+        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    ).encode("ascii") + body
+
+
+_ENTRY_REPLY = _entry_reply(_ENTRY)
 _CONNECTED = b'data: {"id":"evt_synthetic","type":"server.connected","data":{}}\n\n'
 _EVENT_REPLY = (
     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -127,7 +133,39 @@ class NativeCacheHeaderTests(unittest.TestCase):
                             request_path=path,
                         )
 
-    def test_native_event_headers_still_require_identity_framing(self):
+    def test_native_html_requires_the_entry_policy_chunked_or_not(self):
+        site = SimpleNamespace(origin="http://127.0.0.1:39141")
+        self.assertTrue(
+            pair_transport._checked_stock_reply(_ENTRY_REPLY, site, html=True)
+        )
+        policy = f"Content-Security-Policy: {pair_transport._ENTRY_CSP}\r\n".encode()
+        bare = _ENTRY_REPLY.replace(policy, b"")
+        head, _, body = bare.partition(b"\r\n\r\n")
+        chunked = (
+            head.replace(
+                f"Content-Length: {len(body)}".encode(), b"Transfer-Encoding: chunked"
+            )
+            + f"\r\n\r\n{len(body):x}\r\n".encode()
+            + body
+            + b"\r\n0\r\n\r\n"
+        )
+        plain = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        for label, raw in (
+            ("unchunked", bare),
+            ("chunked", chunked),
+            ("no hardening headers", plain),
+            (
+                "weak policy",
+                _ENTRY_REPLY.replace(policy, b"Content-Security-Policy: x\r\n"),
+            ),
+        ):
+            with self.subTest(case=label), self.assertRaises(native.NativePairError):
+                pair_transport._checked_stock_reply(raw, site, html=True)
+
         origin = "http://127.0.0.1:39141"
         head = _EVENT_REPLY.partition(b"\r\n\r\n")[0]
         current = head + (
@@ -756,14 +794,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             entry = (
                 b'<!doctype html><html><p id="stock-entry">Synthetic entry</p></html>'
             )
-            reply = (
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                + f"Content-Length: {len(entry)}\r\nConnection: close\r\n\r\n".encode(
-                    "ascii"
-                )
-                + entry
-            )
-            backend, transport, pair, _, _ = self.pair(stack, entry=reply)
+            backend, transport, pair, _, _ = self.pair(stack, entry=_entry_reply(entry))
             state = transport.bind(
                 before_mount=True,
                 stock_mount=True,
@@ -1784,230 +1815,6 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
                 state.coordinator.drain_review().verdict, DrainReview.VERIFIED
             )
 
-    def test_exact_241_stock_entry_admits_manifest_assets_only(self):
-        folder = os.environ.get("OC_BOX_STOCK_ASSET_FIXTURE")
-        if not folder:
-            self.skipTest("Requires offline extraction of the pinned 2.4.1 assets.")
-        root = Path(folder)
-        with (root / "index.html").open("rb") as stream:
-            entry = stream.read(9402)
-        wrong = b"/sw.js"  # A real embedded file, not a canonical local stock asset.
-        self.assertIsNone(ingress._stock_asset_spec(wrong, None))
-
-        def raw(body, mime, cache, csp, *, vary=None):
-            return (
-                f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n"
-                f"Content-Length: {len(body)}\r\nCache-Control: {cache}\r\n"
-                f"Content-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\n"
-                + (f"Vary: {vary}\r\n" if vary else "")
-                + "Connection: close\r\n\r\n"
-            ).encode("ascii") + body
-
-        entry_reply = raw(
-            entry, "text/html; charset=utf-8", "no-cache", pair_transport._ENTRY_CSP
-        )
-        assets = {}
-        for path, mime in (
-            (b"/_assets/menu-scroll-DvCj7oVt.css", "text/css"),
-            (b"/_assets/index-CZjWBClF.js", "text/javascript"),
-        ):
-            self.assertIn(path, entry)
-            size, _ = ingress._stock_asset_spec(path, None)
-            with (root / Path(path.decode("ascii")).name).open("rb") as stream:
-                body = stream.read(size + 1)
-            assets["GET " + path.decode("ascii") + " HTTP/1.1"] = (
-                mime,
-                raw(
-                    body,
-                    mime + "; charset=utf-8",
-                    "public, max-age=31536000, immutable",
-                    pair_transport._ASSET_CSP,
-                    vary="accept-encoding",
-                ),
-            )
-        with ExitStack() as stack:
-            backend, transport, pair, _, _ = self.pair(
-                stack, entry=entry_reply, assets=assets
-            )
-            state, pairing = self.exchange(
-                stack,
-                transport,
-                pair,
-                document=lambda *_, **kw: None,
-                before_mount=True,
-                stock_mount=True,
-            )
-            self.assertEqual(pairing, backend.raw)
-            cookie = native._cookie_name(pair.native.authority) + "=" + _COOKIE
-            nonce = self.mount_challenge(pair, cookie)
-            self.assertEqual(
-                self.mount_confirm(pair, cookie, nonce, path=b"/"), entry_reply
-            )
-            before = len(backend.requests)
-            headers = (b"Cookie: " + cookie.encode("ascii"),)
-            self.assertEqual(
-                self.read_reply(
-                    pair.native, wire(pair.native, b"GET", wrong, headers=headers)
-                ),
-                b"",
-            )
-            self.assertEqual(len(backend.requests), before)
-            for line, (_, reply) in assets.items():
-                path = line.split()[1].encode("ascii")
-                self.assertEqual(
-                    self.read_reply(
-                        pair.native,
-                        wire(pair.native, b"GET", path, headers=headers),
-                        limit=len(reply) + 1,
-                    ),
-                    reply,
-                )
-            self.assertEqual(
-                [line for line, _ in backend.requests[before:]], list(assets)
-            )
-            for _, sent in backend.requests[before:]:
-                self.assertEqual(sent["Cookie"], cookie)
-                self.assertEqual(sent["Host"], pair.native.authority)
-                self.assertEqual(sent["Origin"], pair.native.origin)
-            self.assertIs(
-                state.coordinator.drain_review().verdict, DrainReview.VERIFIED
-            )
-
-    def test_exact_241_selected_session_preload_batch(self):
-        folder = os.environ.get("OC_BOX_STOCK_SESSION_ASSET_FIXTURE")
-        if not folder:
-            self.skipTest("Requires offline extraction of the pinned session preloads.")
-        root = Path(folder)
-        paths = ingress.SESSION_ASSETS
-        self.assertEqual(len(paths), 42)
-        self.assertTrue(paths.keys().isdisjoint(ingress.ASSETS))
-
-        def line(path):
-            return f"GET {path.decode('ascii')} HTTP/1.1"
-
-        def reply(body, mime, *, asset):
-            cache = "public, max-age=31536000, immutable" if asset else "no-cache"
-            csp = pair_transport._ASSET_CSP if asset else pair_transport._ENTRY_CSP
-            return (
-                f"HTTP/1.1 200 OK\r\nContent-Type: {mime}; charset=utf-8\r\n"
-                f"Content-Length: {len(body)}\r\nCache-Control: {cache}\r\n"
-                f"Content-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\n"
-                + ("Vary: accept-encoding\r\n" if asset else "")
-                + "Connection: close\r\n\r\n"
-            ).encode("ascii") + body
-
-        with (root / "index.html").open("rb") as stream:
-            entry = reply(stream.read(9402), "text/html", asset=False)
-        assets = {}
-        for path, (size, digest) in paths.items():
-            with (root / Path(path.decode("ascii")).name).open("rb") as stream:
-                body = stream.read(size + 1)
-            self.assertEqual(
-                (len(body), sha256(body).hexdigest()), (size, digest), path
-            )
-            mime = "text/javascript" if path.endswith(b".js") else "text/css"
-            assets[line(path)] = (mime, reply(body, mime, asset=True))
-
-        session = "ses_synthetic_preload"
-        route = b"/_assets/route-C828EcrQ.js"
-        corrupt = b"/_assets/route-D7dCvaQW.css"
-        for selected in (None, session):
-            with self.subTest(selected=selected is not None), ExitStack() as stack:
-                state, _, pair, _ = self.postpair(
-                    stack,
-                    before_mount=True,
-                    stock_mount=True,
-                    stock_events=True,
-                    stock_session=selected,
-                )
-                backend = self.postpair_backend
-                backend.entry = entry
-                backend.assets = dict(assets)
-                cookie = native._cookie_name(pair.native.authority) + "=" + _COOKIE
-                cookie_header = b"Cookie: " + cookie.encode("ascii")
-
-                def read(
-                    path, *, site=pair.native, headers=(cookie_header,), limit=1024
-                ):
-                    return self.read_reply(
-                        site, wire(site, b"GET", path, headers=headers), limit=limit
-                    )
-
-                mount = b"/"
-                if selected is not None:
-                    sid = selected.encode("ascii")
-                    key = base64.urlsafe_b64encode(pair.native.origin.encode()).rstrip(
-                        b"="
-                    )
-                    mount = b"/server/" + key + b"/session/" + sid
-                    backend.session_replies[line(mount)] = ("text/html", entry)
-                    backend.session_replies[line(b"/api/session/" + sid)] = (
-                        "application/json",
-                        json_reply(
-                            {
-                                "data": {
-                                    "id": selected,
-                                    "projectID": "global",
-                                    "location": {"directory": backend.directory},
-                                    "time": {"created": 1, "updated": 2},
-                                }
-                            }
-                        ),
-                    )
-                    before = len(backend.requests)
-                    self.assertEqual(read(route), b"")
-                    self.assertEqual(len(backend.requests), before)
-
-                nonce = self.mount_challenge(pair, cookie)
-                self.assertEqual(
-                    self.mount_confirm(pair, cookie, nonce, path=mount), entry
-                )
-                before = len(backend.requests)
-                if selected is None:
-                    self.assertEqual(read(route), b"")
-                    self.assertEqual(len(backend.requests), before)
-                else:
-                    self.assertEqual(read(route, site=pair.manager), b"")
-                    self.assertEqual(
-                        read(route, headers=(cookie_header[:-1] + b"z",)), b""
-                    )
-                    self.assertEqual(
-                        read(route, headers=(cookie_header, b"Range: bytes=0-9")), b""
-                    )
-                    self.assertEqual(read(route + b"?v=1"), b"")
-                    self.assertEqual(read(b"/_assets/route-Dr64dG8A.js"), b"")
-                    self.assertEqual(len(backend.requests), before)
-
-                    # Traverse the whole graph before SSE; one same-size
-                    # native substitution must be withheld and may not retry.
-                    mime, raw = assets[line(corrupt)]
-                    backend.assets[line(corrupt)] = (
-                        mime,
-                        raw[:-1] + bytes([raw[-1] ^ 1]),
-                    )
-                    for target in paths:
-                        with self.subTest(path=target):
-                            raw = assets[line(target)][1]
-                            self.assertEqual(
-                                read(target, limit=len(raw) + 1),
-                                b"" if target == corrupt else raw,
-                            )
-                    backend.assets[line(corrupt)] = assets[line(corrupt)]
-                    self.assertEqual(read(corrupt), b"")
-                    self.assertEqual(read(route), b"")
-                    self.assertEqual(
-                        [start for start, _ in backend.requests[before:]], list(assets)
-                    )
-                    for _, headers in backend.requests[before:]:
-                        self.assertEqual(headers["Cookie"], cookie)
-                        self.assertEqual(headers["Origin"], pair.native.origin)
-                        self.assertEqual(headers["Host"], pair.native.authority)
-                        self.assertNotIn("Authorization", headers)
-                self.assertIsNone(backend.error)
-                self.assertIs(
-                    state.coordinator.drain_review().verdict, DrainReview.VERIFIED
-                )
-
     def test_before_mount_confirms_original_cookie_and_opening_on_counted_worker(self):
         with ExitStack() as stack:
             state, transport, pair, seen = self.postpair(stack, before_mount=True)
@@ -2621,7 +2428,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             b"",
         )
 
-    def test_exact_document_proof_and_local_write_do_not_satisfy_manager_join(self):
+    def test_exact_document_proof_and_local_write_are_single_use(self):
         with ExitStack() as stack:
             state, transport, pair, seen = self.postpair(stack)
             original_response = state._response
@@ -2653,25 +2460,6 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             common = (identity.workspace_id, identity.generation, identity.container_id)
             with self.assertRaises(access.ManagerAccessError):
                 access.ManagerScope(*common, pair.native.origin, pair.manager.origin)
-            # A literal-only scope is used solely to reach the independent
-            # type refusal, not to construct a substitute browser grant.
-            legacy = access.ManagerScope(
-                *common, "http://127.0.0.1:8001", "http://127.0.0.2:8002"
-            )
-            verify, approve = Mock(), Mock()
-            with self.assertRaises(access.ManagerAccessError):
-                join.ManagerJoin(
-                    legacy,
-                    join.NativePairing(legacy, document.expires_at),
-                    document,
-                    capabilities=frozenset({access.Capability.STATUS}),
-                    observe_owner=Mock(),
-                    observe_browser=Mock(),
-                    verify_pairing=verify,
-                    confirm_local=approve,
-                )
-            verify.assert_not_called()
-            approve.assert_not_called()
 
     def test_replaced_manager_key_or_old_transcript_spends_but_cannot_prove(self):
         for old_domain in (False, True):
@@ -2805,30 +2593,6 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             self.assertIsNone(state.take_native_observation())
             self.assertIs(state.take_document(), document)
 
-            # An independently authenticated manager browser and original
-            # native frame are still missing. No grant or approval is forged.
-            identity = observation.response.listening._scope
-            scope = access.ManagerScope(
-                identity.workspace_id,
-                identity.generation,
-                identity.container_id,
-                "http://127.0.0.1:8001",
-                "http://127.0.0.2:8002",
-            )
-            verify, approve = Mock(), Mock()
-            with self.assertRaises(access.ManagerAccessError):
-                join.ManagerJoin(
-                    scope,
-                    observation,
-                    document,
-                    capabilities=frozenset({access.Capability.STATUS}),
-                    observe_owner=Mock(),
-                    observe_browser=Mock(),
-                    verify_pairing=verify,
-                    confirm_local=approve,
-                )
-            verify.assert_not_called()
-            approve.assert_not_called()
             self.assertIs(
                 state.coordinator.drain_review().verdict, DrainReview.VERIFIED
             )

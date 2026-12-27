@@ -965,12 +965,15 @@ def run(root, binary, version, distro, report):
                             recipient=[recipient],
                         ),
                     )
-                    backups.restore_backup(
-                        box,
-                        argparse.Namespace(
-                            project=destination, file=output, identity=[identity]
-                        ),
-                    )
+                    with patch.object(
+                        backups, "_approve_credentials", return_value=True
+                    ):
+                        backups.restore_backup(
+                            box,
+                            argparse.Namespace(
+                                project=destination, file=output, identity=[identity]
+                            ),
+                        )
                 record_ids(root)
                 restored_path, restored = workspace_records(root)["restored-" + kind]
                 safety.verify_owned_resources(root, restored, stopped=True)

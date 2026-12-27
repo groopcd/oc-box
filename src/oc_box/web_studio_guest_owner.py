@@ -268,23 +268,6 @@ class GuestOwnerProof:
             raise GuestOwnerError()
         self._check_run()
 
-    def _claim_resident(self):
-        """Reserve this prospective guest owner without adopting its exec."""
-        owner = self.owner
-        if (
-            self._resident_claimed
-            or not self._in_original_scope()
-            or owner._guest_stop_token != self.stop_token
-            or owner._guest_proof is not None
-            or owner.child is not None
-            or self._child is not None
-        ):
-            raise GuestOwnerError()
-        self._resident_claimed = True
-        # The existing guest __enter__ refuses a claimed original owner.
-        # Do not place the resident exec in any of its legacy child slots.
-        owner._guest_proof = self
-
     def seal(self, raw):
         child = self.owner.child
         if (

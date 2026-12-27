@@ -9,6 +9,7 @@ from contextvars import ContextVar
 import csv
 import errno
 import fcntl
+import functools
 import glob
 import gzip
 import hashlib
@@ -1519,6 +1520,37 @@ def _run_npm_with_details(invoke, command, options, stage, step, *, live):
     return result
 
 
+_OVERSIZED_OUTPUT = (
+    "Session data from the container exceeds oc-box's size limit; "
+    "it was not copied to the host."
+)
+_LIMITED_ERROR_BYTES = 4 * 1024 * 1024
+
+
+def _capture_limited(invoke, command, limit, *, input="", **options):
+    """Capture a container's output, stopping the command once it passes limit."""
+    if invoke is subprocess.run:
+        invoke = functools.partial(
+            history_recovery.run_admitted, gate=contextlib.nullcontext
+        )
+    try:
+        result = invoke(
+            command,
+            input=input.encode("utf-8"),
+            output_limits=(limit, _LIMITED_ERROR_BYTES),
+            **options,
+        )
+    except history_recovery.RecoveryError as exc:
+        if exc.reason == "output-limit":
+            raise BoxError(_OVERSIZED_OUTPUT) from None
+        if exc.reason == "deadline" and "action_deadline" not in options:
+            raise subprocess.TimeoutExpired(command, options["timeout"]) from None
+        raise
+    result.stdout = result.stdout.decode("utf-8")
+    result.stderr = result.stderr.decode("utf-8", errors="replace")
+    return result
+
+
 def run(
     argv,
     *,
@@ -1528,6 +1560,7 @@ def run(
     preparation=None,
     detail_step=None,
     action_deadline=None,
+    output_limit=None,
     **kwargs,
 ):
     remaining = history_recovery.remaining()
@@ -1636,7 +1669,9 @@ def run(
                 kwargs["input"] = stdin_prefix.decode("utf-8") + (existing_input or "")
             else:
                 kwargs["input"] = bytes(stdin_prefix) + (existing_input or b"")
-        if capture:
+        if capture and output_limit is not None:
+            result = _capture_limited(invoke, command, output_limit, **kwargs)
+        elif capture:
             # `podman exec -i` reads its stdin, so a captured call given no
             # input would take what the user is typing into the window.
             if (
@@ -1704,9 +1739,14 @@ def run(
             task = lifecycle_output.preparation_label(preparation)
             hint = lifecycle_output.preparation_failure_hint(details)
             raise BoxError(f"{task} timed out. {hint}") from exc
-        raise BoxError(
+        error = BoxError(
             f"{argv[0]} exceeded its {exc.timeout}s timeout; operation stopped."
-        ) from exc
+        )
+        deadline = history_recovery.DEADLINE.get()
+        # Lets recovery report its own time limit, not a generic failure.
+        if deadline is not None and time.monotonic() >= deadline:
+            error.history_budget_expired = True
+        raise error from exc
     history_recovery.remaining()
     if check and result.returncode:
         if tracked_preparation:
@@ -1864,6 +1904,11 @@ def _xdg_absolute_dir(env_name):
         return None
     candidate = Path(raw)
     return candidate if candidate.is_absolute() else None
+
+
+def _config_home():
+    """An empty or relative setting would read files from the current project."""
+    return _xdg_absolute_dir("XDG_CONFIG_HOME") or Path.home() / ".config"
 
 
 def _protected_host_roots():
@@ -2781,11 +2826,11 @@ def container_create_args(data, project, *, conversion=None, slot_volume=None):
         f"{LABEL}={data['id']}",
         "--label",
         "io.oc-box.managed=true",
+        "--http-proxy=false",
         *(
             (
                 "--pull=never",
                 "--restart=no",
-                "--http-proxy=false",
                 "--env-host=false",
                 "--label",
                 f"io.oc-box.entrypoint-conversion={conversion}",
@@ -2981,19 +3026,36 @@ def install_baseline(data, *, guarded=None):
     verified_standalone = (
         not guarded and is_standalone(data) and data.get("verify_runtime") is True
     )
+    # Package and tool downloads need the same proxies as later launches.
+    proxies = (
+        {
+            key: value
+            for key, value in container_env(data).items()
+            if key in _PROXY_NAMES
+        }
+        if _PROXY_NAMES & os.environ.keys()
+        else {}
+    )
+    options = [
+        "--env",
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        *(part for key in proxies for part in ("--env", key)),
+    ]
 
     def command(*args, **kwargs):
         if not guarded:
+            environment = maintenance_host_env() if verified_standalone else None
+            if proxies:
+                environment = {**(environment or os.environ), **proxies}
             return podman(
                 *(("--remote=false",) if verified_standalone else ()),
                 "exec",
                 "--workdir",
                 "/",
-                "--env",
-                "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                *options,
                 *args[1:],
                 **kwargs,
-                **({"env": maintenance_host_env()} if verified_standalone else {}),
+                **({} if environment is None else {"env": environment}),
             )
         pinned = guarded.engine_env
         invocation = ContainerCommand(
@@ -3003,11 +3065,10 @@ def install_baseline(data, *, guarded=None):
                 "exec",
                 "--workdir",
                 "/",
-                "--env",
-                "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                *options,
                 *args[1:],
             ],
-            pinned.copy() if pinned is not None else os.environ.copy(),
+            {**(pinned if pinned is not None else os.environ), **proxies},
         )
         invocation.guarded_spawn = True
         return run(invocation, **kwargs)
@@ -3415,6 +3476,14 @@ def container_build_plugin(release="1.0.0"):
 """
 
 
+# Podman is told not to copy these into containers; only the user's selection does.
+_PROXY_NAMES = frozenset(
+    name
+    for kind in ("http", "https", "ftp", "all", "no")
+    for name in (kind + "_proxy", kind.upper() + "_PROXY")
+)
+
+
 def container_env(data):
     home = data["home"]
     mode = credentials.effective_policy(data)["mode"]
@@ -3466,15 +3535,12 @@ def container_env(data):
                 )
             ) and "\0" not in value:
                 forwarded[key] = value
-        settings = (
-            Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-            / "oc-box/config.json"
-        )
+        settings = _config_home() / "oc-box/config.json"
         if not global_vault and settings.is_file():
             extra = read_json(settings).get("pass_env", [])
             for key in extra:
-                if not isinstance(key, str) or not re.fullmatch(
-                    r"[A-Z_][A-Z_0-9]*", key
+                if not isinstance(key, str) or not (
+                    re.fullmatch(r"[A-Z_][A-Z_0-9]*", key) or key in _PROXY_NAMES
                 ):
                     raise BoxError("Invalid pass_env entry in oc-box/config.json")
                 if key in os.environ:
@@ -3861,10 +3927,7 @@ def rewrite_config(value, key=None):
 
 def image_preview_cli_config():
     """Freeze the unchanged CLI base for seeding, never a persistent opt-in."""
-    source = (
-        Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-        / "opencode"
-    )
+    source = _config_home() / "opencode"
     refusal = (
         "--image-preview requires a regular, user-owned cli.json and config "
         "directory without symlinks or group/world write access."
@@ -3996,8 +4059,50 @@ def _config_archive_paths(source):
         available.extend(reversed(directories))
 
 
+_CONFIG_REFERENCE = re.compile(r"\{(?:env|file):[^{}]*\}")
+_SECRET_SETTING = re.compile(
+    r"(?:apikey|accesskey|accesskeyid|privatekey|secret|token|password|passwd"
+    r"|passphrase|credentials?|authorization|cookie)$"
+)
+_SECRET_VARIABLE = re.compile(
+    r"KEY|TOKEN|SECRET|PASS|PWD|CRED|AUTH|COOKIE|DSN|(?:^|_)PAT(?:_|$)", re.I
+)
+
+
+def _holds_literal(value):
+    """False for a string that only names where OpenCode finds the value."""
+    rest, references = _CONFIG_REFERENCE.subn("", value)
+    scheme = r"\s*(?:(?:Bearer|Basic|Token)\s*)?[\s:]*"
+    return bool(value) and not (references and re.fullmatch(scheme, rest, re.I))
+
+
+def _without_literal_secrets(value, section=None):
+    """Drop keys, headers and secret variables typed into host OpenCode config."""
+    if isinstance(value, list):
+        return [_without_literal_secrets(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for name, item in value.items():
+        # Permission patterns are rules, not settings; never weaken a denial.
+        if name in ("permission", "permissions"):
+            result[name] = item
+            continue
+        if isinstance(item, str) and _holds_literal(item):
+            if section == "headers":
+                continue
+            if section in ("env", "environment") and (
+                _SECRET_VARIABLE.search(name) or re.search(r"://[^/\s]*:[^/\s]*@", item)
+            ):
+                continue
+            if _SECRET_SETTING.search(re.sub("[-_]", "", name.lower())):
+                continue
+        result[name] = _without_literal_secrets(item, name)
+    return result
+
+
 def _is_standalone_seed_secret_file(relative):
-    """Exclude host auth/credential/env files when seeding standalone config."""
+    """Exclude host auth/credential/env files when no host secret may be copied."""
     parts = [part.lower() for part in relative.parts]
     if any(part in ("secrets", "auth", "tokens", "credentials") for part in parts):
         return True
@@ -4091,10 +4196,10 @@ def config_archive(
     """Snapshot user config as bytes. Extracted only inside the container."""
     is_isolated = is_standalone(data) if standalone is None else bool(standalone)
     include_host = (not is_isolated) or bool(seed_host_config)
-    source = (
-        Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-        / "opencode"
-    )
+    # A standalone seed and a saved mode "none" copy no typed-in secret. The
+    # saved choice decides what is copied; a missing vault only stops forwarding.
+    strip_secrets = is_isolated or credentials.policy(data)["mode"] == "none"
+    source = _config_home() / "opencode"
     source_resolved = source.resolve() if include_host and source.is_dir() else None
     release = data.get("opencode_version", "1.0.0")
     v2 = opencode_compat.major(release) == 2
@@ -4166,7 +4271,7 @@ def config_archive(
                 )
         for file in sorted(candidates):
             relative = file.relative_to(source)
-            if is_isolated and _is_standalone_seed_secret_file(relative):
+            if strip_secrets and _is_standalone_seed_secret_file(relative):
                 continue
             loaded = _read_config_file_nofollow(source_resolved, relative)
             if loaded is None:
@@ -4224,7 +4329,7 @@ def config_archive(
                 (image_preview and relative.parts[0] == "cli.json")
                 or relative == Path("AGENTS.md")
                 or (file.name.startswith("service") and file.suffix == ".json")
-                or (is_isolated and _is_standalone_seed_secret_file(relative))
+                or (strip_secrets and _is_standalone_seed_secret_file(relative))
                 or (
                     v2
                     and (local_plugins or sandbox_version)
@@ -4252,6 +4357,8 @@ def config_archive(
                 "opencode.jsonc",
             ):
                 parsed = parse_jsonc(content.decode())
+                if strip_secrets:
+                    parsed = _without_literal_secrets(parsed)
                 config = parsed if is_isolated else rewrite_config(parsed)
                 if v2:
                     plugin_compat.rewrite_plugins(
@@ -4378,6 +4485,8 @@ def config_archive(
             provider_raw = {
                 key: merged[key] for key in ("provider", "providers") if key in merged
             }
+            if strip_secrets:
+                provider_raw = _without_literal_secrets(provider_raw)
             provider_config = (
                 provider_raw if is_isolated else rewrite_config(provider_raw)
             )
@@ -4935,8 +5044,9 @@ def prepare_runtime(
             if credentials.effective_policy(data)["mode"] == "env"
             else None
         )
+        withheld = credentials.withholds_logins(data)
         auth_content = None
-        if not v2:
+        if not v2 and not withheld:
             auth_content = ambient_auth or (
                 auth.read_text() if auth.is_file() else None
             )
@@ -4954,7 +5064,7 @@ def prepare_runtime(
                 timeout=30,
             )
         mcp_auth = auth.with_name("mcp-auth.json")
-        if not v2 and mcp_auth.is_file():
+        if not v2 and not withheld and mcp_auth.is_file():
             target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/mcp-auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
             with _exec_workdir("/"):
                 mcp_auth_cmd = exec_command(
@@ -4969,17 +5079,19 @@ def prepare_runtime(
         if v2:
             # Credential values move through supported export/import commands and
             # private in-memory capture/stdin, never argv or a host plaintext file.
-            exported = run(
-                host_command(data, "auth", "export"),
-                env=private_host_env(path, data),
-                cwd=path.parent / "controller",
-                capture=True,
-                private=True,
-                timeout=120,
-            )
-            entries = json.loads(exported.stdout)
-            if not isinstance(entries, list):
-                raise BoxError("Invalid OpenCode 2.x credential export.")
+            entries = []
+            if not withheld:
+                exported = run(
+                    host_command(data, "auth", "export"),
+                    env=private_host_env(path, data),
+                    cwd=path.parent / "controller",
+                    capture=True,
+                    private=True,
+                    timeout=120,
+                )
+                entries = json.loads(exported.stdout)
+                if not isinstance(entries, list):
+                    raise BoxError("Invalid OpenCode 2.x credential export.")
             # Native saved/OAuth credentials remain independent of env forwarding.
             if ambient_auth:
                 overrides = opencode_compat.legacy_credentials(ambient_auth)
@@ -5297,6 +5409,7 @@ def run_v2_history(data, action, **settings):
             check=False,
             private=True,
             timeout=180,
+            output_limit=opencode_v2_io.history_worker_payload_limit(action),
         )
     except BoxError as error:
         if source_is_live and isinstance(error.__cause__, subprocess.TimeoutExpired):
@@ -5344,6 +5457,7 @@ def list_container_sessions(data):
         ),
         capture=True,
         timeout=60,
+        output_limit=opencode_v2_io.history_worker_payload_limit("sessions"),
     )
     return json.loads(result.stdout or "[]")
 
@@ -5794,8 +5908,15 @@ with tempfile.TemporaryFile() as output:
         ),
         capture=True,
         timeout=60,
+        output_limit=opencode_v2_io.history_worker_payload_limit("export"),
     )
-    return json.loads(result.stdout)
+    exported = json.loads(result.stdout)
+    validate_session_export(exported, ident)
+    # The export's shape selects the checks above. The 2.x checks ignore message
+    # parts, which a 1.x host would still import.
+    if opencode_compat.native(exported):
+        raise BoxError("Invalid session export.")
+    return exported
 
 
 _DEFAULT_EXPORT_CONTAINER_SESSION = export_container_session
@@ -5957,6 +6078,14 @@ def _namespaced_archive_id(namespace, ident, prefix):
     return prefix + "_" + namespace + "_" + ident.split("_", 1)[-1]
 
 
+def _transcript_archive_id(namespace, ident, prefix):
+    # Only the native "prefix_suffix" form maps one-to-one: with any other, two
+    # IDs could share a suffix and one transcript would extend or replace another.
+    if not ident.startswith(prefix + "_"):
+        raise BoxError("Unsupported ID in the container session export.")
+    return _namespaced_archive_id(namespace, ident, prefix)
+
+
 def _archive_namespace(workspace_id):
     return hashlib.sha256(workspace_id.encode()).hexdigest()[:12]
 
@@ -5980,7 +6109,7 @@ def archive_session(export, data, *, copy_payload=True):
         return opencode_compat.native_archive(
             export,
             data,
-            lambda ident, prefix: _namespaced_archive_id(namespace, ident, prefix),
+            lambda ident, prefix: _transcript_archive_id(namespace, ident, prefix),
             copy_payload=copy_payload,
         )
     # Only schema identity fields are changed; conversation/tool text is intact.
@@ -5988,18 +6117,18 @@ def archive_session(export, data, *, copy_payload=True):
     namespace = _archive_namespace(data["id"])
     mapping = {}
     info = result["info"]
-    mapping[info["id"]] = _namespaced_archive_id(namespace, info["id"], "ses")
+    mapping[info["id"]] = _transcript_archive_id(namespace, info["id"], "ses")
     for message in result["messages"]:
         ident = message["info"]["id"]
         if not isinstance(ident, str) or not re.fullmatch(r"msg[A-Za-z0-9_-]+", ident):
             raise BoxError("Invalid exported message ID")
-        mapping[ident] = _namespaced_archive_id(namespace, ident, "msg")
+        mapping[ident] = _transcript_archive_id(namespace, ident, "msg")
         for part in message["parts"]:
             if not isinstance(part.get("id"), str) or not re.fullmatch(
                 r"prt[A-Za-z0-9_-]+", part["id"]
             ):
                 raise BoxError("Invalid exported part ID")
-            mapping[part["id"]] = _namespaced_archive_id(namespace, part["id"], "prt")
+            mapping[part["id"]] = _transcript_archive_id(namespace, part["id"], "prt")
 
     def remap(value):
         if isinstance(value, list):
@@ -8882,13 +9011,22 @@ def credentials_command(args):
     print("Credential forwarding mode: " + selected["mode"])
     print("Selected environment names: " + (", ".join(selected["env"]) or "none"))
     print("Selected vault names: " + (", ".join(selected["vault"]) or "none"))
+    if credentials.withholds_logins(data):
+        print(
+            "Restored workspace: saved OpenCode logins are not copied while the mode is none."
+        )
     if selected["mode"] == "env":
         print(
             "Default env-file workflow: automatic token/key and configured pass_env forwarding remains enabled."
         )
     elif selected["mode"] == "vault":
         print(
-            "V2 global vault: all current entries are used at the next owning launch; their names and values remain encrypted here. V1 keeps legacy env forwarding."
+            "V2 global vault: all current entries are used at the next owning launch; their names and values remain encrypted here. "
+            + (
+                "This restored workspace forwards no host variables on 1.x or without a vault."
+                if credentials.strict_restore(data)
+                else "V1 keeps legacy env forwarding."
+            )
         )
     print(
         "No secret values were read. Changes apply to the next normal launch, not terminal; copied config/auth and existing container secrets are independent."
