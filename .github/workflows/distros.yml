@@ -24,18 +24,41 @@ jobs:
             image: registry.opensuse.org/opensuse/leap:latest
           - distro: ubuntu
             image: public.ecr.aws/docker/library/ubuntu:26.04
+            fallback: docker.io/library/ubuntu:26.04
           - distro: debian
             image: public.ecr.aws/docker/library/debian:stable
+            fallback: docker.io/library/debian:stable
           - distro: fedora
             image: registry.fedoraproject.org/fedora:latest
           - distro: arch
             image: quay.io/archlinux/archlinux:base
           - distro: alpine
             image: public.ecr.aws/docker/library/alpine:latest
+            fallback: docker.io/library/alpine:latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Download the distro image
+        env:
+          IMAGE: ${{ matrix.image }}
+          FALLBACK: ${{ matrix.fallback }}
+        run: |
+          # A registry can refuse a download for a while, as public.ecr.aws does
+          # with "Data limit exceeded". The fallback is the same official image.
+          for source in "$IMAGE" ${FALLBACK:+"$FALLBACK"}; do
+            for attempt in 1 2 3; do
+              if docker pull --quiet "$source"; then
+                if [[ "$source" != "$IMAGE" ]]; then
+                  docker tag "$source" "$IMAGE"
+                  echo "::warning::Downloaded $source instead of $IMAGE"
+                fi
+                exit 0
+              fi
+              (( attempt == 3 )) || sleep $(( attempt * 20 ))
+            done
+          done
+          exit 1
       - name: Install providers and exercise doctor in a disposable distro
         env:
           DISTRO: ${{ matrix.distro }}
