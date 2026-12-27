@@ -113,6 +113,7 @@ _TEXT_FIELDS = frozenset(
         "destination",
         "workspace_id",
         "status",
+        "credential_mode",
     }
 )
 _COUNT_FIELDS = frozenset(
@@ -126,6 +127,7 @@ _COUNT_FIELDS = frozenset(
         "host_lock_files_created",
     }
 )
+_NAME_FIELDS = frozenset({"credential_env", "credential_vault"})
 _BOOL_FIELDS = frozenset(
     {
         "host_component",
@@ -136,7 +138,9 @@ _BOOL_FIELDS = frozenset(
         "standalone",
     }
 )
-_WORKSPACE_ONLY_FIELDS = frozenset({"standalone", "opencode_version"})
+_WORKSPACE_ONLY_FIELDS = (
+    frozenset({"standalone", "opencode_version", "credential_mode"}) | _NAME_FIELDS
+)
 _OPENCODE_VERSION = re.compile(
     r"[12]\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})", re.ASCII
 )
@@ -174,6 +178,7 @@ def metadata(value):
         _TEXT_FIELDS
         | _COUNT_FIELDS
         | _BOOL_FIELDS
+        | _NAME_FIELDS
         | {"created_ids", "planned_ids", "host_failure_category"}
     ):
         _fail()
@@ -225,6 +230,19 @@ def metadata(value):
             ):
                 _fail()
             if key == "opencode_version" and _OPENCODE_VERSION.fullmatch(item) is None:
+                _fail()
+            if key == "credential_mode" and item not in {"env", "selected", "vault"}:
+                _fail()
+        elif key in _NAME_FIELDS:
+            if (
+                not isinstance(item, list)
+                or len(item) > 128
+                or any(
+                    not isinstance(name, str)
+                    or not re.fullmatch(r"[A-Z_][A-Z_0-9]{0,127}", name)
+                    for name in item
+                )
+            ):
                 _fail()
         elif key in _COUNT_FIELDS:
             if type(item) is not int or not 0 <= item <= 100000:
@@ -426,7 +444,9 @@ class ChildInteraction:
                     raise OperationIOError()
                 for response in frames.feed(chunk):
                     if (
-                        set(response) != {"version", "id", "approved"}
+                        set(response) - {"keep_credentials"}
+                        != {"version", "id", "approved"}
+                        or response.get("keep_credentials", True) is not True
                         or type(response["version"]) is not int
                         or response["version"] != 1
                         or type(response["id"]) is not int
@@ -539,6 +559,7 @@ class ChildInteraction:
 
     def review(self, review):
         self.stage("reviewing")
+        self.keeps_credentials = False
         self._review_counter += 1
         self.review_id = self._review_counter
         ident = self.review_id
@@ -552,6 +573,10 @@ class ChildInteraction:
                 _fail()
             # Retire the accepted ID before any later native work begins.
             self.review_id = 0
+            if "keep_credentials" in response:
+                if "credential_mode" not in review:
+                    _fail()
+                self.keeps_credentials = True
             return response["approved"]
         raise KeyboardInterrupt
 
@@ -846,7 +871,7 @@ class OperationProcess:
             content[:] = b"\0" * len(content)
             content.clear()
 
-    def approve(self, ident, approved):
+    def approve(self, ident, approved, *, keep_credentials=False):
         with self._lock:
             if (
                 ident != self._review
@@ -857,7 +882,10 @@ class OperationProcess:
             ):
                 _fail()
             self._review = None
-            _write(self.controls, {"version": 1, "id": ident, "approved": approved})
+            response = {"version": 1, "id": ident, "approved": approved}
+            if approved and keep_credentials is True:
+                response["keep_credentials"] = True
+            _write(self.controls, response)
 
     def _accept(self, event):
         from_notice = None

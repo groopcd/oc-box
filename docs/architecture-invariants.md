@@ -295,6 +295,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `part.messageID` as given, so it could otherwise add text to an existing host
   message. Archive remapping accepts only native `ses_`/`msg_`/`prt_` forms,
   which keeps distinct source IDs distinct in the host database.
+- **Container output is bounded:** every session export or listing read from a
+  container is captured with the history worker's payload limits
+  (`run(..., output_limit=...)`) and refused past them with a fixed message.
+  Never capture it through an unbounded file or `memfd`.
 - **`workspace_service.py`**: Foreground V2 owner, same-user runtime-socket
   client leases, and host-loopback HTTP/WebSocket relay. Control credentials
   remain ephemeral memory only; no published container/LAN ports or shared host
@@ -734,6 +738,19 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   integration. Never import plaintext `opencode.json` secrets or rewrite them
   into the vault. Existing copied/container config/auth secrets remain
   independent; mode changes do not revoke credentials.
+  Restore records `restored_from.strict_credentials`
+  (`credentials.strict_restore`), and only those workspaces get two exceptions:
+  `vault` never falls back to `env` (V1, `--no-vault`, absent vault), and mode
+  `none` neither reads nor copies a saved host login
+  (`credentials.withholds_logins`) until the policy is approved at restore or
+  another mode is saved. Never backfill the mark: earlier restores may rely on
+  the old behaviour and already received logins. Releases without it read only
+  the presence of `restored_from`, so after a rollback they load and launch such
+  an entry without the exceptions.
+- What is copied (saved logins, secrets typed into host config) follows the
+  saved policy (`credentials.policy`); only what is forwarded (environment and
+  vault values) follows `credentials.effective_policy`. An absent vault must not
+  strip what an approved or saved choice copies.
 - Empty initialized vaults unlock and deliver no vault entries. Wrong
   passphrases, corrupt configured vaults, missing crypto, and wrong/missing
   selected credentials must abort before setup/reset deletion, never silently
@@ -766,10 +783,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   plaintext archive staging, fresh restore IDs, and no archived privilege
   reactivation. Restores retain original internal project paths via
   `container_project`; host destinations, physical identities, and resource IDs
-  are fresh, not DB path edits. Workspace-only backups retain credential
+  are fresh, not DB path edits. Workspace-only backups record credential
   modes/policies but exclude the global host vault and outside env files.
-  Restored default/global V2 uses the restoring host's vault, not old host
-  privileges; persisted workspace config/auth may still contain secrets. The
+  A restored workspace stores credential mode `none`, on 1.x and 2.x, unless the
+  user approves the shown archived mode and names (terminal phrase or dashboard
+  review). Never fall back to the launch default, which would give the archive's
+  container the vault or ambient tokens.
+  Persisted workspace config/auth may still contain secrets. The
   explicit `--host` component can carry the encrypted vault unchanged, with the
   original passphrase still required after restore.
 - **`session_backups.py`**: Encrypted bounded native V2 history, separate from

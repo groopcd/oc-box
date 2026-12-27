@@ -9,6 +9,7 @@ from contextvars import ContextVar
 import csv
 import errno
 import fcntl
+import functools
 import glob
 import gzip
 import hashlib
@@ -1522,6 +1523,37 @@ def _run_npm_with_details(invoke, command, options, stage, step, *, live):
     return result
 
 
+_OVERSIZED_OUTPUT = (
+    "Session data from the container exceeds oc-box's size limit; "
+    "it was not copied to the host."
+)
+_LIMITED_ERROR_BYTES = 4 * 1024 * 1024
+
+
+def _capture_limited(invoke, command, limit, *, input="", **options):
+    """Capture a container's output, stopping the command once it passes limit."""
+    if invoke is subprocess.run:
+        invoke = functools.partial(
+            history_recovery.run_admitted, gate=contextlib.nullcontext
+        )
+    try:
+        result = invoke(
+            command,
+            input=input.encode("utf-8"),
+            output_limits=(limit, _LIMITED_ERROR_BYTES),
+            **options,
+        )
+    except history_recovery.RecoveryError as exc:
+        if exc.reason == "output-limit":
+            raise BoxError(_OVERSIZED_OUTPUT) from None
+        if exc.reason == "deadline" and "action_deadline" not in options:
+            raise subprocess.TimeoutExpired(command, options["timeout"]) from None
+        raise
+    result.stdout = result.stdout.decode("utf-8")
+    result.stderr = result.stderr.decode("utf-8", errors="replace")
+    return result
+
+
 def run(
     argv,
     *,
@@ -1531,6 +1563,7 @@ def run(
     preparation=None,
     detail_step=None,
     action_deadline=None,
+    output_limit=None,
     **kwargs,
 ):
     remaining = history_recovery.remaining()
@@ -1662,7 +1695,9 @@ def run(
                 kwargs["input"] = stdin_prefix.decode("utf-8") + (existing_input or "")
             else:
                 kwargs["input"] = bytes(stdin_prefix) + (existing_input or b"")
-        if capture:
+        if capture and output_limit is not None:
+            result = _capture_limited(invoke, command, output_limit, **kwargs)
+        elif capture:
             # Mainline OpenCode can truncate large exports when stdout is a
             # pipe. Use regular files for captured CLI output instead.
             with (
@@ -4278,8 +4313,9 @@ def config_archive(
     """Snapshot user config as bytes. Extracted only inside the container."""
     is_isolated = is_standalone(data) if standalone is None else bool(standalone)
     include_host = (not is_isolated) or bool(seed_host_config)
-    # A standalone seed and credential mode "none" copy no typed-in secret.
-    strip_secrets = is_isolated or credentials.effective_policy(data)["mode"] == "none"
+    # A standalone seed and a saved mode "none" copy no typed-in secret. The
+    # saved choice decides what is copied; a missing vault only stops forwarding.
+    strip_secrets = is_isolated or credentials.policy(data)["mode"] == "none"
     source = (
         Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
         / "opencode"
@@ -5098,8 +5134,9 @@ def prepare_runtime(
             if credentials.effective_policy(data)["mode"] == "env"
             else None
         )
+        withheld = credentials.withholds_logins(data)
         auth_content = None
-        if not v2:
+        if not v2 and not withheld:
             auth_content = ambient_auth or (
                 auth.read_text() if auth.is_file() else None
             )
@@ -5117,7 +5154,7 @@ def prepare_runtime(
                 timeout=30,
             )
         mcp_auth = auth.with_name("mcp-auth.json")
-        if not v2 and mcp_auth.is_file():
+        if not v2 and not withheld and mcp_auth.is_file():
             target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/mcp-auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
             with _exec_workdir("/"):
                 mcp_auth_cmd = exec_command(
@@ -5132,17 +5169,19 @@ def prepare_runtime(
         if v2:
             # Credential values move through supported export/import commands and
             # private in-memory capture/stdin, never argv or a host plaintext file.
-            exported = run(
-                host_command(data, "auth", "export"),
-                env=private_host_env(path, data),
-                cwd=path.parent / "controller",
-                capture=True,
-                private=True,
-                timeout=120,
-            )
-            entries = json.loads(exported.stdout)
-            if not isinstance(entries, list):
-                raise BoxError("Invalid OpenCode 2.x credential export.")
+            entries = []
+            if not withheld:
+                exported = run(
+                    host_command(data, "auth", "export"),
+                    env=private_host_env(path, data),
+                    cwd=path.parent / "controller",
+                    capture=True,
+                    private=True,
+                    timeout=120,
+                )
+                entries = json.loads(exported.stdout)
+                if not isinstance(entries, list):
+                    raise BoxError("Invalid OpenCode 2.x credential export.")
             # Native saved/OAuth credentials remain independent of env forwarding.
             if ambient_auth:
                 overrides = opencode_compat.legacy_credentials(ambient_auth)
@@ -5460,6 +5499,7 @@ def run_v2_history(data, action, **settings):
             check=False,
             private=True,
             timeout=180,
+            output_limit=opencode_v2_io.history_worker_payload_limit(action),
         )
     except BoxError as error:
         if source_is_live and isinstance(error.__cause__, subprocess.TimeoutExpired):
@@ -5507,6 +5547,7 @@ def list_container_sessions(data):
         ),
         capture=True,
         timeout=60,
+        output_limit=opencode_v2_io.history_worker_payload_limit("sessions"),
     )
     return json.loads(result.stdout or "[]")
 
@@ -5957,6 +5998,7 @@ with tempfile.TemporaryFile() as output:
         ),
         capture=True,
         timeout=60,
+        output_limit=opencode_v2_io.history_worker_payload_limit("export"),
     )
     exported = json.loads(result.stdout)
     validate_session_export(exported, ident)
@@ -8850,13 +8892,22 @@ def credentials_command(args):
     print("Credential forwarding mode: " + selected["mode"])
     print("Selected environment names: " + (", ".join(selected["env"]) or "none"))
     print("Selected vault names: " + (", ".join(selected["vault"]) or "none"))
+    if credentials.withholds_logins(data):
+        print(
+            "Restored workspace: saved OpenCode logins are not copied while the mode is none."
+        )
     if selected["mode"] == "env":
         print(
             "Default env-file workflow: automatic token/key and configured pass_env forwarding remains enabled."
         )
     elif selected["mode"] == "vault":
         print(
-            "V2 global vault: all current entries are used at the next owning launch; their names and values remain encrypted here. V1 keeps legacy env forwarding."
+            "V2 global vault: all current entries are used at the next owning launch; their names and values remain encrypted here. "
+            + (
+                "This restored workspace forwards no host variables on 1.x or without a vault."
+                if credentials.strict_restore(data)
+                else "V1 keeps legacy env forwarding."
+            )
         )
     print(
         "No secret values were read. Changes apply to the next normal launch, not terminal; copied config/auth and existing container secrets are independent."

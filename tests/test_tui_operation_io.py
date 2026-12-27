@@ -62,6 +62,11 @@ for fd in fds:
  elif scenario=="prompt":
   assert secret_prompt.new_passphrase("backup",8)==VALUE
   assert interaction.review({"format":"session","session_count":1})
+ elif scenario=="keep-credentials":
+  assert interaction.review({"format":"workspace","credential_mode":"env"})
+  assert interaction.keeps_credentials
+  assert interaction.review({"format":"session","session_count":1})
+  assert not interaction.keeps_credentials
  elif scenario=="short-unlock":
   assert secret_prompt.read_secret("Backup passphrase: ",purpose="backup-unlock")=="x"
  elif scenario=="blocked-prompt":
@@ -846,6 +851,21 @@ class PrivateProcessTests(unittest.TestCase):
         )
         self.assertNotIn(VALUE, json.dumps(events))
         self.assertEqual(resource.getrlimit(resource.RLIMIT_CORE)[0], 0)
+
+    def test_review_returns_the_choice_to_keep_archived_credentials(self):
+        process = self.launch("keep-credentials")
+
+        def received(event):
+            if event["kind"] == "review":
+                process.approve(
+                    event["id"],
+                    True,
+                    keep_credentials="credential_mode" in event["metadata"],
+                )
+
+        result = process.run(received)
+        self.assertEqual(result["code"], 0)
+        self.assertTrue(result["completed"])
 
     def test_existing_short_unlock_is_not_new_password_policy(self):
         process = self.launch("short-unlock")
