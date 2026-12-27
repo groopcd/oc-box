@@ -834,7 +834,15 @@ def make_runs(box, reviewer):
     runs = {}
     for goal, options in ((READY, (*both, "--reviewer", reviewer)), (FAILED, both)):
         runs[goal] = real.start_run(box, goal, *options)
-        run = real.wait_for(box, runs[goal], real.settled)
+
+        def refusing_websites(run, ident=runs[goal]):
+            # The workspace's formatter may fetch its program for a new Python file.
+            for request in run["requests"]:
+                if request["kind"] == "network":
+                    cli(box, "answer", ident, request["id"], "deny")
+            return real.settled(run)
+
+        run = real.wait_for(box, runs[goal], refusing_websites)
         wanted = "ready" if goal == READY else "failed"
         check(
             f"{TITLES[goal]}: {wanted}",
