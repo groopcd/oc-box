@@ -5399,10 +5399,24 @@ old resources automatically.
 
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and
 `XDG_RUNTIME_DIR` are used only when they name an absolute folder outside your
-projects, including the current folder's. Otherwise `oc-box`, the installer and
-the programs they run use the default folders, and `oc-box` names the ignored
-settings on a terminal. Such entries are also left out of `XDG_CONFIG_DIRS` and
-`XDG_DATA_DIRS`.
+projects, and so are `CONTAINERS_CONF`, `CONTAINERS_CONF_OVERRIDE`,
+`CONTAINERS_REGISTRIES_CONF`, `CONTAINERS_STORAGE_CONF`,
+`CONTAINERS_STORAGE_CONF_OVERRIDE` and `REGISTRY_AUTH_FILE`. A project here is a
+registered one, one named with `--project`, or a folder holding `.oc-box-id` or
+`.git`. Otherwise `oc-box`, the installer and the programs they run use their
+defaults, and `oc-box` names the ignored settings on a terminal. Such entries are
+also left out of `XDG_CONFIG_DIRS`, `XDG_DATA_DIRS` and `LD_LIBRARY_PATH`. A
+relative or empty `HOME` is replaced by your account's home folder. `oc-box`
+refuses to run with a relative or in-project `OC_BOX_STATE_HOME`, or when the
+Podman configuration under `~/.config/containers` is inside a project.
+
+If workspaces seem to be missing, an earlier release may have kept their records
+in a folder that is no longer used: `$XDG_STATE_HOME/oc-box/workspaces` with
+`XDG_STATE_HOME` inside a project, or `workspaces` in the folder you ran `oc-box`
+from with an empty `OC_BOX_STATE_HOME`. Such a folder was writable from a
+container, so look at each `workspace.json` (project path, `podman_args`,
+devices) before you move its directory to `~/.local/state/oc-box/workspaces/`,
+or remove it and create the workspace again.
 
 `XDG_CONFIG_HOME` selects the source global OpenCode/oc-box configuration;
 default `~/.config`. `XDG_DATA_HOME` selects the normal host OpenCode data root;
