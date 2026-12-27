@@ -29,8 +29,8 @@ _PROTOCOL = "oc-box.named-owner/1"
 _ACTION = "named-attach"
 _LIMIT = 4096
 _TIMEOUT = 4
-# A loaded or slow machine can take seconds to answer; callers with a deadline of
-# their own stay bounded by it.
+# A loaded or slow machine can take seconds to answer. A deadline passed in by the
+# caller still caps it.
 _INSPECT_TIMEOUT = 15
 _INSPECT_LIMIT = 1024 * 1024
 _HEX32 = re.compile(r"[a-f0-9]{32}")
