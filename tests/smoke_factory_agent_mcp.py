@@ -484,7 +484,7 @@ def run(args, work, upstream, model):
                 "allow it with: oc-box factory tool-keys --allow unlisted",
                 "an instruction address: it can hold a key",
                 "custom lsp settings: they can hold keys",
-                "plugin quiet.js: options that can hold keys",
+                "plugin quiet.js: options left out, as they can hold keys: apiKey",
             ],
             opened["left_out"],
         )
