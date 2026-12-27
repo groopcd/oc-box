@@ -273,6 +273,25 @@ class ChannelBootstrapTests(unittest.TestCase):
             self.assertEqual(list(parent.glob("oc-box-install.*")), [])
         return result
 
+    def test_signal_to_shell_stops_bootstrap_even_when_git_succeeds(self):
+        for name, status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+            with self.subTest(signal=name):
+                self.git_log.unlink(missing_ok=True)
+                self.executable(
+                    "git",
+                    f"#!{sys.executable} -I\n"
+                    "import json, os, signal, sys\n"
+                    f"with open({str(self.git_log)!r}, 'a') as log:\n"
+                    "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "if 'clone' in sys.argv[1:]:\n"
+                    f"    os.kill(os.getppid(), signal.SIG{name})\n",
+                )
+                result = self.run_bootstrap()
+                self.assertEqual(result.returncode, status, result.stderr)
+                (clone,) = self.records(self.git_log)
+                self.assertIn("clone", clone)
+                self.assertFalse(self.installed.exists())
+
     def test_tools_planted_in_the_current_project_are_never_run(self):
         project = self.root / "project"
         planted = project / ".venv/bin"
