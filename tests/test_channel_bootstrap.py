@@ -517,6 +517,14 @@ class ChannelBootstrapTests(unittest.TestCase):
             json.loads(self.installed.read_text())["commit"], self.stable_commit
         )
 
+    def test_a_relative_home_is_refused(self):
+        for home in (".", ""):
+            with self.subTest(home=home):
+                result = self.run_bootstrap(extra={"HOME": home})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("HOME must be an absolute path", result.stderr)
+                self.assertFalse(self.installed.exists())
+
     def test_an_empty_or_relative_config_home_never_reads_the_current_folder(self):
         project = self.root / "project"
         for base in (project, project / "relative"):

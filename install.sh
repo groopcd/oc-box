@@ -65,8 +65,7 @@ safe_path() {
     home=$(CDPATH= cd -P -- "$HOME" 2>/dev/null && pwd -P) || home=$HOME
     projects=$newline
     current=$(pwd -P 2>/dev/null) || current=
-    add_project "$current"
-    folder=${current%/*}
+    folder=$current
     while [ -n "$folder" ]; do
         if [ -e "$folder/.git" ] || [ -e "$folder/.oc-box-id" ]; then
             add_project "$folder"
@@ -107,6 +106,10 @@ safe_path() {
         fi
         [ "$found" = true ] || unread=true
     done
+    # Settings are judged against marked and registered folders only, so that a
+    # broad current folder such as /tmp is not taken for a project.
+    known=$projects
+    add_project "$current"
     # With a project unknown, no folder of the user's can be trusted.
     if [ "$unread" = true ]; then
         PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin
@@ -143,6 +146,7 @@ safe_path() {
     # An unknown or unmarked project could hold these; none of them is used.
     unset TMPDIR TEMP TMP
     # A folder setting that is not absolute or is inside a project: use the default.
+    projects=$known
     for name in XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR; do
         eval "present=\${$name+yes} value=\${$name-}"
         if [ -n "$present" ] && into_project "$value"; then
@@ -155,6 +159,10 @@ safe_path() {
 }
 
 main() {
+    case ${HOME-} in
+        /*) ;;
+        *) printf '%s\n' 'HOME must be an absolute path.' >&2; exit 1 ;;
+    esac
     safe_path
     # Version managers' shims pick a program from files in the working folder,
     # which can be a project's. Nothing is run from there.

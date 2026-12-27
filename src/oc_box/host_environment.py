@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import stat
 import sys
@@ -20,7 +21,28 @@ _FOLDER_VARIABLES = (
     "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR",
 )
-_FOLDER_LISTS = ("XDG_CONFIG_DIRS", "XDG_DATA_DIRS")
+# An empty entry in the library path means the current folder.
+_FOLDER_LISTS = ("XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "LD_LIBRARY_PATH")
+# Files that name Podman's configuration and registry login.
+_FILE_VARIABLES = (
+    "CONTAINERS_CONF",
+    "CONTAINERS_CONF_OVERRIDE",
+    "CONTAINERS_REGISTRIES_CONF",
+    "CONTAINERS_STORAGE_CONF",
+    "CONTAINERS_STORAGE_CONF_OVERRIDE",
+    "REGISTRY_AUTH_FILE",
+)
+# What Podman reads below <config>/containers.
+_PODMAN_CONFIG = (
+    "containers.conf",
+    "containers.conf.d",
+    "storage.conf",
+    "registries.conf",
+    "registries.conf.d",
+    "policy.json",
+    "mounts.conf",
+    "auth.json",
+)
 _PYTHON_VARIABLES = (
     "PYTHONPATH",
     "PYTHONHOME",
@@ -204,18 +226,23 @@ def _registered_projects():
             yield project
 
 
-def project_roots(arguments=()):
-    """Real paths of the current, selected and registered project folders."""
+def project_roots(arguments=(), *, bare=True):
+    """Real paths of the current, selected and registered project folders.
+
+    Without ``bare`` the current folder counts only when it is marked, so that
+    working in a broad folder such as /tmp does not turn it into a project.
+    """
     candidates = [*_argument_projects(arguments), *_registered_projects()]
     try:
         current = os.getcwd()
     except OSError:
         pass
     else:
-        candidates.append(current)
+        if bare:
+            candidates.append(current)
         candidates.extend(
             str(folder)
-            for folder in Path(current).parents
+            for folder in (Path(current), *Path(current).parents)
             if any(os.path.lexists(folder / name) for name in (_MARKER, ".git"))
         )
     home = _home()
@@ -337,17 +364,60 @@ def _usable_folder(folder, roots):
     return os.path.isabs(folder) and not inside_project(folder, roots)
 
 
+def _fix_home():
+    """A relative or empty HOME would move with the working folder."""
+    home = os.environ.get("HOME")
+    if home is None or os.path.isabs(home):
+        return []
+    try:
+        os.environ["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        raise SystemExit("oc-box: HOME must be an absolute path.") from None
+    return ["HOME"]
+
+
+def _check_state_home(arguments):
+    """Refuse a registry location of oc-box's own that cannot be relied on."""
+    state = os.environ.get("OC_BOX_STATE_HOME")
+    if state is None:
+        return
+    # Empty means unset; taken literally it would name the current folder.
+    if state == "":
+        del os.environ["OC_BOX_STATE_HOME"]
+        return
+    folder = os.path.expanduser(state)
+    if not os.path.isabs(folder) or inside_project(
+        folder, project_roots(arguments, bare=False)
+    ):
+        # Falling back would silently use another set of workspaces.
+        raise SystemExit(
+            "oc-box: OC_BOX_STATE_HOME must be an absolute folder outside your "
+            "projects."
+        )
+
+
+def _config_in_project(config, roots):
+    base = os.path.join(config, "containers")
+    paths = [base, *(os.path.join(base, name) for name in _PODMAN_CONFIG)]
+    for name in ("containers.conf.d", "registries.conf.d"):
+        with contextlib.suppress(OSError):
+            folder = os.path.join(base, name)
+            paths.extend(os.path.join(folder, item) for item in os.listdir(folder))
+    return any(os.path.lexists(path) and inside_project(path, roots) for path in paths)
+
+
 def _drop_folder_settings(roots):
     """Leave programs their default folders in place of unusable settings."""
     dropped = []
-    # Empty means unset; taken literally it would name the current folder.
-    if os.environ.get("OC_BOX_STATE_HOME") == "":
-        del os.environ["OC_BOX_STATE_HOME"]
-    for name in _FOLDER_VARIABLES:
-        folder = os.environ.get(name)
-        if folder is not None and not _usable_folder(folder, roots):
+    for name in (*_FOLDER_VARIABLES, *_FILE_VARIABLES):
+        value = os.environ.get(name)
+        if value is not None and not _usable_folder(value, roots):
             del os.environ[name]
             dropped.append(name)
+    config = os.environ.get("XDG_CONFIG_HOME")
+    if config is not None and _config_in_project(config, roots):
+        del os.environ["XDG_CONFIG_HOME"]
+        dropped.append("XDG_CONFIG_HOME")
     for name in _FOLDER_LISTS:
         value = os.environ.get(name)
         if value is None:
@@ -369,16 +439,27 @@ def _drop_folder_settings(roots):
 def sanitize(arguments=()):
     """Clean this process and its children.
 
-    Return the PATH folders dropped and the folder settings ignored.
+    Return the PATH folders dropped and the settings ignored.
     """
     for name in _PYTHON_VARIABLES:
         os.environ.pop(name, None)
+    settings = _fix_home()
+    _check_state_home(arguments)
     roots = project_roots(arguments)
-    settings = _drop_folder_settings(roots)
+    known = project_roots(arguments, bare=False)
+    settings += _drop_folder_settings(known)
     if "XDG_STATE_HOME" in settings:
         # The registry at the default location can name further projects.
         roots |= project_roots(arguments)
-        settings += _drop_folder_settings(roots)
+        known |= project_roots(arguments, bare=False)
+        settings += _drop_folder_settings(known)
+    if "XDG_CONFIG_HOME" not in os.environ and _config_in_project(
+        os.path.join(os.path.expanduser("~"), ".config"), known
+    ):
+        raise SystemExit(
+            "oc-box: the Podman configuration in ~/.config/containers is inside a "
+            "project folder; move it outside your projects."
+        )
     for name in _TEMPORARY_VARIABLES:
         folder = os.environ.get(name)
         # A relative one can move into a project with the working folder.
@@ -424,7 +505,9 @@ def sanitized(arguments):
     """Apply sanitize() for the duration of one command."""
     names = (
         "PATH",
+        "HOME",
         "OC_BOX_STATE_HOME",
+        *_FILE_VARIABLES,
         *_FOLDER_VARIABLES,
         *_FOLDER_LISTS,
         *_TEMPORARY_VARIABLES,
@@ -438,7 +521,7 @@ def sanitized(arguments):
                 _announce(dropped)
             if settings:
                 print(
-                    "oc-box: using default folders; not absolute or inside a project: "
+                    "oc-box: using defaults; not absolute or inside a project: "
                     + ", ".join(settings),
                     file=sys.stderr,
                 )
