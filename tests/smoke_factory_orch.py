@@ -1277,13 +1277,20 @@ def drive_package(box, config, project, *, open_network):
         (project / "requirements.txt").write_text("# nothing yet\n")
         git(project, "add", "-A")
         git(project, "commit", "-qm", "requirements")
-    else:  # a server the committed project configuration defines
-        (project / "opencode.json").write_text(mcp_config("projecttool"))
+    else:  # two servers the committed project configuration defines
+        servers = {}
+        for name in ("projecttool", "strangertool"):
+            servers |= json.loads(mcp_config(name))["mcp"]["servers"]
+        (project / "opencode.json").write_text(
+            json.dumps({"mcp": {"servers": servers}})
+        )
         git(project, "add", "-A")
-        git(project, "commit", "-qm", "project server")
+        git(project, "commit", "-qm", "project servers")
     label = "open network" if open_network else "asked websites"
-    status, output = cli(box, "tool-keys", "--allow", "workspacetool")
-    check(f"{label}: the workspace's local server is listed", status == 0, output)
+    allowed = ["workspacetool", *(["projecttool"] if open_network else [])]
+    options = [word for name in allowed for word in ("--allow", name)]
+    status, output = cli(box, "tool-keys", *options)
+    check(f"{label}: the local servers agents need are listed", status == 0, output)
     goal = "SCENARIO-PACKAGE-OPEN" if open_network else "SCENARIO-PACKAGE"
     Model.seen.clear()
     before = snapshot_of(project)
@@ -1385,7 +1392,24 @@ def drive_package(box, config, project, *, open_network):
         and not offered["planner"] & {*tools, "execute", "shell", "write", "edit"},
         sorted(offered["planner"]),
     )
+    runs_python = "runs python3 with no environment variables"
+    check(
+        f"{label}: the plan lists the workspace's local server",
+        f"workspacetool: {runs_python}" in printed,
+        printed,
+    )
     if open_network:
+        check(
+            f"{label}: a project server that is not listed gives agents nothing",
+            "strangertool_ping" not in set().union(*offered.values()),
+            offered,
+        )
+        check(
+            f"{label}: the plan lists the project's server and why one is left out",
+            f"projecttool: {runs_python}{protocol.PROJECT_LOCAL_TEXT}" in printed
+            and "MCP server strangertool: the project's config defines it" in printed,
+            printed,
+        )
         check(
             f"{label}: the builder installed it in its own copy too",
             any("OWN-COPY-OK" in result for r in mine for result in r["results"]),
