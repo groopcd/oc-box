@@ -622,7 +622,7 @@ class HostOpenerTests(unittest.TestCase):
             ("png", bytearray(self.canonical)),
             ("png", self.canonical + b"trailing payload"),
             ("png", example_png(metadata=True)),
-            ("txt", b"#!/usr/bin/env example\n"),
+            ("txt", b"%!PS-Adobe-3.0\n"),
             ("md", b"[Desktop Entry]\nExec=synthetic"),
             ("html", b"\xff"),
             ("pdf", b"%PDF-1.5"),
