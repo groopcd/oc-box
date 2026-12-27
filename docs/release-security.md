@@ -50,7 +50,9 @@ REST API hides draft releases from `contents: read` tokens, only the stdlib-only
 OIDC (`id-token: write`); `candidate` passes a minimal, body-stripped
 `draft-release-metadata` artifact to `build`, while `github_release` re-fetches
 the live draft, re-verifies PyPI absence and channel-head/pagination eligibility
-before attaching assets or flipping `draft=false`, and polls the public updater
+before attaching assets or flipping `draft=false`. It refuses draft attachments
+outside the checked bundle, confirms the complete live inventory and every
+attachment's digest just before publication, and polls the public updater
 catalogue (up to five attempts) after publication. `publish` receives `contents: read` and `id-token: write` (no `contents: write`). The upload job rechecks bundle entry
 types, candidate identity, release tag, and checksums and receives only the
 validated distributions. Both `github_release` and `publish`
@@ -58,7 +60,8 @@ anonymously recheck the live public tag immediately before mutating GitHub or
 uploading to PyPI, including annotated tag peeling. GitHub Immutable Releases
 lock the tag and assets once published; pre-publication tag checks narrow but
 cannot eliminate races with an administrator moving a mutable tag before
-publication.
+publication. GitHub also does not make publication conditional on the asset
+inventory observed before the request.
 
 **Release policy:** CodeQL high and critical findings (security score at least
 7.0), findings without a trusted score, and any unresolved Python advisory block

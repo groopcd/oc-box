@@ -23,7 +23,7 @@ if __package__:
         file_preview_host,
         file_preview_io,
         file_preview_png,
-        host_file_open_policy,
+        workspace_identity,
         workspace_preferences,
     )
 else:
@@ -31,7 +31,7 @@ else:
     import file_preview_host
     import file_preview_io
     import file_preview_png
-    import host_file_open_policy
+    import workspace_identity
     import workspace_preferences
 
 
@@ -341,10 +341,28 @@ def _openat2_confined(root_fd, rel_bytes):
     return fd, None, None
 
 
-def _read_confined_file(host_root, rel_path, max_bytes):
+def _read_confined_file(data, host_root, rel_path, max_bytes):
     """Read a regular file strictly beneath host_root without following symlinks."""
-    root_fd = os.open(host_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    refusal = (None, "refused", "Workspace folder identity could not be verified.")
     try:
+        anchor = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            # No component of the recorded folder may be a symlink.
+            root_fd = file_preview_io._openat2(
+                anchor,
+                os.fsencode(host_root.lstrip("/")),
+                os.O_RDONLY | os.O_DIRECTORY,
+                cross=True,
+            )
+        finally:
+            os.close(anchor)
+    except (OSError, file_preview_io.Refused):
+        return refusal
+    try:
+        if not workspace_identity.matches(
+            data, *workspace_identity.snapshot_fd(root_fd)
+        ):
+            return refusal
         rel_bytes = rel_path.encode("utf-8")
         fd, open_reason, open_msg = _openat2_confined(root_fd, rel_bytes)
         if open_reason is not None or fd is None:
@@ -512,7 +530,10 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
             "message": "This file format is not supported for preview.",
         }
 
-    raw, err_reason, err_msg = _read_confined_file(host_root, rel_path, max_bytes)
+    data = getattr(owner, "data", None)
+    raw, err_reason, err_msg = _read_confined_file(
+        data if isinstance(data, dict) else {}, host_root, rel_path, max_bytes
+    )
     if err_reason is not None or raw is None:
         return {
             "ok": False,

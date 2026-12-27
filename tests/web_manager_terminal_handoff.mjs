@@ -415,6 +415,42 @@ test("a removed source mount or changed manager proof during retirement cannot r
   }
 });
 
+test("typing faster than acknowledgments is sent once, in order, one command at a time", async () => {
+  const f = fixture();
+  f.open();
+  const type = byte => f.flow.input(f.dockLease, f.gesture(f.dock, "input"), Uint8Array.of(byte));
+  const sent = () => f.calls.map(call => [...call.args[0]]);
+  const settle = async index => { f.calls[index].resolve(true); await new Promise(setImmediate); };
+  const first = type(97);
+  assert.equal(type(98), true);
+  assert.equal(type(27), true);
+  assert.equal(type(99), true);
+  assert.equal(f.flow.input(f.dockLease, f.gesture(f.dock, "input", { focus: false }), Uint8Array.of(100)), false);
+  assert.deepEqual(sent(), [[97]]);
+  await settle(0);
+  assert.deepEqual(sent(), [[97], [98, 27]]); // A lone Escape never prefixes later text.
+  assert.equal(f.flow.view().operation, "input");
+  await settle(1);
+  await settle(2);
+  assert.equal(await first, true);
+  assert.deepEqual(sent(), [[97], [98, 27], [99]]);
+  assert.equal(f.flow.view().operation, null);
+});
+
+test("held typing is dropped when its surface or view is retired", async () => {
+  for (const loss of ["return", "destroy", "refused ack"]) {
+    const f = fixture();
+    const { proof, lease } = f.popout();
+    const first = f.flow.input(lease, f.gesture(proof, "input"), Uint8Array.of(65));
+    assert.equal(f.flow.input(lease, f.gesture(proof, "input"), Uint8Array.of(66)), true);
+    if (loss === "return") assert.ok(f.flow.returnToDock(lease, f.gesture(proof, "return")));
+    if (loss === "destroy") f.flow.destroy();
+    f.calls[0].resolve(loss !== "refused ack");
+    assert.equal(await first, loss === "return");
+    assert.deepEqual(f.calls.map(call => call.args), [[Uint8Array.of(65)]]);
+  }
+});
+
 test("retiring a child never retries or guesses the outcome of an in-flight input", async () => {
   for (const accepted of [true, false]) {
     const f = fixture();

@@ -71,7 +71,10 @@ function inputEvent(event) {
  * send/resize/reportViewport use that worker's contracts.
  * resize gets the current host revision and settles with its next exact
  * acknowledged revision before that revision's projected frame. There is
- * no replay. Transport bounds decoded snapshot bytes before reportViewport.
+ * one command in flight. Keystrokes verified while input awaits its ack are
+ * held, within one frame, on that operation and lease only, then sent once
+ * in order; retiring the surface or view drops them. There is no replay.
+ * Transport bounds decoded snapshot bytes before reportViewport.
  * Leaving or fencing hides/disposes this view, not evidence of worker
  * retirement. The supervisor still owns disconnect/revocation and cleanup.
  */
@@ -137,6 +140,7 @@ export function createManagerTerminalHandoff(binding, dock, {
     if (stopped || moving || painting) return false;
     moving = true;
     active = preparation = fitIntent = null;
+    operation?.held?.splice(0);
     mount.hidden = true;
     try {
       if (retiring !== null) {
@@ -238,20 +242,44 @@ export function createManagerTerminalHandoff(binding, dock, {
     return switchTo(dock) ? active.lease : null;
   }
 
+  // A lone Escape ends its frame, or later text would read as an Alt chord.
+  function takeHeld(held) {
+    if (held.length === 0) return null;
+    let count = 0, length = 0;
+    while (count < held.length) {
+      const chunk = held[count++];
+      length += chunk.length;
+      if (chunk.length === 1 && chunk[0] === 0x1b) break;
+    }
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of held.splice(0, count)) {
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return bytes;
+  }
+
   async function sendUpdate(pending, args) {
     const options = { signal: pending.controller.signal };
     if (pending.kind === "resize") options.revision = revision;
     try {
-      const accepted = await (pending.kind === "resize" ? resize : send)(...args, Object.freeze(options));
-      if (operation !== pending || !current() || operation !== pending) return false;
-      if (pending.kind === "resize") {
-        if (accepted !== pending.revision) return fence();
-        pending.acknowledged = true;
-      } else {
+      for (;;) {
+        const accepted = await (pending.kind === "resize" ? resize : send)(...args, Object.freeze(options));
+        if (operation !== pending || !current() || operation !== pending) return false;
+        if (pending.kind === "resize") {
+          if (accepted !== pending.revision) return fence();
+          pending.acknowledged = true;
+          return true;
+        }
         if (accepted !== true) return fence();
-        operation = null;
+        const next = takeHeld(pending.held);
+        if (next === null) {
+          operation = null;
+          return true;
+        }
+        args = [next];
       }
-      return true;
     } catch {
       return operation === pending && fence();
     }
@@ -260,7 +288,7 @@ export function createManagerTerminalHandoff(binding, dock, {
   function input(lease, event, bytes, refused) {
     if (!owns(lease) || preparation !== null || !displayed || !inputEvent(event) ||
         !gesture(lease, "input", event) || preparation !== null || !displayed) return false;
-    if (operation !== null) {
+    if (operation !== null && (operation.kind !== "input" || operation.lease !== lease)) {
       refused?.("busy");
       return false;
     }
@@ -274,7 +302,15 @@ export function createManagerTerminalHandoff(binding, dock, {
       refused?.("detach-disabled");
       return false;
     }
-    operation = { kind: "input", controller: new AbortController() };
+    if (operation !== null) {
+      if (operation.held.reduce((total, chunk) => total + chunk.length, length) > maxInput) {
+        refused?.("busy");
+        return false;
+      }
+      operation.held.push(new Uint8Array(bytes));
+      return true; // The in-flight operation's promise covers it.
+    }
+    operation = { kind: "input", lease, held: [], controller: new AbortController() };
     return sendUpdate(operation, [new Uint8Array(bytes)]);
   }
 
