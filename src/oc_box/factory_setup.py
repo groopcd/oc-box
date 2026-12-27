@@ -14,7 +14,7 @@ import os
 import re
 import shlex
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
 if __package__:
@@ -77,6 +77,8 @@ _UNUSABLE = frozenset({"failed", "needs_auth", "needs_client_registration", "dis
 # for one agent.
 _BOX = "@OC_BOX_AGENT@"
 _TOKEN = "@OC_BOX_RELAY@"
+# Skill entries that name the same thing whatever folder OpenCode starts in.
+_ANCHORED = (_BOX, "/", "~/", "http://", "https://")
 
 
 @dataclass
@@ -91,6 +93,34 @@ class Setup:
     # ``factory_relay.McpServer`` of each server reached through the relay, by the
     # number in its address. They hold keys and never enter a box.
     relayed: list = field(default_factory=list, repr=False)
+
+    def apart_from_checkout(self, instructions=b""):
+        """This setup for a checkout that holds other agents' work, which reads no
+        configuration there: nothing may start in it or be read from it either.
+        A local server starts there, formatters and language servers take its
+        programs and settings, and a relative skill folder is one of its own.
+        ``instructions``, the user's committed ones, join the agent's."""
+        servers = self.config.get("mcp", {}).get("servers", {})
+        remote = {n: s for n, s in servers.items() if s.get("type") == "remote"}
+        local = [name for name in servers if name not in remote]
+        config = {**self.config, "formatter": False, "lsp": False}
+        if servers:
+            config["mcp"] = {"servers": remote}
+        if "skills" in config:
+            skills = [s for s in config["skills"] if s.startswith(_ANCHORED)]
+            config["skills"] = skills
+        files, path = self.files, "config/opencode/AGENTS.md"
+        if instructions:
+            text = b"\n\n".join(filter(None, (files.get(path), instructions)))
+            files = {**files, path: text}
+        why = "local servers do not run on other agents' work"
+        return replace(
+            self,
+            config=config,
+            files=files,
+            servers=[name for name in self.servers if name not in local],
+            left_out=[*self.left_out, *(f"MCP server {n}: {why}" for n in local)],
+        )
 
     def for_agent(self, box, token="", *, asks=False):
         """``config`` with its paths in one agent's box and its relay token.

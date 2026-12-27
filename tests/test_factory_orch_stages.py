@@ -45,6 +45,8 @@ def git(repository, *args):
 class PlainAgent:
     """The ``Agent`` surface the stages use, without namespaces."""
 
+    project_config = False  # as the engine opens an agent with a ``source``
+
     def __init__(self, engine, name):
         self.project = engine.project
         self.directory = Path(engine.run_dir, name)
@@ -338,6 +340,54 @@ class VerifyTests(SeamFixture):
         self.assertNotIn("<<<<<<<", ctx.diff)
         self.assertEqual(stages.run_apply(ctx).state, "applied")
         self.assertEqual((self.project / "app.py").read_text(), merged)
+
+    def test_a_resolver_reads_no_instructions_the_agents_changed(self):
+        (self.project / "sub").mkdir()
+        (self.project / "sub/AGENTS.md").write_text("base\n")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "rules")
+        self.base = git(self.project, "rev-parse", "HEAD")
+        merged = LINES.replace("line 2\n", "both\n")
+        seen = {}
+
+        def resolver(agent, prompt):
+            # A copy that would take configuration from it is never given it.
+            other = self.box.new_agent("reads")
+            other.create(self.base)
+            other.project_config = True
+            with self.assertRaises(engine_stages.StageError):
+                engine_stages.load_bundle(self.box, other, "combined")
+            self.assertEqual(Path(other.clone, "app.py").read_text(), LINES)
+            for name in ("sub/AGENTS.md", "new/AGENTS.md", "docs/AGENTS.md"):
+                path = Path(agent.clone, name)
+                seen[name] = path.read_text() if path.is_file() else None
+            self.write(agent, {"app.py": merged, "docs/AGENTS.md": "settled\n"})
+
+        ctx = self.context(
+            {
+                "app.py": LINES.replace("line 2\n", "mine\n"),
+                "sub/AGENTS.md": "planted\n",
+                "new/AGENTS.md": "planted\n",
+                "docs/AGENTS.md": "mine\n",
+            },
+            {
+                "app.py": LINES.replace("line 2\n", "theirs\n"),
+                "docs/AGENTS.md": "theirs\n",
+            },
+            agents={"resolver": resolver},
+        )
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        self.assertEqual(
+            (seen["sub/AGENTS.md"], seen["new/AGENTS.md"]), ("base\n", None)
+        )
+        self.assertIn("<<<<<<< ", seen["docs/AGENTS.md"])  # its own to resolve
+        self.assertEqual(stages.run_apply(ctx).state, "applied")
+        for name, text in (
+            ("sub/AGENTS.md", "planted\n"),
+            ("new/AGENTS.md", "planted\n"),
+            ("docs/AGENTS.md", "settled\n"),
+        ):
+            self.assertEqual((self.project / name).read_text(), text, name)
 
     def test_an_unfinished_or_widened_resolution_fails(self):
         def marker_lines_left(text):
@@ -1310,6 +1360,7 @@ class SandboxAgent(factory_agent.Agent):
             route,
             home=engine.home,
             opencode="/usr/bin/git",
+            project_config=False,
         )
 
 

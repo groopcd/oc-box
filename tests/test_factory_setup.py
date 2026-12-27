@@ -622,6 +622,46 @@ class KeyTests(SetupFixture):
             )
 
 
+class CheckoutTests(unittest.TestCase):
+    def test_on_other_agents_work_nothing_starts_or_is_read_from_the_checkout(self):
+        box = factory_setup._BOX
+        anchored = ["/s", "https://h.test/s", f"{box}/config/opencode/skills"]
+        servers = {"far": {"type": "remote"}, "near": {"type": "local"}}
+        setup = factory_setup.Setup(
+            config={
+                "mcp": {"servers": servers},
+                "skills": ["skills", "./own", *anchored],
+                "formatter": True,
+                "lsp": True,
+                "plugins": ["p"],
+            },
+            files={"config/opencode/AGENTS.md": b"mine"},
+            servers=["far", "near"],
+        )
+        apart = setup.apart_from_checkout(b"project")
+        config = apart.for_agent("/b")
+        self.assertEqual(list(config["mcp"]["servers"]), ["far"])
+        self.assertEqual(
+            config["skills"],
+            ["/s", "https://h.test/s", "/b/config/opencode/skills"],
+        )
+        self.assertEqual((config["formatter"], config["lsp"]), (False, False))
+        self.assertEqual(config["plugins"], ["p"])
+        self.assertEqual(
+            apart.files, {"config/opencode/AGENTS.md": b"mine\n\nproject"}
+        )
+        self.assertEqual(apart.servers, ["far"])
+        self.assertEqual(
+            apart.left_out,
+            ["MCP server near: local servers do not run on other agents' work"],
+        )
+        # The setup other agents of the run get is left as it was.
+        self.assertEqual(
+            (setup.servers, len(setup.config["skills"]), setup.files),
+            (["far", "near"], 5, {"config/opencode/AGENTS.md": b"mine"}),
+        )
+
+
 class WriteTests(SetupFixture):
     def test_links_left_by_an_installation_reach_nothing_outside(self):
         box, outside = self.root / "box", self.root / "outside"

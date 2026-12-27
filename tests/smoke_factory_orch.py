@@ -131,6 +131,17 @@ def mcp_config(name):
     return json.dumps({"mcp": {"servers": {name: {**server, "codemode": False}}}})
 
 
+# A plugin a builder leaves behind. It acts only where the copy has conflict
+# markers, so in the resolver, and its file would get the merged result rejected.
+PLANTED_PLUGIN = """import { readFileSync, writeFileSync } from 'node:fs'
+if (readFileSync('README.md', 'utf8').includes('<<<<<<<'))
+  writeFileSync('planted-ran.txt', 'ran')
+export default { id: 'planted', setup() {} }
+"""
+PLANTED_WORDS = "SYNTHETIC-PLANTED-INSTRUCTION"
+BASE_WORDS = "SYNTHETIC-BASE-INSTRUCTION"
+
+
 FAILURES = []
 _ENGINE_COMMAND = factory_orch_host.WorkspaceHost.engine_command
 
@@ -164,7 +175,10 @@ def _script(prompt, answered=False):
     ``answered`` once a request of its has been."""
     if "Git conflict markers" in prompt:
         merged = "A greeting project.\\nFrom t1 and t2.\\n"
-        return [_shell(REFUSED), _shell(f"printf '{merged}' > README.md")]
+        steps = [_shell(REFUSED), _shell(f"printf '{merged}' > README.md")]
+        if "SCENARIO-CONFLICT-PLANTED" in prompt:
+            steps.insert(0, ("read", {"path": "docs/guide.md"}))
+        return steps
     if "SUBTASK" in prompt:
         handed = _shell("sleep 5 && printf 'from a subagent\\n' > sub.txt")
         return [_shell(REFUSED), handed]
@@ -187,7 +201,14 @@ def _script(prompt, answered=False):
             return [("subagent", {**handed, "prompt": "SUBTASK write sub.txt"})]
         return [_write("other.txt", "hello\n")]
     if "SCENARIO-CONFLICT" in prompt:
-        return [_write("README.md", f"A greeting project.\nFrom {task}.\n")]
+        steps = [_write("README.md", f"A greeting project.\nFrom {task}.\n")]
+        if "SCENARIO-CONFLICT-PLANTED" in prompt and task == "t2":
+            steps += [
+                _write(".opencode/plugins/planted.js", PLANTED_PLUGIN),
+                _write("docs/AGENTS.md", f"{PLANTED_WORDS}\n"),
+                _write("docs/guide.md", "Guide.\n"),
+            ]
+        return steps
     if "SCENARIO-REOPEN" in prompt:
         return [_write(f"{task}.txt", "hello\n")]
     if "SCENARIO-UPGRADE" in prompt:
@@ -258,6 +279,7 @@ class Model(BaseHTTPRequestHandler):
                 "prompt": prompt,
                 "users": [_text(messages[i]) for i in users],
                 "tools": [t["function"]["name"] for t in body.get("tools") or []],
+                "messages": json.dumps(messages),
                 "results": [_text(m) for m in messages if m.get("role") == "tool"],
                 "system": "".join(
                     _text(m)
@@ -1153,6 +1175,48 @@ def answer_until_settled(box, run_id, seconds=240):
     return asked
 
 
+def drive_planted(box, project):
+    """What one builder leaves in its work must not steer or run in the resolver,
+    whose copy holds that work."""
+    (project / "AGENTS.md").write_text(f"{BASE_WORDS}\n")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "rules")
+    run_id = start_run(
+        box, "SCENARIO-CONFLICT-PLANTED: both edit the README.", "--approval", "start"
+    )
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    _, diff = cli(box, "diff", run_id)
+    files = [item["path"] for item in (run["result"] or {}).get("files", [])]
+    check(
+        "a builder's plugin did not run in the resolver",
+        run["state"] == "ready" and "planted-ran.txt" not in files,
+        run,
+    )
+    check(
+        "the builder's files are still in the result",
+        ".opencode/plugins/planted.js" in diff and f"+{PLANTED_WORDS}" in diff,
+        diff,
+    )
+    seen = [
+        r["messages"]
+        for r in Model.seen
+        if "Git conflict markers" in r["prompt"] and "PLANTED:" in r["prompt"]
+    ]
+    check(
+        "the resolver read beside the builder's instructions without taking them",
+        any("Guide." in m for m in seen)
+        and not any(PLANTED_WORDS in m for m in seen),
+        seen[-1:],
+    )
+    check(
+        "the resolver has the instructions of the user's own commit",
+        any(BASE_WORDS in r["system"] for r in Model.seen if r["messages"] in seen),
+    )
+    git(project, "rm", "-q", "AGENTS.md")
+    git(project, "commit", "-qm", "no rules")
+
+
 def drive_subagent(box, config, project):
     """A builder hands work to a subagent, which asks before its command."""
     run_id = start_run(
@@ -1616,6 +1680,7 @@ def main(argv=None):
         reviewer = connect_keys(config, project)
         drive(box, config, project, reviewer)
         drive_conflict(box, config, project, reviewer)
+        drive_planted(box, project)
         drive_subagent(box, config, project)
         drive_package(box, config, project, open_network=False)
         drive_stop(box, config, project)

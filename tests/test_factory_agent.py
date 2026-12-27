@@ -367,9 +367,13 @@ class ServerSetupTests(AgentFixture):
 
     def test_a_reviewers_server_takes_nothing_an_earlier_command_left(self):
         self.checkout()
-        for name, project_config in (("builder", True), ("reviewer", False)):
+        for name, options in (
+            ("builder", {}),
+            ("reviewer", {"project_config": False}),
+            ("resolver", {"project_config": False, "keep_setup": True}),
+        ):
             with self.subTest(name):
-                agent = self.agent(name, project_config=project_config)
+                agent = self.agent(name, **options)
                 agent.create()
                 step = agent.run_step(["/bin/sh", "-c", self.PLANT])
                 self.assertEqual(step.returncode, 0)
@@ -382,7 +386,12 @@ class ServerSetupTests(AgentFixture):
                     if path.is_file()
                 )
                 self.assertEqual((Path(agent.clone) / "kept").read_text(), "kept\n")
-                if project_config:  # a builder keeps what was prepared for it
+                loads = options.get("project_config", True)
+                self.assertEqual(
+                    spec["env"].get("OPENCODE_DISABLE_PROJECT_CONFIG"),
+                    None if loads else "1",
+                )
+                if name != "reviewer":  # these keep what was prepared for them
                     self.assertEqual(
                         left,
                         ["config/opencode/AGENTS.md", "home/.bashrc", "venv/bin/git"],

@@ -1451,7 +1451,7 @@ _LOAD_SCRIPT = (
     + r"""
 import shutil
 
-mode, base = args
+mode, base, listed = args[0], args[1], json.loads(args[2])
 data, diff = frames()
 head = fetch(data, "refs/factory/combined")
 # The copy as the user's checkout is: undo what preparing changed in it.
@@ -1527,6 +1527,34 @@ else:
             handle.write(blob(oid))
             if new_mode == "100755":
                 os.fchmod(handle.fileno(), 0o755)
+
+
+def entries(commit):
+    found = {}
+    for record in git("ls-tree", "-r", "-z", "--full-tree", commit).split(b"\0")[:-1]:
+        info, path = record.split(b"\t", 1)
+        fields = info.decode("ascii").split()
+        found[name(path)] = fields[0], fields[2]
+    return found
+
+
+# For an agent: its OpenCode reads an AGENTS.md beside what it reads, so those the
+# builders changed stand as at base in the working tree. The index, and so the
+# result, keeps theirs; one that collided is the agent's to resolve.
+if mode == "head" and listed is not None:
+    before = entries(base)
+    for path, (new_mode, oid) in entries(head).items():
+        if os.path.basename(path) != "AGENTS.md" or path in listed:
+            continue
+        was = before.get(path)
+        if was == (new_mode, oid) and new_mode != "120000":
+            continue
+        target = os.path.join(clone, path)
+        clear(target)
+        if was and was[0] != "120000":
+            with open(target, "xb") as handle:
+                handle.write(blob(was[1]))
+        git("update-index", "--skip-worktree", "--", path)
 done({"head": head})
 """
 )
@@ -2087,7 +2115,8 @@ def _diff_page(engine, args):
     return {"text": text[start:end], "next": end if end < len(text) else None}
 
 
-def _checkout(engine, agent, mode):
+def _checkout(engine, agent, mode, listed=None):
+    """``listed`` names the collided files for an agent that works in the copy."""
     state, shown = _state(engine), b""
     if mode == "review":
         if not state.get("described"):
@@ -2097,7 +2126,7 @@ def _checkout(engine, agent, mode):
         engine,
         agent,
         _LOAD_SCRIPT,
-        [mode, state["base"]],
+        [mode, state["base"], json.dumps(listed)],
         [_load(engine, _COMBINED), shown],
     )
 
@@ -2106,7 +2135,9 @@ def load_bundle(engine, agent, name):
     """Give a freshly created agent copy the combined result.
 
     Only a resolver, while a collision is unresolved, gets it checked out, with
-    its conflict markers. Everyone else is a reviewer: the working tree stays at
+    its conflict markers, and only if its OpenCode reads no configuration from
+    the checkout: the builders' files would configure and run in it. Everyone
+    else is a reviewer: the working tree stays at
     base and ``_factory_review/`` holds ``changes.diff``, ``index.txt`` and the
     new version of each changed file under a neutral name.
     """
@@ -2116,7 +2147,11 @@ def load_bundle(engine, agent, name):
     unresolved = state.get("conflicts") and not (
         state.get("resolved") or state.get("described")
     )
-    _checkout(engine, agent, "head" if unresolved else "review")
+    if unresolved and agent.project_config:
+        raise StageError("engine")
+    _checkout(
+        engine, agent, "head" if unresolved else "review", state.get("conflicts") or []
+    )
 
 
 _CHECK_COPIES = {}

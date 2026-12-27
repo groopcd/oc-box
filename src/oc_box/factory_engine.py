@@ -73,6 +73,7 @@ _PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
 _WRITERS = ("stage-apply", "stage-recover")  # they change the user's checkout
 _CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
 _LINKS, _LINK_CHARS = 200, 1000  # of one commit, what the coordinator is told
+_INSTRUCTIONS = 256 * 1024  # of the project's own, for an agent that reads none
 # An engine program folder, how a process shows which one it runs (a path in it,
 # or the digest in the loader's own code), and what such a folder holds.
 _PROGRAM = re.compile(r"engine-([0-9a-f]{32})")
@@ -1071,6 +1072,17 @@ class Engine:
         files = [n for n in names if _CHECKOUT_FILES.fullmatch(n)][:2000]
         return {"files": files, "links": self._links(args["base"])}
 
+    def _committed_instructions(self, commit):
+        """The project's AGENTS.md as committed, or nothing."""
+
+        def read(*arguments):
+            return factory_agent._original_git(self.project, *arguments)
+
+        if not read("ls-tree", commit, "--", "AGENTS.md").startswith("100"):
+            return b""  # no file of its own: a link could name anything
+        text = read("cat-file", "blob", f"{commit}:AGENTS.md")
+        return text.encode("utf-8", "surrogateescape")[:_INSTRUCTIONS]
+
     def _links(self, commit):
         def read(*arguments):
             return factory_agent._original_git(self.project, *arguments)
@@ -1123,9 +1135,15 @@ class Engine:
         directory = os.path.join(os.path.realpath(self.root), self.run_id, ident)
         config, env, forward = {}, {}, {}
         setup = None
+        # A copy loaded with agents' work: whatever the coordinator asks, nothing
+        # in it configures or starts with the agent.
+        written = bool(args.get("source"))
         if args.get("setup"):
             mcp = args.get("mcp") is not False
             setup = self._workspace_setup(frozenset(keyed), mcp)
+            if written:
+                own = self._committed_instructions(args["base"])
+                setup = setup.apart_from_checkout(own)
         relayed = setup.relayed if setup else []
         token = secrets.token_urlsafe(32)  # opens the MCP relay, not a server
         if setup:
@@ -1174,7 +1192,9 @@ class Engine:
             config_extra=config,
             env_extra=env,
             forward_extra=forward,
-            project_config=args.get("project_config", True),
+            project_config=args.get("project_config", True) and not written,
+            # Only a reviewer, who is asked to have none, starts without a setup.
+            keep_setup=args.get("project_config", True),
             variant=variant,
             variant_entry=variant_entry,
             read=setup.folders if setup else (),

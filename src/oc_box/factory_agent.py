@@ -574,7 +574,9 @@ class Agent:
     nobody reviewed out of such a checkout. ``start`` then also empties the home,
     configuration, data, cache, temporary and virtual environment folders, so
     nothing ``prepare`` or ``run_step`` left there is loaded or run; what they
-    changed in the checkout itself stays.
+    changed in the checkout itself stays. With ``keep_setup`` those folders stay:
+    for an agent that works on other agents' content, after ``prepare`` discarded
+    what installing left.
 
     ``stop`` and ``cancel`` may be called from another thread.
     """
@@ -598,6 +600,7 @@ class Agent:
         budget=None,
         run_budget=None,
         project_config=True,
+        keep_setup=False,
         read=(),
     ):
         if not all(_NAME.fullmatch(part) for part in (run, name)):
@@ -607,6 +610,7 @@ class Agent:
         )
         self.name, self.route = name, route
         self.project_config = bool(project_config)
+        self.keep_setup = bool(keep_setup)
         self.readable = list(read)  # folders of the home its server may read
         self.home = os.path.realpath(home or os.path.expanduser("~"))
         self.project = os.path.realpath(project)
@@ -1109,12 +1113,13 @@ class Agent:
         stops = self._stops
         if self._as_installed:
             raise AgentError("state")
-        if not self.project_config and self._steps:
+        forget = not (self.project_config or self.keep_setup)
+        if forget and self._steps:
             raise AgentError("state")  # before anything that would stop them
         try:
             with self._launching:
                 self._check_stopped(stops)
-                if not self.project_config:
+                if forget:
                     self._forget_setup()
                 output = self._launch_server()
             self._await_server(output, time.monotonic() + timeout)
