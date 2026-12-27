@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -611,13 +612,175 @@ class GuidedRepairTest(unittest.TestCase):
             db.execute("BEGIN")
             db.set_authorizer(observer._authorizer(sqlite3))
             db.execute("ROLLBACK")
-            self.assertIsInstance(
-                db.execute("PRAGMA main.data_version").fetchone()[0], int
-            )
-            with self.assertRaises(sqlite3.DatabaseError):
-                db.execute("PRAGMA main.user_version = 1")
-            with self.assertRaises(sqlite3.DatabaseError):
-                db.execute("BEGIN")
+            db.execute("BEGIN")
+            for statement in (
+                "PRAGMA main.user_version = 1",
+                "CREATE TABLE added (value)",
+                "SAVEPOINT nested",
+                "COMMIT",
+            ):
+                with (
+                    self.subTest(statement=statement),
+                    self.assertRaises(sqlite3.DatabaseError),
+                ):
+                    db.execute(statement)
+            db.execute("ROLLBACK")
+
+    def test_snapshot_ignores_other_sessions_and_refuses_changed_subjects(self):
+        parent = "ses_" + "1" * 26
+        child = "ses_" + "2" * 26
+        other = "ses_" + "7" * 26
+        original = "msg_" + "3" * 26
+        later = "msg_" + "8" * 26
+        message = (
+            "INSERT INTO session_message (id, session_id, type, seq, data) "
+            "VALUES (?, ?, 'assistant', ?, ?)"
+        )
+        unfinished = json.dumps({"time": {"created": 1}})
+        edited = json.dumps({"time": {"created": 1}, "content": ["more"]})
+        changes = {
+            "other session": ([(message, (later, other, 1, unfinished))], True),
+            "new reply": ([(message, (later, child, 2, unfinished))], False),
+            "reply edited in place": (
+                [("UPDATE session_message SET data = ?", (edited,))],
+                False,
+            ),
+            "descendant added": (
+                [
+                    (
+                        "INSERT INTO session_v2 (id, project_id, directory, parent_id) "
+                        "VALUES (?, 'p', '/demo', ?)",
+                        (other, child),
+                    )
+                ],
+                False,
+            ),
+            "removed child": (
+                [
+                    ("DELETE FROM session_message WHERE session_id = ?", (child,)),
+                    ("DELETE FROM session_v2 WHERE id = ?", (child,)),
+                ],
+                False,
+            ),
+        }
+        targets = [{"session": child, "message": original}]
+        reread = observer._require_unchanged
+        for name, (writes, unchanged) in changes.items():
+            for selection in (None, targets):
+                with (
+                    self.subTest(change=name, targeted=selection is not None),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    database = Path(directory).resolve() / "history.db"
+                    with contextlib.closing(
+                        sqlite3.connect(database, isolation_level=None)
+                    ) as writer:
+                        writer.execute("PRAGMA journal_mode=WAL")
+                        _create_schema(writer, _SCHEMA_242)
+                        writer.execute(
+                            "INSERT INTO session_v2 (id, project_id, directory) "
+                            "VALUES (?, 'p', '/demo')",
+                            (parent,),
+                        )
+                        writer.execute(
+                            "INSERT INTO session_v2 (id, project_id, directory, parent_id, agent) "
+                            "VALUES (?, 'p', '/demo', ?, 'general')",
+                            (child, parent),
+                        )
+                        writer.execute(message, (original, child, 1, unfinished))
+                        source = SimpleNamespace(
+                            db=database,
+                            files=(),
+                            recheck=Mock(),
+                            sqlite_fds=Mock(return_value={}),
+                        )
+
+                        def write_then_reread(*arguments):
+                            for statement, values in writes:
+                                writer.execute(statement, values)
+                            return reread(*arguments)
+
+                        def snapshot():
+                            return observer._snapshot(
+                                sqlite3,
+                                source,
+                                Path("/demo"),
+                                selection,
+                                time.monotonic() + 8,
+                            )[0]
+
+                        with patch.object(
+                            observer, "_require_unchanged", write_then_reread
+                        ):
+                            # A list grants nothing, so it is read only once.
+                            if unchanged or selection is None:
+                                self.assertEqual(
+                                    [row["session"] for row in snapshot()], [child]
+                                )
+                            else:
+                                with self.assertRaises(observer._Refusal) as ctx:
+                                    snapshot()
+                                self.assertEqual(
+                                    ctx.exception.args[0], "subject-changed"
+                                )
+
+    def test_failed_workers_report_only_fixed_reasons(self):
+        def run(code):
+            command = [sys.executable, "-I", "-S", "-B", "-c", code]
+            with self.assertRaises(repair.Unverified) as ctx:
+                repair._worker_reply(command, {}, {})
+            return str(ctx.exception)
+
+        refused = "import sys; sys.stdin.read(); print('{}'); sys.exit(1)"
+        self.assertEqual(
+            run(refused.format('{"refused": "subject-changed"}')),
+            repair._OBSERVER_REFUSALS["subject-changed"],
+        )
+        # The shipped observer's own refusal reaches the host.
+        source = (box.PACKAGE / "interrupted_repair_observer.py").read_text()
+        self.assertEqual(run(source), repair._OBSERVER_REFUSALS["request"])
+        bridge = repair.opencode_v2_io
+        self.assertEqual(
+            run(
+                "import sys; sys.stdin.read(); "
+                f"sys.stderr.write({bridge.MARKER + bridge.READINESS!r}); sys.exit(2)"
+            ),
+            f"{repair._INCOMPLETE} {bridge.READINESS}",
+        )
+        for message in (bridge.UNSETTLED, bridge.CHANGED):
+            with self.subTest(message=message):
+                reason = run(
+                    "import sys; sys.stdin.read(); "
+                    f"sys.stderr.write({bridge.MARKER + message!r}); sys.exit(2)"
+                )
+                self.assertNotIn("sync", reason)
+                self.assertNotEqual(reason, repair._INCOMPLETE)
+        for output in (
+            '{"refused": "private detail"}',
+            "private detail",
+            "[]",
+            "[" * 100_000,
+        ):
+            with self.subTest(output=output[:40]):
+                self.assertEqual(
+                    run(
+                        "import sys; sys.stdin.read(); "
+                        f"print({output!r}); print('private detail', file=sys.stderr); "
+                        "sys.exit(1)"
+                    ),
+                    repair._INCOMPLETE,
+                )
+
+        owner = object.__new__(repair.Owner)
+        owner.box, owner.directory = box, "/demo"
+        owner.container, owner.environment = "a" * 64, {}
+        with (
+            patch.object(
+                repair, "_worker_reply", side_effect=repair.Unverified("specific")
+            ),
+            self.assertRaisesRegex(repair.Unverified, "^specific$"),
+        ):
+            owner.worker("interrupted_repair_observer.py", {})
 
     def test_bad_flag_is_refused_before_journal_or_dispatch(self):
         for command in ("purge", "credentials", "tui"):
@@ -1155,7 +1318,10 @@ class GuidedRepairTest(unittest.TestCase):
         self.assertIn("Discarded: ses_child_1", output.getvalue())
         self.assertNotIn("Discarded: ses_child_2", output.getvalue())
         self.assertNotIn("Discarded: ses_child_3", output.getvalue())
-        self.assertIn("Could not verify this discard step.", output.getvalue())
+        self.assertIn(
+            "Could not verify this discard step. child became active ",
+            output.getvalue(),
+        )
 
     def test_hint_is_pending_only_and_never_appears_for_uncertain_cleanup(self):
         for reason, recovery, expected in (

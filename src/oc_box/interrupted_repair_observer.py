@@ -3,8 +3,9 @@
 Run this source with ``python3 -I -S -B -c`` in the already verified live
 container, with three private stdio pipes, the project cwd and a request on
 stdin. The caller supplies the authenticated /api/info PID, not credentials.
-One stable read snapshot is evidence about persisted rows only; it does not
-prove the absence of live work or grant authority to cancel anything.
+Targeted rows are confirmed unchanged in a second, newer read, so unrelated
+sessions may keep writing. This is evidence about persisted rows only; it does
+not prove the absence of live work or grant authority to cancel anything.
 """
 
 from contextlib import ExitStack, closing
@@ -617,13 +618,7 @@ def _authorizer(sqlite):
     def authorize(action, target, arg, database, trigger):
         allowed = trigger is None and (
             action == sqlite.SQLITE_SELECT
-            or (action == sqlite.SQLITE_TRANSACTION and target == "ROLLBACK")
-            or (
-                action == sqlite.SQLITE_PRAGMA
-                and target == "data_version"
-                and arg is None
-                and database == "main"
-            )
+            or (action == sqlite.SQLITE_TRANSACTION and target in ("BEGIN", "ROLLBACK"))
             or (
                 action == sqlite.SQLITE_READ
                 and database == "main"
@@ -794,6 +789,10 @@ SELECT m.seq, CASE WHEN length(m.id) = 30 THEN m.id END,
        {_CREATED_AT}
 FROM main.session_message AS m WHERE m.session_id = ?
 ORDER BY m.seq DESC LIMIT 2
+"""
+_TAIL_SIZE_SQL = """
+SELECT m.seq, length(m.data) FROM main.session_message AS m WHERE m.session_id = ?
+ORDER BY m.seq DESC LIMIT 1
 """
 _ORIGINAL_SQL = f"""
 SELECT m.seq, {_COMPLETION}, {_CREATED_AT}
@@ -1126,6 +1125,21 @@ def _orphan_job_count(connection, capabilities=None):
     return shell_count + subagent_count
 
 
+def _tail_sizes(connection, rows):
+    """Position and size of each last message, which rows alone do not show."""
+    return [
+        connection.execute(_TAIL_SIZE_SQL, (row["session"],)).fetchone() for row in rows
+    ]
+
+
+def _require_unchanged(connection, directory, targets, capabilities, rows, sizes):
+    _require(
+        _rows(connection, directory, targets, capabilities) == rows
+        and _tail_sizes(connection, rows) == sizes,
+        "subject-changed",
+    )
+
+
 def _snapshot(sqlite, source, directory, targets, deadline):
     source.recheck()
     filename = source.db.as_uri() + "?mode=ro&vfs=unix&readonly_shm=1"
@@ -1154,17 +1168,10 @@ def _snapshot(sqlite, source, directory, targets, deadline):
         )
         connection.execute("SELECT 1 FROM main.sqlite_schema LIMIT 1").fetchall()
         database_fds = source.sqlite_fds(source.files)
-        generation = "PRAGMA main.data_version"
-        before = connection.execute(generation).fetchone()
-        _require(before is not None and type(before[0]) is int, "sqlite-state")
         connection.execute("BEGIN")
         try:
             capabilities = _probe_schema(connection)
-            _require(
-                connection.in_transaction
-                and connection.execute(generation).fetchone() == before,
-                "generation-changed",
-            )
+            _require(connection.in_transaction, "sqlite-state")
             connection.set_authorizer(_authorizer(sqlite))
             rows = _rows(connection, directory, targets, capabilities)
             if targets is None:
@@ -1173,14 +1180,23 @@ def _snapshot(sqlite, source, directory, targets, deadline):
                 )
             else:
                 orphan_shells, orphan_subagents = 0, 0
+                sizes = _tail_sizes(connection, rows)
         finally:
             # Keep the query fence in place through retirement. Python 3.10
             # does not support disabling an authorizer with None.
             connection.execute("ROLLBACK")
         source.recheck()
-        _require(
-            connection.execute(generation).fetchone() == before, "generation-changed"
-        )
+        # Other sessions may keep writing, so only reviewed ones must hold still.
+        # A discovery list grants nothing: each action reviews its target again.
+        if targets is not None:
+            connection.execute("BEGIN")
+            try:
+                _require_unchanged(
+                    connection, directory, targets, capabilities, rows, sizes
+                )
+            finally:
+                connection.execute("ROLLBACK")
+            source.recheck()
         _require(source.sqlite_fds(source.files) == database_fds, "sqlite-descriptors")
     source.sqlite_fds(())
     source.recheck()

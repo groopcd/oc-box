@@ -17,6 +17,7 @@ if __package__:
     from . import (
         interrupted_repair_jobs,
         opencode_compat,
+        opencode_v2_io,
         workspace_control,
         workspace_service,
     )
@@ -24,6 +25,7 @@ if __package__:
 else:
     import interrupted_repair_jobs
     import opencode_compat
+    import opencode_v2_io
     import workspace_control
     import workspace_service
     from web_named_native_profile import named_native_worker_source
@@ -67,6 +69,35 @@ ROW_KEYS = (
     }
 )
 WORKER_LIMIT = 128 * 1024
+_INCOMPLETE = "The private interrupted-history check did not complete."
+# The closed categories printed by interrupted_repair_observer.py.
+_OBSERVER_REFUSALS = {
+    "deadline": "The private interrupted-history check timed out.",
+    "subject-changed": (
+        "An interrupted session changed while it was being checked. "
+        "Wait until it is idle and try again."
+    ),
+    "target-unavailable": "The reviewed session could no longer be read.",
+    "metadata-bound": "Interrupted-session records exceed the safe limits for this check.",
+    "sqlite-schema": "Guided repair does not support this OpenCode database layout.",
+    **{
+        category: f"{_INCOMPLETE} Reason: {category}."
+        for category in (
+            "descriptor-state",
+            "metadata-read-unavailable",
+            "metadata-shape",
+            "path-binding",
+            "platform",
+            "process-binding",
+            "process-descriptors",
+            "request",
+            "sqlite-descriptors",
+            "sqlite-state",
+            "version",
+            "write-isolation",
+        )
+    },
+}
 
 
 def _supported_version(value):
@@ -226,6 +257,23 @@ def _candidate(row):
     )
 
 
+def _refusal(payload, errors):
+    """Explain a failed worker using only fixed text, never its output."""
+    try:
+        category = json.loads(payload)["refused"]
+    except (ValueError, TypeError, KeyError, RecursionError):
+        category = None
+    if type(category) is str and category in _OBSERVER_REFUSALS:
+        return _OBSERVER_REFUSALS[category]
+    fixed = opencode_v2_io.fixed_message(errors.decode("utf-8", "replace"))
+    # These two bridge messages advise a sync, which is wrong inside the guide.
+    fixed = {
+        opencode_v2_io.UNSETTLED: "The session has not finished replying yet.",
+        opencode_v2_io.CHANGED: "The session changed or did not answer as expected.",
+    }.get(fixed, fixed)
+    return f"{_INCOMPLETE} {fixed}" if fixed else _INCOMPLETE
+
+
 def _worker_reply(command, settings, environment):
     """Bound all three private pipes while the isolated worker runs."""
     deadline = time.monotonic() + 22
@@ -238,7 +286,7 @@ def _worker_reply(command, settings, environment):
         stderr=subprocess.PIPE,
     )
     payload = bytearray()
-    errors = 0
+    errors = bytearray()
     try:
         with selectors.DefaultSelector() as io:
             for pipe in (process.stdin, process.stdout, process.stderr):
@@ -265,8 +313,8 @@ def _worker_reply(command, settings, environment):
                             if pipe is process.stdout:
                                 payload.extend(chunk)
                             else:
-                                errors += len(chunk)
-                            if len(payload) > WORKER_LIMIT or errors > WORKER_LIMIT:
+                                errors.extend(chunk)
+                            if max(len(payload), len(errors)) > WORKER_LIMIT:
                                 raise Unverified(
                                     "The private interrupted-history reply was too large."
                                 )
@@ -274,7 +322,7 @@ def _worker_reply(command, settings, environment):
                     io.unregister(pipe)
                     pipe.close()
         if process.wait(timeout=max(0, deadline - time.monotonic())) != 0:
-            raise Unverified("The private interrupted-history check did not complete.")
+            raise Unverified(_refusal(payload, errors))
         return json.loads(payload)
     finally:
         for pipe in (process.stdin, process.stdout, process.stderr):
@@ -405,10 +453,16 @@ class Owner:
                 *arguments,
             ]
             return _worker_reply(command, settings, self.environment)
-        except (self.box.BoxError, OSError, ValueError, subprocess.SubprocessError):
-            raise Unverified(
-                "The private interrupted-history check did not complete."
-            ) from None
+        except Unverified:
+            raise
+        except (
+            self.box.BoxError,
+            OSError,
+            RecursionError,
+            ValueError,
+            subprocess.SubprocessError,
+        ):
+            raise Unverified(_INCOMPLETE) from None
 
     def probe(self, connection, target=None, expect=None, *, action=None):
         if action not in (None, "discard") or (
@@ -749,6 +803,11 @@ def _discard_children(owner, connection, selected):
     return discarded, True
 
 
+def _explanation(error):
+    """Only this module's own refusals are fixed text that is safe to print."""
+    return f"{error} " if isinstance(error, Unverified) else ""
+
+
 def _review_candidates(owner, connection, candidates, *, box_error=(), now_ms=None):
     errors = (Unverified, OSError, ValueError, subprocess.SubprocessError) + (
         box_error if isinstance(box_error, tuple) else (box_error,)
@@ -775,10 +834,10 @@ def _review_candidates(owner, connection, candidates, *, box_error=(), now_ms=No
                 verified = _guide_child(owner, connection, row)
             except OwnerLost:
                 raise
-            except errors:
+            except errors as exc:
                 print(
                     "Could not verify this repair step. "
-                    "Inspect the child in its parent before retrying."
+                    f"{_explanation(exc)}Inspect the child in its parent before retrying."
                 )
                 return False, settled, discarded
             if verified:
@@ -794,10 +853,10 @@ def _review_candidates(owner, connection, candidates, *, box_error=(), now_ms=No
                 removed, confirmed = _discard_children(owner, connection, selected)
             except OwnerLost:
                 raise
-            except errors:
+            except errors as exc:
                 print(
                     "Could not verify this discard step. "
-                    "Inspect the workspace before retrying."
+                    f"{_explanation(exc)}Inspect the workspace before retrying."
                 )
                 return False, settled, discarded
             if confirmed:
