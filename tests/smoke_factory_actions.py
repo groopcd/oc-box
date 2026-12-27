@@ -9,7 +9,7 @@ TUI runs inside the host's real terminal relay with the channel
 and the apply confirmation, as a workspace window does. Everything is done with
 keys in a stock TUI: two goals are started, one plan approved,
 questions answered, an agent messaged and stopped, a run paused, stopped,
-discarded, removed and cleared, at 80x24 and 160x50. Along the way each screen
+discarded, removed and cleared, and a failed builder retried, at 80x24 and 160x50. Along the way each screen
 rule is tried: keys pressed early, after a jump, pasted, after a resize, under a
 toast. What happened is read back with the ``factory``
 command line.
@@ -55,10 +55,13 @@ screens.KEYS["ctrl+s"] = b"\x13"
 GREET = "Add a greeting from the screens."
 WAIT = "Wait until the screens stop me."
 QUICK = "Write one file from the screens."
+FLAKY = "Fail once, then write from the screens."
+RETRIED = threading.Event()  # set when the failed builder is to succeed
 TITLES = {
     GREET: "Greet from the screens",
     WAIT: "Wait to be stopped",
     QUICK: "Write one file",
+    FLAKY: "Retry a failed builder",
 }
 # Long enough that a plan cannot fit on either screen.
 STEPS = "".join(f"- step {n}\n" for n in range(1, 61))
@@ -66,11 +69,13 @@ TASKS = {
     GREET: (("Module", f"Add hello.py.\n{STEPS}"), ("Tests", f"Test it.\n{STEPS}")),
     WAIT: (("Sleeper", "Wait."), ("Dreamer", "Wait too.")),
     QUICK: (("Writer", "Write a file."), ("Second", "Write another.")),
+    FLAKY: (("Flaky", "Write a file."), ("Steady", "Write another.")),
 }
 CHECKS = {
     GREET: [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}],
     WAIT: [],
     QUICK: [],
+    FLAKY: [],
 }
 WORKFLOW = "name: greet\non: [push]\njobs: {}\n"
 # A flagged script too long for one screen.
@@ -95,7 +100,10 @@ def script(goal, task):
     write, shell = real._write, real._shell
     if goal == WAIT:
         return [shell("sleep 600")]
-    if goal == QUICK:
+    if goal == FLAKY and task == "t1" and not RETRIED.is_set():
+        blocked = {"to": "coordinator", "kind": "blocker", "text": "Not yet."}
+        return [("factory_note", blocked)]
+    if goal in (QUICK, FLAKY):
         return [write(f"{task}.txt", "done\n")]
     if task == "t1":
         return [
@@ -876,6 +884,61 @@ def stop_and_tidy(it, reviewer, applied):
     term.capture("22-cleared")
 
 
+def retry_failed(it, reviewer):
+    """A builder that failed waits, and ``e`` retries it."""
+    term = it.term
+    RETRIED.clear()
+    before = it.runs()
+    it.new_goal((FLAKY, "Nothing else."), reviewer, start_right_away=True, first=False)
+    it.to_last_row()
+    it.wait_status("s start")
+    it.press("s", settle=0.5)
+    run_id = it.started(before)
+
+    def offered():
+        return [offer["action"] for offer in it.run(run_id)["offers"]]
+
+    it.check(
+        "a failed builder waits for the user",
+        until(lambda: offered() == ["retry", "drop"], 180),
+        it.run(run_id),
+    )
+    it.wait("e retry")
+    it.wait("Failed (attempt 1 of 3)")
+    term.capture("25-failed-builder")
+    said = " ".join(term.words().replace("\u21b3", " ").split())
+    it.check(
+        "the run says what waits and what a retry does not undo",
+        "t1 failed: retry or drop" in said
+        and factory_orch_protocol.RETRY_WARNING in said,
+    )
+    it.press("s", settle=1)
+    it.wait("Drop the Flaky task")
+    it.press("esc", settle=1)
+    it.press("e", settle=1)
+    it.wait("Not now")
+    term.capture("26-retry-confirm")
+    it.check(
+        "the retry confirmation says what is not undone",
+        it.has("Posts and installs are not undone"),
+    )
+    it.press("enter", settle=1)
+    it.check("Enter alone retries nothing", offered() == ["retry", "drop"])
+    it.press("e", settle=1)
+    it.wait("Not now")
+    it.press("down", "enter", settle=1)
+    it.wait("enter starts the retry")
+    RETRIED.set()
+    it.press("enter", settle=1)
+    it.wait("Attempt 2 requested.")
+    run = real.wait_for(it.box, run_id, real.settled)
+    it.check("the retried run is ready", run["state"] == "ready", run)
+    it.press("esc", settle=1)
+    cli(it.box, "discard", run_id)
+    status, _ = cli(it.box, "delete-run", run_id, "--confirm")
+    it.check("the retried run is removed", status == 0, status)
+
+
 def outdated_approval(it):
     """A plan approved elsewhere while it is open sends nothing from here."""
     term = it.term
@@ -976,6 +1039,7 @@ def main(argv=None):
             try:
                 applied = full_run(it, reviewer)
                 stop_and_tidy(it, reviewer, applied)
+                retry_failed(it, reviewer)
                 outdated_approval(it)
             except AssertionError as error:
                 check(f"{label}: the run reached its end", False, error)

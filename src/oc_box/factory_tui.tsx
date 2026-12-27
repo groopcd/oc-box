@@ -9,7 +9,7 @@ import {
   confirmationGone, confirmOptions, counted, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
   errorText, failureText, gate, GOAL_BYTES, headerText, keepsWork, MESSAGE_BYTES, modelList, normalize, notesText,
-  offeredFor, outputPages, RETRY_WARNING, retryAgent, stoppableAgents,
+  offeredFor, outputPages, RETRY_SHORT, retryAgent, stoppableAgents,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
   unavailableText, variantsOf, visible, wrapRows, write,
@@ -409,7 +409,7 @@ function Run(props) {
     stoppable(run()) && (run().paused ? "z resume" : "z pause"),
     builders(run()).length && "g message",
     offeredFor(run(), "retry").length && "e retry",
-    stoppable(run()) && "s stop",
+    stoppable(run()) && (offeredFor(run(), "drop").length ? "s stop or drop" : "s stop"),
     appliable(run()) && "y apply",
     discardable(run()) && "x discard",
     removable(run()) && "X remove",
@@ -545,7 +545,7 @@ async function retry(app, { run, generation }) {
   const agent = agents.find((item) => item.id === id)
   if (!agent) return
   const label = `the ${visible(agent.name)} agent`
-  const sure = await choose(app, `Retry ${label}?`, confirmOptions("Not now", "Retry", RETRY_WARNING))
+  const sure = await choose(app, `Retry ${label}?`, confirmOptions("Not now", "Retry", RETRY_SHORT))
   if (sure !== "act") return
   const typed = await prompt(app, `A message for ${label}`, "Optional · enter starts the retry · esc cancels")
   if (typeof typed !== "string") return

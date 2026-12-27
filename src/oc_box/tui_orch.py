@@ -2756,7 +2756,7 @@ class OrchPanel(Vertical, can_focus=True):
                 self.snapshot["generation"],
                 run_id,
                 title=f"Retry the {_line(agent['name'])} agent?",
-                context=f"{why}\n\n{protocol.RETRY_WARNING}\n\n"
+                context=f"{why}\n\n{protocol.RETRY_WARNING}\n"
                 "A message for it is optional.",
                 label="Retry",
                 limit=protocol.MESSAGE_BYTES,

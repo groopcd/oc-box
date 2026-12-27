@@ -499,6 +499,7 @@ export const ATTEMPTS = 3 // of a builder's or the resolver's task
 export const RETRY_WARNING = "It starts over in a fresh copy. What the last attempt did outside its copy, " +
   "such as posts through tools or installed packages, is not undone."
 export const DROPPED_TEXT = "Dropped tasks, not in these changes"
+export const RETRY_SHORT = "Posts and installs are not undone" // a dialog cuts a longer line
 export const NETWORK_WARNING = "The agent can send data to this site."
 // What an agent asks for and what approving it does, by the request's action.
 export const REQUEST_WORDS = {
@@ -613,7 +614,8 @@ export function stateText(run) {
 
 export function stageDetail(run) {
   const stage = run.stages.find((item) => item.state === "active" || item.state === "failed") ?? run.stages.at(-1)
-  if (!stage?.detail || (stage.state === "active" && (stage.id === "plan" || stage.id === "build"))) return ""
+  const counts = stage?.state === "active" && (stage.id === "plan" || stage.id === "build")
+  if (!stage?.detail || (counts && !run.offers?.length)) return "" // a held builder is said
   return `${word(STAGE_NAMES, stage.id)}: ${one(stage.detail)}`
 }
 
@@ -690,6 +692,7 @@ export function runLines(run) {
         agent.group === "needs_you" ? "warn" : agent.state === "failed" ? "error" : "base")
       if (agent.usage) add(`  ${one(agent.usage.text)}`, "muted")
       if (agent.failure) add(`  ${failureText(agent)}`, "warn")
+      if (offeredFor(run, "retry").includes(agent)) add(`  Retry: ${RETRY_WARNING}`, "muted")
     }
   }
   const result = run.result

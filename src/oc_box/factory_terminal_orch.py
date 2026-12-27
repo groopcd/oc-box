@@ -204,10 +204,10 @@ def stage_detail(run):
     stage = next(
         (item for item in stages if item["state"] in ("active", "failed")), stages[-1]
     )
-    # The plan's approval and the builders' counts are already on screen.
-    if not stage["detail"] or (
-        stage["state"] == "active" and stage["id"] in ("plan", "build")
-    ):
+    # The plan's approval and the builders' counts are already on screen, but
+    # not what a held builder waits for.
+    counts = stage["state"] == "active" and stage["id"] in ("plan", "build")
+    if not stage["detail"] or counts and not run.get("offers"):
         return ""
     return f"{STAGE_NAMES[stage['id']]}: {_one(stage['detail'])}"
 
