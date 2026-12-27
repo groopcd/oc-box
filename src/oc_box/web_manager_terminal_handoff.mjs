@@ -32,8 +32,10 @@ function inputEvent(event) {
   if (event?.type === "compositionend" || event?.type === "paste") return true;
   if (event?.type === "beforeinput") return event.inputType === "insertText" && event.dataTransfer == null;
   if (event?.type !== "keydown" || event.isComposing === true) return false;
-  if ((event.ctrlKey || event.metaKey) &&
-      (event.code === "KeyV" || event.key === "v" || event.key === "V")) return false;
+  // By the letter typed, so Dvorak's Control+K is not Control+V; by position
+  // only on a layout without Latin letters.
+  if ((event.ctrlKey || event.metaKey) && (event.key === "v" || event.key === "V" ||
+      (event.code === "KeyV" && !/^[\x20-\x7e]$/u.test(event.key)))) return false;
   return !(event.shiftKey && (event.code === "Insert" || event.key === "Insert"));
 }
 

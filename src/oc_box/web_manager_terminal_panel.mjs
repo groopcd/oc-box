@@ -261,7 +261,10 @@ export function createManagerTerminalPanel(mount, {
   function showView(own, view, issue) {
     if (attempt !== own || own.phase !== "local-client" || own.fenced) return;
     if (view === null) {
-      if (issue === "input-unverified" || issue === "resize-unverified") {
+      if (issue === "paste-unverified") {
+        fence(own, "Terminal updates were fenced.", "Part of the paste may have reached the shell. " +
+          "Do not paste again yet: request the terminal again and press Ctrl+C first.");
+      } else if (issue === "input-unverified" || issue === "resize-unverified") {
         const input = singleLifetime ? "Do not replay it. Check on the host." : "Do not replay it; detach or check on the host.";
         const resize = singleLifetime ? "Check on the host." : "Detach or check on the host.";
         fence(own, "Terminal updates were fenced.", issue === "input-unverified"
@@ -385,6 +388,7 @@ export function createManagerTerminalPanel(mount, {
       if (commit) {
         cancelDrag(panel);
         if (sameResize(drag.ready, resizeReady(panel))) resizeChanged(drag.ready, event, columns, rows);
+        panel.focusInput?.(); // Typing continues in the terminal after a drag.
       } else {
         preview.textContent = `${columns} × ${rows}`;
         preview.hidden = false;

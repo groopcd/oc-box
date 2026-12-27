@@ -240,7 +240,8 @@ export function createManagerTerminalWindow(binding, {
   function bindInput(input, lease, { signal }) {
     const dispose = mountInput(input, Object.freeze({
       signal,
-      input: (event, bytes) => !signal.aborted && watch(() => flow.input(lease, event, bytes, notify), "input"),
+      input: (event, bytes) => !signal.aborted &&
+        watch(() => flow.input(lease, event, bytes, notify), event.type === "paste" ? "paste" : "input"),
       copy: event => (signal.aborted ? "" : flow.copy(lease, event)),
     }));
     if (typeof dispose !== "function") throw new TypeError("Reviewed terminal input is required.");

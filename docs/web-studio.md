@@ -120,6 +120,10 @@ confirmation before the paired browser page controls that shell.
 | Copy | `Ctrl+Shift+C` or `Ctrl+Insert`; `Command+C` on macOS |
 | Interrupt | `Ctrl+C`, with or without a selection |
 
+**Pasting several lines runs them.** The container's shell does not ask for
+bracketed paste, so each pasted line is executed as it arrives. Check what you
+copied before pasting it.
+
 Dead keys, input methods and Alt, Control and Shift combinations reach the
 shell. The browser keeps a few shortcuts, such as `Ctrl+W`, `Ctrl+T` and
 `Ctrl+N`, for itself.

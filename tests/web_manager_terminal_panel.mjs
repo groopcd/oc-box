@@ -204,6 +204,9 @@ class Element {
   }
   hasChildNodes() { return this.children.length > 0 || this.copy !== ""; }
   contains(node) { return this.tree.includes(node); }
+  querySelector(selector) {
+    return selector === "textarea" ? this.tree.find(node => node.localName === "textarea") ?? null : null;
+  }
   get childNodes() { return this.children; }
   get firstElementChild() { return this.children[0] ?? null; }
   get isConnected() { return this.localName === "#document" || this.parentNode?.isConnected === true; }
@@ -275,6 +278,8 @@ function fixture(inputOptions = {}) {
       assert.equal(pump, callback);
       pump = null;
     },
+    setTimeout: () => 1, // Deferred fits are not run by these tests.
+    clearTimeout() {},
   });
   const document = {
     createElement: tag => new Element(document, tag),
@@ -1103,6 +1108,26 @@ test("an idle close says why and offers to reopen, except for a single attachmen
   assert.match(single.notices()[0], /without typing or pasting\..*No further terminal attachment is available/);
   assert.doesNotMatch(single.notices()[0], /reopen/);
   assert.equal(single.find("button", request).disabled, true);
+});
+
+test("a failed paste says that part of it may have arrived", async () => {
+  const f = fixture();
+  f.open();
+  f.key(Uint8Array.of(97), { type: "paste" });
+  assert.deepEqual(f.kinds(), ["requestAttach", "paste"]);
+  await f.respond(false);
+  await new Promise(setImmediate);
+  assert.match(f.notices()[1], /Part of the paste may have reached the shell\..*press Ctrl\+C first/);
+});
+
+test("after a grip drag the terminal has the keyboard again", async () => {
+  const f = fixture({ reattach: true });
+  f.open();
+  assert.match(f.notices()[0], /spawned a local terminal client/);
+  f.pointer("pointerdown");
+  assert.equal(f.document.activeElement, f.grip());
+  f.pointer("pointerup", { clientX: 140 });
+  assert.equal(f.document.activeElement, f.inputs[0].control);
 });
 
 test("transport loss clears a live display and aborts in-flight input without replay or cleanup claims", async () => {

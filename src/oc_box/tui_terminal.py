@@ -353,6 +353,11 @@ except ImportError:
 if pyte is not None:
 
     class _Bounds:
+        def alignment_display(self):
+            # ESC # 8 fills every cell. It is a hardware test pattern, and
+            # repeating it would hold the terminal's worker for minutes.
+            pass
+
         def draw(self, data):
             if data.isascii():
                 super().draw(data)
@@ -424,7 +429,43 @@ if pyte is not None:
         pass
 
     class _PlainScreen(_Bounds, pyte.Screen):
-        """No scrollback, so none of its hooks on every access, which halve speed."""
+        """No scrollback, so none of its hooks on every access, which halve speed.
+
+        It shows no colors, so an erased cell is simply an absent one, and
+        reverse video, which rewrites every cell, is ignored.
+        """
+
+        def erase_in_line(self, how=0, private=False):
+            line = self.buffer.get(self.cursor.y)
+            if line:
+                first = self.cursor.x if how == 0 else 0
+                last = self.cursor.x if how == 1 else self.columns - 1
+                for x in [x for x in line if first <= x <= last]:
+                    del line[x]
+            self.dirty.add(self.cursor.y)
+
+        def erase_in_display(self, how=0, *args, **kwargs):
+            if how == 0:
+                rows = range(self.cursor.y + 1, self.lines)
+            elif how == 1:
+                rows = range(self.cursor.y)
+            else:
+                rows = range(self.lines)
+            for y in [y for y in self.buffer if y in rows]:
+                del self.buffer[y]
+            self.dirty.update(rows)
+            if how in (0, 1):
+                self.erase_in_line(how)
+
+        def set_mode(self, *modes, **kwargs):
+            modes = [m for m in modes if not (kwargs.get("private") and m == 5)]
+            if modes:
+                super().set_mode(*modes, **kwargs)
+
+        def reset_mode(self, *modes, **kwargs):
+            modes = [m for m in modes if not (kwargs.get("private") and m == 5)]
+            if modes:
+                super().reset_mode(*modes, **kwargs)
 
     class TerminalEmulator:
         """Bounded screen model with a separate DEC alternate-screen buffer."""

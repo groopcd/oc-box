@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import FrozenInstanceError, asdict
 import json
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -258,6 +259,28 @@ class ViewportTests(WorkerFixture):
             self.assertEqual(view.unseen_output(unsafe + lines, 5), 0)
         self.assertEqual(view.unseen_output("a\n" * 40, 5), 0)  # No carriage return.
 
+    def test_hostile_screen_operations_stay_cheap_and_output_scanning_is_linear(self):
+        emulators = [view._StdlibTerminalEmulator(400, 160)]
+        if REAL_EMULATOR is not None:  # pyte is installed.
+            emulators.append(REAL_EMULATOR(400, 160, history=0, send=None))
+        hostile = (b"\x1b#8" * 50 + b"x\x1b[2J" * 100 + b"\x1b[?5h\x1b[?5l" * 50) * 4
+        for emulator in emulators:
+            with self.subTest(emulator=type(emulator).__name__):
+                start = monotonic()
+                emulator.feed(hostile)
+                self.assertLess(monotonic() - start, 20)  # Minutes before.
+                emulator.feed(b"\x1b[2J\x1b[Hkept\x1b[1;3H\x1b[K")
+                self.assertEqual(
+                    [emulator.screen.buffer[0][x].data for x in range(4)],
+                    ["k", "e", " ", " "],
+                )
+        # A backtracking pattern would need years for this.
+        start = monotonic()
+        self.assertEqual(
+            view.unseen_output("a" * 100_000 + "\x1b[K" + "b\r\n" * 20, 5), 0
+        )
+        self.assertLess(monotonic() - start, 20)
+
     def test_one_poll_drains_all_waiting_output_before_projecting(self):
         projection = self.new_view()
         self.open()
@@ -450,7 +473,7 @@ class ViewportTests(WorkerFixture):
         projection._emulator.feed_hook = Mock()
         self.pty.read.return_value = b"\xff" * terminal.MAX_READ
         self.assertIsNotNone(projection.poll())
-        projection._emulator.feed_hook.assert_called_once()
+        self.pty.read.assert_called_once()
         # A malformed worker adapter could exceed its actual read contract.
         with patch.object(
             self.worker, "read", return_value="\ufffd" * (terminal.MAX_READ + 1024)

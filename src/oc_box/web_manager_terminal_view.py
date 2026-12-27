@@ -43,8 +43,12 @@ _INVISIBLE = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _PASTE_UNSAFE = re.compile("[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")
 
 
-# Text, its layout controls and colors: nothing that moves the cursor elsewhere.
-_PLAIN_OUTPUT = re.compile("(?:[^\x00-\x07\x0e-\x1f\x7f-\x9f]+|\x1b\\[[0-9;:]*m)*")
+# Anything but text, its layout controls and colors. Searched for, never matched
+# around, so that no output can make the pattern backtrack.
+_UNPLAIN_OUTPUT = re.compile(
+    "[\x00-\x07\x0e-\x1a\x1c-\x1f\x7f-\x9f]|\x1b(?!\\[[0-9;:]*m)"
+)
+_FEED_CHARS = 2048  # Output emulated between two authority checks.
 
 
 def unseen_output(text, rows):
@@ -59,7 +63,7 @@ def unseen_output(text, rows):
         if end < 0:
             return 0
     end += 1
-    if text[end - 2 : end] != "\r\n" or not _PLAIN_OUTPUT.fullmatch(text, 0, end):
+    if text[end - 2 : end] != "\r\n" or _UNPLAIN_OUTPUT.search(text, 0, end):
         return 0
     return end
 
@@ -214,6 +218,10 @@ class _StdlibCursor:
         self.hidden = False
 
 
+class _StdlibRow(dict):
+    blank = True  # Nothing drawn: clearing it again costs nothing.
+
+
 class _StdlibScreen:
     """Minimal bounded VT100/ANSI character grid for stdlib-only live terminals."""
 
@@ -229,10 +237,16 @@ class _StdlibScreen:
         self.reset()
 
     def _blank_row(self):
-        return {col: _StdlibCell(" ") for col in range(self.columns)}
+        return _StdlibRow({col: _StdlibCell(" ") for col in range(self.columns)})
+
+    def _cleared(self, row):
+        old = self.buffer.get(row)
+        if old is not None and old.blank and len(old) == self.columns:
+            return old
+        return self._blank_row()
 
     def reset(self):
-        self.buffer = {row: self._blank_row() for row in range(self.lines)}
+        self.buffer = {row: self._cleared(row) for row in range(self.lines)}
         self.cursor.x = 0
         self.cursor.y = 0
         self.cursor.hidden = False
@@ -249,6 +263,8 @@ class _StdlibScreen:
             for c in range(columns):
                 cell = old_row.get(c) if old_row is not None else None
                 new_row[c] = _StdlibCell(cell.data if cell is not None else " ")
+            new_row = _StdlibRow(new_row)
+            new_row.blank = old_row is None or old_row.blank
             new_buf[r] = new_row
         self.columns = columns
         self.lines = rows
@@ -310,6 +326,7 @@ class _StdlibScreen:
             self.cursor.x = 0
             self.linefeed()
         row = self.buffer[self.cursor.y]
+        row.blank = False
         row[self.cursor.x].data = ch
         if wide:
             row[self.cursor.x + 1].data = ""
@@ -329,14 +346,14 @@ class _StdlibScreen:
         if mode == 0:
             self.erase_line(0)
             for r in range(self.cursor.y + 1, self.lines):
-                self.buffer[r] = self._blank_row()
+                self.buffer[r] = self._cleared(r)
         elif mode == 1:
             for r in range(0, self.cursor.y):
-                self.buffer[r] = self._blank_row()
+                self.buffer[r] = self._cleared(r)
             self.erase_line(1)
         elif mode in (2, 3):
             for r in range(self.lines):
-                self.buffer[r] = self._blank_row()
+                self.buffer[r] = self._cleared(r)
 
     def erase_line(self, mode):
         self._pending_wrap = False
@@ -676,10 +693,14 @@ class ManagerTerminalView:
         )
         if tuple(region) == (0, self._rows - 1):
             text = text[unseen_output(text, self._rows) :]
-        # TerminalEmulator applies the same bounded ControlFilter again;
-        # raw VT does not cross the projection.
-        self._emulator.feed(text.encode("utf-8"))
-        self._dirty = True
+        # Costly sequences must not put off the next authority check for long.
+        for at in range(0, len(text), _FEED_CHARS):
+            if at and not self._active():
+                return
+            # TerminalEmulator applies the same bounded ControlFilter again;
+            # raw VT does not cross the projection.
+            self._emulator.feed(text[at : at + _FEED_CHARS].encode("utf-8"))
+            self._dirty = True
 
     def _drain(self):
         end = monotonic() + _DRAIN_SECONDS
@@ -698,7 +719,7 @@ class ManagerTerminalView:
             if (
                 not self._worker.output_ready()
                 or monotonic() >= end
-                or not _PLAIN_OUTPUT.fullmatch(filtered)
+                or _UNPLAIN_OUTPUT.search(filtered)
             ):
                 self._feed("".join(waiting))
                 return True

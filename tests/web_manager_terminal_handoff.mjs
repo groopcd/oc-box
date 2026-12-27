@@ -468,6 +468,19 @@ test("a paste goes to the host as a paste, in order with typed keys", async () =
   assert.equal(await done, true);
 });
 
+test("Control+V is refused by letter, not by where Dvorak puts it", async () => {
+  const f = fixture();
+  f.open();
+  const press = fields => f.flow.input(f.dockLease,
+    f.gesture(f.dock, "input", { type: "keydown", ctrlKey: true, ...fields }), Uint8Array.of(11));
+  assert.equal(press({ key: "v", code: "Period" }), false);
+  assert.equal(press({ key: "\u043c", code: "KeyV" }), false);
+  const sent = press({ key: "k", code: "KeyV" });
+  assert.equal(f.calls.length, 1);
+  f.calls[0].resolve(true);
+  assert.equal(await sent, true);
+});
+
 test("return never replays input already submitted by the old surface", async () => {
   const f = fixture();
   const { proof, lease } = f.popout();
