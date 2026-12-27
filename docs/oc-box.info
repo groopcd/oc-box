@@ -2417,8 +2417,11 @@ and neither asks you.
      agent's own copy need no approval.  Shell commands and other tools
      do, and so do edits of OpenCode or git configuration (such as
      ‘opencode.json’, ‘.opencode’ or ‘.git’) and of the agent's own
-     settings outside its copy.  Their formatters and language servers
-     are off, because those load a project's own settings and run them.
+     settings outside its copy, also under the names that your committed
+     symbolic links give them.  A file that committed configuration only
+     names, such as a script that starts an MCP server, is edited like
+     any other.  Their formatters and language servers are off, because
+     those load a project's own settings and run them.
    • ‘auto’: commands and tools run without asking.
 
 In both modes agents cannot put free-form questions to you, start
@@ -2493,6 +2496,14 @@ installed into a virtual environment.  ‘package-lock.json’ uses ‘npm ci
 --ignore-scripts’.  Private registries and other package managers are
 not set up.  If installation fails, the run continues with a warning.
 
+Installing runs the packages' own code, so a builder's copy is then made
+anew from your commit.  It keeps the virtual environment, ‘node_modules’
+and the uv cache, not other files that installing wrote into the
+project, such as generated version files; ‘uv run’ or ‘uv sync’ builds
+them again.  Only the agent's shell commands have the virtual
+environment on ‘PATH’: an MCP server that your configuration starts by
+the name of a program installed there does not find it.
+
 Builders can send short notes through the coordinator: a finding, a
 changed interface, a blocker or a question, to one task, all builders or
 the coordinator.  An agent sends at most 10 notes of up to 500 bytes,
@@ -2505,11 +2516,12 @@ lists notes and whether they were delivered.
 =========================================
 
 Builders and the conflict resolver get the MCP servers of the
-workspace's OpenCode configuration; the planner and reviewers get none.
-The planner is also refused every MCP and plugin tool, including those
-of a server that your project's own configuration defines, though
-OpenCode may still start such a server inside the planner's sandbox.
-What happens to a server depends on what it is:
+workspace's OpenCode configuration, the resolver only the remote ones;
+the planner and reviewers get none.  The planner is also refused every
+MCP and plugin tool, including those of a server that your project's own
+configuration defines, though OpenCode may still start such a server
+inside the planner's sandbox.  What happens to a server depends on what
+it is:
 
    • A remote server is used through a relay.  Its address and headers,
      which can hold keys anywhere, stay outside the sandbox.
@@ -2570,17 +2582,21 @@ with the least rights that do the job.
 Of the rest of your setup, what could hold a key is left out: of the web
 search setting only the provider is copied, formatter and language
 server settings only when they are just on or off, and a subagent's
-definition without its ‘request’ headers and body.  Plugin options lose
-fields and arguments named like a key, token, secret, password,
-credential, auth, cookie or header, and URLs with a user name or a
-query.  Instruction, skill and plugin addresses with either are not used
-at all.  Of the experimental settings only ‘todo’ and ‘subagent_depth’
-are copied.
+definition without its ‘request’ headers and body.  Of plugin options
+agents get switches, numbers, ‘baseURL’, ‘url’ and ‘endpoint’ addresses
+without a user name or query and with a plain path, and ‘model’,
+‘provider’ and ‘package’ names.  Everything else is left out and named
+in the agent's timeline, since a key can be called anything.
+Instruction, skill and plugin addresses with a user name or a query are
+not used at all.  Of the experimental settings only ‘todo’ and
+‘subagent_depth’ are copied.
 
 A skill folder your settings name is shared only when it is one of the
 ‘.claude’, ‘.agents’ or ‘.opencode’ skill folders, or when it is in no
 hidden folder of your home and is named ‘skill’ or ‘skills’, holds a
-‘SKILL.md’ or holds only folders with one each.
+‘SKILL.md’ or holds only folders with one each.  Outside those
+‘.claude’, ‘.agents’ and ‘.opencode’ folders, agents read only the
+folders that hold a ‘SKILL.md’, not other files beside them.
 
 Agents never get what oc-box adds to your workspace for its own session:
 its plugins, its ‘oc-box-guide’ skill and the launch note about the
@@ -2772,6 +2788,13 @@ when the running Factory is from an older release.
 When the builders finish, their commits are merged in task order; work
 they left uncommitted is committed for them.  Text conflicts go to a
 resolver agent.  Binary conflicts and unresolved conflicts fail the run.
+
+The resolver's copy holds the builders' work, so its OpenCode takes no
+configuration from it: no project ‘opencode.json’, plugins, skills or
+agents.  It keeps your own setup without local MCP servers, formatters,
+language servers and relative skill folders, gets your committed
+‘AGENTS.md’, and sees nested ‘AGENTS.md’ files the builders changed as
+they were before the run.
 
 The checks in the plan, at most four, run offline on a fresh copy:
 dependencies are installed at the base commit, then the combined changes
@@ -8090,20 +8113,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options257933
-Node: Lifecycle and persistence362229
-Node: Distribution images364883
-Node: Sessions and recovery370542
-Node: Devices and host permissions377512
-Node: Resource reports379869
-Node: Configuration and environment382231
-Node: Files403422
-Node: Exit status414420
-Node: Examples415828
-Node: Troubleshooting417996
-Node: Installation and manuals430751
-Node: Authors and license441542
-Node: See also442149
+Node: Options259374
+Node: Lifecycle and persistence363670
+Node: Distribution images366324
+Node: Sessions and recovery371983
+Node: Devices and host permissions378953
+Node: Resource reports381310
+Node: Configuration and environment383672
+Node: Files404863
+Node: Exit status415861
+Node: Examples417269
+Node: Troubleshooting419437
+Node: Installation and manuals432192
+Node: Authors and license442983
+Node: See also443590
 
 End Tag Table
 

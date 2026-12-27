@@ -431,6 +431,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     The lower limit comes from a launcher-written read-only file that bash reads
     (`BASH_ENV`), and the config pins bash; MCP, language and formatter servers
     and plugins do not go through it.
+  - The server's `PATH` holds system and toolchain folders only: it runs `git`
+    and `rg` with its environment, so nothing the box can write may stand in for
+    them. The virtual environment, `VIRTUAL_ENV` and the uv cache reach only the
+    shell tool's commands, through that file, told by `OPENCODE_SESSION_ID`.
+  - Installing runs packages' code with the whole box writable. After `prepare`
+    the checkout is made anew from the pinned commit and the box emptied, keeping
+    only the virtual environment, `node_modules` (and the checkout's own only
+    with a committed lockfile) and the uv cache, so a server starts from committed
+    content. Never start one in a copy left as installed (`serve=False`, for
+    checks).
   - Agents never ask for session titles (a title is set at creation and the title
     agent disabled): a dropped title request is charged its whole reservation.
   - Never discard the cause of a failed launch or server: `factory_sandbox.note`
@@ -456,10 +466,20 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     (a new one cannot be mounted), so `ps`, `pkill` and `psutil` fail inside.
   - `stop` may come from another thread: every launch takes the same lock, and a
     command it kills makes its operation raise instead of returning a result.
-  - `project_config=False` is for reviewers. Their server starts with empty
-    home, configuration, data, cache and virtual environment folders. OpenCode
-    still adds a nested `AGENTS.md` near files it reads, so their checkout must
-    stay at the base.
+  - An agent whose copy holds other agents' work (any `source`: reviewers, and
+    the resolver) never loads project configuration: the engine decides that, not
+    the coordinator, and `load_bundle` refuses the collided checkout otherwise. A
+    path filter is not enough, as trusted configuration can name any file.
+    OpenCode still adds a nested `AGENTS.md` near files it reads: a reviewer's
+    checkout stays at the base, and in the resolver's those the builders changed
+    are as at base in the working tree (skip-worktree keeps theirs in the index).
+  - The resolver keeps the user's setup and its dependencies (`keep_setup`), with
+    no local MCP server, formatter, language server or relative skill folder, as
+    each would start in or read from that copy, and with the committed
+    `AGENTS.md`. Check what OpenCode loads with project configuration off when
+    the image moves to a new one.
+  - `project_config=False` alone is for reviewers. Their server starts with empty
+    home, configuration, data, cache and virtual environment folders.
   - Change permissions in agent folders only through descriptors that pin a
     real directory. Never close a pipe another thread reads, and cut the relay
     before stopping an agent.
@@ -577,11 +597,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     and command line are readable in the box.
   - Copy nothing else that can hold a key: of web search only the provider,
     formatter and LSP settings only when boolean, of `experimental` only listed
-    switches, no agent `request`, no plugin option or argument named like a secret
-    or holding a URL with a user name or query, and no instruction, skill or
-    plugin address with either.
+    switches, no agent `request`, and no instruction, skill or plugin address
+    with a user name or query. Of plugin options only booleans, numbers and the
+    listed URL and name strings are taken; a key can have any name.
   - A setting never widens what an agent reads: a `skills` entry binds only a
     folder of skills outside the home's dotfile trees (or a known skill folder),
+    and outside the known ones only each skill's own folder,
     `readable_dirs` never grants `PRIVATE_HOME`, and a relative path stays below
     the configuration folder. Configuration above the checkout in the box is
     removed before launch, as an installation can leave it there.
@@ -628,7 +649,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     command: it can start programs that hold the agent's keys. OpenCode names an
     edit relative to the session's folder, absolute outside the checkout, and
     does not follow links, so `ask` also denies creating or moving sessions.
-    A broader grant never allows such a path. Such agents get no formatter or
+    A broader grant never allows such a path. Committed symbolic links add to
+    these paths (`linked_configuration`): what linked configuration points at, and
+    links that lead to configuration. Such agents get no formatter or
     language server, which load executable project configuration unasked. Check
     this against stock OpenCode when the image moves to a new one.
   - A note's sender is the socket it arrived on. Reviewers and the planner get
