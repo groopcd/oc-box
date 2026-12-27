@@ -1092,8 +1092,7 @@ class Engine:
         if len(found) > _LINKS:
             return None
         links = [
-            [path, read("cat-file", "blob", info.split()[2])]
-            for info, _, path in found
+            [path, read("cat-file", "blob", info.split()[2])] for info, _, path in found
         ]
         short = all(len(p) + len(t) <= _LINK_CHARS for p, t in links)
         return links if short else None

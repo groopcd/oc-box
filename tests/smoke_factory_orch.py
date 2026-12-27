@@ -1205,8 +1205,7 @@ def drive_planted(box, project):
     ]
     check(
         "the resolver read beside the builder's instructions without taking them",
-        any("Guide." in m for m in seen)
-        and not any(PLANTED_WORDS in m for m in seen),
+        any("Guide." in m for m in seen) and not any(PLANTED_WORDS in m for m in seen),
         seen[-1:],
     )
     check(

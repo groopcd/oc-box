@@ -365,9 +365,7 @@ def linked_configuration(links):
             found.append(path)
         else:  # it may be a folder above linked configuration
             below = f"{target}/" if target else ""
-            found += [
-                f"{path}/{t[len(below) :]}" for t in found if t.startswith(below)
-            ]
+            found += [f"{path}/{t[len(below) :]}" for t in found if t.startswith(below)]
     return tuple(p for t in dict.fromkeys(found) for p in (t, t + "/*"))
 
 
@@ -1577,9 +1575,7 @@ class Orchestrator:
         try:
             if access == "build":
                 options = {
-                    "rules": session_rules(
-                        run.permissions, run.general, run.linked
-                    ),
+                    "rules": session_rules(run.permissions, run.general, run.linked),
                     "network": True,
                     "hosts": sorted(run.hosts),
                     "project_config": True,

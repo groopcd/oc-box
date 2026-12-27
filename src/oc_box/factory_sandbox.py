@@ -758,7 +758,9 @@ def command_setup(processes, variables):
     lines = f"ulimit -u {processes:d} 2>/dev/null\n"
     if variables:
         exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in variables.items())
-        lines += 'if [ "${OPENCODE_SESSION_ID-}" ] && [ ! "${OC_BOX_COMMAND-}" ]; then\n'
+        lines += (
+            'if [ "${OPENCODE_SESSION_ID-}" ] && [ ! "${OC_BOX_COMMAND-}" ]; then\n'
+        )
         lines += f"  export OC_BOX_COMMAND=1 {exports}\nfi\n"
     return lines
 
