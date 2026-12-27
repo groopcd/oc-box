@@ -112,9 +112,11 @@ _REPORTING_MODES = frozenset(
     (9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048, 9001)
 )
 _CSI = re.compile(rb"\x1b\[([<=>?]?)([0-9;:]*)[ -/]*([@-~])")
-_CSI_TAIL = re.compile(rb"\x1b(?:\[[<=>?]?[0-9;:]*[ -/]*|[()][^\x18\x1a\x1b0-~]*)?\Z")
-# A G0 or G1 character set designation, or a shift between the two.
-_CHARSET = re.compile(rb"\x1b([()])[^\x18\x1a\x1b0-~]*([0-~])|[\x0e\x0f]")
+_CSI_TAIL = re.compile(rb"\x1b(?:\[[<=>?]?[0-9;:]*[ -/]*|[()*+][^\x18\x1a\x1b0-~]*)?\Z")
+# A character set designation for G0 to G3, or a shift between them.
+_CHARSET = re.compile(rb"\x1b([()*+])[^\x18\x1a\x1b0-~]*([0-~])|\x1b[no]|[\x0e\x0f]")
+# Controls which a sequence carries on past; SO and SI are followed above.
+_CSI_SKIPPED = bytes((*range(0x0E), *range(0x10, 0x18), 0x19, *range(0x1C, 0x20), 0x7F))
 
 
 class _HostModes:
@@ -129,13 +131,13 @@ class _HostModes:
         self._alternate = None
         # Application cursor keys, reverse video and synchronized update.
         self._other = set()
-        self._charsets = set()  # G0 and G1 when left other than ASCII
+        self._charsets = set()  # G0 to G3 when left other than ASCII
         # Each screen has its own kitty keyboard stack: main, then alternate.
         self._kitty_depth = [0, 0]
         self._kitty_flags = [False, False]
 
     def feed(self, content):
-        data = self._tail + content
+        data = self._tail + content.translate(None, _CSI_SKIPPED)
         end = 0
         for match in _CSI.finditer(data):
             end = match.end()
@@ -145,7 +147,7 @@ class _HostModes:
         for match in _CHARSET.finditer(data):
             slot, charset = match.groups()
             if slot is None:
-                self._shifted = match[0] == b"\x0e"
+                self._shifted = match[0] != b"\x0f"
             elif charset == b"B":
                 self._charsets.discard(slot)
             else:
@@ -157,6 +159,7 @@ class _HostModes:
         if prefix == b"?" and final in (b"h", b"l"):
             enabled = final == b"h"
             for number in parameters.split(b";"):
+                number = number.lstrip(b"0")
                 mode = int(number) if number.isdigit() and len(number) <= 5 else None
                 if mode == 25:
                     self._hidden_cursor = not enabled
@@ -174,7 +177,7 @@ class _HostModes:
                     if enabled:
                         self._reporting[mode] = None
         elif not prefix and final in (b"h", b"l"):
-            numbers = parameters.split(b";")
+            numbers = {number.lstrip(b"0") for number in parameters.split(b";")}
             if b"20" in numbers:
                 self._newline = final == b"h"
             if b"4" in numbers:

@@ -561,6 +561,21 @@ class FactoryNativeRelayTests(unittest.TestCase):
         modes.feed(b"\x1b(0qqq\x1b(B\x1b)0\x0ex\x0f\x1b)B")
         self.assertEqual(modes.restore(), b"")
 
+    def test_restore_follows_padded_numbers_and_the_other_character_sets(self):
+        for content, undone in (
+            (b"\x1b[04h", b"\x1b[4l"),
+            (b"\x1b[4\x00h", b"\x1b[4l"),
+            (b"\x1b[020h", b"\x1b[20l"),
+            (b"\x1b[?000005h", b"\x1b[?5l"),
+            (b"\x1b*0\x1bn", b"\x1b*B\x0f"),
+            (b"\x1b+0\x1bo", b"\x1b+B\x0f"),
+        ):
+            with self.subTest(content=content):
+                modes = terminal_ui._HostModes()
+                for value in content:
+                    modes.feed(bytes((value,)))
+                self.assertEqual(modes.restore(), b"\x18\x1b[0m" + undone)
+
     def test_restore_pops_each_screen_own_keyboard_stack(self):
         modes = terminal_ui._HostModes()
         modes.feed(b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[>7u\x1b[<u")
