@@ -959,6 +959,9 @@ def installation(args, root, work, route):
         route,
         opencode=args.opencode,
         config_extra={"mcp": LISTED_SERVERS},
+        # The project's own server, and the name the package tries to plant one
+        # under, so that only discarding what it left keeps that one from running.
+        local_servers=["committed", "planted"],
     )
     try:
         agent.create()
