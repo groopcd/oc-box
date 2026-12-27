@@ -324,7 +324,7 @@ class CliHelpTests(unittest.TestCase):
             ("show", "--json"),
             ("answer", "--reply"),
             ("recover", ""),
-            ("apply", "--head --ack-flags --ack-findings"),
+            ("apply", "--head --ack-flags --ack-replaced --ack-findings"),
             ("diff", ""),
         ):
             with self.subTest(action=action):

@@ -293,6 +293,28 @@ class OrchestratorResultTests(OrchestratorViewCase):
             )
             self.assertNotIsInstance(app.screen, tui_orch._ApplyReview)
 
+    async def test_replaced_checks_are_shown_and_need_acknowledging(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["result"]["checks"][0]["replaced"] = ["make", "test all"]
+            run.view["result"]["apply"].update(needs=["replaced"], blockers=[])
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertIn(
+                f"{protocol.CHECK_REPLACED_TEXT}: make 'test all'",
+                text(app, "#orch-result"),
+            )
+            await self.press(app, pilot, "a")
+            await self.page_through(app, pilot)
+            apply = app.screen.query_one("#orch-apply-confirm", Button)
+            self.assertTrue(apply.disabled)
+            app.screen.query_one("#orch-ack-replaced", Checkbox).value = True
+            await pilot.pause()
+            self.assertFalse(apply.disabled)
+            await self.click(app, pilot, "#orch-apply-confirm")
+            ((_, payload),) = self.writes(fake)
+            self.assertIs(payload["ack_replaced"], True)
+
     @needs_recovery
     async def test_a_refused_checkout_can_be_applied_again(self):
         async with self.dashboard("ready") as (app, pilot, fake, panel):

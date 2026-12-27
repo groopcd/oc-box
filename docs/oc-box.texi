@@ -777,6 +777,10 @@ With plan approval @code{ask}, the run waits after planning. The plan lists the 
 
 The planner is told that a check copy holds only the system's tools and what the dependency files in the project's top folder install. Before the plan is offered, or before agents start with @code{start}, its checks run once on your committed code, unchanged, in such a copy. When one does not pass, the planner sees its name, exit status and the end of its output, and may revise the checks once. It can give a failing check a new command under the same name, and add checks while there is room for four; it may keep one that should fail until the work is done. It cannot drop a check: one it leaves out is kept. The plan says for each check whether it passes or fails on the unchanged code now, shows the original command of each one the planner replaced, and says which it tried to drop.
 
+A new command can run less than the one it replaces, for example only the tests that passed. So a replacement stays marked: the results show the command that ran and the one the planner replaced, reviewers are given both, and applying needs your acknowledgement (@code{--ack-replaced}). A replaced check that fails still blocks apply.
+
+The planner uses one task for a small or tightly coupled change. Builders are told not to work around a bug they find that their task does not cover, but to report it in a note and in their final answer.
+
 Permissions decide what builders, and the agent that resolves conflicts, may do and ask you while they work. They follow the permission rules of your workspace's @code{general} subagent, so they can use what it can: file and shell tools, web search and fetch, Code Mode, subagents, skills, and MCP and plugin tools.
 
 @itemize @bullet
@@ -809,9 +813,9 @@ If Factory cannot read your @code{general} subagent's rules, the run warns you a
 
 Answer with @code{answer RUN_ID REQUEST_ID once}, @code{run} or @code{deny}, using the request ID that @code{show} prints. @code{once} allows this request. @code{run} also allows later requests from any agent of the run that match the patterns shown. @code{deny} refuses and tells the agent. @code{--reply} adds your own message to an answer.
 
-Nothing is allowed that cannot be shown to you in full. A request with more than 8 commands, or with a command over 1000 bytes or containing control or format characters, such as zero-width or direction override characters, offers only @code{deny}; denying it tells the agent to split it. When only the patterns for @code{run} do not fit, it offers @code{once} and @code{deny}. Four questions are shown at once; others wait their turn.
+Nothing is allowed that cannot be shown to you in full. A long command is shown whole: @code{show} prints it and the screens page through it. A request with more than 64 commands or 32 KiB of them, or containing control or format characters, such as zero-width or direction override characters, offers only @code{deny}; denying it tells the agent to split it. @code{run} also needs what it would allow to fit: at most 8 patterns of 1000 bytes each. Otherwise the request offers @code{once} and @code{deny}. Up to four questions are shown at once, fewer when they are long; others wait their turn.
 
-In Studio, the dashboard and the @code{/factory} screens you allow, approve and apply what has been shown to you. Allowing and approving a plan need the whole request or plan to have been on screen. Applying needs the flagged files and reviewers' objections on screen, and in the dashboard the whole results window. Buttons in Studio and the dashboard also stay inactive for 0.8 seconds after they appear or change, so a repeated key or a double click cannot act on unread text.
+In Studio, the dashboard and the @code{/factory} screens you allow, approve and apply what has been shown to you. Allowing and approving a plan need the whole request or plan to have been on screen. Applying needs the flagged files, replaced checks and reviewers' objections on screen, and in the dashboard the whole results window. Buttons in Studio and the dashboard also stay inactive for 0.8 seconds after they appear or change, so a repeated key or a double click cannot act on unread text.
 
 These prompts are not a security boundary: an agent with a shell could change its own permission rules. The sandbox is the boundary, and neither @code{auto} nor @code{start} widens it. Plan approvals and answers given in the @code{/factory} screens can also be forged by other programs in the workspace; see @code{factory — the /factory screens}.
 
@@ -851,7 +855,9 @@ A remote server of the workspace with a stored sign-in (OAuth) or an @code{ident
 A remote server of the project's configuration is connected to from the agent's sandbox, with what the committed files say, over the network agents have.
 @end itemize
 
-The plan you approve lists each server builders get, for a local one with its program and the names of its environment variables, never their values or its arguments, and each one left out with its reason. That list is fixed for the run. It does not apply @code{policies}: a server one refuses is listed, and agents do not get it. An agent's timeline names each server of yours that it lacks, also one that did not start.
+The plan you approve lists each server those two configurations define: each one builders get, for a local one with its program and the names of its environment variables, never their values or its arguments, and each one left out with its reason. That list is fixed for the run. It does not apply @code{policies}: a server one refuses is listed, and agents do not get it. An agent's timeline names each server of your workspace's configuration that it lacks, also one that did not start.
+
+A server that a plugin adds is in neither list, and no timeline names it: it appears only once an agent's OpenCode runs the plugin. A local one still starts only when you listed its name, and a remote one is connected to from the agent's sandbox, as the plugin sets it up.
 
 Their tools run without asking wherever your rules allow them, in @code{ask} too, including tools that post, change or delete things elsewhere. A @code{deny} rule blocks them. Plugins are code: yours and your project's run inside agents and can start programs themselves, whatever @code{tool-keys} lists.
 
@@ -945,7 +951,7 @@ A builder that fails, reaches a limit, or reports a blocker without changing any
 
 A plan or a question is approved or allowed only after all of it has been on screen, a second after the last row. Jumping to the end does not count, nor do rows under a dialog or a toast. Stop, discard and remove use a list that starts on keeping what there is. A finished run that keeps no results is only removed.
 
-**Apply** is confirmed on your computer, not inside the workspace: @code{y} pauses OpenCode, and the host's own screen shows the results, the changes to flagged files and the reviewers' objections, then asks for a random code. Nothing is applied without it. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone; it says so and offers the whole diff there.
+**Apply** is confirmed on your computer, not inside the workspace: @code{y} pauses OpenCode, and the host's own screen shows the results, the changes to flagged files, the replaced checks and the reviewers' objections, then asks for a random code. Nothing is applied without it. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone; it says so and offers the whole diff there.
 
 An apply that did not finish is recovered on your computer. The run's screen shows the command, @code{oc-box factory recover RUN_ID}, to run in the project folder.
 
@@ -957,7 +963,7 @@ To turn this off, save @code{oc-box preferences --factory off} for the workspace
 
 @section factory — checks, reviews and apply
 
-When the builders finish, their commits are merged in task order; work they left uncommitted is committed for them. Text conflicts go to a resolver agent. Binary conflicts and unresolved conflicts fail the run.
+When the builders finish, their commits are merged in task order; work they left uncommitted is committed for them. Text conflicts go to a resolver agent. Binary conflicts and unresolved conflicts fail the run. The results list the files that collided and say whether they were resolved.
 
 The resolver's copy holds the builders' work, so its OpenCode takes no configuration from it: no project @code{opencode.json}, plugins, skills or agents. It keeps your own setup without local MCP servers, formatters, language servers and relative skill folders, gets your committed @code{AGENTS.md}, and sees nested @code{AGENTS.md} files the builders changed as they were before the run. When a nested @code{AGENTS.md} collided, it settles it in @code{AGENTS.md.factory-collided} beside it, so that neither side's text instructs it, and the result goes back to @code{AGENTS.md}.
 
@@ -965,7 +971,7 @@ The checks in the plan, at most four, run offline on a fresh copy: dependencies 
 
 A failed check fails the run, which names it, and those changes can never be applied. The run keeps its work until you discard it: @code{diff} and @code{show} still give the diff, the changed and flagged files and the reviews, and @code{output RUN_ID CHECK} what the checks printed. As for changes waiting to be applied, review findings and check output last only while the coordinator runs. An earlier release shows such a run as waiting to be applied, with apply blocked by the failed check.
 
-Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. When a review requests changes, applying needs @code{--ack-findings}. A missing or unreadable review blocks apply.
+Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. When a review requests changes, applying needs @code{--ack-findings}. When the planner replaced a check, applying needs @code{--ack-replaced}. A missing or unreadable review blocks apply.
 
 Files that could run or instruct later are flagged: for example OpenCode settings and plugins, Git hooks, CI, build files, scripts, executables, symbolic links, ignore rules, files your ignore rules hide, and content that is binary or too large to show. Read them; applying then needs @code{--ack-flags}. At most 100 flagged entries are listed, most pressing first, with folders of many files summed up. You can still apply when there are more, and the diff shows every changed file, binary and very large ones by size and hash. A submodule change, an unsafe path, a link leaving the project or a diff over 8 MiB fails the run.
 
@@ -1007,7 +1013,7 @@ Starting a run, applying and recovering need the workspace open.
 
 Logging out of the host may end the coordinator or the container; this depends on the system and has not been tested.
 
-The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in @code{orch-v1.json}. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only. Changes waiting to be applied, and those of runs whose checks failed, are kept in the workspace's private home.
+The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in @code{orch-v1.json}, and which runs had a check replaced, in @code{replaced-v1.json}. An earlier release reads such a run as one whose checks failed, so it cannot apply it. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only. Changes waiting to be applied, and those of runs whose checks failed, are kept in the workspace's private home.
 
 While the container keeps running, the coordinator stays as long as a run is unfinished or keeps work after failed checks, including one whose changes wait for you, so that its plan, findings and check output are there when you come back. It holds up neither quitting nor starting, @code{reset} or @code{backup}. It exits:
 
@@ -1030,7 +1036,7 @@ If the window closed without a normal quit, a coordinator that still holds runs 
 
 Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, run @code{oc-box stop}: it interrupts working runs, and runs waiting to be applied or keeping work carry over. With no run unfinished or keeping work, @code{oc-box factory shutdown} is enough. A coordinator from a build that had the [removed workflows](#factory--removed-workflows) no longer shows their runs, and ending it interrupts them. One from before the orchestrator is refused with a message to stop it; @code{oc-box stop} ends it.
 
-Once the coordinator has ended, @code{runs} lists the saved runs, by ID, without starting anything. With the workspace open, @code{show RUN_ID} starts a coordinator again, which first rereads the saved changes. You can still read the diff and apply, or for a run whose checks failed only read and discard. The file list, flagged files and the verdicts of checks and reviews are kept; the plan, notes, check commands and output and review findings are not, and the result says so. Runs that were working are marked interrupted, and nothing resumes by itself.
+Once the coordinator has ended, @code{runs} lists the saved runs, by ID, without starting anything. With the workspace open, @code{show RUN_ID} starts a coordinator again, which first rereads the saved changes. You can still read the diff and apply, or for a run whose checks failed only read and discard. The file list, flagged files and the verdicts of checks and reviews are kept; the plan, notes, check commands and output and review findings are not, and the result says so. That the planner replaced a check is kept too, without its commands, and apply still needs @code{--ack-replaced}. Runs that were working are marked interrupted, and nothing resumes by itself.
 
 The screens list saved runs while Factory is stopped, and start it only when you ask: @code{g} or a new goal in the dashboard, @code{n} or @code{s} on the @code{/factory} screens, or **Start Factory** in Studio.
 

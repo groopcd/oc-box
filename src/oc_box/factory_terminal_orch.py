@@ -255,6 +255,17 @@ def _review_lines(review):
     return lines
 
 
+def replaced_lines(check):
+    """What a result says under a check the planner replaced."""
+    if "replaced" not in check:
+        return []
+    if not check["replaced"]:
+        return [f"    {protocol.CHECK_LOST_TEXT}"]
+    runs = [f"    Runs: {command_text(check['argv'])}"] if check["argv"] else []
+    before = command_text(check["replaced"])
+    return [*runs, f"    {protocol.CHECK_REPLACED_TEXT}: {before}"]
+
+
 def _result_text(run):
     result = run["result"]
     plural = "" if result["files_total"] == 1 else "s"
@@ -278,7 +289,7 @@ def _result_text(run):
         if result["flags_total"] > len(result["flags"]):
             lines.append(f"  … {result['flags_total'] - len(result['flags'])} more")
     if result["conflicts"]:
-        lines.append("Conflicts")
+        lines.append(f"Conflicts, {protocol.conflict_outcome(run)}")
         lines.extend(f"  {_one(path)}" for path in result["conflicts"])
     lines.append("Checks")
     if result["details_lost"]:
@@ -290,6 +301,7 @@ def _result_text(run):
         if check["baseline"] != "not-run":
             line += f" · on the base commit: {check['baseline']}"
         lines.append(line)
+        lines.extend(replaced_lines(check))
     lines.append("Reviews")
     for review in result["reviews"]:
         lines.extend(_review_lines(review))
@@ -374,6 +386,15 @@ def flagged_changes(result, diff):
         lines.append("Their changes follow.")
         chosen = "".join(part for path in paths for part in sections[path])
     return "\n".join(lines) + "\n", chosen.removesuffix("\n")
+
+
+def _replaced_text(result):
+    lines = ["\nThe checks the planner replaced"]
+    for check in result["checks"]:
+        if "replaced" in check:
+            lines.append(f"  {_one(check['name'])}: {check['state']}")
+            lines.extend(replaced_lines(check))
+    return "\n".join(lines) + "\n"
 
 
 def _objections_text(result):
@@ -541,9 +562,10 @@ class _Confirm:
         if result["details_lost"] and not self.offer_diff(run):
             self.note("Nothing was applied.")
             return False
-        acknowledged = {"flags": False, "findings": False}
+        acknowledged = {"flags": False, "replaced": False, "findings": False}
         for need, prompt in (
             ("flags", "confirm you checked the flagged files"),
+            ("replaced", "apply although the planner replaced checks"),
             ("findings", "apply despite the reviewers' objections"),
         ):
             if need in apply["needs"]:
@@ -561,14 +583,17 @@ class _Confirm:
         ):
             self.note("The code did not match. Nothing was applied.")
             return False
+        payload = {
+            "run_id": run["id"],
+            "head": result["head"],
+            "ack_flags": acknowledged["flags"],
+            "ack_findings": acknowledged["findings"],
+        }
+        if acknowledged["replaced"]:  # an older coordinator takes no such key
+            payload["ack_replaced"] = True
         return self.change(
             "orch_apply",
-            {
-                "run_id": run["id"],
-                "head": result["head"],
-                "ack_flags": acknowledged["flags"],
-                "ack_findings": acknowledged["findings"],
-            },
+            payload,
             generation,
             "Apply requested.",
         )
@@ -597,6 +622,8 @@ class _Confirm:
 
     def evidence(self, run, need):
         """What an acknowledgement is about, read through."""
+        if need == "replaced":
+            return self.read_through(_replaced_text(run["result"]))
         if need == "findings":
             return self.read_through(_objections_text(run["result"]))
         diff = self.diff_text(run)

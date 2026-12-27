@@ -1,6 +1,8 @@
 """The Factory screens inside OpenCode: their Node tests, and that they say what
 the coordinator, the host's confirmation and the command line say."""
 
+import contextlib
+import io
 import json
 import re
 import shutil
@@ -11,7 +13,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from oc_box import factory_client, factory_orch, factory_sandbox, factory_terminal_orch
+from oc_box import factory_cli, factory_client, factory_orch, factory_sandbox
+from oc_box import factory_terminal_orch, web_manager_orch
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_text, factory_ui_gateway, factory_ui_relay, installation
 from oc_box import ui_state
@@ -151,7 +154,8 @@ class ScreenRuleTests(unittest.TestCase):
             "NETWORK_WARNING HIDDEN_NOTICE HIDDEN_PATTERNS_NOTICE DIRECTORY "
             "ACTIVE_STATES GOAL_BYTES ANSWER_BYTES MESSAGE_BYTES BASELINE_TEXT "
             "KEPT_SUFFIX KEPT_TEXT REQUEST_WORDS REQUEST_WARNINGS SYSTEM_INSTALLS_TEXT "
-            "CHECK_REPLACED_TEXT CHECK_RESTORED_TEXT SERVERS_TITLE SERVERS_WARNING "
+            "CHECK_REPLACED_TEXT CHECK_RESTORED_TEXT CHECK_LOST_TEXT "
+            "SERVERS_TITLE SERVERS_WARNING "
             "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE PROJECT_REMOTE_TEXT "
             "PROJECT_LOCAL_TEXT"
         ).split()
@@ -209,6 +213,45 @@ class ScreenRuleTests(unittest.TestCase):
                 text = factory_terminal_orch._result_text(run)
                 self.assertEqual([x for x in lines(text) if x not in lines(shown)], [])
         self.assertTrue(compared)
+
+    def test_replaced_checks_and_conflicts_read_the_same_everywhere(self):
+        run = next(v for v in runs() if v.get("result") and v["state"] == "ready")
+        check = {
+            "name": "unit",
+            "argv": ["python3", "-m", "unittest"],
+            "state": "passed",
+            "baseline": "passed",
+            "exit": 0,
+            "replaced": ["make", "test all"],
+        }
+        lost = {**check, "name": "lost", "argv": [], "replaced": []}
+        result = {**run["result"], "checks": [check, lost], "conflicts": ["a.py"]}
+        unresolved = {**result, "files": [], "files_total": 0}
+        views = [
+            {**run, "result": result},
+            {**run, "state": "failed", "reason": "agent", "result": unresolved},
+            {**run, "state": "combining", "result": unresolved},
+        ]
+        screens = node(
+            "console.log(JSON.stringify(input.map(rules.resultText)))", views
+        )
+        words = ("resolved", "not resolved", "being resolved")
+        for view, shown, word in zip(views, screens, words):
+            self.assertEqual(protocol.conflict_outcome(view), word)
+            self.assertIn(f"\nConflicts, {word}\n", shown)
+            host = factory_terminal_orch._result_text(view)
+            self.assertEqual([x for x in lines(host) if x not in lines(shown)], [])
+            command_line = io.StringIO()
+            with contextlib.redirect_stdout(command_line):
+                factory_cli._print_result(protocol, view, view["result"])
+            said = command_line.getvalue()
+            self.assertIn(f"  Conflict {word}: a.py\n", said)
+            self.assertIn("    The planner replaced: make 'test all'\n", said)
+            studio = web_manager_orch._words(view)["conflicts"]
+            self.assertEqual(studio, f"Conflicts, {word}")
+        self.assertIn("    The planner replaced: make 'test all'\n", screens[0])
+        self.assertIn("    Runs: python3 -m unittest\n", screens[0])
+        self.assertIn(protocol.CHECK_LOST_TEXT, screens[0])
 
     def test_actions_are_offered_as_the_coordinator_decides(self):
         states = protocol.RUN_STATES

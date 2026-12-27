@@ -26,7 +26,9 @@ OPENCODE = "/opt/oc-box/runtime/bin/opencode"
 GOAL = "Add a greet(name) function and a unit test for it."
 NOTE = "greet(name) returns Hello, <name>!"
 # The commands of the child's SCENARIO-LONG script.
-SHOWN, HIDDEN = ["printf '%s' " + "long " * words + "end" for words in (170, 260)]
+SHOWN, LONGER, HIDDEN = [
+    "printf '%s' " + "long " * words + "end" for words in (170, 900, 6600)
+]
 ENDED = ("Ready to apply", "Applied", "Failed", "Stopped", "Unconfirmed")
 QUESTIONS = """() => Array.from(
   document.querySelectorAll("[data-orch-requests] section"),
@@ -341,16 +343,21 @@ class Flow:
 
     def long_commands(self):
         expect = self.expect
-        self.start("SCENARIO-LONG run two commands", "start", "ask")
-        ident, subject, _, card = self.question(180)
-        assert subject == SHOWN, subject
-        once = self.button("Allow once", card)
-        expect(once).to_be_enabled()
-        expect(self.button("Deny", card)).to_be_enabled()
-        self.read(card)
-        self.allow(once)
-        expect(card).to_have_count(0, timeout=30_000)
-        _, subject, _, card = self.question(120, answered={ident})
+        self.start("SCENARIO-LONG run three commands", "start", "ask")
+        answered = set()
+        for wanted in (SHOWN, LONGER):
+            ident, subject, _, card = self.question(180, answered=answered)
+            assert subject == wanted, len(subject)
+            once = self.button("Allow once", card)
+            expect(once).to_be_visible()
+            if wanted == LONGER:  # too long for the screen: not before it is read
+                expect(once).to_have_attribute("aria-disabled", "true")
+            expect(self.button("Deny", card)).to_be_enabled()
+            self.read(card)
+            self.allow(once)
+            expect(card).to_have_count(0, timeout=30_000)
+            answered.add(ident)
+        _, subject, _, card = self.question(120, answered=answered)
         assert subject != HIDDEN and len(subject) < len(HIDDEN), len(subject)
         expect(card).to_contain_text("it can only be denied")
         expect(self.button("Allow once", card)).to_be_hidden()

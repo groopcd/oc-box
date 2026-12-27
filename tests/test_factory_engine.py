@@ -579,6 +579,43 @@ class TurnEndTests(unittest.TestCase):
             self.server.replies, ["/api/session/ses_child/permission/per_1/reply"]
         )
 
+    def test_long_commands_are_sent_whole_as_far_as_a_view_shows_them(self):
+        limits = protocol.COMMAND_BYTES, protocol.COMMAND_PARTS
+        self.assertEqual(
+            limits, (factory_engine._COMMAND_BYTES, factory_engine._COMMAND_PARTS)
+        )
+        size, parts = limits
+        for resources, whole in (
+            (["x" * size], True),
+            (["x"] * parts, True),
+            (["x" * (size + 1)], False),
+            (["x" * (size // 2 + 1)] * 2, False),
+            (["\u00e9" * (size // 2 + 1)], False),
+            (["x"] * (parts + 1), False),
+        ):
+            with self.subTest(count=len(resources), length=len(resources[0])):
+                item = {"id": "p", "action": "shell", "resources": resources}
+                (asked,) = factory_engine._questions([item], None)
+                self.assertEqual(asked["complete"], whole)
+                if whole:
+                    self.assertEqual(asked["resources"], resources)
+                else:
+                    self.assertLessEqual(len(asked["resources"]), 16)
+                    self.assertLessEqual(max(map(len, asked["resources"])), 1000)
+
+    def test_questions_that_do_not_fit_one_event_follow_later(self):
+        # Escaped for the line, control characters take six times their room.
+        item = {"action": "shell", "resources": ["\x01" * protocol.COMMAND_BYTES]}
+        pending = [{**item, "id": f"per_{n}"} for n in range(16)]
+        asked = factory_engine._questions(pending, None)
+        self.assertLess(len(json.dumps(asked)), factory_engine.LINE_LIMIT)
+        self.assertEqual(
+            [q["id"] for q in asked], [f"per_{n}" for n in range(len(asked))]
+        )
+        self.assertLess(0, len(asked))
+        self.assertLess(len(asked), 16)
+        self.assertTrue(all(q["complete"] for q in asked))
+
     def test_a_subagents_activity_joins_the_timeline_without_the_latest_line(self):
         self.server.children = [{"id": "ses_child"}]
         self.poll(3)

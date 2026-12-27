@@ -65,6 +65,12 @@ def _words(run):
         "network": protocol.NETWORK_WARNING,
         "check_replaced": protocol.CHECK_REPLACED_TEXT,
         "check_restored": protocol.CHECK_RESTORED_TEXT,
+        "check_lost": protocol.CHECK_LOST_TEXT,
+        "conflicts": (
+            f"Conflicts, {protocol.conflict_outcome(run)}"
+            if result.get("conflicts")
+            else ""
+        ),
         "setup": protocol.setup_sections(setup) if setup else [],
         "details_lost": (
             protocol.DETAILS_LOST_TEXT if result.get("details_lost") else ""

@@ -900,7 +900,7 @@ class FakeOrchestrator:
         self.revision += 1
         return {"ok": True, "removed": len(gone)}
 
-    def _orch_apply(self, run_id, head, ack_flags, ack_findings):
+    def _orch_apply(self, run_id, head, ack_flags, ack_findings, ack_replaced=False):
         run = self._find(run_id)
         view = run.view
         if view["state"] != "ready":
@@ -910,9 +910,12 @@ class FakeOrchestrator:
         apply = view["result"]["apply"]
         if set(apply["blockers"]) - {"checkout"}:  # "checkout" may be retried
             raise FactoryError("not-appliable")
-        if ("flags" in apply["needs"] and not ack_flags) or (
-            "findings" in apply["needs"] and not ack_findings
-        ):
+        acknowledged = {
+            "flags": ack_flags,
+            "replaced": ack_replaced,
+            "findings": ack_findings,
+        }
+        if not all(acknowledged[need] for need in apply["needs"]):
             raise FactoryError("ack-required")
         view["state"] = "applying"
         apply["blockers"] = []

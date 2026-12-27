@@ -198,6 +198,11 @@ def _orchestrator_commands(command, run_command):
         "--ack-flags", action="store_true", help="confirm the flagged files"
     )
     apply.add_argument(
+        "--ack-replaced",
+        action="store_true",
+        help="confirm the checks the planner replaced",
+    )
+    apply.add_argument(
         "--ack-findings", action="store_true", help="confirm the reviewers' objections"
     )
     run_command(
@@ -356,6 +361,11 @@ def _print_run(protocol, run):
 
 
 def _print_result(protocol, run, result):
+    if __package__:
+        from .factory_terminal_orch import replaced_lines  # worded as the screens do
+    else:
+        from factory_terminal_orch import replaced_lines
+
     print(f"Result head: {result['head']} ({result['files_total']} files)")
     for file in result["files"]:
         counts = (
@@ -371,7 +381,7 @@ def _print_result(protocol, run, result):
     if (more := result["flags_total"] - len(result["flags"])) > 0:
         print(f"  Flagged: \u2026 {more} more not shown")
     for path in result["conflicts"]:
-        print(f"  Conflict resolved: {path}")
+        print(f"  Conflict {protocol.conflict_outcome(run)}: {path}")
     for check in result["checks"]:
         base = (
             "" if check["baseline"] == "not-run" else f", on base {check['baseline']}"
@@ -379,6 +389,8 @@ def _print_result(protocol, run, result):
         # What is left of the checks after a restart is one line, not a check.
         label = check["name"] if result["details_lost"] else f"Check {check['name']}"
         print(f"  {label}: {check['state']}{base}")
+        for line in replaced_lines(check):
+            print(line)
     if not result["checks"]:
         print("  Checks: not tested")
     if result["details_lost"]:
@@ -678,6 +690,8 @@ def _orchestrate(box, client, path, data, args):
                 "ack_flags": args.ack_flags,
                 "ack_findings": args.ack_findings,
             }
+            if args.ack_replaced:  # an older coordinator takes no such key
+                payload["ack_replaced"] = True
             write("orch_apply", payload, view)
         else:
             write("orch_recover", run, view)

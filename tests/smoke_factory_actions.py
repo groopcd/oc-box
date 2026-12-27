@@ -39,6 +39,7 @@ from oc_box import (  # noqa: E402
     factory_client,
     factory_orch_daemon,
     factory_orch_host,
+    factory_orch_protocol,
     factory_terminal,
     factory_terminal_orch,
     factory_ui_channel,
@@ -85,7 +86,9 @@ class HelloTests(unittest.TestCase):
         self.assertEqual(hello(), "Hello!")
 """
 FETCH = "curl -sS -m 30 https://index.example.test/ ; true"
-TOO_LONG = "echo " + "x" * 1100  # more than a question can show
+TOO_LONG = "echo " + "x" * factory_orch_protocol.COMMAND_BYTES  # cannot be shown
+# Shown whole, over several screens: allowed only once all of it was read.
+LONG = "cat >/dev/null <<'E'\n" + "a long line of the heredoc\n" * 200 + "E"
 
 
 def script(goal, task):
@@ -100,6 +103,7 @@ def script(goal, task):
             shell("mkdir -p docs"),
             shell("mkdir -p docs/more"),  # "for this run" covers it
             shell(TOO_LONG),
+            shell(LONG),
             write("hello.py", HELLO),
             write(".github/workflows/greet.yml", WORKFLOW),  # flagged files
             write("scripts/greet.sh", SCRIPT),
@@ -435,7 +439,8 @@ class Screens:
             if run["requests"]:
                 asked = run["requests"][0]
                 wanted = asked["host"] or asked["resources"][0]
-                if "w waiting" in self.term.text() and wanted[:30] in self.term.text():
+                shown = wanted.split("\n")[0][:30]  # the preview marks line ends
+                if "w waiting" in self.term.text() and shown in self.term.text():
                     return run, asked
             self.term.pump(0.4)
         raise AssertionError(f"the run never moved on:\n{self.term.text()}")
@@ -463,6 +468,8 @@ class Screens:
             self.press("enter", settle=1)
             self.wait("Denied.")
             return "Denied."
+        if wanted.startswith("cat >/dev/null"):
+            return self.allow_long(run_id, asked)
         if first:
             self.press("o", settle=0.1)
             self.check(
@@ -493,6 +500,27 @@ class Screens:
             said = "Allowed once."
         self.wait(said)
         return said
+
+    def allow_long(self, run_id, asked):
+        """A command of several screens: nothing until all of it was on screen."""
+
+        def waiting():
+            return any(r["id"] == asked["id"] for r in self.run(run_id)["requests"])
+
+        self.check("a long command is shown whole", asked["resources"] == [LONG])
+        self.wait("Read to the end first")
+        self.press("o", settle=1.5)
+        self.check("a long command is not allowed unread", waiting())
+        self.press("end", settle=1.5)
+        self.press("o", settle=1)
+        self.check("nor after a jump to its end", waiting() and self.has("rows seen"))
+        self.press("home", settle=1)
+        self.to_last_row()
+        self.term.capture("11-long-command-read")
+        self.wait("o allow once")
+        self.press("o", settle=1)
+        self.wait("Allowed once.")
+        return "Allowed once."
 
 
 def full_run(it, reviewer):

@@ -599,6 +599,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     never a value, argument or address. The workspace's come from the very setup
     builders are later given, made once; the project's from what the planner's
     own server reports for the base commit, never from a read of its files.
+    Servers that a plugin adds are in neither, as only a running agent has them;
+    the documentation says so.
   - A remote server the committed project config defines is not relayed: the
     agent's OpenCode connects to it over the agent's network, with what the
     committed files say. Factory adds no key of the user's to it.
@@ -666,6 +668,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     action and every resource displayed unclipped, `run` also every pattern,
     and the question must be among those shown. Quote each line of an agent's
     note so it cannot pose as another message.
+  - Long commands are shown whole (`COMMAND_BYTES`, `COMMAND_PARTS`): the
+    engine sends them uncut with its own copy of these limits, and both sides
+    keep what they list within one message (`QUESTION_BYTES`, `_questions`).
+    One-line previews may cut them; nothing that only previews may answer. A
+    surface must page or scroll the whole text: an inner scroll box would let
+    a read gate pass unread rows.
   - Match grant wildcards without backtracking.
   - Show what the user approves or compares (commands, patterns, paths, hosts,
     diffs, output, model names) through `factory_text.visible`, which writes out
@@ -709,6 +717,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Checks run offline, and model-written code is checked out only after the
     registry route is closed. A failed check, or a missing or invalid review,
     blocks apply, with no acknowledgement that lifts it.
+  - The planner may not remove checks. A replaced command can still run less, so
+    a result's check keeps it (`replaced`, empty once a restart lost it),
+    every surface shows it, reviewers get both commands, and apply needs
+    `ack_replaced`. Which runs had one is saved in `replaced-v1.json`;
+    `orch-v1.json` saves a passed one as `checks_passed` false, so that an
+    earlier release, or a lost list, never applies it unasked.
   - A failed check never discards finished work (`keeps_work`): the run is
     `failed`, names the checks, and keeps its results until the user discards,
     deletes or clears it. Making room never drops it, and it holds no lease and

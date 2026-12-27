@@ -174,7 +174,7 @@ _oc_box()
                 answer)
                     options+=" $selectors --reply"
                     (( positional == 2 )) && options+=' once run deny' ;;
-                apply) options+=" $selectors --head --ack-flags --ack-findings" ;;
+                apply) options+=" $selectors --head --ack-flags --ack-replaced --ack-findings" ;;
                 tool-keys) options+=" $selectors --allow --remove" ;;
                 delete-run|clear-finished) options+=" $selectors --confirm" ;;
                 *) options+=" $selectors" ;;

@@ -45,7 +45,8 @@ def plan(tasks=2, checks=1):
     }
 
 
-def result(*, flags=(), findings=False, check="passed"):
+def result(*, flags=(), findings=False, check="passed", replaced=False):
+    old = {"replaced": ["make", "test"]} if replaced else {}
     return {
         "head": HEAD,
         "files": [{"path": "a", "status": "M", "added": 1, "removed": 0}],
@@ -60,6 +61,7 @@ def result(*, flags=(), findings=False, check="passed"):
                 "state": check,
                 "baseline": "not-run",
                 "exit": 0 if check == "passed" else 1,
+                **old,
             }
         ],
         "reviews": [
@@ -76,7 +78,11 @@ def result(*, flags=(), findings=False, check="passed"):
             "allowed": check == "passed",
             "needs": [
                 need
-                for need, present in (("flags", flags), ("findings", findings))
+                for need, present in (
+                    ("flags", flags),
+                    ("replaced", replaced),
+                    ("findings", findings),
+                )
                 if present
             ],
             "blockers": [] if check == "passed" else ["checks"],
@@ -2328,10 +2334,12 @@ class SafetyTests(OrchestratorCase):
     def test_nothing_is_allowed_that_cannot_be_shown_in_full(self):
         run_id = self.building()
         seen = []
+        limit = protocol.COMMAND_BYTES
         hidden = {
-            "count": (["echo"] * 8 + ["rm -rf /"], {}),
-            "length": (["echo " + "a" * 995 + "; rm -rf /"], {}),
-            "bytes": (["echo " + "\u00e9" * 600], {}),
+            "count": (["echo"] * protocol.COMMAND_PARTS + ["rm -rf /"], {}),
+            "length": (["echo " + "a" * (limit - 5) + "; rm -rf /"], {}),
+            "bytes": (["echo " + "\u00e9" * (limit // 2)], {}),
+            "total": (["echo " + "a" * (limit // 2)] * 2, {}),
             "control": (["ls\x1b[2K\rrm -rf /"], {}),
             "cut": (["ls"], {"complete": False}),
             "action": (["ls"], {"action": "a" * 65}),
@@ -2345,7 +2353,7 @@ class SafetyTests(OrchestratorCase):
                 self.assertEqual(protocol.request_answers(request), ("deny",))
                 for choice in ("once", "run"):
                     self.refused(
-                        "request-hidden",
+                        "request-unreadable",
                         "orch_answer",
                         run_id=run_id,
                         request_id=request["id"],
@@ -2362,11 +2370,13 @@ class SafetyTests(OrchestratorCase):
             self.assertIn("Split it", reply["message"])
         self.assertEqual(self.orchestrator.runs[run_id].grants, set())
 
-        self.ask("per_nine", ["echo"] * 9)
+        # A long list is shown whole, but is more than a grant can name.
+        nine = [f"echo {n}" for n in range(9)]
+        self.ask("per_nine", nine)
         request = self.question(run_id, seen)
         seen.append(request["id"])
-        self.assertEqual(len(request["resources"]), protocol.REQUEST_ITEMS)
-        self.assertEqual(request["resources"][-1], "\u2026 2 more not shown")
+        self.assertEqual(request["resources"], nine)
+        self.assertEqual(protocol.request_answers(request), ("once", "deny"))
         self.answer(run_id, request, "deny")
 
         # Only what ``run`` would add is hidden: ``once`` is still offered.
@@ -2394,6 +2404,77 @@ class SafetyTests(OrchestratorCase):
         self.answer(run_id, request, "run")
         self.assertEqual(self.orchestrator.runs[run_id].grants, {("shell", "printf *")})
 
+    def test_a_long_command_is_shown_whole_and_can_be_allowed(self):
+        run_id = self.building()
+        long = "python3 - <<'E'\n" + "print('a')\n" * 900 + "E\nrm -rf build"
+        self.ask("per_long", [long, "tail -5"], save=["python3 *", "tail *"])
+        request = self.question(run_id)
+        self.assertEqual(request["resources"], [long, "tail -5"])
+        self.assertEqual(request["message"], "engine words")
+        self.assertEqual(protocol.request_answers(request), protocol.ANSWERS)
+        self.answer(run_id, request, "once")
+        self.until(lambda: self.engines.called("permission"))
+        self.assertEqual(self.engines.called("permission")[0]["decision"], "once")
+
+        # Too long to name in a grant, so only this once; hostile characters
+        # are still written out.
+        hostile = "echo " + "a" * 2000 + " \u05d0 rm"
+        self.ask("per_rtl", [hostile])
+        request = self.question(run_id, [request["id"]])
+        self.assertIn("\u27e6U+05D0\u27e7 rm", request["resources"][0])
+        self.assertNotIn("\u05d0", request["resources"][0])
+        self.assertEqual(protocol.request_answers(request), ("once", "deny"))
+        self.refused(
+            "request-hidden",
+            "orch_answer",
+            run_id=run_id,
+            request_id=request["id"],
+            answer="run",
+            message="",
+        )
+        seen = [request["id"]]
+        self.answer(run_id, request, "once")
+
+        # A format character in a long command still leaves only a denial.
+        self.ask("per_bidi", ["echo " + "a" * 2000 + " \u202e rm"])
+        request = self.question(run_id, seen)
+        self.assertEqual(request["message"], protocol.HIDDEN_NOTICE)
+        self.assertLessEqual(
+            len(request["resources"][0].encode()), protocol.RESOURCE_BYTES
+        )
+
+    def test_long_questions_wait_for_room_in_the_view(self):
+        run_id = self.building()
+        long = "echo " + "a" * (protocol.COMMAND_BYTES - 5)
+        items = [
+            {
+                "id": f"per_{n}",
+                "action": "shell",
+                "resources": [long],
+                "save": [],
+                "complete": True,
+                "message": "",
+            }
+            for n in range(4)
+        ]
+        self.engines.emit("requests", "t1", requests=items)
+        run = self.orchestrator.runs[run_id]
+        self.until(lambda: len(run.requests) == 4)
+        view = self.view(run_id)
+        (shown,) = view["requests"]
+        self.assertEqual(shown["resources"], [long])
+        self.assertFalse(view["truncated"])
+        self.refused(
+            "request-later",
+            "orch_answer",
+            run_id=run_id,
+            request_id=run.requests[1].id,
+            answer="once",
+            message="",
+        )
+        self.answer(run_id, shown, "once")
+        self.assertEqual(self.question(run_id, [shown["id"]])["resources"], [long])
+
     def test_a_question_beyond_those_shown_cannot_be_allowed(self):
         run_id = self.building()
         total = protocol.PENDING_REQUESTS + 1
@@ -2418,7 +2499,7 @@ class SafetyTests(OrchestratorCase):
         self.assertEqual(len(shown), protocol.PENDING_REQUESTS)
         hidden = {"id": run.requests[-1].id}
         self.refused(
-            "request-hidden",
+            "request-later",
             "orch_answer",
             run_id=run_id,
             request_id=hidden["id"],
@@ -2840,6 +2921,109 @@ class KeptWorkTests(StoredResultsCase):
         self.assertEqual(factory_orch._check_failure(run), "")
 
 
+class ReplacedCheckTests(StoredResultsCase):
+    """A check whose command the planner changed is applied only acknowledged."""
+
+    def replaced(self, **options):
+        self.result_options = {"replaced": True, **options}
+        run_id = self.start()
+        run = self.in_state(run_id, "ready", "failed")
+        self.until(lambda: self.engines.called("end"))
+        return run_id, run
+
+    def apply_run(self, run_id, **acknowledged):
+        return self.call(
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            ack_flags=True,
+            ack_findings=True,
+            **acknowledged,
+        )
+
+    def refused_apply(self, run_id, code, **acknowledged):
+        with self.assertRaises(factory_client.FactoryError) as raised:
+            self.apply_run(run_id, **acknowledged)
+        self.assertEqual(raised.exception.code, code)
+
+    def factory_file(self, name):
+        return self.registration.parent / "factory" / name
+
+    def test_apply_needs_the_replaced_checks_acknowledged(self):
+        run_id, run = self.replaced()
+        self.assertEqual(run["result"]["checks"][0]["replaced"], ["make", "test"])
+        self.assertEqual(run["result"]["apply"]["needs"], ["replaced"])
+        self.refused_apply(run_id, "ack-required")  # as an older client asks
+        self.refused_apply(run_id, "ack-required", ack_replaced=False)
+        self.apply_run(run_id, ack_replaced=True)
+        self.in_state(run_id, "applied")
+
+    def test_a_restart_keeps_asking_and_an_earlier_release_refuses(self):
+        run_id, _ = self.replaced()
+        self.shut_down()
+        (saved,) = json.loads(self.factory_file(protocol.STATE_FILE).read_text())[
+            "runs"
+        ]
+        # Known words only; to an earlier release the checks failed.
+        self.assertEqual(set(saved), set(factory_orch._SAVED))
+        self.assertEqual((saved["state"], saved["checks_passed"]), ("ready", False))
+        listed = self.factory_file(protocol.REPLACED_FILE)
+        self.assertEqual(
+            json.loads(listed.read_text()),
+            {"version": 1, "passed": [run_id], "failed": []},
+        )
+        self.assertEqual(listed.stat().st_mode & 0o777, 0o600)
+        (row,) = factory_orch_daemon.saved_runs(self.registration)
+        self.assertEqual((row["state"], row["reason"]), ("ready", None))
+
+        for _ in range(2):  # and again after the next restart
+            self.start_coordinator()
+            run = self.until(lambda: (r := self.view(run_id))["result"] and r)
+            self.assertEqual(run["result"]["checks"][0]["replaced"], [])
+            self.assertEqual(run["result"]["apply"]["needs"], ["replaced"])
+            self.refused_apply(run_id, "ack-required")
+            self.shut_down()
+        self.start_coordinator()
+        self.until(lambda: self.view(run_id)["result"])
+        self.apply_run(run_id, ack_replaced=True)
+        self.in_state(run_id, "applied")
+
+    def test_without_the_list_a_replaced_run_is_never_applied(self):
+        run_id, _ = self.replaced()
+        self.shut_down()
+        self.factory_file(protocol.REPLACED_FILE).unlink()
+        self.start_coordinator()
+        run = self.until(lambda: (r := self.view(run_id))["result"] and r)
+        self.assertEqual((run["state"], run["reason"]), ("failed", "checks"))
+        self.refused_apply(run_id, "not-appliable", ack_replaced=True)
+
+    def test_an_unreadable_list_stops_writes(self):
+        run_id, _ = self.replaced()
+        self.shut_down()
+        self.factory_file(protocol.REPLACED_FILE).write_text("{}")
+        self.start_coordinator()
+        self.refused(
+            "storage",
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            ack_flags=True,
+            ack_findings=True,
+            ack_replaced=True,
+        )
+
+    def test_a_failed_replaced_check_still_blocks_apply(self):
+        run_id, run = self.replaced(check="failed")
+        self.assertEqual((run["state"], run["reason"]), ("failed", "checks"))
+        self.refused_apply(run_id, "not-appliable", ack_replaced=True)
+        self.shut_down()
+        self.start_coordinator()
+        run = self.until(lambda: (r := self.view(run_id))["result"] and r)
+        self.assertEqual(run["result"]["checks"][0]["replaced"], [])
+        self.assertEqual(run["result"]["apply"]["blockers"], ["checks"])
+        self.refused_apply(run_id, "not-appliable", ack_replaced=True)
+
+
 class ReopenTests(StoredResultsCase):
     """After the coordinator stopped: what is saved, read again on request."""
 
@@ -3005,6 +3189,24 @@ class ReopenTests(StoredResultsCase):
             head=HEAD,
             ack_flags=False,
             ack_findings=False,
+            ack_replaced=False,
+        )
+        self.assertIn("Applied", applied)
+
+    def test_the_command_line_says_a_check_was_replaced_and_asks(self):
+        self.result_options = {"replaced": True}
+        run_id = self.ready()
+        shown = self.cli("show", run_id=run_id)
+        self.assertIn(f"\n    {protocol.CHECK_REPLACED_TEXT}: make test\n", shown)
+        self.assertIn(protocol.NEEDS_TEXT["replaced"], shown)
+        self.assertIn(f"--head {HEAD} --ack-replaced\n", shown)
+        applied = self.cli(
+            "apply",
+            run_id=run_id,
+            head=HEAD,
+            ack_flags=False,
+            ack_findings=False,
+            ack_replaced=True,
         )
         self.assertIn("Applied", applied)
 

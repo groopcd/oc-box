@@ -57,6 +57,8 @@ BACKGROUND_SECONDS = 120  # before a command left running no longer keeps an age
 _SUBAGENTS = 16  # whose activity is shown
 NOTES_PER_AGENT, NOTES_PER_RUN = 10, 40
 _NOTE_BYTES = 500
+# Of factory_orch_protocol: what one question can show its user.
+_COMMAND_BYTES, _COMMAND_PARTS = 32 * 1024, 64
 _NOTE_TARGETS = ("coordinator", "all", "t1", "t2", "t3", "t4", "t5", "t6")
 _NOTE_KINDS = ("finding", "interface", "blocker", "question")
 _REPLY_LIMIT = 200 * 1024  # an agent's final reply, within one protocol line
@@ -793,6 +795,40 @@ def _first_line(text):
     return str(text).strip().split("\n", 1)[0][:200]
 
 
+def _question(item, session):
+    """One permission request as the coordinator hears of it."""
+    resources = [str(r) for r in item.get("resources") or []]
+    complete = (
+        len(resources) <= _COMMAND_PARTS
+        and sum(len(r.encode("utf-8", "replace")) for r in resources) <= _COMMAND_BYTES
+    )
+    if not complete:  # it can only be denied: its start will do
+        resources = [r[:1000] for r in resources[:16]]
+    subagent = "A subagent asks. " if item.get("sessionID") != session else ""
+    return {
+        "id": str(item["id"]),
+        "action": str(item.get("action", ""))[:200],
+        "resources": resources,
+        # A cut list is never approved from an earlier grant.
+        "complete": complete,
+        "save": [str(r)[:1000] for r in item.get("save") or []][:16],
+        "message": subagent + str(item.get("message") or "")[:900],
+    }
+
+
+def _questions(pending, session):
+    """The pending requests, as many as fit one event; the rest follow once some
+    are answered."""
+    questions, room = [], LINE_LIMIT // 2
+    for item in pending[:16]:
+        question = _question(item, session)
+        room -= len(json.dumps(question))
+        if questions and room < 0:
+            break
+        questions.append(question)
+    return questions
+
+
 def _old_home(home):
     """The passwd home, where 2.1.338.dev0 stored runs, if it is another place."""
     try:
@@ -1512,30 +1548,7 @@ class Engine:
                 self.emit(
                     "requests",
                     member.id,
-                    requests=[
-                        {
-                            "id": str(item["id"]),
-                            "action": str(item.get("action", ""))[:200],
-                            "resources": [
-                                str(r)[:1000] for r in item.get("resources") or []
-                            ][:16],
-                            # A cut list is never approved from an earlier grant.
-                            "complete": len(item.get("resources") or []) <= 16
-                            and all(
-                                len(str(r)) <= 1000 for r in item.get("resources") or []
-                            ),
-                            "save": [str(r)[:1000] for r in item.get("save") or []][
-                                :16
-                            ],
-                            "message": (
-                                "A subagent asks. "
-                                if item.get("sessionID") != member.session
-                                else ""
-                            )
-                            + str(item.get("message") or "")[:900],
-                        }
-                        for item in pending[:16]
-                    ],
+                    requests=_questions(pending, member.session),
                 )
             page = self._api(member, "GET", base + "/message?order=desc&limit=50")[
                 "data"

@@ -44,7 +44,9 @@ ERRORS = {
     "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
     "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
     "request-gone": "That question no longer waits for an answer.",
-    "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
+    "request-hidden": "Not all that 'run' would allow can be shown, so nothing was allowed. Answer once, or deny.",
+    "request-unreadable": "Not all of this request can be shown, so nothing was allowed. It can only be denied.",
+    "request-later": "That question is not shown yet. Answer the ones shown first.",
     "agent-finished": "That agent has already finished.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
     "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
@@ -59,7 +61,7 @@ ERRORS = {
     "not-appliable": "These changes cannot be applied now. Read the run's results.",
     "workspace-stopped": "The workspace container is not running.",
     "owner-required": "Open the workspace with 'oc-box start' first.",
-    "ack-required": "Confirm the flagged files and review objections before applying.",
+    "ack-required": "Confirm the flagged files, replaced checks and review objections before applying.",
 }
 
 

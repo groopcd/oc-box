@@ -236,7 +236,7 @@ _FACTORY = b"""\
           <ul class="studio-orch-files" data-orch-files></ul>
         </div>
         <div data-orch-conflicts-box hidden>
-          <h4>Conflicts</h4>
+          <h4 data-orch-conflicts-title>Conflicts</h4>
           <ul class="studio-orch-files" data-orch-conflicts></ul>
         </div>
         <div data-orch-flags-box hidden>
@@ -255,13 +255,14 @@ _FACTORY = b"""\
         <p class="studio-orch-warning" data-orch-details-lost hidden></p>
         <form data-orch-apply method="post" autocomplete="off" hidden>
           <label data-orch-ack-flags><input type="checkbox" name="ack_flags" data-orch-guard aria-disabled="true"> I checked the flagged files</label>
+          <label data-orch-ack-replaced><input type="checkbox" name="ack_replaced" data-orch-guard aria-disabled="true"> I compared the replaced checks</label>
           <label data-orch-ack-findings><input type="checkbox" name="ack_findings" data-orch-guard aria-disabled="true"> Apply despite the reviewers' objections</label>
           <ul class="studio-orch-warnings" data-orch-blockers></ul>
           <div class="studio-orch-buttons">
             <button type="button" data-orch-diff>Review diff</button>
             <button type="submit" class="studio-orch-primary" data-orch-apply-button data-orch-guard aria-disabled="true">Apply to my checkout</button>
           </div>
-          <p class="studio-orch-read-hint" data-orch-apply-hint>Read the flagged files and objections to apply.</p>
+          <p class="studio-orch-read-hint" data-orch-apply-hint>Read the flagged files, replaced checks and objections to apply.</p>
         </form>
       </section>
     </div>

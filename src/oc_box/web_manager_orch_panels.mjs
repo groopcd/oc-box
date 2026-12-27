@@ -81,8 +81,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "attention-text", "attention-open", "others", "agent", "agent-name", "agent-meta", "agent-task",
     "agent-changes-count", "agent-changes", "agent-transcript", "agent-message", "agent-stop",
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
-    "conflicts-box", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
-    "reviews-box", "reviews", "apply", "ack-flags", "ack-findings", "blockers", "diff", "apply-button",
+    "conflicts-box", "conflicts-title", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
+    "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
     "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump",
   ].map(name => [name, find(name)]));
   const actions = Object.fromEntries(["pause", "resume", "stop", "recover", "discard"].map(
@@ -1074,6 +1074,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const more = result.files_total - result.files.length;
     list(ui.files, [...result.files, ...(more > 0 ? [{ more }] : [])], fileItem);
     ui["conflicts-box"].hidden = !result.conflicts.length;
+    setText(ui["conflicts-title"], view.words.conflicts);
     list(ui.conflicts, result.conflicts, path => {
       const item = element("li");
       item.append(element("code", path));
@@ -1099,11 +1100,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       output.addEventListener("click", event => {
         if (event.isTrusted) openViewer("orch_output", output, { check: check.name });
       }, listenerOptions);
-      item.append(element("strong", check.name), element("span"), element("code"), element("p"), output);
+      item.append(element("strong", check.name), element("span"), element("code"), element("p"),
+        element("p", "", "studio-orch-warning"), output);
       return item;
     }, (item, check) => {
       if (!check) return;
-      const [, state, argv, baseline, output] = item.children;
+      const [, state, argv, baseline, replaced, output] = item.children;
       pill(state, label(CHECK_STATES, check.state),
         { passed: "ok", failed: "bad", timeout: "bad", running: "info" }[check.state] ?? "quiet");
       // A large view drops these; the plan holds the same commands.
@@ -1112,6 +1114,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       setText(argv, commandText(command));
       const also = check.baseline === "failed" && ["failed", "timeout"].includes(check.state);
       setText(baseline, also ? "Also fails without these changes." : BASELINES[check.baseline] ?? "");
+      replaced.hidden = !check.replaced;
+      if (check.replaced?.length) {
+        replaced.replaceChildren(`${view.words.check_replaced}: `, element("code", commandText(check.replaced)));
+      } else setText(replaced, check.replaced ? view.words.check_lost : "");
       output.hidden = result.details_lost === true;
       output.disabled = !ready() || ["waiting", "running"].includes(check.state);
     });
@@ -1143,6 +1149,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       ui.apply.reset();
     }
     ui["ack-flags"].hidden = !applicable || !result.apply.needs.includes("flags");
+    ui["ack-replaced"].hidden = !applicable || !result.apply.needs.includes("replaced");
     ui["ack-findings"].hidden = !applicable || !result.apply.needs.includes("findings");
     list(ui.blockers, applicable || current.state === "failed" ? view.words.blockers : []);
     ui.diff.disabled = !ready();
@@ -1155,6 +1162,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     // A "checkout" blocker leaves apply allowed, so that it can be tried again.
     return mayWrite() && snapshot().owner && current?.state === "ready" && apply?.allowed === true &&
       (!apply.needs.includes("flags") || ui.apply.elements.ack_flags.checked) &&
+      (!apply.needs.includes("replaced") || ui.apply.elements.ack_replaced.checked) &&
       (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked);
   }
 
@@ -1205,11 +1213,13 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (current?.result) {
       const { needs } = current.result.apply;
       // The confirmations follow what they confirm, which must have been read.
-      const from = needs.includes("flags") ? ui["flags-box"] : needs.includes("findings") ? ui["reviews-box"] : null;
+      const from = needs.includes("flags") ? ui["flags-box"] : needs.includes("replaced") ? ui["checks-box"] :
+        needs.includes("findings") ? ui["reviews-box"] : null;
+      const { ack_flags, ack_replaced, ack_findings } = ui.apply.elements;
       add(`apply/${current.id}/${current.result.head}/${needs}`,
-        [ui["apply-button"], ui.apply.elements.ack_flags, ui.apply.elements.ack_findings],
+        [ui["apply-button"], ack_flags, ack_replaced, ack_findings],
         { box: ui.results, from, to: ui.apply, hint: ui["apply-hint"],
-          text: ui["flags-box"].textContent + ui["reviews-box"].textContent });
+          text: [ui["flags-box"], ui["checks-box"], ui["reviews-box"]].map(box => box.textContent).join("") });
     }
     for (const name of ["run-confirm", "agent-confirm"]) {
       const yes = ui[name].querySelector("[data-orch-guard]");
@@ -1428,6 +1438,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     void act("orch_apply", {
       run_id: current.id, head: current.result.head,
       ack_flags: needs.includes("flags"), ack_findings: needs.includes("findings"),
+      ...(needs.includes("replaced") ? { ack_replaced: true } : {}),
     }, "Applying to your checkout.");
   }, listenerOptions);
   on(ui.diff, "click", () => openViewer("orch_diff", ui.diff, {}));

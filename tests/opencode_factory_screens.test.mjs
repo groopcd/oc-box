@@ -169,6 +169,16 @@ test("rule 2: a request that cannot be shown whole can only be denied", () => {
   assert.doesNotMatch(limited, /would also allow/)
 })
 
+test("rule 2: a long command is read whole, and only its one-line preview is cut", () => {
+  const command = `python3 - <<'E'\n${"print(1)\n".repeat(600)}E\nrm -rf build`
+  const request = { ...run.requests[0], resources: [command], patterns: ["python3 *"] }
+  const text = questionText(run, request)
+  assert.equal(text.split("\n").filter((line) => line.includes("print(1)")).length, 600)
+  assert.match(text, /rm -rf build/)
+  const title = questionTitle(run, request)
+  assert.ok(title.length < 300 && title.endsWith("\u2026"), title)
+})
+
 // ---- rule 3: bound to what was read ---------------------------------------------
 
 test("rule 3: a changed plan, result or request is told apart, and nothing may follow", () => {

@@ -172,6 +172,7 @@ def _verify(ctx):
             "state": "waiting",
             "baseline": check.get("baseline", "not-run"),
             "exit": None,
+            **({"replaced": list(check["replaced"])} if "replaced" in check else {}),
         }
         for check in ctx.checks
     ]
@@ -193,6 +194,8 @@ def _verify(ctx):
     if any(decision in ("pending", "invalid") for decision in decisions):
         blockers.append("review")
     needs = ["flags"] if result["flags_total"] else []
+    if any("replaced" in check for check in result["checks"]):
+        needs.append("replaced")
     if "changes-requested" in decisions:
         needs.append("findings")
     result["apply"] = {"allowed": not blockers, "needs": needs, "blockers": blockers}
@@ -380,14 +383,19 @@ def _change_set(head):
     return "CS-" + base64.b32encode(digest).decode()[:8]
 
 
+def _reviewed_check(check):
+    """A check as a reviewer is told of it; a replaced one with both commands."""
+    told = {key: check[key] for key in ("name", "state", "baseline")}
+    if "replaced" in check:
+        told |= {"command": check["argv"], "replaced_command": check["replaced"]}
+    return told
+
+
 def _review_prompt(ctx, result, diff):
     material = {
         "goal": ctx.goal,
         "tasks": ctx.tasks,
-        "checks": [
-            {key: check[key] for key in ("name", "state", "baseline")}
-            for check in result["checks"]
-        ],
+        "checks": [_reviewed_check(check) for check in result["checks"]],
         "resolved_conflicts": result["conflicts"],
         "flagged": result["flags"],
         "builder_reports": {
@@ -397,9 +405,17 @@ def _review_prompt(ctx, result, diff):
         },
     }
     added = ""
+    if any("replaced" in check for check in result["checks"]):
+        added = (
+            " The planner replaced the command of each check that has "
+            "replaced_command, after that one failed on the unchanged code: the "
+            "check's state says nothing about what only replaced_command ran. "
+            "Compare the two, and report it as a finding where command leaves out "
+            "tests or steps that matter."
+        )
     if packages := getattr(ctx, "added", None):
         material["added_packages"] = packages
-        added = (
+        added += (
             " added_packages were installed for this run on top of what the project "
             "declares: check that the changes declare whatever they need."
         )

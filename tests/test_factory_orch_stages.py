@@ -546,6 +546,37 @@ class VerifyTests(SeamFixture):
         self.assertFalse(ctx.result["apply"]["allowed"])
         self.assertIn("one.txt", ctx.diff)
 
+    def test_replaced_checks_are_told_to_reviewers_and_need_acknowledging(self):
+        ctx = self.context(FIRST, checks=[["true"], ["true"]])
+        old = ["grep", "-q", "gone", "app.py"]
+        ctx.checks[0]["replaced"] = old
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+
+        first, second = ctx.result["checks"]
+        self.assertEqual(first["replaced"], old)
+        self.assertNotIn("replaced", second)
+        self.assertEqual(
+            ctx.result["apply"],
+            {"allowed": True, "needs": ["replaced"], "blockers": []},
+        )
+        for reviewer in ("r1", "r2"):
+            prompt = ctx.prompts[reviewer]
+            self.assertIn("The planner replaced the command", prompt)
+            material = next(x for x in prompt.split("\n") if x.startswith('{"goal"'))
+            told, kept = json.loads(material)["checks"]
+            self.assertEqual(
+                (told["command"], told["replaced_command"]), (["true"], old)
+            )
+            self.assertNotIn("command", kept)
+
+    def test_a_replaced_check_that_fails_still_blocks_apply(self):
+        ctx = self.context(FIRST, checks=[["false"]])
+        ctx.checks[0]["replaced"] = ["true"]
+        outcome = self.run_stages(ctx)
+        self.assertEqual((outcome.state, outcome.reason), ("failed", "checks"))
+        self.assertFalse(ctx.result["apply"]["allowed"])
+        self.assertIn("checks", ctx.result["apply"]["blockers"])
+
     def test_reviewers_get_the_builders_reports_as_bounded_escaped_claims(self):
         ctx = self.context(FIRST, SECOND)
         ctx.reports = {

@@ -66,7 +66,8 @@ CHECKS = 4
 ARGS = 16
 PREPARE_COMMANDS = 4
 PENDING_REQUESTS = 4  # shown at once; more wait their turn
-REQUEST_ITEMS = 8  # resources, and patterns
+REQUEST_ITEMS = 8  # patterns, and what a question that cannot be shown lists
+COMMAND_PARTS = 64  # commands of one question, as OpenCode splits a shell line
 NOTES_SHOWN = 30
 NOTES_PER_AGENT = 10
 NOTES_PER_RUN = 40
@@ -93,6 +94,8 @@ ARG_BYTES = 200
 ACTION_BYTES = 64
 HOST_BYTES = 253
 RESOURCE_BYTES = 1000
+COMMAND_BYTES = 32 * 1024  # all commands of one question, as shown
+QUESTION_BYTES = 48 * 1024  # commands and patterns of the questions shown at once
 PROMPT_BYTES = 300  # the text of a pending request
 LATEST_BYTES = 120
 DETAIL_BYTES = 80
@@ -114,6 +117,8 @@ SERVER_VARIABLES = 32
 VARIABLE_BYTES, PROGRAM_BYTES, LEFT_OUT_BYTES = 64, 100, 300
 # Local services the run's supervisor may open; only the CLI changes it.
 SERVICES_FILE = "services.json"
+# The runs whose checks the planner replaced, which ``STATE_FILE`` cannot say.
+REPLACED_FILE = "replaced-v1.json"
 SERVICES = 32
 STATE_LIMIT = 64 * 1024
 INLINE_DIFF_LIMIT = 128 * 1024
@@ -233,7 +238,7 @@ FLAG_CATEGORIES = (
 CHECK_STATES = ("waiting", "running", "passed", "failed", "timeout")
 BASELINES = ("not-run", "passed", "failed")
 DECISIONS = ("pending", "approve", "changes-requested", "invalid")
-APPLY_NEEDS = ("flags", "findings")
+APPLY_NEEDS = ("flags", "replaced", "findings")
 APPLY_BLOCKERS = ("checks", "review", "state", "checkout")
 CATALOG_STATES = ("loading", "ready", "failed")
 TRANSCRIPT_KINDS = ("prompt", "reply", "tool", "note", "status")
@@ -275,6 +280,7 @@ BLOCKER_TEXT = {
 }
 NEEDS_TEXT = {
     "flags": "Confirm the flagged files.",
+    "replaced": "Confirm the replaced checks.",
     "findings": "Confirm the reviewers' objections.",
 }
 NETWORK_WARNING = "The agent can send data to this site."
@@ -306,6 +312,8 @@ BASELINE_TEXT = {
 # For a check the planner changed or tried to drop after seeing it fail there.
 CHECK_REPLACED_TEXT = "The planner replaced"
 CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
+# For a result's replaced check whose commands a restart lost.
+CHECK_LOST_TEXT = "The planner replaced a check; its commands were not kept."
 # A plan's list of the MCP servers builders get (``setup``).
 SERVERS_TITLE = "MCP servers for builders"
 SERVERS_WARNING = (
@@ -443,6 +451,14 @@ def own_title(run):
     return "" if run["title"] == run["id"] else run["title"]
 
 
+def conflict_outcome(run):
+    """What became of a result's conflicts. The changed files are listed only
+    once every conflict was resolved."""
+    if run["result"]["files_total"]:
+        return "resolved"
+    return "being resolved" if run["state"] == "combining" else "not resolved"
+
+
 def run_group(state, waiting=False):
     """``waiting`` is True while the run has a pending request."""
     return "needs_you" if waiting else RUN_GROUPS[state]
@@ -573,13 +589,14 @@ def valid_request(action, payload):
     fields = _REQUESTS[action]
     if action == "orch_models" and type(payload) is dict and "model" in payload:
         fields = {"model": _match(MODEL)}  # one model's entries, variants included
-    # Optional, so that older clients need not send it.
-    if (
-        action == "orch_start"
-        and type(payload) is dict
-        and "system_installs" in payload
-    ):
-        fields = {**fields, "system_installs": _bool}
+    # Optional, so that older clients need not send them.
+    if type(payload) is dict:
+        for name, key in (
+            ("orch_start", "system_installs"),
+            ("orch_apply", "ack_replaced"),
+        ):
+            if action == name and key in payload:
+                fields = {**fields, key: _bool}
     return _object(fields)(payload)
 
 
@@ -719,14 +736,17 @@ _PENDING = _object(
         "agent_id": _choice(AGENT_IDS),
         "kind": _choice(REQUEST_KINDS),
         "action": _text(ACTION_BYTES),
-        "resources": _ITEMS,
+        "resources": _list(_text(COMMAND_BYTES, lines=True), COMMAND_PARTS),
         "patterns": _ITEMS,
         "host": _text(HOST_BYTES),
         "message": _text(PROMPT_BYTES, lines=True),
         "held": _bool,
         "created_at": _int(),
     },
-    lambda request: request["kind"] != "network" or bool(request["host"]),
+    lambda request: (
+        (request["kind"] != "network" or bool(request["host"]))
+        and sum(len(item.encode()) for item in request["resources"]) <= COMMAND_BYTES
+    ),
 )
 
 _NOTE = _object(
@@ -743,6 +763,21 @@ _NOTE = _object(
         note["kind"] == MESSAGE_KIND or len(note["text"].encode()) <= NOTE_BYTES
     ),
 )
+
+
+def _result_check(value):
+    # ``replaced`` is the command the planner changed; empty once a restart lost it.
+    fields = {
+        "name": _text(NAME_BYTES, empty=False),
+        "argv": _list(_text(ARG_BYTES), ARGS),
+        "state": _choice(CHECK_STATES),
+        "baseline": _choice(BASELINES),
+        "exit": _null_or(_int(-255, 255)),
+    }
+    if type(value) is dict and "replaced" in value:
+        fields = {**fields, "replaced": _list(_text(ARG_BYTES), ARGS)}
+    return _object(fields)(value)
+
 
 _RESULT = _object(
     {
@@ -764,19 +799,7 @@ _RESULT = _object(
         ),
         "flags_total": _int(),
         "conflicts": _list(_PATH, CONFLICTS),
-        "checks": _list(
-            _object(
-                {
-                    "name": _text(NAME_BYTES, empty=False),
-                    "argv": _list(_text(ARG_BYTES), ARGS),
-                    "state": _choice(CHECK_STATES),
-                    "baseline": _choice(BASELINES),
-                    "exit": _null_or(_int(-255, 255)),
-                }
-            ),
-            CHECKS,
-            unique=("name",),
-        ),
+        "checks": _list(_result_check, CHECKS, unique=("name",)),
         "reviews": _list(
             _object(
                 {

@@ -70,6 +70,11 @@ SLOW_PLUGIN = """export default { id: 'slow', setup: async () => {
 NOTE = "greet(name) returns Hello, <name>!"
 OWN_WORDS = "Keep the user's own words."
 REFUSED = "touch refused.txt"  # the user's rules refuse it
+# Longer than a resource once could be; asked, read and allowed whole.
+LONG = "cat >/dev/null <<'E'\n" + "a long line of the heredoc\n" * 100 + "E"
+# A check the planner replaces once it failed on the unchanged code.
+UNFIT = ["python3", "-c", "import no_such_module"]
+FIT = ["python3", "-c", "import os"]
 GREET = 'def greet(name):\n    return f"Hello, {name}!"\n'
 TEST = """import unittest
 
@@ -232,6 +237,7 @@ def _script(prompt, answered=False):
             ("factory_note", {"to": "t2", "kind": "interface", "text": NOTE}),
             _shell("git add greet.py && git commit -qm greet"),
             _shell("rm -rf build"),
+            *([_shell(LONG)] if "LONG-COMMAND" in prompt else []),
             _shell(REFUSED),
             _write(".opencode/notes.md", "read me\n"),
         ]
@@ -257,6 +263,8 @@ def _plan(prompt):
             "checks": [{"name": "Table test", "argv": check}],
         }
     checks = [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}]
+    if "REPLACED-CHECK" in prompt:
+        checks.append({"name": "Greeting", "argv": UNFIT})
     return {
         "version": 1,
         "title": "Add a greeting",
@@ -308,8 +316,13 @@ class Model(BaseHTTPRequestHandler):
                 delta = {"content": f"```json\n{json.dumps(verdict)}\n```"}
             elif "You are the planner" in prompt:
                 plan = _plan(prompt)
-                if "revise the checks" in latest:  # no tests yet: keep the check
-                    plan = {"checks": plan["checks"]}
+                if "revise the checks" in latest:  # no tests yet: keep that check
+                    plan = {
+                        "checks": [
+                            {**c, "argv": FIT} if c["argv"] == UNFIT else c
+                            for c in plan["checks"]
+                        ]
+                    }
                 elif first_run and "could not be used" not in latest:
                     plan = {**plan, "title": "A title " * 12}
                 delta = {"content": f"```json\n{json.dumps(plan)}\n```"}
@@ -792,7 +805,10 @@ def files_containing(root, secrets):
 
 
 def drive(box, config, project, reviewer):
-    goal = b"Add a greet(name) function and a unit test for it."
+    goal = (
+        b"Add a greet(name) function and a unit test for it. "
+        b"(REPLACED-CHECK, LONG-COMMAND)"
+    )
     status, output = cli(
         box,
         "goal",
@@ -816,9 +832,15 @@ def drive(box, config, project, reviewer):
         if run["state"] == "awaiting_plan" and not shown_plan:
             shown_plan = True
             check(
-                "the plan has two tasks and one check",
-                len(run["plan"]["tasks"]) == 2 and len(run["plan"]["checks"]) == 1,
+                "the plan has two tasks and two checks",
+                len(run["plan"]["tasks"]) == 2 and len(run["plan"]["checks"]) == 2,
                 run["plan"],
+            )
+            replaced = run["plan"]["checks"][1]
+            check(
+                "the failing check was replaced, and the plan says so",
+                (replaced["argv"], replaced.get("replaced")) == (FIT, UNFIT),
+                replaced,
             )
             check(
                 "the check was tried on the unchanged code, where there is no test",
@@ -888,6 +910,11 @@ def drive(box, config, project, reviewer):
         "the builders' commands are asked, though the workspace allows its own",
         {"rm -rf build", "sleep 6"} <= asked,
         asked,
+    )
+    check(
+        "a long command is asked whole, and allowed",
+        any(a[2]["resources"][0] == LONG and a[3] == 0 for a in answered),
+        [a for a in answered if "heredoc" in str(a[2]["resources"])],
     )
     check(
         "agents that ask run no formatter or language server",
@@ -987,18 +1014,33 @@ def drive(box, config, project, reviewer):
     )
     _, said = cli(box, "transcript", run_id, "planner")
     check(
-        "the planner was shown the failure once and kept the check",
+        "the planner was shown the failure once, and kept one check",
         said.count("You may revise the checks this once.") == 1
         and "NO TESTS RAN" in said,
         said,
     )
     result = run["result"]
     check(
-        "the check passed and both reviews approve",
+        "the checks passed and both reviews approve",
         result
-        and [c["state"] for c in result["checks"]] == ["passed"]
+        and [c["state"] for c in result["checks"]] == ["passed", "passed"]
         and [r["decision"] for r in result["reviews"]] == ["approve", "approve"],
         result,
+    )
+    _, printed = cli(box, "show", run_id)
+    check(
+        "the results say the check was replaced, and ask for it",
+        "The planner replaced: python3 -c 'import no_such_module'" in printed
+        and result["apply"]["needs"] == ["replaced"]
+        and "--ack-replaced" in printed,
+        printed,
+    )
+    check(
+        "the reviewers are told both commands",
+        any(
+            "Review the combined" in r["prompt"] and "replaced_command" in r["prompt"]
+            for r in Model.seen
+        ),
     )
     keys = {r["auth"] for r in Model.seen if "Review the combined" in r["prompt"]}
     check("the reviewer used the environment key", keys == {f"Bearer {ENV_KEY}"}, keys)
@@ -1047,8 +1089,15 @@ def drive(box, config, project, reviewer):
     check("no key in the engine's files while ready", not leaked, leaked)
     status, output = cli(box, "apply", run_id, "--head", "0" * len(result["head"]))
     check("apply refuses another head", status != 0, (status, output))
-    (project / "greet.py").write_text("mine\n")
     status, output = cli(box, "apply", run_id, "--head", result["head"])
+    check(
+        "apply refuses replaced checks that were not confirmed",
+        status != 0 and "replaced checks" in str(status),
+        (status, output),
+    )
+    (project / "greet.py").write_text("mine\n")
+    acknowledged = ("--head", result["head"], "--ack-replaced")
+    status, output = cli(box, "apply", run_id, *acknowledged)
     check(
         "apply refuses an overlapping local file",
         status != 0 and "checkout" in str(status).lower(),
@@ -1059,7 +1108,7 @@ def drive(box, config, project, reviewer):
         (project / "greet.py").read_text() == "mine\n",
     )
     (project / "greet.py").unlink()
-    status, output = cli(box, "apply", run_id, "--head", result["head"])
+    status, output = cli(box, "apply", run_id, *acknowledged)
     check("apply writes the checkout", status == 0, (status, output))
     check(
         "the files are applied and uncommitted",

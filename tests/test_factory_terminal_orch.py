@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from oc_box import factory_client, factory_orch_daemon, factory_terminal
 from oc_box import factory_terminal_orch
+from oc_box import factory_orch_protocol as protocol
 
 try:
     from fake_orchestrator import FakeOrchestrator, WORKSPACE
@@ -131,6 +132,53 @@ class ConfirmationTests(unittest.TestCase):
             self.assertIs(self.confirm(fake), True)
             self.assertEqual(len(self.applied(fake)), 1)
             fake.ensure.assert_called()
+
+    def test_replaced_checks_are_read_and_acknowledged(self):
+        with self.fake() as fake:
+            run = fake._runs[0].view
+            run["result"]["checks"][0].update(replaced=["make", "test all"])
+            run["result"]["apply"] = {
+                "allowed": True,
+                "needs": ["replaced"],
+                "blockers": [],
+            }
+            self.shown, asked = [], []
+
+            def ask(prompt, **options):
+                asked.append((prompt, self.said()))
+                if "APPLY " in prompt:
+                    return "APPLY " + prompt.split("APPLY ")[1][:6]
+                return "yes" if prompt.startswith("Type yes") else ""
+
+            def decline(prompt, **options):
+                asked.append((prompt, self.said()))
+                return ""
+
+            for answer, sent in (("", 0), ("yes", 1)):
+                with self.subTest(answer=answer):
+                    asked.clear()
+                    self.shown.clear()
+                    reply = factory_terminal_orch.confirm(
+                        self.box,
+                        Path("workspace.json"),
+                        {"id": WORKSPACE},
+                        run["id"],
+                        run["result"]["head"],
+                        fake.generation,
+                        show=self.shown.append,
+                        ask=ask if answer else decline,
+                        size=lambda: (80, 24),
+                        clear=lambda: None,
+                        checked=lambda: True,
+                    )
+                    self.assertEqual(len(self.applied(fake)), sent)
+                    prompt, before = next(x for x in asked if "replaced" in x[0])
+                    self.assertIn("apply although the planner replaced", prompt)
+                    self.assertIn(
+                        f"{protocol.CHECK_REPLACED_TEXT}: make 'test all'", before
+                    )
+            self.assertIs(reply, True)
+            self.assertIs(self.applied(fake)[0]["ack_replaced"], True)
 
     def test_nothing_is_sent_once_the_owner_no_longer_verifies(self):
         with self.fake() as fake:

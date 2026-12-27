@@ -49,6 +49,7 @@ if __package__:
         command_text,
         error_text,
         loading,
+        replaced_lines,
         stage_detail,
         state_text,
     )
@@ -64,6 +65,7 @@ else:
         command_text,
         error_text,
         loading,
+        replaced_lines,
         stage_detail,
         state_text,
     )
@@ -381,7 +383,7 @@ def result_content(run):
             )
         more(result["flags_total"], len(result["flags"]))
     if result["conflicts"]:
-        head("Conflicts")
+        head(f"Conflicts, {protocol.conflict_outcome(run)}")
         for path in result["conflicts"]:
             parts.append((f"  {_line(path)}\n", "$error"))
     head("Checks")
@@ -398,7 +400,10 @@ def result_content(run):
         if check["baseline"] != "not-run":
             text += f" · on the base commit: {check['baseline']}"
         parts.append((text + "\n", colour.get(state, "$text-muted")))
-        if check["argv"]:
+        if "replaced" in check:  # with the command that runs
+            for line in replaced_lines(check):
+                parts.append((f"{_line(line)}\n", "$warning"))
+        elif check["argv"]:
             command = _line(command_text(check["argv"]))
             parts.append((f"    {command}\n", "$text-muted"))
     head("Reviews")
@@ -897,6 +902,10 @@ class _ApplyReview(_OrchModal):
                     yield Static(Content.styled(protocol.DETAILS_LOST_TEXT, "$warning"))
                 if "flags" in self.needs:
                     yield Checkbox("I checked the flagged files", id="orch-ack-flags")
+                if "replaced" in self.needs:
+                    yield Checkbox(
+                        "I compared the replaced checks", id="orch-ack-replaced"
+                    )
                 if "findings" in self.needs:
                     yield Checkbox(
                         "Apply despite the reviewers' objections",
@@ -944,16 +953,15 @@ class _ApplyReview(_OrchModal):
         self.hold(problem)
 
     def submit(self):
-        self.write(
-            "orch_apply",
-            {
-                "run_id": self.run_id,
-                "head": self.head,
-                "ack_flags": self._ack("flags"),
-                "ack_findings": self._ack("findings"),
-            },
-            "Apply requested.",
-        )
+        payload = {
+            "run_id": self.run_id,
+            "head": self.head,
+            "ack_flags": self._ack("flags"),
+            "ack_findings": self._ack("findings"),
+        }
+        if "replaced" in self.needs:  # an older coordinator takes no such key
+            payload["ack_replaced"] = self._ack("replaced")
+        self.write("orch_apply", payload, "Apply requested.")
 
 
 class _AnswerReview(_OrchModal):

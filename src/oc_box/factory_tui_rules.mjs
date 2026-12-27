@@ -121,7 +121,9 @@ export const REFUSED_TEXT = {
   "not-found": "No matching Factory run was found in this workspace.",
   "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
   "request-gone": "That question no longer waits for an answer.",
-  "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
+  "request-hidden": "Not all that 'run' would allow can be shown, so nothing was allowed. Answer once, or deny.",
+  "request-unreadable": "Not all of this request can be shown, so nothing was allowed. It can only be denied.",
+  "request-later": "That question is not shown yet. Answer the ones shown first.",
   "agent-finished": "That agent has already finished.",
   "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
   "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
@@ -140,7 +142,7 @@ export const APPLY_TEXT = {
   "confirm-too-large": `This result is too large to confirm here. ${BY_COMMAND}`,
   "head-mismatch": "This run's result is not the one you read. Read the results again.",
   "not-appliable": "These changes cannot be applied now. Read the run's results.",
-  "ack-required": "Confirm the flagged files and review objections before applying.",
+  "ack-required": "Confirm the flagged files, replaced checks and review objections before applying.",
 }
 // The host answers an apply once its confirmation is gone, so the next key may
 // act. With no answer it may still be up.
@@ -470,6 +472,7 @@ export const BLOCKER_TEXT = {
 }
 export const NEEDS_TEXT = {
   flags: "Confirm the flagged files.",
+  replaced: "Confirm the replaced checks.",
   findings: "Confirm the reviewers' objections.",
 }
 export const FLAG_WORDS = {
@@ -530,6 +533,8 @@ export const LEFT_OUT_TITLE = "Not given to agents (a change needs a new run)"
 // For a check the planner changed or tried to drop after seeing it fail there.
 export const CHECK_REPLACED_TEXT = "The planner replaced"
 export const CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
+// For a result's replaced check whose commands a restart lost.
+export const CHECK_LOST_TEXT = "The planner replaced a check; its commands were not kept."
 // A request that cannot be shown whole says so in its message.
 export const HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
 export const HIDDEN_PATTERNS_NOTICE =
@@ -625,7 +630,11 @@ const blocks = (items) => items.flatMap((item, index) => [
 ])
 
 // One line about what is asked, with line ends and further resources marked.
-const preview = (text) => exact(text).replaceAll("\n", " \u23ce ")
+// Only the question itself shows a long command whole, and only it can allow it.
+const preview = (text) => {
+  const line = Array.from(exact(text).replaceAll("\n", " \u23ce "))
+  return line.length > 200 ? `${line.slice(0, 200).join("")}\u2026` : line.join("")
+}
 const wantedShort = (request, wanted) => {
   if (request.kind === "network") return wanted
   const more = request.resources.length - 1
@@ -734,6 +743,23 @@ export function planText(plan, systemInstalls = false) {
   return lines.join("\n")
 }
 
+// What a result says under a check the planner replaced.
+const replacedLines = (check) => {
+  if (!check.replaced) return []
+  if (!check.replaced.length) return [`    ${CHECK_LOST_TEXT}`]
+  return [
+    ...(check.argv.length ? [`    Runs: ${commandText(check.argv)}`] : []),
+    `    ${CHECK_REPLACED_TEXT}: ${commandText(check.replaced)}`,
+  ]
+}
+
+// What became of a result's conflicts. The changed files are listed only once
+// every conflict was resolved.
+export const conflictOutcome = (run) => {
+  if (run.result.files_total) return "resolved"
+  return run.state === "combining" ? "being resolved" : "not resolved"
+}
+
 export function resultText(run) {
   const result = run.result
   const lines = [`Changes · ${counted(result.files_total, "file")}`]
@@ -747,13 +773,16 @@ export function resultText(run) {
     lines.push(...result.flags.map((flag) => `  ! ${name(flag.path)} · ${word(FLAG_WORDS, flag.category)}`))
     if (result.flags_total > result.flags.length) lines.push(`  … ${result.flags_total - result.flags.length} more`)
   }
-  if (result.conflicts.length) lines.push("", "Conflicts", ...result.conflicts.map((path) => `  ${name(path)}`))
+  if (result.conflicts.length) {
+    lines.push("", `Conflicts, ${conflictOutcome(run)}`, ...result.conflicts.map((path) => `  ${name(path)}`))
+  }
   lines.push("", "Checks")
   if (result.details_lost) lines.push(`  ${DETAILS_LOST_TEXT}`)
   if (!result.checks.length) lines.push("  Not tested: there are no checks.")
   for (const check of result.checks) {
     lines.push(`  ${name(check.name)}: ${name(check.state)}` +
       (check.baseline === "not-run" ? "" : ` · on the base commit: ${name(check.baseline)}`))
+    lines.push(...replacedLines(check))
   }
   lines.push("", "Reviews")
   for (const review of result.reviews) {

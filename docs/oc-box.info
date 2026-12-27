@@ -2410,6 +2410,16 @@ check whether it passes or fails on the unchanged code now, shows the
 original command of each one the planner replaced, and says which it
 tried to drop.
 
+A new command can run less than the one it replaces, for example only
+the tests that passed.  So a replacement stays marked: the results show
+the command that ran and the one the planner replaced, reviewers are
+given both, and applying needs your acknowledgement (‘--ack-replaced’).
+A replaced check that fails still blocks apply.
+
+The planner uses one task for a small or tightly coupled change.
+Builders are told not to work around a bug they find that their task
+does not cover, but to report it in a note and in their final answer.
+
 Permissions decide what builders, and the agent that resolves conflicts,
 may do and ask you while they work.  They follow the permission rules of
 your workspace's ‘general’ subagent, so they can use what it can: file
@@ -2466,20 +2476,23 @@ allows later requests from any agent of the run that match the patterns
 shown.  ‘deny’ refuses and tells the agent.  ‘--reply’ adds your own
 message to an answer.
 
-Nothing is allowed that cannot be shown to you in full.  A request with
-more than 8 commands, or with a command over 1000 bytes or containing
+Nothing is allowed that cannot be shown to you in full.  A long command
+is shown whole: ‘show’ prints it and the screens page through it.  A
+request with more than 64 commands or 32 KiB of them, or containing
 control or format characters, such as zero-width or direction override
 characters, offers only ‘deny’; denying it tells the agent to split it.
-When only the patterns for ‘run’ do not fit, it offers ‘once’ and
-‘deny’.  Four questions are shown at once; others wait their turn.
+‘run’ also needs what it would allow to fit: at most 8 patterns of 1000
+bytes each.  Otherwise the request offers ‘once’ and ‘deny’.  Up to four
+questions are shown at once, fewer when they are long; others wait their
+turn.
 
 In Studio, the dashboard and the ‘/factory’ screens you allow, approve
 and apply what has been shown to you.  Allowing and approving a plan
 need the whole request or plan to have been on screen.  Applying needs
-the flagged files and reviewers' objections on screen, and in the
-dashboard the whole results window.  Buttons in Studio and the dashboard
-also stay inactive for 0.8 seconds after they appear or change, so a
-repeated key or a double click cannot act on unread text.
+the flagged files, replaced checks and reviewers' objections on screen,
+and in the dashboard the whole results window.  Buttons in Studio and
+the dashboard also stay inactive for 0.8 seconds after they appear or
+change, so a repeated key or a double click cannot act on unread text.
 
 These prompts are not a security boundary: an agent with a shell could
 change its own permission rules.  The sandbox is the boundary, and
@@ -2575,12 +2588,18 @@ server depends on what it is:
      the agent's sandbox, with what the committed files say, over the
      network agents have.
 
-The plan you approve lists each server builders get, for a local one
-with its program and the names of its environment variables, never their
-values or its arguments, and each one left out with its reason.  That
-list is fixed for the run.  It does not apply ‘policies’: a server one
-refuses is listed, and agents do not get it.  An agent's timeline names
-each server of yours that it lacks, also one that did not start.
+The plan you approve lists each server those two configurations define:
+each one builders get, for a local one with its program and the names of
+its environment variables, never their values or its arguments, and each
+one left out with its reason.  That list is fixed for the run.  It does
+not apply ‘policies’: a server one refuses is listed, and agents do not
+get it.  An agent's timeline names each server of your workspace's
+configuration that it lacks, also one that did not start.
+
+A server that a plugin adds is in neither list, and no timeline names
+it: it appears only once an agent's OpenCode runs the plugin.  A local
+one still starts only when you listed its name, and a remote one is
+connected to from the agent's sandbox, as the plugin sets it up.
 
 Their tools run without asking wherever your rules allow them, in ‘ask’
 too, including tools that post, change or delete things elsewhere.  A
@@ -2816,15 +2835,15 @@ that keeps no results is only removed.
 
 **Apply** is confirmed on your computer, not inside the workspace: ‘y’
 pauses OpenCode, and the host's own screen shows the results, the
-changes to flagged files and the reviewers' objections, then asks for a
-random code.  Nothing is applied without it.  That screen appears only
-shortly after a key or click in that terminal, not for 30 seconds after
-you leave it without applying, and not at all in that window after three
-times.  It closes after ten minutes without input, or when the workspace
-or OpenCode is stopping, and then says why and waits for an Enter on an
-empty line, discarding what is typed meanwhile.  After a Factory restart
-the reviewers' notes and check output are gone; it says so and offers
-the whole diff there.
+changes to flagged files, the replaced checks and the reviewers'
+objections, then asks for a random code.  Nothing is applied without it.
+That screen appears only shortly after a key or click in that terminal,
+not for 30 seconds after you leave it without applying, and not at all
+in that window after three times.  It closes after ten minutes without
+input, or when the workspace or OpenCode is stopping, and then says why
+and waits for an Enter on an empty line, discarding what is typed
+meanwhile.  After a Factory restart the reviewers' notes and check
+output are gone; it says so and offers the whole diff there.
 
 An apply that did not finish is recovered on your computer.  The run's
 screen shows the command, ‘oc-box factory recover RUN_ID’, to run in the
@@ -2857,6 +2876,8 @@ when the running Factory is from an older release.
 When the builders finish, their commits are merged in task order; work
 they left uncommitted is committed for them.  Text conflicts go to a
 resolver agent.  Binary conflicts and unresolved conflicts fail the run.
+The results list the files that collided and say whether they were
+resolved.
 
 The resolver's copy holds the builders' work, so its OpenCode takes no
 configuration from it: no project ‘opencode.json’, plugins, skills or
@@ -2885,7 +2906,8 @@ waiting to be applied, with apply blocked by the failed check.
 Two reviewer agents then read the project as it was before the changes,
 together with the diff.  They get no notes and do not load the project's
 OpenCode configuration.  When a review requests changes, applying needs
-‘--ack-findings’.  A missing or unreadable review blocks apply.
+‘--ack-findings’.  When the planner replaced a check, applying needs
+‘--ack-replaced’.  A missing or unreadable review blocks apply.
 
 Files that could run or instruct later are flagged: for example OpenCode
 settings and plugins, Git hooks, CI, build files, scripts, executables,
@@ -2961,7 +2983,9 @@ Logging out of the host may end the coordinator or the container; this
 depends on the system and has not been tested.
 
 The coordinator saves only run facts, such as state, models, commits and
-check and review verdicts, in ‘orch-v1.json’.  Goals, titles, plans,
+check and review verdicts, in ‘orch-v1.json’, and which runs had a check
+replaced, in ‘replaced-v1.json’.  An earlier release reads such a run as
+one whose checks failed, so it cannot apply it.  Goals, titles, plans,
 notes, questions, transcripts, check output and review findings are held
 in memory only.  Changes waiting to be applied, and those of runs whose
 checks failed, are kept in the workspace's private home.
@@ -3012,8 +3036,10 @@ starts a coordinator again, which first rereads the saved changes.  You
 can still read the diff and apply, or for a run whose checks failed only
 read and discard.  The file list, flagged files and the verdicts of
 checks and reviews are kept; the plan, notes, check commands and output
-and review findings are not, and the result says so.  Runs that were
-working are marked interrupted, and nothing resumes by itself.
+and review findings are not, and the result says so.  That the planner
+replaced a check is kept too, without its commands, and apply still
+needs ‘--ack-replaced’.  Runs that were working are marked interrupted,
+and nothing resumes by itself.
 
 The screens list saved runs while Factory is stopped, and start it only
 when you ask: ‘g’ or a new goal in the dashboard, ‘n’ or ‘s’ on the
@@ -8200,20 +8226,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options264296
-Node: Lifecycle and persistence368592
-Node: Distribution images371246
-Node: Sessions and recovery376905
-Node: Devices and host permissions383875
-Node: Resource reports386232
-Node: Configuration and environment388594
-Node: Files409785
-Node: Exit status420783
-Node: Examples422191
-Node: Troubleshooting424359
-Node: Installation and manuals437114
-Node: Authors and license447905
-Node: See also448512
+Node: Options265794
+Node: Lifecycle and persistence370090
+Node: Distribution images372744
+Node: Sessions and recovery378403
+Node: Devices and host permissions385373
+Node: Resource reports387730
+Node: Configuration and environment390092
+Node: Files411283
+Node: Exit status422281
+Node: Examples423689
+Node: Troubleshooting425857
+Node: Installation and manuals438612
+Node: Authors and license449403
+Node: See also450010
 
 End Tag Table
 
