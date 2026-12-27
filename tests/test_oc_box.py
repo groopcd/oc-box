@@ -338,6 +338,8 @@ class WorkspaceTests(unittest.TestCase):
             ("http://u:p%40q@[::1]:1/", "http://u:p%40q@host.containers.internal:1/"),
             ("http://u:p@q@localhost", "http://u:p@q@host.containers.internal"),
             ("socks5h://u:p@localhost:1", "socks5h://u:p@host.containers.internal:1"),
+            ("socks://localhost:1", "socks://host.containers.internal:1"),
+            ("HTTP://LOCALHOST:1", "HTTP://host.containers.internal:1"),
         ):
             with self.subTest(value=value):
                 self.assertEqual(box.rewrite_localhost(value), expected)
@@ -349,6 +351,22 @@ class WorkspaceTests(unittest.TestCase):
         ):
             with self.subTest(value=value):
                 self.assertEqual(box.rewrite_localhost(value), value)
+
+    def test_a_proxy_without_a_scheme_is_mapped_too(self):
+        settings = Path(os.environ["XDG_CONFIG_HOME"]) / "oc-box/config.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text('{"pass_env":["HTTPS_PROXY","NO_PROXY","OTHER"]}')
+        with patch.dict(
+            os.environ,
+            {
+                "HTTPS_PROXY": "u:p@localhost:3128",
+                "NO_PROXY": "localhost",
+                "OTHER": "localhost:1",
+            },
+        ):
+            env = box.container_env(self.data)
+        self.assertEqual(env["HTTPS_PROXY"], "u:p@host.containers.internal:3128")
+        self.assertEqual((env["NO_PROXY"], env["OTHER"]), ("localhost", "localhost:1"))
 
     def test_new_containers_do_not_inherit_host_proxies(self):
         for extra in ({}, {"restored_from": "a" * 12}):

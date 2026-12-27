@@ -1303,6 +1303,34 @@ class SeededConfigSecretTests(unittest.TestCase):
         }
         self.assertNotIn("LITERAL", json.dumps(box._without_literal_secrets(tree)))
 
+    def test_further_typed_forms_are_left_out(self):
+        tree = {
+            "options": {"key": "LITERAL", "clientKey": "LITERAL", "apiKey2": "LITERAL"},
+            "settings": {"consumerKey": "LITERAL"},
+            "mcp": {"server": {"auth": "LITERAL"}},
+            "environment": ["API_KEY=LITERAL", "LOG=debug", "TOKEN={env:TOKEN}"],
+        }
+        copied = box._without_literal_secrets(tree)
+        self.assertNotIn("LITERAL", json.dumps(copied))
+        self.assertEqual(copied["environment"], ["LOG=debug", "TOKEN={env:TOKEN}"])
+
+    def test_backup_copies_of_config_are_not_copied(self):
+        with tempfile.TemporaryDirectory(prefix="oc-box-copies-") as tmp:
+            source = Path(tmp) / "opencode"
+            source.mkdir()
+            copies = (
+                "opencode.json.bak opencode.json~ opencode.json.orig opencode.jsonc.old "
+                "opencode.bak.json opencode.json.backup-2 .opencode.json.swp #notes#"
+            ).split()
+            for name in ("opencode.json", "notes.md", *copies):
+                (source / name).write_text("{}")
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                content = box.config_archive({"id": "f" * 32, "home": "/home/example"})
+        with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
+            names = set(archive.getnames())
+        self.assertIn("notes.md", names)
+        self.assertFalse(names & set(copies))
+
     def test_ordinary_settings_are_still_copied(self):
         tree = {
             "options": {
@@ -1316,6 +1344,13 @@ class SeededConfigSecretTests(unittest.TestCase):
                 "secrets": {"github": "{env:GITHUB_TOKEN}"},
             },
             "keybinds": {"keys": {"leader": "ctrl+x"}},
+            "model": {
+                "stopTokens": ["</s>"],
+                "stop_tokens": ["END"],
+                "eosToken": "</s>",
+                "specialTokens": {"start": "<s>"},
+                "key": "not-under-options",
+            },
             "provider": {"env": ["EXAMPLE_API_KEY"]},
             "lsp": {"server": {"env": {"LOG_LEVEL": "debug"}}},
         }
@@ -1330,7 +1365,16 @@ class SeededConfigSecretTests(unittest.TestCase):
         for name in held:
             with self.subTest(name=name):
                 self.assertTrue(box._is_standalone_seed_secret_file(Path(name)))
-        for name in ("opencode.json", "keybinds.md", "environment.ts", "author.md"):
+        for name in (
+            "opencode.json",
+            "keybinds.md",
+            "environment.ts",
+            "author.md",
+            "password-policy.md",
+            "rotate-apikey.md",
+            "tokenizer.ts",
+            "cookies.md",
+        ):
             with self.subTest(name=name):
                 self.assertFalse(box._is_standalone_seed_secret_file(Path(name)))
 

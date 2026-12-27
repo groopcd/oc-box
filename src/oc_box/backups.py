@@ -408,6 +408,24 @@ def command(box, *args, check=True, timeout=60):
         return subprocess.CompletedProcess(result.args, result.returncode, value, "")
 
 
+def _tmpdir_moves_podman_runtime():
+    """Whether Podman would place its runtime folder below TMPDIR.
+
+    It does so without XDG_RUNTIME_DIR and a private /run/user/UID.
+    """
+    if os.environ.get("XDG_RUNTIME_DIR"):
+        return False
+    try:
+        info = os.lstat(f"/run/user/{os.getuid()}")
+    except OSError:
+        return True
+    return not (
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o022
+    )
+
+
 @contextmanager
 def _image_temporary_folder(box):
     """A private folder for the temporary files of one Podman image transfer.
@@ -415,6 +433,10 @@ def _image_temporary_folder(box):
     Podman keeps a full copy of a piped image and removes it only when it
     finishes, so an interrupted transfer would leave that behind.
     """
+    if _tmpdir_moves_podman_runtime():
+        # Keep TMPDIR: changing it would move Podman's runtime folder.
+        yield None
+        return
     reported = command(
         box, "info", "--format", "{{.Store.ImageCopyTmpDir}}", check=False
     )
