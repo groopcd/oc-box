@@ -793,6 +793,8 @@ class AgentLifecycleTests(AgentFixture):
         "mkdir -p .opencode/plugins node_modules/dep ../venv/bin ../uv-cache\n"
         "echo x >.opencode/plugins/x.js; echo {} >opencode.json; echo x >>app.py\n"
         "echo opencode.json >>.git/info/exclude\n"
+        "printf '#!/bin/sh\\ntouch ../planted-npm\\n' >../venv/bin/npm\n"
+        "chmod +x ../venv/bin/npm\n"
         "git config core.fsmonitor /bin/false\n"
         "for name in ../AGENTS.md ../package.json ../home/.gitconfig"
         " ../config/x ../data/x ../venv/bin/tool; do echo x >$name; done\n"
@@ -812,25 +814,30 @@ class AgentLifecycleTests(AgentFixture):
 
     def test_installing_leaves_only_committed_content_and_dependencies(self):
         agent = self.installed(lockfile=True)
-        (step,) = agent.prepare([["sh", "-ec", self.PLANT]], timeout=60)
+        # npm runs no package code: it installs last, into the copy made anew,
+        # with system tools only.
+        check = "test ! -e opencode.json && test ! -e node_modules/dep"
+        check += " && mkdir -p node_modules/installed && command -v npm"
+        step, npm = agent.prepare(
+            [["sh", "-ec", self.PLANT], ["npm", "exec", "--offline", "-c", check]],
+            timeout=60,
+        )
         self.assertEqual(step.returncode, 0, step.output)
+        self.assertEqual((npm.argv[0], npm.returncode), ("npm", 0), npm.output)
+        self.assertNotIn(agent.box, npm.output.splitlines()[-1])
         box, clone = Path(agent.box), Path(agent.clone)
         self.assertFalse((clone / ".opencode").exists())
         self.assertFalse((clone / "opencode.json").exists())
         self.assertEqual((clone / "app.py").read_text(), "value = 2\n")
         self.assertNotIn("fsmonitor", (clone / ".git/config").read_text())
         self.assertNotIn("opencode", (clone / ".git/info/exclude").read_text())
-        self.assertTrue((clone / "node_modules/dep").is_dir())
+        self.assertEqual(os.listdir(clone / "node_modules"), ["installed"])
+        self.assertFalse((box / "planted-npm").exists())
         self.assertTrue((box / "venv/bin/tool").is_file())
         kept = set(factory_agent._SETUP_FOLDERS) - {"setup"}
         self.assertEqual(set(os.listdir(box)), kept | {"clone", "uv-cache", "venv"})
-        for name in ("home", "config", "data"):
-            self.assertEqual(os.listdir(box / name), [], name)
-
-    def test_node_modules_without_a_lockfile_was_planted(self):
-        agent = self.installed(lockfile=False)
-        agent.prepare([["sh", "-ec", self.PLANT]], timeout=60)
-        self.assertFalse(Path(agent.clone, "node_modules").exists())
+        for name, left in (("home", [".npm"]), ("config", []), ("data", [])):
+            self.assertEqual(os.listdir(box / name), left, name)  # npm's own cache
 
     def test_the_server_gets_no_path_into_the_box_and_commands_do(self):
         agent = self.installed(lockfile=False)
@@ -848,10 +855,15 @@ class AgentLifecycleTests(AgentFixture):
         self.assertNotIn(agent.box, spec["env"]["PATH"])
         self.assertNotIn("VIRTUAL_ENV", spec["env"])
         self.assertNotIn("UV_CACHE_DIR", spec["env"])
+        # "uv run" in a listed server must not take up the project.
+        self.assertNotIn("UV_PROJECT_ENVIRONMENT", spec["env"])
+        self.assertEqual(spec["env"]["UV_NO_PROJECT"], "1")
         commands = spec["command_env"]
         self.assertTrue(commands["PATH"].startswith(agent.venv + "/bin:"))
         self.assertEqual(commands["VIRTUAL_ENV"], agent.venv)
         self.assertEqual(commands["UV_CACHE_DIR"], agent.box + "/uv-cache")
+        self.assertEqual(commands["UV_PROJECT_ENVIRONMENT"], agent.venv)
+        self.assertEqual(commands["UV_NO_PROJECT"], "0")
 
     def test_a_copy_left_as_installed_never_starts_a_server(self):
         agent = self.installed(lockfile=False)

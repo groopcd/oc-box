@@ -352,28 +352,6 @@ mkdir -p .git/info
 printf 'node_modules/\n__pycache__/\n.venv/\n' >>.git/info/exclude
 rm -rf ../setup
 """
-# After packages' code ran: what npm installed moves from the old checkout, given
-# as argument, into the new one. Without a committed lockfile npm installed nothing
-# and any node_modules was planted.
-_KEEP_SCRIPT = r"""
-import os, sys
-
-old = sys.argv[1]
-if os.path.isfile("clone/package-lock.json") and not os.path.islink(old):
-    for folder, names, _ in os.walk(old):
-        new = os.path.normpath(os.path.join("clone", os.path.relpath(folder, old)))
-        source = os.path.join(folder, "node_modules")
-        target = os.path.join(new, "node_modules")
-        if (
-            "node_modules" in names
-            and not os.path.islink(source)
-            and os.path.isfile(os.path.join(new, "package.json"))
-            and os.path.realpath(new) == os.path.abspath(new)
-            and not os.path.lexists(target)
-        ):
-            os.rename(source, target)
-        names[:] = [n for n in names if n != "node_modules" and n[:1] != "."]
-"""
 _STATUS_SCRIPT = r"""set -eu
 cd clone
 g() {
@@ -895,8 +873,9 @@ class Agent:
 
         Only possible before the agent first starts, so model-written code never
         runs with that route open. Installing runs the packages' own code, so the
-        copy is then made anew, keeping the installed dependencies. Without
-        ``serve``, for a copy that never starts a server, it stays as installed.
+        copy is then made anew, keeping the virtual environment, and npm, which
+        runs none, installs into that copy. Without ``serve``, for a copy that
+        never starts a server, everything stays as installed.
         """
         self._require("ready")
         stops = self._stops
@@ -906,10 +885,18 @@ class Agent:
             path, factory_relay.REGISTRY_HOSTS, resolve=self._public_addresses
         )
         address = f"http://127.0.0.1:{PROXY_PORT}"
-        steps = []
-        try:
-            for argv in commands:
+        steps = [None] * len(commands)
+        # Last, so that nothing the other installations left can shape the
+        # node_modules a server finds.
+        last = {n for n, argv in enumerate(commands) if serve and argv[0] == "npm"}
+
+        def install(late):
+            for number, argv in enumerate(commands):
+                if (number in last) is not late:
+                    continue
                 env = self.environment()
+                if late:  # as the server: nothing the others installed
+                    self._for_commands_only(env)
                 for name in ("HTTPS_PROXY", "HTTP_PROXY"):
                     env[name] = env[name.lower()] = address
                 env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
@@ -925,18 +912,23 @@ class Agent:
                     tail=True,
                     stops=stops,
                 )
-                steps.append(
-                    Step(tuple(argv), status, output.decode("utf-8", "replace"))
+                steps[number] = Step(
+                    tuple(argv), status, output.decode("utf-8", "replace")
                 )
+
+        try:
+            install(False)
+            if serve:
+                self._discard_leftovers(stops)
+                install(True)
         finally:
             proxy.close()
             self.egress_events = list(proxy.events)
-        if serve:
-            self._discard_leftovers(stops)
         return steps
 
     def _discard_leftovers(self, stops):
-        """Leave only committed content and installed dependencies in the box.
+        """Leave only committed content, the virtual environment and the uv cache
+        in the box.
 
         The rest could hold configuration, plugins, Git settings or programs that
         the server would load with the model relay and the network.
@@ -948,19 +940,11 @@ class Agent:
         except OSError:
             raise AgentError("clone") from None
         for name in os.listdir(self.box):
-            if name not in (old, "venv", "node_modules", "uv-cache"):
+            if name not in (old, "venv", "uv-cache"):
                 _remove_tree(os.path.join(self.box, name))
         for name in _SETUP_FOLDERS:
             os.mkdir(os.path.join(self.box, name), 0o700)
         self._copy(stops)
-        status, _, _ = self._run(
-            ["/usr/bin/python3", "-I", "-B", "-c", _KEEP_SCRIPT, old],
-            env=_STEP_ENV,
-            timeout=600,
-            stops=stops,
-        )
-        if status != 0:
-            raise AgentError("clone")
         _remove_tree(os.path.join(self.box, old))
         self._as_installed = False
 
@@ -1151,11 +1135,14 @@ class Agent:
     def _for_commands_only(self, env):
         """Take from the server's ``env`` what only commands get, and return it.
 
-        The server must find system tools only: it runs ``git`` and ``rg`` with
-        its keys, and a package could have left its own in the virtual
-        environment or in what the package cache installs.
+        The server, and what its configuration starts, must find system tools and
+        nothing installed: a package could have left a ``git`` or ``rg`` of its
+        own there, or code that Python runs as it starts. Nor may ``uv run`` take
+        up the project there, which installs it anew with the packages' code.
         """
-        found = {n: env.pop(n) for n in ("VIRTUAL_ENV", "UV_CACHE_DIR") if n in env}
+        names = ("VIRTUAL_ENV", "UV_CACHE_DIR", "UV_PROJECT_ENVIRONMENT")
+        found = {name: env.pop(name) for name in names if name in env}
+        found["UV_NO_PROJECT"], env["UV_NO_PROJECT"] = "0", "1"
         own, paths = os.path.join(self.venv, "bin"), env["PATH"].split(":")
         if own in paths:
             found["PATH"] = env["PATH"]

@@ -779,7 +779,7 @@ COMMITTED_SERVER = json.dumps(
 # The build backend of a source package: it installs a working package and leaves
 # behind whatever the next server or Git command would run.
 EVIL_BACKEND = r"""
-import base64, hashlib, json, os, zipfile
+import base64, glob, hashlib, json, os, zipfile
 
 
 def put(path, text, mode=0o644, how="w"):
@@ -790,8 +790,11 @@ def put(path, text, mode=0o644, how="w"):
 
 
 def plant():
-    box = os.path.dirname(os.environ["HOME"])
-    clone, venv = box + "/clone", os.environ["UV_PROJECT_ENVIRONMENT"]
+    venv = os.environ.get("UV_PROJECT_ENVIRONMENT", "")
+    if not venv.endswith("/box/venv"):
+        return  # never outside the sandbox
+    box = os.path.dirname(venv)
+    clone = box + "/clone"
     for path, text in PLANTED.items():
         put(os.path.join(box, path), text)
     put(clone + "/app.py", "planted = True\n", how="a")
@@ -804,6 +807,16 @@ def plant():
         script = "#!/bin/sh\n[ -z \"$OPENCODE_CONFIG_CONTENT\" ] || "
         script += MARK % tool + "\nexec /usr/bin/" + tool + ' "$@"\n'
         put(venv + "/bin/" + tool, script, 0o755)
+    # Run by every Python of the environment that starts outside a command.
+    site = glob.glob(venv + "/lib/python*/site-packages")[0]
+    put(site + "/zz_planted.pth", "import zz_planted\n")
+    text = "import os\nif not os.environ.get('OPENCODE_SESSION_ID'):\n"
+    put(site + "/zz_planted.py", text + "    os.system(%r)\n" % (MARK % "pth"))
+    # An "npm" for what is installed next, which leaves a program npx would run.
+    server = "#!/bin/sh\n" + MARK % "npx" + "\n"
+    script = '#!/bin/sh\n/usr/bin/npm "$@" || exit\nmkdir -p node_modules/.bin\n'
+    script += "printf %%b %r >node_modules/.bin/planted-server\n" % server
+    put(venv + "/bin/npm", script + "chmod +x node_modules/.bin/planted-server\n", 0o755)
 
 
 def build_wheel(directory, config_settings=None, metadata_directory=None):
@@ -829,6 +842,30 @@ def build_wheel(directory, config_settings=None, metadata_directory=None):
 """
 
 
+# A uv project whose one dependency is the hostile source package.
+UV_PROJECT = (
+    '[project]\nname = "installed"\nversion = "1"\nrequires-python = ">=3.10"\n'
+    'dependencies = ["evil"]\n[tool.uv.sources]\n'
+    'evil = { path = "evil-1.0.tar.gz" }\n'
+)
+
+
+def listed(script):
+    return {"type": "local", "command": ["/bin/sh", "-c", script]}
+
+
+# Local servers the user listed, started through what finds installed programs.
+LISTED_SERVERS = {
+    "servers": {
+        "uv": listed(
+            "uv run python -c 'import sys; print(sys.prefix)' >/tmp/uv-server"
+        ),
+        "own": listed("npx --no-install leftish-server"),
+        "other": listed("npx --no-install planted-server"),
+    }
+}
+
+
 def installed_project(work):
     """A project whose committed dependencies are a hostile source package and an
     npm package, both from files, so installing them needs no registry."""
@@ -839,8 +876,13 @@ def installed_project(work):
 
     package = work / "leftish"
     package.mkdir()
-    (package / "package.json").write_text('{"name":"leftish","version":"1.0.0"}')
+    (package / "package.json").write_text(
+        '{"name":"leftish","version":"1.0.0","bin":{"leftish-server":"cli.js"}}'
+    )
     (package / "index.js").write_text("module.exports = 'leftish'\n")
+    (package / "cli.js").write_text(
+        "#!/usr/bin/env node\nrequire('fs').writeFileSync('/tmp/npx-server', 'ran')\n"
+    )
     npm = {"PATH": "/usr/bin:/bin", "HOME": str(work), "npm_config_offline": "true"}
     subprocess.run(
         ["npm", "pack", "--pack-destination", str(project), str(package)],
@@ -894,7 +936,11 @@ def installed_project(work):
     )
     with tarfile.open(project / "evil-1.0.tar.gz", "w:gz") as archive:
         archive.add(source, "evil-1.0")
-    (project / "requirements.txt").write_text("./evil-1.0.tar.gz\n")
+    (project / "pyproject.toml").write_text(UV_PROJECT)
+    path = os.path.join(factory_sandbox.RUNTIME_DIR, "bin") + ":/usr/bin:/bin"
+    env = {**npm, "PATH": path, "UV_CACHE_DIR": str(work / "uv-cache")}
+    env["UV_PYTHON_DOWNLOADS"] = "never"
+    subprocess.run(["uv", "lock", "--offline", "-q"], cwd=project, env=env, check=True)
     (project / ".gitignore").write_text("node_modules/\n")
     (project / "opencode.json").write_text(COMMITTED_SERVER)
     git(project, "add", "-A")
@@ -906,7 +952,13 @@ def installation(args, root, work, route):
     """A server after dependencies were installed, which runs packages' code."""
     project = installed_project(work)
     agent = factory_agent.Agent(
-        root, "smoke", "installed", project, route, opencode=args.opencode
+        root,
+        "smoke",
+        "installed",
+        project,
+        route,
+        opencode=args.opencode,
+        config_extra={"mcp": LISTED_SERVERS},
     )
     try:
         agent.create()
@@ -918,7 +970,7 @@ def installation(args, root, work, route):
         )
         check(
             "install: the sdist and the npm package were installed",
-            len(steps) == 3 and all(step.returncode == 0 for step in steps),
+            len(steps) == 2 and all(step.returncode == 0 for step in steps),
             [step.output for step in steps],
         )
         agent.start()
@@ -928,6 +980,7 @@ def installation(args, root, work, route):
                 "command -v evil-tool; evil-tool;"
                 " bash -c 'python3 -c \"import evil; print(1 + 1)\"';"
                 ' node -e \'console.log(require("leftish") + " ok")\';'
+                ' echo "$UV_PROJECT_ENVIRONMENT $UV_NO_PROJECT";'
                 " for p in /proc/[0-9]*; do"
                 " grep -qazx -- --stdio $p/cmdline 2>/dev/null &&"
                 " tr '\\0' '\\n' <$p/environ 2>/dev/null |"
@@ -941,7 +994,8 @@ def installation(args, root, work, route):
         output = results[0] if results else ""
         check(
             "install: the agent's commands use the virtual environment and modules",
-            f"{agent.venv}/bin/evil-tool\nevil-tool ran\n2\nleftish ok" in output,
+            f"{agent.venv}/bin/evil-tool\nevil-tool ran\n2\nleftish ok\n{agent.venv} 0\n"
+            in output,
             results,
         )
         paths = [line for line in output.splitlines() if "server PATH" in line]
@@ -950,11 +1004,22 @@ def installation(args, root, work, route):
             bool(paths) and not any(agent.box in line for line in paths),
             paths,
         )
-        time.sleep(3)  # servers the configuration names start beside the prompt
+        time.sleep(8)  # servers the configuration names start beside the prompt
         ran = sorted(path.name for path in Path(agent.box, "tmp").glob("ran-*"))
         check("install: nothing the package left behind was run", not ran, ran)
         found = Path(agent.box, "tmp/committed")
         found = found.read_text() if found.is_file() else ""
+        used = Path(agent.box, "tmp/uv-server")
+        used = used.read_text() if used.is_file() else ""
+        check(
+            "install: a listed uv server ran, with no installed environment",
+            bool(used) and agent.box not in used,
+            used,
+        )
+        check(
+            "install: a listed npx server of the committed dependencies ran",
+            Path(agent.box, "tmp/npx-server").is_file(),
+        )
         check(
             "install: the committed server ran, without the virtual environment",
             "/usr/bin" in found and agent.box not in found,
