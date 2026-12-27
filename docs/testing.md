@@ -584,8 +584,17 @@ and by Studio **Open on Host**. Input was scripted; nobody sat at either system.
 Not covered: a physical desktop, Yakuake, the installation defaults above, an
 Ubuntu from the Microsoft Store with its own default applications, Windows
 applications as handlers through `wslview`, and browser launch from
-`oc-box web` on WSL 2. The harness is on the unmerged
+`oc-box web` on WSL 2 (checked later, below). The harness is on the unmerged
 `test/host-open-desktop-wsl2` branch.
+
+On 2026-12-27 the same harness, on a `windows-2025` runner with an imported
+Ubuntu 26.04 base image, checked `97ca0868`. `oc-box web` opened Edge and was
+still serving Studio 390 seconds later, while a `--no-open` control had closed
+with the no-browser message. With `podman container inspect` delayed by 2.5
+seconds, `e324d457` failed and `97ca0868` printed its link; with 20 seconds,
+`97ca0868` said that Podman did not answer in time. The `oc-box` launcher of
+`2.0.192` also reached Edge, without the full round trip. `wslu` was not
+installable there, so `wslview` was not tried.
 
 On 2026-12-26 the maintainer reported that every supported file type opened from
 Studio on their own computer. The same day, with `2.1.523.dev0`, Ctrl-click in
