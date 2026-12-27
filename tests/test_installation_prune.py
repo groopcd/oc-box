@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from oc_box import install_ownership, installation, oc_box as box, updater
 
@@ -26,6 +27,11 @@ class ReleasePruningTests(unittest.TestCase):
         self.home = self.root / "home"
         self.home.mkdir()
         self.releases = self.home / ".local/share/oc-box/releases"
+        # These simulate a GitHub installation, even when the test runner itself
+        # is an editable development install.
+        self.stack.enter_context(
+            patch.object(updater, "editable_source_root", return_value=None)
+        )
 
     def _install_at(self, mtime_sec):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -117,7 +123,6 @@ class ReleasePruningTests(unittest.TestCase):
 
     def test_rollback_check_activate_toggle_and_refusals(self):
         import fcntl
-        from unittest.mock import patch
 
         base = time.time() - 1000
         with patch.dict(os.environ, {"HOME": str(self.home), "OC_BOX_CONTAINER": "0"}):
@@ -276,7 +281,6 @@ class ReleasePruningTests(unittest.TestCase):
                 updater.rollback(r2)
 
     def test_pruning_security_guards_and_legacy_proc_fail_closed(self):
-        from unittest.mock import patch
 
         probe = self.root / "rmtree-probe"
         probe.mkdir()
@@ -330,7 +334,6 @@ class ReleasePruningTests(unittest.TestCase):
         (r1 / "hardlink-use.lock").unlink()
 
     def test_cli_rollback_flag_scoping_and_mutual_exclusivity(self):
-        from unittest.mock import patch
 
         for argv in (
             ["--rollback"],
@@ -358,7 +361,6 @@ class ReleasePruningTests(unittest.TestCase):
 
     def test_explicit_prune_check_execute_in_use_rollback_and_refusals(self):
         import fcntl
-        from unittest.mock import patch
 
         base = time.time() - 1000
         target = self.home / ".local/share/oc-box"
@@ -613,7 +615,6 @@ class ReleasePruningTests(unittest.TestCase):
                 updater.prune(r3)
 
     def test_cli_prune_flag_scoping_abbreviations_and_mutual_exclusivity(self):
-        from unittest.mock import patch
 
         for argv in (
             ["--prune"],
