@@ -80,6 +80,16 @@ artifacts. Read
     full Git history.
   - Fast-forward tested development releases into `devel`, never `master`.
     Stable final releases remain on `master`.
+- **Stable promotion and backports:**
+  - Fix bugs and security issues on `devel` first. Backport the reviewed fix and
+    its regression tests to the stable series with source-commit attribution,
+    resolving and testing any stable-specific differences. New features stay on
+    `devel`. Apply the release gates to each tested backport; do not move old
+    tags.
+  - When a new stable series is promoted from development, merge with the stable
+    branch as the first parent and the reviewed common source as the second
+    parent. Compare the frozen trees; only the tracked release series and
+    channel should differ.
 - **Distribution packaging:**
   - The installer embeds the source identity in its private `build-info.json`.
   - Original project code and documentation are GPL-3.0-or-later; retain

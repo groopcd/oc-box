@@ -419,7 +419,6 @@ def check_archives(directory):
             "tests/test_session_sync.py",
             "tests/test_native_tabs.py",
             "tests/test_native_tab_routing.py",
-            "tests/web_studio_dom_fixture.mjs",
             "docs/mockups/web-manager.html",
             "tests/smoke_native_tabs_v2.py",
             "tests/smoke_native_preferences_v2.py",

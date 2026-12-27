@@ -1,10 +1,11 @@
 # Web sign-in design
 
-This is a design for a future launcher mode. The offline mockup shows the
-browser experience; it never performs authentication. Experimental runtime
-layout and TLS file preparation are documented in the [CLI reference](../cli.md#web--studio-browser-interface).
-Named sign-in, per-browser logout and network listening remain disabled;
-operator-supplied TLS files do not enable those modes.
+This is a design for a possible future launcher mode. The offline mockup shows
+the browser experience; it never performs authentication. Nothing in oc-box can
+switch on named sign-in, per-browser logout or network listening: the unused
+sign-in launcher, its enrollment and its TLS preparation commands were removed.
+`oc-box web --ssl` only adds HTTPS to the one-use link; see the
+[CLI reference](../cli.md#web--studio-browser-interface).
 
 | Mode | Proposed CLI | Link shown in the host terminal | Browser experience |
 | --- | --- | --- | --- |

@@ -265,6 +265,7 @@ jobs:
           python3 -B tests/smoke_web_studio_live_v2.py --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode"
           python3 -B tests/smoke_host_backup_auth_v2.py --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
           node --test tests/opencode_resource_pressure.test.mjs tests/opencode_activity_timeline.test.mjs tests/opencode_inline_timestamps.test.mjs
+          node --test tests/web_manager_live_studio_ux.mjs tests/web_manager_read_panels.mjs tests/web_manager_terminal_handoff.mjs tests/web_manager_terminal_panel.mjs tests/web_manager_terminal_viewport.mjs
           EOF
       - name: Native retained-subagent, foreground, and abrupt recovery on current stable OpenCode 2.x
         run: |

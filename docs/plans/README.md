@@ -16,14 +16,14 @@ updates are distinct; read its source and scope qualifications.
   investigation, recovery design and follow-up observations.
 - [Known-working native OpenCode fallback](native-runtime-fallback.md): update
   preflight and the pending automatic fallback.
-- [Workspace resource monitoring and limit changes](workspace-resource-monitor.md):
-  first-release design for monitoring, warnings, increases and reset planning.
 - [Host-owned terminal input](trusted-terminal-input.md): possible clipboard
   and click authorization outside a raw PTY input stream.
 - [Host uninstall](uninstall.md): launcher-only removal and the pending full
   cleanup.
 - [Podman 5.8.1 uninstall evidence](uninstall-podman-diagnostic.md): source
   audit and guest diagnostic.
+- [Upstream requests](upstream-requests.md): guarantees wanted from OpenCode and
+  Podman, with acceptance criteria.
 
 ## Parts that `oc-box web` uses
 
@@ -47,8 +47,8 @@ updates are distinct; read its source and scope qualifications.
 
 ## Internal parts that are not activated
 
-- [Browser workspace runtime](web-runtime.md): named sign-in, TLS preparation
-  and remaining gates.
+- [Browser workspace runtime](web-runtime.md): record of named sign-in; its
+  launcher, enrollment and TLS setup were removed.
 - [Named owner and stop fence](web-named-stop-fence.md): durable stop intent for
   a named owner.
 - [Named Studio browser controller](web-named-studio-browser.md): selection,
@@ -64,20 +64,12 @@ updates are distinct; read its source and scope qualifications.
 
 ## Records of removed or superseded work
 
-- [Studio browser manager plan](studio-browser-manager.md): the plan to make
-  every manager tab functional.
 - [Studio integration gates](studio-integration-gates.md): earlier
   authorization, stop and removal gates.
-- [Stock runtime contracts](studio-stock-contracts.md): native and Podman
-  guarantees wanted for full Studio.
 - [Owning guest proof](web-studio-guest-owner.md): original workspace owner
   evidence.
-- [Guest chat provider fixture](web-studio-guest-provider.md): disposable
-  in-container provider.
 - [Private managed Gateway](web-studio-managed-gateway.md): includes the durable
   guest fence that still ships.
-- [Stable 1.8 and development 1.9](stable-1.8-devel-1.9.md): initial feature
-  parity, release gates, and the bug/security backport policy.
 
 For current commands, use the [CLI reference](../cli.md). For acceptance status
 and publication requirements, use [Testing](../testing.md),

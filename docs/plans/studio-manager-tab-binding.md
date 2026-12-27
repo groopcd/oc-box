@@ -244,6 +244,31 @@ PYTHONPATH=src uv run --offline --no-project --with playwright==1.65.2 python -B
   tests/smoke_web_manager_tab_firefox.py \
   --firefox /path/to/retained/firefox --opencode /path/to/opencode-2.4.1
 ```
+
+### Related lab fixtures (lab only)
+
+`tests/smoke_web_manager_terminal_window.py` exercises the integrated terminal
+panel and pop-out window with a synthetic transport. The fixture opens no
+manager or native routes:
+
+```sh
+PYTHONPATH=src python3 -B tests/smoke_web_manager_terminal_window.py \
+  --chromium /path/to/real/chrome
+```
+
+`tests/smoke_web_manager_terminal_firefox.py` runs the same integrated panel
+and synthetic worker on the retained Playwright Firefox artifact. Run in a
+disposable network namespace with only loopback up and the driver pre-cached:
+
+```sh
+PYTHONPATH=src uv run --offline --no-project --with playwright==1.65.2 python -B \
+  tests/smoke_web_manager_terminal_firefox.py --firefox /path/to/retained/firefox
+```
+
+`tests/smoke_web_manager_same_tab_native.py` probes stock OpenCode 2.4.1 on
+sibling loopback names, with no manager grant. It takes `--chromium` and
+`--opencode`.
+
 ## Host owner/listener admission
 
 The lab transport does not plug into the ordinary `web_session()` call.

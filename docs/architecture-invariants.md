@@ -1365,6 +1365,37 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   owner's published binding.
   Keep history, recovery, sharing, and authentication guards independent. Public
   SDK and private layout compatibility are not established for all 2.x.
+- **Web manager authority (`web_manager_*`)**: Treat the unmodified native
+  iframe, rendered content, other local origins, and container output as unable
+  to exercise host authority. A different path, an `HttpOnly` cookie alone, or a
+  message asserted by native content is not isolation. Verify native pairing and
+  liveness through the original private service; never copy native credentials
+  into manager storage or accept `postMessage` as native authentication. Do not
+  weaken native `Host`/`Origin` checks or write native browser storage. If safe
+  handoff fails, keep privileged routes off; do not make a same-origin
+  exception.
+- **Web manager requests**: Define closed request schemas and result/status
+  categories for each domain, not a host-command runner, generic native API
+  proxy, or arbitrary Podman, path, environment, session, or config parameter.
+  Resolve opaque target IDs on the host. Require exact origin/authority, CSRF
+  protection as applicable, bounded bodies, queues, deadlines and concurrency.
+  Keep reusable credentials and terminal bytes out of status, URLs, logs,
+  journals and diagnostic bundles. The one-use native code stays on its pairing
+  path. Close and reap exact workers on detach, stop and page loss; do not claim
+  a native job stopped because an HTTP/WebSocket client disconnected. Guard
+  history sync and stop with the existing lifecycle rules and preserve
+  uncertainty. Reuse the existing validators and backend policies; do not scrape
+  the Textual screen or make Textual a required import when running ordinary
+  `oc-box web`.
+- **Web manager session-tree delete**: The native recursive DELETE is not an
+  atomic compare-and-delete. Another native client can link a child after the
+  last check; a child created and deleted entirely in that window cannot be
+  detected by inventory comparisons. Do not claim atomic scope confinement on
+  this native contract. Missing, invalid or ambiguous acknowledgment, authority
+  or inventory after admission is uncertain, and an admitted delete cannot be
+  replayed. A recent page, even one reporting no earlier rows, does not prove a
+  complete cascade across native session locations and cannot authorize
+  deletion.
 
 ## Vault, credentials, and secret prompts
 

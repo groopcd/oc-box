@@ -12,12 +12,16 @@ Chat focus and a metadata-only browser manager), selected with
 record concerns named sign-in.
 
 The guest-only release does not expose host certificate preparation or
-diagnostic commands. Their prototypes and tests remain in the source tree
-for future development. They do not enable a TLS listener, enroll accounts
-or change native pairing. A successful local certificate check is not
-evidence of trust in a browser profile.
+diagnostic commands, and their unused prototypes were removed. The read-only
+certificate checker (`web_tls.py`) and its tests remain. It does not enable a
+TLS listener, enroll accounts or change native pairing. A successful local
+certificate check is not evidence of trust in a browser profile.
 
 ## Named sign-in is not enabled
+
+Username/password sign-in is out of the combined release scope. Keep named
+sign-in disabled and preserve prior evidence; do not integrate the earlier
+"Phase 2" sign-in feature branch or use it as an activation gate.
 
 For future host-authorized enrollment and reset, the account store can bind
 an authenticated review to the existing store generation and explicit

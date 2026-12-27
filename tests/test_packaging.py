@@ -340,7 +340,6 @@ class PackagingTests(unittest.TestCase):
                     "tests/smoke_web_studio_live_v2.py",
                     "tests/test_native_tabs.py",
                     "tests/test_native_tab_routing.py",
-                    "tests/web_studio_dom_fixture.mjs",
                     "docs/mockups/web-manager.html",
                     *(
                         "src/oc_box/" + name

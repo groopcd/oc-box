@@ -10,9 +10,9 @@ design questions. The remaining gates concern who can authorize a browser
 request, what must have stopped before the launcher releases a workspace,
 and what data the host is allowed to remove.
 
-The [stock runtime contract plan](studio-stock-contracts.md) separates
-single-attachment terminal continuity from native retirement and records
-the outstanding native mutation and archive guarantees.
+The [upstream requests](upstream-requests.md) separate single-attachment
+terminal continuity from native retirement and record the outstanding native
+mutation and archive guarantees.
 
 ## One-use Studio: bind the existing gateway, do not add a new login
 
@@ -178,10 +178,6 @@ markers, or external backups. Launcher-only uninstall is a separate path
 with its own acceptance.
 
 ## Browser manager and runtime safeguard
-
-See the [functional browser manager plan](studio-browser-manager.md) for the
-future work that connects all seven tabs before enabling named sign-in. It
-does not change what the currently released manager can do.
 
 Provide live Status and Sessions only for the authorized workspace.
 Page-local Settings are not saved host policy. Host-wide Terminals, Logs,

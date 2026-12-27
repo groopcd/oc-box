@@ -400,11 +400,6 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
                 patch.object(box, "configure_host_clipboard"),
                 patch.object(box, "configure_features_sidebar"),
                 patch.object(box, "configure_podman_options"),
-                patch.object(
-                    box, "automatic_upgrade", side_effect=AssertionError("skipped")
-                )
-                if False
-                else contextlib.nullcontext(),
                 patch.dict(os.environ, {"OC_BOX_CONTAINER": "1"}),
             ):
                 rc = box.main(

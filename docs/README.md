@@ -98,7 +98,7 @@ the compatibility guide retains migration/downgrade comparisons.
 | Current test strategy and historical source-scoped evidence | [Testing](testing.md) |
 | Understand what is and is not accepted | [Project status](project-status.md) |
 | Current features, changes, and acceptance scope | [Stable 2.0 and development 2.1](releases/2.0-2.1.md) · [Earlier 1.8/1.9](releases/1.8-1.9.md) |
-| Initial release plan and earlier development evidence | [1.8/1.9 release plan](plans/stable-1.8-devel-1.9.md) · [Historical 1.7 notes](releases/1.7.md) |
+| Earlier development evidence | [Historical 1.7 notes](releases/1.7.md) |
 | Dashboard-specific limitations and outstanding validation | [Manager release notes](releases/tui-v1.md) |
 | Distribution channel publication policy | [Channel guide](update-channels.md#publication-policy) |
 | Maintainer announcement workflow | [Release announcements](release-announcements.md) |
