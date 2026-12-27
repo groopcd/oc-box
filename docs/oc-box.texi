@@ -2085,7 +2085,7 @@ On launch, global OpenCode configuration, agents, skills, local plugins, and MCP
 
 @itemize @bullet
 @item
-API keys, tokens, passwords, client secrets and similar settings in @code{opencode.json(c)} and @code{config.json};
+API keys, tokens, passwords, client secrets and similar settings in @code{opencode.json(c)} and @code{config.json}, and every value inside a @code{secrets}, @code{tokens}, @code{credentials} or @code{apiKeys} block;
 @item
 HTTP header values;
 @item

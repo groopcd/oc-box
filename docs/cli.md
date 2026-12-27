@@ -5316,7 +5316,8 @@ Cold plugin resolution has its own timed setup stage before the TUI opens.
 `--seed-config`, secrets typed into the host configuration are not copied:
 
 * API keys, tokens, passwords, client secrets and similar settings in
-  `opencode.json(c)` and `config.json`;
+  `opencode.json(c)` and `config.json`, and every value inside a `secrets`,
+  `tokens`, `credentials` or `apiKeys` block;
 * HTTP header values;
 * MCP, LSP and formatter environment variables with secret-looking names or a
   password in a URL;
