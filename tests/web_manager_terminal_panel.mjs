@@ -313,7 +313,7 @@ function fixture(inputOptions = {}) {
     requestAttach: adapter("requestAttach"), send: adapter("send"), paste: adapter("paste"), resize: adapter("resize"),
     detach: adapter("detach"),
     mountInput(surface, options) {
-      assert.deepEqual(Object.keys(options), ["signal", "input"]);
+      assert.deepEqual(Object.keys(options), ["signal", "input", "copy"]);
       assert.ok(options.signal instanceof AbortSignal);
       if (surface.ownerDocument === document) assert.ok(surface.hidden);
       assert.equal(surface.children.length, 0);
@@ -1232,4 +1232,35 @@ test("a paste is its own bounded command and is acknowledged like input", async 
   assert.equal(await paste, true);
   f.abort();
   await closed;
+});
+
+test("copy happens only on the user's own gesture and only with a selection", () => {
+  let commands = 0, selected = "picked text";
+  const listeners = new Map(), sent = [];
+  const control = { value: "", setAttribute() {}, remove() {}, addEventListener(type, fn) { listeners.set(type, fn); } };
+  const owner = { createElement: () => control, defaultView: { navigator: {} }, execCommand: () => { commands++; } };
+  control.ownerDocument = owner;
+  mountTerminalInput({ append() {}, ownerDocument: owner }, {
+    signal: new AbortController().signal, input: (_, bytes) => sent.push(...bytes), copy: () => selected,
+  });
+  const emit = (type, fields) => {
+    const data = [];
+    const event = {
+      type, isTrusted: true, clipboardData: { setData: (...args) => data.push(args) },
+      preventDefault() { event.prevented = true; }, ...fields,
+    };
+    listeners.get(type)(event);
+    return { event, data };
+  };
+  assert.equal(emit("keydown", { key: "C", code: "KeyC", ctrlKey: true, shiftKey: true }).event.prevented, true);
+  assert.equal(commands, 1);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(emit("copy").data, [["text/plain", "picked text"]]);
+  assert.deepEqual(emit("copy", { isTrusted: false }).data, []);
+  selected = "";
+  const nothing = emit("copy");
+  assert.deepEqual(nothing.data, []);
+  assert.equal(nothing.event.prevented, undefined);
+  emit("keydown", { key: "c", code: "KeyC", ctrlKey: true, shiftKey: false });
+  assert.deepEqual(sent, [3]); // Control+C stays the interrupt.
 });

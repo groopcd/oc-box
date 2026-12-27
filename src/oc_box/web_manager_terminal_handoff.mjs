@@ -103,6 +103,7 @@ export function createManagerTerminalHandoff(binding, dock, {
 
   const mount = dock.document.createElement("div");
   const viewport = createManagerTerminalViewport(mount);
+  mount.addEventListener?.("mousedown", event => { if (!stopped) viewport.press(event); });
   const usedEvents = new WeakSet();
   const pasted = new WeakSet(); // Chunks that must reach the host as a paste.
   let active = null;
@@ -304,6 +305,7 @@ export function createManagerTerminalHandoff(binding, dock, {
     }
     const chunk = new Uint8Array(bytes);
     if (event.type === "paste") pasted.add(chunk);
+    viewport.clearSelection(); // As in other terminals, typing ends a selection.
     if (operation !== null) {
       if (operation.lease !== lease || !enqueue(operation, chunk)) {
         refused?.("busy");
@@ -312,6 +314,11 @@ export function createManagerTerminalHandoff(binding, dock, {
       return operation.done;
     }
     return sendKeys(lease, chunk, []);
+  }
+
+  // The selected text, only for the user's own copy gesture on the terminal.
+  function copy(lease, event) {
+    return owns(lease) && event?.type === "copy" && gesture(lease, "input", event) ? viewport.selectedText() : "";
   }
 
   function windowResized(lease, event) {
@@ -396,7 +403,7 @@ export function createManagerTerminalHandoff(binding, dock, {
       lease: active.lease, docked: active.surface === dock, columns, rows, revision, displayed,
       operation: operation?.kind ?? null, acknowledged: operation?.acknowledged === true,
     }) : null,
-    prepare, move, blocked, returnToDock, input, resizeDock, fitDock, windowResized, flushFit, reportViewport,
+    prepare, move, blocked, returnToDock, input, copy, resizeDock, fitDock, windowResized, flushFit, reportViewport,
     destroy: fence,
   });
 }

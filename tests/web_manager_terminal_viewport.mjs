@@ -79,7 +79,7 @@ function fixture() {
 test("renderer mounts only a dedicated inactive display and never alters native siblings", () => {
   const f = fixture();
   assert.ok(Object.isFrozen(f.viewport));
-  assert.deepEqual(Object.keys(f.viewport), ["render", "clear", "destroy"]);
+  assert.deepEqual(Object.keys(f.viewport), ["render", "clear", "destroy", "press", "selectedText", "clearSelection"]);
   assert.ok(f.screen.hidden);
   assert.deepEqual(f.screen.children, []);
   assert.deepEqual(Object.fromEntries(f.screen.attributes), { role: "region", "aria-label": "Terminal viewport" });
@@ -280,4 +280,68 @@ test("renderer refuses to repaint a display moved outside its dedicated mount", 
   assert.deepEqual(f.screen.children, []);
   f.viewport.destroy();
   assert.deepEqual(f.host.children, [f.native, f.draft, f.mount]);
+});
+
+function selectionFixture() {
+  const f = fixture();
+  const listeners = new Map();
+  f.document.addEventListener = (type, fn, { signal }) => { listeners.set(type, { fn, signal }); };
+  const emit = (type, event) => {
+    const entry = listeners.get(type);
+    if (entry && !entry.signal.aborted) entry.fn(event);
+  };
+  const create = f.document.createElement;
+  f.document.createElement = tag => Object.assign(create(tag), {
+    getBoundingClientRect() {
+      return { top: this.parentNode.children.indexOf(this) * 20, left: 0, width: 100, height: 20 };
+    },
+  });
+  const paint = (...lines) =>
+    assert.equal(f.viewport.render(frame(lines.map(line => [...line.padEnd(10)]))), true);
+  const at = (row, column) => ({ clientX: column * 10 + 5, clientY: row * 20 + 5, buttons: 1 });
+  const press = (row, column, detail = 1) =>
+    f.viewport.press({ isTrusted: true, button: 0, detail, preventDefault() {}, ...at(row, column) });
+  const highlight = () => f.screen.children.flatMap((line, row) => line.children
+    .filter(node => node.className === "workspace-manager-terminal-selection")
+    .map(node => [row, node.style.gridColumn]));
+  return { ...f, paint, press, highlight, move: (row, column) => emit("mousemove", at(row, column)),
+    release: () => emit("mouseup", {}) };
+}
+
+test("a selection is kept by cell, follows scrolling and survives repaints", () => {
+  const f = selectionFixture();
+  f.paint("one", "alpha beta", "gamma");
+  f.press(1, 6);
+  f.move(2, 2);
+  f.paint("one", "alpha beta", "changed"); // Held while the button is down.
+  assert.equal(f.screen.textContent.includes("changed"), false);
+  f.release();
+  assert.equal(f.screen.textContent.includes("changed"), true);
+  assert.equal(f.viewport.selectedText(), "beta\ngam");
+
+  f.press(1, 0);
+  f.move(1, 4);
+  f.release();
+  assert.equal(f.viewport.selectedText(), "alpha");
+  assert.deepEqual(f.highlight(), [[1, "1 / span 5"]]);
+  f.paint("alpha beta", "gamma", "new line");
+  assert.deepEqual(f.highlight(), [[0, "1 / span 5"]]);
+  f.paint("other", "output", "entirely");
+  assert.deepEqual(f.highlight(), []);
+  assert.equal(f.viewport.selectedText(), "alpha"); // Still what was selected.
+  f.viewport.clearSelection();
+  assert.equal(f.viewport.selectedText(), "");
+});
+
+test("double and triple click select a word and a line, a plain click nothing", () => {
+  const f = selectionFixture();
+  f.paint("say hello", "to all");
+  f.press(0, 5, 2);
+  assert.equal(f.viewport.selectedText(), "hello");
+  f.press(1, 1, 3);
+  assert.equal(f.viewport.selectedText(), "to all");
+  f.press(0, 1);
+  f.release();
+  assert.equal(f.viewport.selectedText(), "");
+  assert.deepEqual(f.highlight(), []);
 });

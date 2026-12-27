@@ -144,9 +144,10 @@ const boundSize = (value, max) => Math.min(max, Math.max(1, value));
  *   verified retired status. It never sends terminal input. With explicit
  *   singleLifetime: true, omit detach. The transport must independently
  *   enforce the one-attachment policy and refusal of detach and Ctrl-].
- * - mountInput(surface, {input, signal}) mounts a fresh reviewed user-input
+ * - mountInput(surface, {input, copy, signal}) mounts a fresh reviewed user-input
  *   adapter for each active surface lease, with listeners tied to signal.
- *   Returns a synchronous disposer. It receives no viewport or output. Call
+ *   Returns a synchronous disposer. It receives no viewport or output, except
+ *   that copy(event), inside a copy handler, returns the user's selection. Call
  *   input(event, Uint8Array) synchronously inside a focused native keyboard,
  *   text, compositionend or paste handler. The clipboard is only what the
  *   user's own paste gesture carries. No password UI, implicit commands,
@@ -973,7 +974,7 @@ export function terminalKey(event, mac = false) {
   return alt && !mac ? `\x1b${key}` : undefined;
 }
 
-export function mountTerminalInput(surface, { input, signal }) {
+export function mountTerminalInput(surface, { input, copy, signal }) {
   const control = element(surface.ownerDocument, "textarea");
   const mac = surface.ownerDocument.defaultView?.navigator?.platform?.startsWith("Mac") === true;
   control.setAttribute("aria-label", "Terminal input");
@@ -989,6 +990,12 @@ export function mountTerminalInput(surface, { input, signal }) {
   };
   control.addEventListener("keydown", event => {
     if (!event.isTrusted) return;
+    const c = event.key?.toLowerCase() === "c" || (event.code === "KeyC" && !/^[a-z]$/iu.test(event.key));
+    if (c && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
+      event.preventDefault(); // The browser would open its developer tools.
+      control.ownerDocument.execCommand("copy");
+      return;
+    }
     const text = terminalKey(event, mac);
     if (text !== undefined) {
       event.preventDefault();
@@ -1016,6 +1023,13 @@ export function mountTerminalInput(surface, { input, signal }) {
     if (text) input(event, encoder.encode(text.slice(0, inputLimit + 1)));
   }, options);
   control.addEventListener("drop", event => event.preventDefault(), options);
+  // Ctrl+Shift+C, Ctrl+Insert, Command+C or the menu: the user's gesture only.
+  control.addEventListener("copy", event => {
+    const text = event.isTrusted ? copy(event) : "";
+    if (!text) return;
+    event.preventDefault();
+    event.clipboardData.setData("text/plain", text);
+  }, options);
   return () => { control.value = ""; control.remove(); };
 }
 

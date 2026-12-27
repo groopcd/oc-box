@@ -29,7 +29,7 @@ function key(event, input, document) {
       !document.hasFocus()) return false;
   if (event.type === "beforeinput") return event instanceof view.InputEvent;
   if (event.type === "compositionend") return event instanceof view.CompositionEvent;
-  if (event.type === "paste") return event instanceof view.ClipboardEvent;
+  if (event.type === "paste" || event.type === "copy") return event instanceof view.ClipboardEvent;
   return event.type === "keydown" && event instanceof view.KeyboardEvent;
 }
 
@@ -241,6 +241,7 @@ export function createManagerTerminalWindow(binding, {
     const dispose = mountInput(input, Object.freeze({
       signal,
       input: (event, bytes) => !signal.aborted && watch(() => flow.input(lease, event, bytes, notify), "input"),
+      copy: event => (signal.aborted ? "" : flow.copy(lease, event)),
     }));
     if (typeof dispose !== "function") throw new TypeError("Reviewed terminal input is required.");
     const clear = () => {
