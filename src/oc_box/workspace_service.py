@@ -1254,18 +1254,31 @@ def client_command(
                         names[preview.ALT_CLICK] = "1"
 
                     def preview_host_open(kind, candidate):
+                        refusals = []
                         with (
                             safeguard.reviewed_engine_scope(reviewed)
                             if reviewed is not None
                             else contextlib.nullcontext()
                         ):
                             sources = preview.host_export_mounts(
-                                box, data, container, **engine_options
+                                box,
+                                data,
+                                container,
+                                refusals=refusals,
+                                **engine_options,
                             )
                         if sources is None:
                             raise file_preview_host.PreviewError(
                                 "host-mounts-unverified",
-                                reason="mount-recheck-unverified",
+                                reason=refusals[0]
+                                if refusals
+                                and refusals[0]
+                                in (
+                                    "container-mount-exposes-staging",
+                                    "overlay-upper-unverified",
+                                    "overlay-mount-unverified",
+                                )
+                                else "mount-recheck-unverified",
                             )
                         file_preview_host.open_artifact(
                             kind, candidate, host_mounts=sources

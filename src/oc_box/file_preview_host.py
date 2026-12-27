@@ -77,6 +77,9 @@ class PreviewError(ValueError):
 _OPEN_FAILURES = frozenset(
     (
         "mount-recheck-unverified",
+        "container-mount-exposes-staging",
+        "overlay-upper-unverified",
+        "overlay-mount-unverified",
         "artifact-rejected",
         "desktop-session-unavailable",
         "desktop-tools-unavailable",
@@ -830,3 +833,53 @@ def without_windows_path(env):
     ):
         return env
     return {**env, "PATH": kept}
+
+
+def _staging_folder():
+    return os.path.join(_storage_root(), _storage_name(os.geteuid()))
+
+
+def overlaps_staging(path):
+    """Whether a configured path contains the staging folder or lies inside it."""
+    spool = _staging_folder()
+    if not os.path.isabs(path):
+        return True
+    return any(
+        _inside(spool, form) or _inside(form, spool)
+        for form in (os.path.normpath(path), os.path.realpath(path))
+    )
+
+
+def staging_exposure(pid):
+    """Whether a process has the staging folder mounted.
+
+    This reads the kernel's mount table, so it sees what was mounted even if the
+    configured source path has since been redirected. An overlay built on the
+    folder counts too. Raises if either mount table cannot be read.
+    """
+    spool = _staging_folder()
+    # Where the folder lives inside its own device; the last, longest mount wins.
+    device, root, point = sorted(
+        (
+            (device, root, point)
+            for device, root, point, _, _ in _mount_table()
+            if _inside(spool, point)
+        ),
+        key=lambda entry: len(entry[2]),
+    )[-1]
+    target = os.path.normpath(os.path.join(root, os.path.relpath(spool, point)))
+    for other, source, _, kind, options in _mount_table(pid):
+        if other == device and (_inside(target, source) or _inside(source, target)):
+            return True
+        if kind != "overlay":
+            continue
+        for option in options.split(","):
+            name, _, value = option.partition("=")
+            if name.rstrip("+") not in ("lowerdir", "upperdir", "workdir"):
+                continue
+            if any(
+                folder.startswith("/") and overlaps_staging(folder)
+                for folder in value.split(":")
+            ):
+                return True
+    return False

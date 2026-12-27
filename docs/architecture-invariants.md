@@ -586,7 +586,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   opens. Validate mount/descriptor boundaries, bound each read and transfer, and
   open only verified private PNG/text/Markdown/static HTML copies. Avoid
   clipboard coupling, active HTML, arbitrary protocol dispatch, and mainline
-  patches. Native PTY evidence is not physical Yakuake/Podman acceptance.
+  patches. Before each open, judge every container that is not stopped by its
+  mount table as well as its configured sources, since a configured path does
+  not prove what is mounted; refuse when either cannot be checked. Native PTY evidence is not physical Yakuake/Podman acceptance.
 - **Studio container image previews**: A trusted click in full live Studio can
   request a PNG from the verified running container's own filesystem or its
   verified private home volume. Check the same owner and container start before
