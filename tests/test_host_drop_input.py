@@ -37,6 +37,11 @@ def osc72(payload=b"i=synthetic;encoded", *, intro=b"\x1b]", end=b"\x1b\\"):
     return intro + b"72;" + payload + end
 
 
+def shown(intro):
+    """A C1 DCS introducer is replaced on output; other introducers pass."""
+    return "\ufffd".encode() if intro in STRING_INTROS["dcs"][1:] else intro
+
+
 def fragmentations(content):
     """Whole, single bytes, empty chunks, and every possible two-part split."""
     yield "whole", (content,)
@@ -1163,8 +1168,11 @@ class IntroducerTests(unittest.TestCase):
         bodies = (
             b"]52;c;?\x07",
             b"]52;c;YWJj\x07",
+            b"]5522;type=read\x07",
+            b"]5113;ac=send\x1b\\",
             b"]72;t=A;\x1b\\",
             b"]0;title\x07",
+            b"P@kitty-cmd{}\x1b\\",
             b"P+q4d73\x1b\\",
             b"[31m",
         )
@@ -1195,7 +1203,7 @@ class IntroducerTests(unittest.TestCase):
                             self.assertIn(out, (clean, b"AZ"))
 
     def test_stray_bytes_do_not_end_a_selector(self):
-        selectors = (b"52;c;?", b"52;c;YWJj")
+        selectors = (b"52;c;?", b"5522;type=read", b"5113;ac=send")
         fillers = (b"\x00", b"\x7f", b"\x80", b"\x9d", b"\xc0", b"\xff")
         for factory in self.FILTERS:
             for selector in selectors:
@@ -1215,6 +1223,49 @@ class IntroducerTests(unittest.TestCase):
                                 fragmentation=fragmentation,
                             ):
                                 self.assertEqual(out, b"AZ")
+
+    def test_selectors_are_judged_as_whole_numbers_within_range(self):
+        dropped = (
+            b"\x1b]4294967348;c;?\x07",
+            b"\x1b]04294967348;c;?\x07",
+            b"\x1b]8589934644;c;?\x1b\\",
+            b"\x1b]429496\x017348;c;?\x07",
+            b"\x1b]65588;c;?\x07",
+            b"\x1b]000000004294967348;c;?\x07",
+            b"\x1b]5\x9c2;c;?\x07",
+            b"\x1b]\x9c52;c;?\x07",
+            b"\x1b]5\xc2\x9c2;c;?\x07",
+            b"\x9d5\xff2;c;?\x07",
+            b"\x9d5\x802;c;?\x07",
+            b"\x9d5\x9c2;c;?\x07",
+        )
+        kept = (
+            b"\x1b]104\x07",
+            b"\x1b]1337;x\x07",
+            b"\x1b]7501;x\x1b\\",
+            b"\x1b]30101\x1b\\",
+            b"\x1b]65535;x\x07",
+            "\x1b]0;\u00dd\u00e9\x07".encode(),
+        )
+        for factory in self.FILTERS:
+            for content in dropped:
+                for fragmentation, out in self.outputs(factory, b"A" + content + b"Z"):
+                    with self.subTest(
+                        cls=factory.__name__,
+                        content=content,
+                        fragmentation=fragmentation,
+                    ):
+                        self.assertNotIn(b"\x1b]", out)
+                        self.assertNotIn(b"\x9d", out)
+                        self.assertTrue(out.startswith(b"A") and out.endswith(b"Z"))
+            for content in kept:
+                for fragmentation, out in self.outputs(factory, content):
+                    with self.subTest(
+                        cls=factory.__name__,
+                        content=content,
+                        fragmentation=fragmentation,
+                    ):
+                        self.assertEqual(out, content)
 
     def test_text_in_strings_and_after_sequences_is_unchanged(self):
         content = (
@@ -1314,16 +1365,18 @@ class OutputFilterTests(FramingCase):
     def test_other_control_strings_remain_opaque_even_with_nested_packet_bytes(self):
         for kind in ("dcs", "sos", "pm", "apc"):
             for intro in STRING_INTROS[kind]:
+                if intro == b"\x1bP":
+                    continue
                 for ending in STRING_ENDS:
                     with self.subTest(kind=kind, intro=intro, ending=ending):
                         opaque = intro + b"reply" + osc72(end=b"\x07") + ending
                         # The narrowed output contract reserves the literal C0
                         # private pattern even under a real or C1-only wrapper.
-                        expected = intro + b"reply" + NEUTRAL + ending + NEUTRAL
+                        expected = shown(intro) + b"reply" + NEUTRAL + ending + NEUTRAL
                         self.assert_output(opaque + osc72(), expected)
 
     def test_opaque_strings_do_not_end_on_interior_escape_or_bel(self):
-        for kind in ("dcs", "sos", "pm", "apc"):
+        for kind in ("sos", "pm", "apc"):
             with self.subTest(kind=kind):
                 opaque = (
                     STRING_INTROS[kind][0]
@@ -1349,8 +1402,8 @@ class OutputFilterTests(FramingCase):
         self.assert_output(
             letters + b"72;not-a-packet\x07", letters + b"72;not-a-packet\x07"
         )
-        opaque = b"\x1bP" + letters + osc72(end=b"\x07") + b"\x1b\\"
-        self.assert_output(opaque, b"\x1bP" + letters + NEUTRAL + b"\x1b\\")
+        opaque = b"\x1b^" + letters + osc72(end=b"\x07") + b"\x1b\\"
+        self.assert_output(opaque, b"\x1b^" + letters + NEUTRAL + b"\x1b\\")
 
     def test_malformed_encoding_cannot_hide_a_following_actual_packet(self):
         for prefix in (b"\xc3", b"\xc0", b"\xe0\x80", b"\xed\xa0", b"\xff"):
@@ -1384,7 +1437,6 @@ class OutputFilterTests(FramingCase):
             b"\xff\xc0\xaf ordinary",
             b"\xe0\x80\x80",
             b"\xed\xa0\x80",
-            b"\xf4\x90\x80\x80",
             b"\x1b[2\x03bad",
             b"\x1b\x1b7",
             b"\x1b(B",
@@ -1393,6 +1445,8 @@ class OutputFilterTests(FramingCase):
         for content in samples:
             with self.subTest(content=content):
                 self.assert_output(content, content)
+        # Out of range after F4, so this 0x90 is no continuation byte.
+        self.assert_output(b"\xf4\x90\x80\x80", b"\xf4\xef\xbf\xbd\x80\x80")
 
     def test_output_bracket_markers_do_not_authorize_or_exempt_protocol_packets(self):
         content = START + osc72() + END
@@ -1435,7 +1489,7 @@ class OutputFilterTests(FramingCase):
         self.assertEqual(oversized_parser.feed(oversized), b"")
         self.assertTrue(oversized_parser.safe_to_inject())
         self.assertEqual(oversized_parser.finish(), b"")
-        for prefix in (b"\x1b]0;", b"\x1bP", b"\x1bX", b"\x1b^", b"\x1b_G"):
+        for prefix in (b"\x1b]0;", b"\x1bX", b"\x1b^", b"\x1b_G"):
             with self.subTest(prefix=prefix):
                 parser = OutputFilter()
                 self.assertEqual(parser.feed(prefix), prefix)
@@ -1457,7 +1511,6 @@ class OutputFilterTests(FramingCase):
             b"\x1b[20",
             b"\x1b]",
             b"\x1b]7",
-            b"\x1bPdata\x1b",
             b"\xc3",
             b"\xe2\x82",
             b"\xf0\x9f\x98",
@@ -1499,8 +1552,8 @@ class OutputFilterTests(FramingCase):
                 parser = OutputFilter()
                 self.assertTrue(parser.safe_to_inject())
                 observed = parser.feed(prefix)
-                # Kitty's shared string terminator ends the retained DCS
-                # prefix at BEL; its following complete CSI is top-level.
+                # Kitty's shared string terminator ends the stripped DCS
+                # at BEL; its following complete CSI is top-level.
                 # Raw/UTF-8 C1 no longer opens output control contexts in this
                 # Kitty-only view. Host-input C1 opacity remains unchanged.
                 self.assertEqual(
@@ -1517,6 +1570,8 @@ class OutputFilterTests(FramingCase):
                 observed += parser.feed(suffix)
                 self.assertTrue(parser.safe_to_inject())
                 expected = NEUTRAL if name == "reserved_osc" else prefix + suffix
+                if name == "dcs":
+                    expected = expected.removeprefix(b"\x1bPdata\x07")
                 self.assertEqual(observed, expected)
                 self.assertEqual(parser.finish(), b"")
                 self.assertFalse(parser.safe_to_inject())
@@ -1568,6 +1623,9 @@ class HostDropSecurityRegressions(FramingCase):
                             expected = b"before" + NEUTRAL
                             if ending in (b"\x1b\\", b"\x07"):
                                 expected += b"after"
+                        elif selector == b"000729999999999999999;":
+                            # Beyond 16 bits: dropped, with a C1 introducer too.
+                            expected = b"beforeafter"
                         self.assert_output(content, expected)
 
     def test_five_digit_selector_limit_does_not_invent_integer_wrapping(self):
@@ -1589,7 +1647,13 @@ class HostDropSecurityRegressions(FramingCase):
         for selector in selectors:
             with self.subTest(selector=selector):
                 content = b"\x1b]" + selector + b"ordinary\x07"
-                self.assert_output(content, content)
+                # Output drops a number beyond 16 bits altogether.
+                beyond = selector in (
+                    b"4294967368;",
+                    b"18446744073709551688;",
+                    b"72000t=A;",
+                )
+                self.assert_output(content, b"" if beyond else content)
                 self.assert_input(content, content, reserve_osc72=True)
         # OSC 52 is stripped on child output while remaining opaque on host input.
         osc52 = b"\x1b]52;ordinary\x07"
@@ -1709,16 +1773,18 @@ class HostDropSecurityRegressions(FramingCase):
                 with self.subTest(kind=kind, intro=intro):
                     prefix = intro + b"ignored\x07"
                     content = prefix + osc72(b"t=A;", end=b"\x07") + b"\x1b\\"
-                    self.assert_output(content, prefix + NEUTRAL + b"\x1b\\")
+                    kept = b"" if intro == b"\x1bP" else shown(intro) + b"ignored\x07"
+                    self.assert_output(content, kept + NEUTRAL + b"\x1b\\")
 
     def test_output_bel_boundary_keeps_graphics_and_keyboard_bytes_exact(self):
         for kind in ("dcs", "sos", "pm", "apc"):
             with self.subTest(kind=kind):
                 parser = OutputFilter()
                 prefix = STRING_INTROS[kind][0] + b"ignored"
-                self.assertEqual(parser.feed(prefix), prefix)
+                stripped = kind == "dcs"
+                self.assertEqual(parser.feed(prefix), b"" if stripped else prefix)
                 self.assertFalse(parser.safe_to_inject())
-                self.assertEqual(parser.feed(b"\x07"), b"\x07")
+                self.assertEqual(parser.feed(b"\x07"), b"" if stripped else b"\x07")
                 self.assertTrue(parser.safe_to_inject())
                 self.assertEqual(parser.feed(osc72(b"t=A;")), NEUTRAL)
                 self.assertTrue(parser.safe_to_inject())
@@ -1823,7 +1889,9 @@ class KittyWireReservationTests(FramingCase):
             for intro in STRING_INTROS[kind]:
                 with self.subTest(kind=kind, intro=intro):
                     content = intro + b"reply" + osc72(b"t=A;", end=b"\x07") + b"\x1b\\"
-                    expected = intro + b"reply" + NEUTRAL + b"\x1b\\"
+                    expected = shown(intro) + b"reply" + NEUTRAL + b"\x1b\\"
+                    if intro == b"\x1bP":
+                        expected = b"\x1b\\"
                     self.assert_output(content, expected)
 
     def test_neutralization_cannot_join_outer_c0_or_c1_numeric_selectors(self):
@@ -1861,7 +1929,7 @@ class KittyWireReservationTests(FramingCase):
                 self.assertEqual(private_c0_offsets(bytes(observed)), [])
 
     def test_injection_boundary_uses_neutralized_emission_not_original_wrapper(self):
-        for prefix in (b"\x1bPignored", b"\x1b_GAAAA", b"\x1b]7"):
+        for prefix in (b"\x1b^ignored", b"\x1b_GAAAA", b"\x1b]7"):
             with self.subTest(prefix=prefix):
                 parser = OutputFilter()
                 observed = parser.feed(prefix)
@@ -1922,7 +1990,7 @@ class KittyWireReservationTests(FramingCase):
             parser.finish()
 
     def test_two_mebibyte_wrapper_is_refused_before_private_suffix(self):
-        for intro in (b"\x1bP", b"\x1b_G", b"\x1b]0;", b"\x1b^", b"\x1bX"):
+        for intro in (b"\x1b_G", b"\x1b]0;", b"\x1b^", b"\x1bX"):
             content = intro + b"x" * (2 * 1024 * 1024) + osc72(b"t=A;")
             for width in (len(content), 17, 8192):
                 with self.subTest(intro=intro, width=width):
@@ -1947,7 +2015,7 @@ class KittyWireReservationTests(FramingCase):
 
     def test_output_control_limit_counts_raw_utf8_bytes_including_partial_units(self):
         parser = OutputFilter()
-        prefix = b"\x1bP" + b"x" * (MAX_OUTPUT_CONTROL - 3) + b"\xc3"
+        prefix = b"\x1b^" + b"x" * (MAX_OUTPUT_CONTROL - 3) + b"\xc3"
         self.assertEqual(len(prefix), MAX_OUTPUT_CONTROL)
         self.assertEqual(parser.feed(prefix), prefix)
         self.assertFalse(parser.safe_to_inject())
@@ -1985,10 +2053,13 @@ class KittyWireReservationTests(FramingCase):
                 for ending in OSC_ENDS:
                     with self.subTest(intro=intro, ending=ending):
                         content = intro + b"72;ordinary" + ending
-                        self.assert_output(content, content)
+                        self.assert_output(
+                            content, shown(intro) + b"72;ordinary" + ending
+                        )
                         parser = OutputFilter()
                         self.assertEqual(
-                            parser.feed(intro + b"ordinary"), intro + b"ordinary"
+                            parser.feed(intro + b"ordinary"),
+                            shown(intro) + b"ordinary",
                         )
                         self.assertTrue(parser.safe_to_inject())
                         self.assertEqual(parser.finish(), b"")
