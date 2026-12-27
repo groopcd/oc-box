@@ -45,16 +45,31 @@ jobs:
           wsl.exe --terminate $env:WSL_DISTRO
           wsl.exe -d $env:WSL_DISTRO -u root -- /usr/local/bin/wsl2_ci_bootstrap.sh enable-linger
 
-      - name: Install the candidate, create the test workspaces and the versions to compare
+      - name: Open script text through oc-box with no desktop environment
         run: |
           $ErrorActionPreference = 'Stop'
+          wsl.exe -d $env:WSL_DISTRO -u root -- bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends file >/dev/null'
           $bundle = Join-Path $env:RUNNER_TEMP 'oc-box.bundle'
           git bundle create $bundle --all HEAD
           $inWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($bundle -replace '\\', '/')).Trim()
-          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash -c "git clone -q $inWsl src/oc-box && git -C src/oc-box checkout -q $env:GITHUB_SHA && bash src/oc-box/.github/host-open-test/setup.sh /home/tester/src/oc-box && bash src/oc-box/.github/host-open-diagnose/followup.sh install"
-      - name: The container check's time limit, with the fix
+          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash -c "git clone -q $inWsl src/oc-box && git -C src/oc-box checkout -q $env:GITHUB_SHA && PYTHONPATH=src/oc-box/src python3 src/oc-box/.github/host-open-diagnose/shebang_probe.py wsl2"
+  desktops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Open script text through oc-box with each desktop's opener
         run: |
-          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash src/oc-box/.github/host-open-diagnose/followup.sh fixed-limit
-      - name: Browser round trip
-        run: |
-          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash src/oc-box/.github/host-open-diagnose/followup.sh round-trip
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb xdg-utils file shared-mime-info libglib2.0-bin dbus-x11 dbus-user-session kde-cli-tools exo-utils >/dev/null
+          Xvfb :99 >/dev/null 2>&1 &
+          sleep 3
+          export DISPLAY=:99 PYTHONPATH=src
+          command -v kde-open5 kde-open exo-open gio | tr '\n' ' '
+          echo
+          dbus-run-session -- python3 .github/host-open-diagnose/shebang_probe.py no-desktop
+          dbus-run-session -- python3 .github/host-open-diagnose/shebang_probe.py gnome GNOME
+          KDE_SESSION_VERSION=5 dbus-run-session -- python3 .github/host-open-diagnose/shebang_probe.py kde KDE
+          dbus-run-session -- python3 .github/host-open-diagnose/shebang_probe.py xfce XFCE
