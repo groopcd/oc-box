@@ -2188,17 +2188,32 @@ _ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|.)", re.DOTALL)
 _ESCAPED = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 
 
-def _repeatable(command, body):
-    """Whether the server may get this request twice."""
+def _repeatable(command, headers, body):
+    """Whether the server may get this request twice. The server reads the bytes
+    itself, so only what every reader takes for the same handshake or listing."""
+    named = headers.get("mcp-method")  # a server may go by this instead
     if command != "POST":
-        return command == "GET"
+        return command == "GET" and named is None
     if len(body) > _MCP_REPEATABLE_BYTES:
         return False
+
+    def once(pairs):
+        # Readers differ on which of two equal names counts, some in any case.
+        if len({name.casefold() for name, _ in pairs}) != len(pairs):
+            raise ValueError("a name twice")
+        return dict(pairs)
+
     try:
-        method = json.loads(body)["method"]  # a batch has none of its own
+        message = json.loads(body.decode("utf-8"), object_pairs_hook=once)
+        method = message["method"]  # a batch has none of its own
     except (ValueError, TypeError, KeyError, RecursionError):
         return False
-    return isinstance(method, str) and method in _MCP_REPEATABLE
+    return (
+        message.keys() <= {"jsonrpc", "id", "method", "params"}
+        and isinstance(method, str)
+        and method in _MCP_REPEATABLE
+        and named in (None, method)
+    )
 
 
 def _header_keys(name, value):
@@ -2619,7 +2634,7 @@ class McpRelay(_Server):
                     elif (
                         reply.status in (400, 404)
                         and "mcp-session-id" not in headers
-                        and _repeatable(handler.command, body)
+                        and _repeatable(handler.command, headers, body)
                     ):
                         # The server does not take the added setting.
                         other = ask(paths[1])

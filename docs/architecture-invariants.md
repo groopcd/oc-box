@@ -617,7 +617,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     404 (it never applies either to the relay's loopback address). The fallback
     sends again only a GET, the handshake and the listings (`_MCP_REPEATABLE`),
     never a tool call: a server can have made its change before it answered with
-    an error.
+    an error. The server reads the bytes itself, so whatever another reader could
+    take differently is not sent again (a name twice in any case, another member
+    or encoding, a differing `Mcp-Method`).
   - No reply byte passes as received. Errors are rebuilt from the code, protocol
     versions and two session texts OpenCode reads. JSON and each server-sent
     event are parsed, have every key replaced and are written anew; what cannot

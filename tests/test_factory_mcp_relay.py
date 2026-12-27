@@ -660,6 +660,14 @@ class AddressTests(RelayFixture):
             "a method that is no text": b'{"method": ["tools/list"]}',
             "no JSON": b"tools/list",
             "a large request": request("tools/list") + b" " * 70_000,
+            # Read here as a listing, but not by every server.
+            "a method named twice": b'{"method":"tools/call","method":"tools/list"}',
+            "a name in another case": b'{"method":"tools/list","Method":"tools/call"}',
+            "a name twice further down": (
+                b'{"method":"tools/list","params":{"a":1,"a":2}}'
+            ),
+            "a name of no request": b'{"method":"tools/list","also":"tools/call"}',
+            "another encoding": '{"method":"tools/list"}'.encode("utf-16"),
         }
         repeated = ("initialize", "server/discover", "ping", "tools/list")
         repeated += ("resources/list", "resources/templates/list", "prompts/list")
@@ -677,6 +685,21 @@ class AddressTests(RelayFixture):
                     else:
                         self.ask(self.through(url), body=request(method))
                     self.assertEqual(len(changes), 1 if method == "DELETE" else 2)
+            # A server may go by the header that names the method.
+            for method, name, sent in (
+                ("POST", "tools/call", 1),
+                ("GET", "tools/call", 1),
+                ("POST", "tools/list", 2),
+            ):
+                with self.subTest(header=name, method=method, status=status):
+                    changes.clear()
+                    self.ask(
+                        self.through(url),
+                        method,
+                        body=request("tools/list"),
+                        headers={"Mcp-Method": name},
+                    )
+                    self.assertEqual(len(changes), sent)
 
     def test_addresses_that_opencode_leaves_alone_are_left_alone(self):
         for url, options in (
