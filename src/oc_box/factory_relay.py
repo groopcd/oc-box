@@ -2154,6 +2154,14 @@ _MCP_REPLY_HEADERS = {
     "retry-after": re.compile(r"[0-9]{1,6}"),
 }
 _EVENT_FIELD = re.compile(rb"[ -~]{0,1024}")
+# Requests that change nothing: the handshake and the listings. Only these, and a
+# GET, are ever sent a second time, as a server may have made the change of a tool
+# call before it answered with an error.
+_MCP_REPEATABLE = frozenset(
+    {"initialize", "server/discover", "ping", "prompts/list", "tools/list"}
+    | {"resources/list", "resources/templates/list"}
+)
+_MCP_REPEATABLE_BYTES = 64 * 1024
 # Error texts by which OpenCode tells that its session expired.
 _SESSION_TEXTS = (
     "Bad Request: Server not initialized",
@@ -2178,6 +2186,19 @@ _REMOVED = "[key removed by oc-box]"
 # The escapes of JSON, for a reply that carries JSON as text.
 _ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|.)", re.DOTALL)
 _ESCAPED = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _repeatable(command, body):
+    """Whether the server may get this request twice."""
+    if command != "POST":
+        return command == "GET"
+    if len(body) > _MCP_REPEATABLE_BYTES:
+        return False
+    try:
+        method = json.loads(body)["method"]  # a batch has none of its own
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return False
+    return isinstance(method, str) and method in _MCP_REPEATABLE
 
 
 def _header_keys(name, value):
@@ -2595,7 +2616,11 @@ class McpRelay(_Server):
                 if len(paths) > 1:
                     if 200 <= reply.status < 300:
                         self._paths[number] = paths[:1]
-                    elif reply.status in (400, 404) and "mcp-session-id" not in headers:
+                    elif (
+                        reply.status in (400, 404)
+                        and "mcp-session-id" not in headers
+                        and _repeatable(handler.command, body)
+                    ):
                         # The server does not take the added setting.
                         other = ask(paths[1])
                         if 200 <= other.status < 300:

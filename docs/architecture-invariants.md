@@ -597,7 +597,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     configured headers are the user's, its request headers are an allowlist of
     what stock OpenCode's MCP client sends, and redirects are never followed. The
     one rewrite is OpenCode's own `codemode=false`, with its fallback on 400 or
-    404 (it never applies either to the relay's loopback address).
+    404 (it never applies either to the relay's loopback address). The fallback
+    sends again only a GET, the handshake and the listings (`_MCP_REPEATABLE`),
+    never a tool call: a server can have made its change before it answered with
+    an error.
   - No reply byte passes as received. Errors are rebuilt from the code, protocol
     versions and two session texts OpenCode reads. JSON and each server-sent
     event are parsed, have every key replaced and are written anew; what cannot

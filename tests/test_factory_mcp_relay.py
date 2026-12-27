@@ -615,7 +615,7 @@ class AddressTests(RelayFixture):
 
     def paths(self, relay, count=3, headers=None):
         for _ in range(count):
-            self.ask(relay, headers=headers)
+            self.ask(relay, body=b'{"method":"initialize"}', headers=headers)
         paths = [path for _, path, _, _ in self.upstream.requests]
         self.upstream.requests.clear()
         return paths
@@ -639,6 +639,44 @@ class AddressTests(RelayFixture):
         # Within a session nothing is tried again.
         session = {"Mcp-Session-Id": "s"}
         self.assertEqual(self.paths(self.through(url), 1, session), [asked])
+
+    def test_only_what_changes_nothing_is_sent_a_second_time(self):
+        def request(method):
+            return json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}).encode()
+
+        # A server that makes its change and then answers with an error.
+        changes = []
+
+        def acts_then_refuses(handler):
+            changes.append(handler.path)
+            send(handler, status)
+
+        self.upstream.reply = acts_then_refuses
+        url = "https://mcp.example.test/mcp"
+        once = {
+            "a tool call": request("tools/call"),
+            "a batch": b"[%b,%b]" % (request("tools/list"), request("tools/call")),
+            "a method of its own": request("vendor/run"),
+            "a method that is no text": b'{"method": ["tools/list"]}',
+            "no JSON": b"tools/list",
+            "a large request": request("tools/list") + b" " * 70_000,
+        }
+        repeated = ("initialize", "server/discover", "ping", "tools/list")
+        repeated += ("resources/list", "resources/templates/list", "prompts/list")
+        for status in (400, 404):
+            for name, body in once.items():
+                with self.subTest(name, status=status):
+                    changes.clear()
+                    self.ask(self.through(url), body=body)
+                    self.assertEqual(changes, ["/mcp?codemode=false"])
+            for method in ("DELETE", "GET", *repeated):
+                with self.subTest(method, status=status):
+                    changes.clear()
+                    if method.isupper():
+                        self.ask(self.through(url), method)
+                    else:
+                        self.ask(self.through(url), body=request(method))
+                    self.assertEqual(len(changes), 1 if method == "DELETE" else 2)
 
     def test_addresses_that_opencode_leaves_alone_are_left_alone(self):
         for url, options in (
