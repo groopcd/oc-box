@@ -1058,6 +1058,19 @@ _OSC52_MAX_SELECTION = 8
 # OSC selectors the output filters act on. Only a canonical 52 write may pass;
 # Kitty's file transfer (5113) and clipboard protocol (5522) never do.
 _BLOCKED_SELECTORS = (b"52", b"5113", b"5522")
+# Bytes which no well-formed UTF-8 text holds.
+_NOT_UTF8 = frozenset((0xC0, 0xC1, *range(0xF5, 0x100)))
+
+
+def _number_too_large(digits):
+    """Whether a selector is beyond 16 bits; no terminal string uses one."""
+    return len(digits) > 5 or (len(digits) == 5 and bytes(digits) > b"65535")
+
+
+def _may_be_blocked(digits):
+    return any(selector.startswith(digits) for selector in _BLOCKED_SELECTORS)
+
+
 # Not part of an introducer, like high bytes: these C0 bytes, BEL included, and DEL.
 _ESCAPE_IGNORED_C0 = _OSC_IGNORED_C0 | {_BEL}
 _C1_DCS = 0x90
@@ -1382,6 +1395,10 @@ class Osc52Filter:
             return
 
         if self._state == "header":
+            if code == _ST and _may_be_blocked(self._sig):
+                self._enter_osc52()
+                self._consume_osc52(code, raw, output)
+                return
             if ord("0") <= code <= ord("9"):
                 if not self._sig and code == ord("0"):
                     self._zeros += 1
@@ -1398,18 +1415,9 @@ class Osc52Filter:
                 ):
                     self._enter_osc52()
                     return
-                if len(self._sig) <= 2 or any(
-                    selector.startswith(self._sig) for selector in _BLOCKED_SELECTORS
-                ):
-                    return
-                # Three or more significant digits (e.g. 520) cannot be 52.
-                output.extend(self._flush_header_bytes())
-                self._held.clear()
-                self._zeros = 0
-                self._sig.clear()
-                self._header_dirty = False
-                self._state = "text"
-                self._prev_kind = "text"
+                # The number is held until it ends, so it is judged whole.
+                if _number_too_large(self._sig):
+                    self._enter_osc52()
                 return
             if self._sig in _BLOCKED_SELECTORS:
                 is_canonical = (
@@ -1682,10 +1690,18 @@ class OutputFilter:
         elif self._state in ("header", "c1_header"):
             is_c1 = self._state == "c1_header"
             total_digits = self._zeros + len(self._sig)
-            # After a C1 introducer, high bytes may be the rest of UTF-8 text.
-            if value in _OSC_IGNORED_C0 or (
-                not is_c1 and value >= 0x80 and value != _ST
-            ):
+            # After a C1 introducer, high bytes may be the rest of UTF-8 text,
+            # unless no text can hold them there.
+            stray = (
+                value >= 0x80
+                and value != _ST
+                and (
+                    not is_c1
+                    or value in _NOT_UTF8
+                    or (value < 0xC0 and value != _OSC and total_digits > 0)
+                )
+            )
+            if value in _OSC_IGNORED_C0 or stray:
                 self._header_dirty = True
                 if (
                     not is_c1
@@ -1696,6 +1712,10 @@ class OutputFilter:
                     self._discard(value, output)
                 elif self._sig in _BLOCKED_SELECTORS:
                     self._enter_osc52()
+                return
+            if value == _ST and (self._sig or not is_c1) and _may_be_blocked(self._sig):
+                self._enter_osc52()
+                self._discard_osc52(value, output)
                 return
             if ord("0") <= value <= ord("9"):
                 if not self._sig and value == ord("0"):
@@ -1738,14 +1758,8 @@ class OutputFilter:
                 ):
                     self._enter_osc52()
                     return
-                if len(self._sig) <= 2 or any(
-                    selector.startswith(self._sig) for selector in _BLOCKED_SELECTORS
-                ):
-                    return
-                self._emit(self._flush_header_bytes(), output)
-                self._clear_header()
-                self._c1_header_open = is_c1
-                self._state = "text"
+                if _number_too_large(self._sig):
+                    self._enter_osc52()
                 return
             if (
                 not is_c1

@@ -1224,6 +1224,49 @@ class IntroducerTests(unittest.TestCase):
                             ):
                                 self.assertEqual(out, b"AZ")
 
+    def test_selectors_are_judged_as_whole_numbers_within_range(self):
+        dropped = (
+            b"\x1b]4294967348;c;?\x07",
+            b"\x1b]04294967348;c;?\x07",
+            b"\x1b]8589934644;c;?\x1b\\",
+            b"\x1b]429496\x017348;c;?\x07",
+            b"\x1b]65588;c;?\x07",
+            b"\x1b]000000004294967348;c;?\x07",
+            b"\x1b]5\x9c2;c;?\x07",
+            b"\x1b]\x9c52;c;?\x07",
+            b"\x1b]5\xc2\x9c2;c;?\x07",
+            b"\x9d5\xff2;c;?\x07",
+            b"\x9d5\x802;c;?\x07",
+            b"\x9d5\x9c2;c;?\x07",
+        )
+        kept = (
+            b"\x1b]104\x07",
+            b"\x1b]1337;x\x07",
+            b"\x1b]7501;x\x1b\\",
+            b"\x1b]30101\x1b\\",
+            b"\x1b]65535;x\x07",
+            "\x1b]0;\u00dd\u00e9\x07".encode(),
+        )
+        for factory in self.FILTERS:
+            for content in dropped:
+                for fragmentation, out in self.outputs(factory, b"A" + content + b"Z"):
+                    with self.subTest(
+                        cls=factory.__name__,
+                        content=content,
+                        fragmentation=fragmentation,
+                    ):
+                        self.assertNotIn(b"\x1b]", out)
+                        self.assertNotIn(b"\x9d", out)
+                        self.assertTrue(out.startswith(b"A") and out.endswith(b"Z"))
+            for content in kept:
+                for fragmentation, out in self.outputs(factory, content):
+                    with self.subTest(
+                        cls=factory.__name__,
+                        content=content,
+                        fragmentation=fragmentation,
+                    ):
+                        self.assertEqual(out, content)
+
     def test_text_in_strings_and_after_sequences_is_unchanged(self):
         content = (
             "\x1b]0;\u00dd\u00de\u00df \uff15\x07\x1b[m\u00e9\u2410\u0410 "
@@ -1580,6 +1623,9 @@ class HostDropSecurityRegressions(FramingCase):
                             expected = b"before" + NEUTRAL
                             if ending in (b"\x1b\\", b"\x07"):
                                 expected += b"after"
+                        elif selector == b"000729999999999999999;":
+                            # Beyond 16 bits: dropped, with a C1 introducer too.
+                            expected = b"beforeafter"
                         self.assert_output(content, expected)
 
     def test_five_digit_selector_limit_does_not_invent_integer_wrapping(self):
@@ -1601,7 +1647,13 @@ class HostDropSecurityRegressions(FramingCase):
         for selector in selectors:
             with self.subTest(selector=selector):
                 content = b"\x1b]" + selector + b"ordinary\x07"
-                self.assert_output(content, content)
+                # Output drops a number beyond 16 bits altogether.
+                beyond = selector in (
+                    b"4294967368;",
+                    b"18446744073709551688;",
+                    b"72000t=A;",
+                )
+                self.assert_output(content, b"" if beyond else content)
                 self.assert_input(content, content, reserve_osc72=True)
         # OSC 52 is stripped on child output while remaining opaque on host input.
         osc52 = b"\x1b]52;ordinary\x07"
