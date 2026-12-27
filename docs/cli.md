@@ -5372,6 +5372,13 @@ are not rewritten. Container localhost remains local to the container.
 registry when looking up existing workspace IDs; changing it does not migrate
 old resources automatically.
 
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and
+`XDG_RUNTIME_DIR` are used only when they name an absolute folder outside your
+projects, including the current folder's. Otherwise `oc-box`, the installer and
+the programs they run use the default folders, and `oc-box` names the ignored
+settings on a terminal. Such entries are also left out of `XDG_CONFIG_DIRS` and
+`XDG_DATA_DIRS`.
+
 `XDG_CONFIG_HOME` selects the source global OpenCode/oc-box configuration;
 default `~/.config`. `XDG_DATA_HOME` selects the normal host OpenCode data root;
 default `~/.local/share`. The installer itself uses fixed `~/.local` paths.

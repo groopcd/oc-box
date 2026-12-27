@@ -5939,6 +5939,13 @@ Otherwise it is ‘$XDG_STATE_HOME/oc-box’, defaulting to
 ‘~/.local/state/oc-box’.  Use the same registry when looking up existing
 workspace IDs; changing it does not migrate old resources automatically.
 
+‘XDG_CONFIG_HOME’, ‘XDG_DATA_HOME’, ‘XDG_STATE_HOME’, ‘XDG_CACHE_HOME’
+and ‘XDG_RUNTIME_DIR’ are used only when they name an absolute folder
+outside your projects, including the current folder's.  Otherwise
+‘oc-box’, the installer and the programs they run use the default
+folders, and ‘oc-box’ names the ignored settings on a terminal.  Such
+entries are also left out of ‘XDG_CONFIG_DIRS’ and ‘XDG_DATA_DIRS’.
+
 ‘XDG_CONFIG_HOME’ selects the source global OpenCode/oc-box
 configuration; default ‘~/.config’.  ‘XDG_DATA_HOME’ selects the normal
 host OpenCode data root; default ‘~/.local/share’.  The installer itself
@@ -6931,13 +6938,13 @@ Node: Sessions and recovery311323
 Node: Devices and host permissions318009
 Node: Resource reports320366
 Node: Configuration and environment322706
-Node: Files337602
-Node: Exit status348512
-Node: Examples349920
-Node: Troubleshooting352088
-Node: Installation and manuals364755
-Node: Authors and license375339
-Node: See also375946
+Node: Files338050
+Node: Exit status348960
+Node: Examples350368
+Node: Troubleshooting352536
+Node: Installation and manuals365203
+Node: Authors and license375787
+Node: See also376394
 
 End Tag Table
 

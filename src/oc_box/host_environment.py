@@ -12,6 +12,15 @@ _MARKER = ".oc-box-id"
 _DEFAULT_PATH = "/usr/bin:/bin"
 # In the order tempfile reads them.
 _TEMPORARY_VARIABLES = ("TMPDIR", "TEMP", "TMP")
+# Folder settings that programs follow to their configuration, data and sockets.
+_FOLDER_VARIABLES = (
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+)
+_FOLDER_LISTS = ("XDG_CONFIG_DIRS", "XDG_DATA_DIRS")
 _PYTHON_VARIABLES = (
     "PYTHONPATH",
     "PYTHONHOME",
@@ -169,11 +178,11 @@ def _argument_projects(arguments):
 def _registered_projects():
     """Read-only; an unreadable or damaged registration is skipped."""
     state = os.environ.get("OC_BOX_STATE_HOME")
-    if state is None:
-        state = os.path.join(
-            os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
-            "oc-box",
-        )
+    if not state:
+        base = os.environ.get("XDG_STATE_HOME", "")
+        if not os.path.isabs(base):
+            base = os.path.expanduser("~/.local/state")
+        state = os.path.join(base, "oc-box")
     folder = os.path.join(os.path.expanduser(state), "workspaces")
     try:
         names = os.listdir(folder)
@@ -324,11 +333,52 @@ def with_windows_bridge(env):
     return {**env, "PATH": os.pathsep.join(part for part in parts if part)}
 
 
+def _usable_folder(folder, roots):
+    return os.path.isabs(folder) and not inside_project(folder, roots)
+
+
+def _drop_folder_settings(roots):
+    """Leave programs their default folders in place of unusable settings."""
+    dropped = []
+    # Empty means unset; taken literally it would name the current folder.
+    if os.environ.get("OC_BOX_STATE_HOME") == "":
+        del os.environ["OC_BOX_STATE_HOME"]
+    for name in _FOLDER_VARIABLES:
+        folder = os.environ.get(name)
+        if folder is not None and not _usable_folder(folder, roots):
+            del os.environ[name]
+            dropped.append(name)
+    for name in _FOLDER_LISTS:
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        entries = value.split(os.pathsep)
+        kept = [entry for entry in entries if _usable_folder(entry, roots)]
+        if kept == entries:
+            continue
+        if kept:
+            os.environ[name] = os.pathsep.join(kept)
+        else:
+            del os.environ[name]
+        # Empty entries alone come from ordinary extra separators.
+        if any(entry and entry not in kept for entry in entries):
+            dropped.append(name)
+    return dropped
+
+
 def sanitize(arguments=()):
-    """Clean this process and its children; return the PATH folders dropped."""
+    """Clean this process and its children.
+
+    Return the PATH folders dropped and the folder settings ignored.
+    """
     for name in _PYTHON_VARIABLES:
         os.environ.pop(name, None)
     roots = project_roots(arguments)
+    settings = _drop_folder_settings(roots)
+    if "XDG_STATE_HOME" in settings:
+        # The registry at the default location can name further projects.
+        roots |= project_roots(arguments)
+        settings += _drop_folder_settings(roots)
     for name in _TEMPORARY_VARIABLES:
         folder = os.environ.get(name)
         # A relative one can move into a project with the working folder.
@@ -336,7 +386,7 @@ def sanitize(arguments=()):
             del os.environ[name]
     value = os.environ.get("PATH")
     if value is None:
-        return []
+        return [], settings
     value, _windows_bridge[:] = _without_windows_folders(value)
     _bridge_roots[:] = roots
     kept, dropped = [], []
@@ -347,7 +397,7 @@ def sanitize(arguments=()):
             dropped.append(entry or ".")
     # An empty PATH would mean the current folder.
     os.environ["PATH"] = os.pathsep.join(kept) or _DEFAULT_PATH
-    return list(dict.fromkeys(dropped))
+    return list(dict.fromkeys(dropped)), settings
 
 
 def warns():
@@ -372,12 +422,26 @@ def _announce(dropped):
 @contextlib.contextmanager
 def sanitized(arguments):
     """Apply sanitize() for the duration of one command."""
-    names = ("PATH", *_TEMPORARY_VARIABLES, *_PYTHON_VARIABLES)
+    names = (
+        "PATH",
+        "OC_BOX_STATE_HOME",
+        *_FOLDER_VARIABLES,
+        *_FOLDER_LISTS,
+        *_TEMPORARY_VARIABLES,
+        *_PYTHON_VARIABLES,
+    )
     saved = {name: os.environ.get(name) for name in names}
     try:
-        dropped = sanitize(arguments)
-        if dropped and arguments[:1] != ["completion"] and warns():
-            _announce(dropped)
+        dropped, settings = sanitize(arguments)
+        if arguments[:1] != ["completion"] and warns():
+            if dropped:
+                _announce(dropped)
+            if settings:
+                print(
+                    "oc-box: using default folders; not absolute or inside a project: "
+                    + ", ".join(settings),
+                    file=sys.stderr,
+                )
         yield
     finally:
         _windows_bridge.clear()
