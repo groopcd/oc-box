@@ -128,7 +128,50 @@ SH
   rm -f "$HOME/load.bin"
 }
 
+fixed_limit_checks() {
+  local base=$PATH seconds
+  mkdir -p "$HOME/slow-bin"
+  for seconds in 2.5 20; do
+    printf '#!/bin/sh\ncase "$1 $2" in "container inspect") sleep %s ;; esac\nexec /usr/bin/podman "$@"\n' "$seconds" >"$HOME/slow-bin/podman"
+    chmod +x "$HOME/slow-bin/podman"
+    echo "=================== limit: every 'container inspect' takes an extra ${seconds}s"
+    for label in devel fixed; do web_once "$label" "$HOME/slow-bin:$base"; done
+  done
+}
+
+# Whether Windows' browser connects back to Studio: without a browser, oc-box web
+# closes by itself and says so.
+round_trip() {
+  local mode=$1 flag=$2 alive said
+  windows "Stop-Process -Name msedge -Force -ErrorAction SilentlyContinue" >/dev/null
+  rm -f "$HOME/web.log"
+  cd "$HOME/demo" || return
+  (sleep 900 | script -qfc "$HOME/venv-fixed/bin/oc-box web --project $HOME/demo --no-vault $flag" "$HOME/web.log") >/dev/null 2>&1 &
+  SECONDS=0
+  while ((SECONDS < 240)); do
+    grep -q 'manager\.' "$HOME/web.log" 2>/dev/null && break
+    sleep 1
+  done
+  echo "  [$mode] link printed after ${SECONDS}s"
+  sleep 390
+  alive=$(pgrep -f '[o]c-box web' >/dev/null && echo yes || echo no)
+  said=$(grep -c 'no browser finished connecting' "$HOME/web.log")
+  echo "  [$mode] still serving 390s later: $alive | said no browser connected: $said"
+  echo "  [$mode] Edge running: $(windows '@(Get-Process msedge -ErrorAction SilentlyContinue).Count') processes"
+  pkill -f '[o]c-box web'
+  sleep 8
+  podman stop --all >/dev/null 2>&1
+}
+
+round_trips() {
+  echo "=================== round trip: oc-box web opens a browser and it connects"
+  round_trip browser-opened ""
+  round_trip control-no-open --no-open
+}
+
 case $1 in
+  fixed-limit) fixed_limit_checks ;;
+  round-trip) round_trips ;;
   install) install_versions ;;
   browser) browser_checks "$2" ;;
   limit) limit_checks ;;
