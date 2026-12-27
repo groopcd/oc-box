@@ -80,6 +80,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "viewer-body", "viewer-more", "viewer-close", "requests", "attention", "attention-title",
     "attention-text", "attention-open", "others", "agent", "agent-name", "agent-meta", "agent-task",
     "agent-changes-count", "agent-changes", "agent-transcript", "agent-message", "agent-stop",
+    "agent-failure", "agent-retry", "dropped-box", "dropped-title", "dropped",
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts-title", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
@@ -651,10 +652,23 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     reconcile(box, [wanted], item => `${item.action}:${item.payload.agent_id ?? ""}`, item => {
       const row = element("div");
       const yes = guardControl(
-        button(item.yes, item.action === "orch_recover" ? "studio-orch-primary" : "studio-orch-danger"));
+        button(item.yes, ["orch_recover", "orch_retry_agent"].includes(item.action) ?
+          "studio-orch-primary" : "studio-orch-danger"));
       const no = button(item.no);
+      let message = null;
+      if (item.message) {
+        message = element("textarea");
+        message.rows = 2;
+        message.maxLength = MESSAGE_BYTES;
+        message.setAttribute("aria-label", item.message);
+        message.placeholder = item.message;
+      }
       yes.addEventListener("click", event => {
-        if (event.isTrusted) void act(item.action, item.payload, item.done);
+        if (!event.isTrusted) return;
+        if (!message) return void act(item.action, item.payload, item.done);
+        const text = tidy(message.value);
+        if (bytes(text) > MESSAGE_BYTES) return say("Shorten the message to 2,000 bytes or less.");
+        void act(item.action, { ...item.payload, message: text }, item.done);
       }, listenerOptions);
       no.addEventListener("click", event => {
         if (!event.isTrusted) return;
@@ -662,7 +676,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         render();
         item.opener.focus();
       }, listenerOptions);
-      row.append(element("p", item.text), yes, no);
+      row.append(element("p", item.text), ...(message ? [message] : []), yes, no);
       return row;
     }, row => {
       for (const node of row.querySelectorAll("button")) node.disabled = !mayWrite();
@@ -827,11 +841,22 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const builder = agent.role === "builder";
     const live = builder && !AGENT_ENDED.includes(agent.state) && !FINISHED.includes(current.state) &&
       current.state !== "ready";
+    // For a failed agent, exactly what the coordinator offers.
+    const offered = action => (current.offers ?? []).some(offer => offer.action === action && offer.agent_id === agent.id);
+    const retry = offered("retry"), drop = offered("drop");
+    const failure = agent.failure;
+    ui["agent-failure"].hidden = !failure;
+    setText(ui["agent-failure"], failure ?
+      `Failed (attempt ${agent.attempt} of ${view.words.attempts}): ${failure.text} ${failure.no_retry}`.trim() : "");
     ui["agent-message"].hidden = !builder;
-    ui["agent-stop"].hidden = !builder;
+    ui["agent-stop"].hidden = !builder || Boolean(failure) && !drop;
+    setText(ui["agent-stop"], drop ? "Drop task" : "Stop");
+    ui["agent-retry"].hidden = !retry;
+    ui["agent-retry"].disabled = !mayWrite();
     ui["agent-message"].disabled = !live;
-    ui["agent-stop"].disabled = !live || !mayWrite();
-    if (confirm?.box === "agent" && (!live || confirm.payload.agent_id !== agent.id)) confirm = null;
+    ui["agent-stop"].disabled = !(live || drop) || !mayWrite();
+    if (confirm?.box === "agent" && (confirm.payload.agent_id !== agent.id ||
+        !(confirm.action === "orch_retry_agent" ? retry : live || drop))) confirm = null;
     const key = `${current.id}/${agent.id}`;
     if (key !== messageKey) {
       messageKey = key;
@@ -1061,7 +1086,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
     setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
-    for (const name of ["files-box", "conflicts-box", "flags-box", "checks-box", "reviews-box", "details-lost"]) {
+    for (const name of ["files-box", "conflicts-box", "dropped-box", "flags-box", "checks-box", "reviews-box",
+      "details-lost"]) {
       ui[name].hidden = true;
     }
     ui.apply.hidden = !result;
@@ -1080,6 +1106,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       item.append(element("code", path));
       return item;
     });
+    const dropped = result.dropped ?? [];
+    ui["dropped-box"].hidden = !dropped.length;
+    setText(ui["dropped-title"], view.words.dropped);
+    list(ui.dropped, dropped, task => element("li", `${task.id} ${task.name}`));
     ui["flags-box"].hidden = !result.flags_total;
     setText(ui["flags-count"], plural(result.flags_total, "file"));
     const hidden = result.flags_total - result.flags.length;
@@ -1379,11 +1409,30 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       "finished. Files you changed since are kept.",
     yes: "Recover", no: "Not now", done: "Recovering. The result appears under Apply.",
   }));
-  on(ui["agent-stop"], "click", () => askConfirm({
-    box: "agent", action: "orch_stop_agent", payload: { run_id: selectedRun, agent_id: selectedAgent },
-    opener: ui["agent-stop"], text: `Stop the ${agentName(selectedAgent)} agent? Its task is skipped.`,
-    yes: "Stop agent", no: "Keep it", done: "Agent stopped.",
-  }));
+  on(ui["agent-stop"], "click", () => {
+    const drop = (run()?.offers ?? []).some(offer => offer.action === "drop" && offer.agent_id === selectedAgent);
+    askConfirm({
+      box: "agent", action: "orch_stop_agent", payload: { run_id: selectedRun, agent_id: selectedAgent },
+      opener: ui["agent-stop"], no: "Keep it",
+      ...(drop ? {
+        text: `Drop the ${agentName(selectedAgent)} task? It is skipped, and the run goes on without it.`,
+        yes: "Drop task", done: "Task dropped.",
+      } : {
+        text: `Stop the ${agentName(selectedAgent)} agent? Its task is skipped.`,
+        yes: "Stop agent", done: "Agent stopped.",
+      }),
+    });
+  });
+  on(ui["agent-retry"], "click", () => {
+    const agent = run()?.agents.find(item => item.id === selectedAgent);
+    if (!agent) return;
+    askConfirm({
+      box: "agent", action: "orch_retry_agent",
+      payload: { run_id: selectedRun, agent_id: selectedAgent, attempt: agent.attempt + 1 },
+      opener: ui["agent-retry"], text: `Retry the ${agentName(selectedAgent)} agent? ${view.words.retry_warning}`,
+      message: "A message for the agent (optional)", yes: "Retry", no: "Not now", done: "Retry requested.",
+    });
+  });
   on(ui.approve, "click", () => {
     const current = run();
     if (current?.plan) void act("orch_approve", { run_id: current.id, plan_revision: current.plan.revision }, "Plan approved.");

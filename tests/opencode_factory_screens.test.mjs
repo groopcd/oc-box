@@ -12,7 +12,7 @@ import {
   approvable, ARM_MS, binding, builders, confirmationGone, refusedText,
   capable, checksWithOutput, clampTop, clearText, confirmOptions, cover, covered,
   counted, createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, DWELL_MS,
-  headerText, keepsWork, restored,
+  headerText, keepsWork, restored, offeredFor, retryAgent, stoppableAgents,
   ensureFactory, gate, HIDDEN_NOTICE, HIDDEN_PATTERNS_NOTICE, joinPages, modelList, normalize,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, removable, resultText, runLines,
   runRows, startRun, startText, stateText, stoppable, stopOptions, textProblem, track,
@@ -385,6 +385,26 @@ test("actions are offered only where the coordinator would take them", () => {
     assert.deepEqual(builders(of("building", { agents: [{ ...agent, state }] })), [])
   }
   assert.deepEqual(builders(of("building", { agents: [{ ...agent, role: "reviewer" }] })), [])
+})
+
+test("a failed agent gets exactly what the coordinator offers", () => {
+  const failed = { id: "t1", role: "builder", name: HIDDEN, state: "failed", group: "needs_you",
+    latest: "x", attempt: 2, failure: { reason: "agent", text: HIDDEN, no_retry: "" } }
+  const other = { id: "t2", role: "builder", name: "Two", state: "working", group: "working", latest: "" }
+  const held = { ...run, state: "building", agents: [failed, other],
+    offers: [{ action: "retry", agent_id: "t1" }, { action: "drop", agent_id: "t1" }] }
+  assert.deepEqual(offeredFor(held, "retry"), [failed])
+  assert.deepEqual(stoppableAgents(held), [other, failed])
+  assert.deepEqual(stopOptions(held).map((option) => option.value), ["keep", "run", "agent:t2", "agent:t1"])
+  const older = { ...held, offers: undefined }
+  assert.deepEqual([offeredFor(older, "retry"), stoppableAgents(older)], [[], [other]])
+  const shown = runLines(held).map((line) => line.text).join("\n")
+  assert.match(shown, /Failed \(attempt 2 of 3\): /)
+  assert.ok(!shown.includes("\u202e") && !shown.includes("\x1b"))
+  const sent = []
+  const ask = async (action, payload, options) => (sent.push([action, payload, options.generation]), { ok: true })
+  retryAgent(ask, held, failed, "go", "g")
+  assert.deepEqual(sent, [["orch_retry_agent", { run_id: held.id, agent_id: "t1", attempt: 3, message: "go" }, "g"]])
 })
 
 function fake(replies) {

@@ -142,6 +142,8 @@ class Engines:
                 "commits": 1,
                 "spend": {"used_requests": 2, "used_tokens": 30},
             }
+        if op == "discard":
+            return {"stopped": True}
         if op == "base":
             return {"files": ["uv.lock"], "links": []}
         if op == "setup":
@@ -382,6 +384,24 @@ class OrchestratorCase(unittest.TestCase):
 
     def view(self, run_id):
         return self.call("orch_run", run_id=run_id)["run"]
+
+    def extras(self, run_id):
+        return self.call("orch_run", run_id=run_id, extras=True)["run"]
+
+    def held(self, run_id, agent_id, *, attempt=1):
+        """The run once ``agent_id``'s failed attempt is confirmed stopped, or
+        no retry can be offered at all."""
+
+        def check():
+            run = self.extras(run_id)
+            agent = next((a for a in run["agents"] if a["id"] == agent_id), None)
+            failure = agent and agent["failure"]
+            stopping = protocol.NO_RETRY_TEXT["stopping"]
+            if not failure or agent["attempt"] != attempt:
+                return None
+            return run if failure["no_retry"] != stopping else None
+
+        return self.until(check)
 
     def until(self, condition, seconds=10):
         deadline = time.monotonic() + seconds
@@ -1014,25 +1034,31 @@ class RunTests(OrchestratorCase):
                 self.fail_turn(run_id, "planner", spent)
                 self.assertEqual(self.failed_as(run_id), ("budget", words))
 
+    def failure(self, run_id, agent):
+        run = self.held(run_id, agent)
+        return next(a["failure"] for a in run["agents"] if a["id"] == agent)
+
     def test_a_failure_without_a_refusal_is_not_blamed_on_a_budget(self):
         run_id = self.building()
         self.fail_turn(run_id, "t1", "")
+        failure = self.failure(run_id, "t1")
         self.assertEqual(
-            self.failed_as(run_id), ("agent", protocol.REASON_TEXT["agent"])
+            (failure["reason"], failure["text"]),
+            ("agent", protocol.REASON_TEXT["agent"]),
         )
 
-    def test_the_first_builders_limit_is_named_and_no_task_name_is_saved(self):
+    def test_each_builders_limit_is_named_and_no_task_name_is_saved(self):
         self.engines.plan["tasks"][0]["name"] = "SECRET-TASK-NAME"
         run_id = self.building()
         prompt = self.engines.called("prompt", "t1")[-1]["text"]
         self.assertIn(factory_orch.factory_orch_stages.spending_note(), prompt)
         self.fail_turn(run_id, "t1", "requests")
-        self.until(
-            lambda: self.view(run_id)["agents"][1]["state"] in ("failed", "stopped")
-        )
-        self.engines.idle("t2", run=run_id, outcome="failed", spent="run-tokens")
         words = "The builder 'SECRET-TASK-NAME' used up its requests."
-        self.assertEqual(self.failed_as(run_id), ("budget", words))
+        self.assertEqual(self.failure(run_id, "t1")["text"], words)
+        self.fail_turn(run_id, "t2", "run-tokens")
+        self.assertEqual(
+            self.failure(run_id, "t2")["text"], "The run used up its tokens."
+        )
         self.shut_down()
         directory = self.registration.parent / "factory"
         data = (directory / protocol.STATE_FILE).read_text()
@@ -1043,7 +1069,8 @@ class RunTests(OrchestratorCase):
         self.assertEqual(set(saved["runs"][0]), set(factory_orch._SAVED))
         self.start_coordinator()
         self.assertEqual(
-            self.failed_as(run_id), ("budget", protocol.REASON_TEXT["budget"])
+            self.failed_as(run_id),
+            ("interrupted", protocol.REASON_TEXT["interrupted"]),
         )
 
     def test_a_long_right_to_left_name_leaves_the_kind_of_limit(self):
@@ -1052,11 +1079,11 @@ class RunTests(OrchestratorCase):
         run_id = self.building()
         self.fail_turn(run_id, "t1", "requests")
         self.assertEqual(
-            self.failed_as(run_id),
-            ("budget", f"The builder '{name}' used up its requests."),
+            self.failure(run_id, "t1")["text"],
+            f"The builder '{name}' used up its requests.",
         )
 
-    def test_a_resolvers_spent_budget_fails_the_run_for_budget(self):
+    def test_a_resolver_that_spent_its_budget_waits_for_the_user(self):
         stages = factory_orch.factory_orch_stages
 
         def combine(ctx):
@@ -1073,8 +1100,15 @@ class RunTests(OrchestratorCase):
         run_id = self.building()
         self.finish_builders(run_id)
         self.fail_turn(run_id, "resolver", "tokens")
+        failure = self.failure(run_id, "resolver")
         self.assertEqual(
-            self.failed_as(run_id), ("budget", "The resolver used up its tokens.")
+            (failure["reason"], failure["text"]),
+            ("budget", "The resolver used up its tokens."),
+        )
+        run = self.view(run_id)
+        self.assertEqual(
+            (run["state"], run["group"], run["summary"]),
+            ("combining", "needs_you", "Resolver failed: retry or stop"),
         )
 
     def test_a_reviewers_spent_budget_is_explained_where_apply_is_blocked(self):
@@ -1225,7 +1259,7 @@ class RunTests(OrchestratorCase):
         self.host.owner = True
         self.until(lambda: self.host.leases == 1)
 
-    def test_a_blocked_builder_fails_the_run(self):
+    def test_a_blocked_builder_waits_for_the_user(self):
         run_id = self.building()
         self.engines.override["finish"] = lambda link, args: {
             "changes": [],
@@ -1234,7 +1268,9 @@ class RunTests(OrchestratorCase):
         }
         self.engines.emit("note", "t1", to="coordinator", kind="blocker", text="no")
         self.engines.idle("t1", run=run_id)
-        self.assertEqual(self.in_state(run_id, "failed")["reason"], "blocked")
+        run = self.held(run_id, "t1")
+        self.assertEqual(run["agents"][1]["failure"]["reason"], "blocked")
+        self.assertIn({"action": "retry", "agent_id": "t1"}, run["offers"])
 
     def test_a_changed_container_or_stop_request_fails_runs(self):
         run_id = self.building()
@@ -1306,6 +1342,453 @@ class RunTests(OrchestratorCase):
         with self.assertRaises(factory_client.FactoryError) as raised:
             self.start()
         self.assertEqual(raised.exception.code, "owner-required")
+
+
+class RetryTests(OrchestratorCase):
+    def failed(self, agent="t1", **changes):
+        """A run with one builder failed and the other still working."""
+        run_id = self.building(**changes)
+        self.engines.idle(agent, run=run_id, outcome="failed")
+        self.held(run_id, agent)
+        return run_id
+
+    def retry(self, run_id, agent="t1", attempt=2, message=""):
+        return self.call(
+            "orch_retry_agent",
+            run_id=run_id,
+            agent_id=agent,
+            attempt=attempt,
+            message=message,
+        )
+
+    def prompted(self, run_id, agent, attempt):
+        """The first prompt of a later attempt."""
+        words = f"This is attempt {attempt} of 3."
+        return self.until(
+            lambda: next(
+                (
+                    text
+                    for text in self.engines.prompts.get((run_id, agent), ())
+                    if words in text
+                ),
+                None,
+            )
+        )
+
+    def test_the_others_go_on_and_only_the_user_starts_another_attempt(self):
+        run_id = self.failed()
+        run = self.extras(run_id)
+        self.assertEqual((run["state"], run["group"]), ("building", "needs_you"))
+        self.assertEqual(run["summary"], "t1 failed: retry or drop")
+        self.assertEqual(run["stages"][1]["detail"], "t1 failed: retry or drop")
+        self.assertEqual(
+            run["offers"],
+            [
+                {"action": "retry", "agent_id": "t1"},
+                {"action": "drop", "agent_id": "t1"},
+            ],
+        )
+        _, first, second = run["agents"]
+        self.assertEqual((first["state"], first["group"]), ("failed", "needs_you"))
+        self.assertEqual(second["state"], "working")
+        self.assertEqual(self.engines.called("discard", "t2"), [])
+        self.engines.idle("t2", run=run_id)
+        time.sleep(0.6)
+        self.assertEqual(self.view(run_id)["state"], "building")
+        self.assertEqual(len(self.engines.called("open", "t1")), 1)
+        self.assertEqual(self.combined, [])
+
+    def test_a_retried_builder_reaches_ready_with_its_notes_and_the_message(self):
+        run_id = self.building()
+        self.call("orch_message", run_id=run_id, agent_id="t1", text="Use tabs.")
+        self.engines.emit(
+            "note", "t2", run=run_id, to="t1", kind="interface", text="f() moved"
+        )
+        self.until(lambda: len(self.view(run_id)["notes"]) == 2)
+        self.engines.idle("t1", run=run_id, sent=9, outcome="failed")
+        self.held(run_id, "t1")
+        # Sent to it while it is failed, so only the retry delivers it.
+        self.engines.emit(
+            "note", "t2", run=run_id, to="all", kind="finding", text="Late news"
+        )
+        self.until(lambda: len(self.view(run_id)["notes"]) == 3)
+        self.assertEqual(self.view(run_id)["notes"][-1]["delivery"], "undelivered")
+        self.retry(run_id, message="Try again, smaller.")
+        prompt = self.prompted(run_id, "t1", 2)
+        for text in (
+            "An agent did not finish its turn",
+            "Message from the user:\nTry again, smaller.",
+            "Use tabs.",
+            "f() moved",
+            "Late news",
+        ):
+            self.assertIn(text, prompt)
+        self.assertEqual(self.engines.called("open", "t1")[-1]["attempt"], 2)
+        self.assertNotIn("attempt", self.engines.called("open", "t1")[0])
+        run = self.extras(run_id)
+        agent = run["agents"][1]
+        self.assertEqual((agent["attempt"], agent["failure"]), (2, None))
+        self.assertEqual(run["offers"], [])
+        self.engines.idle("t2", run=run_id)
+        # Nothing left over from the first attempt ends or fails the second.
+        self.engines.emit("gone", "t1", run=run_id)
+        self.engines.emit(
+            "idle", "t1", run=run_id, sent=1, outcome="succeeded", reply="", spent=""
+        )
+        time.sleep(0.6)
+        self.assertEqual(self.view(run_id)["agents"][1]["state"], "working")
+        self.engines.emit(
+            "idle",
+            "t1",
+            run=run_id,
+            attempt=2,
+            sent=1,
+            outcome="succeeded",
+            reply="done",
+            spent="",
+        )
+        self.assertEqual(self.in_state(run_id, "ready")["warnings"], [])
+        self.assertEqual(self.combined, [["t1", "t2"]])
+
+    def test_a_repeated_retry_starts_nothing(self):
+        run_id = self.failed()
+        self.retry(run_id)
+        self.prompted(run_id, "t1", 2)
+        self.refused(
+            "not-retryable",
+            "orch_retry_agent",
+            run_id=run_id,
+            agent_id="t1",
+            attempt=2,
+            message="",
+        )
+        for agent in ("t2", "planner"):
+            self.refused(
+                "not-retryable",
+                "orch_retry_agent",
+                run_id=run_id,
+                agent_id=agent,
+                attempt=2,
+                message="",
+            )
+        self.assertEqual(len(self.engines.called("open", "t1")), 2)
+
+    def test_a_dropped_task_is_skipped_and_named_also_after_a_restart(self):
+        run_id = self.failed()
+        self.call("orch_stop_agent", run_id=run_id, agent_id="t1")
+        self.engines.idle("t2", run=run_id)
+        run = self.in_state(run_id, "ready")
+        self.assertEqual(run["warnings"], ["skipped"])
+        self.assertEqual(self.combined, [["t2"]])
+        dropped = [{"id": "t1", "name": "Task 1"}]
+        self.assertEqual(self.extras(run_id)["result"]["dropped"], dropped)
+        self.assertNotIn("dropped", run["result"])
+        run = self.orchestrator.runs[run_id]
+        self.assertEqual(factory_orch._dropped(run), dropped)
+
+    def test_dropping_every_task_leaves_no_changes(self):
+        run_id = self.failed()
+        self.call("orch_stop_agent", run_id=run_id, agent_id="t1")
+        self.engines.idle("t2", run=run_id, outcome="failed")
+        self.held(run_id, "t2")
+        self.call("orch_stop_agent", run_id=run_id, agent_id="t2")
+        self.assertEqual(self.in_state(run_id, "failed")["reason"], "no-changes")
+
+    def test_an_unconfirmed_stop_offers_no_retry(self):
+        for reply in ({"stopped": False}, {}, None):
+            with self.subTest(reply=reply):
+
+                def discard(link, args, reply=reply):
+                    if reply is None:
+                        raise factory_orch_host.EngineFailure("engine", True)
+                    return reply
+
+                self.engines.override["discard"] = discard
+                run_id = self.building()
+                self.engines.idle("t1", run=run_id, outcome="failed")
+                run = self.held(run_id, "t1")
+                self.assertEqual(run["offers"], [{"action": "drop", "agent_id": "t1"}])
+                self.assertEqual(
+                    run["agents"][1]["failure"]["no_retry"],
+                    protocol.NO_RETRY_TEXT["unconfirmed"],
+                )
+                self.assertEqual(run["summary"], "t1 failed: drop it")
+                self.refused(
+                    "not-retryable",
+                    "orch_retry_agent",
+                    run_id=run_id,
+                    agent_id="t1",
+                    attempt=2,
+                    message="",
+                )
+                self.call("orch_stop", run_id=run_id)
+
+    def test_a_retry_waits_until_the_stop_is_confirmed(self):
+        release = threading.Event()
+
+        def discard(link, args):
+            release.wait(10)
+            return {"stopped": True}
+
+        self.engines.override["discard"] = discard
+        run_id = self.building()
+        self.engines.idle("t1", run=run_id, outcome="failed")
+        self.until(lambda: self.view(run_id)["agents"][1]["state"] == "failed")
+        run = self.extras(run_id)
+        self.assertEqual(run["offers"], [{"action": "drop", "agent_id": "t1"}])
+        self.assertEqual(
+            run["agents"][1]["failure"]["no_retry"],
+            protocol.NO_RETRY_TEXT["stopping"],
+        )
+        release.set()
+        self.until(lambda: len(self.extras(run_id)["offers"]) == 2)
+
+    def test_a_task_gets_three_attempts(self):
+        run_id = self.failed()
+        for attempt in (2, 3):
+            self.retry(run_id, attempt=attempt)
+            self.prompted(run_id, "t1", attempt)
+            self.engines.emit(
+                "idle",
+                "t1",
+                run=run_id,
+                attempt=attempt,
+                sent=1,
+                outcome="failed",
+                reply="",
+                spent="",
+            )
+            run = self.held(run_id, "t1", attempt=attempt)
+        self.assertEqual(run["offers"], [{"action": "drop", "agent_id": "t1"}])
+        self.assertEqual(
+            run["agents"][1]["failure"]["no_retry"],
+            protocol.NO_RETRY_TEXT["attempts"],
+        )
+
+    def test_a_used_up_run_budget_offers_no_retry(self):
+        for spent, exhausted in (("run-tokens", None), ("", "requests")):
+            with self.subTest(spent=spent):
+                reply = {"stopped": True, "spend": {"run": {"exhausted": exhausted}}}
+                self.engines.override["discard"] = lambda link, args: reply
+                run_id = self.building()
+                self.engines.idle("t1", run=run_id, outcome="failed", spent=spent)
+                run = self.held(run_id, "t1")
+                self.assertEqual(run["offers"], [{"action": "drop", "agent_id": "t1"}])
+                self.assertEqual(
+                    run["agents"][1]["failure"]["no_retry"],
+                    protocol.NO_RETRY_TEXT["budget"],
+                )
+                self.call("orch_stop", run_id=run_id)
+
+    def test_engine_and_server_failures_are_held_or_end_the_run(self):
+        def failing(code, detail="", uncertain=False):
+            def call(link, args):
+                if args["agent"] == "t1":
+                    error = factory_orch_host.EngineFailure(code, uncertain, detail)
+                    raise error
+                return None
+
+            return call
+
+        for op, error, held in (
+            ("open", failing("model", "project-model"), "model"),
+            ("open", failing("server"), "server"),
+            ("prompt", failing("engine", uncertain=True), "engine"),
+            ("finish", failing("artifact"), "artifact"),
+            ("open", failing("sandbox", "userns"), None),
+            ("open", failing("engine", "commit"), None),
+        ):
+            with self.subTest(op=op, held=held):
+                self.engines.override = {op: error}
+                self.engines.hold.clear()
+                self.engines.hold.add("t2")
+                run_id = self.start()
+                if held is None:
+                    run = self.in_state(run_id, "failed")
+                    self.assertIn(run["reason"], ("sandbox", "project"))
+                    continue
+                run = self.held(run_id, "t1")
+                self.assertEqual(run["agents"][1]["failure"]["reason"], held)
+                self.assertIn({"action": "retry", "agent_id": "t1"}, run["offers"])
+                if held == "model":
+                    self.assertEqual(
+                        run["agents"][1]["failure"]["text"],
+                        protocol.PROJECT_MODEL_TEXT,
+                    )
+                self.call("orch_stop", run_id=run_id)
+
+    def test_a_held_run_still_ends_for_stop_container_and_engine(self):
+        for how, reason in (
+            ("stop", None),
+            ("engine", "engine"),
+            ("container", "container"),  # last: a lost container ends the service
+        ):
+            with self.subTest(how=how):
+                self.host.container = ("c" * 64, "start", how)
+                run_id = self.failed()
+                if how == "stop":
+                    self.call("orch_stop", run_id=run_id)
+                    run = self.in_state(run_id, "stopped")
+                else:
+                    if how == "container":
+                        self.host.stop_token = "stopping"
+                    else:
+                        link = self.engines.agents[run_id, "t1"][0]
+                        link.on_exit(link)
+                    run = self.in_state(run_id, "failed")
+                    self.assertEqual(run["reason"], reason)
+                if how == "container":
+                    return  # the service ends, so nothing more can be asked
+                self.assertEqual(self.extras(run_id)["offers"], [])
+                self.refused(
+                    "not-retryable",
+                    "orch_retry_agent",
+                    run_id=run_id,
+                    agent_id="t1",
+                    attempt=2,
+                    message="",
+                )
+
+    def test_the_command_line_says_what_can_be_done_and_retries(self):
+        run_id = self.failed()
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+
+        def cli(action, **options):
+            args = argparse.Namespace(action=action, run_id=run_id, **options)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                factory_cli._orchestrate(
+                    box, factory_client, self.registration, {"id": WORKSPACE}, args
+                )
+            return output.getvalue()
+
+        shown = cli("show", json=False)
+        for text in (
+            "t1 failed: retry or drop",
+            "Failed (attempt 1 of 3): An agent did not finish its turn.",
+            protocol.RETRY_WARNING,
+            f"oc-box factory retry {run_id} t1",
+            f"oc-box factory stop-agent {run_id} t1",
+        ):
+            self.assertIn(text, shown)
+        retry = {"agent_id": "t1", "message": False}
+        self.assertIn("Attempt 2 of 3 started", cli("retry", **retry))
+        self.prompted(run_id, "t1", 2)
+        with self.assertRaisesRegex(RuntimeError, "cannot be retried"):
+            cli("retry", **retry)
+        self.assertEqual(len(self.engines.called("open", "t1")), 2)
+
+    def test_an_answer_that_failed_late_asks_nothing_of_a_later_attempt(self):
+        release = threading.Event()
+
+        def permission(link, args):
+            release.wait(10)
+            raise factory_orch_host.EngineFailure("server", True)
+
+        self.engines.override["permission"] = permission
+        run_id = self.building()
+        self.request("per_1", "ls")
+        self.until(lambda: self.view(run_id)["requests"])
+        request = self.view(run_id)["requests"][0]
+        self.call(
+            "orch_answer",
+            run_id=run_id,
+            request_id=request["id"],
+            answer="once",
+            message="",
+        )
+        self.engines.idle("t1", run=run_id, outcome="failed")
+        self.held(run_id, "t1")
+        self.retry(run_id)
+        self.prompted(run_id, "t1", 2)
+        release.set()
+        time.sleep(0.3)
+        self.assertEqual(self.view(run_id)["requests"], [])
+
+    def resolving(self):
+        """A run whose combine step has a conflict for the resolver."""
+        stages = factory_orch.factory_orch_stages
+
+        def combine(ctx):
+            try:
+                ctx.progress("combine", "Merging")
+                stages._resolve(ctx, ["a"])
+            except stages._End as end:
+                return end.outcome
+            return self.combine(ctx)
+
+        patcher = patch.object(stages, "run_combine_and_verify", combine)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.engines.hold.add("resolver")
+        run_id = self.building()
+        self.finish_builders(run_id)
+        self.until(lambda: self.engines.prompts.get((run_id, "resolver")))
+        return run_id
+
+    def resolve(self, run_id, attempt, outcome="succeeded"):
+        self.engines.emit(
+            "idle",
+            "resolver",
+            run=run_id,
+            **({"attempt": attempt} if attempt > 1 else {}),
+            sent=1,
+            outcome=outcome,
+            reply="done",
+            spent="",
+        )
+
+    def test_a_failed_resolver_is_retried_and_cannot_be_dropped(self):
+        run_id = self.resolving()
+        self.resolve(run_id, 1, "failed")
+        run = self.held(run_id, "resolver")
+        self.assertEqual(run["offers"], [{"action": "retry", "agent_id": "resolver"}])
+        self.assertEqual(run["stages"][2]["detail"], "Resolver failed: retry or stop")
+        self.refused(
+            "not-stoppable", "orch_stop_agent", run_id=run_id, agent_id="resolver"
+        )
+        self.retry(run_id, "resolver")
+        self.prompted(run_id, "resolver", 2)
+        opened = self.engines.called("open", "resolver")[-1]
+        # What makes the engine leave the project's configuration off.
+        self.assertEqual((opened["source"], opened["attempt"]), ("combined", 2))
+        self.resolve(run_id, 2)
+        self.in_state(run_id, "ready")
+        self.assertEqual(self.combined, [["t1", "t2"]])
+
+    def test_a_refused_resolution_waits_for_another_attempt(self):
+        replies = [{"error": "conflicts"}, {"head": HEAD}]
+        self.engines.override["stage-resolved"] = lambda link, args: replies.pop(0)
+        run_id = self.resolving()
+        self.resolve(run_id, 1)
+        run = self.held(run_id, "resolver")
+        failure = next(a for a in run["agents"] if a["id"] == "resolver")["failure"]
+        self.assertEqual(
+            (failure["reason"], failure["text"]),
+            ("conflicts", "The resolver did not settle every conflict."),
+        )
+        self.retry(run_id, "resolver")
+        self.prompted(run_id, "resolver", 2)
+        self.resolve(run_id, 2)
+        self.in_state(run_id, "ready")
+
+    def test_a_client_and_a_coordinator_from_before_keep_todays_shape(self):
+        run_id = self.failed()
+        run = self.view(run_id)
+        self.assertNotIn("offers", run)
+        self.assertNotIn("failure", run["agents"][1])
+        self.assertEqual(run["agents"][1]["state"], "failed")
+        handle = self.orchestrator.handle
+
+        def older(action, payload):
+            if "extras" in payload:
+                raise factory_client.FactoryError("invalid")
+            return handle(action, payload)
+
+        with patch.object(self.orchestrator, "handle", older):
+            self.assertNotIn("offers", self.extras(run_id))
 
 
 class PlannedCheckTests(OrchestratorCase):
@@ -2655,7 +3138,8 @@ class SafetyTests(OrchestratorCase):
             time.sleep(1)
             self.assertEqual(self.view(run_id)["state"], "building")
             self.engines.emit("host-expired", "t1", host="docs.example.test")
-            self.assertEqual(self.in_state(run_id, "failed")["reason"], "deadline")
+            run = self.held(run_id, "t1")
+            self.assertEqual(run["agents"][1]["failure"]["reason"], "deadline")
 
     def test_only_the_user_repeats_an_unconfirmed_reply(self):
         def unconfirmed(link, args):

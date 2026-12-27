@@ -234,6 +234,18 @@ def _show(result, summary):
 def _resolve(ctx, files):
     ctx.progress("combine", "Resolving conflicts")
     _stop_if_cancelled(ctx)
+    resolved = {}
+
+    def accept():
+        """Why the resolution cannot be used, so that the user may retry it."""
+        try:
+            resolved.update(_call(ctx, "stage-resolved", {"resolver": _RESOLVER}))
+        except _End as end:
+            if end.outcome.reason not in ("conflicts", "artifact"):
+                raise
+            return end.outcome.reason
+        return None
+
     try:
         ctx.run_agent(
             _RESOLVER,
@@ -241,12 +253,17 @@ def _resolve(ctx, files):
             _resolver_prompt(ctx, files),
             source="combined",
             access="build",
+            accept=accept,
         )
+    except _End:
+        raise
     except Exception as error:
         _stop_if_cancelled(ctx)
-        spent = getattr(error, "reason", None) == "budget"
-        raise _End(Outcome("failed", "budget" if spent else "agent")) from None
-    if _call(ctx, "stage-resolved", {"resolver": _RESOLVER}).get("empty"):
+        reason = getattr(error, "reason", None)
+        if reason not in ("budget", "engine", "conflicts", "artifact"):
+            reason = "agent"
+        raise _End(Outcome("failed", reason)) from None
+    if resolved.get("empty"):
         raise _End(Outcome("failed", "no-changes"))
 
 
@@ -412,6 +429,13 @@ def _review_prompt(ctx, result, diff):
             "check's state says nothing about what only replaced_command ran. "
             "Compare the two, and report it as a finding where command leaves out "
             "tests or steps that matter."
+        )
+    merged = {agent for agent, _ in ctx.results}
+    if dropped := [task["id"] for task in ctx.tasks if task["id"] not in merged]:
+        material["dropped_tasks"] = dropped
+        added += (
+            " dropped_tasks were skipped: their work is not in these changes. Say "
+            "where that leaves something broken or half done."
         )
     if packages := getattr(ctx, "added", None):
         material["added_packages"] = packages

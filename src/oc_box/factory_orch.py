@@ -235,6 +235,15 @@ Other tasks:
 {others}"""
 
 
+# What a builder or the resolver is told first when the user tries its task again.
+_AGAIN = """This is attempt {attempt} of {limit}. The attempt before it failed ({why}) and its copy was removed, so your copy starts over. Anything it did outside that copy, such as posts through tools or installed packages, was not undone: check before you repeat it."""
+# Why a resolution was not taken, in place of the run's words for that reason.
+_UNRESOLVED = {
+    "conflicts": "The resolver did not settle every conflict.",
+    "artifact": "The resolver's changes could not be used.",
+}
+
+
 def session_rules(kind, general=None, linked=()):
     """OpenCode session permission rules; the last match wins.
 
@@ -596,6 +605,13 @@ class RunAgent:
         self.seconds = 0.0
         self.changes_pending = False
         self.transcript, self.size, self.sequence = [], 0, 0
+        self.attempt = 1
+        self.received = []  # (label, note) addressed to it, for a later attempt
+        self.again = ""  # what a later attempt's prompt adds
+        # Set once a builder's or the resolver's attempt failed and is held.
+        self.failure = None  # its reason
+        self.why = ""
+        self.confirmed = None  # whether its attempt is known to be stopped
 
 
 class Request:
@@ -700,6 +716,7 @@ class Run:
         self.cancelled = self.approved = self.link_lost = False
         self.failure = self.failed_stage = None
         self.limit = ""  # whose budget ran out; names a task, so never saved
+        self.spent = False  # the run's own budget is used up
         self.link = None
         self.identity = self.stop_baseline = None
         self.verify = False  # stored results to check again after a restart
@@ -1139,6 +1156,8 @@ class Orchestrator:
             args["network"] = "ask"
         if args.get("setup"):
             args["keyed"] = run.keyed if args.get("mcp", True) else []
+        if agent.attempt > 1:
+            args["attempt"] = agent.attempt
         return self._link(run).call(
             "open",
             {"agent": agent.id, "ref": agent.model, "base": run.base, **args},
@@ -1218,6 +1237,8 @@ class Orchestrator:
                 self.changed.wait(0.5)
         if idle["outcome"] != "succeeded":
             if idle["spent"]:
+                if idle["spent"].startswith("run-"):
+                    run.spent = True
                 raise _Fail("budget", _limit_text(agent, idle["spent"]))
             raise _Fail("agent")
         return idle["reply"]
@@ -1286,11 +1307,12 @@ class Orchestrator:
             self._close_link(run, keep=_holds_results(run))
 
     def _explain(self, run, error):
-        """Show the engine's fixed refusal text with the stage that failed."""
+        """Show the engine's fixed refusal text with the stage that failed, and
+        return it, or ""."""
         detail, text = getattr(error, "detail", ""), None
         with self.lock:
             if run.cancelled or self.closing or run.state not in _STAGE_OF:
-                return
+                return ""
             if error.code == "model":
                 text = factory_relay.REASONS.get(detail)
                 if detail == "project-model":
@@ -1304,6 +1326,7 @@ class Orchestrator:
             if text:
                 stage = protocol.STAGES[_STAGE_OF[run.state]]
                 run.details[stage] = protocol.clip(text, protocol.DETAIL_BYTES)
+        return text or ""
 
     def _fail(self, run, reason, limit=""):
         with self.lock:
@@ -1423,37 +1446,11 @@ class Orchestrator:
             self._wait(run, lambda: run.approved)
         self._wait(run, lambda: not run.paused)
 
-        builders = []
         for task in run.plan["tasks"]:
-            builders.append(
-                self._add_agent(
-                    run, task["id"], "builder", task["name"], task=task["goal"]
-                )
+            self._add_agent(
+                run, task["id"], "builder", task["name"], task=task["goal"]
             )
-        threads = []
-        for agent in builders:
-            if agent.skipped:
-                continue
-            try:
-                self._take_slot(run, agent)
-            except _Skipped:
-                continue
-            except _Cancelled:
-                if run.failure:
-                    break
-                raise
-            thread = threading.Thread(
-                target=self._build, args=(run, agent), daemon=True
-            )
-            thread.start()
-            threads.append(thread)
-        for thread in threads:
-            while thread.is_alive():
-                thread.join(0.5)
-                if run.cancelled or self.closing:
-                    raise _Cancelled
-        if run.failure:
-            raise _Fail(run.failure)
+        builders = self._run_builders(run)
         self._wait(run, lambda: not run.paused)
 
         done = [a for a in builders if a.state == "done"]
@@ -1471,6 +1468,44 @@ class Orchestrator:
         with self.lock:
             self._check(run)
             self._conclude(run, outcome)
+
+    def _run_builders(self, run):
+        """Start every builder, also a retried one, until each is done or
+        skipped. A failed one waits for the user; the others go on."""
+        threads = []
+        while True:
+            with self.changed:
+                self._check(run)
+                if run.failure:
+                    break
+                builders = [run.agents[task["id"]] for task in run.plan["tasks"]]
+                queued = next((a for a in builders if a.state == "queued"), None)
+                if queued is None:
+                    if all(a.state in ("done", "stopped") for a in builders) and not (
+                        any(thread.is_alive() for thread in threads)
+                    ):
+                        return builders
+                    self.changed.wait(0.5)
+                    continue
+            try:
+                self._take_slot(run, queued)
+            except _Skipped:
+                continue
+            except _Cancelled:
+                if run.failure:
+                    break
+                raise
+            thread = threading.Thread(
+                target=self._build, args=(run, queued), daemon=True
+            )
+            thread.start()
+            threads.append(thread)
+        for thread in threads:
+            while thread.is_alive():
+                thread.join(0.5)
+                if run.cancelled or self.closing:
+                    raise _Cancelled
+        raise _Fail(run.failure)
 
     def _try_checks(self, run, link, planner, prepare, checks):
         """``checks``, each with how it does on the unchanged code. The planner
@@ -1566,7 +1601,8 @@ class Orchestrator:
                 self._check(run, agent)
                 if run.state == "preparing":
                     run.state = "building"
-            agent.report = self._turn(run, agent, self._builder_prompt(run, agent))
+            prompt = agent.again + self._builder_prompt(run, agent)
+            agent.report = self._turn(run, agent, prompt)
             finished = self._finish(run, agent, collect=True)
             commits = finished.get("commits")
             if not commits and agent.blocker:
@@ -1587,21 +1623,74 @@ class Orchestrator:
         except _Fail as failure:
             self._builder_failed(run, agent, failure.reason, failure.limit)
         except protocol.EngineError as error:
-            self._explain(run, error)
-            self._builder_failed(run, agent, _reason(error))
+            why = self._explain(run, error)
+            self._builder_failed(run, agent, _reason(error), why=why)
         except Exception:
             self._builder_failed(run, agent, "engine")
 
-    def _builder_failed(self, run, agent, reason, limit=""):
+    def _builder_failed(self, run, agent, reason, limit="", *, why=""):
+        """Hold a failed builder for the user, or end the run where nothing
+        another attempt does could work."""
         with self.lock:
             if agent.skipped:
                 self._discard_agent(run, agent)
                 return
             if run.cancelled or self.closing or run.failure:
                 return
-            agent.state = "failed"
-            run.failure, run.limit = reason, limit
-            self._touch(run)
+            if self._over(run, reason):
+                agent.state = "failed"
+                run.failure, run.limit = reason, limit
+                self._touch(run)
+                return
+            if run.state == "preparing":
+                run.state = "building"
+            self._hold(run, agent, reason, limit or why)
+
+    def _over(self, run, reason):
+        """Whether a failure ends the run: another attempt could not work, or
+        ``oc-box stop`` was asked for, which is then why anything broke."""
+        return (
+            run.link_lost
+            or reason not in protocol.RETRYABLE
+            or run.stop_baseline is not None
+            and not self._host.stop_unchanged(run.stop_baseline)
+        )
+
+    def _hold(self, run, agent, reason, why=""):
+        """Stop a failed attempt at once and leave its task to the user. Only a
+        confirmed stop allows a retry."""
+        agent.state, agent.failure = "failed", reason
+        agent.why = protocol.clip(
+            why or protocol.REASON_TEXT[reason],
+            protocol.FAILURE_BYTES,
+            prose=True,
+            shown=True,
+        )
+        agent.latest, agent.inbox = agent.why, []
+        run.requests = [r for r in run.requests if r.agent_id != agent.id]
+        self._log(run, agent, "status", f"Failed: {agent.why}")
+        link = run.link
+
+        def done(data, error):
+            with self.lock:
+                if run.agents.get(agent.id) is not agent or run.cancelled:
+                    return
+                agent.confirmed = error is None and data.get("stopped") is True
+                if error is None:
+                    self._note_spend(run, data.get("spend"))
+                self._touch(run)
+
+        if link is None:
+            agent.confirmed = False
+        else:
+            link.post("discard", {"agent": agent.id}, done)
+        self._touch(run)
+
+    def _note_spend(self, run, spend):
+        """What an engine says was used; untrusted."""
+        budget = spend.get("run") if isinstance(spend, dict) else None
+        if isinstance(budget, dict) and budget.get("exhausted"):
+            run.spent = True
 
     def _builder_prompt(self, run, agent):
         task = next(t for t in run.plan["tasks"] if t["id"] == agent.id)
@@ -1621,53 +1710,95 @@ class Orchestrator:
             budget=factory_orch_stages.spending_note(),
         )
 
-    def _stage_agent(self, run, ident, role, prompt, source, access, again):
+    def _stage_agent(
+        self, run, ident, role, prompt, source, access, again, accept=None
+    ):
         """A resolver or reviewer for the combine stage; returns its reply.
 
         ``again(reply)`` may name one follow-up, asked in the same session and
-        counted against the same budgets and time."""
+        counted against the same budgets and time. ``accept()`` returns why the
+        stage cannot use the agent's work, or None. A resolver that fails waits
+        for the user to retry it or stop the run."""
         name = _agent_name(ident)
         if role == "reviewer":
             self._dismiss(run)  # nothing can ask any more
         agent = self._add_agent(run, ident, role, name)
-        self._take_slot(run, agent)
-        try:
-            if access == "build":
-                options = {
-                    "rules": session_rules(run.permissions, run.general, run.linked),
-                    "network": True,
-                    "hosts": sorted(run.hosts),
-                    "project_config": True,
-                    "setup": True,
-                    "requests": True,
-                }
+        while True:
+            self._take_slot(run, agent)
+            try:
+                reply = self._stage_turn(run, agent, prompt, source, access, again)
+            except Exception as error:
+                if ident == "resolver" and self._hold_resolver(run, agent, error):
+                    agent = self._retried(run, agent)
+                    continue
                 with self.lock:
-                    added = any(kind in ("python", "npm") for kind, _ in run.added)
-                if added:
-                    options["prepare"] = self._prepare(run)
-            else:  # a reviewer takes no setup or instructions from the checkout
-                options = {
-                    "rules": session_rules("read-only"),
-                    "project_config": False,
-                }
-            opened = self._open(run, agent, access=access, source=source, **options)
-            self._report_setup(run, agent, opened)
-            reply = self._turn(run, agent, prompt)
-            if again is not None and (follow_up := again(reply)):
-                reply = self._turn(run, agent, follow_up)
-            self._finish(run, agent, collect=access == "build")
-        except Exception as error:
+                    if isinstance(error, _Fail):
+                        run.limit = error.limit  # shown if the run ends for it
+                    if agent.state not in protocol.FINISHED_AGENT_STATES:
+                        agent.state = "failed"
+                        self._touch(run)
+                self._discard_agent(run, agent)
+                raise
             with self.lock:
-                if isinstance(error, _Fail):
-                    run.limit = error.limit  # shown if the run ends for it
-                if agent.state not in protocol.FINISHED_AGENT_STATES:
-                    agent.state = "failed"
-                    self._touch(run)
-            self._discard_agent(run, agent)
-            raise
+                agent.state = "done"
+                self._touch(run)
+            refused = accept() if accept else None
+            if refused is None:
+                return reply
+            if not self._hold_resolver(run, agent, _Fail(refused)):
+                raise _Fail(refused)
+            agent = self._retried(run, agent)
+
+    def _hold_resolver(self, run, agent, error):
+        """Hold a failed resolver, so that the builders' work is not lost with
+        it. False where the run has to end."""
+        why = ""
+        if isinstance(error, _Cancelled):
+            return False
+        if isinstance(error, _Fail):
+            reason, why = error.reason, error.limit or _UNRESOLVED.get(error.reason, "")
+        elif isinstance(error, protocol.EngineError):
+            reason, why = _reason(error), self._explain(run, error)
+        else:
+            reason = "engine"
         with self.lock:
-            agent.state = "done"
-            self._touch(run)
+            if run.cancelled or self.closing or agent.skipped:
+                return False
+            if self._over(run, reason):
+                return False
+            self._hold(run, agent, reason, why)
+        return True
+
+    def _retried(self, run, agent):
+        """The agent of the attempt the user starts; waits without limit."""
+        self._wait(run, lambda: run.agents[agent.id] is not agent)
+        return run.agents[agent.id]
+
+    def _stage_turn(self, run, agent, prompt, source, access, again):
+        if access == "build":
+            options = {
+                "rules": session_rules(run.permissions, run.general, run.linked),
+                "network": True,
+                "hosts": sorted(run.hosts),
+                "project_config": True,
+                "setup": True,
+                "requests": True,
+            }
+            with self.lock:
+                added = any(kind in ("python", "npm") for kind, _ in run.added)
+            if added:
+                options["prepare"] = self._prepare(run)
+        else:  # a reviewer takes no setup or instructions from the checkout
+            options = {
+                "rules": session_rules("read-only"),
+                "project_config": False,
+            }
+        opened = self._open(run, agent, access=access, source=source, **options)
+        self._report_setup(run, agent, opened)
+        reply = self._turn(run, agent, agent.again + prompt)
+        if again is not None and (follow_up := again(reply)):
+            reply = self._turn(run, agent, follow_up)
+        self._finish(run, agent, collect=access == "build")
         return reply
 
     def _publish(self, run, result, diff):
@@ -1714,6 +1845,10 @@ class Orchestrator:
             agent = run.agents.get(event.get("agent"))
             if agent is None or run.cancelled:
                 return
+            if event.get("attempt", 1) != agent.attempt:
+                return  # left over from an attempt that was stopped
+            if agent.failure and kind != "update":
+                return  # its attempt is being stopped: nothing is asked of anyone
             if kind == "idle" and type(event.get("sent")) is int:
                 agent.idle = {
                     "sent": event["sent"],
@@ -1725,7 +1860,9 @@ class Orchestrator:
             elif kind == "requests" and isinstance(event.get("requests"), list):
                 self._reconcile(run, agent, event["requests"])
             elif kind == "update":
-                agent.latest = str(event.get("latest", ""))[: protocol.LATEST_BYTES + 1]
+                if not agent.failure:
+                    latest = str(event.get("latest", ""))
+                    agent.latest = latest[: protocol.LATEST_BYTES + 1]
                 entries = event.get("entries")
                 for entry in entries if isinstance(entries, list) else ():
                     if isinstance(entry, dict) and entry.get("kind") in (
@@ -1842,6 +1979,11 @@ class Orchestrator:
             if error is None:
                 return
             with self.lock:
+                if (
+                    run.agents.get(agent.id) is not agent
+                    or agent.state in protocol.FINISHED_AGENT_STATES
+                ):
+                    return  # nothing waits for this answer any more
                 if not run.cancelled and request not in run.requests:
                     if not request.id:  # an automatic approval: now ask
                         self._requests += 1
@@ -2238,6 +2380,7 @@ class Orchestrator:
                 run, sender, agent.id, "finding", _said(f"{named}: {text}")
             )
             label = f"Answer to your request for {named}:\n{text}"
+            agent.received.append((label, note))
             if not self._waits(run, agent):
                 note["delivery"] = "undelivered"
             elif agent.ready:
@@ -2315,6 +2458,7 @@ class Orchestrator:
         self._touch(run)
 
     def _deliver(self, run, agent, label, note):
+        agent.received.append((label, note))
         if agent.state in ("queued", "preparing") or (
             agent.state in ("working", "asking") and not agent.ready
         ):
@@ -2401,9 +2545,13 @@ class Orchestrator:
         }
         if run.keeps_work and _unloaded(run):
             defaults["verify"] = self._unloaded_text()
+        held = {}
+        if failed := _held(run):
+            stage = "combine" if failed[0].id == "resolver" else "build"
+            held[stage] = _held_text(run)
         stages = []
         for index, stage in enumerate(protocol.STAGES):
-            detail = run.details.get(stage) or defaults.get(stage, "")
+            detail = held.get(stage) or run.details.get(stage) or defaults.get(stage, "")
             stages.append(
                 {
                     "id": stage,
@@ -2443,10 +2591,12 @@ class Orchestrator:
     def _row(self, run):
         return _run_row(run, _summary(run, self._unloaded_text()))
 
-    def _view(self, run):
+    def _view(self, run, extras=False):
+        """``extras`` adds the keys that a client from before them would refuse."""
         waiting = {request.agent_id for request in run.requests}
+        waiting |= {agent.id for agent in _held(run)}
         option = {"system_installs": True} if run.system_installs else {}
-        return {
+        view = {
             **option,
             **self._row(run),
             "source": run.source,
@@ -2484,6 +2634,20 @@ class Orchestrator:
             ],
             "result": self._result_view(run),
         }
+        if extras:
+            view["offers"] = _offers(run)
+            held = _held(run)
+            for item, agent in zip(view["agents"], run.agents.values()):
+                why = _no_retry(run, agent) if agent in held else ""
+                item["attempt"] = agent.attempt
+                item["failure"] = agent.failure and {
+                    "reason": agent.failure,
+                    "text": agent.why,
+                    "no_retry": protocol.NO_RETRY_TEXT.get(why, ""),
+                }
+            if view["result"] is not None:
+                view["result"]["dropped"] = _dropped(run)
+        return view
 
     # ---- requests -----------------------------------------------------------------
     def handle(self, action, payload):
@@ -2532,12 +2696,12 @@ class Orchestrator:
             )
             raise FactoryError("results-loading" if self.owner else "owner-required")
 
-    def _orch_run(self, run_id):
+    def _orch_run(self, run_id, extras=False):
         with self.lock:
             run = self._find(run_id)
             if _unloaded(run):
                 self._want(run)
-            view = self._view(run)
+            view = self._view(run, extras)
             data = {
                 "workspace_id": self.workspace_id,
                 "generation": self.generation,
@@ -2811,7 +2975,14 @@ class Orchestrator:
     def _orch_stop_agent(self, run_id, agent_id):
         with self.lock:
             run = self._find(run_id)
-            agent = self._builder(run, agent_id, "not-stoppable")
+            agent = self._agent(run, agent_id)
+            if agent in _held(run):  # dropping a failed builder's task
+                if agent.id not in protocol.TASK_IDS:
+                    raise FactoryError("not-stoppable")  # nothing can replace it
+                run.details.pop("build", None)
+                agent.failure, agent.latest = None, "Dropped"
+            else:
+                agent = self._builder(run, agent_id, "not-stoppable")
             agent.skipped = True
             agent.state = "stopped"
             agent.inbox = []
@@ -2819,6 +2990,37 @@ class Orchestrator:
             if "skipped" not in run.warnings:
                 run.warnings.append("skipped")
             self._discard_agent(run, agent)
+            self._touch(run)
+        return {"ok": True}
+
+    def _orch_retry_agent(self, run_id, agent_id, attempt, message):
+        with self.lock:
+            run = self._find(run_id)
+            old = self._agent(run, agent_id)
+            if (
+                old not in _held(run)
+                or attempt != old.attempt + 1
+                or _no_retry(run, old)
+            ):
+                raise FactoryError("not-retryable")
+            agent = RunAgent(old.id, old.role, old.name, old.model, task=old.task)
+            agent.attempt = attempt
+            # The timeline goes on; limits on notes and requests are per task.
+            agent.transcript, agent.size = old.transcript, old.size
+            agent.sequence = old.sequence
+            agent.notes, agent.asked = old.notes, old.asked
+            agent.received = old.received
+            agent.inbox = list(old.received)
+            agent.again = _AGAIN.format(
+                attempt=attempt, limit=protocol.ATTEMPTS, why=old.why.rstrip(".")
+            )
+            if message:
+                agent.again += f"\nMessage from the user:\n{message}"
+            agent.again += "\n\n"
+            run.agents[agent.id] = agent
+            run.details.pop("combine" if agent.id == "resolver" else "build", None)
+            started = f"Attempt {attempt} of {protocol.ATTEMPTS}. {message}"
+            self._log(run, agent, "status", started.strip())
             self._touch(run)
         return {"ok": True}
 
@@ -3356,9 +3558,11 @@ class _Stages:
             self.refusal = reply.get("code")
         return reply
 
-    def run_agent(self, agent_id, role, prompt, *, source, access, again=None):
+    def run_agent(
+        self, agent_id, role, prompt, *, source, access, again=None, accept=None
+    ):
         return self._orchestrator._stage_agent(
-            self._run, agent_id, role, prompt, source, access, again
+            self._run, agent_id, role, prompt, source, access, again, accept
         )
 
     def publish(self, result, diff):
@@ -3607,6 +3811,8 @@ def _summary(run, unloaded):
     if run.requests:
         count = len(run.requests)
         return f"{count} question{'s' * (count > 1)} waiting"
+    if _held(run):
+        return _held_text(run)
     if run.paused and state not in protocol.FINISHED_STATES:
         return "Paused"
     if state == "planning" and (detail := run.details.get("plan")):
@@ -3652,6 +3858,58 @@ def _summary(run, unloaded):
 def _may_apply(run):
     """Whether its results can still reach the checkout."""
     return run.state in ("ready", "applying", "uncertain")
+
+
+def _held(run):
+    """The builders, or the resolver, that failed and wait for the user."""
+    if run.state not in ("building", "combining") or run.cancelled or run.failure:
+        return []
+    return [a for a in run.agents.values() if a.failure and a.state == "failed"]
+
+
+def _no_retry(run, agent):
+    """Why a held agent cannot be tried again now, or ""."""
+    if agent.attempt >= protocol.ATTEMPTS:
+        return "attempts"
+    if run.spent:
+        return "budget"
+    if agent.confirmed is None:
+        return "stopping"
+    return "" if agent.confirmed else "unconfirmed"
+
+
+def _offers(run):
+    offers = []
+    for agent in _held(run):
+        if not _no_retry(run, agent):
+            offers.append({"action": "retry", "agent_id": agent.id})
+        if agent.id in protocol.TASK_IDS:
+            offers.append({"action": "drop", "agent_id": agent.id})
+    return offers
+
+
+def _held_text(run):
+    held = _held(run)
+    resolver = held[0].id == "resolver"
+    who = "Resolver" if resolver else held[0].id
+    if len(held) > 1:
+        who = f"{len(held)} tasks"
+    retry = any(offer["action"] == "retry" for offer in _offers(run))
+    other = "stop" if resolver else "drop"
+    return f"{who} failed: {'retry or ' if retry else ''}{other}{'' if retry else ' it'}"
+
+
+def _dropped(run):
+    """Tasks whose changes are not in the result, known also after a restart."""
+    return [
+        {
+            "id": agent.id,
+            "name": protocol.clip(agent.name, protocol.NAME_BYTES, prose=True)
+            or agent.id,
+        }
+        for agent in run.agents.values()
+        if agent.id in protocol.TASK_IDS and agent.state == "stopped"
+    ]
 
 
 def _holds_results(run):
@@ -3732,7 +3990,8 @@ def _shown_result(result):
 
 
 def _run_row(run, summary):
-    waiting = bool(run.requests)
+    held = len(_held(run))
+    waiting = bool(run.requests) or bool(held)
     return {
         "id": run.id,
         "title": protocol.clip(run.title, protocol.TITLE_BYTES, prose=True),
@@ -3744,7 +4003,8 @@ def _run_row(run, summary):
         "summary": protocol.clip(
             summary, protocol.SUMMARY_BYTES, prose=True, shown=True
         ),
-        "attention": len(run.requests) or int(run.state in ("awaiting_plan", "ready")),
+        "attention": len(run.requests) + held
+        or int(run.state in ("awaiting_plan", "ready")),
         "revision": run.revision,
         "created_at": run.created_at,
         "recoverable": _recoverable(run),

@@ -41,6 +41,7 @@ WRITE_ACTIONS = (
     "orch_answer",
     "orch_message",
     "orch_stop_agent",
+    "orch_retry_agent",
     "orch_stop",
     "orch_pause",
     "orch_resume",
@@ -58,6 +59,7 @@ LARGE_ACTIONS = ("orch_run", "orch_diff", "orch_output", "orch_transcript")
 SLOTS = 4  # agents at once in one workspace, all roles
 MIN_AGENTS, DEFAULT_AGENTS, MAX_AGENTS = 1, 3, 4
 UNFINISHED_RUNS = 4
+ATTEMPTS = 3  # of a builder's or the resolver's task, the first included
 KEPT_RUNS = 12
 RUN_AGENTS = 10
 TASKS = 6
@@ -102,6 +104,7 @@ DETAIL_BYTES = 80
 FINDING_BYTES = 400
 REVIEW_NOTES_BYTES = 1000
 LABEL_BYTES = 80
+FAILURE_BYTES = 200  # why an agent failed, or cannot be retried
 ENTRY_BYTES = 8192  # one transcript entry
 PLAN_REPLY_BYTES = 128 * 1024
 
@@ -327,6 +330,32 @@ LEFT_OUT_TITLE = "Not given to agents (a change needs a new run)"
 DETAILS_LOST_TEXT = (
     "Review and check details were not kept after a restart; read the diff."
 )
+# A builder or resolver that failed with one of these waits for the user; any
+# other reason ends the run.
+RETRYABLE = (
+    "agent",
+    "server",
+    "deadline",
+    "budget",
+    "blocked",
+    "model",
+    "artifact",
+    "engine",
+    "conflicts",
+)
+# What a run view's ``offers`` may name. A surface shows exactly these.
+OFFERS = ("retry", "drop")
+NO_RETRY_TEXT = {
+    "stopping": "Retry is offered once the old attempt is confirmed stopped.",
+    "unconfirmed": "The old attempt is not confirmed stopped, so no retry is offered.",
+    "budget": "The run's spending limit is used up, so no retry is offered.",
+    "attempts": f"It has had all {ATTEMPTS} attempts.",
+}
+RETRY_WARNING = (
+    "It starts over in a fresh copy. What the last attempt did outside its copy, "
+    "such as posts through tools or installed packages, is not undone."
+)
+DROPPED_TEXT = "Dropped tasks, not in these changes"
 # A request that does not fit a view says so in its message.
 HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
 HIDDEN_PATTERNS_NOTICE = (
@@ -509,12 +538,17 @@ def _list(check, limit, *, least=0, unique=()):
     return valid
 
 
-def _object(fields, rule=None):
+def _object(fields, rule=None, *, optional=None):
     def valid(value):
+        if type(value) is not dict:
+            return False
+        wanted = fields
+        if optional:  # keys that are sent only sometimes
+            present = {key: optional[key] for key in optional if key in value}
+            wanted = {**fields, **present}
         return (
-            type(value) is dict
-            and value.keys() == fields.keys()
-            and all(check(value[key]) for key, check in fields.items())
+            value.keys() == wanted.keys()
+            and all(check(value[key]) for key, check in wanted.items())
             and (rule is None or rule(value))
         )
 
@@ -564,6 +598,12 @@ _REQUESTS = {
         "text": _text(MESSAGE_BYTES, lines=True, empty=False),
     },
     "orch_stop_agent": _AGENT_REQUEST,
+    # ``attempt`` is the one to start, so that a repeated request starts no other.
+    "orch_retry_agent": {
+        **_AGENT_REQUEST,
+        "attempt": _int(2, ATTEMPTS),
+        "message": _text(MESSAGE_BYTES, lines=True),
+    },
     "orch_stop": _RUN_REQUEST,
     "orch_pause": _RUN_REQUEST,
     "orch_resume": _RUN_REQUEST,
@@ -596,6 +636,9 @@ def valid_request(action, payload):
         ):
             if action == name and key in payload:
                 fields = {**fields, key: _bool}
+    # Asks for the newer keys of a run view, which an older client would refuse.
+    if action == "orch_run" and type(payload) is dict and "extras" in payload:
+        fields = {**fields, "extras": lambda value: value is True}
     return _object(fields)(payload)
 
 
@@ -726,6 +769,18 @@ _AGENT = _object(
         "changes_total": _int(),
     },
     _agent_grouped,
+    optional={
+        "attempt": _int(1, ATTEMPTS),
+        "failure": _null_or(
+            _object(
+                {
+                    "reason": _choice(REASONS),
+                    "text": _text(FAILURE_BYTES, empty=False),
+                    "no_retry": _text(FAILURE_BYTES),
+                }
+            )
+        ),
+    },
 )
 
 _ITEMS = _list(_text(RESOURCE_BYTES, lines=True), REQUEST_ITEMS)
@@ -778,7 +833,7 @@ def _result_check(value):
     return _object(fields)(value)
 
 
-_RESULT = _object(
+_RESULT_FIELDS = (
     {
         "head": _match(OBJECT_ID),
         "files": _list(
@@ -833,6 +888,19 @@ _RESULT = _object(
         ),
     }
 )
+_RESULT = _object(_RESULT_FIELDS)
+_VIEWED_RESULT = _object(
+    _RESULT_FIELDS,
+    optional={
+        "dropped": _list(
+            _object(
+                {"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}
+            ),
+            TASKS,
+            unique=("id",),
+        ),
+    },
+)
 
 _RUN_FIELDS = {
     **_ROW,
@@ -858,22 +926,22 @@ _RUN_FIELDS = {
     "agents": _list(_AGENT, RUN_AGENTS, unique=("id",)),
     "requests": _list(_PENDING, PENDING_REQUESTS, unique=("id",)),
     "notes": _list(_NOTE, NOTES_SHOWN, unique=("seq",)),
-    "result": _null_or(_RESULT),
+    "result": _null_or(_VIEWED_RESULT),
 }
-
-
-def _viewed_run(value):
-    # ``system_installs`` is present only in a run started with it.
-    fields = _RUN_FIELDS
-    if type(value) is dict and "system_installs" in value:
-        fields = {**fields, "system_installs": _bool}
-    return _object(
-        fields,
-        lambda run: (
-            _run_grouped(run)
-            and tuple(stage["id"] for stage in run["stages"]) == STAGES
+_viewed_run = _object(
+    _RUN_FIELDS,
+    lambda run: (
+        _run_grouped(run) and tuple(stage["id"] for stage in run["stages"]) == STAGES
+    ),
+    optional={
+        # Present only in a run started with it.
+        "system_installs": _bool,
+        "offers": _list(
+            _object({"action": _choice(OFFERS), "agent_id": _choice(AGENT_IDS)}),
+            len(OFFERS) * RUN_AGENTS,
         ),
-    )(value)
+    },
+)
 
 
 _NEXT = _null_or(_int(1))

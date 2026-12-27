@@ -395,8 +395,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   anything but `1`: an unrecognised value must turn it off. See
   [the design](plans/factory-native-ui.md).
   - Any process in the container can use it. By decision, that includes starting
-    runs, approving plans and answering permission, package and service
-    requests. Apply
+    runs, retrying a failed agent, approving plans and answering permission,
+    package and service requests. Apply
     is the exception: only the host's own screen may send `orch_apply`. Never
     forward it, or accept `ack_flags`/`ack_findings`, from the channel.
   - The relay is not a security boundary. The gateway treats every byte as
@@ -763,6 +763,26 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     (`replaced`) and what was left out (`restored`): every surface shows them,
     commands through `visible`. A plan view's `baseline` is optional, as older
     coordinators send none; a known one is not run again after the build.
+  - A failed builder or resolver is held (`_hold`): its attempt is stopped, the
+    others go on and nothing combines until the user decides. Only
+    `orch_retry_agent` starts another attempt and only `orch_stop_agent` drops a
+    builder's task; nothing is retried or dropped by itself. The resolver is held
+    also when `stage-resolved` refuses its work, and cannot be dropped.
+  - Offer a retry only once the engine confirms (`discard` answers `stopped`)
+    that no process of the attempt survives and its folder is gone, never while
+    its `open` still runs. An unanswered or unconfirmed discard leaves drop and
+    stop. None either when the run's budget is used up, after `ATTEMPTS`, or for
+    a finished or uncertain run. A reason outside `RETRYABLE`, a lost link, a
+    requested stop or a changed container ends the run (`_over`).
+  - `attempt` in a retry is the one to start, so a repeated request starts no
+    other. Engine events carry it and stale ones are dropped. A later attempt is
+    opened with the same `source`, so the engine leaves project configuration off
+    for a resolver.
+  - `offers` alone says what can be done; surfaces repeat no eligibility rules.
+    It and the other newer view keys are sent only for `extras: true`, which the
+    client drops when an older coordinator calls the request invalid. Attempts
+    and failures are never saved. Dropped tasks are the builders that ended
+    stopped, and reviewers, the result and the apply screen name them.
 - **Factory requests for packages and services (`factory_needs.py`,
   `factory_orch.py`, `factory_engine.py`, `factory_note.py`):** Only builders and
   the resolver get `factory_request`. The coordinator decides; the engine only

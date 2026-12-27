@@ -18,7 +18,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
-from oc_box import factory_engine, factory_orch_host, factory_relay, factory_sandbox
+from oc_box import factory_agent, factory_engine, factory_orch_host, factory_relay
+from oc_box import factory_sandbox
 from oc_box import factory_orch_protocol as protocol
 
 PASSWORD = "synthetic-server-password"
@@ -386,6 +387,83 @@ class ProgramFolderTests(unittest.TestCase):
                     factory_engine.prune_programs(str(self.base), str(own)), 0
                 )
         self.assertEqual(len(self.names()), 1)
+
+
+class DiscardTests(unittest.TestCase):
+    """What a discard confirms, on which a later attempt depends."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.engine = factory_engine.Engine(io.BytesIO())
+        self.engine.root = os.path.realpath(temporary.name)
+        self.engine.run_id = "F-1"
+        self.folder = os.path.join(self.engine.root, "F-1", "t1")
+        self.alive = False
+
+    def member(self):
+        os.makedirs(os.path.join(self.folder, "box"))
+
+        def stop():
+            if self.alive:
+                raise factory_agent.AgentError("survivors")
+
+        def cleanup(keep_result):
+            stop()
+            shutil.rmtree(self.folder)
+            agent.state = "removed"
+
+        agent = SimpleNamespace(
+            stop=stop,
+            cancel=stop,
+            cleanup=cleanup,
+            state="running",
+            spend=lambda: {"agent": {}, "run": {}},
+        )
+        self.engine.members["t1"] = factory_engine.Member("t1", agent)
+        self.engine.results["t1"] = "result"
+        return agent
+
+    def discard(self):
+        return self.engine.op_discard({"agent": "t1"})
+
+    def test_a_stopped_and_removed_agent_may_be_opened_again(self):
+        self.member()
+        self.assertTrue(self.discard()["stopped"])
+        self.assertFalse(os.path.exists(self.folder))
+        self.assertEqual((self.engine.members, self.engine.results), ({}, {}))
+        self.assertEqual(self.discard(), {"stopped": True})
+
+    def test_a_surviving_process_is_never_reported_stopped(self):
+        self.member()
+        self.alive = True
+        self.assertFalse(self.discard()["stopped"])
+        self.assertIn("t1", self.engine.members)
+        self.alive = False
+        self.assertTrue(self.discard()["stopped"])
+
+    def test_a_finished_agents_kept_result_goes_too(self):
+        agent = self.member()
+        agent.state = "removed"  # as after ``finish``, which keeps its result
+        self.assertTrue(self.discard()["stopped"])
+        self.assertFalse(os.path.exists(self.folder))
+
+    def test_an_agent_still_being_opened_is_not_stopped(self):
+        self.engine.opening.add("t1")
+        self.assertEqual(self.discard(), {"stopped": False})
+        with self.assertRaises(factory_engine.Fault):
+            self.engine.op_open({"agent": "t1"})
+        self.assertIn("t1", self.engine.opening)
+
+    def test_events_of_a_later_attempt_say_which(self):
+        sent = []
+        self.engine.send = sent.append
+        member = factory_engine.Member("t1", None)
+        self.engine._tell(member, "gone")
+        member.attempt = 2
+        self.engine._tell(member, "gone")
+        first = {"event": "gone", "agent": "t1"}
+        self.assertEqual(sent, [first, {**first, "attempt": 2}])
 
 
 class SpentTests(unittest.TestCase):

@@ -170,8 +170,9 @@ click away.
 In full local Studio with a session open, **Factory** sits next to **Chat**. It
 lists orchestrator runs, starts one from a goal, shows the plan, agents, open
 questions, notes, changed and flagged files, checks and reviews, and applies the
-changes when you say so. A run whose checks failed keeps its changes until you
-discard it. Looking at it starts no coordinator or agent. While
+changes when you say so. A failed builder or resolver keeps its run waiting:
+select it to **Retry** it, or to **Drop task**, where offered. A run whose checks
+failed keeps its changes until you discard it. Looking at it starts no coordinator or agent. While
 Factory is stopped it lists the saved runs, and **Start Factory** starts it.
 Buttons that allow, approve or apply unlock once their text has been on screen,
 and wait 0.8 seconds after they appear or change. The view is absent with

@@ -158,7 +158,7 @@ class ScreenRuleTests(unittest.TestCase):
             "CHECK_REPLACED_TEXT CHECK_RESTORED_TEXT CHECK_LOST_TEXT "
             "SERVERS_TITLE SERVERS_WARNING "
             "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE PROJECT_REMOTE_TEXT "
-            "PROJECT_LOCAL_TEXT"
+            "PROJECT_LOCAL_TEXT ATTEMPTS RETRY_WARNING DROPPED_TEXT"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("
@@ -200,6 +200,10 @@ class ScreenRuleTests(unittest.TestCase):
 
     def test_the_results_screen_shows_every_line_the_confirmation_shows(self):
         views = runs()
+        done = next(view for view in views if view.get("result"))
+        dropped = [{"id": "t2", "name": "Two"}]
+        views.append({**done, "result": {**done["result"], "dropped": dropped}})
+        self.assertIn(protocol.DROPPED_TEXT, factory_terminal_orch._result_text(views[-1]))
         screens = node(
             "console.log(JSON.stringify(input.map((run) => "
             "run.result && rules.resultText(run))))",

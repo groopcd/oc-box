@@ -189,6 +189,12 @@ def _finished(agent):
     return agent["state"] in protocol.FINISHED_AGENT_STATES
 
 
+def _offer(run, action, agent_id):
+    """Whether the coordinator offers it; an older one offers nothing."""
+    offer = {"action": action, "agent_id": agent_id}
+    return run is not None and offer in run.get("offers", ())
+
+
 def _active(run):
     """Stop and pause apply to runs not finished, ready or being applied."""
     return run["state"] not in (*protocol.FINISHED_STATES, "ready", "applying")
@@ -385,6 +391,10 @@ def result_content(run):
         head(f"Conflicts, {protocol.conflict_outcome(run)}")
         for path in result["conflicts"]:
             parts.append((f"  {_line(path)}\n", "$error"))
+    if dropped := result.get("dropped"):
+        head(protocol.DROPPED_TEXT)
+        for task in dropped:
+            parts.append((f"  {task['id']} {_line(task['name'])}\n", "$warning"))
     head("Checks")
     if result["details_lost"]:
         parts.append((f"  {protocol.DETAILS_LOST_TEXT}\n", "$warning"))
@@ -1083,10 +1093,12 @@ class _TextInput(_OrchModal):
         build,
         check,
         gone,
+        optional=False,
     ):
         super().__init__(scope, generation, run_id)
         self.title_text, self.context, self.label = title, context, label
         self.limit, self.build, self.check, self.gone = limit, build, check, gone
+        self.optional = optional
 
     def compose(self):
         with Vertical():
@@ -1105,7 +1117,7 @@ class _TextInput(_OrchModal):
     def ready(self):
         text = self.query("#orch-text")
         return bool(text) and protocol.is_text(
-            self._text(), self.limit, lines=True, empty=False
+            self._text(), self.limit, lines=True, empty=self.optional
         )
 
     def on_text_area_changed(self):
@@ -1529,6 +1541,7 @@ class OrchPanel(Vertical, can_focus=True):
         Binding("r", "reply", "Reply", show=False),
         Binding("right_square_bracket", "next_request", "Next question", show=False),
         Binding("m", "message", "Message", show=False),
+        Binding("e", "retry", "Retry", show=False),
         Binding("x", "stop_agent", "Stop agent", show=False),
         Binding("t", "transcript", "Transcript", show=False),
         Binding("p", "plan", "Plan", show=False),
@@ -1617,6 +1630,7 @@ class OrchPanel(Vertical, can_focus=True):
                 ("plan", "p", "Plan"),
                 ("transcript", "t", "Transcript"),
                 ("message", "m", "Message"),
+                ("retry", "e", "Retry"),
                 ("stop_agent", "x", "Stop agent"),
                 ("diff", "v", "Diff"),
                 ("output", "o", "Check output"),
@@ -1849,7 +1863,10 @@ class OrchPanel(Vertical, can_focus=True):
             ):
                 try:
                     run = client.orch(
-                        scope[0], "orch_run", {"run_id": target}, **options
+                        scope[0],
+                        "orch_run",
+                        {"run_id": target, "extras": True},
+                        **options,
                     )["run"]
                 except client.FactoryError as error:
                     # One unreadable run must not take the whole list away.
@@ -2223,16 +2240,21 @@ class OrchPanel(Vertical, can_focus=True):
     def _render_agent(self):
         widget = self.query_one("#orch-agent", Static)
         agent = self._agent_record()
-        if agent is None or not (agent["task"] or agent["changes"]):
+        failure = agent and agent.get("failure")
+        if agent is None or not (agent["task"] or agent["changes"] or failure):
             widget.display = False
             return
         widget.display = True
         parts = []
+        if failure:
+            attempt = f"attempt {agent['attempt']} of {protocol.ATTEMPTS}"
+            words = f"Failed ({attempt}): {failure['text']} {failure['no_retry']}"
+            parts.append((_line(words.strip()) + "\n", "$error"))
         if agent["task"]:
             parts.append((f"{_line(agent['name'])}: ", "bold"))
             parts.append((_line(agent["task"]), "$text-muted"))
         if agent["changes"]:
-            if parts:
+            if agent["task"]:
                 parts.append("\n")
             parts.append(f"Changes so far · {_count(agent['changes_total'], 'file')}")
             for change in agent["changes"]:
@@ -2332,6 +2354,10 @@ class OrchPanel(Vertical, can_focus=True):
             self.query_one(f"#orch-do-answer-{name}", _Action).label = _key_label(
                 key, brief if short else label
             )
+        drops = _offer(run, "drop", self._agent)
+        self.query_one("#orch-do-stop_agent", _Action).label = _key_label(
+            "x", "Drop task" if drops else "Stop agent"
+        )
         busy = self.mutating or self.awaiting_refresh
         for button in self.query(_Action):
             action, _, argument = button.orch_action.partition("(")
@@ -2376,7 +2402,7 @@ class OrchPanel(Vertical, can_focus=True):
             return listing and self._selected is not None
         if action == "start_factory":
             return writer and bool(self._saved) and self.snapshot is None
-        if listing and action in ("message", "stop_agent", "transcript"):
+        if listing and action in ("message", "stop_agent", "retry", "transcript"):
             return False
         run = self._run
         if run is None or self.snapshot is None:
@@ -2392,6 +2418,10 @@ class OrchPanel(Vertical, can_focus=True):
         if action == "next_request":
             return len(run["requests"]) > 1
         agent = self._agent_record()
+        if action == "retry":
+            return writer and agent is not None and _offer(run, "retry", agent["id"])
+        if action == "stop_agent" and agent and _offer(run, "drop", agent["id"]):
+            return writer
         if action in ("message", "stop_agent"):
             return (
                 writer
@@ -2435,6 +2465,7 @@ class OrchPanel(Vertical, can_focus=True):
             "reply",
             "next_request",
             "message",
+            "retry",
             "stop_agent",
             "transcript",
             "plan",
@@ -2686,11 +2717,64 @@ class OrchPanel(Vertical, can_focus=True):
             )
         )
 
+    def action_retry(self):
+        if self._writing():
+            return
+        run_id, agent_id = self._run["id"], self._agent
+        agent = self._agent_record()
+        attempt = agent["attempt"] + 1
+
+        def build(text):
+            return (
+                "orch_retry_agent",
+                {
+                    "run_id": run_id,
+                    "agent_id": agent_id,
+                    "attempt": attempt,
+                    "message": text,
+                },
+                f"Attempt {attempt} requested.",
+            )
+
+        def still(run):
+            return _offer(run, "retry", agent_id) and any(
+                item["id"] == agent_id and item["attempt"] + 1 == attempt
+                for item in run["agents"]
+            )
+
+        why = _line(agent["failure"]["text"])
+        self._push(
+            _TextInput(
+                self._scope,
+                self.snapshot["generation"],
+                run_id,
+                title=f"Retry the {_line(agent['name'])} agent?",
+                context=f"{why}\n\n{protocol.RETRY_WARNING}\n\n"
+                "A message for it is optional.",
+                label="Retry",
+                limit=protocol.MESSAGE_BYTES,
+                build=build,
+                check=still,
+                gone=error_text("not-retryable"),
+                optional=True,
+            )
+        )
+
     def action_stop_agent(self):
         if self._writing():
             return
         run_id, agent_id = self._run["id"], self._agent
         name = _line(self._agent_record()["name"])
+        if _offer(self._run, "drop", agent_id):
+            self._confirm(
+                title=f"Drop the {name} task?",
+                text="It is skipped, and the run goes on without its changes.",
+                label="Drop task",
+                action="orch_stop_agent",
+                payload={"run_id": run_id, "agent_id": agent_id},
+                check=lambda run: _offer(run, "drop", agent_id),
+            )
+            return
         self._confirm(
             title=f"Stop the {name} agent?",
             text="Its task is skipped and its changes are not used.",

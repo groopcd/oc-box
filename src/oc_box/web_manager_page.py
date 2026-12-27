@@ -209,6 +209,7 @@ _FACTORY = b"""\
         <h3 id="studio-orch-agent-name" data-orch-agent-name></h3>
         <p class="studio-orch-muted" data-orch-agent-meta></p>
         <p class="studio-orch-task" data-orch-agent-task></p>
+        <p class="studio-orch-warning" data-orch-agent-failure hidden></p>
         <div class="studio-orch-changes">
           <div class="studio-orch-head">
             <h4>Changes so far</h4>
@@ -219,6 +220,7 @@ _FACTORY = b"""\
         <div class="studio-orch-buttons">
           <button type="button" data-orch-agent-transcript>Open transcript</button>
           <button type="button" data-orch-agent-message aria-expanded="false">Message\xe2\x80\xa6</button>
+          <button type="button" data-orch-agent-retry hidden>Retry\xe2\x80\xa6</button>
           <button type="button" class="studio-orch-danger" data-orch-agent-stop>Stop</button>
         </div>
         <form data-orch-message method="post" autocomplete="off" hidden>
@@ -238,6 +240,10 @@ _FACTORY = b"""\
         <div data-orch-conflicts-box hidden>
           <h4 data-orch-conflicts-title>Conflicts</h4>
           <ul class="studio-orch-files" data-orch-conflicts></ul>
+        </div>
+        <div data-orch-dropped-box hidden>
+          <h4 data-orch-dropped-title></h4>
+          <ul class="studio-orch-files" data-orch-dropped></ul>
         </div>
         <div data-orch-flags-box hidden>
           <div class="studio-orch-head"><h4>Flagged files</h4><span class="studio-orch-pill" data-orch-flags-count></span></div>

@@ -825,7 +825,8 @@ the section lists the saved runs by ID. Press `g` to start it and open them, or
 | `y`, `Y`, `d` | Answer a question: once, for this run, or deny |
 | `r` | Deny with a reply to the agent |
 | `]` | Next question |
-| `m`, `x` | Message or stop the selected builder |
+| `m`, `x` | Message or stop the selected builder; `x` drops a failed one's task |
+| `e` | Retry the selected failed builder or resolver |
 | `t` | Read the selected agent's activity |
 | `v`, `o` | Read the diff or a check's output |
 | `Space`, `X` | Pause or resume, or stop the run |
@@ -841,6 +842,10 @@ been shown; it says which lines are still missing, and `PageDown` continues.
 Answers and the approve, apply and stop buttons wait 0.8 seconds after they
 appear or change. Applying asks you to confirm flagged files and reviewers'
 objections when there are any.
+
+A failed builder or resolver keeps its run waiting for you. `e` and `x` are
+offered where the run can take them; see
+[following and steering a run](cli.md#factory--following-and-steering-a-run).
 
 A run whose checks failed cannot be applied but keeps its results until you
 discard it (`D`). A finished result keeps its findings and check output only

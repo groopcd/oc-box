@@ -693,6 +693,7 @@ class Member:
         self.latest = ""
         self.stopping = threading.Event()
         self.watcher = None
+        self.attempt = 1  # which try at its task this is
         self.notes = 0
         self.tools, self.requests_made = (), 0
         self.proxy = self.listener = self.mcp = None
@@ -954,6 +955,7 @@ class Engine:
             factory_relay.HostNetworks()
         )  # as the coordinator reports them
         self.members = {}
+        self.opening = set()  # agent IDs whose ``open`` has not returned
         self.copies = []  # agents made for the stages
         self.results = {}
         self.writers = []
@@ -999,6 +1001,13 @@ class Engine:
 
     def emit(self, event, agent, **fields):
         self.send({"event": event, "agent": agent, **fields})
+
+    def _tell(self, member, event, **fields):
+        """``emit`` for ``member``, naming a later try so that nothing of an
+        earlier one is taken for it."""
+        if member.attempt > 1:
+            fields["attempt"] = member.attempt
+        self.emit(event, member.id, **fields)
 
     # ---- setup ---------------------------------------------------------------
     def op_init(self, args):
@@ -1178,6 +1187,18 @@ class Engine:
         return member
 
     def op_open(self, args):
+        ident = args["agent"]
+        with self.lock:
+            if ident in self.opening:
+                raise Fault("engine", "agent exists")
+            self.opening.add(ident)
+        try:
+            return self._open_agent(args)
+        finally:
+            with self.lock:
+                self.opening.discard(ident)
+
+    def _open_agent(self, args):
         """Make an agent's copy, prepare it and start its server and session.
 
         ``network`` true gives open network access, plus the ``services``
@@ -1277,6 +1298,7 @@ class Engine:
         )
         member = Member(ident, agent)
         member.tools = tools
+        member.attempt = args.get("attempt", 1)
         with self.lock:
             if ident in self.members:
                 raise Fault("engine", "agent exists")
@@ -1438,14 +1460,14 @@ class Engine:
             elif entry[2]:
                 return False
         if ask:
-            self.emit("host", member.id, host=host)
+            self._tell(member, "host", host=host)
         entry[0].wait(HOLD_SECONDS)
         with self.lock:
             expired = not entry[0].is_set() and not entry[2]
             if expired:
                 entry[2] = True
         if expired:
-            self.emit("host-expired", member.id, host=host)
+            self._tell(member, "host-expired", host=host)
         return entry[1]
 
     def _tool(self, member, value):
@@ -1486,7 +1508,7 @@ class Engine:
                 return "No more requests can be made in this run."
             member.requests_made += 1
             self.requests_made += 1
-        self.emit("request", member.id, kind=kind, names=list(names), reason=reason)
+        self._tell(member, "request", kind=kind, names=list(names), reason=reason)
         return None
 
     def _note(self, member, value):
@@ -1512,13 +1534,13 @@ class Engine:
                 return "No more notes can be sent in this run."
             member.notes += 1
             self.notes += 1
-        self.emit("note", member.id, to=to, kind=kind, text=text)
+        self._tell(member, "note", to=to, kind=kind, text=text)
         return None
 
     def _watch(self, member):
         while not member.stopping.wait(POLL_SECONDS):
             if not member.agent.alive:
-                self.emit("gone", member.id)
+                self._tell(member, "gone")
                 return
             try:
                 self._poll(member)
@@ -1546,9 +1568,9 @@ class Engine:
                 member.asking = {
                     str(item["id"]): str(item.get("sessionID")) for item in pending
                 }
-                self.emit(
+                self._tell(
+                    member,
                     "requests",
-                    member.id,
                     requests=_questions(pending, member.session),
                 )
             page = self._api(member, "GET", base + "/message?order=desc&limit=50")[
@@ -1582,9 +1604,9 @@ class Engine:
                         for part in message.get("content") or []
                         if part.get("type") == "text"
                     ]
-            self.emit(
+            self._tell(
+                member,
                 "idle",
-                member.id,
                 sent=sent,
                 outcome=str(page[0].get("outcome")),
                 reply="\n".join(reply)[-_REPLY_LIMIT:],
@@ -1657,7 +1679,7 @@ class Engine:
             latest = member.latest
         if entries or latest != member.latest:
             member.latest = latest
-            self.emit("update", member.id, latest=latest, entries=entries[-50:])
+            self._tell(member, "update", latest=latest, entries=entries[-50:])
 
     def op_changes(self, args):
         member = self._member(args["agent"])
@@ -1695,16 +1717,41 @@ class Engine:
 
     def _discard(self, member):
         member.stopping.set()
-        member.agent.cancel()
+        with contextlib.suppress(factory_agent.AgentError, OSError):
+            member.agent.cancel()
         with contextlib.suppress(Exception):
             self._quiet(member)
         with contextlib.suppress(factory_agent.AgentError, OSError):
             member.agent.cleanup(keep_result=False)
 
     def op_discard(self, args):
-        member = self._member(args["agent"])
+        """Stop an agent and delete its folder. ``stopped`` says that both are
+        confirmed; only then may that agent be opened again."""
+        ident = args["agent"]
+        folder = os.path.join(os.path.realpath(self.root), self.run_id, ident)
+        with self.lock:
+            if ident in self.opening:
+                return {"stopped": False}
+            member = self.members.get(ident)
+        if member is None:
+            return {"stopped": not os.path.lexists(folder)}
         self._discard(member)
-        return {}
+        stopped = self._gone(member, folder)
+        spend = member.agent.spend()
+        if stopped:
+            with self.lock:
+                self.members.pop(ident, None)
+                self.results.pop(ident, None)
+        return {"stopped": stopped, "spend": spend}
+
+    def _gone(self, member, folder):
+        try:
+            member.agent.stop()  # raises while a process of it survives
+            if member.agent.state == "removed":  # finished, its result kept
+                factory_agent._remove_tree(folder)
+        except (factory_agent.AgentError, OSError):
+            return False
+        return not os.path.lexists(folder)
 
     # ---- the end ---------------------------------------------------------------
     def op_end(self, args):

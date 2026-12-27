@@ -180,7 +180,10 @@ def _shell(command):
 def _script(prompt, answered=False):
     """What an agent does, told apart by the goal and task in its prompt.
     ``answered`` once a request of its has been."""
+    again = "This is attempt 2 of 3." in prompt
     if "Git conflict markers" in prompt:
+        if "SCENARIO-RETRY" in prompt and not again:
+            return [_shell("true")]  # leaves every marker
         merged = "A greeting project.\\nFrom t1 and t2.\\n"
         steps = [_shell(REFUSED), _shell(f"printf '{merged}' > README.md")]
         if "SCENARIO-CONFLICT-PLANTED" in prompt:
@@ -196,6 +199,9 @@ def _script(prompt, answered=False):
         handed = _shell("sleep 5 && printf 'from a subagent\\n' > sub.txt")
         return [_shell(REFUSED), handed]
     task = "t1" if "Your task (t1," in prompt else "t2"
+    if "SCENARIO-RETRY" in prompt and task == "t1" and not again:
+        blocked = {"to": "coordinator", "kind": "blocker", "text": "Not yet."}
+        return [("factory_note", blocked)]
     if "SCENARIO-PACKAGE" in prompt:
         if task == "t2":  # started after the approval, its copy has the package
             code = "import tabulate; print('LATER-COPY-OK')"
@@ -1224,7 +1230,24 @@ def drive_conflict(box, config, project, reviewer):
     git(project, "commit", "-qm", "merged")
 
 
-def answer_until_settled(box, run_id, seconds=240):
+def retry_once(box, run_id, agent_id, reason):
+    """Wait until ``agent_id`` is held for the user, then retry it."""
+    offer = {"action": "retry", "agent_id": agent_id}
+    answer_until_settled(box, run_id, done=lambda run: offer in run["offers"])
+    run = show(box, run_id)
+    agent = next((a for a in run["agents"] if a["id"] == agent_id), {})
+    check(
+        f"a failed {agent_id} waits for the user, its run unfinished",
+        offer in run["offers"]
+        and run["group"] == "needs_you"
+        and (agent.get("failure") or {}).get("reason") == reason,
+        run,
+    )
+    status, output = cli(box, "retry", run_id, agent_id)
+    check(f"{agent_id} is retried", status == 0, (status, output))
+
+
+def answer_until_settled(box, run_id, seconds=240, done=None):
     """Allow each question once; returns them by ID."""
     asked, deadline = {}, time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -1233,24 +1256,28 @@ def answer_until_settled(box, run_id, seconds=240):
             if request["id"] not in asked:
                 asked[request["id"]] = request
                 cli(box, "answer", run_id, request["id"], "once")
-        if settled(run):
+        if settled(run) or (done and done(run)):
             break
         time.sleep(0.3)
     return asked
 
 
-def drive_planted(box, project):
+def drive_planted(box, project, *, retried=False):
     """What one builder leaves in its work must not steer or run in the resolver,
-    whose copy holds that work."""
+    whose copy holds that work. With ``retried``, a builder and the resolver fail
+    once and are tried again."""
     (project / "AGENTS.md").write_text(f"{BASE_WORDS}\n")
     (project / "notes").mkdir()
     (project / "notes/AGENTS.md").write_text("Notes rules.\n")
     (project / "notes/guide.md").write_text("Notes.\n")
     git(project, "add", "-A")
     git(project, "commit", "-qm", "rules")
-    run_id = start_run(
-        box, "SCENARIO-CONFLICT-PLANTED: both edit the README.", "--approval", "start"
-    )
+    scenario = "SCENARIO-RETRY " * retried + "SCENARIO-CONFLICT-PLANTED"
+    first = len(Model.seen)  # what the model is asked from here on
+    run_id = start_run(box, f"{scenario}: both edit the README.", "--approval", "start")
+    if retried:
+        retry_once(box, run_id, "t1", "blocked")
+        retry_once(box, run_id, "resolver", "conflicts")
     answer_until_settled(box, run_id)
     run = show(box, run_id)
     _, diff = cli(box, "diff", run_id)
@@ -1274,7 +1301,7 @@ def drive_planted(box, project):
     )
     seen = [
         r["messages"]
-        for r in Model.seen
+        for r in Model.seen[first:]
         if "Git conflict markers" in r["prompt"] and "PLANTED:" in r["prompt"]
     ]
     check(
@@ -1780,6 +1807,7 @@ def main(argv=None):
         drive(box, config, project, reviewer)
         drive_conflict(box, config, project, reviewer)
         drive_planted(box, project)
+        drive_planted(box, project, retried=True)
         drive_subagent(box, config, project)
         drive_package(box, config, project, open_network=False)
         drive_stop(box, config, project)

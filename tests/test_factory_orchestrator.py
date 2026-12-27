@@ -60,6 +60,7 @@ class ProtocolTests(unittest.TestCase):
             "orch_answer": {**run, "request_id": "q1", "answer": "run", "message": ""},
             "orch_message": {**agent, "text": "line\nline"},
             "orch_stop_agent": agent,
+            "orch_retry_agent": {**agent, "attempt": 2, "message": ""},
             "orch_stop": run,
             "orch_pause": run,
             "orch_resume": run,
@@ -92,6 +93,11 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(protocol.valid_request("orch_clear", {"run_ids": run_ids}))
         for action in ("orch_other", "snapshot", None, ["orch_run"]):
             self.assertFalse(protocol.valid_request(action, {}))
+        self.assertTrue(protocol.valid_request("orch_run", {**run, "extras": True}))
+        self.assertFalse(protocol.valid_request("orch_run", {**run, "extras": False}))
+        for attempt in (1, protocol.ATTEMPTS + 1, True):
+            retry = {**agent, "attempt": attempt, "message": ""}
+            self.assertFalse(protocol.valid_request("orch_retry_agent", retry))
         # One model's entries may be asked for, so that none of its variants drop.
         self.assertTrue(protocol.valid_request("orch_models", {"model": "x/m"}))
         for payload in ({"model": "m"}, {"model": "x/m", "extra": 1}, {"other": 1}):

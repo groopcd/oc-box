@@ -291,6 +291,9 @@ def _result_text(run):
     if result["conflicts"]:
         lines.append(f"Conflicts, {protocol.conflict_outcome(run)}")
         lines.extend(f"  {_one(path)}" for path in result["conflicts"])
+    if dropped := result.get("dropped"):
+        lines.append(protocol.DROPPED_TEXT)
+        lines.extend(f"  {task['id']} {_one(task['name'])}" for task in dropped)
     lines.append("Checks")
     if result["details_lost"]:
         lines.append(f"  {protocol.DETAILS_LOST_TEXT}")
@@ -601,7 +604,7 @@ class _Confirm:
     def confirm(self, run_id, head, generation):
         """True once applied; a refusal code where the request no longer holds or
         the change was refused; None where the user did not go through with it."""
-        reply = self.read("orch_run", {"run_id": run_id})
+        reply = self.read("orch_run", {"run_id": run_id, "extras": True})
         if problem := apply_problem(reply, head, generation):
             return problem
         run = reply["run"]

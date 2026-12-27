@@ -20,6 +20,7 @@ _ORCH_ACTIONS = {
     "message",
     "stop-run",
     "stop-agent",
+    "retry",
     "pause-run",
     "resume-run",
     "diff",
@@ -178,8 +179,23 @@ def _orchestrator_commands(command, run_command):
     message = run_command("message", "Send a builder a message read from stdin.")
     message.add_argument("agent_id", metavar="AGENT_ID")
     run_command("stop-run", "Stop a run and discard its results.")
-    stop_agent = run_command("stop-agent", "Stop one builder and skip its task.")
+    stop_agent = run_command(
+        "stop-agent",
+        "Stop one builder, or drop a failed one, and skip its task.",
+    )
     stop_agent.add_argument("agent_id", metavar="AGENT_ID")
+    retry = run_command(
+        "retry",
+        "Try a failed builder's or the resolver's task again, in a fresh copy. "
+        "What the last attempt did outside its copy is not undone.",
+    )
+    retry.add_argument("agent_id", metavar="AGENT_ID")
+    retry.add_argument(
+        "-m",
+        "--message",
+        action="store_true",
+        help="also send a message read from stdin",
+    )
     run_command("pause-run", "Start nothing new in a run; running turns finish.")
     run_command("resume-run", "Continue a paused run.")
     run_command("diff", "Print the combined changes.")
@@ -312,6 +328,11 @@ def _print_run(protocol, run):
             f"  {agent['id']}  {agent['name']}  {agent['state']}{files}"
             f"  {agent['latest']}"
         )
+        if failure := agent.get("failure"):
+            attempt = f"attempt {agent['attempt']} of {protocol.ATTEMPTS}"
+            words = f"Failed ({attempt}): {failure['text']}"
+            print("    " + " ".join(filter(None, (words, failure["no_retry"]))))
+    _print_offers(protocol, run)
     for request in run["requests"]:
         if request["kind"] == "network":
             print(
@@ -360,6 +381,26 @@ def _print_run(protocol, run):
         print("It can be discarded once the apply is recovered.")
 
 
+def _print_offers(protocol, run):
+    """What the user can do about failed agents; the run waits for one of these."""
+    offers = run.get("offers")
+    if not offers:
+        return
+    print("The run waits for you:")
+    if any(offer["action"] == "retry" for offer in offers):
+        print("  " + protocol.RETRY_WARNING)
+    for offer in offers:
+        if offer["action"] == "retry":
+            command, note = "retry", "  (-m also sends a message from stdin)"
+        else:
+            command, note = "stop-agent", "  (drops its task)"
+        agent = offer["agent_id"]
+        print(f"  oc-box factory {command} {run['id']} {agent}{note}")
+    print(
+        f"  oc-box factory stop-run {run['id']}  (finished tasks' work is lost too)"
+    )
+
+
 def _print_result(protocol, run, result):
     if __package__:
         from .factory_terminal_orch import replaced_lines  # worded as the screens do
@@ -382,6 +423,9 @@ def _print_result(protocol, run, result):
         print(f"  Flagged: \u2026 {more} more not shown")
     for path in result["conflicts"]:
         print(f"  Conflict {protocol.conflict_outcome(run)}: {path}")
+    if dropped := result.get("dropped"):
+        named = ", ".join(f"{task['id']} {task['name']}" for task in dropped)
+        print(f"  {protocol.DROPPED_TEXT}: {named}")
     for check in result["checks"]:
         base = (
             "" if check["baseline"] == "not-run" else f", on base {check['baseline']}"
@@ -476,6 +520,9 @@ def _orchestrate(box, client, path, data, args):
         text = _read_text(box, protocol.MESSAGE_BYTES, "message")
     elif action == "answer":
         text = _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
+    elif action == "retry":
+        limit = protocol.MESSAGE_BYTES
+        text = _read_text(box, limit, "message") if args.message else ""
 
     if action == "services":
         if __package__:
@@ -580,6 +627,7 @@ def _orchestrate(box, client, path, data, args):
             print(f"{item['model']}  {item['label']}{note}")
     elif action == "show":
         deadline = time.monotonic() + _LOAD_WAIT
+        run = {**run, "extras": True}
         shown = ask("orch_run", run)
         while (  # a ready run without its result is still being read
             view["owner"]
@@ -614,6 +662,22 @@ def _orchestrate(box, client, path, data, args):
     elif action == "stop-agent":
         write("orch_stop_agent", {**run, "agent_id": args.agent_id}, view)
         print("Agent stopped; its task is skipped.")
+    elif action == "retry":
+        shown = ask("orch_run", {**run, "extras": True})["run"]
+        agent = next((a for a in shown["agents"] if a["id"] == args.agent_id), None)
+        offer = {"action": "retry", "agent_id": args.agent_id}
+        if offer not in shown.get("offers", ()):
+            why = ((agent or {}).get("failure") or {}).get("no_retry")
+            raise box.BoxError(why or client.ERRORS["not-retryable"])
+        attempt = agent["attempt"] + 1
+        payload = {
+            **run,
+            "agent_id": args.agent_id,
+            "attempt": attempt,
+            "message": text,
+        }
+        write("orch_retry_agent", payload, view)
+        print(f"Attempt {attempt} of {protocol.ATTEMPTS} started; 'show' follows it.")
     elif action in ("stop-run", "pause-run", "resume-run", "discard"):
         # Also asked here: a coordinator of an older release would discard it.
         if action == "discard" and any(

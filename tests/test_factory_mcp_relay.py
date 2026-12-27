@@ -759,6 +759,9 @@ class Agent:
     def cleanup(self, keep_result):
         pass
 
+    def spend(self):
+        return {}
+
 
 class EngineTests(RelayFixture):
     def engine(self):

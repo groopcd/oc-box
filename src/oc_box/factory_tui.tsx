@@ -8,8 +8,8 @@ import {
   APPROVAL_OPTIONS, approvable, asked, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText,
   confirmationGone, confirmOptions, counted, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
-  errorText, gate, GOAL_BYTES, headerText, keepsWork, MESSAGE_BYTES, modelList, normalize, notesText,
-  outputPages,
+  errorText, failureText, gate, GOAL_BYTES, headerText, keepsWork, MESSAGE_BYTES, modelList, normalize, notesText,
+  offeredFor, outputPages, RETRY_WARNING, retryAgent, stoppableAgents,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
   unavailableText, variantsOf, visible, wrapRows, write,
@@ -352,7 +352,7 @@ function Goal(props) {
 
 function Run(props) {
   const { app, color, runID } = props
-  const [reply, error] = live(app, "orch_run", { run_id: runID })
+  const [reply, error] = live(app, "orch_run", { run_id: runID, extras: true })
   const run = () => reply()?.run
   const body = measured()
   const [top, setTop] = createSignal(0)
@@ -377,6 +377,7 @@ function Run(props) {
     y: (now) => void apply(app, now),
     z: (now) => void pause(app, now),
     g: (now) => void message(app, now),
+    e: (now) => void retry(app, now),
     s: (now) => void stop(app, now),
     x: (now) => void discard(app, now),
     "shift+x": (now) => void remove(app, now),
@@ -407,6 +408,7 @@ function Run(props) {
     hidden() > 0 && `${counted(hidden(), "more row")} (↓)`,
     stoppable(run()) && (run().paused ? "z resume" : "z pause"),
     builders(run()).length && "g message",
+    offeredFor(run(), "retry").length && "e retry",
     stoppable(run()) && "s stop",
     appliable(run()) && "y apply",
     discardable(run()) && "x discard",
@@ -456,7 +458,7 @@ async function perform(app, send, done, then) {
 
 // A change chosen in a dialog: the run is read again, as it may have moved on.
 async function change(app, runID, offered, send, done, moved, then) {
-  const reply = await app.ask("orch_run", { run_id: runID })
+  const reply = await app.ask("orch_run", { run_id: runID, extras: true })
   if (!reply.ok) return app.say(`${errorText(reply.error)} Nothing was changed.`, "error")
   if (!offered(reply.data.run)) return app.say(moved, "warn")
   await perform(app, send, done, then)
@@ -530,9 +532,29 @@ async function stop(app, { run, generation }) {
       "Stop requested.", "The run can no longer be stopped.")
   }
   const id = choice.slice("agent:".length)
-  await change(app, run.id, (latest) => builders(latest).some((agent) => agent.id === id),
+  await change(app, run.id, (latest) => stoppableAgents(latest).some((agent) => agent.id === id),
     () => write(app.ask, "orch_stop_agent", { run_id: run.id, agent_id: id }, generation),
     "Agent stopped; its task is skipped.", "That agent has already finished.")
+}
+
+async function retry(app, { run, generation }) {
+  const agents = offeredFor(run, "retry")
+  if (!agents.length || app.busy()) return
+  const id = agents.length === 1 ? agents[0].id : await choose(app, "Retry which agent?",
+    agents.map((agent) => ({ title: visible(agent.name), value: agent.id, description: failureText(agent) })))
+  const agent = agents.find((item) => item.id === id)
+  if (!agent) return
+  const label = `the ${visible(agent.name)} agent`
+  const sure = await choose(app, `Retry ${label}?`, confirmOptions("Not now", "Retry", RETRY_WARNING))
+  if (sure !== "act") return
+  const typed = await prompt(app, `A message for ${label}`, "Optional · enter starts the retry · esc cancels")
+  if (typeof typed !== "string") return
+  const text = normalize(typed).trim()
+  if (text && textProblem(text, MESSAGE_BYTES)) return app.say("The message is too long. Nothing was sent.", "warn")
+  await change(app, run.id,
+    (latest) => offeredFor(latest, "retry").some((item) => item.id === id && item.attempt === agent.attempt),
+    () => retryAgent(app.ask, run, agent, text, generation),
+    `Attempt ${agent.attempt + 1} requested.`, "That task cannot be retried now. Nothing was sent.")
 }
 
 async function discard(app, { run, generation }) {
@@ -829,7 +851,7 @@ function Reader(props) {
   onCleanup(() => clearInterval(timer))
   if (doc.runID) {
     poll(async () => {
-      const reply = await app.ask("orch_run", { run_id: doc.runID })
+      const reply = await app.ask("orch_run", { run_id: doc.runID, extras: true })
       if (reply.ok) setLatest(reply.data)
     })
   }
@@ -844,7 +866,7 @@ function Reader(props) {
     try {
       if (doc.kind) {
         // Polled once a second: asked again, so an older text answers nothing.
-        const reply = await app.ask("orch_run", { run_id: doc.runID })
+        const reply = await app.ask("orch_run", { run_id: doc.runID, extras: true })
         if (!reply.ok) return app.say(`${errorText(reply.error)} Nothing was sent.`, "error")
         setLatest(reply.data)
         if (doc.changed(reply.data)) return

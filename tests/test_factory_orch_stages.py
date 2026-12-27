@@ -157,7 +157,9 @@ class Context:
         assert len(line) < 1 << 20, op
         return json.loads(line)["data"]
 
-    def run_agent(self, agent_id, role, prompt, *, source, access, again=None):
+    def run_agent(
+        self, agent_id, role, prompt, *, source, access, again=None, accept=None
+    ):
         agent = self.box.new_agent(agent_id + str(len(self.box.agents)))
         agent.create(self.base)
         engine_stages.load_bundle(self.box, agent, source)
@@ -168,6 +170,10 @@ class Context:
             reply = behave(agent, follow_up)
         if access == "build":
             self.box.results[agent_id] = agent.collect(commit_leftovers=True)
+        if accept is not None and (refused := accept()):
+            error = RuntimeError(refused)  # as when the run cannot wait for a retry
+            error.reason = refused
+            raise error
         return reply
 
     def publish(self, result, diff):
@@ -597,6 +603,20 @@ class VerifyTests(SeamFixture):
             self.assertTrue(reports["t1"].startswith(shown), reports["t1"][:80])
             self.assertTrue(reports["t1"].endswith("\u00e9\u2026"))
             self.assertLessEqual(len(reports["t1"].encode()), 4000)
+
+    def test_reviewers_are_told_which_tasks_were_dropped(self):
+        for tasks, dropped in ((("t1",), None), (("t1", "t2"), ["t2"])):
+            with self.subTest(tasks=tasks):
+                self.setUp()
+                ctx = self.context(FIRST)
+                ctx.tasks = [{"id": task, "goal": "Part."} for task in tasks]
+                self.assertEqual(self.run_stages(ctx).state, "ready")
+                for reviewer in ("r1", "r2"):
+                    lines = ctx.prompts[reviewer].split("\n")
+                    material = next(x for x in lines if x.startswith('{"goal"'))
+                    self.assertEqual(
+                        json.loads(material).get("dropped_tasks"), dropped
+                    )
 
     def test_a_reviewer_that_replaces_the_change_set_is_asked_once_more(self):
         # As seen with a real model: it looked the value up in its folder, which

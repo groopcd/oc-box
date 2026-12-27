@@ -123,6 +123,7 @@ export const REFUSED_TEXT = {
   "request-unreadable": "Not all of this request can be shown, so nothing was allowed. It can only be denied.",
   "request-later": "That question is not shown yet. Answer the ones shown first.",
   "agent-finished": "That agent has already finished.",
+  "not-retryable": "That task cannot be retried now. Read the run again.",
   "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
   "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
   "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
@@ -494,6 +495,10 @@ export const DECISIONS = {
   invalid: "unreadable review",
 }
 export const DETAILS_LOST_TEXT = "Review and check details were not kept after a restart; read the diff."
+export const ATTEMPTS = 3 // of a builder's or the resolver's task
+export const RETRY_WARNING = "It starts over in a fresh copy. What the last attempt did outside its copy, " +
+  "such as posts through tools or installed packages, is not undone."
+export const DROPPED_TEXT = "Dropped tasks, not in these changes"
 export const NETWORK_WARNING = "The agent can send data to this site."
 // What an agent asks for and what approving it does, by the request's action.
 export const REQUEST_WORDS = {
@@ -553,6 +558,13 @@ const PERMISSIONS = { ask: "ask before commands", auto: "auto" }
 const word = (table, key) => table[key] ?? name(key)
 const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1)
 export const counted = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`
+// The agents the coordinator offers ``action`` for; an older one offers nothing.
+export function offeredFor(run, action) {
+  const offered = (run.offers ?? []).filter((offer) => offer.action === action)
+  return run.agents.filter((agent) => offered.some((offer) => offer.agent_id === agent.id))
+}
+export const failureText = (agent) => (`Failed (attempt ${agent.attempt} of ${ATTEMPTS}): ` +
+  `${one(agent.failure.text)} ${one(agent.failure.no_retry)}`).trim()
 // A title is not saved: a run that has none but its ID was read back after a
 // restart, which keeps no transcripts.
 export const restored = (run) => run.title === run.id
@@ -675,6 +687,7 @@ export function runLines(run) {
     for (const agent of run.agents) {
       add(`${name(agent.name).padEnd(column)}  ${agentWord(agent).padEnd(10)} ${one(agent.latest)}`,
         agent.group === "needs_you" ? "warn" : agent.state === "failed" ? "error" : "base")
+      if (agent.failure) add(`  ${failureText(agent)}`, "warn")
     }
   }
   const result = run.result
@@ -775,6 +788,9 @@ export function resultText(run) {
   if (result.conflicts.length) {
     lines.push("", `Conflicts, ${conflictOutcome(run)}`, ...result.conflicts.map((path) => `  ${name(path)}`))
   }
+  if (result.dropped?.length) {
+    lines.push("", DROPPED_TEXT, ...result.dropped.map((task) => `  ${name(task.id)} ${name(task.name)}`))
+  }
   lines.push("", "Checks")
   if (result.details_lost) lines.push(`  ${DETAILS_LOST_TEXT}`)
   if (!result.checks.length) lines.push("  Not tested: there are no checks.")
@@ -864,6 +880,10 @@ export const builders = (run) => (ACTIVE_STATES.includes(run.state)
   ? run.agents.filter((agent) => agent.role === "builder" &&
     !["done", "failed", "stopped", "finishing"].includes(agent.state))
   : [])
+// Those that can be stopped, and the failed ones whose task can be dropped.
+export const stoppableAgents = (run) => [...builders(run), ...offeredFor(run, "drop")]
+export const retryAgent = (ask, run, agent, message, generation) => write(ask, "orch_retry_agent",
+  { run_id: run.id, agent_id: agent.id, attempt: agent.attempt + 1, message }, generation)
 export const approvable = (run) => run.state === "awaiting_plan" && Boolean(run.plan)
 export const appliable = (run) =>
   run.state === "ready" && Boolean(run.result?.apply.allowed) && !run.recoverable
@@ -886,6 +906,10 @@ export const stopOptions = (run) => [
   { title: "The whole run", value: "run", description: "Ends its agents and removes its results" },
   ...builders(run).map((agent) => ({
     title: `Only the ${name(agent.name)} agent`, value: `agent:${agent.id}`, description: "Its task is skipped",
+  })),
+  ...offeredFor(run, "drop").map((agent) => ({
+    title: `Drop the ${name(agent.name)} task`, value: `agent:${agent.id}`,
+    description: "It failed; the run goes on without it",
   })),
 ]
 

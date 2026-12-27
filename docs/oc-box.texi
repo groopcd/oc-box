@@ -956,15 +956,28 @@ An agent's turn ends when it and its subagents are idle. A command it left runni
 
 @code{stop-agent RUN_ID AGENT_ID} stops one builder and skips its task. @code{pause-run} starts nothing new while running turns finish, and @code{resume-run} continues. @code{stop-run} ends every agent and removes the results.
 
+A builder that fails, reaches a limit, or reports a blocker without changing anything does not end the run. Its attempt is stopped, the other builders go on, and before anything is combined the run waits for you, without a time limit and with the workspace kept running. @code{show} says why and what you can do:
+
+@itemize @bullet
+@item
+@code{retry RUN_ID AGENT_ID} starts the task again with a new session in a fresh copy of the code the run began with. The new attempt gets the same task, the notes sent to it and why the last one failed; add @code{-m} to also send a message read from stdin. A task gets at most three attempts, each with its own agent limits and all from the run's shared limits.
+@item
+@code{stop-agent RUN_ID AGENT_ID} drops the task. The result, the reviewers and the apply screen name the tasks that are missing. With every task dropped, the run ends without changes.
+@item
+@code{stop-run} ends the run, which also loses the finished tasks' work.
+@end itemize
+
+A retry is offered only once the last attempt is confirmed stopped and its copy removed, and while the run's own limit is not used up; @code{show} says when it is not. Nothing is ever retried by itself. What an attempt did outside its copy, such as posts through MCP tools, installed system packages or calls to services, is not undone. The resolver waits in the same way when it fails or leaves a conflict, and can be retried but not dropped. A failing planner, a lost workspace container or engine, and @code{oc-box stop} still end the run, and so does a restart of Factory while it waits.
+
 @code{delete-run RUN_ID --confirm} removes an applied, discarded, failed or stopped run from the list, and @code{clear-finished --confirm} removes all of those at once. A run whose checks failed loses the work it keeps. Without @code{--confirm} they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. @code{clear-finished} also removes the program folders that earlier releases left in the workspace home (and under @code{/root}, where @code{v2.1.338.dev0} kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
 
-A builder that fails, reaches a limit, or reports a blocker without changing anything fails the whole run. A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. Asking again never takes an objection back: if the first reply asked for changes or listed findings, the review requests changes, and a second reply can approve only if the first one already plainly did. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated otherwise. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder or the resolver, and 15 for each installation or check command.
+A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. Asking again never takes an objection back: if the first reply asked for changes or listed findings, the review requests changes, and a second reply can approve only if the first one already plainly did. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated otherwise. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder or the resolver, and 15 for each installation or check command.
 
 @section factory — the @code{/factory} screens
 
 @code{/factory}, or **Open Factory** in the command palette, shows Factory as screens of the running OpenCode terminal. @code{esc} goes back.
 
-| Screen | Keys | | --- | --- | | Runs, grouped by what they need | arrows and @code{enter} open a run; @code{n} new goal; @code{o} models; @code{c} clear finished runs; @code{s} start Factory when it is not running | | New goal, several lines of text | @code{ctrl+s}, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions | | One run | read @code{p} plan, @code{r} results, @code{d} changes, @code{w} waiting questions, @code{t} transcripts, @code{o} check output, @code{n} notes; @code{z} pause or resume; @code{g} message an agent; @code{s} stop an agent or the run; @code{y} apply; @code{x} discard; @code{X} remove | | A question | @code{o} allow once (approve a package or service), @code{R} allow for this run, @code{d} deny, with an optional reply |
+| Screen | Keys | | --- | --- | | Runs, grouped by what they need | arrows and @code{enter} open a run; @code{n} new goal; @code{o} models; @code{c} clear finished runs; @code{s} start Factory when it is not running | | New goal, several lines of text | @code{ctrl+s}, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions | | One run | read @code{p} plan, @code{r} results, @code{d} changes, @code{w} waiting questions, @code{t} transcripts, @code{o} check output, @code{n} notes; @code{z} pause or resume; @code{g} message an agent; @code{e} retry a failed agent; @code{s} stop an agent or the run, or drop a failed task; @code{y} apply; @code{x} discard; @code{X} remove | | A question | @code{o} allow once (approve a package or service), @code{R} allow for this run, @code{d} deny, with an optional reply |
 
 A plan or a question is approved or allowed only after all of it has been on screen, a second after the last row. Jumping to the end does not count, nor do rows under a dialog or a toast. Stop, discard and remove use a list that starts on keeping what there is. A finished run that keeps no results is only removed.
 
@@ -972,7 +985,7 @@ A plan or a question is approved or allowed only after all of it has been on scr
 
 An apply that did not finish is recovered on your computer. The run's screen shows the command, @code{oc-box factory recover RUN_ID}, to run in the project folder.
 
-**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission questions and package and service requests, those for system packages included**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot confirm an apply, or start a run with @code{--supervisor-installs}.
+**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission questions and package and service requests, those for system packages included**, message, stop, retry, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot confirm an apply, or start a run with @code{--supervisor-installs}.
 
 To turn this off, save @code{oc-box preferences --factory off} for the workspace, or start once with @code{--no-factory}; there is then no @code{/factory}. To turn off only the channel, set @code{OC_BOX_FACTORY_CHANNEL} to any value but @code{1}, such as @code{0}, before @code{oc-box start}; @code{/factory} then says that its screens are off, and you use the dashboard or the host commands.
 
@@ -980,7 +993,7 @@ To turn this off, save @code{oc-box preferences --factory off} for the workspace
 
 @section factory — checks, reviews and apply
 
-When the builders finish, their commits are merged in task order; work they left uncommitted is committed for them. Text conflicts go to a resolver agent. Binary conflicts and unresolved conflicts fail the run. The results list the files that collided and say whether they were resolved.
+When the builders finish, their commits are merged in task order; work they left uncommitted is committed for them. Text conflicts go to a resolver agent. Binary conflicts fail the run. A resolver that fails or leaves a conflict waits for you to retry it or stop the run. The results list the files that collided and say whether they were resolved.
 
 The resolver's copy holds the builders' work, so its OpenCode takes no configuration from it: no project @code{opencode.json}, plugins, skills or agents. It keeps your own setup without local MCP servers, formatters, language servers and relative skill folders, gets your committed @code{AGENTS.md}, and sees nested @code{AGENTS.md} files the builders changed as they were before the run. When a nested @code{AGENTS.md} collided, it settles it in @code{AGENTS.md.factory-collided} beside it, so that neither side's text instructs it, and the result goes back to @code{AGENTS.md}.
 
@@ -1025,9 +1038,9 @@ A background coordinator on the host drives the runs, not the window you started
 @item
 Closing the terminal window, or losing an SSH connection, does not stop working runs. The container keeps running, and you can follow and answer from another terminal. That launch's normal exit steps, such as history synchronization, do not happen.
 @item
-Quitting OpenCode normally waits while a run is working or waiting for your plan approval or answer, and says that Factory is working. Answer from another terminal, Studio or the dashboard, or use @code{oc-box stop}. Runs whose changes wait to be applied, and runs that keep work after failed checks, do not keep the workspace open: it quits and stops the container.
+Quitting OpenCode normally waits while a run is working or waiting for your plan approval, answer or decision on a failed task, and says that Factory is working. Answer from another terminal, Studio or the dashboard, or use @code{oc-box stop}. Runs whose changes wait to be applied, and runs that keep work after failed checks, do not keep the workspace open: it quits and stops the container.
 @item
-@code{oc-box stop}, and anything else that stops or replaces the container, such as @code{reset} or restarting the computer, fails every run that is working or waiting for your plan approval or answer. Changes already waiting to be applied, and those of runs whose checks failed, are kept. An apply in progress finishes first.
+@code{oc-box stop}, and anything else that stops or replaces the container, such as @code{reset} or restarting the computer, fails every run that is working or waiting for your plan approval, answer or decision on a failed task. Changes already waiting to be applied, and those of runs whose checks failed, are kept. An apply in progress finishes first.
 @item
 Starting a run, applying and recovering need the workspace open.
 @end itemize
@@ -1080,7 +1093,7 @@ Other OAuth sign-ins cannot be used. Keys stay in the workspace container and ar
 
 A subagent spends its agent's limits and uses the run's model, the only one an agent is given.
 
-Each agent may make at most 100 model requests or use about 3 million tokens, and each run 300 requests or 8 million tokens. Every request reserves at least the model's largest reply before it is sent, so a limit can be reached before that much is used. A spent limit fails the run, or counts as a missing review when a reviewer spends it. A run that fails this way says whose limit it was, an agent's or the run's, and whether requests or tokens ran out; after the coordinator restarts it says only that a limit was reached. Builders, the resolver and reviewers are told these numbers. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be unfinished at once, and your provider bills or counts every request. Watch your provider's usage page.
+Each agent may make at most 100 model requests or use about 3 million tokens, and each run 300 requests or 8 million tokens. Every request reserves at least the model's largest reply before it is sent, so a limit can be reached before that much is used. A limit a planner spends fails the run; a builder or the resolver that spends one waits for you, and a reviewer that does counts as a missing review. The run or agent says whose limit it was, an agent's or the run's, and whether requests or tokens ran out; after the coordinator restarts a failed run says only that a limit was reached. Builders, the resolver and reviewers are told these numbers. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be unfinished at once, and your provider bills or counts every request. Watch your provider's usage page.
 
 @section factory — sandbox limits and what is not protected
 

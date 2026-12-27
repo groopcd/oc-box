@@ -526,9 +526,39 @@ class FakeOrchestrator:
         self._touch(run)
         return run
 
+    def hold(self, run_id, agent_id="t1", *, no_retry=""):
+        """A builder, or the resolver, failed and waits for the user."""
+        with self._lock:
+            run = self._find(run_id)
+            text = protocol.REASON_TEXT["agent"]
+            self._agent_of(run, agent_id).update(
+                state="failed",
+                latest=text,
+                attempt=1,
+                failure={"reason": "agent", "text": text, "no_retry": no_retry},
+            )
+            self._touch(run)
+
+    def _held(self, view):
+        return [
+            agent
+            for agent in view["agents"]
+            if agent.get("failure") and agent["state"] == "failed"
+        ]
+
+    def _offers(self, view):
+        offers = []
+        for agent in self._held(view):
+            if not agent["failure"]["no_retry"]:
+                offers.append({"action": "retry", "agent_id": agent["id"]})
+            if agent["id"] in protocol.TASK_IDS:
+                offers.append({"action": "drop", "agent_id": agent["id"]})
+        return offers
+
     def _touch(self, run):
         view = run.view
         waiting = {request["agent_id"] for request in view["requests"]}
+        waiting |= {agent["id"] for agent in self._held(view)}
         for agent in view["agents"]:
             agent["group"] = protocol.agent_group(
                 agent["state"], agent["id"] in waiting
@@ -555,6 +585,8 @@ class FakeOrchestrator:
         if view["requests"]:
             count = len(view["requests"])
             return f"{count} question{'s' * (count > 1)} waiting"
+        if held := self._held(view):
+            return f"{held[0]['id']} failed: retry or drop"
         if view["paused"]:
             return "Paused"
         if state == "building":
@@ -696,12 +728,37 @@ class FakeOrchestrator:
             "runs": [{key: view[key] for key in _ROW} for view in views],
         }
 
-    def _orch_run(self, run_id):
+    def _orch_run(self, run_id, extras=False):
+        view = copy.deepcopy(self._find(run_id).view)
+        for agent in view["agents"]:
+            if extras:
+                agent.setdefault("attempt", 1)
+                agent.setdefault("failure", None)
+            else:
+                agent.pop("attempt", None)
+                agent.pop("failure", None)
+        if extras:
+            view["offers"] = self._offers(view)
+            if view["result"] is not None:
+                view["result"]["dropped"] = [
+                    {"id": agent["id"], "name": agent["name"]}
+                    for agent in view["agents"]
+                    if agent["id"] in protocol.TASK_IDS and agent["state"] == "stopped"
+                ]
         return {
             "workspace_id": self.workspace_id,
             "generation": self.generation,
-            "run": protocol.fit_run(self._find(run_id).view),
+            "run": protocol.fit_run(view),
         }
+
+    def _orch_retry_agent(self, run_id, agent_id, attempt, message):
+        run = self._find(run_id)
+        offer = {"action": "retry", "agent_id": agent_id}
+        agent = self._agent_of(run, agent_id)
+        if offer not in self._offers(run.view) or attempt != agent["attempt"] + 1:
+            raise FactoryError("not-retryable")
+        agent.update(state="working", latest="", attempt=attempt, failure=None)
+        return self._done(run)
 
     def _orch_models(self, model=None):
         models = self.models if self.models_state == "ready" else []
@@ -835,7 +892,9 @@ class FakeOrchestrator:
     def _orch_stop_agent(self, run_id, agent_id):
         run = self._find(run_id)
         agent = self._agent_of(run, agent_id)
-        if agent["state"] in protocol.FINISHED_AGENT_STATES:
+        if agent in self._held(run.view) and agent_id in protocol.TASK_IDS:
+            agent["failure"] = None
+        elif agent["state"] in protocol.FINISHED_AGENT_STATES:
             raise FactoryError("agent-finished")
         if agent["role"] != "builder":
             raise FactoryError("not-stoppable")

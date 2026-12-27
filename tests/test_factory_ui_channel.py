@@ -63,6 +63,12 @@ PAYLOADS = {
     },
     "orch_message": {"run_id": RUN, "agent_id": "t1", "text": "Use the helper."},
     "orch_stop_agent": {"run_id": RUN, "agent_id": "t1"},
+    "orch_retry_agent": {
+        "run_id": RUN,
+        "agent_id": "t1",
+        "attempt": 2,
+        "message": "",
+    },
     "orch_stop": {"run_id": RUN},
     "orch_pause": {"run_id": RUN},
     "orch_resume": {"run_id": RUN},

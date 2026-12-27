@@ -174,6 +174,34 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             )
             self.assertIn("skipped", text(app, "#orch-head"))
 
+    async def test_a_failed_builder_is_retried_or_dropped_as_offered(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            run_id = fake.run_ids[0]
+            app.query_one("#orch-agents", DataTable).move_cursor(row=1)
+            await self.settle(app, pilot)
+            retry = app.query_one("#orch-do-retry")
+            self.assertFalse(retry.display)
+            fake.hold(run_id, "t1")
+            await self.refresh(app, pilot, panel)
+            self.assertTrue(retry.display)
+            self.assertIn(protocol.REASON_TEXT["agent"], text(app, "#orch-agent"))
+            await self.press(app, pilot, "e")
+            self.assertIsInstance(app.screen, tui_orch._TextInput)
+            await self.click(app, pilot, "#orch-send")  # the message is optional
+            sent = {"run_id": run_id, "agent_id": "t1", "attempt": 2, "message": ""}
+            self.assertEqual(self.writes(fake), [("orch_retry_agent", sent)])
+            self.assertFalse(retry.display)
+
+            fake.hold(run_id, "t1", no_retry=protocol.NO_RETRY_TEXT["budget"])
+            await self.refresh(app, pilot, panel)
+            self.assertFalse(retry.display)
+            self.assertIn(protocol.NO_RETRY_TEXT["budget"], text(app, "#orch-agent"))
+            await self.press(app, pilot, "x")
+            self.assertIsInstance(app.screen, tui_orch._Confirm)
+            await self.click(app, pilot, "#orch-confirm")
+            stopped = ("orch_stop_agent", {"run_id": run_id, "agent_id": "t1"})
+            self.assertEqual(self.writes(fake)[1:], [stopped])
+
     async def test_pause_resume_and_stop_run(self):
         async with self.dashboard() as (app, pilot, fake, panel):
             await self.press(app, pilot, "space")

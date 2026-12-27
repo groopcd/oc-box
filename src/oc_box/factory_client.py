@@ -48,6 +48,7 @@ ERRORS = {
     "request-unreadable": "Not all of this request can be shown, so nothing was allowed. It can only be denied.",
     "request-later": "That question is not shown yet. Answer the ones shown first.",
     "agent-finished": "That agent has already finished.",
+    "not-retryable": "That task cannot be retried now. Read the run again.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
     "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
     "orch-outdated": "The running Factory coordinator is from an older release. Run 'oc-box stop' (it interrupts working runs; runs waiting to be applied carry over), open the workspace again and retry. With no run unfinished, 'oc-box factory shutdown' is enough.",
@@ -219,6 +220,22 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
             factory_orch_protocol.REQUEST_LIMIT,
         )
     except FactoryError as error:
+        # One from before ``extras`` calls the request invalid; reading again
+        # changes nothing.
+        if (
+            error.code == "invalid"
+            and action == "orch_run"
+            and isinstance(payload, dict)
+            and "extras" in payload
+        ):
+            plain = {key: value for key, value in payload.items() if key != "extras"}
+            return orch(
+                workspace_id,
+                action,
+                plain,
+                state_root=state_root,
+                generation=generation,
+            )
         # An older coordinator calls every action it does not know invalid.
         if error.code == "invalid" and _lacks_orchestrator(workspace_id, state_root):
             raise FactoryError("orch-unsupported") from None
