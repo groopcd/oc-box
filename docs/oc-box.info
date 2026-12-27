@@ -6040,8 +6040,11 @@ and ‘oc-box’ names the ignored settings on a terminal.  Such entries are
 also left out of ‘XDG_CONFIG_DIRS’, ‘XDG_DATA_DIRS’ and
 ‘LD_LIBRARY_PATH’.  A relative or empty ‘HOME’ is replaced by your
 account's home folder.  ‘oc-box’ refuses to run with a relative or
-in-project ‘OC_BOX_STATE_HOME’, or when the Podman configuration under
-‘~/.config/containers’ is inside a project.
+in-project ‘OC_BOX_STATE_HOME’, with a ‘HOME’ inside a workspace, or
+when the Podman configuration under ‘~/.config/containers’ (including
+‘certs.d’ and ‘oci/hooks.d’) is inside a project; the message names the
+file and the project.  ‘--help’, ‘--version’, ‘list’, ‘completion’ and
+‘upgrade’ start no Podman and keep working.
 
 If workspaces seem to be missing, an earlier release may have kept their
 records in a folder that is no longer used:
@@ -7062,13 +7065,13 @@ Node: Sessions and recovery315250
 Node: Devices and host permissions321936
 Node: Resource reports324293
 Node: Configuration and environment326633
-Node: Files345383
-Node: Exit status356293
-Node: Examples357701
-Node: Troubleshooting359869
-Node: Installation and manuals372620
-Node: Authors and license383204
-Node: See also383811
+Node: Files345626
+Node: Exit status356536
+Node: Examples357944
+Node: Troubleshooting360112
+Node: Installation and manuals372863
+Node: Authors and license383447
+Node: See also384054
 
 End Tag Table
 
