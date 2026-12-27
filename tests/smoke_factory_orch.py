@@ -1213,6 +1213,7 @@ def drive_planted(box, project):
         "the resolver has the instructions of the user's own commit",
         any(BASE_WORDS in r["system"] for r in Model.seen if r["messages"] in seen),
     )
+    cli(box, "discard", run_id)
     git(project, "rm", "-q", "AGENTS.md")
     git(project, "commit", "-qm", "no rules")
 
