@@ -433,14 +433,19 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     and plugins do not go through it.
   - The server's `PATH` holds system and toolchain folders only: it runs `git`
     and `rg` with its environment, so nothing the box can write may stand in for
-    them. The virtual environment, `VIRTUAL_ENV` and the uv cache reach only the
-    shell tool's commands, through that file, told by `OPENCODE_SESSION_ID`.
+    them. The virtual environment, `VIRTUAL_ENV`, `UV_PROJECT_ENVIRONMENT` and
+    the uv cache reach only the shell tool's commands, through that file, told by
+    `OPENCODE_SESSION_ID`. The server has `UV_NO_PROJECT=1`: `uv run` in a listed
+    server would otherwise install the project anew there, running packages'
+    build code at server start.
   - Installing runs packages' code with the whole box writable. After `prepare`
     the checkout is made anew from the pinned commit and the box emptied, keeping
-    only the virtual environment, `node_modules` (and the checkout's own only
-    with a committed lockfile) and the uv cache, so a server starts from committed
-    content. Never start one in a copy left as installed (`serve=False`, for
-    checks).
+    only the virtual environment and the uv cache, so a server starts from
+    committed content. npm, run with `ignore_scripts`, installs after that with
+    system tools, so nothing other installations left shapes `node_modules`,
+    which the server and listed servers do load. Never start a server in a copy
+    left as installed (`serve=False`, for checks). What the server starts must
+    not load anything from the kept environment or cache; a command does.
   - Agents never ask for session titles (a title is set at creation and the title
     agent disabled): a dropped title request is charged its whole reservation.
   - Never discard the cause of a failed launch or server: `factory_sandbox.note`
@@ -473,6 +478,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     OpenCode still adds a nested `AGENTS.md` near files it reads: a reviewer's
     checkout stays at the base, and in the resolver's those the builders changed
     are as at base in the working tree (skip-worktree keeps theirs in the index).
+    A collided one is settled in `AGENTS.md.factory-collided` and moved back
+    before the resolution is checked.
   - The resolver keeps the user's setup and its dependencies (`keep_setup`), with
     no local MCP server, formatter, language server or relative skill folder, as
     each would start in or read from that copy, and with the committed
@@ -600,6 +607,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     switches, no agent `request`, and no instruction, skill or plugin address
     with a user name or query. Of plugin options only booleans, numbers and the
     listed URL and name strings are taken; a key can have any name.
+  - Every file copied into the box (`AGENTS.md`, instructions, server scripts) is
+    read with its links followed, and never when that lands on a credential file,
+    a `PRIVATE_HOME` folder or OpenCode's data (`followed`).
   - A setting never widens what an agent reads: a `skills` entry binds only a
     folder of skills outside the home's dotfile trees (or a known skill folder),
     and outside the known ones only each skill's own folder,

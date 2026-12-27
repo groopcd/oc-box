@@ -2248,11 +2248,13 @@ uses `npm ci --ignore-scripts`. Private registries and other package managers ar
 not set up. If installation fails, the run continues with a warning.
 
 Installing runs the packages' own code, so a builder's copy is then made anew from
-your commit. It keeps the virtual environment, `node_modules` and the uv cache,
-not other files that installing wrote into the project, such as generated version
-files; `uv run` or `uv sync` builds them again. Only the agent's shell commands
-have the virtual environment on `PATH`: an MCP server that your configuration
-starts by the name of a program installed there does not find it.
+your commit. It keeps the virtual environment and the uv cache, not other files
+that installing wrote into the project, such as generated version files; `uv run`
+or `uv sync` builds them again. npm runs no package code and installs into the
+new copy. Only the agent's shell commands use the virtual environment. An MCP
+server does not: it does not find programs installed there, and `uv run` in it
+does not use your project, so a server that needs your project's Python
+dependencies does not start.
 
 Builders can send short notes through the coordinator: a finding, a changed
 interface, a blocker or a question, to one task, all builders or the coordinator.
@@ -2331,7 +2333,10 @@ headers and body. Of plugin options agents get switches, numbers, `baseURL`,
 and `model`, `provider` and `package` names. Everything else is left out and named
 in the agent's timeline, since a key can be called anything. Instruction, skill
 and plugin addresses with a user name or a query are not used at all. Of the
-experimental settings only `todo` and `subagent_depth` are copied.
+experimental settings only `todo` and `subagent_depth` are copied. An instruction
+file or a local server's script is not copied when it is, or links to, a file of
+keys or sign-ins or a file in OpenCode's data folder; other links, as a dotfile
+manager makes them, are followed.
 
 A skill folder your settings name is shared only when it is one of the `.claude`,
 `.agents` or `.opencode` skill folders, or when it is in no hidden folder of your
@@ -2507,7 +2512,9 @@ The resolver's copy holds the builders' work, so its OpenCode takes no
 configuration from it: no project `opencode.json`, plugins, skills or agents. It
 keeps your own setup without local MCP servers, formatters, language servers and
 relative skill folders, gets your committed `AGENTS.md`, and sees nested
-`AGENTS.md` files the builders changed as they were before the run.
+`AGENTS.md` files the builders changed as they were before the run. When a nested
+`AGENTS.md` collided, it settles it in `AGENTS.md.factory-collided` beside it, so
+that neither side's text instructs it, and the result goes back to `AGENTS.md`.
 
 The checks in the plan, at most four, run offline on a fresh copy: dependencies
 are installed at the base commit, then the combined changes are checked out. The
