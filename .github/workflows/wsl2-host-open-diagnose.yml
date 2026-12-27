@@ -13,7 +13,7 @@ permissions:
 jobs:
   diagnose:
     runs-on: windows-2025
-    timeout-minutes: 35
+    timeout-minutes: 55
     defaults:
       run:
         shell: pwsh
@@ -45,10 +45,24 @@ jobs:
           wsl.exe --terminate $env:WSL_DISTRO
           wsl.exe -d $env:WSL_DISTRO -u root -- /usr/local/bin/wsl2_ci_bootstrap.sh enable-linger
 
-      - name: Install the candidate, start a workspace and diagnose the mount check
+      - name: Install the candidate, create the test workspaces and the versions to compare
         run: |
           $ErrorActionPreference = 'Stop'
           $bundle = Join-Path $env:RUNNER_TEMP 'oc-box.bundle'
           git bundle create $bundle --all HEAD
           $inWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($bundle -replace '\\', '/')).Trim()
-          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash -c "git clone -q $inWsl src/oc-box && git -C src/oc-box checkout -q $env:GITHUB_SHA && bash src/oc-box/.github/host-open-test/setup.sh /home/tester/src/oc-box && bash src/oc-box/.github/host-open-diagnose/diagnose.sh"
+          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash -c "git clone -q $inWsl src/oc-box && git -C src/oc-box checkout -q $env:GITHUB_SHA && bash src/oc-box/.github/host-open-test/setup.sh /home/tester/src/oc-box && bash src/oc-box/.github/host-open-diagnose/followup.sh install"
+      - name: Browser launch on the distro as imported
+        run: |
+          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash src/oc-box/.github/host-open-diagnose/followup.sh browser as-imported
+      - name: Browser launch with the Windows browser bridge (wslu)
+        run: |
+          wsl.exe -d $env:WSL_DISTRO -u root -- bash -c 'apt-cache policy wslu | head -3; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wslu >/dev/null 2>&1 || echo "wslu is not installable here"'
+          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash src/oc-box/.github/host-open-diagnose/followup.sh browser with-wslu
+      - name: Browser launch with a Linux browser set as default
+        run: |
+          wsl.exe -d $env:WSL_DISTRO -u root -- bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq netsurf-gtk >/dev/null 2>&1 || echo "netsurf is not installable here"'
+          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash -c "xdg-settings set default-web-browser netsurf-gtk.desktop; bash src/oc-box/.github/host-open-diagnose/followup.sh browser with-linux-browser"
+      - name: The container check's time limit
+        run: |
+          wsl.exe -d $env:WSL_DISTRO -u tester --cd /home/tester -e bash src/oc-box/.github/host-open-diagnose/followup.sh limit
