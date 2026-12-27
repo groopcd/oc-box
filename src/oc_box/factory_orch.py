@@ -135,6 +135,8 @@ _CONFIGURATION = (
 _ELSEWHERE = ("opencode_session_create", "opencode_session_move")
 _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
 _PENDING = 64  # requests kept per run
+# A request with more is asked each time, whatever "run" granted before.
+_GRANT_PARTS, _GRANT_CHARS = 16, 1000
 _REMOVALS = 2  # engines removing results or old programs at once
 _STARTS = 1024  # remembered start keys
 _CHANGE_TICKS = 5
@@ -619,15 +621,25 @@ class Request:
             and _readable(self.resources)
         )
 
+    @property
+    def long(self):
+        """Whether it is more than a list of short commands, which offers no
+        ``run``: showing long ones whole must not widen what runs unasked."""
+        return self.kind == "permission" and not _fits(self.resources)
+
     @functools.cached_property
     def patterns_shown(self):
         """The same for ``run``, which also allows the patterns later."""
-        return self.shown and (self.kind != "permission" or _fits(self.patterns))
+        if self.kind != "permission":
+            return self.shown
+        return self.shown and not self.long and _fits(self.patterns)
 
     def view(self):
         message = self.message
         if not self.shown:
             message = protocol.HIDDEN_NOTICE
+        elif self.long:
+            message = protocol.LONG_NOTICE
         elif not self.patterns_shown:
             message = protocol.HIDDEN_PATTERNS_NOTICE
         return {
@@ -1756,6 +1768,8 @@ class Orchestrator:
             patterns
             and complete
             and resources
+            and len(resources) <= _GRANT_PARTS
+            and all(len(r) <= _GRANT_CHARS for r in resources)
             and all(
                 any(
                     # A configuration file only by a grant that names it.

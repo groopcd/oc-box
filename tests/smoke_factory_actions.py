@@ -508,6 +508,10 @@ class Screens:
             return any(r["id"] == asked["id"] for r in self.run(run_id)["requests"])
 
         self.check("a long command is shown whole", asked["resources"] == [LONG])
+        self.check(
+            "and offers no answer for the run",
+            factory_orch_protocol.request_answers(asked) == ("once", "deny"),
+        )
         self.wait("Read to the end first")
         self.press("o", settle=1.5)
         self.check("a long command is not allowed unread", waiting())
@@ -518,6 +522,7 @@ class Screens:
         self.to_last_row()
         self.term.capture("11-long-command-read")
         self.wait("o allow once")
+        self.check("nor on screen", not self.has("allow for this run"))
         self.press("o", settle=1)
         self.wait("Allowed once.")
         return "Allowed once."

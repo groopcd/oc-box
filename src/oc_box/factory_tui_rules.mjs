@@ -121,7 +121,7 @@ export const REFUSED_TEXT = {
   "not-found": "No matching Factory run was found in this workspace.",
   "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
   "request-gone": "That question no longer waits for an answer.",
-  "request-hidden": "Not all that 'run' would allow can be shown, so nothing was allowed. Answer once, or deny.",
+  "request-hidden": "'run' is not offered for this request, so nothing was allowed. Answer once, or deny.",
   "request-unreadable": "Not all of this request can be shown, so nothing was allowed. It can only be denied.",
   "request-later": "That question is not shown yet. Answer the ones shown first.",
   "agent-finished": "That agent has already finished.",
@@ -539,6 +539,7 @@ export const CHECK_LOST_TEXT = "The planner replaced a check; its commands were 
 export const HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
 export const HIDDEN_PATTERNS_NOTICE =
   "Not all that 'run' would allow can be shown; answer 'once' or 'deny'."
+export const LONG_NOTICE = "A long request is only allowed once; answer 'once' or 'deny'."
 export const SANDBOX_TEXT = {
   platform: "The agent sandbox needs Linux on x86_64.",
   kernel: "The agent sandbox needs Linux 7.1 or later.",
@@ -801,7 +802,7 @@ export function answersFor(request) {
   if (asked(request)) return ["once", "deny"]
   const message = request.kind === "permission" ? request.message : ""
   if (message === HIDDEN_NOTICE) return ["deny"]
-  return message === HIDDEN_PATTERNS_NOTICE ? ["once", "deny"] : ["once", "run", "deny"]
+  return [HIDDEN_PATTERNS_NOTICE, LONG_NOTICE].includes(message) ? ["once", "deny"] : ["once", "run", "deny"]
 }
 
 export function questionTitle(run, request) {

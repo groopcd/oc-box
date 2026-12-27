@@ -674,6 +674,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     One-line previews may cut them; nothing that only previews may answer. A
     surface must page or scroll the whole text: an inner scroll box would let
     a read gate pass unread rows.
+  - Showing them must not widen `ask`. A grant never allows unasked a list over
+    16 resources or a resource over 1000 characters (`_GRANT_PARTS`,
+    `_GRANT_CHARS`), and only a request whose resources all fit
+    `REQUEST_ITEMS` and `RESOURCE_BYTES` offers `run`.
   - Match grant wildcards without backtracking.
   - Show what the user approves or compares (commands, patterns, paths, hosts,
     diffs, output, model names) through `factory_text.visible`, which writes out

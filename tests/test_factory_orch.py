@@ -2410,14 +2410,23 @@ class SafetyTests(OrchestratorCase):
         self.ask("per_long", [long, "tail -5"], save=["python3 *", "tail *"])
         request = self.question(run_id)
         self.assertEqual(request["resources"], [long, "tail -5"])
-        self.assertEqual(request["message"], "engine words")
-        self.assertEqual(protocol.request_answers(request), protocol.ANSWERS)
+        # Its patterns are short, but showing it whole adds no way to allow more.
+        self.assertEqual(request["message"], protocol.LONG_NOTICE)
+        self.assertEqual(protocol.request_answers(request), ("once", "deny"))
+        self.refused(
+            "request-hidden",
+            "orch_answer",
+            run_id=run_id,
+            request_id=request["id"],
+            answer="run",
+            message="",
+        )
         self.answer(run_id, request, "once")
+        self.assertEqual(self.orchestrator.runs[run_id].grants, set())
         self.until(lambda: self.engines.called("permission"))
         self.assertEqual(self.engines.called("permission")[0]["decision"], "once")
 
-        # Too long to name in a grant, so only this once; hostile characters
-        # are still written out.
+        # Hostile characters are still written out.
         hostile = "echo " + "a" * 2000 + " \u05d0 rm"
         self.ask("per_rtl", [hostile])
         request = self.question(run_id, [request["id"]])
@@ -2442,6 +2451,43 @@ class SafetyTests(OrchestratorCase):
         self.assertLessEqual(
             len(request["resources"][0].encode()), protocol.RESOURCE_BYTES
         )
+
+    def test_a_long_request_is_asked_whatever_was_granted_before(self):
+        run_id = self.building()
+
+        def items(*named):
+            return [
+                {
+                    "id": ident,
+                    "action": "shell",
+                    "resources": resources,
+                    "save": ["ls *"],
+                    "complete": True,
+                    "message": "",
+                }
+                for ident, resources in named
+            ]
+
+        # As far as a grant ever went, and one more of either.
+        edge = ["ls " + "a" * 997] * 16
+        waiting = [("per_long", ["ls " + "a" * 998]), ("per_many", ["ls"] * 17)]
+        self.engines.emit("requests", "t1", requests=items(("per_1", ["ls"]), *waiting))
+        run = self.orchestrator.runs[run_id]
+        self.until(lambda: len(run.requests) == 3)
+        self.answer(run_id, self.view(run_id)["requests"][0], "run")
+        self.until(lambda: self.engines.called("permission"))
+        self.engines.emit(
+            "requests", "t1", requests=items(*waiting, ("per_edge", edge))
+        )
+        self.until(lambda: len(self.engines.called("permission")) == 2)
+        self.assertEqual(
+            [r["request"] for r in self.engines.called("permission")],
+            ["per_1", "per_edge"],
+        )
+        self.assertEqual([r.engine_id for r in run.requests], ["per_long", "per_many"])
+        for request in self.view(run_id)["requests"]:
+            self.assertEqual(request["message"], protocol.LONG_NOTICE)
+            self.assertEqual(protocol.request_answers(request), ("once", "deny"))
 
     def test_long_questions_wait_for_room_in_the_view(self):
         run_id = self.building()

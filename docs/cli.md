@@ -2238,10 +2238,15 @@ Nothing is allowed that cannot be shown to you in full. A long command is shown
 whole: `show` prints it and the screens page through it. A request with more than
 64 commands or 32 KiB of them, or containing control or format characters, such
 as zero-width or direction override characters, offers only `deny`; denying it
-tells the agent to split it. `run` also needs what it would allow to fit: at most
-8 patterns of 1000 bytes each. Otherwise the request offers `once` and `deny`. Up
-to four questions are shown at once, fewer when they are long; others wait their
-turn.
+tells the agent to split it.
+
+A long request, with more than 8 commands or a command over 1000 bytes, offers
+only `once` and `deny`. An earlier `run` answer does not cover long commands
+either: a request with more than 16 commands, or a command over 1000 characters,
+is asked each time, even when it matches. `run` also needs what it would allow to
+fit, at most 8 patterns of 1000 bytes each; otherwise the request offers `once`
+and `deny`. Up to four questions are shown at once, fewer when they are long;
+others wait their turn.
 
 In Studio, the dashboard and the `/factory` screens you allow, approve and apply
 what has been shown to you. Allowing and approving a plan need the whole request

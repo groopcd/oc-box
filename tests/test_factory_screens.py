@@ -126,6 +126,7 @@ def requests():
         {**base, "action": "write", "resources": ["notes.txt"], "patterns": []},
         {**base, "message": protocol.HIDDEN_NOTICE},
         {**base, "message": protocol.HIDDEN_PATTERNS_NOTICE},
+        {**base, "message": protocol.LONG_NOTICE},
         network,
         {**network, "held": False},
     ]
@@ -151,7 +152,7 @@ class ScreenRuleTests(unittest.TestCase):
         names = (
             "REASON_TEXT WARNING_TEXT BLOCKER_TEXT NEEDS_TEXT FLAG_WORDS DECISIONS "
             "SANDBOX_TEXT STAGE_NAMES GROUPS FINISHED_STATES DETAILS_LOST_TEXT "
-            "NETWORK_WARNING HIDDEN_NOTICE HIDDEN_PATTERNS_NOTICE DIRECTORY "
+            "NETWORK_WARNING HIDDEN_NOTICE HIDDEN_PATTERNS_NOTICE LONG_NOTICE DIRECTORY "
             "ACTIVE_STATES GOAL_BYTES ANSWER_BYTES MESSAGE_BYTES BASELINE_TEXT "
             "KEPT_SUFFIX KEPT_TEXT REQUEST_WORDS REQUEST_WARNINGS SYSTEM_INSTALLS_TEXT "
             "CHECK_REPLACED_TEXT CHECK_RESTORED_TEXT CHECK_LOST_TEXT "

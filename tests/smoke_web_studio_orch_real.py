@@ -350,8 +350,12 @@ class Flow:
             assert subject == wanted, len(subject)
             once = self.button("Allow once", card)
             expect(once).to_be_visible()
+            every = self.button("Allow for this run", card)
             if wanted == LONGER:  # too long for the screen: not before it is read
                 expect(once).to_have_attribute("aria-disabled", "true")
+                expect(every).to_be_hidden()  # and never for the whole run
+            else:
+                expect(every).to_be_visible()
             expect(self.button("Deny", card)).to_be_enabled()
             self.read(card)
             self.allow(once)

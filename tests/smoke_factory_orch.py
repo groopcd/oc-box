@@ -72,6 +72,8 @@ OWN_WORDS = "Keep the user's own words."
 REFUSED = "touch refused.txt"  # the user's rules refuse it
 # Longer than a resource once could be; asked, read and allowed whole.
 LONG = "cat >/dev/null <<'E'\n" + "a long line of the heredoc\n" * 100 + "E"
+# Matches what "for this run" grants for "sleep 6", but is too long for a grant.
+LONG_SLEEP = "sleep" + " 0" * 600
 # A check the planner replaces once it failed on the unchanged code.
 UNFIT = ["python3", "-c", "import no_such_module"]
 FIT = ["python3", "-c", "import os"]
@@ -244,6 +246,7 @@ def _script(prompt, answered=False):
     return [
         _shell("sleep 6"),
         _shell("sleep 1"),
+        *([_shell(LONG_SLEEP)] if "LONG-COMMAND" in prompt else []),
         _shell("curl -sS -m 60 https://docs.example.test/ ; true"),
         _write("test_greet.py", TEST),
     ]
@@ -911,11 +914,14 @@ def drive(box, config, project, reviewer):
         {"rm -rf build", "sleep 6"} <= asked,
         asked,
     )
-    check(
-        "a long command is asked whole, and allowed",
-        any(a[2]["resources"][0] == LONG and a[3] == 0 for a in answered),
-        [a for a in answered if "heredoc" in str(a[2]["resources"])],
-    )
+    for label, command in (("heredoc", LONG), ("command", LONG_SLEEP)):
+        asked_for = [a for a in answered if a[2]["resources"][:1] == [command]]
+        check(
+            f"a long {label} is asked whole, allowed once, and offers no run",
+            [(a[3], protocol.request_answers(a[2])) for a in asked_for]
+            == [(0, ("once", "deny"))],
+            asked_for,
+        )
     check(
         "agents that ask run no formatter or language server",
         settings == {(False, False)},
