@@ -243,6 +243,7 @@ class ChannelBootstrapTests(unittest.TestCase):
     def run_bootstrap(
         self, *args, xdg=True, cwd=None, first=None, tmpdir=None, state=None, extra=None
     ):
+        """xdg is True for the fixture's folder, False for unset, or a value."""
         self.api_spec.write_text(json.dumps(self.discovery))
         env = {
             **os.environ,
@@ -256,10 +257,10 @@ class ChannelBootstrapTests(unittest.TestCase):
         if state:
             env["OC_BOX_STATE_HOME"] = str(state)
         env.update(extra or {})
-        if xdg:
-            env["XDG_CONFIG_HOME"] = str(self.config)
-        else:
+        if xdg is False:
             env.pop("XDG_CONFIG_HOME", None)
+        else:
+            env["XDG_CONFIG_HOME"] = str(self.config) if xdg is True else xdg
         result = subprocess.run(
             ["sh", str(APP / "install.sh"), *args],
             check=False,
