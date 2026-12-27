@@ -1286,6 +1286,12 @@ attaches to that owner to review interrupted subagent sessions:
      of an editable root at the exact internal workspace directory.  The
      guide refuses activity in the child or parent, queued input,
      further descendants, revert state, shell work or compaction.
+   • Other conversations may keep working while the guide checks.  Each
+     step on a listed session requires only that session to stay
+     unchanged while it is read, and a refused check gives the reason.
+     Sessions that OpenCode still counts as running are skipped, even
+     when they are only waiting for a model reply; let them finish or
+     interrupt them, then run the command again.
    • If the read-only snapshot also sees running ‘shell’ or
      settled/missing-child ‘subagent’ job rows, the guide prints a note:
      quitting the workspace can clear dead rows automatically; otherwise
@@ -8052,20 +8058,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options255311
-Node: Lifecycle and persistence359607
-Node: Distribution images362261
-Node: Sessions and recovery367920
-Node: Devices and host permissions374890
-Node: Resource reports377247
-Node: Configuration and environment379609
-Node: Files400800
-Node: Exit status411798
-Node: Examples413206
-Node: Troubleshooting415374
-Node: Installation and manuals428129
-Node: Authors and license438920
-Node: See also439527
+Node: Options255710
+Node: Lifecycle and persistence360006
+Node: Distribution images362660
+Node: Sessions and recovery368319
+Node: Devices and host permissions375289
+Node: Resource reports377646
+Node: Configuration and environment380008
+Node: Files401199
+Node: Exit status412197
+Node: Examples413605
+Node: Troubleshooting415773
+Node: Installation and manuals428528
+Node: Authors and license439319
+Node: See also439926
 
 End Tag Table
 

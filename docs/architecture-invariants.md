@@ -783,6 +783,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `assistant-tail` messages while continuing to reject mismatched/corrupt job rows and
   active children/parents; deleting a child transcript remains an explicit, confirmed
   native API action (`DELETE /api/session/{child}`), never silent during sync or exit.
+  The live observer never requires a database-wide unchanged generation, because
+  unrelated sessions keep writing: a targeted check confirms its rows and last-message
+  sizes unchanged in a second, newer read transaction. Discovery is one snapshot and
+  authorizes nothing; every action re-reviews its target.
+  Failed helpers are explained only with fixed host text for closed categories or
+  whitelisted bridge messages, never their output.
   Strictly after a workspace container is positively verified stopped (outside the
   read-only Reader, never on `sync --persisted`, `cleanup-unverified`, or active
   runtime-safeguard), owning exits and non-persisted stopped syncs may run best-effort,
