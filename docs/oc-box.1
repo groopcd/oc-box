@@ -749,6 +749,8 @@ Agents cannot create or move sessions, which would change how their edits are na
 .IP "\(bu" 2
 When your rules allow edits of only some paths, every edit they allow needs your approval.
 .PP
+\fBask\fR has a known, accepted limit. It confirms the agent's shell commands and edits of configuration, but an agent can edit a script that the project's own plugin or MCP server runs. The script then runs without asking you, with the keys of your listed servers available to it.
+.PP
 The planner, also as the run's supervisor, reads, uses skills and searches and fetches the web, as far as your rules allow that without asking. It cannot edit, run commands, start subagents or use Code Mode, MCP or plugin tools. Reviewers only read. Neither asks you anything.
 .PP
 If Factory cannot read your \fBgeneral\fR subagent's rules, the run warns you and stricter rules of its own apply: agents cannot start subagents or use web search, web fetch, Code Mode, automation or browser tools. With \fBask\fR, reading and editing files in the agent's copy then need no approval, and other tools do.
@@ -822,6 +824,8 @@ The list is private state on your computer, one per workspace. Changing it start
 Of the rest of your setup, what could hold a key is left out: of the web search setting only the provider is copied, formatter and language server settings only when they are just on or off, and a subagent's definition without its \fBrequest\fR headers and body. Of plugin options agents get switches, numbers, \fBbaseURL\fR, \fBurl\fR and \fBendpoint\fR addresses without a user name or query and with a plain path, and \fBmodel\fR, \fBprovider\fR and \fBpackage\fR names. Everything else is left out and named in the agent's timeline, since a key can be called anything. Instruction, skill and plugin addresses with a user name or a query are not used at all. Of the experimental settings only \fBtodo\fR and \fBsubagent_depth\fR are copied. An instruction file or a local server's script is not copied when it is, or links to, a file of keys or sign\-ins or a file in OpenCode's data folder; other links, as a dotfile manager makes them, are followed.
 .PP
 A skill folder your settings name is shared only when it is one of the \fB\&.claude\fR, \fB\&.agents\fR or \fB\&.opencode\fR skill folders, or when it is in no hidden folder of your home and is named \fBskill\fR or \fBskills\fR, holds a \fBSKILL.md\fR or holds only folders with one each. Outside those \fB\&.claude\fR, \fB\&.agents\fR and \fB\&.opencode\fR folders, agents read only the folders that hold a \fBSKILL.md\fR, not other files beside them.
+.PP
+Skill folders are shared whole, and the plugin settings that agents get are passed to them as written. Beyond what is left out above, nothing filters either, so a secret you put in one of them reaches agents. This is a known, accepted limit.
 .PP
 Agents never get what oc\-box adds to your workspace for its own session: its plugins, its \fBoc\-box\-guide\fR skill and the launch note about the container that it appends to your global instructions. Your own instructions are kept.
 .SS factory — package and service requests

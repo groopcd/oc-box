@@ -255,6 +255,18 @@ or write to the checkout. Nothing is applied without the host confirmation.
 Reviewers have no web or MCP tools, and checks run offline. A builder's diff can
 still carry text written to mislead a reviewer.
 
+### Accepted limits
+
+The maintainer accepted these two after the security review.
+
+- `ask` confirms the agent's shell commands and edits of configuration. An agent
+  can still edit a script that the project's own plugin or MCP server runs, and
+  it then runs without a prompt, with the listed servers' keys available.
+  Formatters are not among them: they are off in `ask`.
+- Skill folders from the user's setup are shared whole, and allowed plugin
+  settings are passed to agents as written, so a secret placed in either reaches
+  agents. Nothing filters it.
+
 ## Build plan
 
 Step 2.0 comes from the real runs.

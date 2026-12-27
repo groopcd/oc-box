@@ -2200,6 +2200,11 @@ packages and services are decided separately; see
 * When your rules allow edits of only some paths, every edit they allow needs
   your approval.
 
+`ask` has a known, accepted limit. It confirms the agent's shell commands and
+edits of configuration, but an agent can edit a script that the project's own
+plugin or MCP server runs. The script then runs without asking you, with the
+keys of your listed servers available to it.
+
 The planner, also as the run's supervisor, reads, uses skills and searches and
 fetches the web, as far as your rules allow that without asking. It cannot edit,
 run commands, start subagents or use Code Mode, MCP or plugin tools. Reviewers
@@ -2385,6 +2390,11 @@ A skill folder your settings name is shared only when it is one of the `.claude`
 home and is named `skill` or `skills`, holds a `SKILL.md` or holds only folders
 with one each. Outside those `.claude`, `.agents` and `.opencode` folders, agents
 read only the folders that hold a `SKILL.md`, not other files beside them.
+
+Skill folders are shared whole, and the plugin settings that agents get are
+passed to them as written. Beyond what is left out above, nothing filters either,
+so a secret you put in one of them reaches agents. This is a known, accepted
+limit.
 
 Agents never get what oc-box adds to your workspace for its own session: its
 plugins, its `oc-box-guide` skill and the launch note about the container that it
