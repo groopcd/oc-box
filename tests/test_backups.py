@@ -37,6 +37,8 @@ class WorkspaceBackupTests(unittest.TestCase):
                 "XDG_CONFIG_HOME": str(self.root / "config"),
                 "XDG_DATA_HOME": str(self.root / "data"),
                 "OC_BOX_CONTAINER": "0",
+                # Keeps image transfers independent of the host's /run/user.
+                "XDG_RUNTIME_DIR": str(self.root),
                 "PERSONAL_GITHUB_TOKEN": "synthetic-unrelated-host-token",
             },
         )
@@ -780,6 +782,9 @@ class WorkspaceBackupTests(unittest.TestCase):
 
     def image_temporary_parent(self):
         """Point the test double's Podman at a temporary folder with a neighbour."""
+        runtime = patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)})
+        runtime.start()
+        self.addCleanup(runtime.stop)
         parent = self.root / "image-temporary"
         parent.mkdir()
         (parent / "podman123").write_text("belongs to something else")
@@ -794,6 +799,19 @@ class WorkspaceBackupTests(unittest.TestCase):
         fake.start()
         self.addCleanup(fake.stop)
         return parent
+
+    def test_tmpdir_stays_when_podman_derives_its_runtime_folder_from_it(self):
+        parent = self.image_temporary_parent()
+        with (
+            patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}),
+            patch.object(backups.os, "lstat", side_effect=FileNotFoundError),
+        ):
+            self.assertTrue(backups._tmpdir_moves_podman_runtime())
+            with backups._image_temporary_folder(box) as folder:
+                self.assertIsNone(folder)
+        self.assertEqual([item.name for item in parent.iterdir()], ["podman123"])
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)}):
+            self.assertFalse(backups._tmpdir_moves_podman_runtime())
 
     def test_image_transfers_leave_no_temporary_files(self):
         parent = self.image_temporary_parent()

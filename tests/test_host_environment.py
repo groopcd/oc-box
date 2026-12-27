@@ -363,6 +363,7 @@ class PathRuleTests(Fixture):
             self.assertEqual(message, "")
 
     def test_folder_settings_outside_the_rules_give_way_to_the_defaults(self):
+        (self.project / ".git").mkdir()
         (self.project / "settings").mkdir()
         inward = self.root / "inward"
         inward.symlink_to(self.project / "settings")
@@ -384,8 +385,9 @@ class PathRuleTests(Fixture):
             self.assertEqual(inside[name], outside)
 
     def test_folder_lists_keep_only_entries_within_the_rules(self):
+        (self.project / ".git").mkdir()
         self.chdir(self.project)
-        for name in ("XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
+        for name in ("XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "LD_LIBRARY_PATH"):
             with self.subTest(name=name):
                 inside, message = self.run_sanitized(
                     "/usr/bin",
@@ -408,7 +410,7 @@ class PathRuleTests(Fixture):
         _, message = self.run_sanitized("/usr/bin", stream=Terminal(), **extra)
         self.assertEqual(
             message,
-            "oc-box: using default folders; not absolute or inside a project: "
+            "oc-box: using defaults; not absolute or inside a project: "
             "XDG_CONFIG_HOME, XDG_CACHE_HOME\n",
         )
         self.assertEqual(self.run_sanitized("/usr/bin", **extra)[1], "")
@@ -444,6 +446,96 @@ class PathRuleTests(Fixture):
         inside, _ = self.run_sanitized(path, XDG_STATE_HOME=str(self.project / "s"))
         self.assertEqual(inside["PATH"], str(self.tools))
         self.assertNotIn("XDG_STATE_HOME", inside)
+
+    def test_file_settings_follow_the_folder_rules(self):
+        (self.project / ".oc-box-id").write_text("a" * 32)
+        self.chdir(self.project)
+        outside = str(self.tools / "file")
+        for name in (
+            "CONTAINERS_CONF",
+            "CONTAINERS_CONF_OVERRIDE",
+            "CONTAINERS_REGISTRIES_CONF",
+            "CONTAINERS_STORAGE_CONF",
+            "CONTAINERS_STORAGE_CONF_OVERRIDE",
+            "REGISTRY_AUTH_FILE",
+        ):
+            for value in ("", "file", str(self.project / "file")):
+                with self.subTest(name=name, value=value):
+                    inside, _ = self.run_sanitized("/usr/bin", **{name: value})
+                    self.assertNotIn(name, inside)
+            inside, _ = self.run_sanitized("/usr/bin", **{name: outside})
+            self.assertEqual(inside[name], outside)
+
+    def test_a_relative_home_gives_way_to_the_account_home(self):
+        (self.project / ".oc-box-id").write_text("a" * 32)
+        (self.project / "conf").mkdir()
+        self.chdir(self.project)
+        account = SimpleNamespace(pw_dir=str(self.home))
+        for home in ("", ".", "relative"):
+            with (
+                self.subTest(home=home),
+                patch.object(host_environment.pwd, "getpwuid", return_value=account),
+            ):
+                inside, _ = self.run_sanitized(
+                    "/usr/bin",
+                    HOME=home,
+                    XDG_CONFIG_HOME=str(self.project / "conf"),
+                )
+                self.assertEqual(inside["HOME"], str(self.home))
+                self.assertNotIn("XDG_CONFIG_HOME", inside)
+
+    def test_an_unreliable_state_location_is_refused(self):
+        (self.project / ".oc-box-id").write_text("a" * 32)
+        self.chdir(self.project)
+        for value in ("state", ".", str(self.project / "state")):
+            with self.subTest(value=value), self.assertRaises(SystemExit) as refused:
+                self.run_sanitized("/usr/bin", OC_BOX_STATE_HOME=value)
+            self.assertIn("OC_BOX_STATE_HOME", str(refused.exception))
+        for value in (str(self.tools), "~/state"):
+            inside, _ = self.run_sanitized("/usr/bin", OC_BOX_STATE_HOME=value)
+            self.assertEqual(inside["OC_BOX_STATE_HOME"], value)
+
+    def test_podman_configuration_stays_outside_projects(self):
+        (self.project / ".oc-box-id").write_text("a" * 32)
+        (self.project / "podman").mkdir()
+        (self.project / "podman/containers.conf").write_text("")
+        self.chdir(self.home)
+        self.register(self.project)
+        chosen = self.root / "chosen"
+        (chosen / "containers").mkdir(parents=True)
+        link = chosen / "containers/containers.conf"
+        link.symlink_to(self.project / "podman/containers.conf")
+        inside, message = self.run_sanitized(
+            "/usr/bin", stream=Terminal(), XDG_CONFIG_HOME=str(chosen)
+        )
+        self.assertNotIn("XDG_CONFIG_HOME", inside)
+        self.assertIn("XDG_CONFIG_HOME", message)
+        (self.home / ".config").mkdir()
+        (self.home / ".config/containers").symlink_to(self.project / "podman")
+        for extra in ({}, {"XDG_CONFIG_HOME": str(chosen)}):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit) as refused:
+                self.run_sanitized("/usr/bin", **extra)
+            self.assertIn("containers", str(refused.exception))
+
+    def test_a_broad_current_folder_is_not_taken_for_a_project(self):
+        broad = self.root / "broad"
+        (broad / "state").mkdir(parents=True)
+        self.chdir(broad)
+        settings = {
+            "XDG_STATE_HOME": str(broad / "state"),
+            "XDG_RUNTIME_DIR": str(broad / "run"),
+            "OC_BOX_STATE_HOME": str(broad / "state"),
+        }
+        inside, _ = self.run_sanitized("/usr/bin", **settings)
+        self.assertEqual({name: inside.get(name) for name in settings}, settings)
+        # The installer's script follows the same rule.
+        shown = self.shell_path(
+            "/usr/bin",
+            '"$XDG_STATE_HOME"',
+            cwd=broad,
+            XDG_STATE_HOME=str(broad / "state"),
+        )
+        self.assertEqual(shown, str(broad / "state"))
 
     def test_host_children_get_only_usable_folder_settings(self):
         self.chdir(self.project)
@@ -553,7 +645,7 @@ class PathRuleTests(Fixture):
             # Workspaces that already exist go through the same validation.
             self.assertEqual(box.validate_project(self.project), self.project)
 
-    def shell_path(self, path, show='"$PATH"', **extra):
+    def shell_path(self, path, show='"$PATH"', cwd=None, **extra):
         """PATH after install.sh's own filter, run without the rest of it."""
         script = (APP / "install.sh").read_text()
         functions = re.findall(
@@ -568,7 +660,7 @@ class PathRuleTests(Fixture):
                 "-c",
                 "set -eu\n" + "".join(functions) + f"safe_path\nprintf %s {show}",
             ],
-            cwd=self.home,
+            cwd=cwd or self.home,
             env={**self.environment(path), **extra},
             capture_output=True,
             text=True,
