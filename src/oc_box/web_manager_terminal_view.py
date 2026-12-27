@@ -43,6 +43,27 @@ _INVISIBLE = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _PASTE_UNSAFE = re.compile("[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")
 
 
+# Text, its layout controls and colors: nothing that moves the cursor elsewhere.
+_PLAIN_OUTPUT = re.compile("(?:[^\x00-\x07\x0e-\x1f\x7f-\x9f]+|\x1b\\[[0-9;:]*m)*")
+
+
+def unseen_output(text, rows):
+    """How much of the start of ``text`` scrolls off without ever being shown.
+
+    Twice the screen's height in later lines pushes out everything before them,
+    wherever the cursor was. Only plain output can be left out.
+    """
+    end = len(text)
+    for _ in range(2 * rows + 1):
+        end = text.rfind("\n", 0, end)
+        if end < 0:
+            return 0
+    end += 1
+    if text[end - 2 : end] != "\r\n" or not _PLAIN_OUTPUT.fullmatch(text, 0, end):
+        return 0
+    return end
+
+
 def paste_bytes(content, bracketed):
     """Pasted UTF-8 as terminal input.
 
@@ -644,8 +665,25 @@ class ManagerTerminalView:
         """Whether the program on screen asked for bracketed paste."""
         return getattr(self._emulator, "bracketed_paste", False) is True
 
+    def _feed(self, text):
+        if not text:
+            return
+        screen = self._emulator.screen
+        # A scroll region keeps lines outside it, so then nothing is left out.
+        region = getattr(screen, "margins", None) or (
+            getattr(screen, "_top", 0),
+            getattr(screen, "_bottom", self._rows - 1),
+        )
+        if tuple(region) == (0, self._rows - 1):
+            text = text[unseen_output(text, self._rows) :]
+        # TerminalEmulator applies the same bounded ControlFilter again;
+        # raw VT does not cross the projection.
+        self._emulator.feed(text.encode("utf-8"))
+        self._dirty = True
+
     def _drain(self):
         end = monotonic() + _DRAIN_SECONDS
+        waiting = []
         while self._active():
             filtered = self._worker.read(MAX_READ)
             if not self._active():
@@ -653,14 +691,16 @@ class ManagerTerminalView:
             if type(filtered) is not str or len(filtered) > _MAX_FILTERED_BYTES:
                 raise ValueError
             if filtered:
-                data = filtered.encode("utf-8")
-                if len(data) > _MAX_FILTERED_BYTES:
+                if len(filtered.encode("utf-8")) > _MAX_FILTERED_BYTES:
                     raise ValueError
-                # TerminalEmulator applies the same bounded ControlFilter again;
-                # raw VT does not cross the projection.
-                self._emulator.feed(data)
-                self._dirty = True
-            if not self._worker.output_ready() or monotonic() >= end:
+                waiting.append(filtered)
+            # Gather plain output, which mostly need not be emulated at all.
+            if (
+                not self._worker.output_ready()
+                or monotonic() >= end
+                or not _PLAIN_OUTPUT.fullmatch(filtered)
+            ):
+                self._feed("".join(waiting))
                 return True
         return False
 

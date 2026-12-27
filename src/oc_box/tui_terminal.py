@@ -352,7 +352,7 @@ except ImportError:
 
 if pyte is not None:
 
-    class _Screen(pyte.HistoryScreen):
+    class _Bounds:
         def draw(self, data):
             if data.isascii():
                 super().draw(data)
@@ -392,7 +392,8 @@ if pyte is not None:
             if lines == self.lines and columns == self.columns:
                 return
             # Snap scrolled-up history back to bottom before mutating geometry.
-            while self.history.position < self.history.size:
+            history = getattr(self, "history", None)
+            while history is not None and self.history.position < self.history.size:
                 self.next_page()
             if lines < self.lines:
                 # Trim unused rows below the cursor first, matching real
@@ -419,13 +420,24 @@ if pyte is not None:
             self.set_margins()
             self.dirty = set(range(lines))
 
+    class _Screen(_Bounds, pyte.HistoryScreen):
+        pass
+
+    class _PlainScreen(_Bounds, pyte.Screen):
+        """No scrollback, so none of its hooks on every access, which halve speed."""
+
     class TerminalEmulator:
         """Bounded screen model with a separate DEC alternate-screen buffer."""
 
         def __init__(self, columns=80, rows=24, *, history=SCROLLBACK, send=None):
             columns, rows = _size(columns, rows)
-            self.main = _Screen(columns, rows, history=max(0, min(SCROLLBACK, history)))
-            self.alternate = _Screen(columns, rows, history=0)
+            history = max(0, min(SCROLLBACK, history))
+            if history:
+                self.main = _Screen(columns, rows, history=history)
+                self.alternate = _Screen(columns, rows, history=0)
+            else:
+                self.main = _PlainScreen(columns, rows)
+                self.alternate = _PlainScreen(columns, rows)
             self.screen = self.main
             self.application_cursor = False
             self.bracketed_paste = False

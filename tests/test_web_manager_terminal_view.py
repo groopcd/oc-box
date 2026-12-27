@@ -227,6 +227,37 @@ class ViewportTests(WorkerFixture):
                 emulator.feed(b"\x1b[?2004l")
                 self.assertFalse(emulator.bracketed_paste)
 
+    def test_output_left_out_as_unseen_gives_the_same_screen(self):
+        emulators = [view._StdlibTerminalEmulator]
+        if REAL_EMULATOR is not None:  # pyte is installed.
+            emulators.append(lambda c, r: REAL_EMULATOR(c, r, history=0, send=None))
+        lines = "".join(
+            f"\x1b[3{n % 8}mline {n} " + "x" * (n % 23) + "\x1b[0m\r\n"
+            for n in range(60)
+        )
+        text = lines + "tail\twith\rreturn\nbare feed"
+        skipped = view.unseen_output(text, 5)
+        self.assertGreater(skipped, len(text) // 2)
+        for make in emulators:
+            for before in ("", "old\r\nscreen\r\n\x1b[1;4H"):
+                whole, part = make(16, 5), make(16, 5)
+                for emulator, fed in ((whole, text), (part, text[skipped:])):
+                    emulator.feed((before + fed).encode())
+                screens = [
+                    (
+                        [
+                            [emulator.screen.buffer[y][x].data for x in range(16)]
+                            for y in range(5)
+                        ],
+                        (emulator.screen.cursor.x, emulator.screen.cursor.y),
+                    )
+                    for emulator in (whole, part)
+                ]
+                self.assertEqual(screens[0], screens[1])
+        for unsafe in ("\x1b[2J", "\x1b[1;1H", "\x1b[?1049h", "\x0e"):
+            self.assertEqual(view.unseen_output(unsafe + lines, 5), 0)
+        self.assertEqual(view.unseen_output("a\n" * 40, 5), 0)  # No carriage return.
+
     def test_one_poll_drains_all_waiting_output_before_projecting(self):
         projection = self.new_view()
         self.open()
@@ -239,9 +270,7 @@ class ViewportTests(WorkerFixture):
         ):
             self.assertIsNotNone(projection.poll())
         self.assertEqual(self.pty.read.call_count, 3)
-        self.assertEqual(
-            [call.args[0] for call in fed.call_args_list], ["ab", "cd", "ef"]
-        )
+        fed.assert_called_once_with("abcdef")  # Gathered, then emulated once.
 
     def test_drain_keeps_output_for_a_later_viewport(self):
         projection = self.new_view()
@@ -464,8 +493,10 @@ class RealEmulatorViewportTests(WorkerFixture):
         self.assertEqual(first.cells[0][:4], ("中", "", "é", " "))
         self.assertEqual(projection.poll().cells[0][:4], ("A", "L", "T", " "))
         self.assertEqual(projection.poll().cells, first.cells)
-        self.assertEqual(len(projection._emulator.main.history.top), 0)
-        self.assertEqual(len(projection._emulator.alternate.history.top), 0)
+        self.assertFalse(
+            hasattr(projection._emulator.main, "history")
+        )  # No scrollback.
+        self.assertFalse(hasattr(projection._emulator.alternate, "history"))
         self.pty.send.assert_not_called()
 
     def test_output_cannot_change_dimensions_and_resize_uses_exact_checked_size(self):
@@ -477,7 +508,9 @@ class RealEmulatorViewportTests(WorkerFixture):
         self.pty.read.return_value = b""
         frame = projection.poll()
         self.assertEqual((frame.columns, frame.rows), (12, 4))
-        self.assertEqual(len(projection._emulator.main.history.top), 0)
+        self.assertFalse(
+            hasattr(projection._emulator.main, "history")
+        )  # No scrollback.
         self.pty.send.assert_not_called()
 
 
