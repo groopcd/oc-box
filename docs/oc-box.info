@@ -3379,7 +3379,11 @@ rejection); private tool stderr is never printed.  Full image load also
 needs Podman's host temporary image space (normally ‘/var/tmp’), in
 addition to destination image/private-home storage.  Backup/restore
 subprocesses honor an explicit ‘TMPDIR’ so host temporary image files
-and encrypted-component staging can use a suitable filesystem:
+and encrypted-component staging can use a suitable filesystem when
+‘/var/tmp’ is too small.  The image is saved and loaded through a
+private ‘oc-box-image-*’ folder there (or in Podman's configured image
+temporary directory), which is removed afterwards, also after an
+interruption:
 
      TMPDIR=/var/tmp oc-box restore /backup/demo.ocbox --project ~/devel/demo-restored \
        --identity ~/.config/backup-age-key.txt
@@ -6954,20 +6958,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options204490
-Node: Lifecycle and persistence303496
-Node: Distribution images305915
-Node: Sessions and recovery311571
-Node: Devices and host permissions318257
-Node: Resource reports320614
-Node: Configuration and environment322954
-Node: Files339292
-Node: Exit status350202
-Node: Examples351610
-Node: Troubleshooting353778
-Node: Installation and manuals366445
-Node: Authors and license377029
-Node: See also377636
+Node: Options204718
+Node: Lifecycle and persistence303724
+Node: Distribution images306143
+Node: Sessions and recovery311799
+Node: Devices and host permissions318485
+Node: Resource reports320842
+Node: Configuration and environment323182
+Node: Files339520
+Node: Exit status350430
+Node: Examples351838
+Node: Troubleshooting354006
+Node: Installation and manuals366673
+Node: Authors and license377257
+Node: See also377864
 
 End Tag Table
 

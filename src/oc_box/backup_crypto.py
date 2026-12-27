@@ -63,6 +63,25 @@ def tools():
         raise BackupError(str(exc)) from exc
 
 
+_LARGE_TEMPORARY = "/var/tmp"
+
+
+def scratch_directory():
+    """Where to put temporary files that can be many gigabytes.
+
+    The default temporary directory is often held in memory (Fedora's /tmp, for
+    one), so prefer /var/tmp unless the user chose a directory. None leaves the
+    choice to tempfile.
+    """
+    if any(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")):
+        return None
+    if os.path.isdir(_LARGE_TEMPORARY) and os.access(
+        _LARGE_TEMPORARY, os.W_OK | os.X_OK
+    ):
+        return _LARGE_TEMPORARY
+    return None
+
+
 def environment():
     # Do not forward provider tokens, pass_env, shell hooks, proxy credentials,
     # agent sockets or any existing AGE_* passphrase/plugin settings.
@@ -727,8 +746,12 @@ def stream_pipeline(
     first_fds=(),
     timeout=3600.0,
     ciphertext_progress=None,
+    temporary=None,
 ):
-    """Pipe bytes directly; optionally insert a filter stage or measure stdout."""
+    """Pipe bytes directly; optionally insert a filter stage or measure stdout.
+
+    ``temporary`` is a folder the stages use for their temporary files.
+    """
     meter = (
         _ByteProgress(ciphertext_progress)
         if ciphertext_progress is not None and destination is not None
@@ -736,6 +759,9 @@ def stream_pipeline(
     )
     commands = [first, middle, second] if middle is not None else [first, second]
     processes = []
+    stage_environment = environment()
+    if temporary is not None:
+        stage_environment["TMPDIR"] = temporary
     with contextlib.ExitStack() as stack:
         errors = tuple(stack.enter_context(memory_file()) for _ in commands)
         try:
@@ -751,7 +777,7 @@ def stream_pipeline(
                         else subprocess.PIPE
                     ),
                     stderr=error_stream,
-                    env=environment(),
+                    env=stage_environment,
                     pass_fds=first_fds if index == 0 else (),
                     start_new_session=True,
                 )
@@ -803,7 +829,7 @@ def stream_pipeline(
                     process.wait()
 
 
-def encrypt_stream(producer, recipient, path, *, progress=None):
+def encrypt_stream(producer, recipient, path, *, progress=None, temporary=None):
     with path.open("xb") as output:
         path.chmod(0o600)
         stream_pipeline(
@@ -811,10 +837,11 @@ def encrypt_stream(producer, recipient, path, *, progress=None):
             ["age", "--encrypt", "--recipient", recipient],
             destination=output,
             ciphertext_progress=progress,
+            temporary=temporary,
         )
 
 
-def decrypt_stream(path, private, consumer, *, filter_command=None):
+def decrypt_stream(path, private, consumer, *, filter_command=None, temporary=None):
     with memory_file(private) as identity:
         stream_pipeline(
             [
@@ -827,6 +854,7 @@ def decrypt_stream(path, private, consumer, *, filter_command=None):
             consumer,
             middle=filter_command,
             first_fds=(identity.fileno(),),
+            temporary=temporary,
         )
 
 

@@ -434,6 +434,37 @@ def command(box, *args, check=True, timeout=60):
         return subprocess.CompletedProcess(result.args, result.returncode, value, "")
 
 
+@contextmanager
+def _image_temporary_folder(box):
+    """A private folder for the temporary files of one Podman image transfer.
+
+    Podman keeps a full copy of a piped image and removes it only when it
+    finishes, so an interrupted transfer would leave that behind.
+    """
+    reported = command(
+        box, "info", "--format", "{{.Store.ImageCopyTmpDir}}", check=False
+    )
+    parent = reported.stdout.strip() if reported.returncode == 0 else ""
+    if not (os.path.isabs(parent) and os.path.isdir(parent)):
+        parent = crypto.scratch_directory()
+    folder = tempfile.mkdtemp(prefix="oc-box-image-", dir=parent)
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        if os.path.lexists(folder):
+            # Files made under a mapped user need Podman's user namespace.
+            try:
+                command(box, "unshare", "rm", "-rf", "--", folder, check=False)
+            except BackupError:
+                pass
+        if os.path.lexists(folder):
+            print(
+                f"Could not remove the temporary folder {folder}; remove it by hand.",
+                file=sys.stderr,
+            )
+
+
 def owned_container(box, data):
     result = command(box, "container", "inspect", data["container"], check=False)
     if result.returncode:
@@ -1101,12 +1132,14 @@ def _make_workspace_backup(
                         if interaction is not None:
                             interaction.stage("image")
                         recheck_source()
-                        crypto.encrypt_stream(
-                            ["podman", "save", "--format", "oci-archive", image_id],
-                            recipient,
-                            staging / "image.age",
-                            progress=_byte_progress(interaction),
-                        )
+                        with _image_temporary_folder(box) as temporary:
+                            crypto.encrypt_stream(
+                                ["podman", "save", "--format", "oci-archive", image_id],
+                                recipient,
+                                staging / "image.age",
+                                progress=_byte_progress(interaction),
+                                temporary=temporary,
+                            )
                         parts["image.age"] = _checksum(
                             staging / "image.age", interaction
                         )
@@ -2193,7 +2226,10 @@ def _restore_workspace(
                         manifest["expanded_byte_limit"],
                         backup_archive.IMAGE_DECOMPRESSED_MAX_BYTES,
                     )
-                    with box.loading_stage("Loading backed-up container OS image"):
+                    with (
+                        box.loading_stage("Loading backed-up container OS image"),
+                        _image_temporary_folder(box) as temporary,
+                    ):
                         crypto.decrypt_stream(
                             encrypted / "image.age",
                             private,
@@ -2204,6 +2240,7 @@ def _restore_workspace(
                                 limit=archive_limit,
                                 decompressed_limit=decompressed_limit,
                             ),
+                            temporary=temporary,
                         )
                     image = json.loads(
                         command(box, "image", "inspect", data["image"]).stdout
