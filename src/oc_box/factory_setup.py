@@ -18,9 +18,10 @@ from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import factory_relay
+    from . import factory_relay, factory_sandbox
 else:
     import factory_relay
+    import factory_sandbox
 
 # Lists add up across configuration files; the other settings replace.
 _LISTS = ("instructions", "plugins", "policies", "skills")
@@ -53,6 +54,9 @@ _ABOVE_CHECKOUT = ("opencode.json", "opencode.jsonc", ".opencode", ".claude", ".
 _ABOVE_CHECKOUT += ("AGENTS.md", "CLAUDE.md", "home/.opencode", "home/.gitconfig")
 _SCRIPTS = (".js", ".mjs", ".cjs", ".py", ".sh")
 _TEXT_LIMIT = 256 * 1024
+# Files of keys and sign-ins, wherever a link finds one.
+_CREDENTIALS = ("auth.json", "mcp-auth.json", ".credentials.json")
+_CREDENTIALS += (".netrc", ".git-credentials")
 # For a folder to list its MCP servers, which takes a moment the first time.
 _LISTING_WAIT, _LISTING_POLL = 20, 0.2
 # A keyless provider; without one, OpenCode asks which to use and gets no answer.
@@ -380,9 +384,25 @@ class _Builder:
             path = os.path.join(self.home, name)
             if self.folder(path):
                 self.setup.links[f"home/{name}"] = path
-        text = _instructions(os.path.join(self.directory, "AGENTS.md"))
-        if text is not None and text.strip():
+        path = self.followed(os.path.join(self.directory, "AGENTS.md"))
+        if path is None:
+            self.setup.left_out.append("AGENTS.md: it leads to keys or sign-ins")
+        elif (text := _instructions(path)) is not None and text.strip():
             self.setup.files["config/opencode/AGENTS.md"] = text
+
+    def followed(self, path):
+        """``path`` with its links followed, or None where that lands on keys,
+        sign-ins or OpenCode's own data, which must never be copied."""
+        target = os.path.realpath(path)
+        private = [os.path.join(self.home, p) for p in factory_sandbox.PRIVATE_HOME]
+        if data := os.environ.get("XDG_DATA_HOME"):
+            private.append(os.path.join(data, "opencode"))
+        if os.path.basename(target) in _CREDENTIALS or any(
+            os.path.commonpath([target, folder]) == folder
+            for folder in map(os.path.realpath, private)
+        ):
+            return None
+        return target
 
     def plugin(self, entry, base):
         """One plugin entry for the agent, or None when it cannot have it."""
@@ -431,7 +451,12 @@ class _Builder:
         relative = self.inside(named, base)
         data = None
         if relative is not None:
-            data = _instructions(os.path.join(self.directory, relative))
+            path = self.followed(os.path.join(self.directory, relative))
+            if path is None:
+                why = "an instruction file: it leads to keys or sign-ins"
+                self.setup.left_out.append(why)
+                return None
+            data = _instructions(path)
         if data is not None and not data.strip():
             return None
         if data is None:
@@ -513,7 +538,8 @@ class _Builder:
                 return "it has no command"
             relative = self.inside(word, None) if self.is_path(word) else None
             if relative is not None and relative.split(os.sep)[0] not in FOLDERS:
-                data = _read(os.path.join(self.directory, relative))
+                path = self.followed(os.path.join(self.directory, relative))
+                data = None if path is None else _read(path)
                 if data is None or not relative.endswith(_SCRIPTS):
                     return "it uses a file agents cannot see"
                 moved = f"server-{len(self.setup.servers)}-{number}-"

@@ -527,6 +527,55 @@ class KeyTests(SetupFixture):
             shared, [str(documents / "proj-notes"), str(notes / "group/one")]
         )
 
+    def test_no_copied_file_is_reached_through_a_link_to_keys(self):
+        """Dotfile links are followed, but never to credentials or OpenCode's data."""
+        targets = {
+            "data": ".local/share/opencode/log/today.log",
+            "mcp": "elsewhere/mcp-auth.json",
+            "auth": "elsewhere/auth.json",
+            "ssh": ".ssh/config",
+            "moved": "xdg/opencode/notes.md",
+            "style": "dotfiles/style.md",
+            "script": "dotfiles/server.py",
+        }
+        for name, target in targets.items():
+            path = self.home / target
+            path.parent.mkdir(parents=True, exist_ok=True)
+            text = "spaces" if name in ("style", "script") else self.KEY
+            path.write_text(f"{name} {text}\n")
+            (self.directory / f"{name}.md").symlink_to(path)
+        (self.directory / "tool.py").symlink_to(self.home / targets["auth"])
+        (self.directory / "kept.py").symlink_to(self.home / targets["script"])
+        info = {
+            "instructions": [f"./{name}.md" for name in targets if name != "script"],
+            "mcp": {
+                "servers": {
+                    name: {"type": "local", "command": ["python3", f"./{name}.py"]}
+                    for name in ("tool", "kept")
+                }
+            },
+        }
+        (self.directory / "AGENTS.md").unlink()
+        (self.directory / "AGENTS.md").symlink_to(self.home / targets["data"])
+        with patch.dict(os.environ, {"XDG_DATA_HOME": str(self.home / "xdg")}):
+            setup = self.build(info, keyed={"tool", "kept"})
+        files = b"".join(setup.files.values())
+        self.assertNotIn(self.KEY.encode(), files)
+        self.assertIn(b"style spaces", files)
+        self.assertIn(b"script spaces", files)
+        self.assertEqual(setup.servers, ["kept"])
+        self.assertEqual(len(setup.config["instructions"]), 1)
+        self.assertEqual(
+            sorted(setup.left_out),
+            ["AGENTS.md: it leads to keys or sign-ins"]
+            + ["MCP server tool: it uses a file agents cannot see"]
+            + ["an instruction file: it leads to keys or sign-ins"] * 5,
+        )
+        (self.directory / "AGENTS.md").unlink()
+        (self.directory / "AGENTS.md").symlink_to(self.home / targets["style"])
+        files = self.build({}).files
+        self.assertEqual(files["config/opencode/AGENTS.md"], b"style spaces\n")
+
     def test_no_relative_instruction_leaves_the_configuration_folder(self):
         secret = self.home / ".local/share/opencode/auth.json"
         secret.parent.mkdir(parents=True)
