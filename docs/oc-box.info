@@ -1411,6 +1411,18 @@ and automatic resource ceilings).  - **Factory** (a view next to Chat,
 with a session open; not with ‘--ssh’ or ‘--ssh-host’): orchestrator
 runs and the review workflows.  See [factory](#factory).
 
+In the **Terminals** view, type as in a terminal: dead keys, input
+methods and Alt, Control and Shift combinations work.  Paste with
+‘Shift+Insert’, ‘Ctrl+Shift+V’, ‘Ctrl+V’ or a middle click, up to 64
+KiB.  Select with the mouse (double click a word, triple click a line)
+and copy with ‘Ctrl+Shift+C’ or ‘Ctrl+Insert’; on macOS use ‘Command+C’
+and ‘Command+V’.  ‘Ctrl+C’ always interrupts.  The browser keeps some
+shortcuts, such as ‘Ctrl+W’, ‘Ctrl+T’ and ‘Ctrl+N’, for itself.  The
+terminal closes after 30 minutes without typing or pasting; output does
+not count.  Request a terminal attachment to reopen it: the shell and
+what it was running are still there.  It also closes when Studio ends or
+the workspace stops, and Studio itself ends after 12 hours.
+
 Studio does not back up, restore, or remove workspaces; use ‘oc-box
 backup’, ‘oc-box restore’, and ‘oc-box purge’ on the host.  Destructive
 confirmations stay on the host controlling terminal and never cross
@@ -8024,20 +8036,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options253953
-Node: Lifecycle and persistence357978
-Node: Distribution images360632
-Node: Sessions and recovery366291
-Node: Devices and host permissions373261
-Node: Resource reports375618
-Node: Configuration and environment377980
-Node: Files398814
-Node: Exit status409812
-Node: Examples411220
-Node: Troubleshooting413388
-Node: Installation and manuals426143
-Node: Authors and license436934
-Node: See also437541
+Node: Options254757
+Node: Lifecycle and persistence358782
+Node: Distribution images361436
+Node: Sessions and recovery367095
+Node: Devices and host permissions374065
+Node: Resource reports376422
+Node: Configuration and environment378784
+Node: Files399618
+Node: Exit status410616
+Node: Examples412024
+Node: Troubleshooting414192
+Node: Installation and manuals426947
+Node: Authors and license437738
+Node: See also438345
 
 End Tag Table
 

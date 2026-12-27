@@ -113,6 +113,22 @@ zero-scroll resizable terminal viewport (with detach and optional pop-out window
 support). Default full Studio does not ask for a separate host-terminal
 confirmation before the paired browser page controls that shell.
 
+| To | Use |
+| --- | --- |
+| Paste (64 KiB at most) | `Shift+Insert`, `Ctrl+Shift+V`, `Ctrl+V` or middle click; `Command+V` on macOS |
+| Select | drag, double click a word, triple click a line |
+| Copy | `Ctrl+Shift+C` or `Ctrl+Insert`; `Command+C` on macOS |
+| Interrupt | `Ctrl+C`, with or without a selection |
+
+Dead keys, input methods and Alt, Control and Shift combinations reach the
+shell. The browser keeps a few shortcuts, such as `Ctrl+W`, `Ctrl+T` and
+`Ctrl+N`, for itself.
+
+The terminal closes after 30 minutes without typing or pasting; output alone
+does not keep it open. **Request terminal attachment** opens it again, with the
+same shell and whatever it was running. It also closes at once when Studio ends
+or the workspace stops. Studio itself ends after 12 hours.
+
 ![Live oc-box web Studio Terminals tab showing an attached zero-scroll persistent session shell running inside synthetic orbit-web](assets/web/terminals.png)
 
 ---

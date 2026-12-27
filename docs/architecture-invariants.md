@@ -1029,6 +1029,22 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   unfamiliar or ambiguous layout alone. Do not patch OpenCode, alter model
   input, or add server hooks.
 
+## Studio browser terminal
+
+- **Input** comes only from the user's own keyboard, composition and paste
+  events in the focused input box. Chromium leaves `compositionend` untrusted:
+  accept it only for text the composition's trusted events showed. Nothing is
+  replayed. Keys wait, in order, while earlier input or a resize is in flight.
+- **Clipboard:** read only what a paste event carries; write only inside the
+  user's copy event. Terminal output never reaches it (OSC 52 stays filtered).
+  The host turns pasted line ends into Return, removes other control characters
+  except Tab and adds the bracket itself.
+- **Lifetime:** 30 minutes without input ends an attachment; output and resizes
+  do not restart it. No other timer closes an attachment before the Studio
+  admission ends. Revocation and failed authority checks still close it at once.
+  Deadlines on a single stalled step stay in seconds, not milliseconds, so a
+  loaded computer does not close a terminal.
+
 ## UI state reporting and web sessions / attachments
 
 - **`ui_state.py` / `ui_state_*.js`**: Public-SDK container TUI/server/RPC
