@@ -83,14 +83,23 @@ def _check_controls(text):
         raise InvalidFormat("File contains disallowed Unicode controls")
 
 
-def _check_text_header(text):
+def _check_text_header(text, *, script_allowed=False):
+    """Refuse executable headers; return whether an allowed script line leads."""
     # Blank lines and comments must not conceal a desktop-entry group header.
+    script = False
     for line in text.splitlines():
         first = line.lstrip()
-        if first.startswith(("#!", "%!PS")) or _DESKTOP_ENTRY.match(first):
+        shebang = first.startswith("#!")
+        if (
+            (shebang and not script_allowed)
+            or first.startswith("%!PS")
+            or _DESKTOP_ENTRY.match(first)
+        ):
             raise InvalidFormat("File has an executable or desktop-entry header")
+        script = script or shebang
         if first and not first.startswith("#"):
             break
+    return script
 
 
 class _StaticHTML(HTMLParser):
@@ -769,7 +778,10 @@ def prepare(kind: str, data: bytes | bytearray) -> bytes:
         raise InvalidFormat("File is not valid UTF-8") from None
     _check_controls(text)
     if kind == "txt":
-        _check_text_header(text)
+        # A script is opened to be read. Behind an empty line, nothing takes the
+        # copy for a program from its first bytes.
+        if _check_text_header(text, script_allowed=True):
+            return b"\n" + data
         return data
     if kind == "md":
         return _sanitize_markdown(text)

@@ -241,6 +241,8 @@ class FileOpenFormatsTests(unittest.TestCase):
         )
         for kind in ("txt", "md"):
             for data in data_cases:
+                if kind == "txt" and b"#!" in data:
+                    continue
                 with (
                     self.subTest(kind=kind, data=data),
                     self.assertRaises(formats.InvalidFormat),
@@ -248,6 +250,25 @@ class FileOpenFormatsTests(unittest.TestCase):
                     formats.prepare(kind, data)
             ordinary = b"# Article\n\nA mention of [Desktop Entry] and #!/bin/sh.\n"
             self.assertEqual(formats.prepare(kind, ordinary), ordinary)
+
+    def test_a_text_script_is_opened_behind_an_empty_line(self):
+        for data in (
+            b"#!/bin/sh\necho\n",
+            b"\r\n\t#!/usr/bin/env python\n",
+            b"# note\n#!/bin/sh\n",
+        ):
+            with self.subTest(data=data):
+                prepared = formats.prepare("txt", data)
+                self.assertEqual(prepared, b"\n" + data)
+                self.assertFalse(prepared.startswith(b"#!"))
+        # A script line hides neither of the other headers, nor a byte order mark.
+        for data in (
+            b"#!/bin/sh\n[Desktop Entry]\n",
+            b"#!/bin/sh\n%!PS-Adobe-3.0\n",
+            b"\xef\xbb\xbf#!/bin/sh\n",
+        ):
+            with self.subTest(data=data), self.assertRaises(formats.InvalidFormat):
+                formats.prepare("txt", data)
 
     def test_html_rebuilds_article_and_removes_all_untrusted_attributes_and_elements(
         self,
