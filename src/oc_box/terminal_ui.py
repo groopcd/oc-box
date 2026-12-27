@@ -138,6 +138,8 @@ class _HostModes:
 
     def feed(self, content):
         data = self._tail + content.translate(None, _CSI_SKIPPED)
+        # The 8-bit CSI, as UTF-8 text, does the same as ESC [.
+        data = data.replace(b"\xc2\x9b", b"\x1b[")
         end = 0
         for match in _CSI.finditer(data):
             end = match.end()
@@ -154,6 +156,8 @@ class _HostModes:
                 self._charsets.add(slot)
         tail = _CSI_TAIL.search(data, end)
         self._tail = tail.group() if tail and len(tail.group()) <= 64 else b""
+        if not self._tail and data.endswith(b"\xc2"):
+            self._tail = b"\xc2"
 
     def _apply(self, prefix, parameters, final):
         if prefix == b"?" and final in (b"h", b"l"):

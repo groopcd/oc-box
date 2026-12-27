@@ -569,6 +569,7 @@ class FactoryNativeRelayTests(unittest.TestCase):
             (b"\x1b[?000005h", b"\x1b[?5l"),
             (b"\x1b*0\x1bn", b"\x1b*B\x0f"),
             (b"\x1b+0\x1bo", b"\x1b+B\x0f"),
+            (b"\xc2\x9b4h", b"\x1b[4l"),
         ):
             with self.subTest(content=content):
                 modes = terminal_ui._HostModes()

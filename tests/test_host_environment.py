@@ -525,6 +525,48 @@ class PathRuleTests(Fixture):
                 self.run_sanitized("/usr/bin", **extra)
             self.assertIn("containers", str(refused.exception))
 
+    def test_home_inside_a_project_is_refused(self):
+        self.register(self.project)
+        (self.project / "h").mkdir()
+        self.chdir(self.home)
+        account = SimpleNamespace(pw_dir=str(self.home))
+        with patch.object(host_environment.pwd, "getpwuid", return_value=account):
+            for command in ((), ("start",)):
+                with self.subTest(command=command):
+                    with self.assertRaises(SystemExit) as refused:
+                        self.run_sanitized(
+                            "/usr/bin", command, HOME=str(self.project / "h")
+                        )
+                    self.assertIn("HOME", str(refused.exception))
+            for command in (("list",), ("--version",), ("start", "--help")):
+                with self.subTest(command=command):
+                    self.run_sanitized(
+                        "/usr/bin", command, HOME=str(self.project / "h")
+                    )
+            # An ordinary other folder is not a project's.
+            inside, _ = self.run_sanitized("/usr/bin", HOME=str(self.tools))
+            self.assertEqual(inside["HOME"], str(self.tools))
+
+    def test_linked_podman_folders_are_checked_and_looking_around_still_works(self):
+        (self.project / "shared").mkdir()
+        self.chdir(self.home)
+        self.register(self.project)
+        base = self.home / ".config/containers"
+        for name in ("certs.d/registry.example/ca.crt", "oci/hooks.d/hook.json"):
+            link = base / name
+            link.parent.mkdir(parents=True)
+            link.symlink_to(self.project / "shared")
+            with self.subTest(name=name):
+                with self.assertRaises(SystemExit) as refused:
+                    self.run_sanitized("/usr/bin", ("start",))
+                self.assertIn(name, str(refused.exception))
+                self.assertIn(str(self.project), str(refused.exception))
+                for command in (("list",), ("upgrade",), ("--help",)):
+                    self.run_sanitized("/usr/bin", command)
+                with self.assertRaises(SystemExit):
+                    self.run_sanitized("/usr/bin", ("start", "--", "--help"))
+            link.unlink()
+
     def test_a_broad_current_folder_is_not_taken_for_a_project(self):
         broad = self.root / "broad"
         (broad / "state").mkdir(parents=True)
