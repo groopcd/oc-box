@@ -50,7 +50,6 @@ else:
 
 
 _REPLY_LIMIT = native._MAX_HEAD + 4 + native._MAX_BODY
-_ENTRY_SHA256 = "ed49a4994341f5361793da479696d45ca9e5a2c72ae6b4438d158684fbc8e220"
 _ASSET_MIME = {
     b"js": ("text/javascript", "application/javascript"),
     b"css": ("text/css",),
@@ -65,22 +64,6 @@ _ASSET_MIME = {
     b"wav": ("audio/wav", "audio/x-wav"),
     b"webmanifest": ("application/manifest+json",),
 }
-_CSP_PREFIX = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'"
-_CSP_SUFFIX = (
-    "; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; "
-    "font-src 'self' data:; media-src 'self' data: blob:; connect-src * data: blob:; "
-    "worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:"
-)
-_ENTRY_CSP = (
-    _CSP_PREFIX + " 'sha256-DvjbVLSCqgtwL7bnRLffODAPpW63X4inV+gVnQBZwBw='" + _CSP_SUFFIX
-)
-_CHUNKED_ENTRY_CSP = _ENTRY_CSP.replace(
-    "media-src 'self' data: blob:", "media-src 'self' data:"
-)
-_ASSET_CSP = _CSP_PREFIX + _CSP_SUFFIX
-_CHUNKED_ASSET_CSP = _ASSET_CSP.replace(
-    "media-src 'self' data: blob:", "media-src 'self' data:"
-)
 _STOCK_ASSET_CHUNK_OVERHEAD = 4096
 _CATALOG_ETAG_PATHS = frozenset(
     (

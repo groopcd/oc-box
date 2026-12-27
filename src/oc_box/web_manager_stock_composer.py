@@ -13,7 +13,6 @@ else:
     import web_native_pair as native
 
 
-VERSION = "2.4.1"
 MAX_BODY = 1024
 MAX_REPLY = 1024
 READ_USES = 2

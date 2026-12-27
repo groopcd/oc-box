@@ -20,11 +20,8 @@ MAX_DYNAMIC_ENTRY_BYTES = 64 * 1024
 MAX_DYNAMIC_ASSET_BYTES = 4 * 1024 * 1024
 MAX_DYNAMIC_WASM_ASSET_BYTES = 32 * 1024 * 1024
 MAX_DYNAMIC_ENTRY_WIRE_BYTES = MAX_DYNAMIC_ENTRY_BYTES + 64
-MIN_COOKIE_MAX_AGE = 3600
-MAX_COOKIE_MAX_AGE = 34560000  # 400 days (RFC 6265bis / OpenCode 2.5.0).
 CACHE_EXPOSE_HEADER = "access-control-expose-headers"
 _CANONICAL_V2 = re.compile(r"2\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
-_MAX_AGE = re.compile(r"max-age=([1-9][0-9]{0,8})")
 _UUID = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     re.ASCII,
@@ -114,21 +111,6 @@ def is_supported_studio_version(version):
     """Return True for any canonical stable OpenCode 2.x release."""
     parsed = parse_studio_version(version)
     return parsed is not None and parsed >= STUDIO_MIN_VERSION
-
-
-def validate_cookie_attributes(attributes):
-    """Verify strict Set-Cookie attributes while allowing valid Max-Age ranges."""
-    if not isinstance(attributes, (set, frozenset)):
-        return False
-    required_fixed = {"path=/", "httponly", "samesite=lax"}
-    if not required_fixed < attributes or len(attributes) != 4:
-        return False
-    (extra,) = attributes - required_fixed
-    match = _MAX_AGE.fullmatch(extra)
-    if match is None:
-        return False
-    max_age = int(match.group(1))
-    return MIN_COOKIE_MAX_AGE <= max_age <= MAX_COOKIE_MAX_AGE
 
 
 def validate_sse_connected_data(data):

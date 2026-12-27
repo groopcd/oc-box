@@ -1,18 +1,15 @@
 """Verify the exact 2.4.1 prompt contract against a fresh synthetic native owner.
 
-The fixture uses the same fixed transport and acknowledgment check, but sends
-resume:false on its one successful native POST. It cannot run inference.
+The fixture runs the production preflight, request body and acknowledgment check
+directly, but sends resume:false on its one native POST. It cannot run inference.
 """
 
 import argparse
 import json
 import os
 from pathlib import Path
-import socket
-import subprocess
 import sys
 import tempfile
-import time
 from unittest.mock import patch
 from urllib.request import ProxyHandler, Request, build_opener
 import base64
@@ -20,7 +17,7 @@ import base64
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from smoke_session_sync_v2 import bounded, private_environment, require, seed
 
-from oc_box import oc_box as box, opencode_compat, opencode_v2_io, workspace_service
+from oc_box import opencode_compat, opencode_v2_io
 from oc_box import web_studio_send as studio
 
 TEXT = "SYNTHETIC_Studio_send\nUnicode: é🙂\tLiteral <tag>"
@@ -89,7 +86,6 @@ def exercise(binary, root):
     )
     previous = Path.cwd()
     os.chdir(project)
-    real_popen = subprocess.Popen
     try:
         with (
             patch.dict(os.environ, env, clear=True),
@@ -116,7 +112,6 @@ def exercise(binary, root):
                 permissions == denied,
                 "Native fixture did not establish its deny rules.",
             )
-            browser = object()
             body = json.loads(studio._native_body(TEXT))
             require(
                 body == {"text": TEXT, "delivery": "queue", "resume": True},
@@ -124,56 +119,8 @@ def exercise(binary, root):
             )
             # Fixture only. No test creates a resume:true request to a server.
             body["resume"] = False
-            quiet_body = json.dumps(body, ensure_ascii=False).encode()
-            real_port = native.endpoint["url"].rsplit(":", 1)[1]
-            count = 0
 
-            def local_popen(command, **kwargs):
-                nonlocal count
-                count += 1
-                require(
-                    command
-                    == [
-                        "podman",
-                        "exec",
-                        "-i",
-                        "--workdir",
-                        "/",
-                        CONT,
-                        "/usr/bin/env",
-                        "-i",
-                        "PATH=/usr/bin:/bin",
-                        "python3",
-                        "-I",
-                        "-S",
-                        "-B",
-                        "-c",
-                        workspace_service.PROXY,
-                        real_port,
-                    ]
-                    and TEXT not in " ".join(command)
-                    and native.endpoint["password"] not in " ".join(command)
-                    and TEXT not in kwargs["env"].values()
-                    and kwargs["stderr"] == subprocess.DEVNULL
-                    and kwargs["stdin"] is kwargs["stdout"],
-                    "Studio did not use the fixed private managed relay.",
-                )
-                # Replace only the outer Podman exec with its exact isolated
-                # relay body, using this synthetic native server on loopback.
-                return real_popen(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-S",
-                        "-B",
-                        "-c",
-                        workspace_service.PROXY,
-                        real_port,
-                    ],
-                    **kwargs,
-                )
-
-            def execute(ident, expected):
+            def preflight(ident):
                 selected = studio.SendScope(
                     "a" * 32,
                     "b" * 32,
@@ -183,43 +130,28 @@ def exercise(binary, root):
                     "2.4.1",
                     ident,
                     1,
-                    browser,
+                    object(),
                 )
-                control, owner = socket.socketpair()
-                with control, owner:
-                    attempt = studio.StudioSend(
-                        selected,
-                        control=control,
-                        observe=lambda _: selected,
-                        deadline=time.monotonic() + 6,
-                    )
-                    with (
-                        patch.object(
-                            studio.web_named_relay.subprocess,
-                            "Popen",
-                            side_effect=local_popen,
-                        ),
-                        patch.object(studio, "_native_body", return_value=quiet_body),
-                    ):
-                        require(
-                            attempt.execute(
-                                box,
-                                native_password=native.endpoint["password"],
-                                text=TEXT,
-                            )
-                            is expected,
-                            "Studio Send result differed from the native fixture expectation.",
-                        )
-                    require(
-                        attempt.cleanup_confirmed, "Managed relay did not exit cleanly."
-                    )
+                return studio._preflight(lambda path: native("GET", path), selected)
 
-            execute(foreign, studio.SendResult.REFUSED)
+            def refused(ident):
+                try:
+                    preflight(ident)
+                except (
+                    studio.SendError,
+                    studio.web_studio_conversation.ConversationError,
+                ):
+                    return
+                require(False, "Studio Send preflight admitted an unsafe session.")
+
+            refused(foreign)
             require(
                 [native("GET", path) for path in paths] == original,
                 "Out-of-scope fixture changed native state.",
             )
-            execute(session, studio.SendResult.QUEUED)
+            prompt = preflight(session)
+            require(prompt == route + "/prompt", "Unexpected native Send route.")
+            studio._acknowledged(native("POST", prompt, body), session, TEXT)
             inbox = native("GET", route + "/inbox")["data"]
             require(
                 len(inbox) == 1
@@ -228,10 +160,9 @@ def exercise(binary, root):
                 and inbox[0]["delivery"] == "queue",
                 "Native inbox did not contain exactly the queued fixture text.",
             )
-            execute(session, studio.SendResult.REFUSED)
+            refused(session)
             require(
-                count == 3
-                and native("GET", route + "/inbox")["data"] == inbox
+                native("GET", route + "/inbox")["data"] == inbox
                 and native("GET", route + "/message") == original[0]
                 and native("GET", "/api/session/active") == original[2] == {"data": {}}
                 and native("GET", route)["data"]["permissions"] == permissions

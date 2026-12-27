@@ -2,7 +2,6 @@
 """Compare a saved import and container transcript without printing their text."""
 
 import argparse
-import importlib.util
 import json
 from pathlib import Path
 import sys

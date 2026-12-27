@@ -29,7 +29,6 @@ if App is not None:
     from oc_box.tui_clipboard import (
         MAX_CLIPBOARD_BYTES,
         ClipboardActions,
-        ClipboardBar,
         ClipboardInput,
         SelectableDataTable,
         SelectableRichLog,
@@ -98,7 +97,6 @@ if App is not None:
                 id="log", min_width=80, max_lines=8, auto_scroll=False
             )
             yield Select([("Visible choice", "visible")], value="visible")
-            yield ClipboardBar()
             yield Button("Disabled action label", id="action", disabled=True)
             yield Button("Ordinary action label", id="actionable")
 
@@ -138,7 +136,6 @@ if App is not None:
                 yield ClipboardInput(
                     "modal input", id="modal-input", select_on_focus=False
                 )
-                yield ClipboardBar()
 
 
 @unittest.skipIf(App is None, "optional Textual not installed")
@@ -279,7 +276,6 @@ class ClipboardTests(FastAsyncioTestCase):
         async with app.run_test(size=(80, 36)) as pilot:
             search = app.query_one("#search", Input)
             self.assertFalse(app.query("#copy-selection, #copy-view, #paste-copied"))
-            self.assertEqual(app.query_one(ClipboardBar).region.height, 0)
             await self.drag(
                 app,
                 pilot,
@@ -363,7 +359,6 @@ class ClipboardTests(FastAsyncioTestCase):
             await app.push_screen(SyntheticModal())
             await pilot.pause()
             self.assertFalse(app.screen.query(Button))
-            self.assertEqual(app.screen.query_one(ClipboardBar).region.height, 0)
             await pilot.press("ctrl+shift+y")
             self.assertIn("Synthetic modal message", app.clipboard)
             self.assertIn("modal input", app.clipboard)

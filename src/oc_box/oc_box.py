@@ -6524,7 +6524,6 @@ def _history_failure_reason(error):
 
 
 _HISTORY_FAILURE_DETAILS = history_sync_reporting._HISTORY_FAILURE_DETAILS
-_HISTORY_PHASES = history_sync_reporting._HISTORY_PHASES
 _HISTORY_SOURCE_INSPECT_FIRST = history_sync_reporting._HISTORY_SOURCE_INSPECT_FIRST
 
 

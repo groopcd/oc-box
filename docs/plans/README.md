@@ -35,7 +35,7 @@ updates are distinct; read its source and scope qualifications.
   follow-up read in Send-only mode.
 - [Conversation reader](web-studio-conversation.md): bounded transcript
   projection.
-- [Text Send](web-studio-send.md): the strict send operation and its outcomes.
+- [Text Send](web-studio-send.md): the strict send checks and their outcomes.
 - [Transcript view](web-studio-transcript-view.md): plain-text transcript
   component.
 - [Composer smoke receipt](web-studio-composer-view.md): dated browser check of

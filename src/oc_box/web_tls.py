@@ -3,7 +3,6 @@
 import base64
 import os
 import re
-import shutil
 import ssl
 import stat
 from contextlib import ExitStack, contextmanager
@@ -19,7 +18,6 @@ else:
 _CERT_LIMIT = 96 * 1024
 _KEY_LIMIT = 32 * 1024
 _CERT_COUNT = 8
-_HELPER_PATH = "/usr/local/bin:/usr/bin:/bin"
 _DIRECTORY_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _ORIGIN = re.compile(
     r"https://([a-z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?", re.IGNORECASE | re.ASCII
@@ -94,13 +92,6 @@ def parse_https_origin(origin: str) -> HTTPSOrigin:
         if address.is_unspecified:
             raise WebTLSError("origin")
     return HTTPSOrigin(hostname, port)
-
-
-def find_helper(name: str) -> str | None:
-    """Check the system path only; a discovered path is not permission to execute."""
-    if name not in ("mkcert", "certutil"):
-        return None
-    return shutil.which(name, path=_HELPER_PATH)
 
 
 def _pin_file(path, stack):

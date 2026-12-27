@@ -43,13 +43,23 @@ _PASSWORD = "a" * 42 + "A"  # Synthetic guest readiness record.
 _BASIC = "Basic " + base64.b64encode(("opencode:" + _PASSWORD).encode()).decode()
 _COOKIE = "r" * 10 + "." + "s" * 43
 _ENTRY = b'<!doctype html><html><script type="module" src="/fixture-module.js"></script></html>'
+_ENTRY_CSP = (
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' "
+    "'sha256-DvjbVLSCqgtwL7bnRLffODAPpW63X4inV+gVnQBZwBw='; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; "
+    "font-src 'self' data:; media-src 'self' data: blob:; connect-src * data: blob:; "
+    "worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:"
+)
+_CHUNKED_ENTRY_CSP = _ENTRY_CSP.replace(
+    "media-src 'self' data: blob:", "media-src 'self' data:"
+)
 
 
 def _entry_reply(body):
     return (
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
         "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n"
-        f"Content-Security-Policy: {pair_transport._ENTRY_CSP}\r\n"
+        f"Content-Security-Policy: {_ENTRY_CSP}\r\n"
         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
     ).encode("ascii") + body
 
@@ -138,7 +148,7 @@ class NativeCacheHeaderTests(unittest.TestCase):
         self.assertTrue(
             pair_transport._checked_stock_reply(_ENTRY_REPLY, site, html=True)
         )
-        policy = f"Content-Security-Policy: {pair_transport._ENTRY_CSP}\r\n".encode()
+        policy = f"Content-Security-Policy: {_ENTRY_CSP}\r\n".encode()
         bare = _ENTRY_REPLY.replace(policy, b"")
         head, _, body = bare.partition(b"\r\n\r\n")
         chunked = (
@@ -1304,14 +1314,10 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
                 b"Transfer-Encoding: chunked\r\nVary: Origin, Accept-Encoding\r\n"
                 b"Connection: close\r\nCache-Control: no-cache\r\n"
                 b"X-Content-Type-Options: nosniff\r\nContent-Security-Policy: "
-                + pair_transport._CHUNKED_ENTRY_CSP.encode("ascii")
+                + _CHUNKED_ENTRY_CSP.encode("ascii")
                 + b"\r\n\r\n24b9\r\n"
                 + entry
                 + b"\r\n0\r\n\r\n"
-            )
-            # Substitute synthetic entry bytes for the pin, not the admission check.
-            stack.enter_context(
-                patch.object(pair_transport, "_ENTRY_SHA256", sha256(entry).hexdigest())
             )
             state, _, pair, _ = self.postpair(
                 stack,
@@ -1514,12 +1520,9 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
                 b"Content-Length: 9401\r\nConnection: close\r\nCache-Control: no-cache\r\n"
                 b"X-Content-Type-Options: nosniff\r\nContent-Security-Policy: "
-                + pair_transport._ENTRY_CSP.encode("ascii")
+                + _ENTRY_CSP.encode("ascii")
                 + b"\r\n\r\n"
                 + entry
-            )
-            stack.enter_context(
-                patch.object(pair_transport, "_ENTRY_SHA256", sha256(entry).hexdigest())
             )
             state, _, pair, _ = self.postpair(
                 stack,

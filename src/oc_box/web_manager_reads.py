@@ -10,7 +10,6 @@ import re
 import subprocess
 from threading import Lock
 from time import monotonic
-from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 if __package__:
@@ -23,7 +22,6 @@ if __package__:
         web_manager_data,
         web_manager_owner as owners,
         web_named_protocol,
-        web_named_headers,
     )
 else:
     import history_recovery
@@ -34,7 +32,6 @@ else:
     import web_manager_data
     import web_manager_owner as owners
     import web_named_protocol
-    import web_named_headers
 
 
 class ReadKind(Enum):
@@ -52,17 +49,8 @@ _CAPABILITY = {
     ReadKind.STORAGE: web_manager_access.Capability.STORAGE,
     ReadKind.MEASURE: web_manager_access.Capability.STORAGE_MEASURE,
 }
-_READ_PREFIX = "/auth/oc-box-manager/"
-_LOG_QUERY = re.compile(
-    r"logs\?source=(activity|preparation)&level=(debug|info|warn|error)"
-)
 _INSPECT_LIMIT = 1024 * 1024
 _SIZE_OUTPUT_LIMIT = 64
-
-
-class ManagerReadBusy(ValueError):
-    def __init__(self):
-        super().__init__("Another manager snapshot is in progress.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,69 +82,6 @@ class ReadQuery:
             raise web_manager_data.ManagerDataError()
 
 
-def parse_read(scope, *, actual_origin, method, target, headers, body):
-    """Translate fixed request fields from a trusted isolated listener.
-
-    The private HTTP parser must already have consumed exactly one framed
-    request. This check is not browser authentication, host approval, or a
-    substitute for the original listener's identity check. Never expose this
-    adapter on the native origin.
-    """
-    if (
-        type(scope) is not web_manager_access.ManagerScope
-        or type(actual_origin) is not str
-        or actual_origin != scope.manager_origin
-        or type(method) is not str
-        or method not in ("GET", "POST")
-        or type(target) is not str
-        or len(target) > 128
-        or not target.startswith(_READ_PREFIX)
-        or type(body) is not bytes
-        or body
-    ):
-        raise web_manager_data.ManagerDataError()
-    try:
-        fields = web_named_headers._fields(
-            headers, scope.manager_origin.removeprefix("http://")
-        )
-        referer = fields.get("referer")
-        if referer is not None:
-            parsed = urlsplit(referer)
-            if parsed.scheme + "://" + parsed.netloc != scope.manager_origin:
-                raise web_manager_data.ManagerDataError()
-    except ValueError:
-        raise web_manager_data.ManagerDataError() from None
-    origin = fields.get("origin")
-    if (
-        origin not in (None, scope.manager_origin)
-        or (method == "POST" and origin is None)
-        or fields.get("sec-fetch-site") != "same-origin"
-        or fields.get("sec-fetch-dest") != "empty"
-        or fields.get("sec-fetch-mode") not in ("cors", "same-origin")
-        or fields.get("accept") != "application/json"
-        or fields.get("content-length", "0") != "0"
-        or {"transfer-encoding", "upgrade", "cookie", "expect", "trailer"}
-        & fields.keys()
-        or any(
-            part.strip().lower() == "upgrade"
-            for part in fields.get("connection", "").split(",")
-        )
-    ):
-        raise web_manager_data.ManagerDataError()
-    route = target.removeprefix(_READ_PREFIX)
-    if method == "POST" and route == "measure":
-        return ReadQuery(ReadKind.MEASURE)
-    if method == "GET":
-        if route == "status":
-            return ReadQuery(ReadKind.STATUS)
-        if route == "storage":
-            return ReadQuery(ReadKind.STORAGE)
-        match = _LOG_QUERY.fullmatch(route)
-        if match is not None:
-            return ReadQuery(ReadKind.LOGS, *match.groups())
-    raise web_manager_data.ManagerDataError()
-
-
 _OWNER_CPU_SAMPLERS_LOCK = Lock()
 _OWNER_CPU_SAMPLERS = WeakKeyDictionary()
 
@@ -179,7 +104,7 @@ class WorkspaceReportCollector:
 
     Construct only from the host's scope and its verified record. This does
     not establish that the workspace owner or the browser is still current;
-    ``ManagerReads`` performs those independent checks around every use.
+    the caller performs those independent checks around every use.
     Raw reports are private until projected.
     """
 
@@ -530,62 +455,3 @@ def _original_report(
         web_manager_data.project_status if status else web_manager_data.project_storage
     )
     return project(report, scope, live_scope=scope)
-
-
-class ManagerReads:
-    """Run one bounded read at a time; recheck before returning any result.
-
-    ``collect(scope, *, scan_storage)`` is a trusted host adapter on the
-    original verified registration. It must use one validated workspace with
-    bounded existing report/engine helpers. The browser never supplies a
-    registration, path, command, credential or alternate source. The transport
-    still owns authentication, request framing, and exact worker retirement.
-    """
-
-    def __init__(self, access, *, collect):
-        if type(access) is not web_manager_access.ManagerAccess or not callable(
-            collect
-        ):
-            raise web_manager_data.ManagerDataError()
-        self._access = access
-        self._collect = collect
-        self._running = Lock()
-
-    def read(self, grant, *, browser, origin, query):
-        # This older adapter has no original native owner/catalog evidence.
-        if type(query) is not ReadQuery or query.kind is ReadKind.SESSIONS:
-            raise web_manager_data.ManagerDataError()
-        arguments = {
-            "browser": browser,
-            "origin": origin,
-            "capability": _CAPABILITY[query.kind],
-        }
-        if not self._running.acquire(blocking=False):
-            raise ManagerReadBusy()
-        try:
-            source = self._access.require(grant, **arguments)
-            scope = web_manager_data.WorkspaceScope(
-                source.workspace_id, source.container_id
-            )
-            if query.kind is ReadKind.LOGS:
-                result = web_manager_data.read_logs(
-                    scope, live_scope=scope, source=query.source, level=query.level
-                )
-            else:
-                try:
-                    report = self._collect(
-                        scope, scan_storage=query.kind is ReadKind.MEASURE
-                    )
-                except Exception:  # noqa: BLE001 - no raw engine or path errors.
-                    raise web_manager_data.ManagerDataError() from None
-                project = (
-                    web_manager_data.project_status
-                    if query.kind is ReadKind.STATUS
-                    else web_manager_data.project_storage
-                )
-                result = project(report, scope, live_scope=scope)
-            if self._access.require(grant, **arguments) is not source:
-                raise web_manager_data.ManagerDataError()
-            return result
-        finally:
-            self._running.release()

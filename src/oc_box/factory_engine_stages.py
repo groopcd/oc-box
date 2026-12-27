@@ -1185,7 +1185,6 @@ def recover(project):
 _BUNDLE_LIMIT = 256 * 1024 * 1024  # all bundles of one step together
 _REPORT_LIMIT = 192 * 1024 * 1024
 _DIFF_LIMIT = 8 * 1024 * 1024
-_INLINE_DIFF = 128 * 1024  # larger diffs reach a reviewer as a file
 _FILE_SHOWN = 1024 * 1024
 _PAGE = 64 * 1024  # characters; below the 1 MiB protocol line however escaped
 _TAIL = 64 * 1024

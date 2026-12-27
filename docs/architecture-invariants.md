@@ -1343,7 +1343,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   view. For native releases returning a JSON pairing token, keep the
   native token server-side and issue a listener-local HttpOnly cookie. Keep the
   selected root, asset bounds, and owner checks in place for restricted Studio.
-- **Saved tab membership (`native_tabs.py`, `web_sessions.py`)**: No private
+- **Saved tab membership (`native_tabs.py`, `workspace_service.py`)**: No private
   native-store seeding, asset patches, or nested wrappers. Preserve
   authenticated `/auth/` routing and native cookie/Origin checks.
   Explicit session selection wins; fresh reports supply ordered membership and
@@ -1354,7 +1354,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   file keyed by the exact private server URL; the normal owner keeps that
   loopback URL stable across launches. Never enumerate remote tab stores or
   create a native service registration to influence the storage key.
-  Refusals retain the existing unavailable/index behavior and native Home
+  Refusals retain the existing unavailable behavior and native Home
   option. Keep the exact automatic startup allowlist. On other
   stable V2 releases, attached clients may select an open root from a fresh
   report with tabs enabled from the exact owner TUI, verified through the same

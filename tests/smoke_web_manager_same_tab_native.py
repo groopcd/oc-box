@@ -120,7 +120,8 @@ def pairing_wire(port, authority, origin, sibling, auth):
         name == web_native_pair._cookie_name(authority)
         and web_native_pair._VALUE.fullmatch(value)
         and len(attributes) == 4
-        and {attr.lower() for attr in attributes} == web_native_pair._ATTRIBUTES,
+        and {attr.lower() for attr in attributes}
+        == {"max-age=2592000", "path=/", "httponly", "samesite=lax"},
         "Unexpected native pairing cookie attributes.",
     )
     statuses = []

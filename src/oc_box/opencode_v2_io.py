@@ -1339,10 +1339,6 @@ def _purge_store_inventory(connection, directory):
     return _purge_projection()["_purge_store_inventory"](connection, directory)
 
 
-def _purge_no_native_revert(info):
-    return _purge_projection()["_purge_no_native_revert"](info)
-
-
 def _purge_session_inventory(request, directory, expected, deadline, *, transcripts):
     return _purge_projection()["session_inventory"](
         request, directory, expected, deadline, transcripts=transcripts

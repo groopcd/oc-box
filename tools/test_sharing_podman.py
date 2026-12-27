@@ -17,7 +17,6 @@ import errno
 import fcntl
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -30,12 +29,10 @@ import signal
 import stat
 import subprocess
 import sys
-import tarfile
 import termios
 import threading
 import time
 import traceback
-from types import SimpleNamespace
 from unittest.mock import patch
 
 FORMAT = "oc-box-sharing-host-v1"

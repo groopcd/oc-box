@@ -260,17 +260,6 @@ class SessionCatalog:
         self._previews.clear()
         return values
 
-    def retained_session(self, session_id, *, directory):
-        """Return a copy from the completed directory-scoped inventory, no I/O."""
-        self._validate_binding()
-        session_identity(self.origin, self.store, session_id)
-        if not _directory(directory) or self._snapshot_directory != directory:
-            _fail("snapshot-required")
-        expected = self._snapshots.get(session_id)
-        if expected is None or expected["location"]["directory"] != directory:
-            _fail("snapshot-required")
-        return copy.deepcopy(expected)
-
     def read_session(self, ident):
         """Read exact normalized metadata without changing the catalog selection."""
         self._validate_binding()
@@ -338,17 +327,6 @@ class SessionCatalog:
     def archive(self, session_id, archived):
         """PATCH only the selected native session; 204/None is success."""
         self._archive(session_id, archived)
-
-    def archive_reviewed(self, session_id, archived, *, authorize):
-        """Gate the same PATCH with the final snapshot and exact addressed IDs.
-
-        ``authorize(snapshot, ids, ownership)`` runs just before the PATCH.
-        Returned IDs describe the request, not observed native effects; the
-        caller must independently verify them with a fresh metadata read.
-        """
-        if not callable(authorize):
-            _fail("archive-authorization")
-        return self._archive(session_id, archived, authorize=authorize)
 
     def _archive(self, session_id, archived, *, authorize=None):
         self._validate_binding()
@@ -434,12 +412,6 @@ class SessionCatalog:
     def prepare_delete(self, session_id):
         return self._prepare_delete(session_id)
 
-    def prepare_reviewed_delete(self, session_id, *, check_tree):
-        """Check the complete cascade's scope before per-session requests."""
-        if not callable(check_tree):
-            _fail("delete-scope")
-        return self._prepare_delete(session_id, check_tree=check_tree)
-
     def _prepare_delete(self, session_id, *, check_tree=None):
         self._validate_binding()
         session_identity(self.origin, self.store, session_id)
@@ -481,24 +453,9 @@ class SessionCatalog:
             _fail("snapshot-changed")
         return selected, ownership
 
-    def revalidate_reviewed_delete(self, preview):
-        """Recheck the original preview without producing a replacement token."""
-        self._validate_delete_preview(preview, reviewed=True)
-
     def delete(self, preview):
         """Revalidate confirmed origin, full tree, identity and quiet ownership."""
         self._delete(preview)
-
-    def delete_reviewed(self, preview, *, authorize, verifying):
-        """Review one native cascade and verify its observable ID delta.
-
-        The final validated inventory and DELETE are not a native transaction.
-        ``authorize`` must approve the exact final rows, IDs and ownership.
-        ``verifying`` rechecks authority after the native acknowledgement.
-        """
-        if not callable(authorize) or not callable(verifying):
-            _fail("delete-authorization")
-        return self._delete(preview, authorize=authorize, verifying=verifying)
 
     def _delete(self, preview, *, authorize=None, verifying=None):
         reviewed = authorize is not None

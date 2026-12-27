@@ -102,7 +102,6 @@ _GROUPS = (
     ("done", "DONE", "$success"),
     ("failed", "FAILED", "$error"),
 )
-_COLOURS = {group: colour for group, _, colour in _GROUPS}
 # The short forms of the stage names, where the long ones do not fit.
 _SHORT_STAGES = {**STAGE_NAMES, "build": "Build"}
 _STAGE_MARKS = {

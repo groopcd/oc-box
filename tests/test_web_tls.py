@@ -72,25 +72,6 @@ class OriginTests(unittest.TestCase):
                 web_tls.parse_https_origin(raw)
             self.assertEqual(error.exception.code, "origin")
 
-    def test_helper_discovery_ignores_ambient_path_and_does_not_execute_tools(self):
-        with (
-            patch.dict(os.environ, {"PATH": "/untrusted"}),
-            patch.object(
-                shutil, "which", side_effect=["/usr/bin/mkcert", None]
-            ) as which,
-            patch.object(
-                subprocess, "Popen", side_effect=AssertionError("unexpected execution")
-            ),
-        ):
-            self.assertEqual(web_tls.find_helper("mkcert"), "/usr/bin/mkcert")
-            self.assertIsNone(web_tls.find_helper("certutil"))
-            self.assertIsNone(web_tls.find_helper("/untrusted/mkcert"))
-        self.assertEqual(
-            [call.args for call in which.call_args_list], [("mkcert",), ("certutil",)]
-        )
-        for call in which.call_args_list:
-            self.assertEqual(call.kwargs, {"path": "/usr/local/bin:/usr/bin:/bin"})
-
 
 _OPENSSL = shutil.which("openssl", path="/usr/bin:/bin")
 

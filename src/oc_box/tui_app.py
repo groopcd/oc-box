@@ -868,9 +868,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self.favorites = (
             FavoriteStore(backend.box.state_root() / "ui") if backend.box else None
         )
-        self._refreshing = self._logging = self._session_busy = self._terminal_busy = (
-            False
-        )
+        self._session_busy = self._terminal_busy = False
         self._storage_scanning = False
         self._limit_draft = None
         self._limit_attempt = None
@@ -2158,7 +2156,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         # A fix needs a new read even if polling was already in progress.
         if not self._status_lock.acquire(blocking=after_fix is not None):
             return
-        self._refreshing = True
         self._last_report = time.monotonic()
         try:
             revision = self._limit_revision
@@ -2177,7 +2174,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                     else f"{message} No recovery was attempted.",
                 )
         finally:
-            self._refreshing = False
             self._status_lock.release()
 
     def _apply_report(self, report, scanned, limit_revision=None):
@@ -3127,7 +3123,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     def refresh_logs(self):
         if not self._log_lock.acquire(blocking=False):
             return
-        self._logging = True
         self._last_logs = time.monotonic()
         private_request = self._private_log_request
         podman_request = self._podman_request
@@ -3161,7 +3156,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                     "Log source unavailable; retained entries remain searchable.",
                 )
         finally:
-            self._logging = False
             self._log_lock.release()
             if self.is_running:
                 if private_request != self._private_log_request or (

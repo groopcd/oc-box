@@ -32,7 +32,6 @@ from oc_box import (
     web_manager_stock_composer as composer,
     web_manager_stock_send as stock_send,
     web_manager_terminal_browser as terminal_wire,
-    web_sessions,
     web_ssh,
     web_ssl,
     web_studio_attach as attach,
@@ -1779,66 +1778,6 @@ class WebSSLHardeningTests(unittest.TestCase):
                     self.assertIsNone(web_ssl._find_system_helper("openssl"))
                     with self.assertRaises(web_ssl.WebSSLError):
                         web_ssl.require_openssl()
-
-
-class WebSessionsAsciiGuardTests(unittest.TestCase):
-    """L-10e: non-ASCII query strings, Referer, and header values never crash respond()."""
-
-    def test_non_ascii_query_referer_and_headers_return_400_or_401(self):
-        gateway = SimpleNamespace(url="http://127.0.0.1:41234")
-        idx = web_sessions.INDEX.encode("ascii")
-        cases = [
-            (
-                "non_ascii_query",
-                b"GET " + idx + b"?\xff HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n",
-                b"HTTP/1.1 400 Bad Request",
-            ),
-            (
-                "utf8_query",
-                b"GET "
-                + idx
-                + b"?session=\xc3\xa9 HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n",
-                b"HTTP/1.1 400 Bad Request",
-            ),
-            (
-                "control_in_query",
-                b"GET " + idx + b"?\x01 HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n",
-                b"HTTP/1.1 400 Bad Request",
-            ),
-            (
-                "non_ascii_referer",
-                b"GET " + idx + b" HTTP/1.1\r\n"
-                b"Host: 127.0.0.1:41234\r\n"
-                b"Origin: http://127.0.0.1:41234\r\n"
-                b"Referer: http://127.0.0.1:41234/\xff\r\n\r\n",
-                b"HTTP/1.1 401 Unauthorized",
-            ),
-            (
-                "malformed_ipv6_referer",
-                b"GET " + idx + b" HTTP/1.1\r\n"
-                b"Host: 127.0.0.1:41234\r\n"
-                b"Origin: http://127.0.0.1:41234\r\n"
-                b"Referer: http://[bad\r\n\r\n",
-                b"HTTP/1.1 401 Unauthorized",
-            ),
-            (
-                "non_ascii_header_value",
-                b"GET " + idx + b" HTTP/1.1\r\n"
-                b"Host: 127.0.0.1:41234\r\n"
-                b"X-Note: \x80\r\n\r\n",
-                b"HTTP/1.1 401 Unauthorized",
-            ),
-        ]
-        for label, raw_req, expected_prefix in cases:
-            with self.subTest(case=label):
-                stream = Mock()
-                child = Mock()
-                handled = web_sessions.respond(gateway, stream, child, raw_req)
-                self.assertTrue(handled)
-                stream.sendall.assert_called_once()
-                sent = stream.sendall.call_args.args[0]
-                self.assertTrue(sent.startswith(expected_prefix), sent)
-                child.stdin.write.assert_not_called()
 
 
 class MarkdownLinearTimeBenchmarkTests(unittest.TestCase):

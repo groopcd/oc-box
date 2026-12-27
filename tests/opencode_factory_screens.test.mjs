@@ -10,7 +10,7 @@ import { test } from "node:test"
 import {
   AGENT_OPTIONS, allows, answers, answersFor, appliable, APPLY_TIMEOUT, applyRun, APPROVAL_OPTIONS,
   approvable, ARM_MS, binding, builders, confirmationGone, refusedText,
-  capable, channelName, checksWithOutput, clampTop, clearText, confirmOptions, cover, covered,
+  capable, checksWithOutput, clampTop, clearText, confirmOptions, cover, covered,
   counted, createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, DWELL_MS,
   headerText, keepsWork, restored,
   ensureFactory, gate, HIDDEN_NOTICE, HIDDEN_PATTERNS_NOTICE, joinPages, modelList, normalize,
@@ -591,7 +591,6 @@ test("the screens are offered for an orchestrator that answers or may be started
   }
   assert.equal(await answers(async () => ({ ok: false, error: "unavailable" })), "")
   assert.equal(await answers(createChannel("b".repeat(32), { directory: "/nonexistent" })), "channel")
-  assert.ok(channelName("0".repeat(32)) && !channelName("../x") && !channelName(undefined))
   const fn = () => {}
   const context = {
     ui: { router: { register: fn, navigate: fn, current: fn }, dialog: { select: fn, set: fn, prompt: fn } },

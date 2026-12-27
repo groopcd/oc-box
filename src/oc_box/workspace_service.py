@@ -26,7 +26,6 @@ import stat
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from urllib.parse import urlparse
@@ -452,9 +451,8 @@ class HistorySource:
 
     def __enter__(self):
         if __package__:
-            from . import history_reader, opencode_v2_io as bridge
+            from . import opencode_v2_io as bridge
         else:
-            import history_reader
             import opencode_v2_io as bridge
 
         if self.started:

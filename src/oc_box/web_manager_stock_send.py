@@ -10,7 +10,6 @@ else:
     import web_native_pair as native
 
 
-VERSION = "2.4.1"
 MAX_BODY = 8192
 MAX_REPLY = 16384
 MAX_IDS = 16  # No eviction within the original launch, even on failure.

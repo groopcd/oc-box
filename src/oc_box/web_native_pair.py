@@ -51,7 +51,6 @@ _VALUE = re.compile(r"[A-Za-z0-9_-]{10}\.[A-Za-z0-9_-]{43}")
 _VALUE_SIZE = 54
 _BASIC_PREFIX = "basic:"
 _BRIDGE_MAX = _VALUE_SIZE + len(_BASIC_PREFIX)
-_ATTRIBUTES = {"max-age=2592000", "path=/", "httponly", "samesite=lax"}
 _FIXED_COOKIE_ATTRIBUTES = frozenset(("path=/", "httponly", "samesite=lax"))
 _COOKIE_MAX_AGE = re.compile(r"max-age=([1-9][0-9]{0,8})")
 

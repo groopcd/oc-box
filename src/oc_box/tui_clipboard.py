@@ -16,7 +16,6 @@ from rich.text import Text
 from textual import events
 from textual.binding import Binding
 from textual.content import Content
-from textual.containers import Horizontal
 from textual.errors import NoWidget
 from textual.geometry import Region
 from textual.screen import ModalScreen
@@ -651,17 +650,6 @@ class ClipboardInput(SelectableViewport, Input):
             return
         if self.app.copy_to_clipboard(self.selected_text) is not False:
             self.delete_selection()
-
-
-class ClipboardBar(Horizontal):
-    """Invisible compatibility placeholder; clipboard actions use shortcuts."""
-
-    DEFAULT_CSS = """
-    ClipboardBar { display: none; height: 0; }
-    """
-
-    def on_mount(self):
-        self.app.enable_text_selection(self.screen)
 
 
 class ClipboardHelp(ModalScreen):

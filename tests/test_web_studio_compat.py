@@ -44,12 +44,12 @@ class StudioCompatTests(unittest.TestCase):
 
     def test_cookie_attributes_accept_24x_and_25x_max_age_and_refuse_unsafe(self):
         self.assertTrue(
-            compat.validate_cookie_attributes(
+            native_pair._valid_cookie_attributes(
                 {"max-age=2592000", "path=/", "httponly", "samesite=lax"}
             )
         )
         self.assertTrue(
-            compat.validate_cookie_attributes(
+            native_pair._valid_cookie_attributes(
                 {"max-age=34560000", "path=/", "httponly", "samesite=lax"}
             )
         )
@@ -61,7 +61,7 @@ class StudioCompatTests(unittest.TestCase):
             {"max-age=2592000", "path=/", "samesite=lax"},
             {"max-age=2592000", "path=/", "httponly", "samesite=lax", "domain=evil"},
         ):
-            self.assertFalse(compat.validate_cookie_attributes(bad), bad)
+            self.assertFalse(native_pair._valid_cookie_attributes(bad), bad)
 
     def test_sse_server_connected_accepts_empty_and_250_stream_uuid(self):
         self.assertTrue(compat.validate_sse_connected_data({}))

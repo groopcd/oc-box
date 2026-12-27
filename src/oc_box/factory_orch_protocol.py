@@ -131,9 +131,7 @@ INSTALL_SECONDS = 30 * 60  # before a system install counts as unconfirmed
 VERDICT_BYTES = 400  # what the supervisor tells the agent
 IDLE_SECONDS = 30 * 60
 GRACE_SECONDS = 60  # without its window, after the last run: time to read it
-PING_SECONDS = 60
 ENGINE_LINE_LIMIT = 1024 * 1024
-NOTE_PORT = 47814
 
 # ---- closed sets --------------------------------------------------------------
 SOURCES = ("cli", "terminal", "textual", "studio")

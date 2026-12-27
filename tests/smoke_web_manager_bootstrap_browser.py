@@ -12,7 +12,6 @@ lifecycle are synthetic; no real manager grant, host prompt, or route is wired.
 import argparse
 from contextlib import contextmanager
 from hashlib import sha256
-from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -446,81 +445,6 @@ class Experiment:
         )
         return True
 
-    def respond(self, gateway, stream, child, raw):
-        # Exact fixture interception. Non-fixture requests retain ordinary
-        # Gateway dispatch, including later native shell and the native iframe.
-        head, _, body = raw.partition(b"\r\n\r\n")
-        line, _, rest = head.partition(b"\r\n")
-        if line not in (
-            f"GET {self.pair_path} HTTP/1.1".encode(),
-            f"GET {_START} HTTP/1.1".encode(),
-        ):
-            return studio_respond(gateway, stream, child, raw)
-        if body:
-            return self.http(stream, "401 Unauthorized")
-        fields = {}
-        for field in rest.split(b"\r\n"):
-            key, colon, value = field.partition(b":")
-            if not colon or key.lower() in fields:
-                return self.http(stream, "401 Unauthorized")
-            fields[key.lower()] = value.strip()
-        authority = urlsplit(gateway.url).netloc
-        if fields.get(b"host") != authority.encode() or gateway is not self.gateway:
-            return self.http(stream, "401 Unauthorized")
-        if line.startswith(f"GET {self.pair_path} ".encode()):
-            with self.lock:
-                if self.pair_attempted:
-                    return self.http(stream, "401 Unauthorized")
-                self.pair_attempted = True
-            try:
-                upstream = web_native_pair._reply(read_native(child, raw))
-                value = web_native_pair._parse_cookie(upstream, authority)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                return self.http(stream, "401 Unauthorized")
-            self.cookie_hash = digest(
-                (web_native_pair._cookie_name(authority) + "=" + value).encode()
-            )
-            return self.http(
-                stream,
-                "302 Found",
-                headers=(
-                    ("Location", _START),
-                    ("Set-Cookie", upstream[1]["set-cookie"][0]),
-                ),
-            )
-        with self.lock:
-            self.bootstrap_hits += 1
-            if (
-                not self.allow
-                or self.manager_hash is None
-                or self.ticket is not None
-                or self.accepted
-                or self.cookie_hash != digest(fields.get(b"cookie", b""))
-            ):
-                return self.http(stream, "401 Unauthorized")
-            token = secrets.token_urlsafe(32)
-            self.ticket = digest(token.encode())
-            self.deadline = monotonic() + 30
-        body = f"""<!doctype html><title>Fixture first document</title>
-        <form method="post" target="_blank" rel="noopener" action="{escape(self.manager + _CLAIM)}">
-        <input type="hidden" name="ticket" value="{token}">
-        <button id="companion">Continue to the isolated companion</button></form>""".encode()
-        return self.http(
-            stream,
-            "200 OK",
-            body,
-            # Keep the pairing path and any payload out of the referrer while
-            # avoiding Chromium's opaque Origin on a no-referrer form POST.
-            referrer="origin",
-            headers=(
-                (
-                    "Content-Security-Policy",
-                    "default-src 'none'; frame-src 'none'; "
-                    f"frame-ancestors 'none'; base-uri 'none'; form-action {self.manager}",
-                ),
-            ),
-        )
-
     def relay(self, _box, _data, port):
         require(port == urlsplit(self.upstream).port, "Wrong fixture upstream.")
         return box.ContainerCommand(
@@ -540,7 +464,6 @@ class Experiment:
         with (
             listen("127.0.0.1", self.native_handler()) as self.upstream,
             listen("127.0.0.2", self.companion_handler()) as self.manager,
-            patch.object(studio, "respond", side_effect=self.respond),
             patch.object(service, "relay_command", side_effect=self.relay),
             patch.object(service, "web_session_catalog", return_value=inventory),
             service.Gateway(
@@ -565,9 +488,6 @@ class Experiment:
             self.pair_path = "/auth/connect/" + self.code
             self.frame_path = self.gateway.native_session_route("ses_fixture")
             yield self.gateway.url + self.pair_path
-
-
-studio_respond = studio.respond
 
 
 def refused(url, *, token=None, origin=None, cookie=None):

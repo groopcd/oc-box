@@ -2,11 +2,9 @@
 
 import base64
 from contextlib import ExitStack
-from hashlib import sha256
 import json
 import socket
 import unittest
-from unittest.mock import patch
 from urllib.parse import quote_plus
 
 from oc_box import web_manager_stock_composer as composer
@@ -36,14 +34,9 @@ class ComposerTests(fixture.GuestOwnerFixture, unittest.TestCase):
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
                 b"Content-Length: 9401\r\nConnection: close\r\nCache-Control: no-cache\r\n"
                 b"X-Content-Type-Options: nosniff\r\nContent-Security-Policy: "
-                + fixture.pair_transport._ENTRY_CSP.encode("ascii")
+                + fixture._ENTRY_CSP.encode("ascii")
                 + b"\r\n\r\n"
                 + page
-            )
-            stack.enter_context(
-                patch.object(
-                    fixture.pair_transport, "_ENTRY_SHA256", sha256(page).hexdigest()
-                )
             )
             state, _, pair, _ = self.postpair(
                 stack,

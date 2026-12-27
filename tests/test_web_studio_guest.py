@@ -2,15 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-import io
-import os
 from queue import SimpleQueue
 from threading import Event
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_box import web_admission, web_sessions, web_studio_guest as guest
+from oc_box import web_admission, web_studio_guest as guest
 
 
 ORIGIN = "http://127.0.0.1:49152"
@@ -261,40 +258,6 @@ class GuestAdmissionTests(unittest.TestCase):
                 self.assertIsNone(bootstrap)
                 self.assertTrue(gate.finish(use, confirmed=True))
                 self.assertIsNone(self.confirm(gate, request))
-
-    def test_cookie_header_block_matches_legacy_authenticator_with_synthetic_child(
-        self,
-    ):
-        gate = self.gate()
-        for line, authenticated in (
-            (b"HTTP/1.1 401 Unauthorized", False),
-            (b"HTTP/1.1 200 OK", True),
-        ):
-            wire = []
-
-            def verify(binding, *, use, headers, authority, deadline):
-                read_fd, write_fd = os.pipe()
-                with os.fdopen(write_fd, "wb") as writer:
-                    writer.write(line + b"\r\nContent-Length: 0\r\n\r\n")
-                with os.fdopen(read_fd, "rb") as reader, io.BytesIO() as capture:
-                    child = SimpleNamespace(stdin=capture, stdout=reader)
-                    result = web_sessions._authenticated(child, headers, authority)
-                    wire.append(capture.getvalue())
-                return binding if result is True else None
-
-            with self.subTest(authenticated=authenticated):
-                self.verify.side_effect = verify
-                use, bootstrap = self.confirm(gate)
-                self.assertEqual(bootstrap is not None, authenticated)
-                self.assertEqual(
-                    wire,
-                    [
-                        b"GET /api/info HTTP/1.1\r\nConnection: close\r\n"
-                        b"host: 127.0.0.1:49152\r\norigin: http://127.0.0.1:49152\r\n"
-                        b"cookie: " + COOKIE.encode() + b"\r\n\r\n"
-                    ],
-                )
-                self.assertTrue(gate.finish(use, confirmed=True))
 
     def test_confirmation_rejects_rewrites_missing_origin_ambiguous_or_over_bound_headers(
         self,

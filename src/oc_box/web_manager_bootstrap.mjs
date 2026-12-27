@@ -554,7 +554,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const NEW_DRAFT_ID = livePanelsMod?.NEW_CHAT_DRAFT_ID || "__new__";
   let draftModel = null;
   let draftAgent = "";
-  let lastAssistantDigest = "";
   let markSessionOpened = () => {};
   let renameSessionLocal = () => {};
   let setSessionBlink = () => {};
@@ -590,14 +589,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     });
     scrollTranscriptToEnd();
     scheduleChatPoll(450);
-  }
-
-  function assistantDigest(value) {
-    if (!value || !Array.isArray(value.messages)) return "";
-    return value.messages
-      .filter(m => m && m.role === "assistant")
-      .map(m => `${m.id}:${typeof m.text === "string" ? m.text.length : 0}`)
-      .join("|");
   }
 
   async function createNewSession() {
@@ -637,7 +628,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     root = Object.freeze({ sessionID: NEW_DRAFT_ID, generation: root.generation + 1 });
     questions?.clear();
     lastTranscriptKey = "";
-    lastAssistantDigest = "";
     chatActive = false;
     transcript.showDraft?.({ model: draftModel, agent: draftAgent });
     notice.textContent = "";
@@ -656,7 +646,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     draftModel = null;
     draftAgent = "";
     lastTranscriptKey = "";
-    lastAssistantDigest = "";
     markSessionOpened(newSid, sessionItem);
     syncRailActive(newSid, sessionItem?.title || "New chat");
     composer?.refresh();
@@ -850,7 +839,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         transcript.updateEarlier?.();
         composer?.refresh();
         lastTranscriptKey = transcriptKey(root.sessionID, value);
-        lastAssistantDigest = assistantDigest(value);
         syncActivity(value);
         notice.textContent = sample === null ? "" : manual;
         if (first && liveRail) scrollTranscriptToEnd();
@@ -944,9 +932,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       syncActivity(value);
       const nextKey = transcriptKey(sid, value);
       if (nextKey === lastTranscriptKey) return;
-      const nextAsst = assistantDigest(value);
-      const hadPrevKey = lastTranscriptKey.startsWith(sid + "\0");
-      const assistantSpoke = hadPrevKey && nextAsst !== lastAssistantDigest && nextAsst.length > 0;
       const stick = forceScrollEnd ||
         (transcriptMount.scrollHeight - transcriptMount.scrollTop - transcriptMount.clientHeight) < 90;
       const prevTop = transcriptMount.scrollTop;
@@ -956,7 +941,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         transcript.updateEarlier?.();
         composer?.refresh();
         lastTranscriptKey = nextKey;
-        lastAssistantDigest = nextAsst;
         notice.textContent = "";
         forceScrollEnd = false;
         if (stick) scrollTranscriptToEnd();
@@ -1186,7 +1170,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         chatChoice.dataset.session = nextID;
         syncRailActive(nextID, nextTitle);
         lastTranscriptKey = transcriptKey(nextID, value);
-        lastAssistantDigest = assistantDigest(value);
         syncActivity(value);
         notice.textContent = "";
         forceScrollEnd = false;

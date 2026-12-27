@@ -16,8 +16,6 @@ export const ANSWER_BYTES = 1000
 export const MESSAGE_BYTES = 2000
 export const TRANSCRIPT_SHOWN = 512 * 1024 // characters kept of one agent's entries
 
-export const channelName = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value)
-
 // ---- the channel ----------------------------------------------------------------
 
 function parseReply(buffer, id) {

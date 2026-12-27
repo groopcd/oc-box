@@ -30,13 +30,6 @@ MAX_ENCODED = 4 * ((MAX_FILE + 2) // 3)
 ROOT_PREFIX = "oc-box-drop-"
 TOKEN_PATTERN = re.compile(r"[0-9a-f]{32}", re.ASCII)
 NAME_PATTERN = re.compile(r"drop_[0-9a-f]{32}\.(png|jpeg|gif|webp|pdf)", re.ASCII)
-MIME_TYPES = {
-    "png": "image/png",
-    "jpeg": "image/jpeg",
-    "gif": "image/gif",
-    "webp": "image/webp",
-    "pdf": "application/pdf",
-}
 CATEGORIES = frozenset(
     (
         "invalid-request",

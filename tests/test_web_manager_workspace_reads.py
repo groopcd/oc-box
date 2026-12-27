@@ -594,6 +594,14 @@ class WorkspaceReadTests(GuestOwnerFixture, unittest.TestCase):
                 read.assert_called_once()
                 self.assertEqual(read.call_args.kwargs["root"], self.path.parents[2])
 
+    def test_measurement_needs_its_own_grant(self):
+        with ExitStack() as stack:
+            self.approve(stack, document.Capability.STORAGE)
+            self.assertIsNone(self.challenge(reads.ReadQuery(reads.ReadKind.MEASURE)))
+            self.assertIsNotNone(
+                self.challenge(reads.ReadQuery(reads.ReadKind.STORAGE))
+            )
+
     def test_storage_inventory_never_scans_and_measure_uses_only_bound_roots(self):
         with ExitStack() as stack:
             self.approve(

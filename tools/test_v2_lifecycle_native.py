@@ -7,7 +7,6 @@ synthetic provider/shell/MCP contract, rotated child-only env and same-session
 history across native private-server restart. NOT host lifecycle acceptance.
 """
 
-import argparse
 import contextlib
 import json
 import os

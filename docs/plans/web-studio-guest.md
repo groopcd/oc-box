@@ -57,8 +57,7 @@ use cancellation:
 - `verify_native(binding, *, use, headers, authority, deadline)` must ask the
   unmodified native server behind that exact original gateway to authenticate
   the **browser's native Cookie**, on the registered native transport. The
-  supplied bounded `headers` is a bytes block compatible with
-  `web_sessions._authenticated(child, headers, authority)`: a request line
+  supplied bounded `headers` is a bytes block: a request line
   `GET /api/info HTTP/1.1`, followed by the exact `host`, `origin`, and `cookie`
   fields, without a terminating blank line. `authority` is the exact gateway
   `127.0.0.1:<port>`. The native auth exchange sends that fixed GET with
@@ -75,13 +74,11 @@ use cancellation:
 
 The current legacy attach reply, a same-user PID/socket, and the optional TUI
 report generation do **not** prove the immutable owner run. The managed
-cookie verifier designed for this seam has been removed. Do not use
-`web_sessions._authenticated` in its place: it also accepts Authorization and
-cannot confirm its worker's retirement. The legacy `Gateway` still does not
-provide positive drain of all accepted browser workers. Original owner
-attestation and full gateway drain remain integration prerequisites. Do not
-trust a legacy `AttachedControl` as a substitute, invent a named owner/grant,
-or route to a standalone backend on failure.
+cookie verifier designed for this seam has been removed. The legacy `Gateway`
+still does not provide positive drain of all accepted browser workers. Original
+owner attestation and full gateway drain remain integration prerequisites. Do
+not trust a legacy `AttachedControl` as a substitute, invent a named
+owner/grant, or route to a standalone backend on failure.
 
 ## One-use confirmation and page admission
 

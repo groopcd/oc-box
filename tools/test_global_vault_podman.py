@@ -17,7 +17,6 @@ Run on a regular host, not inside oc-box, with an existing disk-backed parent:
 """
 
 import argparse
-import base64
 import contextlib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
