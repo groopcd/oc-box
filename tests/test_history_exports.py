@@ -375,9 +375,7 @@ class HistoryExportsTests(unittest.TestCase):
             {"id": "msg_cut", "type": "assistant", "time": {"created": 2}}
         ]
         for manual in (None, False, True):
-            report = (
-                None if manual is None else history_recovery.Report(manual=manual)
-            )
+            report = None if manual is None else history_recovery.Report(manual=manual)
             token = history_recovery.REPORT.set(report)
             try:
                 with self.subTest(manual=manual), reader.export_pass(box, self.data):
@@ -531,6 +529,115 @@ class HistoryExportsTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), "")
                 stream_type.return_value.close.assert_called_once_with()
                 self.assertIsNone(reader.EXPORTS.get())
+
+    def test_1x_export_is_refused_unless_its_messages_and_parts_stay_in_the_session(
+        self,
+    ):
+        self.data.update(opencode_version="1.19.5")
+
+        def export():
+            def part(ident, message):
+                return {"id": ident, "messageID": message, "sessionID": "ses_one"}
+
+            return {
+                "info": {"id": "ses_one", "directory": str(self.project)},
+                "messages": [
+                    {
+                        "info": {"id": "msg_a", "sessionID": "ses_one"},
+                        "parts": [part("prt_a", "msg_a")],
+                    },
+                    {
+                        "info": {
+                            "id": "msg_b",
+                            "sessionID": "ses_one",
+                            "parentID": "msg_removed",
+                        },
+                        "parts": [part("prt_b", "msg_b")],
+                    },
+                ],
+            }
+
+        def read(value):
+            reply = subprocess.CompletedProcess([], 0, json.dumps(value), "")
+            with patch.object(box, "run", return_value=reply):
+                return box.export_container_session(self.data, "ses_one")
+
+        fork = export()
+        # A forked tool attachment keeps the identities of its origin.
+        fork["messages"][0]["parts"][0]["state"] = {
+            "attachments": [
+                {"id": "prt_old", "messageID": "msg_old", "sessionID": "ses_old"}
+            ]
+        }
+        self.assertEqual(read(fork), fork)
+
+        def second(value):
+            return value["messages"][1]
+
+        cases = {
+            "part of a host message": lambda v: second(v)["parts"][0].update(
+                messageID="msg_host"
+            ),
+            "part of another message": lambda v: second(v)["parts"][0].update(
+                messageID="msg_a"
+            ),
+            "part of another session": lambda v: second(v)["parts"][0].update(
+                sessionID="ses_host"
+            ),
+            "message of another session": lambda v: second(v)["info"].update(
+                sessionID="ses_host"
+            ),
+            "repeated message": lambda v: v["messages"].append(
+                {"info": second(v)["info"], "parts": []}
+            ),
+            "repeated part": lambda v: second(v)["parts"][0].update(id="prt_a"),
+            # Would be checked by the 2.x rules, which ignore the parts.
+            "2.x shape around 1.x parts": lambda v: (
+                v["info"].update(location={"directory": "/w"}),
+                second(v)["parts"][0].update(messageID="msg_host"),
+                [m.update(id=m["info"]["id"], type="user") for m in v["messages"]],
+            ),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                hostile = export()
+                change(hostile)
+                with self.assertRaises(box.BoxError):
+                    read(hostile)
+
+    def test_ids_which_could_share_an_archived_identity_are_refused(self):
+        def v1(session="ses_one", messages=("msg_a",), parts=("prt_a",)):
+            return {
+                "info": {"id": session, "directory": str(self.project)},
+                "messages": [
+                    {"info": {"id": ident}, "parts": [{"id": part} for part in parts]}
+                    for ident in messages
+                ],
+            }
+
+        def v2(session="ses_one", messages=("msg_a",)):
+            return {
+                "info": {"id": session, "location": {"directory": str(self.project)}},
+                "messages": [{"id": ident, "type": "user"} for ident in messages],
+            }
+
+        # Each pair, or the single ID, would collide with a native one.
+        cases = {
+            "1.x session": v1(session="sesx_one"),
+            "1.x messages": v1(messages=("msg_a", "msgx_a")),
+            "1.x message without separator": v1(messages=("msga",)),
+            "1.x parts": v1(parts=("prt_a", "prtx_a")),
+            "2.x session": v2(session="sesx_one"),
+            "2.x messages": v2(messages=("msg_a", "msgx_a")),
+        }
+        for name, exported in cases.items():
+            with self.subTest(name), self.assertRaises(box.BoxError):
+                box.archive_session(exported, self.data)
+        archived = box.archive_session(
+            v1(messages=("msg_a", "msg_x_a", "msg_msga")), self.data
+        )
+        idents = [message["info"]["id"] for message in archived["messages"]]
+        self.assertEqual(len(set(idents)), 3)
 
     def test_non_reader_pass_does_not_create_helper(self):
         token = reader.CURRENT.set(None)

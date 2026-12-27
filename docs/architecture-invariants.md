@@ -289,6 +289,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
   native imports; CLI conflict success is not proof of synchronization.
+  Container exports are untrusted: before any archive or host import, require
+  unique message/part IDs and parts that belong to their message and session,
+  and refuse a 2.x-shaped export from a 1.x workspace. A 1.x host imports
+  `part.messageID` as given, so it could otherwise add text to an existing host
+  message. Archive remapping accepts only native `ses_`/`msg_`/`prt_` forms,
+  which keeps distinct source IDs distinct in the host database.
 - **`workspace_service.py`**: Foreground V2 owner, same-user runtime-socket
   client leases, and host-loopback HTTP/WebSocket relay. Control credentials
   remain ephemeral memory only; no published container/LAN ports or shared host
