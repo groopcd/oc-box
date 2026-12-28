@@ -175,6 +175,13 @@ After a round, apply with the command `show` prints, `--round` included:
 references/commands/factory-fix-rounds.md and
 references/commands/factory-moving-and-verifying-again.md.
 
+**See how a web page looks after a Factory run.** A plan's check that starts
+with `oc-box-screenshot` loads the project's own page offline and takes pictures;
+it needs Chromium installed in the workspace. Save them on the host with
+`oc-box factory screenshots RUN_ID CHECK`. A pass proves nothing about looks or
+safety, and agent code drew the pictures:
+references/commands/factory-screenshot-checks.md.
+
 **A Factory builder failed.** The run waits, unbounded, for `retry RUN_ID
 AGENT_ID` (at most three attempts per task), `stop-agent RUN_ID AGENT_ID` to drop
 the task, or `stop-run`, which loses the finished tasks' work:

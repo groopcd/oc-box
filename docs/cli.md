@@ -3044,6 +3044,66 @@ or verification is offered after a restart. Check output is then its last 16 KiB
 A file on your computer is all a report is, so treat what it shows as you treat
 the rest of an agent's text.
 
+### factory — screenshot checks
+
+A check can load a web page your project serves in a headless browser and take
+pictures of it. It is one of the plan's checks, so you approve it with the plan
+and see the exact command:
+
+```text
+oc-box-screenshot http://127.0.0.1:8000/ --size=390x844 --wait=#app -- python3 -m http.server 8000
+```
+
+`oc-box-screenshot` is a name Factory understands in a check, not a program you
+can run. What follows `--` serves the page. Only the check's own loopback
+address can be loaded: `http://127.0.0.1:PORT/...` or `http://localhost:PORT/...`.
+
+* `--size=WIDTHxHEIGHT`, up to three, each side from 200 to 4096 pixels and at
+  most 4,194,304 pixels in all. Without one, 1280x800 and 390x844.
+* `--wait=SELECTOR`: a CSS selector that must appear on the page.
+* `--timeout=SECONDS` for the whole check, from 5 to 600; 120 by default.
+
+The planner is told it may propose such a check when the workspace has a browser
+that can run it. The check runs like any other: offline, on a fresh copy, and
+tried on the unchanged code first. It fails when nothing listens on the port,
+the page does not load or answers with status 400 or higher, a script throws an
+uncaught error, or the selector never appears, and a failed check blocks apply.
+Console errors, failed requests (nothing from the internet loads) and a page
+wider than the window are listed in its output and do not fail it.
+
+A pass is evidence, not proof, and no security check: code the agents wrote
+serves the page, can tell that it is checked and can draw anything. Reviewers
+get the pictures to look at; only a model that reads images sees them. Save them
+with:
+
+```sh
+oc-box factory screenshots RUN_ID CHECK
+oc-box factory screenshots RUN_ID CHECK --output FOLDER
+```
+
+The command writes PNG files that only you can read into `FOLDER`, or into a new
+temporary folder, prints their paths and never replaces a file. Open them with
+your image viewer. Agent code drew them: a picture can show anything, including
+fake oc-box messages, and whatever your pages show, secrets too. The coordinator
+holds them in memory only, at most 1 MiB each and 4 MiB per run. Like check
+output, they are gone when it restarts and once the run is applied or discarded.
+Studio, the dashboard and the `/factory` screens show the check and its output,
+not the pictures.
+
+The browser is Chromium from a package of the workspace's distribution, installed
+in the workspace like any system package; `oc-box reset` removes it. A browser in
+your home folder, such as one Playwright downloaded, is hidden from checks, and a
+package that only points to a snap does not count. Without a browser the planner
+is not offered screenshot checks, and one in a plan fails saying so. Before Linux
+7.1 the full Chromium cannot start in the agent sandbox; a headless shell build
+works, where your distribution has a package for it.
+
+Chromium runs here with its own sandbox off (`--no-sandbox`), as the agent
+sandbox denies what that sandbox needs. The agent sandbox is unchanged and holds
+the browser like any other agent command, but nothing then separates a page from
+the check's own code. oc-box uses the browser this way for these offline checks
+only, never to open websites.
+
 ### factory — fix rounds
 
 For any result not yet applied, you can have Factory try to fix it: `f` in the

@@ -62,6 +62,11 @@ held; only saved run reports, where on, show findings and check output again.
 Fix rounds, moves and verifications of a result are offered only while the
 coordinator that holds it runs.
 
+Screenshot checks are built after those virtual machine checks and have only run
+inside an openSUSE Tumbleweed workspace container, with its Chromium and a
+scripted model; no real model has been shown the pictures. Agents get no browser
+tool, and Studio and the other screens do not show the pictures.
+
 Open network access for agents and their parity with OpenCode subagents,
 including MCP servers, passed disposable virtual machine checks on openSUSE
 Tumbleweed and Fedora 45 with SELinux enforcing and rootless Podman, using a
