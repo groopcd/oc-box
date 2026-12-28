@@ -1,6 +1,7 @@
 """The orchestrator over its real socket, with a scripted stand-in engine."""
 
 import argparse
+import base64
 import collections
 import contextlib
 import io
@@ -10,6 +11,7 @@ import os
 import re
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,7 +29,8 @@ from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
 from oc_box import factory_terminal_orch
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
-from oc_box import oc_box, workspace_control, workspace_service
+from oc_box import file_preview_png, oc_box, workspace_control, workspace_service
+from test_factory_screenshot import png
 
 WORKSPACE = "3" * 32
 BASE, HEAD = "a" * 40, "b" * 40
@@ -2865,6 +2868,86 @@ class ReviewerWebTests(ReviewedCase):
                 and factory_orch.wildcard(url, r["resource"])
             ]
             self.assertEqual(matching[-1], effect, url)
+
+
+class ScreenshotTests(OrchestratorCase):
+    """What a screenshot check took is read through the coordinator and saved by
+    the host, and never otherwise kept."""
+
+    PNG = file_preview_png.normalize(png())[0]
+
+    def combine(self, ctx):
+        view = result()
+        ctx.publish(view, DIFF)
+        ctx.check_output("Unit", "ok\n", [("200x200", self.PNG)] * 2)
+        big = [("200x200", bytes(protocol.RUN_SHOT_BYTES))]
+        ctx.check_output("Over", "ok\n", big)
+        return protocol.Outcome("ready", None, HEAD)
+
+    def ready_run(self):
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        return run_id
+
+    def shot(self, run_id, **changes):
+        payload = {"run_id": run_id, "check": "Unit", "number": 0, "offset": 0}
+        return self.call("orch_shot", **{**payload, **changes})
+
+    def test_pictures_are_read_in_pages_within_the_runs_budget(self):
+        run_id = self.ready_run()
+        reply = self.shot(run_id, number=1)
+        self.assertEqual((reply["size"], reply["count"]), ("200x200", 2))
+        self.assertEqual(base64.b64decode(reply["data"]), self.PNG)
+        self.assertIsNone(reply["next"])
+        for changes in ({"number": 2}, {"check": "Over"}, {"offset": 10**6}):
+            self.refused("not-found", "orch_shot", **{
+                "run_id": run_id, "check": "Unit", "number": 0, "offset": 0, **changes
+            })
+        self.call("orch_discard", run_id=run_id)
+        with self.assertRaises(factory_client.FactoryError):
+            self.shot(run_id)
+
+    def test_the_command_saves_them_privately_under_its_own_names(self):
+        run_id = self.ready_run()
+        selected = {"run_id": run_id, "check": "Unit"}
+
+        def ask(name, payload):
+            return self.call(name, **payload)
+
+        box = SimpleNamespace(BoxError=ValueError)
+        folder = self.root / "saved"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._save_screenshots(box, ask, selected, folder)
+        names = [f"{run_id}-1-200x200.png", f"{run_id}-2-200x200.png"]
+        self.assertEqual(sorted(os.listdir(folder)), names)
+        self.assertEqual(stat.S_IMODE(os.stat(folder / names[0]).st_mode), 0o600)
+        file_preview_png.validate_canonical((folder / names[0]).read_bytes())
+        self.assertTrue(output.getvalue().startswith("Made by agent code"))
+        with self.assertRaisesRegex(ValueError, "exists already"):
+            factory_cli._save_screenshots(box, ask, selected, folder)
+
+        def forged(name, payload):
+            return {**ask(name, payload), "data": "PHN2Zz4=", "next": None}
+
+        with self.assertRaisesRegex(ValueError, "not a safe PNG"):
+            factory_cli._save_screenshots(box, forged, selected, self.root / "none")
+        self.assertFalse((self.root / "none").exists())
+
+    def test_the_planner_hears_of_screenshot_checks_only_with_a_browser(self):
+        for offered in (False, True):
+            with self.subTest(offered=offered):
+                info = {"home": "/home", "sandbox": None, "screenshots": offered}
+
+                def init(link, args, info=info):
+                    link.run = args["run_id"]
+                    return info
+
+                self.engines.override["init"] = init
+                run_id = self.start(approval="ask")
+                self.in_state(run_id, "awaiting_plan")
+                asked = self.engines.prompts[run_id, "planner"][0]
+                self.assertEqual("oc-box-screenshot" in asked, offered)
 
 
 class PlannedSetupTests(OrchestratorCase):
