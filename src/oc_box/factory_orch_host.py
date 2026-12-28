@@ -42,6 +42,8 @@ MODULES = (
     "factory_setup.py",
     "factory_agent.py",
     "factory_sandbox.py",
+    "factory_screenshot.py",
+    "file_preview_png.py",
     "factory_relay.py",
     "factory_result.py",
     "factory_text.py",
