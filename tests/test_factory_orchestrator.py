@@ -58,6 +58,7 @@ class ProtocolTests(unittest.TestCase):
             "orch_transcript": {**agent, "offset": 0},
             "orch_start": {**START, "request_key": request_key("2" * 32)},
             "orch_approve": {**run, "plan_revision": 1},
+            "orch_revise": {**run, "plan_revision": 1, "comment": "One task."},
             "orch_answer": {**run, "request_id": "q1", "answer": "run", "message": ""},
             "orch_message": {**agent, "text": "line\nline"},
             "orch_stop_agent": agent,

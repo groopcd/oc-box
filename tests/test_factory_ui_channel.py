@@ -56,6 +56,7 @@ PAYLOADS = {
     "orch_alerts": {},
     "orch_start": START,
     "orch_approve": {"run_id": RUN, "plan_revision": 1},
+    "orch_revise": {"run_id": RUN, "plan_revision": 1, "comment": "One task."},
     "orch_answer": {
         "run_id": RUN,
         "request_id": "q1",
