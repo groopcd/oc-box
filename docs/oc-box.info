@@ -1144,18 +1144,20 @@ server is never started on it.  The copy is made inside the container,
 with queued, scheduled and background work, push, video, remote
 workspace and machine records, execution claims and stored credentials
 removed.  The same denying policy applies to it, and it is deleted
-afterward.  The workspace's own database is only read.  ‘sync’ says when
-it does this and why.  It needs free space for a copy of the database.
-If the space is missing, or native OpenCode cannot open the copy either,
-the command fails and reports the reason.  Some refusals are not about
-what the database holds and are never answered with a copy: files in the
-workspace's ‘/etc/opencode’ (remove them and sync again), a database
-file with unsafe ownership or permissions, and an OpenCode runtime that
-does not match the workspace.  A missing database keeps the previous
-ordinary path.  Runtime-guarded workspaces do not use this source.  This
-does not bypass ordinary preparation for ‘sync’ without ‘--persisted’.
-The separate in-volume scratch and bound-overlap paths remain restricted
-to verified stock 2.4.0 and 2.4.1.
+afterward.  If the process reading it is killed, the next history read
+in that workspace deletes what it left.  The workspace's own database is
+only read.  ‘sync’ says when it does this and why.  It needs free space
+for a copy of the database.  If the space is missing, or native OpenCode
+cannot open the copy either, the command fails and reports the reason.
+Some refusals are not about what the database holds and are never
+answered with a copy: files in the workspace's ‘/etc/opencode’ (remove
+them and sync again), a database file with unsafe ownership or
+permissions, and an OpenCode runtime that does not match the workspace.
+A missing database keeps the previous ordinary path.  Runtime-guarded
+workspaces do not use this source.  This does not bypass ordinary
+preparation for ‘sync’ without ‘--persisted’.  The separate in-volume
+scratch and bound-overlap paths remain restricted to verified stock
+2.4.0 and 2.4.1.
 
 This optimization does not apply to existing owners or post-stop
 recovery readers, and does not change their readiness/stop guarantees.
@@ -7072,20 +7074,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options208516
-Node: Lifecycle and persistence308085
-Node: Distribution images310504
-Node: Sessions and recovery316160
-Node: Devices and host permissions322846
-Node: Resource reports325203
-Node: Configuration and environment327543
-Node: Files346650
-Node: Exit status357560
-Node: Examples358968
-Node: Troubleshooting361136
-Node: Installation and manuals373887
-Node: Authors and license384471
-Node: See also385078
+Node: Options208616
+Node: Lifecycle and persistence308185
+Node: Distribution images310604
+Node: Sessions and recovery316260
+Node: Devices and host permissions322946
+Node: Resource reports325303
+Node: Configuration and environment327643
+Node: Files346750
+Node: Exit status357660
+Node: Examples359068
+Node: Troubleshooting361236
+Node: Installation and manuals373987
+Node: Authors and license384571
+Node: See also385178
 
 End Tag Table
 

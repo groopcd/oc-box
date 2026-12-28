@@ -355,7 +355,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   in-container copy, never by starting a server on the original. The original is
   opened read-only. Rows a server would act on or send from, stored credentials
   and linked-folder lists are removed from the copy, which is discarded with the
-  lease. System policy outranks the fence, so it is checked before and while a
+  lease. A helper that is killed cannot discard it, so every later history lease
+  removes leftover copies; a live helper holds a lock on its own. System policy outranks the fence, so it is checked before and while a
   copy is open. System policy, an unsafe or missing file, identity and version
   refusals are never turned into a copy. The sealed purge read never uses one.
   Add a category only after showing that removing state from a copy makes it
