@@ -806,7 +806,13 @@ class Request:
             else _listed(self.resources),
             "patterns": _listed(self.patterns) if self.kind == "permission" else [],
             "host": protocol.clip(self.host, protocol.HOST_BYTES),
-            "message": protocol.clip(message, protocol.PROMPT_BYTES, lines=True),
+            "message": protocol.clip(
+                message,
+                protocol.PROMPT_BYTES,
+                lines=True,
+                # A question is the planner's prose, shown as parse_questions fit it.
+                prose=self.kind == "question",
+            ),
             "held": self.held,
             "created_at": self.created_at,
         }
@@ -2147,9 +2153,7 @@ class Orchestrator:
             if info.get("sandbox") is not None:
                 raise _Fail("sandbox")
             self._stage_call(run, link, "stage-round", {"head": head})
-            models = {
-                model for role, model in run.models.items() if role != "planner"
-            }
+            models = {model for role, model in run.models.items() if role != "planner"}
             link.call("resolve", {"models": sorted(models)}, 120)
             with self.lock:
                 self._check(run)
@@ -4574,8 +4578,7 @@ def _task_goal(run):
         goal += f"\n\nThe user's answers to questions about it:\n{answers}"
     if run.revised_at:
         comments = "\n".join(
-            f"- {json.dumps(comment, ensure_ascii=False)}"
-            for comment in run.revised_at
+            f"- {json.dumps(comment, ensure_ascii=False)}" for comment in run.revised_at
         )
         goal += f"\n\nThe user's comments on the plan:\n{comments}"
     return goal

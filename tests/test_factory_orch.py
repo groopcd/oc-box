@@ -2151,6 +2151,12 @@ class AskFirstTests(OrchestratorCase):
         self.assertIn('- "One?": "Uno."', built)
         self.assertNotIn("Two?", built)
 
+    def test_a_question_keeps_right_to_left_prose_and_is_shown_whole(self):
+        question = "\u05d0" * 150  # 300 bytes, which escaped would not fit
+        run_id, run = self.asking(question)
+        self.assertEqual(run["requests"][0]["message"], question)
+        self.call("orch_stop", run_id=run_id)
+
     def test_zero_or_too_many_questions_are_asked_again_once(self):
         for questions in ([], ["?"] * 5, ["x" * 301]):
             with self.subTest(count=len(questions)):
