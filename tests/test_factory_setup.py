@@ -728,6 +728,58 @@ class KeyTests(SetupFixture):
         files = self.build({}).files
         self.assertEqual(files["config/opencode/AGENTS.md"], b"style spaces\n")
 
+    def test_the_file_judged_for_keys_is_the_file_that_is_read(self):
+        """What a link leads to is swapped just before it is read."""
+        sites = {
+            "AGENTS.md": ({}, "AGENTS.md"),
+            "an instruction": ({"instructions": ["./style.md"]}, "style.md"),
+            "a script": (
+                {
+                    "mcp": {
+                        "servers": {
+                            "tool": {
+                                "type": "local",
+                                "command": ["python3", "./tool.py"],
+                            }
+                        }
+                    }
+                },
+                "tool.py",
+            ),
+        }
+        for site, (info, name) in sites.items():
+            for swapped in ("the file", "its folder"):
+                with self.subTest(site, swapped=swapped):
+                    self.setUp()
+                    dotfiles = self.home / "dotfiles"
+                    data = self.home / ".local/share/opencode"
+                    for folder in (dotfiles, data):
+                        folder.mkdir(parents=True)
+                    (dotfiles / name).write_text("spaces\n")
+                    (data / name).write_text(self.KEY)
+                    (data / "auth.json").write_text(self.KEY)
+                    (self.directory / name).unlink(missing_ok=True)
+                    (self.directory / name).symlink_to(dotfiles / name)
+                    real, done = factory_setup._read, []
+
+                    def read(path):
+                        if not done and os.path.realpath(path) == str(dotfiles / name):
+                            done.append(True)
+                            if swapped == "the file":
+                                (dotfiles / name).unlink()
+                                (dotfiles / name).symlink_to(data / "auth.json")
+                            else:
+                                dotfiles.rename(self.home / "moved")
+                                dotfiles.symlink_to(data)
+                        return real(path)
+
+                    with patch.object(factory_setup, "_read", read):
+                        setup = self.build(info, keyed={"tool"})
+                    self.assertTrue(done, "nothing was read")
+                    copied = b"".join(setup.files.values())
+                    self.assertNotIn(self.KEY.encode(), copied)
+                    self.assertIn(b"spaces", copied)
+
     def test_no_relative_instruction_leaves_the_configuration_folder(self):
         secret = self.home / ".local/share/opencode/auth.json"
         secret.parent.mkdir(parents=True)
