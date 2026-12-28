@@ -25,6 +25,7 @@ STATUS_REPLY_LIMIT = 96 * 1024
 VERSION = 1
 # Options of a request that a coordinator from before them calls invalid.
 NEWER_OPTIONS = {"orch_start": ("reviewer2_model", "reviewer_web", "ask_first")}
+NEWER_ACTIONS = ("orch_revise",)
 
 ERRORS = {
     "unavailable": "Factory is not available for this workspace.",
@@ -47,6 +48,7 @@ ERRORS = {
     "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
     "request-gone": "That question no longer waits for an answer.",
     "answer-required": "Type your answer, or deny to skip the question.",
+    "revisions-used": "This plan has had all 5 revisions. Approve it or stop the run.",
     "request-hidden": "'run' is not offered for this request, so nothing was allowed. Answer once, or deny.",
     "request-unreadable": "Not all of this request can be shown, so nothing was allowed. It can only be denied.",
     "request-later": "That question is not shown yet. Answer the ones shown first.",
@@ -250,8 +252,9 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
         # An older coordinator calls every action it does not know invalid.
         if error.code == "invalid" and _lacks_orchestrator(workspace_id, state_root):
             raise FactoryError("orch-unsupported") from None
-        if error.code == "invalid" and any(
-            key in payload for key in NEWER_OPTIONS.get(action, ())
+        if error.code == "invalid" and (
+            action in NEWER_ACTIONS
+            or any(key in payload for key in NEWER_OPTIONS.get(action, ()))
         ):
             raise FactoryError("orch-outdated") from None
         # It takes a newer action for a legacy one, refused without its window.

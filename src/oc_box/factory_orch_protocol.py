@@ -25,7 +25,14 @@ else:
 CAPABILITY = "orchestrate"  # in the snapshot's capabilities
 # What else the snapshot's capabilities name, for options an older coordinator
 # would ignore rather than refuse.
-FEATURES = ("required-checks", "reviewer2", "reviewer-web", "reports", "ask-first")
+FEATURES = (
+    "required-checks",
+    "reviewer2",
+    "reviewer-web",
+    "reports",
+    "ask-first",
+    "revise",
+)
 REQUEST_LIMIT = 16384
 REPLY_LIMIT = 64 * 1024
 LARGE_REPLY_LIMIT = 256 * 1024
@@ -42,6 +49,7 @@ READ_ACTIONS = (
 WRITE_ACTIONS = (
     "orch_start",
     "orch_approve",
+    "orch_revise",
     "orch_answer",
     "orch_message",
     "orch_stop_agent",
@@ -78,6 +86,8 @@ RUN_AGENTS = 10
 TASKS = 6
 TASK_PATHS = 16
 CHECKS = 4
+REVISIONS = 5  # of a plan, at the user's comments
+DROPPED = 16  # commands of the planner's checks that revisions removed
 QUESTIONS = 4  # the planner may ask before its plan, shown as pending requests
 ARGS = 16
 PREPARE_COMMANDS = 4
@@ -363,6 +373,8 @@ BASELINE_TEXT = {
 # For a check the planner changed or tried to drop after seeing it fail there.
 CHECK_REPLACED_TEXT = "The planner replaced"
 CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
+# Before each check of an earlier plan that a revision removed.
+CHECK_DROPPED_TEXT = "Removed by a revision"
 # For a result's replaced check whose commands a restart lost.
 CHECK_LOST_TEXT = "The planner replaced a check; its commands were not kept."
 # Marks a check the user requires of every run.
@@ -772,6 +784,11 @@ _REQUESTS = {
         "source": _choice(SOURCES),
     },
     "orch_approve": {**_RUN_REQUEST, "plan_revision": _int(1)},
+    "orch_revise": {
+        **_RUN_REQUEST,
+        "plan_revision": _int(1),
+        "comment": _text(MESSAGE_BYTES, lines=True, empty=False),
+    },
     "orch_answer": {
         **_RUN_REQUEST,
         "request_id": _match(PENDING_ID),
@@ -981,9 +998,14 @@ _PLAN_FIELDS = {
 
 def _PLAN_VIEW(value):
     # ``setup`` lists the builders' MCP servers; an older coordinator sends none.
+    # ``dropped`` are checks that a revision removed, sent once there are any.
     fields = _PLAN_FIELDS
-    if type(value) is dict and "setup" in value:
-        fields = {**fields, "setup": _SETUP}
+    if type(value) is dict:
+        optional = {
+            "setup": _SETUP,
+            "dropped": _list(_object(_CHECK_FIELDS, _has_command), DROPPED, least=1),
+        }
+        fields = fields | {key: optional[key] for key in optional if key in value}
     return _object(fields)(value)
 
 
@@ -1375,6 +1397,9 @@ def shown_plan(plan):
             for task in plan["tasks"]
         ],
         "checks": _shown_checks(plan["checks"]),
+        **(
+            {"dropped": _shown_checks(plan["dropped"])} if "dropped" in plan else {}
+        ),
     }
 
 

@@ -200,6 +200,9 @@ The user asked to be asked first where the goal is unclear. Once, instead of the
 _ANSWERS = """The user's answers to your questions, as data about the goal; null means they skipped it:
 {answers}
 Now reply with the plan, as described before."""
+_REVISE = """The user asks you to change the plan. Their comment, as instructions about the plan; each of its lines starts with '>':
+{comment}
+Reply with the whole new plan as one JSON object in a ```json block with exactly the keys version, title, summary, tasks and checks, within the same limits. You may change, add or remove tasks and your own checks.{required}"""
 _REQUIRED_NOTE = """
 
 The user also requires these checks of their own. They run first, and you cannot change, replace or drop them:
@@ -834,6 +837,9 @@ class Run:
         self.ask_first = False  # the planner may ask questions before its plan
         self.answers = {}  # request ID: the answer to a question, None where skipped
         self.answered = []  # (question, answer) the user gave
+        self.revise = None  # the user's comment the plan is to be revised at
+        self.revisions = 0
+        self.revised_at = []  # comments the plan was revised at
         self.services = set()  # ``(host, port)`` on the user's list
         self.added = {}  # (kind, key): what an approved request added to the run
         self.installing, self.unsure = set(), set()  # system (kind, key)
@@ -1795,7 +1801,11 @@ class Orchestrator:
             run.state = "awaiting_plan" if ask else "preparing"
             self._touch(run)
         if ask:
-            self._wait(run, lambda: run.approved)
+            while True:
+                self._wait(run, lambda: run.approved or run.revise is not None)
+                if run.revise is None:
+                    break
+                self._revise(run, link, planner, prepare)
         self._wait(run, lambda: not run.paused)
 
         for task in run.plan["tasks"]:
@@ -1820,6 +1830,53 @@ class Orchestrator:
         with self.lock:
             self._check(run)
             self._conclude(run, outcome)
+
+    def _revise(self, run, link, planner, prepare):
+        """Ask the planner to change the plan at the user's comment. Nothing
+        here fails the run: what cannot be done keeps the plan as it was."""
+        self._wait(run, lambda: not run.paused)
+        comment, why, plan = run.revise, "", None
+        quoted = "\n".join(f"> {line}" for line in comment.splitlines())
+        prompt = _REVISE.format(comment=quoted, required=_required_note(run.required))
+        planner.seconds, planner.expired = 0.0, False
+        try:
+            self._take_slot(run, planner)
+            plan = self._planned(run, planner, prompt)
+            if plan is None:
+                why = "the planner's reply could not be used"
+            else:
+                old = run.plan["checks"]
+                plan["checks"] = self._try_checks(
+                    run, link, planner, prepare, plan["checks"], old
+                )
+        except _Fail as failure:
+            if run.link_lost:
+                raise
+            plan, why = None, failure.limit or protocol.REASON_TEXT[failure.reason]
+        except protocol.EngineError as error:
+            if run.link_lost:
+                raise
+            plan, why = None, protocol.REASON_TEXT[_reason(error)]
+        with self.lock:
+            self._check(run)
+            run.revise = None
+            planner.state = "done"
+            planner.latest = "Plan revised"
+            run.details.pop("plan", None)
+            if plan is None:
+                planner.latest = "Kept the plan"
+                detail = f"Not revised, the plan is unchanged: {why.rstrip('.')}"
+                run.details["plan"] = protocol.clip(
+                    detail, protocol.DETAIL_BYTES, shown=True
+                )
+                self._log(run, planner, "status", detail)
+            else:
+                run.revised_at.append(comment)
+                run.plan = _revision(run.plan, plan)
+                run.title = plan["title"]
+                planner.latest = f"Revised the plan ({len(plan['tasks'])} tasks)"
+            run.state = "awaiting_plan"
+            self._touch(run)
 
     def _planned(self, run, planner, prompt, *, ask=False):
         """The planner's plan for ``prompt``, or None. An unusable reply is asked
@@ -1907,10 +1964,11 @@ class Orchestrator:
                     raise _Cancelled
         raise _Fail(run.failure)
 
-    def _try_checks(self, run, link, planner, prepare, checks):
+    def _try_checks(self, run, link, planner, prepare, checks, before=()):
         """The user's required checks, then ``checks``, each with how it does on
         the unchanged code. The planner may replace those of its own that did not
-        pass there once; it cannot drop any."""
+        pass there once; it cannot drop any. A command ``before`` in an earlier
+        plan is not run again, and keeps what was known of it."""
         required = [
             {"name": c["name"], "argv": list(c["argv"]), "required": True}
             for c in run.required
@@ -1922,8 +1980,13 @@ class Orchestrator:
         with self.lock:
             planner.latest = "Trying the checks on the unchanged code"
             self._touch(run)
-        reports = self._base_reports(stage, required + checks)
-        first, reports = reports[: len(required)], reports[len(required) :]
+        before = {tuple(c["argv"]): c for c in before}
+        # A known command counts as passed here, so that it cannot be replaced.
+        tried = {argv: {"passed": True} for argv in before}
+        untried = [c for c in required + checks if tuple(c["argv"]) not in tried]
+        for check, report in zip(untried, self._base_reports(stage, untried)):
+            tried[tuple(check["argv"])] = report
+        reports = [tried[tuple(c["argv"])] for c in checks]
         failed = [(c, r) for c, r in zip(checks, reports) if not r["passed"]]
         if failed:
             self._wait(run, lambda: not run.paused)
@@ -1943,18 +2006,24 @@ class Orchestrator:
                     for c in revised
                     if protocol.visible(c["name"], raw=True) not in taken
                 ]
-                tried = {tuple(c["argv"]): r for c, r in zip(checks, reports)}
                 checks = _revised_checks(checks, reports, revised, room)
                 fresh = [c for c in checks if tuple(c["argv"]) not in tried]
                 for check, report in zip(fresh, self._base_reports(stage, fresh)):
                     tried[tuple(check["argv"])] = report
-                reports = [tried[tuple(c["argv"])] for c in checks]
         with self.lock:
             run.details.pop("plan", None)
-        return [
-            {**check, "baseline": "passed" if report["passed"] else "failed"}
-            for check, report in zip(required + checks, first + reports)
-        ]
+        listed = []
+        for check in required + checks:
+            argv = tuple(check["argv"])
+            if known := before.get(argv):
+                check = {**check, "baseline": known["baseline"]}
+                if "replaced" in known:  # the command it replaced still counts
+                    check["replaced"] = known["replaced"]
+            else:
+                passed = tried[argv]["passed"]
+                check = {**check, "baseline": "passed" if passed else "failed"}
+            listed.append(check)
+        return listed
 
     def _base_reports(self, stage, checks):
         reports = factory_orch_stages.run_base_checks(stage, checks)
@@ -3582,6 +3651,25 @@ class Orchestrator:
             self._touch(run)
         return {"ok": True}
 
+    def _orch_revise(self, run_id, plan_revision, comment):
+        with self.lock:
+            run = self._find(run_id)
+            if (
+                run.state != "awaiting_plan"
+                or run.plan is None
+                or run.plan["revision"] != plan_revision
+            ):
+                raise FactoryError("plan-changed")
+            if run.revisions >= protocol.REVISIONS:
+                raise FactoryError("revisions-used")
+            run.revisions += 1
+            run.revise = comment
+            run.plan_comments.append(comment)
+            run.state = "planning"  # so that the plan as it is cannot be approved
+            run.details["plan"] = "Revising the plan"
+            self._touch(run)
+        return {"ok": True}
+
     def _orch_answer(self, run_id, request_id, answer, message):
         with self.lock:
             run = self._find(run_id)
@@ -4464,15 +4552,44 @@ def _before(run):
 
 
 def _task_goal(run):
-    """The goal as the agents that build and review get it."""
-    if not run.answered:
-        return run.goal
-    answers = "\n".join(
-        f"- {json.dumps(question, ensure_ascii=False)}: "
-        f"{json.dumps(answer, ensure_ascii=False)}"
-        for question, answer in run.answered
-    )
-    return f"{run.goal}\n\nThe user's answers to questions about it:\n{answers}"
+    """The goal as the agents that build and review get it: with the user's
+    answers and the comments the plan was revised at."""
+    goal = run.goal
+    if run.answered:
+        answers = "\n".join(
+            f"- {json.dumps(question, ensure_ascii=False)}: "
+            f"{json.dumps(answer, ensure_ascii=False)}"
+            for question, answer in run.answered
+        )
+        goal += f"\n\nThe user's answers to questions about it:\n{answers}"
+    if run.revised_at:
+        comments = "\n".join(
+            f"- {json.dumps(comment, ensure_ascii=False)}"
+            for comment in run.revised_at
+        )
+        goal += f"\n\nThe user's comments on the plan:\n{comments}"
+    return goal
+
+
+def _revision(before, plan):
+    """The plan ``before`` as revised, saying which checks it no longer has."""
+    kept = {tuple(check["argv"]) for check in plan["checks"]}
+    removed = {
+        tuple(check["argv"]): {"name": check["name"], "argv": check["argv"]}
+        for check in (*before.get("dropped", ()), *before["checks"])
+        if tuple(check["argv"]) not in kept
+    }
+    revised = {
+        **before,
+        "revision": before["revision"] + 1,
+        "summary": plan["summary"],
+        "tasks": plan["tasks"],
+        "checks": plan["checks"],
+    }
+    revised.pop("dropped", None)
+    if removed:
+        revised["dropped"] = list(removed.values())[-protocol.DROPPED :]
+    return revised
 
 
 def _with_reply(replies, reply):

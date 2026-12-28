@@ -2195,6 +2195,130 @@ class AskFirstTests(OrchestratorCase):
         self.assertIn(f"answer {run_id} q1 once --reply", shown)
 
 
+class RevisePlanTests(OrchestratorCase):
+    """A comment on a waiting plan; nothing it leads to fails the run."""
+
+    def waiting(self, checks=None, **changes):
+        if checks is not None:
+            self.engines.plan = {**plan(), "checks": checks}
+        run_id = self.start(approval="ask", **changes)
+        return run_id, self.in_state(run_id, "awaiting_plan")
+
+    def revise(self, run_id, revision=1, comment="Use one task."):
+        self.call("orch_revise", run_id=run_id, plan_revision=revision, comment=comment)
+        return self.until(
+            lambda: (r := self.view(run_id))["state"] == "awaiting_plan" and r
+        )
+
+    def test_a_new_revision_is_offered_and_the_old_one_refused(self):
+        run_id, run = self.waiting()
+        self.engines.plan = plan(tasks=1)
+        self.engines.hold.add("planner")
+        self.call("orch_revise", run_id=run_id, plan_revision=1, comment="One\ntask.")
+        self.assertEqual(self.view(run_id)["state"], "planning")
+        self.refused("plan-changed", "orch_approve", run_id=run_id, plan_revision=1)
+        self.refused(
+            "plan-changed",
+            "orch_revise",
+            run_id=run_id,
+            plan_revision=1,
+            comment="x",
+        )
+        self.until(lambda: len(self.engines.called("prompt", "planner")) == 2)
+        self.assertIn("> One\n> task.", self.engines.prompts[run_id, "planner"][1])
+        self.engines.idle("planner", run=run_id)
+        run = self.in_state(run_id, "awaiting_plan")
+        self.assertEqual((run["plan"]["revision"], len(run["plan"]["tasks"])), (2, 1))
+        self.assertNotIn("dropped", run["plan"])
+        # The command of the check is known, so it is not tried again.
+        self.assertEqual(len(self.engines.called("stage-check")), 1)
+        self.refused("plan-changed", "orch_approve", run_id=run_id, plan_revision=1)
+        self.engines.hold.clear()
+        self.call("orch_approve", run_id=run_id, plan_revision=2)
+        self.in_state(run_id, "ready")
+        built = self.engines.prompts[run_id, "t1"][0]
+        self.assertIn('The user\'s comments on the plan:\n- "One\\ntask."', built)
+
+    def test_removed_checks_are_shown_and_replaced_marks_stay(self):
+        broken, fixed = ["make", "broken"], ["make", "fixed"]
+        self.engines.base_fails = {("make", "broken")}
+        self.engines.revised = [{"name": "A", "argv": fixed}]
+        checks = [{"name": "A", "argv": broken}, {"name": "B", "argv": ["true"]}]
+        run_id, run = self.waiting(checks)
+        self.assertEqual(run["plan"]["checks"][0]["replaced"], broken)
+
+        self.engines.revised = None
+        self.engines.plan = {
+            **plan(),
+            "checks": [
+                {"name": "A", "argv": fixed},
+                {"name": "C", "argv": ["false"]},
+            ],
+        }
+        run = self.revise(run_id)
+        self.assertEqual(
+            run["plan"]["checks"],
+            [
+                {"name": "A", "argv": fixed, "baseline": "passed", "replaced": broken},
+                {"name": "C", "argv": ["false"], "baseline": "passed"},
+            ],
+        )
+        self.assertEqual(run["plan"]["dropped"], [{"name": "B", "argv": ["true"]}])
+        # Back again, it is no longer listed as removed.
+        self.engines.plan = {**plan(), "checks": checks[1:]}
+        run = self.revise(run_id, 2)
+        self.assertEqual([c["name"] for c in run["plan"]["dropped"]], ["A", "C"])
+
+    def test_required_checks_cannot_be_removed(self):
+        check = {"name": "mine", "argv": ["make", "mine"], "protect": []}
+        factory_orch_daemon.required_checks(self.registration, add=check)
+        run_id, _ = self.waiting()
+        self.engines.plan = {**plan(), "checks": []}
+        run = self.revise(run_id, comment="Drop all checks.")
+        self.assertEqual([c["name"] for c in run["plan"]["checks"]], ["mine"])
+        self.assertEqual([c["name"] for c in run["plan"]["dropped"]], ["Unit"])
+        self.assertIn('"mine"', self.engines.prompts[run_id, "planner"][1])
+
+    def test_a_revision_that_fails_keeps_the_plan(self):
+        run_id, before = self.waiting()
+        self.engines.plans = [{"nothing": True}] * 2
+        run = self.revise(run_id)
+        self.assertEqual(run["plan"], before["plan"])
+        self.assertIn("plan is unchanged", run["stages"][0]["detail"])
+        self.engines.hold.add("planner")
+        self.call("orch_revise", run_id=run_id, plan_revision=1, comment="Again.")
+        self.until(lambda: len(self.engines.called("prompt", "planner")) == 4)
+        self.engines.idle("planner", run=run_id, outcome="failed", spent="requests")
+        run = self.in_state(run_id, "awaiting_plan")
+        self.assertIn("used up", run["stages"][0]["detail"])
+        self.assertEqual(run["plan"]["revision"], 1)
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.in_state(run_id, "ready")
+        self.assertNotIn("comments on the plan", self.engines.prompts[run_id, "t1"][0])
+
+    def test_a_lost_engine_still_fails_the_run(self):
+        run_id, _ = self.waiting()
+        self.engines.hold.add("planner")
+        self.call("orch_revise", run_id=run_id, plan_revision=1, comment="x")
+        self.until(lambda: len(self.engines.called("prompt", "planner")) == 2)
+        link = self.engines.agents[run_id, "planner"][0]
+        link.on_exit(link)
+        self.assertEqual(self.in_state(run_id, "failed")["reason"], "engine")
+
+    def test_a_plan_can_be_revised_five_times(self):
+        run_id, _ = self.waiting()
+        for revision in range(1, protocol.REVISIONS + 1):
+            self.revise(run_id, revision)
+        self.refused(
+            "revisions-used",
+            "orch_revise",
+            run_id=run_id,
+            plan_revision=protocol.REVISIONS + 1,
+            comment="x",
+        )
+        self.call("orch_stop", run_id=run_id)
+
+
 class RequiredCheckTests(OrchestratorCase):
     """The user's own checks, which no agent can change."""
 

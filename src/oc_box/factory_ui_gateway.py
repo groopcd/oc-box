@@ -6,8 +6,8 @@ ask of the host: one JSON line naming a listed action, checked, size bounded and
 rate limited, answered with one JSON line. No request carries a path or a
 command.
 
-By design a container program can use this to start runs, approve plans, answer
-questions and remove finished runs. It cannot apply: ``apply`` only asks the host to show its own
+By design a container program can use this to start runs, approve plans or ask
+for changes to them, answer questions and remove finished runs. It cannot apply: ``apply`` only asks the host to show its own
 confirmation, and ``orch_apply`` is never forwarded from here.
 """
 
@@ -41,6 +41,7 @@ READS = (
 WRITES = (
     "orch_start",
     "orch_approve",
+    "orch_revise",
     "orch_answer",
     "orch_message",
     "orch_stop_agent",

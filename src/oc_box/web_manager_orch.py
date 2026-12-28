@@ -25,7 +25,7 @@ _PAGES = ("orch_models", "orch_diff", "orch_output", "orch_transcript")
 # Studio never shuts the coordinator down, and has no control to remove runs.
 _HOST_ONLY = ("orch_shutdown", "orch_delete", "orch_clear")
 _WRITES = tuple(a for a in protocol.WRITE_ACTIONS if a not in _HOST_ONLY)
-_TYPED = ("goal", "message", "text")
+_TYPED = ("goal", "message", "text", "comment")
 # The writes of a remote launch. Everything else, and starting the coordinator,
 # is refused: a list of its own, so that a new action is not offered by itself.
 _REMOTE_WRITES = (

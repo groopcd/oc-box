@@ -998,6 +998,15 @@ class FakeOrchestrator:
         view["state"] = "preparing"
         return self._done(run)
 
+    def _orch_revise(self, run_id, plan_revision, comment):
+        run = self._find(run_id)
+        view = run.view
+        if view["state"] != "awaiting_plan" or view["plan"]["revision"] != plan_revision:
+            raise FactoryError("plan-changed")
+        view["plan"]["revision"] += 1
+        view["plan"]["summary"] = f"Revised: {comment}"[: protocol.PLAN_SUMMARY_BYTES]
+        return self._done(run)
+
     def _orch_answer(self, run_id, request_id, answer, message):
         run = self._find(run_id)
         requests = run.view["requests"]

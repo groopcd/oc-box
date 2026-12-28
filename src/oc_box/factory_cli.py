@@ -16,6 +16,7 @@ _ORCH_ACTIONS = {
     "runs",
     "show",
     "approve-plan",
+    "revise-plan",
     "answer",
     "message",
     "stop-run",
@@ -228,6 +229,11 @@ def _orchestrator_commands(command, run_command):
     show = run_command("show", "Show a run's plan, agents, questions and results.")
     show.add_argument("--json", action="store_true", help="emit one JSON object")
     run_command("approve-plan", "Start the agents on the shown plan.")
+    run_command(
+        "revise-plan",
+        "Ask the planner to change the waiting plan, with a comment read from "
+        "stdin (up to 2000 UTF-8 bytes). A plan can be revised 5 times.",
+    )
     answer = run_command("answer", "Answer an agent's question or request.")
     answer.add_argument("request_id", metavar="REQUEST_ID", help="shown by 'show'")
     answer.add_argument(
@@ -428,6 +434,9 @@ def _print_run(protocol, run):
                 print(f"    {protocol.CHECK_REPLACED_TEXT}: {before}")
             if check.get("restored"):
                 print("    " + protocol.CHECK_RESTORED_TEXT)
+        for check in plan.get("dropped", ()):
+            removed = f"{check['name']}: {command_text(check['argv'])}"
+            print(f"  {protocol.CHECK_DROPPED_TEXT}: {removed}")
         for argv in plan["prepare"]:
             print(f"  Prepare: {command_text(argv)}")
         if setup := plan.get("setup"):
@@ -510,6 +519,7 @@ def _print_run(protocol, run):
                 print(f"Send that message again: {again}")
     if run["state"] == "awaiting_plan":
         print(f"Start the agents: oc-box factory approve-plan {run['id']}")
+        print(f"Ask for changes: oc-box factory revise-plan {run['id']}")
     if protocol.keeps_work(run):
         print(protocol.kept_text(run))
         print(f"Discard them: oc-box factory discard {run['id']}")
@@ -864,6 +874,8 @@ def _orchestrate(box, client, path, data, args):
         text = _read_text(box, protocol.GOAL_BYTES, "goal")
     elif action == "message":
         text = _read_text(box, protocol.MESSAGE_BYTES, "message")
+    elif action == "revise-plan":
+        text = _read_text(box, protocol.MESSAGE_BYTES, "comment")
     elif action == "answer":
         text = _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
     elif action in ("retry", "fix"):
@@ -993,6 +1005,13 @@ def _orchestrate(box, client, path, data, args):
             print(json.dumps(shown, ensure_ascii=True, separators=(",", ":")))
         else:
             _print_run(protocol, shown["run"])
+    elif action == "revise-plan":
+        plan = ask("orch_run", run)["run"]["plan"]
+        if plan is None:
+            raise client.FactoryError("plan-changed")
+        payload = {**run, "plan_revision": plan["revision"], "comment": text}
+        write("orch_revise", payload, view)
+        print("Asked the planner to revise the plan; 'show' follows it.")
     elif action == "approve-plan":
         plan = ask("orch_run", run)["run"]["plan"]
         if plan is None:
