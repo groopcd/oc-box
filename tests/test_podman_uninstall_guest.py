@@ -1016,6 +1016,8 @@ class NamespaceProbeTests(unittest.TestCase):
                 patch.object(namespace.os, "waitpid", side_effect=status),
                 patch.object(namespace.os, "kill") as kill,
                 patch.object(namespace, "_ready", return_value=True),
+                # Threads left by other tests must not decide this one.
+                patch.object(namespace, "active_count", return_value=1),
             ):
                 with self.assertRaises(namespace.ProofRefused):
                     namespace._capture(
@@ -1025,6 +1027,14 @@ class NamespaceProbeTests(unittest.TestCase):
                     kill.assert_called_once_with(8765, namespace.signal.SIGKILL)
                 else:
                     kill.assert_not_called()
+
+        with (
+            patch.object(namespace, "active_count", return_value=2),
+            patch.object(namespace.os, "fork") as fork,
+            self.assertRaises(namespace.ProofRefused),
+        ):
+            namespace._capture(None, binary, (), {}, (), time.monotonic() + 2, 4)
+        fork.assert_not_called()
 
 
 if __name__ == "__main__":
