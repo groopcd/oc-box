@@ -117,6 +117,8 @@ HISTORY_TRANSPORT = "Private OpenCode 2.x history source connection was interrup
 UNSETTLED = "OpenCode 2.x history is unsettled; retry sync after completion."
 CHANGED = "OpenCode 2.x history changed or omitted messages; retry sync."
 WORKER = "OpenCode 2.x history worker failed."
+# Refuses one session only; history helpers keep serving the others.
+OVERSIZED = "OpenCode 2.x session export exceeds oc-box's size limit."
 HISTORY_WORKER_PROTOCOL = "oc-box.history/1"
 GUEST_OWNER_PROTOCOL = "oc-box.studio-guest-owner/1"
 GUEST_OWNER_VERSION = "2.4.1"
@@ -191,6 +193,7 @@ FIXED_MESSAGES = frozenset(
         UNSETTLED,
         CHANGED,
         WORKER,
+        OVERSIZED,
     )
 )
 # Refusals that only mean "not settled right now". The sync loop continues with
@@ -2294,11 +2297,12 @@ def history_worker():
                     else HISTORY_WORKER_EXPORT_PAYLOAD,
                 )
                 if len(body) > action_limit:
-                    raise FixedError(WORKER)
+                    del value, body
+                    raise FixedError(OVERSIZED if action == "export" else WORKER)
             except FixedError as error:
                 reason = str(error)
                 reply({"id": sequence, "error": reason}, end=action_deadline)
-                if reason not in PENDING_MESSAGES:
+                if reason not in PENDING_MESSAGES and reason != OVERSIZED:
                     raise
             except Exception:
                 reply({"id": sequence, "error": WORKER}, end=action_deadline)

@@ -918,10 +918,13 @@ limit changes if an owned container already exists, even when stopped; use
 
 Session data read from a container is held in host memory and limited: at most
 512 MiB per session export, less on hosts short of free memory, and 16 MiB per
-session listing. When a container returns more, oc-box stops the command,
-copies nothing from that reply and stops the sync with a fixed message. Sessions
-not yet reached are left for a later sync, and the conversations stay in the
-workspace.
+session listing. oc-box copies nothing from a reply past these limits. A session
+whose export is too large is skipped and named by ID: its last host copy is
+kept, every other session still synchronizes, and the command reports a
+failure. It stays in the workspace, so a plain `purge` refuses while it cannot
+be copied. Freeing host memory can raise a lowered limit for the next sync; an
+encrypted `oc-box backup` keeps the conversation at any size. A session listing
+past its limit stops the whole sync.
 
 Ordinary manual `sync` retains runtime preparation and native service startup,
 including configured integrations and native scheduling behavior. It is not the

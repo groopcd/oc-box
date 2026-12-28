@@ -86,6 +86,8 @@ def _history_failure_reason(box, error):
         return "transport"
     if isinstance(error, box.HistoryPending):
         return "pending"
+    if getattr(error, "history_session_oversized", False):
+        return "session-size"
     return "sync-failed"
 
 
@@ -94,6 +96,7 @@ _HISTORY_FAILURE_DETAILS = {
     "pending": "some sessions were still unsettled",
     "schema": "the OpenCode compatibility contract was not recognized",
     "stop-requested": "a workspace stop was requested",
+    "session-size": "some sessions are larger than oc-box's size limit",
     "sync-failed": "verification did not finish",
     "transport": "the live history source connection did not finish",
     "timeout": "OpenCode activity did not settle",

@@ -115,6 +115,7 @@ WORKER_CATEGORIES = frozenset(
         "cleanup",
         "closed",
         "aborted",
+        "oversize",
     )
 )
 
@@ -627,6 +628,11 @@ class LiveExportWorker:
                 raise LiveWorkerError("protocol")
             self._buffer.extend(chunk)
 
+    def _discard(self, size, deadline):
+        """Read past a refused body in small pieces so the next reply lines up."""
+        while size:
+            size -= len(self._read_exact(min(65536, size), deadline))
+
     def start(self):
         if self._closed or self._failed:
             raise LiveWorkerError("closed")
@@ -850,7 +856,10 @@ class LiveExportWorker:
                 and detail in opencode_v2_io.UNSETTLED_REASONS
             ):
                 stderr += "\n" + opencode_v2_io.PENDING_REASON_MARKER + detail
-            if reason not in opencode_v2_io.PENDING_MESSAGES:
+            if (
+                reason not in opencode_v2_io.PENDING_MESSAGES
+                and reason != opencode_v2_io.OVERSIZED
+            ):
                 self._failed = True
                 self._expected_fatal_exit = True
             return subprocess.CompletedProcess([], 2, "", stderr)
@@ -894,7 +903,9 @@ class LiveExportWorker:
         if (
             not set(header) <= allowed_keys
             or type(size) is not int
-            or not 0 < size <= payload_limit
+            or not 0
+            < size
+            <= (max(payload_limit, MAX_PAYLOAD) if is_export else payload_limit)
             or (want_wire and header.get("wire") is not True)
             or (not want_wire and "wire" in header)
             or (
@@ -908,6 +919,11 @@ class LiveExportWorker:
         ):
             self._failed = True
             raise LiveWorkerError("protocol")
+        if size > payload_limit:
+            self._discard(size, deadline)
+            return subprocess.CompletedProcess(
+                [], 2, "", opencode_v2_io.MARKER + opencode_v2_io.OVERSIZED
+            )
         body = self._read_exact(size, deadline)
         if want_wire:
             result = subprocess.CompletedProcess([], 0, body, "")
@@ -930,6 +946,10 @@ class LiveExportWorker:
 
     def _raise_for_completed(self, result):
         reason = opencode_v2_io.fixed_message(result.stderr)
+        if reason == opencode_v2_io.OVERSIZED:
+            raise LiveWorkerError(
+                "oversize", fixed_message=reason, returncode=result.returncode
+            )
         if reason in opencode_v2_io.PENDING_MESSAGES:
             raise LiveWorkerError(
                 "pending",
@@ -2480,6 +2500,19 @@ class LiveBackgroundSync:
                     export_sha256 = getattr(worker, "last_export_sha256", None)
                     unchanged = False
             except LiveWorkerError as exc:
+                if exc.category == "oversize":
+                    # The same content would only be refused again. Quit reports
+                    # it, and a changed session is tried again.
+                    self._deferred_quit_watermarks[sid] = updated
+                    self._dirty_sids.add(sid)
+                    self._mark_touched(sid)
+                    synced_sids.discard(sid)
+                    pending_sids.add(sid)
+                    deferred_quit = True
+                    with self._lock:
+                        self._deferred_large += 1
+                    needs_summary_publish = True
+                    continue
                 if exc.category == "pending":
                     self._mark_touched(sid)
                     self._seen.pop(sid, None)

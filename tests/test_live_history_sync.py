@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlparse
@@ -987,6 +988,60 @@ class LiveBackgroundSyncTests(unittest.TestCase):
                 return True
             time.sleep(0.02)
         return False
+
+    def test_oversized_session_is_left_for_quit_and_not_exported_again(self):
+        self.srv.add_session(
+            "ses_big",
+            updated=600,
+            messages=[
+                {
+                    "id": "msg_big",
+                    "type": "user",
+                    "text": "x" * 20000,
+                    "time": {"created": 1700000000100},
+                }
+            ],
+        )
+        self.srv.add_session("ses_small", updated=500)
+        limit = lhs.action_payload_limit
+
+        with (
+            patch.object(
+                lhs,
+                "action_payload_limit",
+                side_effect=lambda action: (
+                    4096 if action.startswith("export") else limit(action)
+                ),
+            ),
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=self._fake_archive_direct,
+            ),
+        ):
+            sync = self._make_sync(cooldown_polls=1)
+            try:
+                for _ in range(5):
+                    sync._cycle()
+                worker = sync._worker
+                status = sync.last_status()
+            finally:
+                sync._close_worker()
+
+        state = box.session_state(self.ws_path)
+        self.assertEqual(set(state["synced"]), {"ses_small"})
+        exports = [
+            path
+            for path in self.srv.request_log
+            if path.startswith("/api/experimental/session/ses_big/export")
+            or path.startswith("/api/session/ses_big/export")
+        ]
+        self.assertEqual(len(exports), 1, self.srv.request_log)
+        self.assertIsNotNone(worker)
+        self.assertEqual(
+            (status["state"], status["reason"], status["pending"]),
+            ("deferred", "quit-sync", 1),
+        )
 
     def test_cooldown_tree_exclusion_private_publish_first_watermark_and_zero_stdio(
         self,
@@ -3719,6 +3774,191 @@ class LiveHistorySyncPreferenceTests(unittest.TestCase):
                     "OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR",
                     env_names(non_tui, interactive=interactive, sidebar=True),
                 )
+
+
+class OversizedSessionTests(unittest.TestCase):
+    """One session too large to copy never costs the others their turn."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="oc-box-oversized-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        environment = patch.dict(
+            os.environ, {"OC_BOX_STATE_HOME": str(self.root / "state")}
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.path, self.data = box.create_workspace(self.project, "tumbleweed")
+        self.data["opencode_version"] = "2.5.0"
+        box.atomic_json(self.path, self.data)
+        self.directory = box.container_project(self.data)
+        self.srv = _MockLoopbackServer(self.directory)
+        self.addCleanup(self.srv.close)
+        self.srv.add_session(
+            "ses_big",
+            updated=300,
+            messages=[
+                {
+                    "id": "msg_big",
+                    "type": "user",
+                    "text": "private-content " * 2000,
+                    "time": {"created": 1700000000100},
+                }
+            ],
+        )
+        self.srv.add_session("ses_small", updated=200)
+        self.srv.add_session("ses_other", updated=100)
+        self.connection = {"workspace": self.data["id"], **self.srv.endpoint}
+
+    def test_live_worker_refuses_only_the_oversized_export_and_keeps_serving(self):
+        fixed = "MAX_EXPORT_PAYLOAD = 512 * 1024 * 1024"
+        script = lhs.WORKER_SCRIPT.replace(fixed, "MAX_EXPORT_PAYLOAD = 4096")
+        self.assertNotEqual(script, lhs.WORKER_SCRIPT)
+        cases = {
+            # The host's own limit, which follows its free memory.
+            "host": (
+                patch.object(lhs, "action_payload_limit", return_value=4096),
+                {"local": True},
+            ),
+            # The protocol's fixed limit, refused inside the container.
+            "container": (
+                contextlib.nullcontext(),
+                {"command": [sys.executable, "-I", "-S", "-B", "-c", script]},
+            ),
+        }
+        for name, (limit, options) in cases.items():
+            with (
+                self.subTest(limit=name),
+                limit,
+                lhs.LiveExportWorker(
+                    self.srv.endpoint, self.directory, version="2.5.0", **options
+                ) as worker,
+            ):
+                for wire in (False, True):
+                    result = worker.run("export", session="ses_big", wire=wire)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(
+                        opencode_v2_io.fixed_message(result.stderr),
+                        opencode_v2_io.OVERSIZED,
+                    )
+                with self.assertRaises(lhs.LiveWorkerError) as refused:
+                    worker.export_checked("ses_big")
+                self.assertEqual(refused.exception.category, "oversize")
+                self.assertEqual(worker.export("ses_small")["info"]["id"], "ses_small")
+
+    def test_post_stop_helper_refuses_only_the_oversized_export_and_keeps_serving(
+        self,
+    ):
+        fixed = "HISTORY_WORKER_EXPORT_PAYLOAD = 512 * 1024 * 1024"
+        source = (box.PACKAGE / "opencode_v2_io.py").read_text()
+        self.assertIn(fixed, source)
+        for name in ("host", "container"):
+            reply_limit = (
+                patch.object(
+                    box.opencode_v2_io,
+                    "history_worker_payload_limit",
+                    return_value=4096,
+                )
+                if name == "host"
+                else contextlib.nullcontext()
+            )
+
+            def command(argv):
+                script, *rest = argv[4:]
+                if name == "container":
+                    script = script.replace(
+                        fixed, "HISTORY_WORKER_EXPORT_PAYLOAD = 4096"
+                    )
+
+                class Command(list):
+                    environment = {"PATH": "/usr/bin:/bin"}
+
+                return Command([sys.executable, "-I", "-S", "-B", "-c", script, *rest])
+
+            reader = SimpleNamespace(
+                connection=self.connection,
+                remaining=lambda: 60,
+                child=SimpleNamespace(poll=lambda: None),
+                command=command,
+                data=self.data,
+            )
+            token = history_reader.CURRENT.set(reader)
+            try:
+                with (
+                    self.subTest(limit=name),
+                    reply_limit,
+                    patch.object(
+                        workspace_service,
+                        "live_connection",
+                        return_value=self.connection,
+                    ),
+                    history_reader.export_pass(box, self.data),
+                ):
+                    stream = history_reader.EXPORTS.get()
+                    result = stream.run(self.data, "export", {"session": "ses_big"})
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(
+                        opencode_v2_io.fixed_message(result.stderr),
+                        opencode_v2_io.OVERSIZED,
+                    )
+                    result = stream.run(self.data, "export", {"session": "ses_small"})
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(
+                        json.loads(result.stdout)["info"]["id"], "ses_small"
+                    )
+            finally:
+                history_reader.CURRENT.reset(token)
+
+    def test_sync_through_the_live_worker_skips_only_the_oversized_session(self):
+        host, imports = {}, []
+
+        def run(argv, **_kwargs):
+            if "import" in argv:
+                archived = box.read_json(Path(argv[-2]))
+                imports.append(archived["info"]["id"])
+                archived["info"]["location"] = {
+                    "directory": str(self.path.parent / "controller")
+                }
+                host[archived["info"]["id"]] = archived
+            elif "export" in argv:
+                ident = argv[argv.index("export") + 1]
+                return subprocess.CompletedProcess(argv, 0, json.dumps(host[ident]), "")
+            elif "api" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, '{"data": [], "cursor": {}}', ""
+                )
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        errors = io.StringIO()
+        with lhs.LiveExportWorker(
+            self.srv.endpoint, self.directory, local=True, version="2.5.0"
+        ) as worker:
+            token = box._LIVE_EXPORT_WORKER.set(worker)
+            try:
+                with (
+                    patch.object(lhs, "action_payload_limit", return_value=4096),
+                    patch.object(
+                        workspace_service,
+                        "live_connection",
+                        return_value=self.connection,
+                    ),
+                    patch.object(box, "run", side_effect=run),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(errors),
+                    self.assertRaisesRegex(box.BoxError, "size limit"),
+                ):
+                    box.sync_sessions(self.path, self.data)
+            finally:
+                box._LIVE_EXPORT_WORKER.reset(token)
+
+        self.assertEqual(len(imports), 2)
+        self.assertEqual(
+            set(box.session_state(self.path)["synced"]), {"ses_small", "ses_other"}
+        )
+        self.assertIn("ses_big", errors.getvalue())
+        self.assertNotIn("private-content", errors.getvalue())
 
 
 if __name__ == "__main__":

@@ -299,6 +299,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   container is captured with the history worker's payload limits
   (`run(..., output_limit=...)`) and refused past them with a fixed message.
   Never capture it through an unbounded file or `memfd`.
+- **An oversized session costs only itself:** a refused export is marked
+  `history_session_oversized` (direct capture) or answered with the non-fatal
+  `OVERSIZED` reply (history workers, which keep serving; the host reads past an
+  over-limit body without buffering it). The pass keeps that session's last
+  archive, writes no checkpoint or snapshot stamp for it, synchronizes the rest,
+  and still fails with no retry eligibility. Audited and guarded purge passes,
+  and any unverified cleanup, stop at once. Background sync defers it to quit
+  instead of exporting unchanged content again.
 - **`workspace_service.py`**: Foreground V2 owner, same-user runtime-socket
   client leases, and host-loopback HTTP/WebSocket relay. Control credentials
   remain ephemeral memory only; no published container/LAN ports or shared host

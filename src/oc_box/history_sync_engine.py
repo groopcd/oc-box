@@ -3,6 +3,7 @@
 import contextlib
 import json
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -1129,6 +1130,7 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
         archives.mkdir(exist_ok=True, mode=0o700)
         pending = []
         kept_hosts = []
+        oversized = []
 
         @contextlib.contextmanager
         def publish_archive():
@@ -1508,6 +1510,29 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                         )
                     counts["pending"] += 1
                     continue
+                except box.BoxError as exc:
+                    # Too large to copy: keep its last good archive and continue
+                    # with the rest. A purge needs every session, and unverified
+                    # cleanup must stop the whole sync.
+                    if (
+                        not getattr(exc, "history_session_oversized", False)
+                        or getattr(exc, "history_source_cleanup_failed", False)
+                        or history_recovery.local_cleanup_unverified(exc)
+                        or audited
+                        or guarded_purge is not None
+                    ):
+                        raise
+                    if isinstance(state.get("db_hashes"), dict):
+                        state["db_hashes"].pop(ident, None)
+                        digests_seeded = True
+                    oversized.append(ident)
+                    startup_output.line(
+                        f"oc-box: Session {ident} was not copied to the host: it is "
+                        "larger than oc-box's size limit. It stays in the workspace.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
                 finally:
                     dt = time.monotonic() - phase
                     export_seconds += dt
@@ -1710,6 +1735,7 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
             and guarded_purge is None
             and not pending
             and not kept_hosts
+            and not oversized
             and db_snapshot is not None
             and box._valid_sha256(db_snapshot.get("disk_state_sha256"))
             and state.get("sessions")
@@ -1806,6 +1832,10 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
             "child sessions, and replacing it would delete them. Other sessions were "
             "synchronized. Remove those child sessions on the host, then sync again."
         )
+        skipped = (
+            f"{len(oversized)} session(s) not updated: larger than oc-box's size limit. "
+            "Their last archives are retained and other sessions were synchronized."
+        )
         if pending:
             if pending_reasons:
                 report.pending_reasons = pending_reasons
@@ -1814,7 +1844,12 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 + "; ".join(dict.fromkeys(pending))
                 + " Their last archives are retained and other sessions were synchronized."
                 + (" " + kept if kept_hosts else "")
+                + (" " + skipped if oversized else "")
             )
+        if oversized:
+            error = box.BoxError(skipped + (" " + kept if kept_hosts else ""))
+            error.history_session_oversized = True
+            raise error
         if kept_hosts:
             raise box.BoxError(kept)
         return bool(state.get("sessions"))

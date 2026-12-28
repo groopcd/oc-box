@@ -394,9 +394,16 @@ class WorkspaceTests(unittest.TestCase):
                     "history_worker_payload_limit",
                     return_value=1024 * 1024,
                 ),
-                self.assertRaisesRegex(box.BoxError, "exceeds oc-box's size limit"),
             ):
-                route()
+                with self.assertRaisesRegex(
+                    box.BoxError, "exceeds oc-box's size limit"
+                ) as raised:
+                    route()
+                # A sync skips one oversized session, never an oversized listing.
+                self.assertEqual(
+                    getattr(raised.exception, "history_session_oversized", False),
+                    name.endswith("export"),
+                )
 
     def test_limited_capture_keeps_ordinary_results_and_timeouts(self):
         program = (
