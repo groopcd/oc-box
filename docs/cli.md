@@ -1280,11 +1280,12 @@ paste into a program that stops reading may arrive only in part and close the
 terminal: open it again and press `Ctrl+C` before pasting again. The browser
 keeps some shortcuts, such as `Ctrl+W`, `Ctrl+T` and `Ctrl+N`, for itself.
 While a terminal is attached, closing or reloading the Studio tab asks first:
-the one-use link cannot open Studio again. The terminal closes after 30
-minutes without typing or pasting; output does not count. Request a terminal
-attachment to reopen it: the shell and what it was running are still there. It
-also closes when Studio ends or the workspace stops, and Studio itself ends
-after 12 hours.
+the one-use link cannot open Studio again. If you do close it, `oc-box
+terminal` on the host reaches the same shell while Studio or an `oc-box`
+window is still running. The terminal closes after 30 minutes without typing
+or pasting; output does not count. Request a terminal attachment to reopen it:
+the shell and what it was running are still there. It also closes when Studio
+ends or the workspace stops, and Studio itself ends after 12 hours.
 
 Studio does not back up, restore, or remove workspaces; use `oc-box backup`,
 `oc-box restore`, and `oc-box purge` on the host. Destructive confirmations stay

@@ -1441,11 +1441,13 @@ reading may arrive only in part and close the terminal: open it again
 and press ‘Ctrl+C’ before pasting again.  The browser keeps some
 shortcuts, such as ‘Ctrl+W’, ‘Ctrl+T’ and ‘Ctrl+N’, for itself.  While a
 terminal is attached, closing or reloading the Studio tab asks first:
-the one-use link cannot open Studio again.  The terminal closes after 30
-minutes without typing or pasting; output does not count.  Request a
-terminal attachment to reopen it: the shell and what it was running are
-still there.  It also closes when Studio ends or the workspace stops,
-and Studio itself ends after 12 hours.
+the one-use link cannot open Studio again.  If you do close it, ‘oc-box
+terminal’ on the host reaches the same shell while Studio or an ‘oc-box’
+window is still running.  The terminal closes after 30 minutes without
+typing or pasting; output does not count.  Request a terminal attachment
+to reopen it: the shell and what it was running are still there.  It
+also closes when Studio ends or the workspace stops, and Studio itself
+ends after 12 hours.
 
 Studio does not back up, restore, or remove workspaces; use ‘oc-box
 backup’, ‘oc-box restore’, and ‘oc-box purge’ on the host.  Destructive
@@ -8252,20 +8254,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options267312
-Node: Lifecycle and persistence371618
-Node: Distribution images374272
-Node: Sessions and recovery379931
-Node: Devices and host permissions386901
-Node: Resource reports389258
-Node: Configuration and environment391620
-Node: Files412811
-Node: Exit status423809
-Node: Examples425217
-Node: Troubleshooting427385
-Node: Installation and manuals440140
-Node: Authors and license450931
-Node: See also451538
+Node: Options267447
+Node: Lifecycle and persistence371753
+Node: Distribution images374407
+Node: Sessions and recovery380066
+Node: Devices and host permissions387036
+Node: Resource reports389393
+Node: Configuration and environment391755
+Node: Files412946
+Node: Exit status423944
+Node: Examples425352
+Node: Troubleshooting427520
+Node: Installation and manuals440275
+Node: Authors and license451066
+Node: See also451673
 
 End Tag Table
 
