@@ -1,9 +1,11 @@
 import argparse
+import errno
 import io
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -35,6 +37,33 @@ class DurableStateTests(unittest.TestCase):
                     # The file before the rename, and its folder after it.
                     self.assertEqual(fsync.call_count, expected)
                     self.assertEqual(box.read_json(path), {"saved": True})
+
+    def test_a_folder_that_cannot_be_synced_does_not_fail_a_state_write(self):
+        real = os.fsync
+
+        def files_only(descriptor):
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                raise OSError(errno.EINVAL, "Invalid argument")
+            real(descriptor)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "real").mkdir()
+            (root / "linked").symlink_to(root / "real")
+            box.atomic_json(root / "linked" / "workspace.json", {"saved": 1})
+            self.assertEqual(
+                box.read_json(root / "real" / "workspace.json"), {"saved": 1}
+            )
+            with patch.object(box.os, "fsync", side_effect=files_only):
+                box.atomic_json(root / "real" / "workspace.json", {"saved": 2})
+                self.assertEqual(
+                    box.read_json(root / "real" / "workspace.json"), {"saved": 2}
+                )
+                # A caller that asks for durability still needs all of it.
+                with self.assertRaises(OSError):
+                    box.atomic_json(
+                        root / "real" / "workspace.json", {}, durable=True
+                    )
 
 
 class WorkspaceTests(unittest.TestCase):

@@ -1338,9 +1338,19 @@ def _json_byte_chunks(value):
     yield "".join(parts).encode("utf-8")
 
 
+# What a filesystem, or a linked folder, answers when the folder cannot be synced.
+_UNSYNCABLE_FOLDER = (errno.EINVAL, errno.ENOTSUP, errno.ELOOP, errno.ENOTDIR)
+
+
 @contextlib.contextmanager
 def _atomic_json_file(
-    path, *, binary=False, durable=False, publish_gate=None, replace=True
+    path,
+    *,
+    binary=False,
+    durable=False,
+    publish_gate=None,
+    replace=True,
+    folder_required=True,
 ):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1368,11 +1378,15 @@ def _atomic_json_file(
                     os.link(tmp, path, follow_symlinks=False)
                     tmp.unlink()
         if durable:
-            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+                fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                if folder_required or exc.errno not in _UNSYNCABLE_FOLDER:
+                    raise
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -1386,11 +1400,23 @@ _DURABLE_STATE = ("workspace.json", "sessions-v2.json", "sessions.json")
 def atomic_json(path, value, *, durable=False, checksum=False, publish_gate=None):
     """Write the usual JSON bytes, optionally hashing and syncing the write."""
     path = Path(path)
+    if (
+        path.name == "workspace.json"
+        and runtime_safeguard.entrypoint_migration.durable_registry(value)
+    ):
+        durable = True
+    # Those who ask for durability need the folder synced too. Syncing only to
+    # survive a crash must not fail a write that works without it.
+    folder_required = durable
     if path.name in _DURABLE_STATE:
         durable = True
     digest = hashlib.sha256() if checksum else None
     with _atomic_json_file(
-        path, binary=checksum, durable=durable, publish_gate=publish_gate
+        path,
+        binary=checksum,
+        durable=durable,
+        publish_gate=publish_gate,
+        folder_required=folder_required,
     ) as stream:
         if digest is None:
             json.dump(value, stream, indent=2)
@@ -2173,6 +2199,8 @@ def create_workspace(project, distro, *, extra=None):
     try:
         with (project / MARKER).open("x") as stream:
             stream.write(ident + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
     except OSError:
         path.unlink()
         raise
@@ -2219,6 +2247,8 @@ def repair_workspace(path, data):
     if missing:
         with marker.open("x") as stream:
             stream.write(data["id"] + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
     workspace_identity.record(data, identity, stable)
     atomic_json(path, data)
     print(
