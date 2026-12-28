@@ -181,7 +181,10 @@ def _orchestrator_commands(command, run_command):
     )
     message = run_command("message", "Send a builder a message read from stdin.")
     message.add_argument("agent_id", metavar="AGENT_ID")
-    run_command("stop-run", "Stop a run and discard its results.")
+    run_command(
+        "stop-run",
+        "Stop a run and discard its results. While a round runs, only the round ends.",
+    )
     stop_agent = run_command(
         "stop-agent",
         "Stop one builder, or drop a failed one, and skip its task.",

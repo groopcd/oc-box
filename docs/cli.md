@@ -784,8 +784,10 @@ do not participate in this coordination protocol. V1 stop behavior is unchanged.
 
 Stopping the container also fails Factory runs that are working or waiting for
 your approval or answer. Factory changes already waiting to be applied, and those
-of runs whose checks failed, are kept. The Factory coordinator ends, and with it
-the plans, notes, findings and check output it held.
+of runs whose checks failed, are kept, as is the earlier result of a fix round,
+move or verification that was running. The Factory coordinator ends, and with it
+the plans, notes, findings and check output it held, and the offer of another
+round.
 
 ```sh
 oc-box stop --project ~/devel/demo
@@ -2092,7 +2094,10 @@ It is opt-in: nothing runs until you ask for it. It is an orchestrator: you stat
 a goal, a planner splits it into one to six tasks, builder agents work in
 parallel, each on its own sandboxed copy of your committed files, and the
 combined changes are checked and reviewed. Nothing reaches your project until you
-apply it.
+apply it. You can give a result another round: to fix failed checks or
+objections, to move it onto a newer commit or to verify it again. Each starts
+only when you ask; see `factory — fix rounds` and
+`factory — moving and verifying again`.
 
 The syntax is `oc-box factory ACTION`. Each action accepts `--project PATH` or
 `--workspace ID` after the action name, and otherwise selects the registered
@@ -2286,9 +2291,9 @@ also be forged by other programs in the workspace; see
 
 ### factory — network and notes
 
-The planner, builders and the conflict resolver can reach every public website
-and server, on any port, over HTTPS or plain HTTP, without asking you, in both
-permission modes. Reviewers and checks have no network.
+The planner, builders, the conflict resolver and the fixer can reach every
+public website and server, on any port, over HTTPS or plain HTTP, without asking
+you, in both permission modes. Reviewers and checks have no network.
 
 * Each agent keeps a private network of its own. Name lookups work inside it,
   and traffic leaves through a proxy set in the `HTTP_PROXY` and `HTTPS_PROXY`
@@ -2344,17 +2349,19 @@ own message. `show` lists notes and whether they were delivered.
 ### factory — MCP servers and their keys
 
 Builders get the MCP servers of the workspace's OpenCode configuration and of
-your project's committed configuration. The conflict resolver gets only your
-remote ones. The planner and reviewers are given none; the planner is also
-refused every MCP and plugin tool. What happens to a server depends on what it is:
+your project's committed configuration. The conflict resolver and the fixer get
+only your remote ones. The planner and reviewers are given none; the planner is
+also refused every MCP and plugin tool. What happens to a server depends on what
+it is:
 
 * A local server needs its name listed with `tool-keys`: it runs the program it
   names, and its environment and command line can hold keys. One you have not
   listed is not copied from your workspace's configuration into an agent, and a
   policy refuses one that your project's configuration declares. Factory also
-  loads a block into the planner, builders and resolver that removes unlisted
-  local servers added while plugins are set up, by a configuration change or
-  through OpenCode's API. The resolver is given no local server, listed or not.
+  loads a block into the planner, builders, resolver and fixer that removes
+  unlisted local servers added while plugins are set up, by a configuration
+  change or through OpenCode's API. The resolver and the fixer are given no
+  local server, listed or not.
 * A remote server of the workspace's configuration is used through a relay. Its
   address and headers, which can hold keys anywhere, stay outside the sandbox.
 * A remote server of the workspace with a stored sign-in (OAuth) or an `identity`
@@ -2464,14 +2471,16 @@ appends to your global instructions. Your own instructions are kept.
 
 ### factory — package and service requests
 
-Builders and the conflict resolver can ask for what their copy lacks with the
-`factory_request` tool: a Python or npm package the project does not install (a
-test tool too), a system package or a local service, with a one-line reason. The
-planner's session stays open as the run's supervisor. It only reads, holds no
-agent slot and spends the same model budgets. Reviewers take no part; they are
-told which packages were added, to see that the changes declare what they need.
-An agent gets the answer as a message, its turn is not over while it waits, and
-it may ask again.
+Builders, the conflict resolver and the fixer can ask for what their copy lacks
+with the `factory_request` tool: a Python or npm package the project does not
+install (a test tool too), a system package or a local service, with a one-line
+reason. The planner's session stays open as the run's supervisor. It only reads,
+holds no agent slot and spends the same model budgets. Reviewers take no part;
+they are told which packages were added, to see that the changes declare what
+they need. An agent gets the answer as a message, its turn is not over while it
+waits, and it may ask again. The supervisor is there only until the first
+combined changes are reviewed. A fix round or a move has none, so its requests
+come to you, also on a run started with `--supervisor-installs`.
 
 | Request | When approved | Who decides |
 | --- | --- | --- |
@@ -2549,7 +2558,8 @@ the agent.
 
 `stop-agent RUN_ID AGENT_ID` stops one builder and skips its task. `pause-run`
 starts nothing new while running turns finish, and `resume-run` continues.
-`stop-run` ends every agent and removes the results.
+`stop-run` ends every agent and removes the results. While a fix round, move or
+verification runs, it ends only that round and keeps the result it started from.
 
 A builder that fails, reaches a limit, or reports a blocker without changing
 anything does not end the run. Its attempt is stopped, the other builders go on,
@@ -2571,10 +2581,12 @@ removed, and while the run's own limit is not used up; `show` says when it is
 not. Nothing is ever retried by itself. What an attempt did outside its copy,
 such as posts through MCP tools, installed system packages or calls to services,
 is not undone. The resolver waits in the same way when it fails or leaves a
-conflict, and can be retried but not dropped. A failing planner, a lost
-workspace container or engine, and `oc-box stop` still end the run, and so does a
-restart of Factory while it waits. Where the combined changes were already
-described, the run keeps them to be verified again (see
+conflict, and can be retried but not dropped. In a fix round or a move there is
+no waiting: a resolver or fixer that fails, reaches a limit or leaves a conflict
+ends that round, and the result it started from is kept. A failing planner, a
+lost workspace container or engine, and `oc-box stop` still end the run, and so
+does a restart of Factory while it waits. Where the combined changes were
+already described, the run keeps them to be verified again (see
 `factory — moving and verifying again`).
 
 `delete-run RUN_ID --confirm` removes an applied, discarded, failed or stopped run
@@ -2588,16 +2600,16 @@ program folders that earlier releases left in the workspace home (and under
 `/root`, where `v2.1.338.dev0` kept them), where no process can still be using
 them. With no finished run to remove, a running coordinator does that once.
 
-A plan or review that cannot be read is asked for
-once more, saying what was wrong, within the same limits. Asking again never takes
-an objection back: if the first reply asked for changes or listed findings, the
-review requests changes, and a second reply can approve only if the first one
-already plainly did. A reviewer whose reply still cannot be read, or that fails or
-reaches a limit, counts as a missing review, which blocks apply; a review is not
-repeated unless you verify again. Time limits count
-while an agent works, not while it waits for your answer: 15 minutes for the
-planner and each reviewer, 45 for a builder or the resolver, and 15 for each
-installation or check command.
+A plan or review that cannot be read is asked for once more, saying what was
+wrong, within the same limits. Asking again never takes an objection back: if
+the first reply asked for changes or listed findings, the review requests
+changes, and a second reply can approve only if the first one already plainly
+did. A reviewer whose reply still cannot be read, or that fails or reaches a
+limit, counts as a missing review, which blocks apply; a review is not repeated
+unless you verify again. Time limits count while an agent works, not while it
+waits for your answer: 15 minutes for the planner and each reviewer, 45 for a
+builder, the resolver or the fixer, and 15 for each installation or check
+command.
 
 ### factory — the `/factory` screens
 
@@ -2644,7 +2656,7 @@ Its runs keep the
 workspace running until they end; one that waits for you or is paused does not
 end by itself, and `oc-box stop` ends it. It can also draw a look-alike over your
 terminal. It cannot confirm an apply, or start a run with
-`--supervisor-installs`; a round it starts on such a run keeps that option.
+`--supervisor-installs`.
 
 To turn this off, save `oc-box preferences --factory off` for the workspace, or
 start once with `--no-factory`; there is then no `/factory`. To turn off only the
@@ -2850,8 +2862,9 @@ that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them.
 * `oc-box stop`, and anything else that stops or replaces the container, such as
   `reset` or restarting the computer, fails every run that is working or waiting
   for your plan approval, answer or decision on a failed task. Changes already waiting to be applied, and
-  those of runs whose checks failed, are kept. An apply in progress finishes
-  first.
+  those of runs whose checks failed, are kept. A fix round, move or
+  verification that is running ends, and the result it started from is kept. An
+  apply in progress finishes first.
 * Starting a run, applying and recovering need the workspace open.
 
 Logging out of the host may end the coordinator or the container; this depends on
@@ -3004,8 +3017,8 @@ Not protected:
 * Anything an agent can read can reach its model provider: your committed files
   and their history, the parts of your OpenCode setup above with any key written
   in them, and, for builders, the command lines and environment variables of the
-  local servers you listed. The planner, builders and the conflict resolver can
-  also send it to any public server.
+  local servers you listed. The planner, builders, the conflict resolver and the
+  fixer can also send it to any public server.
 * `ask` does not ask about every change. Writes by MCP or plugin tools your
   rules allow, and edits of scripts that the project's existing configuration
   runs, need no approval.

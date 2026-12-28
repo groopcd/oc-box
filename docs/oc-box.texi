@@ -328,7 +328,7 @@ Stop a registered container without deleting the project, container OS, private 
 
 For V2, this command records stop intent before waiting for a private transition lock (up to 45 seconds). A same-version owning launcher then suppresses automatic post-stop history recovery rather than undoing the successful stop. A start whose engine outcome could not be verified leaves a private uncertainty fence: stop is still attempted, but no successful-stop message is printed and the command returns nonzero. Do not delete control files to bypass that refusal; verify the host state before repairing the control condition. Older launchers or direct Podman commands do not participate in this coordination protocol. V1 stop behavior is unchanged.
 
-Stopping the container also fails Factory runs that are working or waiting for your approval or answer. Factory changes already waiting to be applied, and those of runs whose checks failed, are kept. The Factory coordinator ends, and with it the plans, notes, findings and check output it held.
+Stopping the container also fails Factory runs that are working or waiting for your approval or answer. Factory changes already waiting to be applied, and those of runs whose checks failed, are kept, as is the earlier result of a fix round, move or verification that was running. The Factory coordinator ends, and with it the plans, notes, findings and check output it held, and the offer of another round.
 
 @example
 oc-box stop --project ~/devel/demo
@@ -709,7 +709,7 @@ The Logs tab defaults to @code{log/activity.jsonl} under the configured state ro
 
 @section factory
 
-Factory runs additional agents for an existing private OpenCode 2.x workspace. It is opt-in: nothing runs until you ask for it. It is an orchestrator: you state a goal, a planner splits it into one to six tasks, builder agents work in parallel, each on its own sandboxed copy of your committed files, and the combined changes are checked and reviewed. Nothing reaches your project until you apply it.
+Factory runs additional agents for an existing private OpenCode 2.x workspace. It is opt-in: nothing runs until you ask for it. It is an orchestrator: you state a goal, a planner splits it into one to six tasks, builder agents work in parallel, each on its own sandboxed copy of your committed files, and the combined changes are checked and reviewed. Nothing reaches your project until you apply it. You can give a result another round: to fix failed checks or objections, to move it onto a newer commit or to verify it again. Each starts only when you ask; see @code{factory — fix rounds} and @code{factory — moving and verifying again}.
 
 The syntax is @code{oc-box factory ACTION}. Each action accepts @code{--project PATH} or @code{--workspace ID} after the action name, and otherwise selects the registered current directory. Run the commands in a host terminal, not inside the workspace. You can follow and steer runs from these commands, the Factory tab in Studio, the Factory tab in the dashboard (@code{oc-box tui}) and the @code{/factory} screens inside OpenCode.
 
@@ -827,7 +827,7 @@ These prompts are not a security boundary: an agent with a shell could change it
 
 @section factory — network and notes
 
-The planner, builders and the conflict resolver can reach every public website and server, on any port, over HTTPS or plain HTTP, without asking you, in both permission modes. Reviewers and checks have no network.
+The planner, builders, the conflict resolver and the fixer can reach every public website and server, on any port, over HTTPS or plain HTTP, without asking you, in both permission modes. Reviewers and checks have no network.
 
 @itemize @bullet
 @item
@@ -848,11 +848,11 @@ Builders can send short notes through the coordinator: a finding, a changed inte
 
 @section factory — MCP servers and their keys
 
-Builders get the MCP servers of the workspace's OpenCode configuration and of your project's committed configuration. The conflict resolver gets only your remote ones. The planner and reviewers are given none; the planner is also refused every MCP and plugin tool. What happens to a server depends on what it is:
+Builders get the MCP servers of the workspace's OpenCode configuration and of your project's committed configuration. The conflict resolver and the fixer get only your remote ones. The planner and reviewers are given none; the planner is also refused every MCP and plugin tool. What happens to a server depends on what it is:
 
 @itemize @bullet
 @item
-A local server needs its name listed with @code{tool-keys}: it runs the program it names, and its environment and command line can hold keys. One you have not listed is not copied from your workspace's configuration into an agent, and a policy refuses one that your project's configuration declares. Factory also loads a block into the planner, builders and resolver that removes unlisted local servers added while plugins are set up, by a configuration change or through OpenCode's API. The resolver is given no local server, listed or not.
+A local server needs its name listed with @code{tool-keys}: it runs the program it names, and its environment and command line can hold keys. One you have not listed is not copied from your workspace's configuration into an agent, and a policy refuses one that your project's configuration declares. Factory also loads a block into the planner, builders, resolver and fixer that removes unlisted local servers added while plugins are set up, by a configuration change or through OpenCode's API. The resolver and the fixer are given no local server, listed or not.
 @item
 A remote server of the workspace's configuration is used through a relay. Its address and headers, which can hold keys anywhere, stay outside the sandbox.
 @item
@@ -915,7 +915,7 @@ Agents never get what oc-box adds to your workspace for its own session: its plu
 
 @section factory — package and service requests
 
-Builders and the conflict resolver can ask for what their copy lacks with the @code{factory_request} tool: a Python or npm package the project does not install (a test tool too), a system package or a local service, with a one-line reason. The planner's session stays open as the run's supervisor. It only reads, holds no agent slot and spends the same model budgets. Reviewers take no part; they are told which packages were added, to see that the changes declare what they need. An agent gets the answer as a message, its turn is not over while it waits, and it may ask again.
+Builders, the conflict resolver and the fixer can ask for what their copy lacks with the @code{factory_request} tool: a Python or npm package the project does not install (a test tool too), a system package or a local service, with a one-line reason. The planner's session stays open as the run's supervisor. It only reads, holds no agent slot and spends the same model budgets. Reviewers take no part; they are told which packages were added, to see that the changes declare what they need. An agent gets the answer as a message, its turn is not over while it waits, and it may ask again. The supervisor is there only until the first combined changes are reviewed. A fix round or a move has none, so its requests come to you, also on a run started with @code{--supervisor-installs}.
 
 | Request | When approved | Who decides | | --- | --- | --- | | Python or npm package | Installed into the check copies and into agents started later; the agent that asked installs it in its own copy | The supervisor | | System package | Installed into the workspace container, which your OpenCode session shares, and kept until @code{oc-box reset} | You; the supervisor with @code{--supervisor-installs} | | Local service, @code{HOST:PORT} | Opened to every agent of the run | The supervisor for services on your list; otherwise you |
 
@@ -956,7 +956,7 @@ Commands, patterns, paths, hosts, names, diffs and check output are shown with c
 
 An agent's turn ends when it and its subagents are idle. A command it left running in the background is waited for, for two minutes, and then stopped with the agent.
 
-@code{stop-agent RUN_ID AGENT_ID} stops one builder and skips its task. @code{pause-run} starts nothing new while running turns finish, and @code{resume-run} continues. @code{stop-run} ends every agent and removes the results.
+@code{stop-agent RUN_ID AGENT_ID} stops one builder and skips its task. @code{pause-run} starts nothing new while running turns finish, and @code{resume-run} continues. @code{stop-run} ends every agent and removes the results. While a fix round, move or verification runs, it ends only that round and keeps the result it started from.
 
 A builder that fails, reaches a limit, or reports a blocker without changing anything does not end the run. Its attempt is stopped, the other builders go on, and before anything is combined the run waits for you, without a time limit and with the workspace kept running. @code{show} says why and what you can do:
 
@@ -969,11 +969,11 @@ A builder that fails, reaches a limit, or reports a blocker without changing any
 @code{stop-run} ends the run, which also loses the finished tasks' work.
 @end itemize
 
-A retry is offered only once the last attempt is confirmed stopped and its copy removed, and while the run's own limit is not used up; @code{show} says when it is not. Nothing is ever retried by itself. What an attempt did outside its copy, such as posts through MCP tools, installed system packages or calls to services, is not undone. The resolver waits in the same way when it fails or leaves a conflict, and can be retried but not dropped. A failing planner, a lost workspace container or engine, and @code{oc-box stop} still end the run, and so does a restart of Factory while it waits. Where the combined changes were already described, the run keeps them to be verified again (see @code{factory — moving and verifying again}).
+A retry is offered only once the last attempt is confirmed stopped and its copy removed, and while the run's own limit is not used up; @code{show} says when it is not. Nothing is ever retried by itself. What an attempt did outside its copy, such as posts through MCP tools, installed system packages or calls to services, is not undone. The resolver waits in the same way when it fails or leaves a conflict, and can be retried but not dropped. In a fix round or a move there is no waiting: a resolver or fixer that fails, reaches a limit or leaves a conflict ends that round, and the result it started from is kept. A failing planner, a lost workspace container or engine, and @code{oc-box stop} still end the run, and so does a restart of Factory while it waits. Where the combined changes were already described, the run keeps them to be verified again (see @code{factory — moving and verifying again}).
 
 @code{delete-run RUN_ID --confirm} removes an applied, discarded, failed or stopped run from the list, and @code{clear-finished --confirm} removes all of those at once. A run whose checks failed or whose verification did not finish loses the work it keeps. Without @code{--confirm} they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. @code{clear-finished} also removes the program folders that earlier releases left in the workspace home (and under @code{/root}, where @code{v2.1.338.dev0} kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
 
-A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. Asking again never takes an objection back: if the first reply asked for changes or listed findings, the review requests changes, and a second reply can approve only if the first one already plainly did. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated unless you verify again. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder or the resolver, and 15 for each installation or check command.
+A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. Asking again never takes an objection back: if the first reply asked for changes or listed findings, the review requests changes, and a second reply can approve only if the first one already plainly did. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated unless you verify again. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder, the resolver or the fixer, and 15 for each installation or check command.
 
 @section factory — the @code{/factory} screens
 
@@ -987,7 +987,7 @@ A plan or a question is approved or allowed only after all of it has been on scr
 
 An apply that did not finish is recovered on your computer. The run's screen shows the command, @code{oc-box factory recover RUN_ID}, to run in the project folder.
 
-**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission questions and package and service requests, those for system packages included**, message, stop, retry, start fix rounds, moves and verifications, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot confirm an apply, or start a run with @code{--supervisor-installs}; a round it starts on such a run keeps that option.
+**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission questions and package and service requests, those for system packages included**, message, stop, retry, start fix rounds, moves and verifications, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot confirm an apply, or start a run with @code{--supervisor-installs}.
 
 To turn this off, save @code{oc-box preferences --factory off} for the workspace, or start once with @code{--no-factory}; there is then no @code{/factory}. To turn off only the channel, set @code{OC_BOX_FACTORY_CHANNEL} to any value but @code{1}, such as @code{0}, before @code{oc-box start}; @code{/factory} then says that its screens are off, and you use the dashboard or the host commands.
 
@@ -1080,7 +1080,7 @@ Closing the terminal window, or losing an SSH connection, does not stop working 
 @item
 Quitting OpenCode normally waits while a run is working or waiting for your plan approval, answer or decision on a failed task, and says that Factory is working. Answer from another terminal, Studio or the dashboard, or use @code{oc-box stop}. Runs whose changes wait to be applied, and runs that keep work after failed checks, do not keep the workspace open: it quits and stops the container.
 @item
-@code{oc-box stop}, and anything else that stops or replaces the container, such as @code{reset} or restarting the computer, fails every run that is working or waiting for your plan approval, answer or decision on a failed task. Changes already waiting to be applied, and those of runs whose checks failed, are kept. An apply in progress finishes first.
+@code{oc-box stop}, and anything else that stops or replaces the container, such as @code{reset} or restarting the computer, fails every run that is working or waiting for your plan approval, answer or decision on a failed task. Changes already waiting to be applied, and those of runs whose checks failed, are kept. A fix round, move or verification that is running ends, and the result it started from is kept. An apply in progress finishes first.
 @item
 Starting a run, applying and recovering need the workspace open.
 @end itemize
@@ -1166,7 +1166,7 @@ Not protected:
 
 @itemize @bullet
 @item
-Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. The planner, builders and the conflict resolver can also send it to any public server.
+Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. The planner, builders, the conflict resolver and the fixer can also send it to any public server.
 @item
 @code{ask} does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
 @item

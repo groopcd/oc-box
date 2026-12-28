@@ -829,8 +829,11 @@ the section lists the saved runs by ID. Press `g` to start it and open them, or
 | `e` | Retry the selected failed builder or resolver |
 | `t` | Read the selected agent's activity |
 | `v`, `o` | Read the diff or a check's output |
-| `Space`, `X` | Pause or resume, or stop the run |
+| `Space`, `X` | Pause or resume, or stop the run or a running round |
 | `a` | Review the results and apply them |
+| `f` | Start a fix round |
+| `M` | Move the result onto your newer commit |
+| `V` | Verify again |
 | `R` | Recover an unfinished apply |
 | `D` | Discard the results |
 | `Escape` | Back to the run list on a narrow terminal |

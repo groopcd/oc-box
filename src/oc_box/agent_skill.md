@@ -55,7 +55,8 @@ type part of the workspace ID; never suggest `--yes` to skip that.
   system packages; it does not shrink the home folder.
 - Before a rebuild: save anything needed outside the home and project folders
   (including git worktrees and clones in `/tmp`), and check for running work.
-  Rebuilding and `oc-box stop` also fail Factory runs that are working or waiting.
+  Rebuilding and `oc-box stop` also fail Factory runs that are working or waiting,
+  and end a running fix round, move or verification; its earlier result is kept.
 - Preview with `oc-box reset --plan`. Then exit OpenCode, run `oc-box stop`, then
   `oc-box reset`. It does not ask for confirmation.
 - A conversation whose folder was in `/tmp` loses that folder; move it into the
@@ -158,6 +159,21 @@ project's OpenCode configuration reaches Factory agents only when the user lists
 it with `oc-box factory tool-keys --allow NAME`. One that a plugin adds is not
 always blocked. Say first that agents can read a server's environment values and
 could send them elsewhere: references/commands/factory-mcp-servers-and-their-keys.md.
+
+**A Factory result failed a check, drew objections or is behind `HEAD`.** Read
+`oc-box factory show RUN_ID` first; it says what is offered. `fix` (at most two
+per run; `-m` sends a message), `move` (onto the newer commit) and `verify` (rerun
+what gave no result) each start a paid round only with `--confirm`, so ask the
+user; six rounds per run at most. The earlier result stays unless the round's is
+taken, and rounds are not offered after Factory restarts, as after `oc-box stop`.
+After a round, apply with the command `show` prints, `--round` included:
+references/commands/factory-fix-rounds.md and
+references/commands/factory-moving-and-verifying-again.md.
+
+**A Factory builder failed.** The run waits, unbounded, for `retry RUN_ID
+AGENT_ID` (at most three attempts per task), `stop-agent RUN_ID AGENT_ID` to drop
+the task, or `stop-run`, which loses the finished tasks' work:
+references/commands/factory-following-and-steering-a-run.md.
 
 **Move to another computer.** Exit OpenCode, then:
 

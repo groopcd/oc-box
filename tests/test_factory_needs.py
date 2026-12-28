@@ -790,6 +790,30 @@ class SystemPackageTests(RequestCase):
         self.in_state(run_id, "ready")
         self.assertEqual(self.engines.added[0][1], [])
 
+    def test_a_round_has_no_supervisor_so_its_requests_come_to_you(self):
+        self.install()
+        run_id = self.start(system_installs=True)
+        self.in_state(run_id, "ready")
+        self.engines.hold.add("resolver")
+
+        def body(ctx):
+            ctx.run_agent("resolver", "builder", "Fix.", source="fix", access="build")
+
+        with self.orchestrator.lock:
+            self.orchestrator._start_round(self.orchestrator.runs[run_id], body)
+        self.until(
+            lambda: self.engines.agents.get((run_id, "resolver"), [0, 0, 0])[2] == 1
+        )
+        for kind, name in (("system", "tree"), ("python", "tabulate")):
+            with self.subTest(kind=kind):
+                self.ask(run_id, "resolver", kind=kind, names=[name])
+                request = self.question(run_id)
+                self.answer(run_id, request, "deny")
+                self.until(lambda: not self.view(run_id)["requests"])
+        self.assertEqual(self.consulted(), [])
+        self.assertEqual(self.engines.called("install"), [])
+        self.call("orch_stop", run_id=run_id)
+
 
 class ServiceRequestTests(RequestCase):
     def opened(self):
