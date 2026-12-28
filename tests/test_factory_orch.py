@@ -2532,6 +2532,15 @@ class SafetyTests(OrchestratorCase):
         self.ask("per_2", ["ls -a"], save=["ls *"])
         self.until(lambda: len(self.engines.called("permission")) == 2)
 
+    def test_only_the_hosts_cli_lets_the_supervisor_approve_system_packages(self):
+        for source in ("terminal", "textual", "studio"):
+            with self.subTest(source):
+                arguments = self.start_arguments(source=source, system_installs=True)
+                self.refused("invalid", "orch_start", **arguments)
+        self.assertEqual(self.orchestrator.runs, {})
+        run_id = self.start(source="cli", system_installs=True)
+        self.assertTrue(self.orchestrator.runs[run_id].system_installs)
+
     def test_long_questions_wait_for_room_in_the_view(self):
         run_id = self.building()
         long = "echo " + "a" * (protocol.COMMAND_BYTES - 5)

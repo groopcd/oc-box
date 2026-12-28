@@ -405,8 +405,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Offer only actions listed in the gateway, never paths or commands.
     `orch_recover` and `orch_shutdown` stay out. `orch_delete` and
     `orch_clear` are offered by decision; the coordinator alone keeps
-    unfinished, waiting and recoverable runs. The host sets `base` and
-    `source`. Replies carry data or a fixed code, never error text.
+    unfinished, waiting and recoverable runs. Of a new run the channel sets only
+    `START_FIELDS`; the host sets `base` and `source`. Replies carry data or a
+    fixed code, never error text.
+  - `system_installs` is the host CLI's alone: the gateway refuses it, and so
+    does the coordinator for any other `source`. A new start field is refused
+    from the channel until it is added to `START_FIELDS` on purpose.
   - The host listens on nothing and gives the relay no credential. A channel
     that cannot start never stops a launch.
   - Requests run in the opening window's context: `factory_menu_ready` reads

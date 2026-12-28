@@ -51,6 +51,13 @@ WRITES = (
     "orch_delete",
     "orch_clear",
 )
+# All the container may say of a new run; anything else is refused. The host says
+# what it starts from and who asked, and only its CLI may let the supervisor
+# approve system packages.
+START_FIELDS = frozenset(
+    {"request_key", "goal", "approval", "permissions", "max_agents"}
+    | {role + "_model" for role in protocol.ROLES}
+)
 START = "start"  # start the coordinator
 APPLY = "apply"  # ask the host to confirm and apply one result
 # Why a confirmation did not apply; anything else reads as declined.
@@ -219,8 +226,7 @@ class Gateway:
             if generation is None:
                 raise _Refused("invalid")
             if action == "orch_start":
-                # The host says what a run starts from and where it was asked.
-                if payload.keys() & {"base", "source"}:
+                if not payload.keys() <= START_FIELDS:
                     raise _Refused("invalid")
                 payload = {**payload, "base": "HEAD", "source": "terminal"}
             self._change(self._writes)

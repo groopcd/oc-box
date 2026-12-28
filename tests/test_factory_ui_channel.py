@@ -207,6 +207,15 @@ class ActionTests(_GatewayCase):
         self.assertFalse(offered & left_out)
         self.assertEqual(set(PAYLOADS), offered)
 
+    def test_every_start_field_is_the_containers_or_the_hosts_on_purpose(self):
+        offered = gateway_module.START_FIELDS
+        # Set by the host, or an opt-in of the host's own CLI.
+        kept = {"base", "source", "system_installs"}
+        known = set(protocol._REQUESTS["orch_start"]) | {"system_installs"}
+        # Fails when a start gains a field: decide whether the container may set it.
+        self.assertEqual(known, offered | kept)
+        self.assertFalse(offered & kept)
+
     def test_offered_actions_reach_the_coordinator_as_checked(self):
         for action in gateway_module.READS:
             self.assertTrue(self.ask(line(action))["ok"], action)
@@ -247,6 +256,9 @@ class ActionTests(_GatewayCase):
             "a base commit": written("orch_start", base="a" * 40),
             "a base option": written("orch_start", base="--upload-pack=id"),
             "another source": written("orch_start", source="cli"),
+            # Only the host's CLI may let the supervisor approve system packages.
+            "supervisor installs": written("orch_start", system_installs=True),
+            "supervisor installs off": written("orch_start", system_installs=False),
             "a workspace": written("orch_start", workspace_id="2" * 32),
             "an escape in the goal": written("orch_start", goal="x\x1b[2J"),
             "a hidden character": written("orch_start", goal="x\u202ey"),

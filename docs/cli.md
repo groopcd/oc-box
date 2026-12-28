@@ -2591,11 +2591,12 @@ shows the command, `oc-box factory recover RUN_ID`, to run in the project folder
 offers `/factory` is open, any program in the workspace, outside the agents'
 sandboxes, can use what these screens use. It can start Factory and paid runs on
 your host, read runs, **approve plans and answer permission questions and
-package and service requests**, message, stop, discard and remove finished runs.
+package and service requests, those for system packages included**, message,
+stop, discard and remove finished runs.
 Its runs keep the
 workspace running until they end; one that waits for you or is paused does not
 end by itself, and `oc-box stop` ends it. It can also draw a look-alike over your
-terminal. It cannot apply changes.
+terminal. It cannot apply changes, or start a run with `--supervisor-installs`.
 
 To turn this off, save `oc-box preferences --factory off` for the workspace, or
 start once with `--no-factory`; there is then no `/factory`. To turn off only the

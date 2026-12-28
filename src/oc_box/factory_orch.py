@@ -2627,6 +2627,10 @@ class Orchestrator:
 
     # ---- writes -------------------------------------------------------------------
     def _orch_start(self, **payload):
+        # Only the host's CLI offers this: neither a screen nor anything the
+        # container sends may let the supervisor approve system packages.
+        if payload.get("system_installs") and payload["source"] != "cli":
+            raise FactoryError("invalid")
         key = payload["request_key"]
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True).encode("utf-8", "surrogatepass")
