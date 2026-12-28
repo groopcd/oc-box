@@ -196,6 +196,8 @@ says when the checkout did not hold it when it finished.
   apply is recorded to have made it. What is left: Linux has no delete by inode,
   so a process that writes into the private staging folder between that proof
   and the deletion could have a file it put there deleted.
+- The host record is dropped only once the staging folder is confirmed gone.
+  Until then recovery is incomplete and stays the host's, never the container's.
 - **One commit point**: the host record saying `committed`. The copy in the
   project follows it and cannot undo it. Before anything is undone the host
   record is durably set back to `applying`; if that fails nothing is undone and

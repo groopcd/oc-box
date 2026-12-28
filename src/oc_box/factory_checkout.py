@@ -824,6 +824,7 @@ class _Undone:
     edited: list  # our new file, changed since: it stays
     saved: list  # (path, place) of changed originals that had to be set aside
     failed: list  # could not be restored; the journal is kept
+    cleared: bool = False  # the staging folder is confirmed gone
 
 
 def _rollback(root_fd, git_fd, journal, made, moved):
@@ -993,7 +994,8 @@ def _make_again(root_fd, path, mode, group):
 
 
 def _undo(root_fd, git_fd, journal, made, moved):
-    """Roll back, then remove the staging unless something could not be restored."""
+    """Roll back, then remove the staging unless something could not be restored.
+    While ``cleared`` is not set, the caller keeps its record."""
     try:
         undone = _rollback(root_fd, git_fd, journal, made, moved)
     except OSError:
@@ -1001,7 +1003,7 @@ def _undo(root_fd, git_fd, journal, made, moved):
     if undone.failed:
         paths = undone.failed + [path for path, _ in undone.saved]
         raise ApplyError("incomplete", sorted(set(paths)))
-    _discard(git_fd, journal, made)
+    undone.cleared = _discard(git_fd, journal, made)
     return undone
 
 
@@ -1299,7 +1301,8 @@ def apply(
             if found is not None and found["state"] != "committed":
                 raise ApplyError("interrupted")
         # A finished apply's leftovers; only the host's record shows what they are.
-        _discard(git_fd, journal.read(), journal.made())
+        if not _discard(git_fd, journal.read(), journal.made()):
+            raise ApplyError("failed")  # and their record stays
         journal.remove()
         _require_base(git_fd, base)
         if any(gitstate.exists(git_fd, name) for name in _OPERATIONS):
@@ -1362,8 +1365,8 @@ def apply(
         except BaseException as error:
             with _uninterrupted():
                 if not touching:
-                    _discard(git_fd, record, made)
-                    journal.remove()
+                    if _discard(git_fd, record, made):
+                        journal.remove()
                 else:  # from memory, whatever happened to the files on disk
                     # A rollback cut short must not be taken for success, so
                     # nothing is undone unless the record says it is unfinished.
@@ -1372,6 +1375,8 @@ def apply(
                     except OSError:
                         raise ApplyError("incomplete") from None
                     undone = _undo(root_fd, git_fd, record, made, moved)
+                    if not undone.cleared:  # its record stays: not finished
+                        raise ApplyError("incomplete")
                     journal.remove()
                     kept = undone.edited + [path for path, _ in undone.saved]
                     if isinstance(error, ApplyError) and error.code == "kept":
@@ -1382,13 +1387,11 @@ def apply(
                 raise
             raise ApplyError("failed") from None
         # Finished: nothing from here on may undo it.
-        mirrored = False
         with contextlib.suppress(OSError):
             with _open(_STAGE, git_fd) as stage_fd:
                 _write_journal(stage_fd, committed)
-            mirrored = True
-        # Without either, the copy left behind would be taken for unfinished.
-        if _discard(git_fd, committed, made) or mirrored:
+        # The record stays until the leftovers are confirmed gone.
+        if _discard(git_fd, committed, made):
             journal.remove()
     return {
         "state": "applied",
@@ -1430,6 +1433,9 @@ def recover(project, *, journal=None, check_root=None):
                 # Without it an older release recovered, or it was removed.
                 if stage is not None and stat.S_ISDIR(stage.st_mode):
                     undone = _undo(root_fd, git_fd, record, made, {})
+                    if not undone.cleared:
+                        saved = sorted({path for path, _ in undone.saved})
+                        raise ApplyError("incomplete", saved)
                 kept = set(undone.replaced + undone.edited)
                 if journal is not None:
                     if missing := [
@@ -1447,7 +1453,7 @@ def recover(project, *, journal=None, check_root=None):
                 "saved": undone.saved,
             }
         # A finished apply's record stays while its leftovers do.
-        if journal is not None and (gone or record is None):
+        if journal is not None and gone:
             journal.remove()
     return result
 

@@ -1167,7 +1167,7 @@ class HardeningTests(CheckoutFixture):
     def test_an_unfinished_apply_keeps_the_name_of_its_result(self):
         payload = self.payload(("app.py", b"value = 2\n"))
         with (
-            unittest.mock.patch.object(checkout, "_discard", lambda *args: False),
+            unittest.mock.patch.object(checkout, "_discard", lambda *args: True),
             unittest.mock.patch.object(self.journal, "remove", lambda: None),
         ):
             self.apply(payload, head="a" * 40)
@@ -1634,6 +1634,69 @@ class HostileWorkspaceTests(CheckoutFixture):
         self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
         self.assertEqual(self.recover()["state"], "applied")
         self.assert_no_leftovers()
+
+    def stuck(self):
+        """The staging folder cannot be cleared away."""
+        real = os.rmdir
+
+        def rmdir(name, *args, **kwargs):
+            if name == "old" and args == () and self.in_stage(kwargs["dir_fd"]):
+                raise OSError(errno.EBUSY, "busy")
+            return real(name, *args, **kwargs)
+
+        return unittest.mock.patch.object(os, "rmdir", rmdir)
+
+    def in_stage(self, descriptor):
+        folder = os.readlink(f"/proc/self/fd/{descriptor}")
+        return folder.endswith("/.git/oc-box-apply")
+
+    def outcome(self, call):
+        try:
+            return call()["state"]
+        except checkout.ApplyError as error:
+            return error.code
+
+    def test_the_hosts_record_stays_until_the_staging_folder_is_gone(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        record = self.host / "apply-journal.json"
+        real = os.link
+
+        def full(source, target, **kwargs):
+            if target == "keep.txt" and source.startswith("/proc/self/fd/"):
+                raise OSError(28, "full")
+            return real(source, target, **kwargs)
+
+        def killed():
+            done = self.process(payload, "SIGKILL", 3)
+            self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+            return self.outcome(self.recover)
+
+        def rolled_back():
+            failing = unittest.mock.patch.object(os, "link", full)
+            with failing:
+                return self.outcome(lambda: self.apply(payload))
+
+        def applied():
+            return self.outcome(lambda: self.apply(payload))
+
+        for case, run, said, then in (
+            ("recovery", killed, "incomplete", "restored"),
+            ("an apply's rollback", rolled_back, "incomplete", "restored"),
+            ("a finished apply", applied, "applied", "applied"),
+        ):
+            with self.subTest(case):
+                git(self.project, "reset", "-q", "--hard")
+                with self.stuck():
+                    self.assertEqual(run(), said)
+                    self.assertTrue(record.exists())
+                    # Neither a later apply may drop it.
+                    with self.assertRaises(checkout.ApplyError):
+                        self.apply(payload)
+                    self.assertTrue(record.exists())
+                # Still the host's to recover, not left to the workspace.
+                self.assertEqual(self.outcome(self.recover), then)
+                self.assertFalse(record.exists())
+                self.assert_no_leftovers()
 
     def test_endless_and_special_files_cannot_hold_the_host(self):
         payload = self.payload(("app.py", b"value = 2\n"))
