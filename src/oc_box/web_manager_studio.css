@@ -2978,6 +2978,27 @@ details.studio-orch-card {
   white-space: pre-wrap;
 }
 
+/* The commands a launch over SSH leaves to the computer, whole and selectable. */
+.studio-orch-host pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+/* A phone: the grid is one column already; a finger needs bigger controls. */
+@media (max-width: 640px) {
+  #studio-factory-tabs button,
+  #studio-factory button,
+  #studio-factory select {
+    min-height: 44px;
+  }
+
+  #studio-factory summary {
+    padding-block: 13px;
+  }
+}
+
 @media (max-width: 1119.98px) {
   main[data-studio-rail="true"]:has(#studio-factory:not([hidden])) > :is(#studio-sessions-rail,
     #studio-chat-choice, #studio-inspector-head, #studio-approved-panels, #studio-approval-check,

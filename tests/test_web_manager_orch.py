@@ -532,7 +532,7 @@ REFUSED = (
 )
 ASKED = (  # (kind, action, what "once" does from a phone)
     ("permission", "shell", "ok"),
-    ("network", "network", "ok"),
+    ("network", "network", "host-only"),  # "once" there is for the whole agent
     ("package", "python", "ok"),
     ("package", "npm", "ok"),
     ("package", "system", "host-only"),

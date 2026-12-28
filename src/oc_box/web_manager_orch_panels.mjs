@@ -714,17 +714,22 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const command = (action, rest = "") => `oc-box factory ${action} ${current.id}${rest}${on}`;
     const commands = [];
     const result = current.result;
-    if (current.state === "ready" && result?.apply.allowed === true) {
-      // What has to be confirmed is confirmed there, where it is read again.
-      commands.push(result.apply.needs.length ?
-        ["It has things to confirm before it applies. This lists them, with the command:", command("show")] :
-        ["Apply to your checkout:", command("apply",
-          ` --head ${result.head}${current.round ? ` --round ${current.round.number}` : ""}`)]);
+    const applies = current.state === "ready" && result?.apply.allowed === true;
+    // What has to be confirmed is confirmed there, where it is read again.
+    const confirms = applies && result.apply.needs.length > 0;
+    if (applies && !confirms) {
+      commands.push(["Apply to your checkout:", command("apply",
+        ` --head ${result.head}${current.round ? ` --round ${current.round.number}` : ""}`)]);
     }
     if (current.recoverable === true) commands.push(["Recover the unfinished apply:", command("recover")]);
     if (discards(current)) commands.push(["Discard the results:", command("discard")]);
-    if (["retry", ...ROUNDS].some(kind => offers(current, kind))) {
-      commands.push(["Start more agent work. This lists what is offered:", command("show")]);
+    const listed = [
+      ...(confirms ? ["apply it, which needs something confirmed first"] : []),
+      ...(["retry", ...ROUNDS].some(kind => offers(current, kind)) ? ["start more agent work"] : []),
+    ];
+    // One entry, as the list is keyed by its command.
+    if (listed.length) {
+      commands[confirms ? "unshift" : "push"]([`To ${listed.join(", or to ")}: this lists the commands.`, command("show")]);
     }
     return commands;
   }
@@ -1426,9 +1431,13 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (!guardFrame) guardFrame = win.requestAnimationFrame(() => { guardFrame = 0; guard(); });
   }
 
-  // A resize or zoom lays the text out again, so it has to be read again.
-  function guardAfresh() {
-    guards.clear();
+  // Another width, by a resize or zoom, lays the text out again, so it has to be
+  // read again. Another height lays nothing out, and a phone's address bar makes
+  // one on every scroll; what moved still has to be still again.
+  let laidOut = win.innerWidth;
+  function resized() {
+    if (win.innerWidth !== laidOut) guards.clear();
+    laidOut = win.innerWidth;
     guardSoon();
   }
 
@@ -1446,8 +1455,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (event.repeat && event.target.closest?.("[data-orch-guard]")) event.preventDefault();
   }, { ...listenerOptions, capture: true });
   document.addEventListener("scroll", guardSoon, { ...listenerOptions, capture: true, passive: true });
-  win.addEventListener("resize", guardAfresh, listenerOptions);
-  win.visualViewport?.addEventListener("resize", guardAfresh, listenerOptions);
+  win.addEventListener("resize", resized, listenerOptions);
+  win.visualViewport?.addEventListener("resize", resized, listenerOptions);
   win.visualViewport?.addEventListener("scroll", guardSoon, listenerOptions);
 
   // ---- events ------------------------------------------------------------------

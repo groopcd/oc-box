@@ -454,6 +454,7 @@ with tempfile.TemporaryDirectory(
             attach.run_live_studio(
                 box, path, data, connection, owning=False, no_open=True,
                 read_only=False, requested_session=None,
+                ssh_mode=mode == "remote",
             )
     finally:
         if fake is not None:
@@ -1374,7 +1375,7 @@ class Flow:
             }"""
         )
         expect(notice).to_be_visible(timeout=10_000)
-        self.page.set_viewport_size({"width": 1440, "height": 780})
+        self.page.set_viewport_size({"width": 1420, "height": 780})
         self.page.evaluate(down, 4)  # its top only ever shows under the notice
         expect(notice).to_be_visible()
         self.page.wait_for_timeout(1500)
@@ -1884,6 +1885,246 @@ class Flow:
         self.checked.append("badge_while_in_chat")
 
 
+PHONE = {"width": 360, "height": 740}
+# The browser's address bar going and coming: the height changes, the width not.
+BARS = ({"width": 360, "height": 668}, PHONE)
+
+
+class PhoneFlow(Flow):
+    """Studio over SSH on a phone: it follows and steers, nothing is clipped."""
+
+    def fits(self):
+        """Nothing is wider than the screen or cut off; only the table scrolls."""
+        self.no_overflow()
+        wide = self.page.evaluate(
+            """() => {
+              const found = [];
+              for (const node of document.querySelectorAll("#studio-factory *")) {
+                if (node.parentElement.closest(".studio-orch-scroll")) continue;
+                const box = node.getBoundingClientRect();
+                if (!box.width) continue;
+                const hides = getComputedStyle(node).overflowX === "hidden" &&
+                  node.scrollWidth > node.clientWidth + 1 && node.textContent.trim();
+                if (box.right > innerWidth + 1 || box.left < -1 || hides) {
+                  found.push(`${node.tagName}.${node.className} ${Math.round(box.width)}`);
+                }
+              }
+              return found.slice(0, 8);
+            }"""
+        )
+        assert not wide, wide
+
+    def touch_sized(self):
+        small = self.page.evaluate(
+            """() => [...document.querySelectorAll(
+                "#studio-factory button, #studio-factory select, #studio-factory summary, " +
+                "#studio-factory-tabs button")]
+              .filter(node => node.getClientRects().length)
+              .map(node => [node.textContent.trim().slice(0, 30), node.getBoundingClientRect().height])
+              .filter(([, height]) => height < 43.5)"""
+        )
+        assert not small, small
+
+    def tap(self, control):
+        box = self.armed(control).bounding_box()
+        self.page.touchscreen.tap(
+            box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        )
+
+    def pick(self, title):
+        self.run_button(title).click()
+        self.expect(self.at("[data-orch-run-title]")).to_have_text(title)
+
+    def host_only_controls_are_absent(self):
+        expect = self.expect
+        for name in (
+            "[data-orch-goal]",
+            "[data-orch-connect]",
+            "[data-orch-apply-button]",
+            '[data-orch-act="recover"]',
+            '[data-orch-act="discard"]',
+            '[data-orch-act="fix"]',
+            '[data-orch-act="move"]',
+            '[data-orch-act="verify"]',
+            "[data-orch-agent-retry]",
+        ):
+            expect(self.at(name)).to_be_hidden()
+
+    def following(self):
+        expect = self.expect
+        self.scenario("mockup", "Add a workspace summary command")
+        expect(self.at("[data-orch-remote]")).to_be_visible()
+        self.host_only_controls_are_absent()
+        for name in ("Allow for this run", "Allow for this agent"):
+            expect(self.panel.get_by_role("button", name=name)).to_have_count(0)
+        for name in ("pause", "stop"):
+            expect(self.at(f'[data-orch-act="{name}"]')).to_be_visible()
+        self.fits()
+        self.touch_sized()
+        self.shot("phone-running", full=True)
+        self.checked.append("phone_follows_without_host_only_controls")
+
+    def a_question_is_allowed_once_after_reading(self):
+        self.scenario("mockup", "Add a workspace summary command")
+        command = "python3 -m pytest " + "tests/a_very_long_file_name_" * 6 + "x.py"
+        self.studio("queue", commands=[command], first=60)
+        card = self.at("[data-orch-requests] section").first
+        pre = card.locator("pre")
+        self.expect(pre).to_have_text(command, timeout=10_000)
+        assert pre.evaluate("node => node.scrollWidth <= node.clientWidth + 1")
+        self.fits()
+        once = card.get_by_role("button", name="Allow once", exact=True)
+        before = self.count()
+        self.read(card)
+        for size in BARS:
+            self.page.set_viewport_size(size)
+        self.tap(once)
+        sent = self.studio.last_call("orch_answer", before)
+        assert sent["answer"] == "once", sent
+        self.checked.append("phone_allows_a_long_command_once_after_reading")
+
+    def an_install_can_only_be_denied(self):
+        self.scenario("mockup", "Add a workspace summary command")
+        asked = {
+            "id": "q70", "agent_id": "t1", "kind": "package", "action": "system",
+            "resources": ["ripgrep"], "patterns": [], "host": "",
+            "message": "The tests use it.", "held": True, "created_at": 1,
+        }
+        self.studio("patch", values={"requests": [asked]})
+        card = self.at("[data-orch-requests] section").first
+        self.expect(card).to_contain_text("Over SSH this can only be denied", timeout=10_000)
+        self.expect(card.get_by_role("button", name="Approve")).to_be_hidden()
+        before = self.count()
+        card.get_by_role("button", name="Deny", exact=True).scroll_into_view_if_needed()
+        self.page.wait_for_timeout(1500)
+        card.get_by_role("button", name="Deny", exact=True).tap()
+        sent = self.studio.last_call("orch_answer", before)
+        assert sent["answer"] == "deny", sent
+        self.checked.append("phone_can_only_deny_a_system_install")
+
+    def a_plan_is_read_while_the_address_bar_moves(self):
+        expect = self.expect
+        self.scenario("plan")
+        self.studio("long_plan")
+        expect(self.at("[data-orch-plan-tasks]")).to_contain_text("step\nstep", timeout=10_000)
+        approve = self.at("[data-orch-approve]")
+        before = self.count()
+        self.click_now(approve)  # not read yet
+        self.nothing_sent(before)
+        plan = self.at("[data-orch-plan]")
+        plan.evaluate("node => node.scrollIntoView({block: 'start'})")
+        self.page.wait_for_timeout(400)
+        # Read down to the button a screen at a time, the bar going and coming on
+        # the way, and never back up: what was read has to stay read.
+        below = "node => node.getBoundingClientRect().bottom > innerHeight - 8"
+        step = 0
+        while approve.evaluate(below) and step < 200:
+            self.page.set_viewport_size(BARS[step % 2])
+            self.page.evaluate(
+                """() => {
+                  const panel = document.getElementById("studio-factory");
+                  const before = panel.scrollTop + scrollY;
+                  panel.scrollTop += 150;
+                  if (panel.scrollTop + scrollY === before) scrollBy(0, 150);
+                }"""
+            )
+            self.page.wait_for_timeout(250)
+            step += 1
+        assert step > 1, "the plan has to be longer than the screen"
+        self.page.set_viewport_size(PHONE)
+        self.fits()
+        self.shot("phone-plan")
+        self.tap(approve)
+        self.studio.last_call("orch_approve", before)
+        self.checked.append("phone_approves_a_plan_read_with_the_bar_moving")
+
+    def a_ready_result_names_the_host_command(self):
+        expect = self.expect
+        self.scenario("ready")
+        host = self.at("[data-orch-host]")
+        expect(host).to_contain_text("oc-box factory", timeout=10_000)
+        expect(host).to_contain_text("--workspace")
+        self.host_only_controls_are_absent()
+        expect(self.at("[data-orch-apply] input[type=checkbox]:visible")).to_have_count(0)
+        for command in host.locator("pre").all():
+            assert command.evaluate("node => node.scrollWidth <= node.clientWidth + 1")
+        # Each command once, also after the view was drawn again.
+        self.page.wait_for_timeout(2500)
+        shown = host.locator("pre").all_inner_texts()
+        assert shown and len(shown) == len(set(shown)), shown
+        expect(self.at("[data-orch-diff]")).to_be_enabled()
+        self.fits()
+        self.touch_sized()
+        host.scroll_into_view_if_needed()
+        self.shot("phone-ready")
+        self.checked.append("phone_shows_the_apply_command")
+
+    def an_unfinished_apply_names_the_host_command(self):
+        self.studio("scenario", name="recover")
+        host = self.at("[data-orch-host]")
+        self.expect(host).to_contain_text("oc-box factory recover", timeout=15_000)
+        self.host_only_controls_are_absent()
+        self.fits()
+        self.checked.append("phone_shows_the_recover_command")
+
+    def a_stopped_factory_is_started_on_the_computer(self):
+        self.studio("stop")
+        notice = self.at("[data-orch-notice]")
+        self.expect(notice).to_contain_text(
+            "Start it on the computer that runs oc-box", timeout=15_000
+        )
+        self.expect(self.at("[data-orch-connect]")).to_be_hidden()
+        self.fits()
+        self.checked.append("phone_cannot_start_factory")
+
+
+def run_phone_smoke(opencode, browser_name, executable, shots):
+    from playwright.sync_api import sync_playwright
+
+    studio = Studio(opencode, "remote")
+    errors = []
+    try:
+        with sync_playwright() as playwright:
+            browser = launch(playwright, browser_name, executable)
+            try:
+                # Firefox has no mobile emulation; the size and touch are enough.
+                options = {"viewport": PHONE, "has_touch": True}
+                if browser_name == "chromium":
+                    options |= {"is_mobile": True, "device_scale_factor": 2}
+                page = browser.new_context(**options).new_page()
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                open_factory(page, studio)
+                flow = PhoneFlow(page, studio, browser_name, shots)
+                for step in (
+                    flow.following,
+                    flow.a_question_is_allowed_once_after_reading,
+                    flow.an_install_can_only_be_denied,
+                    flow.a_plan_is_read_while_the_address_bar_moves,
+                    flow.a_ready_result_names_the_host_command,
+                    flow.an_unfinished_apply_names_the_host_command,
+                    flow.a_stopped_factory_is_started_on_the_computer,
+                ):
+                    print(f"step {step.__name__}", file=sys.stderr, flush=True)
+                    step()
+                assert not errors, errors
+                return {
+                    "browser": browser_name,
+                    "version": browser.version,
+                    "checked": flow.checked,
+                    "page_errors": errors,
+                }
+            except BaseException:
+                if shots:
+                    page.screenshot(path=str(shots / f"{browser_name}-failure.png"))
+                print(studio.text(), file=sys.stderr)
+                print(errors, file=sys.stderr)
+                raise
+            finally:
+                browser.close()
+    finally:
+        studio.close()
+
+
 def run_browser_smoke(opencode, browser_name, executable, shots):
     from playwright.sync_api import sync_playwright
 
@@ -1961,16 +2202,23 @@ def main():
     parser.add_argument("--browser", choices=("chromium", "firefox"), required=True)
     parser.add_argument("--executable", type=Path)
     parser.add_argument("--shots", type=Path, help="Save screenshots here.")
+    parser.add_argument(
+        "--phone-only",
+        action="store_true",
+        help="only the phone-sized Studio over SSH",
+    )
     args = parser.parse_args()
     if args.shots:
         args.shots.mkdir(parents=True, exist_ok=True)
-    summary = run_browser_smoke(
+    options = (
         args.opencode.resolve(strict=True),
         args.browser,
         args.executable.resolve(strict=True) if args.executable else None,
         args.shots,
     )
-    print("PASS:", json.dumps(summary, sort_keys=True))
+    if not args.phone_only:
+        print("PASS:", json.dumps(run_browser_smoke(*options), sort_keys=True))
+    print("PASS:", json.dumps(run_phone_smoke(*options), sort_keys=True))
     return 0
 
 
