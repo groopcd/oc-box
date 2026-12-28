@@ -2129,8 +2129,14 @@ The orchestrator needs:
 There is no weaker fallback. If any part of the sandbox cannot be set up, the run
 fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or
 later, and no agent runs. `auto` permissions and starting right away change
-nothing about this. The orchestrator has been exercised with rootless Podman on
-openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+nothing about this. Whole runs have been exercised with rootless Podman on
+openSUSE Tumbleweed only. The agent sandbox was also checked inside workspaces
+on Debian 13 and Ubuntu 26.04 hosts. Other systems may restrict user namespaces.
+
+Ubuntu restricts them for ordinary programs through AppArmor. On 26.04 that does
+not stop a rootless Podman workspace, whose runtime `crun` is allowed to use
+them. Where such a restriction does apply to the workspace, the run fails saying
+that the sandbox needs unprivileged user namespaces.
 
 ### factory — Linux 6.12 to 7.0
 
