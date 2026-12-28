@@ -78,6 +78,7 @@ class ProtocolTests(unittest.TestCase):
                 "ack_findings": True,
             },
             "orch_shutdown": {},
+            "orch_shot": {**run, "check": "page", "number": 2, "offset": 0},
         }
         self.assertEqual(set(good), set(protocol.ACTIONS))
         for action, payload in good.items():

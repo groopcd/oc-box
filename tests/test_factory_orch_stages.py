@@ -129,6 +129,7 @@ class Engine:
         self.factory, self.results, self.agents = factory, {}, []
         self.old_home = None
         self.stage_dir, self.round = None, False
+        self.shots = {}
 
     def new_agent(self, name):
         agent = self.factory(self, name)
