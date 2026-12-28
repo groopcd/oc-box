@@ -2445,6 +2445,12 @@ If multiple records share the path, a path-only repair does not guess. Choose th
 
 If the marker has no matching host registry, check @code{OC_BOX_STATE_HOME} and @code{XDG_STATE_HOME} and restore the original registry before resuming. The default registry is @code{~/.local/state/oc-box}, separate from @code{~/.cache}.
 
+@section An unreadable workspace record
+
+A workspace listed as @code{damaged record}, or a command that says its record is damaged, has a @code{workspace.json} that cannot be read. Before this release a power cut or crash could leave it empty; @code{oc-box} now writes it to disk before replacing it, but cannot rebuild one that is already damaged. Other workspaces keep working.
+
+The affected project cannot be used with that record. Move its folder, the one holding the path @code{oc-box} names, out of the @code{workspaces} folder. Its conversations and home folder stay in the Podman volume @code{oc-box-home-ID}, where @code{ID} is the folder's name: keep the volume and the folder you moved, and delete neither.
+
 @section Missing delegated CPU or memory controllers
 
 On some openSUSE hosts a vendor user-manager drop-in clears delegation. Startup then fails on @code{memory.swap.max} or missing cgroup controllers despite kernel support. The launcher reports this before starting the container. From a host terminal, substitute your numeric UID for 1000:

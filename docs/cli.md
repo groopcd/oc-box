@@ -6147,6 +6147,19 @@ If the marker has no matching host registry, check `OC_BOX_STATE_HOME` and
 `XDG_STATE_HOME` and restore the original registry before resuming. The default
 registry is `~/.local/state/oc-box`, separate from `~/.cache`.
 
+### An unreadable workspace record
+
+A workspace listed as `damaged record`, or a command that says its record is
+damaged, has a `workspace.json` that cannot be read. Before this release a power
+cut or crash could leave it empty; `oc-box` now writes it to disk before
+replacing it, but cannot rebuild one that is already damaged. Other workspaces
+keep working.
+
+The affected project cannot be used with that record. Move its folder, the one
+holding the path `oc-box` names, out of the `workspaces` folder. Its conversations
+and home folder stay in the Podman volume `oc-box-home-ID`, where `ID` is the
+folder's name: keep the volume and the folder you moved, and delete neither.
+
 ### Missing delegated CPU or memory controllers
 
 On some openSUSE hosts a vendor user-manager drop-in clears delegation.
