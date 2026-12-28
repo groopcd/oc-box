@@ -199,7 +199,9 @@ def index(git_fd, length):
         magic, version, count = struct.unpack_from(">4sII", data)
         if magic != b"DIRC" or version not in (2, 3, 4):
             raise GitStateError
-        found, at, name = {}, 12, b""
+        # A split index replaces shared entries with unnamed ones, ahead of the
+        # extension that says so. None is kept: a file of zeros is all unnamed.
+        found, at, name, unnamed = {}, 12, b"", False
         for _ in range(count):
             start = at
             mode = struct.unpack_from(">I", data, at + 24)[0]
@@ -218,16 +220,19 @@ def index(git_fd, length):
                 end = data.index(b"\0", at)
                 name = data[at:end]
                 at = start + ((end - start + 8) & ~7)
+            if not name:
+                unnamed = True
+                continue
             key = name.decode("utf-8", "surrogateescape")
             stages = found.setdefault(key, [])
-            if not key or len(stages) == 3:  # Git writes no such index
+            if len(stages) == 3:  # Git writes no such index
                 raise GitStateError
             stages.append([f"{mode:o}", oid, str((flags >> 12) & 3)])
         while at < len(data) - size:  # extensions
             if data[at : at + 4] == b"link":
                 raise GitStateError(split=True)
             at += 8 + struct.unpack_from(">I", data, at + 4)[0]
-        if at != len(data) - size:
+        if unnamed or at != len(data) - size:
             raise GitStateError
     except (ValueError, IndexError, struct.error):
         raise GitStateError from None

@@ -397,10 +397,16 @@ class GitStateTests(unittest.TestCase):
                         fields, path = record.split("\t", 1)
                         listed.setdefault(path, []).append(fields.split(" "))
                 self.assertEqual(gitstate.index(git_fd, 40), listed)
-        git("update-index", "--split-index")
-        with self.assertRaises(gitstate.GitStateError) as raised:
-            gitstate.index(git_fd, 40)
-        self.assertTrue(raised.exception.split)
+        for version in (2, 3, 4):
+            with self.subTest(split=version):
+                git("update-index", "--no-split-index")
+                git("update-index", "--index-version", str(version))
+                git("update-index", "--split-index")
+                (root / "d").write_text(f"changed {version}")
+                git("add", "d")  # an unnamed entry replacing a shared one
+                with self.assertRaises(gitstate.GitStateError) as raised:
+                    gitstate.index(git_fd, 40)
+                self.assertTrue(raised.exception.split)
 
     def test_damaged_or_planted_files_are_only_ever_refused(self):
         root, git, git_fd = self.repository("--ref-format=reftable")
