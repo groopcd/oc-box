@@ -386,7 +386,9 @@ def _fix_prompt(ctx, previous):
         "leave it and say so in your final answer. Commit your work with git "
         "(uncommitted changes are committed for you). Ask with the "
         "factory_request tool for a package or service your copy lacks; the "
-        "answer arrives as a message.\n"
+        "answer arrives as a message."
+        + getattr(ctx, "limits", "")
+        + "\n"
         + spending_note(ctx.allowance)
         + "\n"
         + message
