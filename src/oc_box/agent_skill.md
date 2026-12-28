@@ -151,10 +151,11 @@ references/topics/configuration-and-environment.md before suggesting anything:
 `pass_env` is ignored with a global vault and with `selected` or `none`
 credentials, and the other way stores proxy passwords in the container.
 
-**Use an MCP server in Factory.** Factory agents start a local MCP server only
-when the user lists it with `oc-box factory tool-keys --allow NAME`. Say first
-that agents can read its environment values and could send them elsewhere:
-references/commands/factory-mcp-servers-and-their-keys.md.
+**Use an MCP server in Factory.** A local MCP server from the user's or the
+project's OpenCode configuration reaches Factory agents only when the user lists
+it with `oc-box factory tool-keys --allow NAME`. One that a plugin adds is not
+always blocked. Say first that agents can read a server's environment values and
+could send them elsewhere: references/commands/factory-mcp-servers-and-their-keys.md.
 
 **Move to another computer.** Exit OpenCode, then:
 
