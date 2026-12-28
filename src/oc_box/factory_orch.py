@@ -868,8 +868,9 @@ class Run:
         self.moved_from = None  # the base before the result was moved
         self.objectors = set()  # reviewers who ever asked for changes
         self.fix_messages = []  # of the adopted fix rounds, for later reviewers
-        self.round_message = ""  # of the fix round that runs
-        self.unused_message = ""  # of the last fix round, if it was not adopted
+        self.round_request = None  # (message, comments, findings) of a fix round
+        # The same of the last fix round, where it was not adopted.
+        self.unused_request = None
         self.stash = None  # the previous result while a round runs (``_STASHED``)
         self.driving = False  # a round's thread has not ended yet
         self.epoch = 0  # moves on when a round starts or the run's work ends
@@ -2214,7 +2215,7 @@ class Orchestrator:
             run.result_round, run.outcome = run.rounds, "adopted"
             run.round_log[-1]["outcome"] = "adopted"
             if run.kind == "fix":
-                run.unused_message = ""
+                run.unused_request = None
                 run.fix_messages = ctx.fix_messages
                 run.round_files = ctx.changed
                 run.round_files_total = ctx.changed_total
@@ -2242,8 +2243,8 @@ class Orchestrator:
         run.stash = None
         run.outcome = run.round_log[-1]["outcome"] = outcome
         run.why = protocol.clip(why, protocol.FAILURE_BYTES, prose=True, shown=True)
-        if run.kind == "fix" and run.round_message:
-            run.unused_message = run.round_message
+        if run.kind == "fix" and run.round_request:
+            run.unused_request = run.round_request
         if outcome == "stopped":  # the user's own act: nothing to alert
             run.alerted = _alert_key(run)
         if outcome == "unmoved":  # the checkout fits again
@@ -3373,7 +3374,7 @@ class Orchestrator:
                 view["result"] |= {
                     "moved_from": run.moved_from,
                     "asked": [_shown_message(text) for text in run.fix_messages],
-                    "unused_message": _shown_message(run.unused_message),
+                    **_unused_view(run.unused_request),
                     "earlier": [
                         {**entry, "reviews": _shown_reviews(entry["reviews"])}
                         for entry in run.earlier
@@ -3814,20 +3815,29 @@ class Orchestrator:
             self._touch(run)
         return {"ok": True}
 
-    def _orch_fix(self, run_id, head, round, message):
+    def _orch_fix(self, run_id, head, round, message, comments=(), findings=()):
         def prepare(run):
-            if not message.strip() and not _asks_for_fix(run.result):
+            said = message.strip() or comments or findings
+            if not said and not _asks_for_fix(run.result):
                 raise FactoryError("message-required")
-            previous = _fix_material(run, message)
+            # What the user said: only the findings picked, where they commented.
+            quoted = _quoted_lines(run.diff, comments)
+            picked = _picked_findings(run.result, findings)
+            instruction = _instruction(message, comments, findings)
+            previous = _fix_material(run, instruction)
+            if comments or findings:
+                previous["requested_changes"] = picked
+                previous["comments"] = quoted
             earlier = {
                 "failed_checks": [c["name"] for c in previous["failed_checks"]],
                 "requested_changes": previous["requested_changes"],
             }
-            run.round_message = message if message.strip() else ""
-            if run.round_message:
-                run.fix_requests.append(message)
+            run.round_request = None
+            if said:
+                run.round_request = message, list(comments), list(findings)
+                run.fix_requests.append(instruction)
             told = list(run.fix_messages)
-            told += [message] if message.strip() else []
+            told += [instruction] if said else []
 
             def body(ctx):
                 # What its reviewers are told.
@@ -5130,8 +5140,96 @@ def _unconfirmed_text(run):
 
 def _shown_message(text):
     return protocol.clip(
-        text, protocol.MESSAGE_BYTES, lines=True, prose=True, shown=True
+        text, protocol.INSTRUCTION_BYTES, lines=True, prose=True, shown=True
     )
+
+
+_HUNK = re.compile(r"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+
+
+def _diff_lines(diff):
+    """``{path: {side: {line number: text}}}`` of a shown diff; a file whose
+    content is left out has no lines."""
+    files, current = {}, None
+    old = new = old_left = new_left = 0
+    for line in diff.split("\n"):
+        if old_left <= 0 and new_left <= 0:
+            if line.startswith("diff --git a/"):
+                both = line.removeprefix("diff --git a/")  # "<path> b/<path>"
+                path = both[: (len(both) - 3) // 2]
+                current = files.setdefault(path, {"new": {}, "old": {}})
+            elif current is not None and (hunk := _HUNK.match(line)):
+                old, new = int(hunk[1]), int(hunk[3])
+                old_left, new_left = int(hunk[2] or 1), int(hunk[4] or 1)
+            continue
+        mark, text = line[:1], line[1:]
+        if mark in (" ", "-"):
+            current["old"][old] = text
+            old, old_left = old + 1, old_left - 1
+        if mark in (" ", "+"):
+            current["new"][new] = text
+            new, new_left = new + 1, new_left - 1
+    return files
+
+
+def _quoted_lines(diff, comments):
+    """Each comment's place, with the line of the result's diff it is about."""
+    files = _diff_lines(diff) if comments else {}
+    quoted = []
+    for comment in comments:
+        path, side, number = comment["path"], comment["side"], comment["line"]
+        lines = files.get(path)
+        if lines is None or number is not None and number not in lines[side]:
+            raise FactoryError("bad-comment")
+        item = {"path": path, "side": side, "line": number}
+        if number is not None:
+            item["quoted_line"] = protocol.clip(
+                lines[side][number], protocol.COMMENT_BYTES, shown=True
+            )
+        quoted.append(item)
+    return quoted
+
+
+def _picked_findings(result, picks):
+    """The findings the user picked, grouped as a reviewer's requested changes."""
+    reviews = {review["agent_id"]: review for review in result["reviews"]}
+    picked = {}
+    for pick in picks:
+        review = reviews.get(pick["agent_id"])
+        if review is None or pick["number"] > len(review["findings"]):
+            raise FactoryError("bad-comment")
+        picked.setdefault(pick["agent_id"], []).append(
+            review["findings"][pick["number"] - 1]
+        )
+    return [
+        {"reviewer": reviewer, "findings": findings}
+        for reviewer, findings in picked.items()
+    ]
+
+
+def _instruction(message, comments, findings):
+    """What the user asked of a fix round, as one text."""
+    lines = [message.strip()] if message.strip() else []
+    lines += [protocol.comment_line(comment) for comment in comments]
+    if findings:
+        picked = ", ".join(f"{p['agent_id']}:{p['number']}" for p in findings)
+        lines.append(f"Settle the reviewers' findings {picked}.")
+    return "\n".join(lines)
+
+
+def _unused_view(request):
+    """A view's ``unused_*`` keys of a fix round that was not adopted."""
+    message, comments, findings = request or ("", [], [])
+    view = {
+        "unused_message": protocol.clip(
+            message, protocol.MESSAGE_BYTES, lines=True, prose=True, shown=True
+        )
+    }
+    if comments:
+        view["unused_comments"] = comments
+    if findings:
+        view["unused_findings"] = findings
+    return view
 
 
 def _round_view(run):

@@ -299,9 +299,15 @@ def round_lines(result):
     if asked := result.get("asked"):
         lines.append(protocol.ASKED_TEXT)
         lines.extend(_quote(message) for message in asked)
-    if unused := result.get("unused_message"):
+    unused = [result.get("unused_message", "")]
+    unused += map(protocol.comment_line, result.get("unused_comments", ()))
+    unused += (
+        f"Finding {pick['agent_id']}:{pick['number']}"
+        for pick in result.get("unused_findings", ())
+    )
+    if said := [text for text in unused if text]:
         lines.append(protocol.UNUSED_TEXT)
-        lines.append(_quote(unused))
+        lines.extend(map(_quote, said))
     if files := result.get("round_files"):
         lines.append("Changed by the fix rounds' last result")
         lines.extend(f"  {_one(path)}" for path in files)

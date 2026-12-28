@@ -3020,6 +3020,24 @@ oc-box factory fix RUN_ID --confirm
 printf '%s\n' 'Greet by name.' | oc-box factory fix RUN_ID -m --confirm
 ```
 
+To say what to change on particular lines, comment on the diff, or pick the
+reviewer findings the fixer settles, as `show` numbers them:
+
+```sh
+printf '%s\n' 'app.py:12: Keep the old name.' 'app.py:old:30: This was needed.' \
+  'docs/usage.md: Say how to run it.' |
+  oc-box factory fix RUN_ID --comments --head HEAD_COMMIT --confirm
+oc-box factory fix RUN_ID --finding r1:2 --finding r2:1 --confirm
+```
+
+`--comments` reads one comment per line: `path:12:` for a line of the new file,
+`path:old:12:` for a removed or unchanged line of the old one and `path:` for a
+whole file, at most 12 of 500 bytes each, on the result named by `--head`. A line
+or file that is not in the result's diff is refused. The fixer gets your comments
+as instructions, each with the diff line it is about as data, and with comments
+or `--finding` (at most 10) it is given only the findings you picked, not every
+requested change. The reviewers get your comments as part of the goal.
+
 `-m` sends a message read from stdin. It is optional when a check failed or a
 reviewer asked for changes. Otherwise it is required: reviewers can approve a
 result that is still wrong, and then only you can say what to change. The fixer

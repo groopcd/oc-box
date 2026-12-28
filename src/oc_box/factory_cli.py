@@ -282,9 +282,28 @@ def _orchestrator_commands(command, run_command):
         help="also send a message read from stdin",
     )
     said.add_argument(
+        "-c",
+        "--comments",
+        action="store_true",
+        help="send comments on the diff read from stdin, one per line: "
+        "path:12: text, path:old:12: text for a removed line, or path: text",
+    )
+    said.add_argument(
         "--again",
         action="store_true",
-        help="send the message of the last fix round, which was not adopted",
+        help="send what the last fix round was asked, which was not adopted",
+    )
+    fix.add_argument(
+        "--finding",
+        action="append",
+        default=[],
+        metavar="R:N",
+        help="settle only this reviewer finding, as 'show' numbers it (r1:2)",
+    )
+    fix.add_argument(
+        "--head",
+        metavar="COMMIT",
+        help="the result's head as 'show' prints it, needed with --comments",
     )
     fix.add_argument("--confirm", action="store_true", help="start the round")
     for name, description in (
@@ -514,7 +533,8 @@ def _print_run(protocol, run):
             if offer.get("needs_message"):
                 words, said = "Ask for a change (read from stdin)", " -m"
             print(f"{words}: oc-box factory {kind} {run['id']}{said}")
-            if kind == "fix" and (run["result"] or {}).get("unused_message"):
+            unused = ("unused_message", "unused_comments", "unused_findings")
+            if kind == "fix" and any((run["result"] or {}).get(k) for k in unused):
                 again = f"oc-box factory fix {run['id']} --again"
                 print(f"Send that message again: {again}")
     if run["state"] == "awaiting_plan":
@@ -595,10 +615,10 @@ def _print_result(protocol, run, result):
         print(f"  Review {review['agent_id']}: {review['decision']}")
         if review["notes"]:
             print(f"    {_indent(review['notes'])}")
-        for finding in review["findings"]:
+        for number, finding in enumerate(review["findings"], 1):
             print(
-                f"    {finding['path']}:{finding['line'] or ''} "
-                f"{_indent(finding['text'])}"
+                f"    [{review['agent_id']}:{number}] {finding['path']}:"
+                f"{finding['line'] or ''} {_indent(finding['text'])}"
             )
     for line in (*round_lines(result), *reply_lines(result)):  # as the screens do
         print(line)
@@ -881,6 +901,20 @@ def _orchestrate(box, client, path, data, args):
     elif action in ("retry", "fix"):
         limit = protocol.MESSAGE_BYTES
         text = _read_text(box, limit, "message") if args.message else ""
+    picks, comments = [], []
+    if action == "fix":
+        picks = [protocol.parse_finding(name) for name in args.finding]
+        if None in picks:
+            raise box.BoxError("Name a finding as r1:2, as 'show' numbers it.")
+        if args.comments:
+            if not args.head:
+                raise box.BoxError(
+                    "Pass --head with --comments, from the result they are about."
+                )
+            lines = _read_text(box, protocol.INSTRUCTION_BYTES, "comments")
+            comments, problem = protocol.parse_comments(lines)
+            if comments is None:
+                raise box.BoxError(problem)
 
     if action == "services":
         if __package__:
@@ -1059,9 +1093,14 @@ def _orchestrate(box, client, path, data, args):
             elif action == "fix" and latest["fixes"] >= protocol.ROUNDS:
                 code = "rounds-used"
             raise box.BoxError(client.ERRORS[code])
+        if action == "fix" and args.head and args.head != shown["result"]["head"]:
+            raise box.BoxError(client.ERRORS["head-mismatch"])
         if action == "fix" and args.again:
-            text = shown["result"].get("unused_message", "")
-            if not text:
+            result = shown["result"]
+            text = result.get("unused_message", "")
+            comments = result.get("unused_comments", [])
+            picks = picks or result.get("unused_findings", [])
+            if not (text or comments or picks):
                 raise box.BoxError("No fix message is waiting to be sent again.")
         if not args.confirm:
             words = {
@@ -1070,7 +1109,8 @@ def _orchestrate(box, client, path, data, args):
                 "verify": protocol.VERIFY_TEXT,
             }[action]
             raise box.BoxError(f"{words} Add --confirm to start it.")
-        if offer.get("needs_message") and not (text or "").strip():
+        said = (text or "").strip() or comments or picks
+        if offer.get("needs_message") and not said:
             raise box.BoxError(
                 client.ERRORS["message-required"] + " Pass -m and type it on stdin."
             )
@@ -1081,6 +1121,10 @@ def _orchestrate(box, client, path, data, args):
         }
         if action == "fix":
             payload["message"] = text
+            if comments:
+                payload["comments"] = comments
+            if picks:
+                payload["findings"] = picks
         write("orch_" + action, payload, view)
         started = {
             "fix": f"Fix round {latest['fixes'] + 1} of {protocol.ROUNDS}",

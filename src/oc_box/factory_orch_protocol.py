@@ -32,6 +32,7 @@ FEATURES = (
     "reports",
     "ask-first",
     "revise",
+    "fix",
 )
 REQUEST_LIMIT = 16384
 REPLY_LIMIT = 64 * 1024
@@ -78,6 +79,8 @@ UNFINISHED_RUNS = 4
 ATTEMPTS = 3  # of a builder's or the resolver's task, the first included
 ROUNDS = 2  # fix rounds a run may have
 RUN_ROUNDS = 6  # rounds of every kind, fix rounds included
+COMMENTS = 12  # on diff lines and files, in one fix round
+PICKED = 10  # reviewer findings a fix round may be limited to
 EARLIER = 6  # earlier results whose objections are kept to be read
 REPLIES = 10  # final answers of a result's builders, resolver and fixers
 ROUND_REQUESTS, ROUND_TOKENS = 150, 4_000_000  # each round's own allowance
@@ -128,6 +131,8 @@ DETAIL_BYTES = 80
 FINDING_BYTES = 400
 REVIEW_NOTES_BYTES = 1000
 REPLY_SHOWN_BYTES = 2000  # of an agent's final answer in a result
+COMMENT_BYTES = 500  # of one comment on a diff line or file
+INSTRUCTION_BYTES = 16 * 1024  # what a fix round was asked, comments included
 LABEL_BYTES = 80
 FAILURE_BYTES = 200  # why an agent failed, or cannot be retried
 USAGE_BYTES = 100  # what an agent or a run used, in words
@@ -756,6 +761,25 @@ def _base(value):
 
 
 _ARGV = _list(_text(ARG_BYTES), ARGS, least=1)
+_SIDES = ("new", "old")  # of a diff: "old" names a line that was removed
+_COMMENTS = _list(
+    _object(
+        {
+            "path": _text(PATH_BYTES, empty=False),
+            "side": _choice(_SIDES),
+            "line": _null_or(_int(1, 10**9)),  # None: about the whole file
+            "text": _text(COMMENT_BYTES, empty=False),
+        },
+        lambda comment: comment["line"] is not None or comment["side"] == "new",
+    ),
+    COMMENTS,
+    least=1,
+)
+# One finding of the result's reviews, numbered from 1 as shown.
+_FINDING_PICK = _object(
+    {"agent_id": _choice(REVIEWER_IDS), "number": _int(1, FINDINGS)}
+)
+_PICKS = _list(_FINDING_PICK, PICKED, least=1)
 _RUN_REQUEST = {"run_id": _match(RUN_ID)}
 _AGENT_REQUEST = {**_RUN_REQUEST, "agent_id": _choice(AGENT_IDS)}
 _OFFSET = {"offset": _int()}
@@ -857,6 +881,8 @@ def valid_request(action, payload):
             ("orch_start", "reviewer2_model", _match(MODEL)),
             ("orch_start", "reviewer_web", _yes),
             ("orch_start", "ask_first", _yes),
+            ("orch_fix", "comments", _COMMENTS),
+            ("orch_fix", "findings", _PICKS),
             ("orch_apply", "ack_replaced", _bool),
             # The rounds the result was read with, once the run has had any.
             ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
@@ -1172,9 +1198,12 @@ _VIEWED_RESULT = _object(
         # The commit the agents started from, once the result was moved.
         "moved_from": _null_or(_match(OBJECT_ID)),
         # What the fix rounds behind this result were asked, in order.
-        "asked": _list(_text(MESSAGE_BYTES, lines=True), ROUNDS),
-        # Of the last fix round, where it was not adopted: "" otherwise.
+        "asked": _list(_text(INSTRUCTION_BYTES, lines=True), ROUNDS),
+        # Of the last fix round, where it was not adopted: "" otherwise, and
+        # its comments and picked findings only where it had them.
         "unused_message": _text(MESSAGE_BYTES, lines=True),
+        "unused_comments": _COMMENTS,
+        "unused_findings": _PICKS,
         # What the last adopted fix round changed.
         "round_files": _list(_PATH, FILES),
         "round_files_total": _int(),
@@ -1351,6 +1380,55 @@ def valid_note(to, kind, text):
         and _choice(NOTE_KINDS)(kind)
         and is_text(text, NOTE_BYTES, lines=True, empty=False)
     )
+
+
+# ---- comments on a result ------------------------------------------------------
+_LINE_COMMENT = re.compile(r"(.+?):(old:)?([1-9][0-9]{0,8}): (.*\S.*)")
+_FILE_COMMENT = re.compile(r"([^:]+): (.*\S.*)")
+_PICK = re.compile(r"(r[12]):([1-9][0-9]?)")
+COMMENT_FORMAT = "path:12: text, path:old:12: text (a removed line) or path: text"
+
+
+def parse_comments(text):
+    """``(comments, "")`` from lines as ``COMMENT_FORMAT`` shows, blank ones
+    skipped, or ``(None, problem)``."""
+    comments = []
+    for line in filter(str.strip, text.split("\n")):
+        if match := _LINE_COMMENT.fullmatch(line):
+            path, old, number, said = match.groups()
+            side, number = "old" if old else "new", int(number)
+        elif match := _FILE_COMMENT.fullmatch(line):
+            path, said = match.groups()
+            side, number = "new", None
+        else:
+            return None, f"Write each comment as {COMMENT_FORMAT}."
+        comments.append(
+            {"path": path, "side": side, "line": number, "text": said.strip()}
+        )
+    if not _COMMENTS(comments):
+        return None, (
+            f"Give 1 to {COMMENTS} comments, each of at most {COMMENT_BYTES} bytes "
+            f"on a path of at most {PATH_BYTES}."
+        )
+    return comments, ""
+
+
+def parse_finding(text):
+    """``r1:2`` as a picked finding, or None."""
+    match = _PICK.fullmatch(text)
+    if not match:
+        return None
+    pick = {"agent_id": match[1], "number": int(match[2])}
+    return pick if _FINDING_PICK(pick) else None
+
+
+def comment_line(comment):
+    """A comment as ``parse_comments`` reads it."""
+    where = comment["path"]
+    if comment["line"] is not None:
+        old = "old:" if comment["side"] == "old" else ""
+        where += f":{old}{comment['line']}"
+    return f"{where}: {comment['text']}"
 
 
 # ---- the planner's reply ------------------------------------------------------

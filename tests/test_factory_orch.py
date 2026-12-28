@@ -4015,7 +4015,8 @@ class RoundCase(OrchestratorCase):
         )
 
         def cli(action, **options):
-            options = {"again": False, **options}
+            fix = {"finding": [], "comments": False, "head": None}
+            options = {"again": False, **fix, **options}
             args = argparse.Namespace(action=action, run_id=run_id, **options)
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
@@ -4353,7 +4354,7 @@ class RoundRaceTests(RoundCase):
         )
 
 
-class FixRoundTests(RoundCase):
+class FixRoundCase(RoundCase):
     """Fix rounds through the real stage code, on the scripted engine."""
 
     def setUp(self):
@@ -4383,13 +4384,14 @@ class FixRoundTests(RoundCase):
         for reviewer in ("r1", "r2"):
             self.engines.replies[reviewer] = f"```json\n{json.dumps(reply)}\n```"
 
-    def fix(self, run_id, number=1, message="", head=HEAD):
+    def fix(self, run_id, number=1, message="", head=HEAD, **said):
         return self.call(
             "orch_fix",
             run_id=run_id,
             head=head,
             round=number,
             message=message,
+            **said,
         )
 
     def fixed_run(self, run_id, number=1, **options):
@@ -4398,6 +4400,8 @@ class FixRoundTests(RoundCase):
         self.until(lambda: not run.driving)
         return self.viewed(run_id)
 
+
+class FixRoundTests(FixRoundCase):
     def test_a_failing_check_becomes_appliable_after_one_fix_the_user_starts(self):
         run_id = self.done(check="failed")
         self.assertIn("fix", self.offered(run_id))
@@ -4701,6 +4705,163 @@ class FixRoundTests(RoundCase):
             run = self.viewed(run_id)
         self.assertNotIn("round", run)
         self.assertIn("offers", run)
+
+
+class FixCommentTests(FixRoundCase):
+    """Comments on the result's diff and findings picked for a fix round."""
+
+    TEXT = (
+        "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n"
+        "@@ -1,3 +1,3 @@\n keep\n-old line\n+new line\n tail\n"
+        "diff --git a/logo.bin b/logo.bin\nContent not shown (binary or large)\n"
+    )
+    FINDING = {"path": "app.py", "line": 2, "text": "Wrong name."}
+
+    def combine(self, ctx):
+        view = result(findings=True)
+        view["reviews"][1]["findings"] = [self.FINDING, {**self.FINDING, "line": 1}]
+        ctx.publish(view, self.TEXT)
+        ctx.check_output("Unit", "ok\n")
+        return protocol.Outcome("ready", None, HEAD)
+
+    def comment(self, line=2, side="new", path="app.py", text="Use the old one."):
+        return {"path": path, "side": side, "line": line, "text": text}
+
+    def test_the_fixer_and_reviewers_get_what_was_said_and_picked(self):
+        run_id = self.done()
+        comments = [
+            self.comment(),
+            self.comment(2, "old", text="Keep this."),
+            self.comment(None, path="logo.bin", text="Smaller."),
+        ]
+        picks = [{"agent_id": "r2", "number": 2}]
+        run = self.fixed_run(
+            run_id, message="Please.", comments=comments, findings=picks
+        )
+        self.assertEqual(run["round"]["outcome"], "adopted")
+        said = (
+            "Please.\napp.py:2: Use the old one.\napp.py:old:2: Keep this.\n"
+            "logo.bin: Smaller.\nSettle the reviewers' findings r2:2."
+        )
+        self.assertEqual(run["result"]["asked"], [said])
+        prompt = next(
+            text
+            for text in self.engines.prompts[run_id, "resolver"]
+            if "You are the fixer" in text
+        )
+        material = json.loads(prompt.split("\n")[-1])
+        self.assertEqual(
+            material["commented_lines"],
+            [
+                {"path": "app.py", "side": "new", "line": 2, "quoted_line": "new line"},
+                {"path": "app.py", "side": "old", "line": 2, "quoted_line": "old line"},
+                {"path": "logo.bin", "side": "new", "line": None},
+            ],
+        )
+        (picked,) = material["requested_changes"]
+        self.assertEqual(
+            (picked["reviewer"], picked["findings"]),
+            ("r2", [{**self.FINDING, "line": 1}]),
+        )
+        judged = self.engines.prompts[run_id, "r1"][-1]
+        self.assertIn(json.dumps([said]), judged)
+        self.assertIn('"line": 1, "text": "Wrong name."}', judged)
+        self.assertNotIn('"line": 2, "text": "Wrong name."}', judged)
+
+    def test_what_is_not_in_the_result_is_refused(self):
+        run_id = self.done()
+        for said in (
+            {"comments": [self.comment(9)]},
+            {"comments": [self.comment(3, "old", text="x"), self.comment(4)]},
+            {"comments": [self.comment(path="other.py")]},
+            {"comments": [self.comment(1, path="logo.bin")]},
+            {"findings": [{"agent_id": "r2", "number": 3}]},
+            {"findings": [{"agent_id": "r1", "number": 1}]},
+        ):
+            with self.subTest(said=said):
+                self.refused(
+                    "bad-comment",
+                    "orch_fix",
+                    run_id=run_id,
+                    head=HEAD,
+                    round=1,
+                    message="",
+                    **said,
+                )
+        for said in (
+            {"comments": [self.comment()] * 13},
+            {"comments": [self.comment(text="x" * 501)]},
+            {"comments": [self.comment(None, "old")]},
+            {"findings": [{"agent_id": "r2", "number": 0}]},
+        ):
+            with self.subTest(said=str(said)[:40]):
+                with self.assertRaises(factory_client.FactoryError) as raised:
+                    self.fix(run_id, **said)
+                self.assertEqual(raised.exception.code, "invalid")
+        self.refused(
+            "head-mismatch",
+            "orch_fix",
+            run_id=run_id,
+            head=HEAD2,
+            round=1,
+            message="",
+            comments=[self.comment()],
+        )
+        self.assertEqual(self.viewed(run_id)["round"], None)
+
+    def test_a_round_not_adopted_keeps_the_result_and_what_was_asked(self):
+        run_id = self.done()
+        self.fixed = {"unchanged": True}
+        said = {
+            "comments": [self.comment()],
+            "findings": [{"agent_id": "r2", "number": 1}],
+        }
+        run = self.fixed_run(run_id, **said)
+        self.assertEqual(run["result"]["head"], HEAD)
+        self.assertEqual(run["result"]["unused_message"], "")
+        self.assertEqual(run["result"]["unused_comments"], said["comments"])
+        self.assertEqual(run["result"]["unused_findings"], said["findings"])
+        cli = self.command_line(run_id)
+        shown = cli("show", json=False)
+        self.assertIn("app.py:2: Use the old one.", shown)
+        self.assertIn("[r2:1] app.py:2 Wrong name.", shown)
+        self.fixed = {"head": HEAD2, "changed": ["a"], "changed_total": 1}
+        cli("fix", message=False, again=True, confirm=True)
+        run = self.ran(run_id)
+        self.assertIn("app.py:2: Use the old one.", run["result"]["asked"][0])
+        self.assertNotIn("unused_comments", run["result"])
+        # The old result is not applied once a new one is adopted.
+        apply = {"run_id": run_id, "head": HEAD, "result_round": 2}
+        apply |= {"ack_flags": False, "ack_findings": True}
+        self.refused("head-mismatch", "orch_apply", **apply)
+
+    def test_the_command_line_reads_comments_on_the_shown_head(self):
+        run_id = self.done()
+        cli = self.command_line(run_id)
+        lines = "app.py:2: Use the old one.\n\nlogo.bin: Smaller."
+        options = {"message": False, "comments": True, "confirm": True}
+        with patch.object(factory_cli, "_read_text", return_value=lines):
+            with self.assertRaisesRegex(RuntimeError, "--head"):
+                cli("fix", **options)
+            with self.assertRaisesRegex(RuntimeError, "not this run's result"):
+                cli("fix", head=HEAD2, **options)
+            cli("fix", head=HEAD, finding=["r2:1"], **options)
+        run = self.ran(run_id)
+        self.assertEqual(
+            run["result"]["asked"],
+            [
+                "app.py:2: Use the old one.\nlogo.bin: Smaller.\n"
+                "Settle the reviewers' findings r2:1."
+            ],
+        )
+        self.assertEqual(
+            protocol.parse_comments("a.py:old:3: gone"),
+            (
+                [{"path": "a.py", "side": "old", "line": 3, "text": "gone"}],
+                "",
+            ),
+        )
+        self.assertEqual(protocol.parse_comments("no colon here")[0], None)
 
 
 class VerifyRoundTests(RoundCase):

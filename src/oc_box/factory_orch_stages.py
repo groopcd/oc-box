@@ -388,6 +388,8 @@ def _fix_prompt(ctx, previous):
         "failed_checks": previous["failed_checks"],
         "requested_changes": previous["requested_changes"],
     }
+    if comments := previous.get("comments"):
+        material["commented_lines"] = comments
     merged = {agent for agent, _ in ctx.results}
     if dropped := [task["id"] for task in ctx.tasks if task["id"] not in merged]:
         material["dropped_tasks"] = dropped

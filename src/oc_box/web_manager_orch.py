@@ -64,6 +64,20 @@ def _host_only():
     return {"status": "refused", "code": "host-only", "message": HOST_ONLY_TEXT}
 
 
+def _typed(key, value):
+    """Typed text, tidied before it is validated."""
+    if key in _TYPED and isinstance(value, str):
+        return protocol.normalize(value)
+    if key == "comments" and isinstance(value, list):
+        return [
+            {**item, "text": protocol.normalize(item["text"])}
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+            else item
+            for item in value
+        ]
+    return value
+
+
 def _request(text, workspace_id):
     """The browser's envelope. Only a first ``view`` may not name the workspace."""
     try:
@@ -273,12 +287,7 @@ def write(client, box, path, data, workspace_id, text, *, access):
         return {"status": "refused"}
     if remote and action not in _REMOTE_WRITES:
         return _host_only()
-    payload = {
-        key: protocol.normalize(value)
-        if key in _TYPED and isinstance(value, str)
-        else value
-        for key, value in payload.items()
-    }
+    payload = {key: _typed(key, value) for key, value in payload.items()}
     if __package__:
         from . import factory_orch_daemon
     else:

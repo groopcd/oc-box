@@ -24,7 +24,10 @@ REPLY_LIMIT = 64 * 1024
 STATUS_REPLY_LIMIT = 96 * 1024
 VERSION = 1
 # Options of a request that a coordinator from before them calls invalid.
-NEWER_OPTIONS = {"orch_start": ("reviewer2_model", "reviewer_web", "ask_first")}
+NEWER_OPTIONS = {
+    "orch_start": ("reviewer2_model", "reviewer_web", "ask_first"),
+    "orch_fix": ("comments", "findings"),
+}
 NEWER_ACTIONS = ("orch_revise",)
 
 ERRORS = {
@@ -60,6 +63,7 @@ ERRORS = {
     "message-required": "No check failed and no reviewer asked for changes, so say "
     "what to change.",
     "rounds-used": "This run has had both of its fix rounds.",
+    "bad-comment": "A comment names a file or line that is not in this result's diff, or a finding that is not in its reviews. Read the result again.",
     "no-rounds-left": "This run has had all 6 rounds, so no more can be started.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
     "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",

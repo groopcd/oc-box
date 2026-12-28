@@ -876,10 +876,11 @@ class FakeOrchestrator:
         agent.update(state="working", latest="", attempt=attempt, failure=None)
         return self._done(run)
 
-    def _orch_fix(self, run_id, head, round, message):
+    def _orch_fix(self, run_id, head, round, message, comments=(), findings=()):
         run = self._find(run_id)
         offer = protocol.offered({"offers": self._round_offers(run)}, "fix")
-        if offer and offer.get("needs_message") and not message.strip():
+        said = message.strip() or comments or findings
+        if offer and offer.get("needs_message") and not said:
             raise FactoryError("message-required")
         reply = self._start_round("fix", run_id, head, round)
         run.message = message
