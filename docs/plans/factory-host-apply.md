@@ -198,6 +198,11 @@ says when the checkout did not hold it when it finished.
   and the deletion could have a file it put there deleted.
 - The host record is dropped only once the staging folder is confirmed gone.
   Until then recovery is incomplete and stays the host's, never the container's.
+- **Only nothing at a name means gone.** A file, link or pipe where the staging
+  folder or a folder of the checkout belongs is not absence: what lies beyond was
+  not looked at. Recovery is then incomplete, and a deletion is not confirmed.
+  The exception is what this apply put there itself (a file it restored, or
+  wrote, where a folder was).
 - **One commit point**: the host record saying `committed`. The copy in the
   project follows it and cannot undo it. Before anything is undone the host
   record is durably set back to `applying`; if that fails nothing is undone and

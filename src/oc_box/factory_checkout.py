@@ -233,6 +233,26 @@ def _walk(root_fd, path, gone, forbidden):
         os.close(descriptor)
 
 
+def _in_the_way(root_fd, path):
+    """The first folder of ``path`` at whose name something else stands, or None.
+    What lies beyond it was not looked at, so it is not known to be gone."""
+    parts = path.split("/")
+    descriptor = os.dup(root_fd)
+    try:
+        for index, folder in enumerate(parts[:-1]):
+            info = _lstat(descriptor, folder)
+            if info is None:
+                return None
+            if not stat.S_ISDIR(info.st_mode):
+                return "/".join(parts[: index + 1])
+            child = os.open(folder, _DIR, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        return None
+    finally:
+        os.close(descriptor)
+
+
 def _repository_layout(names):
     """Git runs commands configured in such a folder as soon as it is used there."""
     return "head" in names and ("commondir" in names or {"objects", "refs"} <= names)
@@ -842,6 +862,7 @@ def _rollback(root_fd, git_fd, journal, made, moved):
     ops = list(enumerate(journal["ops"]))
     filemode = journal["filemode"]
     legacy = "id" not in journal  # an older release's, which staged under names
+    originals = {op["path"] for _, op in ops if op["old"]}
     with _open(_STAGE, git_fd) as stage_fd:
         for part in ("held", "new", "old", "dirs"):  # some may be gone already
             with contextlib.suppress(FileExistsError):
@@ -882,8 +903,12 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                         if not _give_back(held_fd, held, folder, name):
                             place = _preserve(git_fd, held_fd, held)
                             undone.saved.append((op["path"], place))
-                except (FileNotFoundError, NotADirectoryError):
+                except FileNotFoundError:
                     pass
+                except NotADirectoryError:
+                    # Gone only where an original of this apply stands there again.
+                    if _in_the_way(root_fd, op["path"]) not in originals:
+                        undone.failed.append(op["path"])
                 except OSError as error:
                     if error.errno != errno.ENAMETOOLONG:  # then it is not there
                         undone.failed.append(op["path"])
@@ -907,15 +932,18 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                     continue
                 try:
                     with _parent(root_fd, path) as (above, name):
-                        if _lstat(above, name) is None:
+                        info = _lstat(above, name)
+                        if info is None:
                             os.rename(
                                 str(number),
                                 name,
                                 src_dir_fd=dirs_fd,
                                 dst_dir_fd=above,
                             )
-                        else:  # made again meanwhile
+                        elif stat.S_ISDIR(info.st_mode):  # made again meanwhile
                             os.rmdir(str(number), dir_fd=dirs_fd)
+                        else:
+                            undone.failed.append(path)
                 except OSError:
                     undone.failed.append(path)
             for number, op in ops:
@@ -985,7 +1013,9 @@ def _give_back(held_fd, held, folder, name):
 def _make_again(root_fd, path, mode, group):
     """Make a removed folder again, empty, where nothing has its name."""
     with _parent(root_fd, path) as (above, name):
-        if _lstat(above, name) is not None:
+        if (info := _lstat(above, name)) is not None:
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "not a folder")
             return
         os.mkdir(name, 0o700, dir_fd=above)
         with _open(name, above) as descriptor:
@@ -1058,6 +1088,7 @@ def _differing(root_fd, journal):
     The originals were set aside inside the checkout, where the workspace can
     remove them, so a rollback alone is not proof.
     """
+    originals = {op["path"] for op in journal["ops"] if op["old"]}
     for op in journal["ops"]:
         old = op["old"]
         try:
@@ -1075,8 +1106,10 @@ def _differing(root_fd, journal):
                 else:
                     info = _lstat(folder, name)
                     same = info is None or stat.S_ISDIR(info.st_mode)
-        except (FileNotFoundError, NotADirectoryError):
+        except FileNotFoundError:
             same = old is None
+        except NotADirectoryError:
+            same = old is None and _in_the_way(root_fd, op["path"]) in originals
         except OSError:
             same = False
         if not same:
@@ -1198,6 +1231,7 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
 
         def not_written():
             """The paths that do not hold what this apply was to leave there."""
+            written = {op["path"] for _, op in ops if op["new"]}
             for number, op in ops:
                 path = op["path"]
                 try:
@@ -1214,8 +1248,11 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                             good = info is None or (
                                 stat.S_ISDIR(info.st_mode) and path in journal["make"]
                             )
-                except (FileNotFoundError, NotADirectoryError):
+                except FileNotFoundError:
                     good = not op["new"]
+                except NotADirectoryError:
+                    # Deleted only where a new file took the folder's place.
+                    good = not op["new"] and _in_the_way(root_fd, path) in written
                 except OSError:
                     good = False
                 if not good:
@@ -1411,6 +1448,7 @@ def recover(project, *, journal=None, check_root=None):
     ApplyError.
     """
     with _locked(project, check_root) as (root_fd, git_fd, _):
+        staged = _staged(git_fd)
         if journal is None:
             record = _read_journal(git_fd)
         else:
@@ -1426,12 +1464,13 @@ def recover(project, *, journal=None, check_root=None):
         if record is None or record["state"] == "committed":
             result["state"] = "clean" if record is None else "applied"
             gone = _discard(git_fd, record, made)
+            if record is None and not gone:
+                raise ApplyError("incomplete")
         else:
             with _uninterrupted():
                 undone = _Undone([], [], [], [])
-                stage = _lstat(git_fd, _STAGE)
                 # Without it an older release recovered, or it was removed.
-                if stage is not None and stat.S_ISDIR(stage.st_mode):
+                if staged:
                     undone = _undo(root_fd, git_fd, record, made, {})
                     if not undone.cleared:
                         saved = sorted({path for path, _ in undone.saved})
@@ -1458,6 +1497,17 @@ def recover(project, *, journal=None, check_root=None):
     return result
 
 
+def _staged(git_fd):
+    """Whether there is a staging folder. Only nothing at its name means there is
+    none: anything else there was not cleared, and is not looked past."""
+    info = _lstat(git_fd, _STAGE)
+    if info is None:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        raise ApplyError("incomplete")
+    return True
+
+
 def _another_apply(git_fd, record):
     """Whether the staging folder is that of another, unfinished apply, as after
     an older release ran one: this record's numbers would name its files."""
@@ -1476,5 +1526,5 @@ def _holds_journal(git_fd):
     try:
         with _open(_STAGE, git_fd) as stage_fd:
             return _lstat(stage_fd, "journal") is not None
-    except OSError:
+    except FileNotFoundError:
         return False

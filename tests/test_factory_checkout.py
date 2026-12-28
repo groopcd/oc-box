@@ -2,6 +2,7 @@ import contextlib
 import errno
 import fcntl
 import resource
+import functools
 import hashlib
 import io
 import json
@@ -959,6 +960,12 @@ class InterruptionTests(CheckoutFixture):
             "remove": ["gone/deep", "gone"],
         }
         (stage / "journal").write_text(json.dumps(journal))
+        (project / "gone").write_bytes(b"in the way\n")
+        with self.assertRaises(checkout.ApplyError) as raised:
+            checkout.recover(str(project))
+        self.assertEqual(raised.exception.code, "incomplete")
+        self.assertTrue((stage / "dirs/1").is_dir())
+        (project / "gone").unlink()
         self.assertIsNone(self.recover())
         self.assertEqual(checkout.recover(str(project))["state"], "restored")
         self.assertEqual(snapshot(project), before)
@@ -1697,6 +1704,98 @@ class HostileWorkspaceTests(CheckoutFixture):
                 self.assertEqual(self.outcome(self.recover), then)
                 self.assertFalse(record.exists())
                 self.assert_no_leftovers()
+
+    def test_nothing_but_a_folder_at_the_staging_path_means_it_is_gone(self):
+        payload = self.payload(("one.txt", b"1\n"), ("two.txt", b"2\n"))
+        done = self.process(payload, "SIGKILL", 3)  # one.txt has been published
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        stage, aside = self.project / ".git/oc-box-apply", self.project / ".git/aside"
+        stage.rename(aside)
+        record = self.host / "apply-journal.json"
+        kept = record.read_bytes()
+        before = snapshot(self.project)
+        for kind, plant in (
+            ("a file", lambda: stage.write_bytes(b"")),
+            ("a link to it", lambda: os.symlink(aside, stage)),
+            ("a pipe", lambda: os.mkfifo(stage)),
+        ):
+            with self.subTest(kind):
+                record.write_bytes(kept)
+                plant()
+                self.assertEqual(self.outcome(self.recover), "incomplete")
+                self.assertTrue(record.exists())
+                self.assertEqual(snapshot(self.project), before)
+                # Nor is it clean for the engine, or with no record of the host's.
+                engine = functools.partial(checkout.recover, str(self.project))
+                self.assertEqual(self.outcome(engine), "incomplete")
+                record.unlink()
+                self.assertEqual(self.outcome(self.recover), "incomplete")
+                stage.unlink()
+        record.write_bytes(kept)
+        aside.rename(stage)
+        self.assertEqual(self.outcome(self.recover), "restored")
+        self.assertFalse((self.project / "one.txt").exists())
+        self.assert_no_leftovers()
+
+    def test_a_journal_that_cannot_be_looked_for_is_not_a_missing_one(self):
+        payload = self.payload(("one.txt", b"1\n"), ("two.txt", b"2\n"))
+        done = self.process(payload, "SIGKILL", 3)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        (self.host / "apply-journal.json").unlink()  # only the checkout's is left
+        journal = self.project / ".git/oc-box-apply/journal"
+        real = os.stat
+
+        def denied(name, *args, **kwargs):
+            if name == "journal" and self.in_stage(kwargs.get("dir_fd")):
+                raise PermissionError(errno.EACCES, "denied")
+            return real(name, *args, **kwargs)
+
+        with unittest.mock.patch.object(os, "stat", denied):
+            self.assertEqual(self.outcome(self.recover), "failed")
+        self.assertTrue(journal.exists())
+        self.assertIsNone(self.recover())  # the engine's to act on
+
+    def test_a_tidy_up_that_failed_is_not_nothing_to_recover(self):
+        stage = self.project / ".git/oc-box-apply"
+        (stage / "old").mkdir(parents=True)  # leftovers that no record explains
+        with self.stuck():
+            self.assertEqual(self.outcome(self.recover), "incomplete")
+        self.assertEqual(self.outcome(self.recover), "clean")
+        self.assert_no_leftovers()
+
+    def test_a_folder_swapped_away_does_not_count_as_a_file_removed(self):
+        payload = self.payload(("old/new.txt", b"x\n"), ("zz.txt", b"y\n"))
+        before = snapshot(self.project)
+        done = self.process(payload, "SIGKILL", 3)  # old/new.txt has been published
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        folder, aside = self.project / "old", self.project / "aside"
+        folder.rename(aside)
+        os.symlink("aside", folder)
+        self.assertEqual(self.outcome(self.recover), "incomplete")
+        self.assertTrue((self.host / "apply-journal.json").exists())
+        folder.unlink()
+        aside.rename(folder)
+        self.assertEqual(self.outcome(self.recover), "restored")
+        self.assertEqual(snapshot(self.project), before)
+
+        # With the staging folder gone, the new file is at least named.
+        done = self.process(payload, "SIGKILL", 3)
+        shutil.rmtree(self.project / ".git/oc-box-apply")
+        folder.rename(aside)
+        os.symlink("aside", folder)
+        self.assertEqual(self.recover()["kept"], ["old/new.txt"])
+
+    def test_a_deletion_is_not_done_where_a_link_has_taken_its_folder(self):
+        outside = self.root / "outside"
+        (outside / "deep").mkdir(parents=True)
+        (outside / "deep/only.txt").write_bytes(b"delete me\n")
+        payload = self.payload(("gone/deep/only.txt", None), ("zz.txt", b"y\n"))
+        swap = functools.partial(os.symlink, outside, self.project / "gone")
+        with self.before_link("zz.txt", swap):
+            said = self.outcome(lambda: self.apply(payload))
+        self.assertNotEqual(said, "applied")
+        self.assertTrue((self.host / "apply-journal.json").exists())
+        self.assertEqual((outside / "deep/only.txt").read_bytes(), b"delete me\n")
 
     def test_endless_and_special_files_cannot_hold_the_host(self):
         payload = self.payload(("app.py", b"value = 2\n"))

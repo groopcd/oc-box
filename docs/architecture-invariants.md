@@ -1253,6 +1253,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     not hold what it held.
   - Never delete or discard what is not proven: move a name aside before
     judging it, delete only in `_discard` against the record, preserve the rest.
+  - Only nothing at a name means gone. Never read `NotADirectoryError`, or
+    something else standing there, as absence (`_staged`, `_in_the_way`).
   - Keep the host record until `_discard` confirms the staging folder is gone:
     without it the next recovery would be the container's.
   - The host record saying `committed` is the only commit point. Nothing after
