@@ -3360,6 +3360,211 @@ class SafetyTests(OrchestratorCase):
         self.assertEqual(output["text"], f"ok {shown}\n")
 
 
+HEAD2 = "c" * 40
+
+
+def candidate(*, check="passed", findings=False, agent=False, verdict="approve"):
+    """A round's body: a new result, as the stages would publish it."""
+
+    def body(ctx):
+        if agent:  # something to stop while the round runs
+            ctx.run_agent(
+                "r1", "reviewer", "Judge.", source="combined", access="read-only"
+            )
+        ctx.progress("combine", "Taking the fix")
+        ctx.progress("verify", "Checking")
+        view = result(check=check, findings=findings)
+        view["head"] = HEAD2
+        if verdict == "invalid":
+            view["reviews"][0]["decision"] = "invalid"
+        ctx.publish(view, "new diff\n")
+        ctx.check_output("Unit", "candidate output\n")
+        if check != "passed":
+            return protocol.Outcome("failed", "checks", HEAD2)
+        return protocol.Outcome("ready", None, HEAD2)
+
+    return body
+
+
+class RoundCase(OrchestratorCase):
+    def done(self, **options):
+        """A run with a result, ``ready`` or kept."""
+        self.result_options = options
+        run_id = self.start()
+        self.in_state(run_id, "ready", "failed")
+        return run_id
+
+    def round(self, run_id, body, *, wait=True):
+        run = self.orchestrator.runs[run_id]
+        with self.orchestrator.lock:
+            self.orchestrator._start_round(run, body)
+        if wait:
+            self.until(lambda: not run.driving)
+
+    def saved(self, run_id):
+        path = self.registration.parent / "factory" / protocol.STATE_FILE
+        runs = json.loads(path.read_text())["runs"]
+        return next(run for run in runs if run["id"] == run_id)
+
+    def kept(self, run_id):
+        """What a round that is not adopted may not change."""
+        view = self.view(run_id)
+        saved = self.saved(run_id)
+        shown = {key: view[key] for key in ("state", "reason", "result")}
+        if view["result"] is not None:
+            shown["diff"] = self.call("orch_diff", run_id=run_id, offset=0)
+            shown["output"] = self.call(
+                "orch_output", run_id=run_id, check="Unit", offset=0
+            )
+        del saved["agents"]
+        return shown, saved
+
+
+class RoundFoundationTests(RoundCase):
+    def test_an_adopted_candidate_takes_its_slot_before_the_saved_head_moves(self):
+        run_id = self.done()
+        saved_at = []
+
+        def keep(link, args):
+            saved_at.append(("keep", self.saved(run_id)["head"]))
+            return {}
+
+        def adopt(link, args):
+            saved_at.append(("adopt", self.saved(run_id)["head"]))
+            return {}
+
+        self.engines.override |= {"stage-keep": keep, "stage-adopt": adopt}
+        before = len(self.engines.ops)
+        self.round(run_id, candidate())
+        run = self.view(run_id)
+        self.assertEqual((run["state"], run["result"]["head"]), ("ready", HEAD2))
+        self.assertEqual(saved_at, [("keep", HEAD), ("adopt", HEAD2)])
+        ops = self.engines.ops[before:]
+        init = next(args for op, args in ops if op == "init")
+        self.assertEqual(init["mode"], "tool")
+        self.assertEqual(
+            init["budget"], {"requests": 150, "tokens": 4_000_000}
+        )
+        self.assertIn(("stage-round", {"head": HEAD}), ops)
+        self.until(lambda: ("end", {"keep": True}) in self.engines.ops[before:])
+
+    def test_a_candidate_is_adopted_only_when_complete_and_breaking_nothing(self):
+        for name, first, options, outcome in (
+            ("fixes", "failed", {}, "adopted"),
+            ("still failing", "failed", {"check": "failed"}, "adopted"),
+            ("breaks a check", "passed", {"check": "failed"}, "worse"),
+            ("unread review", "passed", {"verdict": "invalid"}, "incomplete"),
+        ):
+            with self.subTest(name=name):
+                run_id = self.done(check=first, findings=first == "passed")
+                before = self.kept(run_id)
+                self.round(run_id, candidate(**options))
+                run = self.orchestrator.runs[run_id]
+                self.assertEqual(run.outcome, outcome)
+                if outcome != "adopted":
+                    self.assertEqual(self.kept(run_id), before)
+                    self.call("orch_discard", run_id=run_id)
+                    continue
+                self.assertEqual(run.head, HEAD2)
+                state = "failed" if options else "ready"
+                self.assertEqual(self.view(run_id)["state"], state)
+                self.assertEqual(run.keeps_work, bool(options))
+                self.call("orch_discard", run_id=run_id)
+
+    def test_every_way_out_of_a_round_keeps_the_previous_result(self):
+        def fails(link, args):
+            raise factory_orch_host.EngineFailure("engine", True)
+
+        def refused(link, args):
+            return {"error": "artifact"}
+
+        def silent(ctx):
+            return protocol.Outcome("unchanged")
+
+        def broken(ctx):
+            ctx.publish(result(), "half")
+            raise RuntimeError("synthetic")
+
+        cases = {
+            "stop": (None, "stopped"),
+            "link": (None, "incomplete"),
+            "agent fails": (None, "incomplete"),
+            "init": ({"init": fails}, "incomplete"),
+            "stage-round": ({"stage-round": refused}, "incomplete"),
+            "resolve": ({"resolve": fails}, "incomplete"),
+            "open": ({"open": fails}, "incomplete"),
+            "stage-keep": ({"stage-keep": refused}, "incomplete"),
+            "body": (broken, "incomplete"),
+            "unchanged": (silent, "unchanged"),
+        }
+        for name, (how, outcome) in cases.items():
+            with self.subTest(how=name):
+                self.engines.override.clear()
+                self.engines.hold.clear()
+                run_id = self.done(findings=True)
+                before = self.kept(run_id)
+                held = name in ("stop", "link", "agent fails")
+                if held:
+                    self.engines.hold.add("r1")
+                if isinstance(how, dict):
+                    self.engines.override.update(how)
+                body = how if callable(how) else candidate(agent=True)
+                self.round(run_id, body, wait=not held)
+                if held:
+                    self.until(
+                        lambda: self.engines.agents.get((run_id, "r1"), [0, 0, 0])[2]
+                        and self.view(run_id)["state"] == "building"
+                    )
+                    link = self.engines.agents[run_id, "r1"][0]
+                    if name == "stop":
+                        self.call("orch_stop", run_id=run_id)
+                    elif name == "link":
+                        link.on_exit(link)
+                    else:
+                        self.engines.idle("r1", run=run_id, outcome="failed")
+                run = self.orchestrator.runs[run_id]
+                self.until(lambda: not run.driving)
+                if name == "agent fails":
+                    # A review that cannot be had leaves the round unverified.
+                    outcome = "incomplete"
+                self.assertEqual(run.outcome, outcome)
+                self.assertEqual(self.kept(run_id), before)
+                self.assertEqual(run.rounds, 1)
+                self.call("orch_discard", run_id=run_id)
+
+    def test_a_restart_mid_round_finds_the_previous_result(self):
+        run_id = self.done(findings=True)
+        before = self.saved(run_id)
+        release = threading.Event()
+
+        def body(ctx):
+            ctx.publish(result(), "half")
+            release.wait(10)
+            return protocol.Outcome("unchanged")
+
+        self.round(run_id, body, wait=False)
+        self.until(lambda: self.view(run_id)["state"] == "building")
+        during = self.saved(run_id)
+        for key in ("state", "reason", "base", "head", "reviews", "checks_passed"):
+            self.assertEqual(during[key], before[key], key)
+        self.assertEqual(set(during), set(factory_orch._SAVED))
+        release.set()
+        self.shut_down()
+        self.assertEqual(self.saved(run_id)["head"], HEAD)
+
+    def test_stop_agent_and_a_second_round_are_refused_while_one_runs(self):
+        run_id = self.done(findings=True)
+        self.engines.hold.add("r1")
+        self.round(run_id, candidate(agent=True), wait=False)
+        self.until(lambda: self.engines.agents.get((run_id, "r1"), [0, 0, 0])[2])
+        self.refused(
+            "not-stoppable", "orch_stop_agent", run_id=run_id, agent_id="t1"
+        )
+        self.refused("not-stoppable", "orch_discard", run_id=run_id)
+        self.refused("shutdown-active", "orch_shutdown")
+        self.call("orch_stop", run_id=run_id)
+
+
 class StoredResultsCase(OrchestratorCase):
     """An engine that still has the results of runs saved as ``ready``."""
 

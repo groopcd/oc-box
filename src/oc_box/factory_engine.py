@@ -693,6 +693,7 @@ class Member:
         self.latest = ""
         self.stopping = threading.Event()
         self.watcher = None
+        self.folder = ident
         self.attempt = 1  # which try at its task this is
         self.used = (0, 0)  # model requests and tokens last reported
         self.notes = 0
@@ -947,6 +948,9 @@ class Engine:
         self.mode, self.keep = "tool", True
         self.project = self.home = self.root = self.run_dir = self.run_id = None
         self.old_home = None
+        # The stages' folder when it is not the run folder, and whether it is a
+        # round's candidate; a round also has an allowance of its own.
+        self.stage_dir, self.round, self.budget = None, False, None
         self.workspace = None
         self.setups, self._loading = {}, threading.Lock()  # by (keyed, mcp)
         self.unlisted = None  # the project's local servers that are not listed
@@ -1019,6 +1023,10 @@ class Engine:
         self.old_home = _old_home(self.home)
         self.root = os.path.join(self.home, _ROOT)
         self.run_dir = os.path.join(self.root, self.run_id)
+        if allowance := args.get("budget"):
+            self.budget = factory_relay.Budget(
+                allowance["requests"], allowance["tokens"]
+            )
         if args.get("port"):
             self.workspace = Workspace(args["port"], args["password"], self.project)
         if self.mode == "run":
@@ -1219,7 +1227,10 @@ class Engine:
         ident = args["agent"]
         route, variant_entry = self.routes[args["ref"]]
         variant = args["ref"].partition("#")[2] or None
-        directory = os.path.join(os.path.realpath(self.root), self.run_id, ident)
+        # A round's agents have folders of their own: earlier ones can still
+        # hold results.
+        folder = f"{ident}-r{args['round']}" if args.get("round") else ident
+        directory = os.path.join(os.path.realpath(self.root), self.run_id, folder)
         config, env, forward = {}, {}, {}
         setup = None
         # A copy loaded with agents' work: whatever the coordinator asks, nothing
@@ -1275,7 +1286,7 @@ class Engine:
         agent = EngineAgent(
             self.root,
             self.run_id,
-            ident,
+            folder,
             self.project,
             route,
             home=self.home,
@@ -1296,8 +1307,10 @@ class Engine:
             mcp=mcp,
             denied=denied,
             user_policies=setup.policies if setup else (),
+            run_budget=self.budget,
         )
         member = Member(ident, agent)
+        member.folder = folder
         member.tools = tools
         member.attempt = args.get("attempt", 1)
         with self.lock:
@@ -1738,11 +1751,12 @@ class Engine:
         """Stop an agent and delete its folder. ``stopped`` says that both are
         confirmed; only then may that agent be opened again."""
         ident = args["agent"]
-        folder = os.path.join(os.path.realpath(self.root), self.run_id, ident)
         with self.lock:
             if ident in self.opening:
                 return {"stopped": False}
             member = self.members.get(ident)
+        name = member.folder if member else ident
+        folder = os.path.join(os.path.realpath(self.root), self.run_id, name)
         if member is None:
             return {"stopped": not os.path.lexists(folder)}
         self._discard(member)
@@ -1766,7 +1780,8 @@ class Engine:
     # ---- the end ---------------------------------------------------------------
     def op_end(self, args):
         """The coordinator is done with this engine."""
-        self.keep = bool(args["keep"])
+        # A round never removes the run folder: the previous result is there.
+        self.keep = bool(args["keep"]) or self.round
         self.close_agents()
         return {} if self.keep else self.op_remove(args)
 

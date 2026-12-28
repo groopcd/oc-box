@@ -118,6 +118,7 @@ class Engine:
         self.project, self.home, self.run_dir = str(project), str(home), str(run_dir)
         self.factory, self.results, self.agents = factory, {}, []
         self.old_home = None
+        self.stage_dir, self.round = None, False
 
     def new_agent(self, name):
         agent = self.factory(self, name)
@@ -1145,6 +1146,81 @@ class VerifyTests(SeamFixture):
             self.base, commit, 1, old.bundle, False, False
         )
         self.assertEqual(self.run_stages(ctx)[:2], ("failed", "artifact"))
+
+
+class SlotTests(SeamFixture):
+    """A round's candidate beside the result it may replace, on real Git."""
+
+    def setUp(self):
+        super().setUp()
+        ctx = self.context(FIRST)
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        self.first = ctx.head
+        self.round = Engine(self.project, self.box.home, self.box.run_dir)
+
+    def call(self, engine, operation, **args):
+        return engine_stages.HANDLERS[operation](engine, args)
+
+    def read(self, head):
+        """The head a later engine finds when asked for ``head``."""
+        engine = Engine(self.project, self.box.home, self.box.run_dir)
+        args = {"base": self.base, "head": head}
+        return self.call(engine, "stage-describe", **args).get("head")
+
+    def candidate(self):
+        """Another result, built and described in the round's folder."""
+        agent = self.round.new_agent("next")
+        agent.create(self.base)
+        self.write(agent, SECOND)
+        self.round.results["next"] = agent.collect(commit_leftovers=True)
+        args = {"base": self.base, "agents": ["next"]}
+        head = self.call(self.round, "stage-combine", **args)["head"]
+        self.assertNotEqual(head, self.first)
+        return head
+
+    def test_the_saved_head_stays_readable_after_every_step(self):
+        self.assertEqual(self.call(self.round, "stage-round", head=self.first), {})
+        second = self.candidate()
+        kept = self.call(self.round, "stage-keep", head=second)
+        self.assertEqual(kept, {"error": "artifact"})  # not described yet
+        self.call(self.round, "stage-describe", base=self.base)
+        self.assertEqual(self.read(self.first), self.first)
+        self.assertEqual(self.call(self.round, "stage-keep", head=second), {})
+        self.assertEqual(self.read(self.first), self.first)
+        self.assertEqual(self.read(second), second)
+        self.assertEqual(self.call(self.round, "stage-adopt", head=second), {})
+        self.assertEqual(self.read(second), second)
+        # Where an older release looks, and nothing left of what it replaced.
+        run_dir = Path(self.box.run_dir)
+        state = json.loads((run_dir / "combined.json").read_text())
+        self.assertEqual(state["head"], second)
+        self.assertEqual(os.listdir(run_dir / "results"), [second])
+        self.assertFalse((run_dir / "round").exists())
+        applied = Engine(self.project, self.box.home, self.box.run_dir)
+        args = {"base": self.base, "head": second}
+        self.assertEqual(
+            self.call(applied, "stage-apply", **args), {"state": "applied"}
+        )
+        changed = (self.project / "app.py").read_text()
+        self.assertIn("line eighteen", changed)
+        self.assertNotIn("line two", changed)
+
+    def test_an_abandoned_round_leaves_the_result_and_starts_over_cleanly(self):
+        self.call(self.round, "stage-round", head=self.first)
+        self.candidate()
+        self.assertEqual(self.read(self.first), self.first)
+        again = Engine(self.project, self.box.home, self.box.run_dir)
+        self.assertEqual(self.call(again, "stage-round", head=self.first), {})
+        state = self.call(again, "stage-describe", base=self.base)
+        self.assertEqual(state["head"], self.first)
+
+    def test_only_a_round_of_an_existing_result_keeps_a_slot(self):
+        unknown = "1" * 40
+        self.assertEqual(
+            self.call(self.round, "stage-round", head=unknown), {"error": "artifact"}
+        )
+        kept = self.call(self.box, "stage-keep", head=self.first)
+        self.assertEqual(kept, {"error": "engine"})
 
 
 class StoredResultTests(unittest.TestCase):

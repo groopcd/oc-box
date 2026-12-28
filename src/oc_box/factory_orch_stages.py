@@ -205,6 +205,30 @@ def _verify(ctx):
     return Outcome("ready", None, head)
 
 
+def round_verdict(before, after, outcome):
+    """Whether a round's candidate replaces the previous result ``before``: only
+    when it is complete and every check that passed there still does."""
+    if outcome.state == "unchanged":
+        return "unchanged"
+    if (
+        after is None
+        or outcome.state not in ("ready", "failed")
+        or outcome.reason not in (None, "checks")
+        or any(c["state"] not in ("passed", "failed", "timeout") for c in after["checks"])
+        or len(after["reviews"]) != len(_REVIEWERS)
+        or any(
+            r["decision"] not in ("approve", "changes-requested")
+            for r in after["reviews"]
+        )
+    ):
+        return "incomplete"
+    now = {check["name"]: check["state"] for check in after["checks"]}
+    for check in before["checks"]:
+        if check["state"] == "passed" and now.get(check["name"]) != "passed":
+            return "worse"
+    return "adopted"
+
+
 def _show(result, summary):
     """The engine's summary, within the limits and closed sets of the views."""
     result["head"] = summary["head"]

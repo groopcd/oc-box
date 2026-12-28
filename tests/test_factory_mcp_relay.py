@@ -827,6 +827,16 @@ class EngineTests(RelayFixture):
         self.assertEqual([os.path.exists(path) for path in paths], [False, True])
         engine.close_agents()
 
+    def test_a_rounds_agents_have_folders_and_an_allowance_of_their_own(self):
+        engine = self.engine()
+        engine.budget = factory_relay.Budget(150, 4_000_000)
+        self.open(engine, "resolver", round=1)
+        agent = Agent.made[-1]
+        self.assertEqual(os.path.basename(os.path.dirname(agent.box)), "resolver-r1")
+        self.assertIs(agent.options["run_budget"], engine.budget)
+        self.assertEqual(engine.members["resolver"].folder, "resolver-r1")
+        engine.close_agents()
+
     def test_the_listed_local_servers_reach_the_setup(self):
         engine = self.engine()
         for ident, keyed, listed in (

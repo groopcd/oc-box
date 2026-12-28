@@ -787,6 +787,19 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     only whole numbers, never let them go down, and use them for nothing but
     showing; the relay alone enforces the limits. It is kept in memory, and
     where there is none show nothing rather than zero.
+  - A round (`_start_round`) puts the result aside (`_STASHED`) and builds a
+    candidate in a new `tool` engine that never removes the run folder. Every
+    way out that is not adoption goes through `_end` or `_keep_previous` and puts
+    the result back; meanwhile the saved facts and the replaced-check marks
+    describe the previous result (`_before`), so a restart finds it. Adopt only
+    a complete candidate that fails no check which passed before
+    (`round_verdict`).
+  - A candidate is written to `round/`, renamed to `results/<head>/`
+    (`stage-keep`) before the new head is saved, and mirrored to the top-level
+    files older releases read (`stage-adopt`) only after. Reads take `head` and
+    use its slot, so the saved head stays readable after a crash at any point.
+    Round agents have folders of their own (`-r<n>`), since earlier folders can
+    hold results, and share the round's allowance, not the run's budget.
 - **Factory requests for packages and services (`factory_needs.py`,
   `factory_orch.py`, `factory_engine.py`, `factory_note.py`):** Only builders and
   the resolver get `factory_request`. The coordinator decides; the engine only

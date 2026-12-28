@@ -1191,6 +1191,9 @@ _TAIL = 64 * 1024
 _STEP_TIMEOUT = 1800
 _WORK_TIMEOUT = 900  # each preparation or check
 _COMBINED, _SHOWN, _STATE = "combined.bundle", "combined.diff", "combined.json"
+# Below the run folder: the candidate a round builds, and a folder per adopted
+# round's result, named by its commit. A slot is complete once it has its name.
+_ROUND, _SLOTS = "round", "results"
 
 
 def _settled_in(path):
@@ -1631,9 +1634,31 @@ def _scripted(engine, agent, script, args, blobs):
     return report
 
 
+def _folder(engine):
+    """Where this engine reads and writes the result it works with."""
+    return engine.stage_dir or engine.run_dir
+
+
+def _slot(engine, head):
+    """The folder of the result ``head``: its own slot, else the run folder,
+    which the first result of a run and older releases use."""
+    if type(head) is str and _OBJECT.fullmatch(head):
+        folder = os.path.join(engine.run_dir, _SLOTS, head)
+        if os.path.isdir(folder):
+            return folder
+    return engine.run_dir
+
+
+def _select(engine, args):
+    """Read the result named by ``args``, but never away from a round's own."""
+    if not engine.round and args.get("head"):
+        engine.stage_dir = _slot(engine, args["head"])
+
+
 def _save(engine, name, data):
-    path = os.path.join(engine.run_dir, name)
-    with tempfile.NamedTemporaryFile(dir=engine.run_dir, delete=False) as handle:
+    folder = _folder(engine)
+    path = os.path.join(folder, name)
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as handle:
         try:
             handle.write(data)
             handle.flush()
@@ -1720,7 +1745,7 @@ def _bring_over(engine):
 
 
 def _load(engine, name):
-    path = os.path.join(engine.run_dir, name)
+    path = os.path.join(_folder(engine), name)
     try:
         if name == _STATE:
             try:
@@ -2086,6 +2111,7 @@ def _resolved(engine, args):
 
 
 def _describe(engine, args):
+    _select(engine, args)
     base = args["base"]
     project = os.path.realpath(engine.project)
     excludes, hooks, excludes_file = _local_rules(project)
@@ -2146,6 +2172,7 @@ def _describe(engine, args):
 
 
 def _diff_page(engine, args):
+    _select(engine, args)
     text = _load(engine, _SHOWN).decode("utf-8")
     start = args["offset"]
     end = start + _PAGE
@@ -2248,6 +2275,7 @@ def _check(engine, args):
 
 def _apply_stored(engine, args):
     """Write the approved commit's changes into the user's checkout."""
+    _select(engine, args)
     base = args["base"]
     state, changes, _ = _derive(engine, base)
     if state["head"] != args["head"]:
@@ -2290,6 +2318,73 @@ def _recover_apply(engine, args):
     }
 
 
+# ---- rounds: a candidate beside the result, adopted only when the coordinator says --
+def _files(engine):
+    """The result's files, the state last: it is what makes them one."""
+    return [(name, _load(engine, name)) for name in (_COMBINED, _SHOWN, _STATE)]
+
+
+def _round_open(engine, args):
+    """Copy the result ``head`` aside; the round works on the copy only."""
+    head = args["head"]
+    engine.stage_dir = _slot(engine, head)
+    if _state(engine).get("head") != head:
+        raise StageError("artifact")
+    files = _files(engine)
+    folder = os.path.join(engine.run_dir, _ROUND)
+    factory_agent._remove_tree(folder)  # of a round that never ended
+    os.mkdir(folder, 0o700)
+    engine.stage_dir, engine.round = folder, True
+    for name, data in files:
+        _save(engine, name, data)
+    return {}
+
+
+def _slot_keep(engine, args):
+    """Give the described candidate its slot, in one rename. The previous result
+    stays where it is until ``stage-adopt``."""
+    head = args["head"]
+    if not engine.round or not _OBJECT.fullmatch(head):
+        raise StageError("engine")
+    state = _state(engine)
+    if state.get("head") != head or not state.get("described"):
+        raise StageError("artifact")
+    slots = os.path.join(engine.run_dir, _SLOTS)
+    os.makedirs(slots, 0o700, exist_ok=True)
+    slot = os.path.join(slots, head)
+    if slot != engine.stage_dir:
+        factory_agent._remove_tree(slot)  # an equal result nobody adopted
+        os.rename(engine.stage_dir, slot)
+        descriptor = os.open(slots, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        engine.stage_dir = slot
+    return {}
+
+
+def _slot_adopt(engine, args):
+    """After the coordinator saved ``head``: mirror it where older releases look
+    and remove what it replaced. Its slot stays, so a cut-short copy loses nothing."""
+    head = args["head"]
+    slot = _slot(engine, head)
+    if slot == engine.run_dir:
+        raise StageError("artifact")
+    engine.stage_dir = slot
+    files = _files(engine)
+    engine.stage_dir = engine.run_dir
+    for name, data in files:
+        _save(engine, name, data)
+    engine.stage_dir = slot
+    slots = os.path.join(engine.run_dir, _SLOTS)
+    for other in os.listdir(slots):
+        if other != head:
+            factory_agent._remove_tree(os.path.join(slots, other))
+    factory_agent._remove_tree(os.path.join(engine.run_dir, _ROUND))
+    return {}
+
+
 def _handler(function):
     def handle(engine, args):
         try:
@@ -2316,4 +2411,7 @@ HANDLERS = {
     "stage-checks-close": _handler(_checks_close),
     "stage-apply": _handler(_apply_stored),
     "stage-recover": _handler(_recover_apply),
+    "stage-round": _handler(_round_open),
+    "stage-keep": _handler(_slot_keep),
+    "stage-adopt": _handler(_slot_adopt),
 }

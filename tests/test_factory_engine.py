@@ -455,6 +455,13 @@ class DiscardTests(unittest.TestCase):
             self.engine.op_open({"agent": "t1"})
         self.assertIn("t1", self.engine.opening)
 
+    def test_a_rounds_engine_never_removes_the_run_folder(self):
+        self.engine.run_dir = os.path.join(self.engine.root, "F-1")
+        os.makedirs(self.folder)
+        self.engine.round = True
+        self.engine.op_end({"keep": False})
+        self.assertTrue(os.path.isdir(self.engine.run_dir))
+
     def test_usage_is_told_when_it_changes(self):
         sent, spent = [], {"used_requests": 0, "used_tokens": 0}
         self.engine.send = sent.append

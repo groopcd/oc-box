@@ -12,6 +12,7 @@ to ``factory/replaced-v1.json``.
 
 import collections
 import contextlib
+import copy
 import functools
 import hashlib
 import json
@@ -58,6 +59,26 @@ _STAGE_OF = {
     "ready": 4,
     "applying": 4,
 }
+# What a round changes in its run; anything but adoption puts these back.
+_STASHED = (
+    "state",
+    "reason",
+    "base",
+    "head",
+    "result",
+    "diff",
+    "outputs",
+    "checks_passed",
+    "checks_replaced",
+    "reviews",
+    "keeps_work",
+    "details",
+    "warnings",
+    "failed_stage",
+    "checkout_blocked",
+    "paused",
+    "limit",
+)
 _STAGE_OF_REASON = {
     "plan": 0,
     "model": 0,
@@ -719,6 +740,13 @@ class Run:
         self.limit = ""  # whose budget ran out; names a task, so never saved
         self.spent = False  # the run's own budget is used up
         self.used = None  # (model requests, tokens) of all its attempts
+        # Rounds are kept in memory only: a restart offers none.
+        self.rounds = 0  # started
+        self.stash = None  # the previous result while a round runs (``_STASHED``)
+        self.driving = False  # a round's thread has not ended yet
+        self.outcome, self.why = None, ""  # of the last round
+        self.result_round = 0  # that made the result, 0 for the first pass
+        self.earlier = []  # reviews of results a round replaced or did not adopt
         self.link = None
         self.identity = self.stop_baseline = None
         self.verify = False  # stored results to check again after a restart
@@ -839,7 +867,7 @@ class Orchestrator:
     # ---- persistence ------------------------------------------------------------
     def _facts(self):
         runs = []
-        for run in self.runs.values():
+        for run in map(_before, self.runs.values()):
             facts = {key: getattr(run, key) for key in _SAVED if key != "agents"}
             facts["agents"] = [
                 {
@@ -867,7 +895,9 @@ class Orchestrator:
 
     def _replaced(self):
         """The runs whose checks the planner replaced, by whether they passed."""
-        marked = [run for run in self.runs.values() if run.checks_replaced]
+        marked = [
+            run for run in map(_before, self.runs.values()) if run.checks_replaced
+        ]
         return {
             "passed": sorted(run.id for run in marked if run.checks_passed),
             "failed": sorted(run.id for run in marked if not run.checks_passed),
@@ -969,6 +999,13 @@ class Orchestrator:
             and not self._host.stop_unchanged(run.stop_baseline)
         ):
             reason = "container"
+        if run.stash is not None:  # a round: only the previous result stays
+            if state == "stopped":
+                self._keep_previous(run, "stopped")
+            else:
+                why = run.limit or protocol.REASON_TEXT.get(reason, "")
+                self._keep_previous(run, "incomplete", why)
+            return
         run.failed_stage = _STAGE_OF.get(run.state, run.failed_stage)
         run.state, run.reason = state, reason
         run.cancelled = True
@@ -976,7 +1013,8 @@ class Orchestrator:
             if agent.state not in protocol.FINISHED_AGENT_STATES:
                 agent.state = "stopped"
         run.requests.clear()
-        self._close_link(run, keep=run.keeps_work)
+        if not run.driving:  # a round's thread closes its engine after adopting
+            self._close_link(run, keep=run.keeps_work)
         self._touch(run)
 
     # ---- engine -----------------------------------------------------------------
@@ -1014,7 +1052,7 @@ class Orchestrator:
 
         return journal
 
-    def _engine(self, run_id, mode, *, on_event=None, on_exit=None):
+    def _engine(self, run_id, mode, *, on_event=None, on_exit=None, **options):
         """Start an engine and hand it the workspace server to read."""
         if self._payload is None:
             self._payload = factory_orch_host.engine_payload()
@@ -1038,6 +1076,7 @@ class Orchestrator:
                     "project": self._host.project(),
                     "port": port,
                     "password": password,
+                    **options,
                 },
                 60,
             )
@@ -1064,6 +1103,8 @@ class Orchestrator:
             link, run.link = run.link, None
         if link is None:
             return
+        # A round's engine never removes the run folder: the result is there.
+        keep = keep or run.rounds > 0
 
         def close():
             with contextlib.suppress(protocol.EngineError):
@@ -1160,6 +1201,8 @@ class Orchestrator:
             args["keyed"] = run.keyed if args.get("mcp", True) else []
         if agent.attempt > 1:
             args["attempt"] = agent.attempt
+        if run.stash is not None:
+            args["round"] = run.rounds
         return self._link(run).call(
             "open",
             {"agent": agent.id, "ref": agent.model, "base": run.base, **args},
@@ -1239,9 +1282,13 @@ class Orchestrator:
                 self.changed.wait(0.5)
         if idle["outcome"] != "succeeded":
             if idle["spent"]:
+                whole = "The run"
                 if idle["spent"].startswith("run-"):
-                    run.spent = True
-                raise _Fail("budget", _limit_text(agent, idle["spent"]))
+                    if run.stash is None:
+                        run.spent = True
+                    else:  # the engine's run budget is the round's allowance
+                        whole = "The round"
+                raise _Fail("budget", _limit_text(agent, idle["spent"], whole))
             raise _Fail("agent")
         return idle["reply"]
 
@@ -1480,9 +1527,7 @@ class Orchestrator:
         self._wait(run, lambda: not run.paused)
 
         for task in run.plan["tasks"]:
-            self._add_agent(
-                run, task["id"], "builder", task["name"], task=task["goal"]
-            )
+            self._add_agent(run, task["id"], "builder", task["name"], task=task["goal"])
         builders = self._run_builders(run)
         self._wait(run, lambda: not run.paused)
 
@@ -1596,6 +1641,7 @@ class Orchestrator:
                 {"agent_id": r["agent_id"], "decision": r["decision"]}
                 for r in result["reviews"]
             ]
+            _object(run)
         if outcome.head and protocol.OBJECT_ID.fullmatch(outcome.head):
             run.head = outcome.head
         if outcome.state == "ready" and result is not None and run.head:
@@ -1611,6 +1657,152 @@ class Orchestrator:
                 named, protocol.DETAIL_BYTES, shown=True
             )
         self._end(run, "failed", reason)
+
+    # ---- rounds -----------------------------------------------------------------
+    def _start_round(self, run, body):
+        """Put the result aside and let ``body(ctx)`` make a candidate in a new
+        engine. Called with the lock held."""
+        run.stash = {name: getattr(run, name) for name in _STASHED}
+        run.rounds += 1
+        run.driving = True
+        run.state, run.reason, run.keeps_work = "building", None, False
+        run.result, run.diff, run.outputs, run.reviews = None, "", {}, []
+        run.checks_passed, run.checks_replaced = None, False
+        run.details, run.warnings = {}, list(run.warnings)
+        run.failed_stage = run.failure = None
+        run.paused = run.checkout_blocked = False
+        run.cancelled = run.link_lost = False
+        run.limit = run.why = ""
+        run.outcome = None
+        self.lost = False
+        self._touch(run)
+        if self.broken:  # the previous result must be what is saved
+            vars(run).update(run.stash)
+            run.stash, run.driving = None, False
+            run.rounds -= 1
+            raise FactoryError("storage")
+        thread = threading.Thread(target=self._round, args=(run, body), daemon=True)
+        thread.start()
+        self._drivers.append(thread)
+
+    def _round(self, run, body):
+        number, head = run.rounds, run.head
+        try:
+            identity = self._host.identity()
+            baseline = self._host.stop_baseline()
+            with self.lock:
+                self._check(run)
+                run.identity, run.stop_baseline = identity, baseline
+            link, info = self._engine(
+                run.id,
+                "tool",
+                on_event=lambda event: number == run.rounds and self._event(run, event),
+                on_exit=lambda link: self._lost(run, link),
+                budget={
+                    "requests": protocol.ROUND_REQUESTS,
+                    "tokens": protocol.ROUND_TOKENS,
+                },
+            )
+            with self.lock:
+                run.link = link
+                if run.cancelled:
+                    self._close_link(run, keep=True)
+                    raise _Cancelled
+            if info.get("sandbox") is not None:
+                raise _Fail("sandbox")
+            _stage_call(link, "stage-round", {"head": head})
+            models = {run.models["builder"], run.models["reviewer"]}
+            link.call("resolve", {"models": sorted(models)}, 120)
+            with self.lock:
+                self._check(run)
+                done = [
+                    agent
+                    for agent in run.agents.values()
+                    if agent.id in protocol.TASK_IDS and agent.state == "done"
+                ]
+                ctx = _Stages(
+                    self,
+                    run,
+                    link,
+                    [(agent.id, agent.name) for agent in done],
+                    {agent.id: agent.report for agent in done},
+                )
+                ctx.head = head
+            self._settle_round(run, link, body(ctx))
+        except _Cancelled:
+            pass
+        except _Fail as failure:
+            self._fail(run, failure.reason, failure.limit)
+        except protocol.EngineError as error:
+            why = self._explain(run, error)
+            self._fail(run, _reason(error), why)
+        except FactoryError as error:
+            self._fail(
+                run, "container" if error.code == "workspace-stopped" else "engine"
+            )
+        except Exception:  # nothing may leave a round looking unfinished
+            self._fail(run, "engine")
+        finally:
+            self._close_link(run, keep=True)
+            with self.lock:
+                run.driving = False
+                self._touch(run)
+
+    def _settle_round(self, run, link, outcome):
+        """Adopt the candidate, or keep the previous result."""
+        with self.lock:
+            self._check(run)
+            verdict = factory_orch_stages.round_verdict(
+                run.stash["result"], run.result, outcome
+            )
+            if verdict != "adopted":
+                why = run.limit
+                if verdict == "incomplete":
+                    why = why or protocol.REASON_TEXT.get(outcome.reason, "")
+                self._keep_previous(run, verdict, why)
+                return
+            head = run.result["head"]
+        # The slot first, then the saved head, then what older releases read: at
+        # any point between, the head that is saved can be read.
+        _stage_call(link, "stage-keep", {"head": head})
+        with self.lock:
+            self._check(run)
+            before = run.stash["result"]
+            run.stash = None
+            run.earlier = _with_reviews(run.earlier, run.result_round, before)
+            run.result_round, run.outcome = run.rounds, "adopted"
+            run.interrupted = False
+            self._conclude(run, outcome)
+            saved = not self.broken
+        if saved:
+            with contextlib.suppress(_Fail, protocol.EngineError):
+                _stage_call(link, "stage-adopt", {"head": head})
+
+    def _keep_previous(self, run, outcome, why=""):
+        """End a round without adopting what it made."""
+        candidate, outputs = run.result, run.outputs
+        agent = run.agents.get("resolver")
+        run.cancelled = True
+        for item in run.agents.values():
+            if item.state not in protocol.FINISHED_AGENT_STATES:
+                item.state = "stopped"
+        run.requests.clear()
+        self._close_link(run, keep=True)
+        vars(run).update(run.stash)
+        run.stash = None
+        run.outcome = outcome
+        run.why = protocol.clip(why, protocol.FAILURE_BYTES, prose=True, shown=True)
+        if candidate is not None:
+            run.earlier = _with_reviews(run.earlier, run.rounds, candidate)
+            _object(run)
+            # What its checks printed is otherwise gone with the candidate.
+            for check in candidate["checks"]:
+                if agent and check["state"] in ("failed", "timeout"):
+                    name = protocol.clip(check["name"], protocol.NAME_BYTES)
+                    output = outputs.get(name, "")[-protocol.ENTRY_BYTES // 2 :]
+                    text = f"Check {name} {check['state']} in this round.\n{output}"
+                    self._log(run, agent, "status", text)
+        self._touch(run)
 
     def _build(self, run, agent):
         try:
@@ -1791,6 +1983,8 @@ class Orchestrator:
         with self.lock:
             if run.cancelled or self.closing or agent.skipped:
                 return False
+            if run.stash is not None:
+                return False  # a round ends instead; its result is still there
             if self._over(run, reason):
                 return False
             self._hold(run, agent, reason, why)
@@ -1853,7 +2047,8 @@ class Orchestrator:
 
     def _progress(self, run, stage, detail):
         with self.lock:
-            if run.cancelled:
+            # A round leaves ``cancelled`` set; applying its result still reports.
+            if run.cancelled and run.state != "applying":
                 return
             run.details[stage] = protocol.clip(
                 detail, protocol.DETAIL_BYTES, shown=True
@@ -2583,7 +2778,9 @@ class Orchestrator:
             held[stage] = _held_text(run)
         stages = []
         for index, stage in enumerate(protocol.STAGES):
-            detail = held.get(stage) or run.details.get(stage) or defaults.get(stage, "")
+            detail = (
+                held.get(stage) or run.details.get(stage) or defaults.get(stage, "")
+            )
             stages.append(
                 {
                     "id": stage,
@@ -3011,6 +3208,8 @@ class Orchestrator:
         with self.lock:
             run = self._find(run_id)
             agent = self._agent(run, agent_id)
+            if run.stash is not None:  # a round has no task to skip
+                raise FactoryError("not-stoppable")
             if agent in _held(run):  # dropping a failed builder's task
                 if agent.id not in protocol.TASK_IDS:
                     raise FactoryError("not-stoppable")  # nothing can replace it
@@ -3068,7 +3267,8 @@ class Orchestrator:
     def _orch_stop(self, run_id):
         with self.lock:
             run = self._unstoppable(run_id)
-            run.result, run.diff, run.outputs = None, "", {}
+            if run.stash is None:  # a round's stop keeps the previous result
+                run.result, run.diff, run.outputs = None, "", {}
             self._end(run, "stopped")
         return {"ok": True}
 
@@ -3339,12 +3539,14 @@ class Orchestrator:
         link, result, diff = None, None, ""
         try:
             link, _ = self._engine(run.id, "tool")
-            summary = _stored(link.call("stage-describe", {"base": run.base}, 1800))
+            read = {"base": run.base, "head": run.head}  # the slot holding it
+            summary = _stored(link.call("stage-describe", read, 1800))
             if summary["head"] != run.head:
                 raise _Fail("artifact")
             pages, offset = [], 0
             while offset is not None:
-                page = _stored(link.call("stage-diff", {"offset": offset}, 600))
+                read = {"offset": offset, "head": run.head}
+                page = _stored(link.call("stage-diff", read, 600))
                 pages.append(page["text"])
                 offset = page["next"]
             diff = "".join(pages)
@@ -3615,6 +3817,55 @@ class _Stages:
     def check_output(self, name, text):
         with self._orchestrator.lock:
             self._orchestrator._output(self._run, name, text)
+
+
+def _stage_call(link, operation, args, timeout=600):
+    """A stage operation of the engine; its refusal ends what asked for it."""
+    reply = link.call(operation, args, timeout)
+    if error := reply.get("error"):
+        raise _Fail(error if error in protocol.REASONS else "engine")
+    return reply
+
+
+def _before(run):
+    """The run as it was before the round in progress, else the run itself."""
+    if run.stash is None:
+        return run
+    earlier = copy.copy(run)
+    vars(earlier).update(run.stash)
+    return earlier
+
+
+def _with_reviews(earlier, number, result):
+    """``earlier`` with the reviews of the result of round ``number``."""
+    reviews = result["reviews"]
+    if not any(r["decision"] in ("approve", "changes-requested") for r in reviews):
+        return earlier
+    return [*earlier, {"round": number, "reviews": reviews}]
+
+
+def _object(run):
+    """A reviewer who once asked for changes still needs acknowledging, whatever
+    a later round's reviewers say."""
+    objecting = {
+        review["agent_id"]
+        for entry in run.earlier
+        for review in entry["reviews"]
+        if review["decision"] == "changes-requested"
+    }
+    if not objecting:
+        return
+    run.reviews = [
+        {**review, "decision": "changes-requested"}
+        if review["agent_id"] in objecting and review["decision"] == "approve"
+        else review
+        for review in run.reviews
+    ]
+    if run.result is not None:
+        apply = run.result["apply"]
+        if "findings" not in apply["needs"]:
+            needs = [*apply["needs"], "findings"]
+            run.result = {**run.result, "apply": {**apply, "needs": needs}}
 
 
 def _read_private(directory, name):
@@ -3943,7 +4194,9 @@ def _held_text(run):
         who = f"{len(held)} tasks"
     retry = any(offer["action"] == "retry" for offer in _offers(run))
     other = "stop" if resolver else "drop"
-    return f"{who} failed: {'retry or ' if retry else ''}{other}{'' if retry else ' it'}"
+    return (
+        f"{who} failed: {'retry or ' if retry else ''}{other}{'' if retry else ' it'}"
+    )
 
 
 def _dropped(run):
@@ -4058,11 +4311,11 @@ def _run_row(run, summary):
     }
 
 
-def _limit_text(agent, spent):
+def _limit_text(agent, spent, whole="The run"):
     """Whose limit ran out and which kind, from the engine's word for it."""
     kind = "requests" if spent.endswith("requests") else "tokens"
     if spent.startswith("run-"):
-        who = "The run"
+        who = whole
     elif agent.id in protocol.TASK_IDS:  # the resolver has the builder role too
         # Cut before the words around it, so that they always fit a summary.
         name = protocol.clip(agent.name, protocol.NAME_BYTES, prose=True)

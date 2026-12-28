@@ -60,6 +60,8 @@ SLOTS = 4  # agents at once in one workspace, all roles
 MIN_AGENTS, DEFAULT_AGENTS, MAX_AGENTS = 1, 3, 4
 UNFINISHED_RUNS = 4
 ATTEMPTS = 3  # of a builder's or the resolver's task, the first included
+ROUNDS = 2  # fix rounds a run may have
+ROUND_REQUESTS, ROUND_TOKENS = 150, 4_000_000  # each round's own allowance
 KEPT_RUNS = 12
 RUN_AGENTS = 10
 TASKS = 6
@@ -344,6 +346,8 @@ RETRYABLE = (
     "engine",
     "conflicts",
 )
+# How a round ended. Only "adopted" replaced the previous result.
+ROUND_OUTCOMES = ("adopted", "unchanged", "incomplete", "worse", "stopped")
 # What a run view's ``offers`` may name. A surface shows exactly these.
 OFFERS = ("retry", "drop")
 NO_RETRY_TEXT = {
