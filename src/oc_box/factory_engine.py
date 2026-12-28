@@ -1229,6 +1229,7 @@ class Engine:
         ``network`` true gives open network access, plus the ``services``
         (``[host, port]``) enabled for the run; ``"ask"`` gives HTTPS to the
         approved ``hosts`` and asks about others; otherwise there is none.
+        ``local`` false gives no local service, also none enabled for the run.
         ``setup`` true gives the workspace's OpenCode setup, with the local MCP
         servers named in ``keyed`` allowed their environment variables, or with
         ``mcp`` false none of its MCP servers.
@@ -1307,7 +1308,7 @@ class Engine:
             route,
             home=self.home,
             network="open" if network is True else None,
-            services=self.services,
+            services=self.services if args.get("local", True) else (),
             public=self.host_networks.public,
             config_extra=config,
             env_extra=env,

@@ -300,7 +300,8 @@ def session_rules(kind, general=None, linked=()):
     also as the run's supervisor, only reads and uses the web as far as those
     rules allow: everything else is denied, so no edit and no MCP or plugin tool
     is allowed whatever they say. Without the rules, stricter ones apply.
-    Reviewers only read.
+    Reviewers only read; a second reviewer given web access also fetches pages,
+    except those the rules refuse.
     """
 
     def rule(action, effect):
@@ -316,6 +317,17 @@ def session_rules(kind, general=None, linked=()):
             for item in general
             for action in _PLANNER_TOOLS
             if wildcard(action, item["action"])
+        ]
+    if kind == "read-only-web":
+        rules = session_rules("read-only") + [rule("webfetch", "allow")]
+        return rules + [
+            {
+                **item,
+                "action": "webfetch",
+                "effect": "deny" if item["effect"] == "deny" else "allow",
+            }
+            for item in general or ()
+            if wildcard("webfetch", item["action"])
         ]
     if general and kind != "read-only":
         effects = {"auto": {"ask": "allow"}}.get(kind, {})
@@ -809,6 +821,7 @@ class Run:
         self.interrupted = False  # an unfinished apply blocked this one
         self.grants, self.hosts = set(), set()
         self.system_installs = False  # the supervisor may approve system packages
+        self.reviewer_web = False  # the second reviewer may fetch web pages
         self.services = set()  # ``(host, port)`` on the user's list
         self.added = {}  # (kind, key): what an approved request added to the run
         self.installing, self.unsure = set(), set()  # system (kind, key)
@@ -2305,6 +2318,13 @@ class Orchestrator:
                 "rules": session_rules("read-only"),
                 "project_config": False,
             }
+            if agent.id == "r2" and run.reviewer_web:  # no local service of the run
+                options |= {
+                    "rules": session_rules("read-only-web", run.general),
+                    "network": True,
+                    "local": False,
+                    "hosts": sorted(run.hosts),
+                }
         opened = self._open(run, agent, access=access, source=source, **options)
         self._report_setup(run, agent, opened)
         reply = self._turn(run, agent, agent.again + prompt)
@@ -3119,6 +3139,8 @@ class Orchestrator:
         waiting = {request.agent_id for request in run.requests}
         waiting |= {agent.id for agent in _held(run)}
         option = {"system_installs": True} if run.system_installs else {}
+        if run.reviewer_web:
+            option["reviewer_web"] = True
         view = {
             **option,
             **self._row(run),
@@ -3409,6 +3431,7 @@ class Orchestrator:
             )
             run.max_agents = payload["max_agents"]
             run.system_installs = payload.get("system_installs", False)
+            run.reviewer_web = payload.get("reviewer_web", False)
             try:  # unlike the other lists, an unreadable one refuses the run
                 run.required = read_required(self._directory)
             except (OSError, ValueError, RecursionError):
@@ -4221,6 +4244,7 @@ class _Stages:
         self.run_id, self.base, self.head = run.id, run.base, run.head
         self.goal = run.goal
         self.protect = _protected(run.required)
+        self.web = run.reviewer_web  # whether the second reviewer may fetch pages
         plan = run.plan or {"tasks": [], "checks": [], "prepare": []}
         self.tasks, self.checks = plan["tasks"], plan["checks"]
         self._prepare = None

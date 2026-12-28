@@ -2186,6 +2186,12 @@ Options of `goal`:
 * `--model` sets the model for all roles. `--planner`, `--builder` and
   `--reviewer` override one role. Without `--model`, give all three. A model is
   `provider/model` or `provider/model#variant`.
+* `--reviewer2 MODEL` gives the second reviewer another model; by default both
+  use the first one's. Its provider receives the changes and the project files it
+  reads. If it cannot be used, its review is missing, which blocks apply; the
+  first model is never used instead.
+* `--reviewer-web` lets the second reviewer, and no other, fetch web pages to
+  check facts; see `factory — checks, reviews and apply`.
 * `--approval ask` (default) waits for you to approve the plan; `start` does not.
 * `--permissions ask` (default) or `auto`; see
   `factory — plan approval and permissions`.
@@ -2852,7 +2858,21 @@ by the failed check.
 
 Two reviewer agents then read the project as it was before the changes, together
 with the diff. They get no notes and do not load the project's OpenCode
-configuration. When a review requests changes, applying needs `--ack-findings`.
+configuration. They decide nothing about claims the repository cannot settle,
+such as a latest version or how an outside service behaves, do not take a
+builder's word for them, and list them in their notes after `Not checked:`; this
+needs no confirmation, and a model may not follow it.
+
+Reviewers have no network. With `--reviewer-web`, the second one alone may fetch
+web pages (`webfetch`), with open network access, or a question per website where
+Factory asks about each; it gets no web search, shell, setup, MCP server or local
+service, and your rules that refuse pages stay. A page can mislead it, and it can
+send out what it reads, which includes the changes and project files. The first
+reviewer stays without network, and any reviewer's requested changes need your
+confirmation, so the second one cannot lift the first one's objection. The run
+says that reviewer 2 has web access, and its notes start `Had web access.`
+
+When a review requests changes, applying needs `--ack-findings`.
 When the planner replaced a check, applying needs `--ack-replaced`.
 A missing or unreadable review blocks apply.
 

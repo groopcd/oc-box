@@ -2201,7 +2201,9 @@ class RequiredCheckTests(OrchestratorCase):
         self.in_state(self.start(), "ready")
 
 
-class SecondReviewerTests(OrchestratorCase):
+class ReviewedCase(OrchestratorCase):
+    """A run whose combine stage opens both reviewers."""
+
     def setUp(self):
         super().setUp()
         patcher = patch.object(
@@ -2226,6 +2228,8 @@ class SecondReviewerTests(OrchestratorCase):
     def opened(self):
         return [self.engines.called("open", agent)[-1] for agent in ("r1", "r2")]
 
+
+class SecondReviewerTests(ReviewedCase):
     def test_the_second_reviewer_runs_the_chosen_model(self):
         run_id = self.start(reviewer2_model="x/m#high")
         run = self.in_state(run_id, "ready")
@@ -2255,7 +2259,9 @@ class SecondReviewerTests(OrchestratorCase):
         )
 
     def test_the_command_line_names_it_and_leaves_out_the_same(self):
-        box = SimpleNamespace(state_root=lambda: self.root / "state", BoxError=ValueError)
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=ValueError
+        )
         for second, sent in (("x/m#high", "x/m#high"), ("x/m", None)):
             args = factory_cli.parser().parse_args(
                 ["goal", "--model", "x/m", "--reviewer2", second, "--approval", "start"]
@@ -2285,6 +2291,72 @@ class SecondReviewerTests(OrchestratorCase):
                 "orch_start",
                 **self.start_arguments(reviewer2_model="x/m#high"),
             )
+
+
+class ReviewerWebTests(ReviewedCase):
+    """Reviewer 2 alone may fetch pages, and only when the run says so."""
+
+    def test_only_the_second_reviewer_is_given_the_web(self):
+        for web in (False, True):
+            with self.subTest(web=web):
+                run_id = self.start(**({"reviewer_web": True} if web else {}))
+                run = self.in_state(run_id, "ready")
+                first, second = self.opened()
+                closed = (factory_orch.session_rules("read-only"), None, None)
+                self.assertEqual(
+                    (first["rules"], first.get("network"), first.get("local")),
+                    closed,
+                )
+                self.assertEqual(run.get("reviewer_web", False), web)
+                if not web:
+                    self.assertEqual(
+                        (second["rules"], second.get("network"), second.get("local")),
+                        closed,
+                    )
+                    continue
+                self.assertEqual((second["network"], second["local"]), (True, False))
+                self.assertFalse(second["project_config"])
+                for key in ("setup", "notes", "requests", "prepare"):
+                    self.assertNotIn(key, second)
+                for action, effect in (
+                    ("webfetch", "allow"),
+                    ("read", "allow"),
+                    ("websearch", "deny"),
+                    ("shell", "deny"),
+                    ("edit", "deny"),
+                    ("factory_note", "deny"),
+                ):
+                    matching = [
+                        rule["effect"]
+                        for rule in second["rules"]
+                        if factory_orch.wildcard(action, rule["action"])
+                    ]
+                    self.assertEqual(matching[-1], effect, action)
+
+    def test_with_websites_asked_it_gets_the_gate(self):
+        self.orchestrator.ask_websites = True
+        run_id = self.start(reviewer_web=True)
+        self.in_state(run_id, "ready")
+        first, second = self.opened()
+        self.assertEqual((first.get("network"), second["network"]), (None, "ask"))
+
+    def test_the_users_refusals_of_pages_stay(self):
+        def rule(effect, resource="*"):
+            return {"action": "webfetch", "resource": resource, "effect": effect}
+
+        general = [rule("ask"), rule("deny", "https://blocked.example/*")]
+        rules = factory_orch.session_rules("read-only-web", general)
+        for url, effect in (
+            ("https://docs.example/a", "allow"),
+            ("https://blocked.example/a", "deny"),
+        ):
+            matching = [
+                r["effect"]
+                for r in rules
+                if factory_orch.wildcard("webfetch", r["action"])
+                and factory_orch.wildcard(url, r["resource"])
+            ]
+            self.assertEqual(matching[-1], effect, url)
 
 
 class PlannedSetupTests(OrchestratorCase):

@@ -25,7 +25,7 @@ else:
 CAPABILITY = "orchestrate"  # in the snapshot's capabilities
 # What else the snapshot's capabilities name, for options an older coordinator
 # would ignore rather than refuse.
-FEATURES = ("required-checks", "reviewer2")
+FEATURES = ("required-checks", "reviewer2", "reviewer-web")
 REQUEST_LIMIT = 16384
 REPLY_LIMIT = 64 * 1024
 LARGE_REPLY_LIMIT = 256 * 1024
@@ -324,6 +324,13 @@ REQUEST_WARNINGS = {
 }
 # What the form for a second reviewer model says.
 REVIEWER2_TEXT = "Its provider receives the changes and the project files it reads."
+# What the form and the run say where reviewer 2 has web access.
+REVIEWER_WEB_TEXT = (
+    "Reviewer 2 can fetch web pages. A page can mislead it, and it can send out "
+    "what it reads."
+)
+# How the notes of a review that had it start.
+HAD_WEB_TEXT = "Had web access."
 # Shown where the run was started with it.
 SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages."
 KEPT_SUFFIX = "; changes kept"  # ends the summary of a run keeping failed work
@@ -824,6 +831,7 @@ def valid_request(action, payload):
             ("orch_start", "system_installs", _bool),
             # Sent only for another model than the first reviewer's.
             ("orch_start", "reviewer2_model", _match(MODEL)),
+            ("orch_start", "reviewer_web", _yes),
             ("orch_apply", "ack_replaced", _bool),
             # The rounds the result was read with, once the run has had any.
             ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
@@ -1185,6 +1193,7 @@ _viewed_run = _object(
     optional={
         # Present only in a run started with it.
         "system_installs": _bool,
+        "reviewer_web": _yes,
         "usage": _null_or(
             _object({**_USED, "max_requests": _int(), "max_tokens": _int()})
         ),

@@ -24,7 +24,7 @@ REPLY_LIMIT = 64 * 1024
 STATUS_REPLY_LIMIT = 96 * 1024
 VERSION = 1
 # Options of a request that a coordinator from before them calls invalid.
-NEWER_OPTIONS = {"orch_start": ("reviewer2_model",)}
+NEWER_OPTIONS = {"orch_start": ("reviewer2_model", "reviewer_web")}
 
 ERRORS = {
     "unavailable": "Factory is not available for this workspace.",

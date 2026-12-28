@@ -639,6 +639,22 @@ class VerifyTests(SeamFixture):
                 (True, ["test", "!", "-e", "marker"]),
             )
 
+    def test_reviewers_leave_outside_facts_open_and_only_r2_may_fetch(self):
+        for web in (False, True):
+            with self.subTest(web=web):
+                self.setUp()
+                ctx = self.context(FIRST)
+                ctx.web = web
+                self.assertEqual(self.run_stages(ctx).state, "ready")
+                first, second = ctx.prompts["r1"], ctx.prompts["r2"]
+                for prompt in (first, second):
+                    self.assertIn('in notes after "Not checked:"', prompt)
+                self.assertNotIn("webfetch", first)
+                self.assertEqual("webfetch" in second, web)
+                notes = [review["notes"] for review in ctx.result["reviews"]]
+                self.assertNotIn("Had web access.", notes[0])
+                self.assertEqual(notes[1].startswith("Had web access."), web)
+
     def test_a_replaced_check_that_fails_still_blocks_apply(self):
         ctx = self.context(FIRST, checks=[["false"]])
         ctx.checks[0]["replaced"] = ["true"]

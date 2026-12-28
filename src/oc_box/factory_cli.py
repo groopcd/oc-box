@@ -117,6 +117,12 @@ def _orchestrator_commands(command, run_command):
         "changes and the project files it reads (default: the first one's)",
     )
     goal.add_argument(
+        "--reviewer-web",
+        action="store_true",
+        help="let the second reviewer fetch web pages to check facts; a page can "
+        "mislead it, and it can send out what it reads",
+    )
+    goal.add_argument(
         "--approval",
         choices=("ask", "start"),
         default="ask",
@@ -361,6 +367,8 @@ def _print_run(protocol, run):
     )
     if second := (run.get("models") or {}).get("reviewer2"):
         print(f"Second reviewer: {second}. {protocol.REVIEWER2_TEXT}")
+    if run.get("reviewer_web"):
+        print(protocol.REVIEWER_WEB_TEXT)
     if run.get("system_installs"):
         print(protocol.SYSTEM_INSTALLS_TEXT)
     if latest := run.get("round"):
@@ -767,6 +775,8 @@ def _orchestrate(box, client, path, data, args):
         }
         if args.supervisor_installs:
             payload["system_installs"] = True
+        if args.reviewer_web:
+            payload["reviewer_web"] = True
         if payload.get("reviewer2_model") == payload["reviewer_model"]:
             del payload["reviewer2_model"]
         run_id = write("orch_start", payload, view)["run_id"]
