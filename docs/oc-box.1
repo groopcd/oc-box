@@ -683,13 +683,26 @@ An OpenCode 2.x workspace, opened with \fBoc\-box start\fR or \fBoc\-box web\fR\
 .IP "\(bu" 2
 A project folder that is the top folder of a Git repository with at least one commit.
 .IP "\(bu" 2
-On the host, Linux 7.1 or later on x86_64, with Landlock enabled (ABI 9 or later). The container uses the host kernel; check with \fBuname \-r\fR\&.
+On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled. The container uses the host kernel; check with \fBuname \-r\fR\&. Before Linux 7.1 agents cannot use Unix sockets; see \fBfactory — Linux 6.12 to 7.0\fR\&.
 .IP "\(bu" 2
 A rootless Podman workspace container that allows its user to create unprivileged user namespaces, private mounts and networks, and a system call filter.
 .IP "\(bu" 2
 A model agents can use; see \fBfactory — models, sign\-ins and spending\fR\&.
 .PP
-There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 7.1 or later, and no agent runs. \fBauto\fR permissions and starting right away change nothing about this. The orchestrator has been exercised with rootless Podman on openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or later, and no agent runs. \fBauto\fR permissions and starting right away change nothing about this. The orchestrator has been exercised with rootless Podman on openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+.SS factory — Linux 6.12 to 7.0
+.PP
+Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a system folder, such as the socket of a database or another service. So on these kernels agents and checks cannot create Unix sockets at all: \fBsocket(AF_UNIX)\fR fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback and stream or sequenced\-packet socket pairs still work, which covers ordinary subprocesses.
+.PP
+These do not work there:
+.IP "\(bu" 2
+Python's \fBmultiprocessing\fR with \fBforkserver\fR, which is the default on Linux from Python 3.14, also for \fBProcessPoolExecutor\fR; and \fBmultiprocessing.Manager\fR\&.
+.IP "\(bu" 2
+A server that listens on a socket path, and a client that connects to one, such as a local database reached that way.
+.IP "\(bu" 2
+Other tools that need such a socket, for example some test daemons and headless browsers.
+.PP
+A check that needs one fails there even when the code is right, and a failed check blocks apply. The run shows a warning before you approve its plan, its agents are told not to work around the limit, and the output of a check that did not pass says that sockets may be why. On Linux 7.1 or later nothing is limited.
 .SS factory — starting a run
 .PP
 Open the workspace first. The orchestrator commands start a background coordinator when needed, so \fBoc\-box factory serve\fR is not required.
@@ -1063,6 +1076,8 @@ Inside an agent's sandbox:
 \fBps\fR, \fBpkill\fR and libraries such as \fBpsutil\fR fail, so tests that use them fail.
 .IP "\(bu" 2
 There are no new pseudo\-terminals, no \fB/\:dev/\:tty\fR and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
+.IP "\(bu" 2
+Before Linux 7.1 there are no new Unix sockets; see \fBfactory — Linux 6.12 to 7.0\fR\&.
 .IP "\(bu" 2
 System folders are read\-only, so an agent cannot install system packages itself; it can ask for them.
 .IP "\(bu" 2

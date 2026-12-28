@@ -723,14 +723,31 @@ An OpenCode 2.x workspace, opened with @code{oc-box start} or @code{oc-box web}.
 @item
 A project folder that is the top folder of a Git repository with at least one commit.
 @item
-On the host, Linux 7.1 or later on x86_64, with Landlock enabled (ABI 9 or later). The container uses the host kernel; check with @code{uname -r}.
+On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled. The container uses the host kernel; check with @code{uname -r}. Before Linux 7.1 agents cannot use Unix sockets; see @code{factory — Linux 6.12 to 7.0}.
 @item
 A rootless Podman workspace container that allows its user to create unprivileged user namespaces, private mounts and networks, and a system call filter.
 @item
 A model agents can use; see @code{factory — models, sign-ins and spending}.
 @end itemize
 
-There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 7.1 or later, and no agent runs. @code{auto} permissions and starting right away change nothing about this. The orchestrator has been exercised with rootless Podman on openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or later, and no agent runs. @code{auto} permissions and starting right away change nothing about this. The orchestrator has been exercised with rootless Podman on openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+
+@section factory — Linux 6.12 to 7.0
+
+Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a system folder, such as the socket of a database or another service. So on these kernels agents and checks cannot create Unix sockets at all: @code{socket(AF_UNIX)} fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback and stream or sequenced-packet socket pairs still work, which covers ordinary subprocesses.
+
+These do not work there:
+
+@itemize @bullet
+@item
+Python's @code{multiprocessing} with @code{forkserver}, which is the default on Linux from Python 3.14, also for @code{ProcessPoolExecutor}; and @code{multiprocessing.Manager}.
+@item
+A server that listens on a socket path, and a client that connects to one, such as a local database reached that way.
+@item
+Other tools that need such a socket, for example some test daemons and headless browsers.
+@end itemize
+
+A check that needs one fails there even when the code is right, and a failed check blocks apply. The run shows a warning before you approve its plan, its agents are told not to work around the limit, and the output of a check that did not pass says that sockets may be why. On Linux 7.1 or later nothing is limited.
 
 @section factory — starting a run
 
@@ -1146,6 +1163,8 @@ Inside an agent's sandbox:
 @code{ps}, @code{pkill} and libraries such as @code{psutil} fail, so tests that use them fail.
 @item
 There are no new pseudo-terminals, no @code{/dev/tty} and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
+@item
+Before Linux 7.1 there are no new Unix sockets; see @code{factory — Linux 6.12 to 7.0}.
 @item
 System folders are read-only, so an agent cannot install system packages itself; it can ask for them.
 @item
