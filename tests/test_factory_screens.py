@@ -159,7 +159,7 @@ class ScreenRuleTests(unittest.TestCase):
             "SERVERS_TITLE SERVERS_WARNING "
             "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE PROJECT_REMOTE_TEXT "
             "PROJECT_LOCAL_TEXT ATTEMPTS RETRY_WARNING DROPPED_TEXT ROUNDS FIX_SHORT "
-            "UNVERIFIED_TEXT VERIFY_SHORT NOT_TESTED_TEXT ASKED_TEXT"
+            "UNVERIFIED_TEXT VERIFY_SHORT NOT_TESTED_TEXT ASKED_TEXT UNUSED_TEXT"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("
@@ -211,13 +211,14 @@ class ScreenRuleTests(unittest.TestCase):
         rounds = {"earlier": [{"round": 0, "reviews": [objection]}]}
         rounds |= {"round_files": ["a.py"], "round_files_total": 3}
         rounds |= {"moved_from": "e" * 40, "asked": ["Greet by name."]}
-        rounds |= {"checks": []}
+        rounds |= {"checks": [], "unused_message": "Be brief."}
         latest = {"number": 1, "fixes": 1, "kind": "fix", "outcome": "adopted"}
         latest["text"] = protocol.round_text("fix", 1, "adopted")
         views.append({**done, "round": latest, "result": {**done["result"], **rounds}})
         fixed = factory_terminal_orch._result_text(views[-1])
         moved = protocol.moved_text("e" * 40, done["base"])
         said = (protocol.NOT_TESTED_TEXT, protocol.ASKED_TEXT, "Greet by name.")
+        said += (protocol.UNUSED_TEXT, "Be brief.")
         for text in (latest["text"], "On the first result:", "No test.", "2 more", moved, *said):
             self.assertIn(text, fixed)
         screens = node(
@@ -393,7 +394,8 @@ class ScreenRuleTests(unittest.TestCase):
         source = (PACKAGE / "factory_orch.py").read_text()
         raised = set(re.findall(r'FactoryError\("([a-z-]+)"\)', source))
         # Codes of reads, and of apply and recover, which the screens do not send.
-        other = {"ack-required", "head-mismatch", "not-appliable", "output-lost"}
+        other = {"ack-required", "head-mismatch", "round-mismatch", "not-appliable"}
+        other |= {"output-lost"}
         self.assertEqual(raised - other - set(refused), set())
 
     def test_the_screens_send_only_what_the_channel_offers(self):

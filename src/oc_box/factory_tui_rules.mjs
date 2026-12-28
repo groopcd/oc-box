@@ -143,6 +143,7 @@ export const APPLY_TEXT = {
   "confirm-unavailable": `The confirmation could not be shown. ${BY_COMMAND}`,
   "confirm-too-large": `This result is too large to confirm here. ${BY_COMMAND}`,
   "head-mismatch": "This run's result is not the one you read. Read the results again.",
+  "round-mismatch": "A round has run since you read these results. Read them again.",
   "not-appliable": "These changes cannot be applied now. Read the run's results.",
   "ack-required": "Confirm the flagged files, replaced checks and review objections before applying.",
 }
@@ -530,6 +531,7 @@ export const KEPT_TEXT = "They cannot be applied. Discard them when you are done
 export const UNVERIFIED_TEXT = "They cannot be applied until they are verified."
 export const NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
 export const ASKED_TEXT = "Instructions given to the fixer and reviewers"
+export const UNUSED_TEXT = "Asked of a fix round that was not adopted, so not in these changes"
 // How a plan's check did when it was tried before the plan was offered.
 export const BASELINE_TEXT = {
   passed: "passes on the unchanged code",
@@ -847,6 +849,7 @@ export function resultText(run) {
   lines.push("", "Reviews")
   for (const review of result.reviews) lines.push(...reviewLines(review))
   if (result.asked?.length) lines.push("", ASKED_TEXT, ...result.asked.map(quote))
+  if (result.unused_message) lines.push("", UNUSED_TEXT, quote(result.unused_message))
   if (result.round_files?.length) {
     lines.push("", "Changed by the fix rounds' last result", ...result.round_files.map((path) => `  ${name(path)}`))
     if (result.round_files_total > result.round_files.length) {

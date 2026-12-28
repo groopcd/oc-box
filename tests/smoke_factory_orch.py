@@ -1407,7 +1407,9 @@ def drive_fix(box, project):
         run,
     )
     check("the round says what it changed", result["round_files"] == ["fixed.txt"])
-    check("the builder's plugin did not run in the fixer", "planted-ran.txt" not in files)
+    check(
+        "the builder's plugin did not run in the fixer", "planted-ran.txt" not in files
+    )
     fixer = [r for r in Model.seen[seen:] if "You are the fixer" in r["prompt"]]
     check(
         "the fixer read beside the builder's instructions without taking any",
@@ -1433,7 +1435,11 @@ def drive_fix(box, project):
     status, output = cli(box, *apply, "--round", "1")
     check("apply refuses without that acknowledgement", status != 0, (status, output))
     status, output = cli(box, *apply, "--ack-findings")
-    check("apply refuses without naming the round", status != 0, (status, output))
+    check(
+        "apply refuses without naming the round, and says so",
+        status != 0 and "--round" in str(status),
+        (status, output),
+    )
     status, output = cli(box, *apply, "--ack-findings", "--round", "1")
     check(
         "the fixed result is applied",
@@ -1552,7 +1558,8 @@ def drive_move(box, project):
     check(
         "the moved result is applied on the new commit",
         status == 0
-        and (project / "README.md").read_text() == "A greeting project.\nFrom t1 and t2.\n"
+        and (project / "README.md").read_text()
+        == "A greeting project.\nFrom t1 and t2.\n"
         and (project / "bye.txt").read_text() == "bye\n",
         (status, output),
     )

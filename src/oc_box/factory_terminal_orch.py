@@ -155,6 +155,8 @@ def error_text(code):
     """The client's wording, except where it names the command line."""
     if code == "head-mismatch":
         return "This run's result is not the one you read. Read the results again."
+    if code == "round-mismatch":
+        return "A round has run since you read these results. Read them again."
     return factory_client.ERRORS.get(code, factory_client.ERRORS["unverified"])
 
 
@@ -287,6 +289,9 @@ def round_lines(result):
     if asked := result.get("asked"):
         lines.append(protocol.ASKED_TEXT)
         lines.extend(_quote(message) for message in asked)
+    if unused := result.get("unused_message"):
+        lines.append(protocol.UNUSED_TEXT)
+        lines.append(_quote(unused))
     if files := result.get("round_files"):
         lines.append("Changed by the fix rounds' last result")
         lines.extend(f"  {_one(path)}" for path in files)

@@ -2771,16 +2771,18 @@ unchanged, and both reviewers then run again; the reviewers are told what the
 fix was meant to pass and to look for weakened tests. The new result replaces
 the previous one only if every check has a result, both reviews can be read and
 no check that passed before fails. Otherwise the previous result stays, `show`
-says why, and the fixer's transcript holds what the round's failed checks
-printed. A round counts even when it fails or you stop it, and stopping it keeps
-the previous result. What the fixer does outside its copy, such as posts through
+says why, also when the fix left no change at all, and the fixer's transcript
+holds what the round's failed checks printed. A round counts even when it fails
+or you stop it, and stopping it keeps the previous result. The message of a round
+that was not adopted stays on the result and is offered for the next one: the
+screens fill it in, and `oc-box factory fix RUN_ID --again --confirm` sends it. What the fixer does outside its copy, such as posts through
 MCP tools or installed system packages, is not undone.
 
 A reviewer's requested changes still need `--ack-findings` after a fix, even
 when the new review approves. `show` lists the files the fix changed and the
 earlier objections, and after a round its apply command carries `--round N`: an
-apply naming another number of rounds is refused, so what you apply is what you
-read. Rounds are offered only while the run's results are in memory, so not
+apply naming another number of rounds is refused and says so, so what you apply
+is what you read. Rounds are offered only while the run's results are in memory, so not
 after Factory restarts, and not while an apply is unfinished.
 
 ### factory — moving and verifying again

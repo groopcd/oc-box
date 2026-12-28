@@ -316,10 +316,16 @@ KEPT_TEXT = "They cannot be applied. Discard them when you are done."
 UNVERIFIED_TEXT = "They cannot be applied until they are verified."
 # A check whose end nothing confirmed; a round would run it again.
 UNSTOPPED_TEXT = "A check may still be running, so no round is offered."
+# The same for an engine operation that changes the stored results.
+UNWRITTEN_TEXT = (
+    "The engine may still be changing the stored results, so no round is offered."
+)
 # Said wherever a result without a single check is shown or applied.
 NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
 # Over the messages of fix rounds, which the reviewers were given too.
 ASKED_TEXT = "Instructions given to the fixer and reviewers"
+# Over the message of a fix round that was not adopted, to be sent again.
+UNUSED_TEXT = "Asked of a fix round that was not adopted, so not in these changes"
 # How a plan's check did when it was tried before the plan was offered.
 BASELINE_TEXT = {
     "passed": "passes on the unchanged code",
@@ -372,6 +378,7 @@ ROUND_OUTCOMES = (
     "unmoved",
     "held",
     "gone",
+    "empty",
     "stopped",
 )
 # What a run view's ``offers`` may name. A surface shows exactly these.
@@ -387,6 +394,7 @@ ROUND_TEXT = {
     "held": "found your commit already holds these changes; discard the result",
     "gone": "could not find the commit the agents started from, so the previous "
     "result is kept",
+    "empty": "removed every change, so the previous result is kept",
     "stopped": "was stopped, so the previous result is kept",
 }
 _ROUND_NAMES = {"move": "The move", "verify": "The new verification"}
@@ -1066,6 +1074,8 @@ _VIEWED_RESULT = _object(
         "moved_from": _null_or(_match(OBJECT_ID)),
         # What the fix rounds behind this result were asked, in order.
         "asked": _list(_text(MESSAGE_BYTES, lines=True), ROUNDS),
+        # Of the last fix round, where it was not adopted: "" otherwise.
+        "unused_message": _text(MESSAGE_BYTES, lines=True),
         # What the last adopted fix round changed.
         "round_files": _list(_PATH, FILES),
         "round_files_total": _int(),

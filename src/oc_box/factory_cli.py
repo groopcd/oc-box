@@ -206,11 +206,17 @@ def _orchestrator_commands(command, run_command):
         "a model allowance of its own, and the previous result stays unless the "
         "new one is complete and breaks no check.",
     )
-    fix.add_argument(
+    said = fix.add_mutually_exclusive_group()
+    said.add_argument(
         "-m",
         "--message",
         action="store_true",
         help="also send a message read from stdin",
+    )
+    said.add_argument(
+        "--again",
+        action="store_true",
+        help="send the message of the last fix round, which was not adopted",
     )
     fix.add_argument("--confirm", action="store_true", help="start the round")
     for name, description in (
@@ -425,6 +431,9 @@ def _print_run(protocol, run):
             if offer.get("needs_message"):
                 words, said = "Ask for a change (read from stdin)", " -m"
             print(f"{words}: oc-box factory {kind} {run['id']}{said}")
+            if kind == "fix" and (run["result"] or {}).get("unused_message"):
+                again = f"oc-box factory fix {run['id']} --again"
+                print(f"Send that message again: {again}")
     if run["state"] == "awaiting_plan":
         print(f"Start the agents: oc-box factory approve-plan {run['id']}")
     if protocol.keeps_work(run):
@@ -750,6 +759,10 @@ def _orchestrate(box, client, path, data, args):
             used = action == "fix" and latest["fixes"] >= protocol.ROUNDS
             code = "rounds-used" if used else "not-offered"
             raise box.BoxError(client.ERRORS[code])
+        if action == "fix" and args.again:
+            text = shown["result"].get("unused_message", "")
+            if not text:
+                raise box.BoxError("No fix message is waiting to be sent again.")
         if not args.confirm:
             words = {
                 "fix": protocol.FIX_TEXT,

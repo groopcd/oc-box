@@ -73,6 +73,17 @@ _NEUTRAL = ".local/state/oc-box-factory/neutral"
 _LOAD_SECONDS, _SETTLE_SECONDS, _SETTLE_POLL = 90, 10, 0.3
 _PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
 _WRITERS = ("stage-apply", "stage-recover")  # they change the user's checkout
+# They change a run's stored results, so "end" answers only once they are over.
+_RESULT_WRITERS = (
+    "stage-combine",
+    "stage-resolved",
+    "stage-fixed",
+    "stage-move",
+    "stage-describe",
+    "stage-round",
+    "stage-keep",
+    "stage-adopt",
+)
 _CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
 _LINKS, _LINK_CHARS = 200, 1000  # of one commit, what the coordinator is told
 _INSTRUCTIONS = 256 * 1024  # of the project's own, for an agent that reads none
@@ -964,7 +975,7 @@ class Engine:
         self.copies = []  # agents made for the stages
         self.ended = False  # its agents are being stopped: no new copy
         self.results = {}
-        self.writers = []
+        self.writers, self.result_writers = [], []
         self.notes = self.requests_made = 0
         self.installing, self.installs = threading.Lock(), []
 
@@ -1820,6 +1831,9 @@ class Engine:
         for member in members:
             if member.agent.state != "removed":
                 self._discard(member)
+        # Their copies are cancelled, so what is left of them ends soon.
+        for writer in list(self.result_writers):
+            writer.join()
         stopped = True
         for agent in copies:
             try:
@@ -1902,6 +1916,8 @@ class Engine:
         )
         if name in _WRITERS:
             self.writers.append(thread)
+        if name in _RESULT_WRITERS:
+            self.result_writers.append(thread)
         if name == "install":
             self.installs.append(thread)
         thread.start()

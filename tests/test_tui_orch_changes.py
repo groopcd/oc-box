@@ -288,6 +288,22 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             await self.click(app, pilot, "#orch-send")
             self.assertEqual(self.writes(fake)[-1][1]["message"], "Greet by name.")
 
+    async def test_an_unused_fix_message_is_shown_and_offered_again(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run_id = fake.run_ids[0]
+            await self.press(app, pilot, "f")
+            app.screen.query_one("#orch-text", TextArea).load_text("Greet by name.")
+            await pilot.pause()
+            await self.click(app, pilot, "#orch-send")
+            fake.end_round(run_id, outcome="unchanged")
+            await self.refresh(app, pilot, panel)
+            shown = text(app, "#orch-result")
+            self.assertIn(protocol.UNUSED_TEXT, shown)
+            self.assertIn("Greet by name.", shown)
+            await self.press(app, pilot, "f")
+            box = app.screen.query_one("#orch-text", TextArea)
+            self.assertEqual(box.text, "Greet by name.")
+
     async def test_model_usage_is_shown_for_the_run_and_the_selected_agent(self):
         async with self.dashboard() as (app, pilot, fake, panel):
             app.query_one("#orch-agents", DataTable).move_cursor(row=1)

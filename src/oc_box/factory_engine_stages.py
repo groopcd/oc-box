@@ -1399,6 +1399,9 @@ base = args[0]
 previous_data, fixed_data = frames()
 previous = fetch(previous_data, "refs/factory/previous")
 fixed = fetch(fixed_data, "refs/factory/fixed")
+# Nothing would be left to apply.
+if tree(fixed) == tree(base):
+    done({"empty": True})
 # A fixer adds to the work it was given; it cannot rewrite it away.
 if not descends(previous, fixed):
     done({"error": "artifact"})
@@ -2174,13 +2177,16 @@ def _fixed(engine, args):
     state = _state(engine)
     base = state["base"]
     result = engine.result(args["fixer"])
-    if not result.commits or result.base != base or result.rewritten:
+    if result.base != base or result.rewritten:
         raise StageError("artifact")
+    if not result.commits:  # the fixer's copy is back at the base
+        return {"empty": True}
     blobs = [_load(engine, _COMBINED), _bundle(result)]
     with _copy(engine, "fixed", base) as agent:
         report = _scripted(engine, agent, _FIXED_SCRIPT, [base], blobs)
-        if report.get("unchanged"):
-            return {"unchanged": True}
+        for nothing in ("empty", "unchanged"):
+            if report.get(nothing):
+                return {nothing: True}
         _keep(engine, agent, report["head"])
     conflicts = state.get("conflicts") or []
     state = {"base": base, "head": report["head"], "conflicts": conflicts}

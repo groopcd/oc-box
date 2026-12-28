@@ -46,6 +46,7 @@ const ENTRY_KINDS = { prompt: "Prompt", reply: "Reply", tool: "Tool", note: "Not
 // Studio's words for refusals whose shared text speaks to the command line.
 const REFUSALS = {
   "head-mismatch": "The results changed since they were shown. Check them again before applying.",
+  "round-mismatch": "A round has run since these results were shown. Check them again before applying.",
   "shutdown-active": "A run is still working or waiting for you. Let it finish or stop it first.",
   "shutdown-ready": "A run's changes still wait for you. Apply, recover or discard it first.",
   "shutdown-kept": "A run whose checks failed still keeps its changes, which cannot be applied. Discard it first.",
@@ -85,7 +86,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "conflicts-box", "conflicts-title", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
     "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files", "moved",
-    "asked-box", "asked-title", "asked", "untested",
+    "asked-box", "asked-title", "asked", "untested", "unused-box", "unused-title", "unused",
     "earlier-box", "earlier",
   ].map(name => [name, find(name)]));
   const ROUNDS = ["fix", "move", "verify"];
@@ -665,6 +666,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         message.maxLength = MESSAGE_BYTES;
         message.setAttribute("aria-label", item.message);
         message.placeholder = item.message;
+        message.value = item.initial ?? "";
       }
       yes.addEventListener("click", event => {
         if (!event.isTrusted) return;
@@ -1103,7 +1105,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
     setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
-    for (const name of ["moved", "asked-box", "untested", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
+    for (const name of ["moved", "asked-box", "unused-box", "untested", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
       "reviews-box", "details-lost"]) {
       ui[name].hidden = true;
     }
@@ -1121,6 +1123,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     ui["asked-box"].hidden = !asked.length;
     setText(ui["asked-title"], view.words.asked);
     list(ui.asked, asked, message => element("li", message));
+    ui["unused-box"].hidden = !result.unused_message;
+    setText(ui["unused-title"], view.words.unused);
+    setText(ui.unused, result.unused_message ?? "");
     ui.untested.hidden = result.checks.length > 0;
     setText(ui.untested, view.words.not_tested);
     ui.moved.hidden = !result.moved_from;
@@ -1459,7 +1464,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const needed = (current.offers ?? []).some(offer => offer.action === "fix" && offer.needs_message === true);
     askConfirm({
       box: "run", action: "orch_fix", payload: { run_id: selectedRun, head: current.result.head, round },
-      opener: actions.fix, text: view.words.fix, required: needed,
+      opener: actions.fix, text: view.words.fix, required: needed, initial: current.result.unused_message,
       message: needed ? "What should the fixer change? (required)" : "A message for the fixer (optional)",
       yes: "Start fix round", no: "Not now", done: "Fix round requested.",
     });

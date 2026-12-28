@@ -452,6 +452,9 @@ def result_content(run):
         head(protocol.ASKED_TEXT)
         for message in asked:
             parts.append((_block(message, "  ") + "\n", "$text-muted"))
+    if unused := result.get("unused_message"):
+        head(protocol.UNUSED_TEXT)
+        parts.append((_block(unused, "  ") + "\n", "$warning"))
     if files := result.get("round_files"):
         head("Changed by the fix rounds' last result")
         for path in files:
@@ -1139,18 +1142,19 @@ class _TextInput(_OrchModal):
         check,
         gone,
         optional=False,
+        initial="",
     ):
         super().__init__(scope, generation, run_id)
         self.title_text, self.context, self.label = title, context, label
         self.limit, self.build, self.check, self.gone = limit, build, check, gone
-        self.optional = optional
+        self.optional, self.initial = optional, initial
 
     def compose(self):
         with Vertical():
             yield Static(Content(self.title_text), classes="orch-modal-title")
             with VerticalScroll(classes="orch-modal-body"):
                 yield Static(Content(self.context), markup=False)
-            yield TextArea(id="orch-text")
+            yield TextArea(self.initial, id="orch-text")
             yield Static("", classes="orch-modal-status", markup=False)
             with Horizontal(classes="orch-modal-buttons"):
                 yield Button(self.label, id="orch-send", variant="primary")
@@ -2911,9 +2915,12 @@ class OrchPanel(Vertical, can_focus=True):
             return _round_offered(run, "fix", head, number)
 
         needed = protocol.offered(self._run, "fix").get("needs_message", False)
+        unused = self._run["result"].get("unused_message", "")
         asked = "A message for the fixer is optional."
         if needed:
             asked = "Nothing was found to fix, so say what to change."
+        if unused:
+            asked = "The message of the last fix, which was not adopted, is below."
         self._push(
             _TextInput(
                 self._scope,
@@ -2927,6 +2934,7 @@ class OrchPanel(Vertical, can_focus=True):
                 check=still,
                 gone=error_text("not-offered"),
                 optional=not needed,
+                initial=unused,
             )
         )
 

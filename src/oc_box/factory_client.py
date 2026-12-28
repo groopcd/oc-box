@@ -50,6 +50,8 @@ ERRORS = {
     "agent-finished": "That agent has already finished.",
     "not-retryable": "That task cannot be retried now. Read the run again.",
     "not-offered": "That is not offered for this run now. Read the run again.",
+    "round-mismatch": "The run's rounds are not the ones named. Run 'oc-box factory "
+    "show' and use the apply command it prints, with its --round.",
     "message-required": "No check failed and no reviewer asked for changes, so say "
     "what to change.",
     "rounds-used": "This run has had both of its fix rounds.",

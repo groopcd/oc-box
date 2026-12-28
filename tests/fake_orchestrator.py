@@ -635,6 +635,8 @@ class FakeOrchestrator:
                     if review["decision"] in ("pending", "invalid"):
                         review["decision"] = "approve"
                 result["apply"] = {"allowed": True, "needs": [], "blockers": []}
+            if kind == "fix" and run.message:
+                result["unused_message"] = "" if outcome == "adopted" else run.message
             view.update(state=state, result=result)
             self._set_round(run, kind, view["round"]["number"], outcome)
             self._touch(run)
@@ -830,6 +832,7 @@ class FakeOrchestrator:
                 "round_files_total": 0,
                 "moved_from": None,
                 "asked": [],
+                "unused_message": "",
             }
             for key, empty in added.items():
                 if rounds:
@@ -1104,8 +1107,10 @@ class FakeOrchestrator:
         if view["state"] != "ready":
             raise FactoryError("not-appliable")
         number = (view.get("round") or {}).get("number", 0)
-        if view["result"]["head"] != head or result_round != number:
+        if view["result"]["head"] != head:
             raise FactoryError("head-mismatch")
+        if result_round != number:
+            raise FactoryError("round-mismatch")
         apply = view["result"]["apply"]
         if set(apply["blockers"]) - {"checkout"}:  # "checkout" may be retried
             raise FactoryError("not-appliable")

@@ -338,8 +338,9 @@ def _fix(ctx, previous):
             reason = "agent"
         raise _End(Outcome("failed", reason)) from None
     fixed = _call(ctx, "stage-fixed", {"fixer": _RESOLVER})
-    if fixed.get("unchanged"):
-        return Outcome("unchanged")
+    for nothing in ("unchanged", "empty"):
+        if fixed.get(nothing):
+            return Outcome(nothing)
     ctx.changed = [_path(path) for path in fixed["changed"][: protocol.FILES]]
     total = fixed.get("changed_total")
     ctx.changed_total = total if type(total) is int else len(ctx.changed)

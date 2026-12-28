@@ -579,7 +579,13 @@ async function fix(app, { run, generation }) {
     confirmOptions("Not now", "Start round", FIX_SHORT))
   if (sure !== "act") return
   const needed = needsMessage(run)
-  const typed = await prompt(app, needed ? "What should the fixer change?" : "A message for the fixer",
+  const unused = run.result.unused_message
+  const again = unused ? await choose(app, "Send the last fix message again?", [
+    { title: "Send it again", value: "again", description: visible(unused) },
+    { title: "Write another", value: "other" },
+  ]) : "other"
+  if (again === undefined) return
+  const typed = again === "again" ? unused : await prompt(app, needed ? "What should the fixer change?" : "A message for the fixer",
     `${needed ? "Required" : "Optional"} · enter starts the round · esc cancels`)
   if (typeof typed !== "string") return
   const text = normalize(typed).trim()

@@ -243,6 +243,10 @@ _FACTORY = b"""\
           <h4 data-orch-asked-title></h4>
           <ul class="studio-orch-tasks" data-orch-asked></ul>
         </div>
+        <div data-orch-unused-box hidden>
+          <h4 data-orch-unused-title></h4>
+          <p data-orch-unused></p>
+        </div>
         <div data-orch-files-box hidden>
           <div class="studio-orch-head"><h4>Changed files</h4><span class="studio-orch-pill" data-orch-files-count></span></div>
           <ul class="studio-orch-files" data-orch-files></ul>

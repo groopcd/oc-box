@@ -72,6 +72,7 @@ APPLY_REFUSALS = (
     "confirm-unavailable",
     "confirm-too-large",
     "head-mismatch",
+    "round-mismatch",
     "not-appliable",
     "results-loading",
     "unavailable",

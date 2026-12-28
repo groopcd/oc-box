@@ -1221,6 +1221,16 @@ class SlotTests(SeamFixture):
     def call(self, engine, operation, **args):
         return engine_stages.HANDLERS[operation](engine, args)
 
+    def test_a_fix_that_commits_its_way_back_to_the_base_is_empty(self):
+        undo = f"git update-ref HEAD $(git commit-tree {self.base}^{{tree}} "
+        undo += "-p HEAD -m revert) && git reset -q --hard"
+        self.fixer(lambda clone: undo)
+        self.assertEqual(self.fixed(), {"empty": True})
+
+    def test_a_fix_that_resets_to_the_base_is_empty(self):
+        self.fixer(lambda clone: f"git reset -q --hard {self.base}")
+        self.assertEqual(self.fixed(), {"empty": True})
+
     def read(self, head):
         """The head a later engine finds when asked for ``head``."""
         engine = Engine(self.project, self.box.home, self.box.run_dir)

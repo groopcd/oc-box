@@ -224,7 +224,8 @@ class RemovalTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         with patch.dict(os.environ, {"HOME": temporary.name}):
-            for keep, reply in ((True, {}), (False, {"removed": True})):
+            ended = {"stopped": True}
+            for keep, reply in ((True, ended), (False, ended | {"removed": True})):
                 with self.subTest(keep=keep):
                     engine = factory_engine.Engine(io.BytesIO())
                     engine.op_init(
@@ -461,6 +462,40 @@ class DiscardTests(unittest.TestCase):
         self.engine.round = True
         self.engine.op_end({"keep": False})
         self.assertTrue(os.path.isdir(self.engine.run_dir))
+
+    def test_end_answers_only_once_a_running_result_write_is_over(self):
+        sent, release, running = [], threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.engine.send = sent.append
+
+        def writing(engine, args):
+            running.set()
+            release.wait(10)
+            return {}
+
+        def send(sequence, operation, **args):
+            message = {"seq": sequence, "op": operation, "args": args}
+            self.engine.dispatch(json.dumps(message).encode())
+
+        stages = factory_engine.factory_engine_stages
+        for sequence, name in ((1, "stage-adopt"), (3, "stage-keep")):
+            with self.subTest(operation=name):
+                release.clear()
+                running.clear()
+                del sent[:]
+                with patch.dict(stages.HANDLERS, {name: writing}):
+                    send(sequence, name)
+                    self.assertTrue(running.wait(10))
+                    send(sequence + 1, "end", keep=True)
+                    time.sleep(0.3)
+                    self.assertEqual(sent, [])
+                    release.set()
+                    for _ in range(100):
+                        if len(sent) == 2:
+                            break
+                        time.sleep(0.05)
+                    answered = [reply["seq"] for reply in sent]
+                    self.assertEqual(answered, [sequence, sequence + 1])
 
     def test_usage_is_told_when_it_changes(self):
         sent, spent = [], {"used_requests": 0, "used_tokens": 0}

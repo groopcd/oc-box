@@ -142,7 +142,7 @@ class Engines:
                 "commits": 1,
                 "spend": {"used_requests": 2, "used_tokens": 30},
             }
-        if op == "discard":
+        if op in ("discard", "end"):
             return {"stopped": True}
         if op == "base":
             return {"files": ["uv.lock"], "links": []}
@@ -3425,6 +3425,7 @@ class RoundCase(OrchestratorCase):
         )
 
         def cli(action, **options):
+            options = {"again": False, **options}
             args = argparse.Namespace(action=action, run_id=run_id, **options)
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
@@ -3631,6 +3632,53 @@ class RoundRaceTests(RoundCase):
                 self.assertEqual(self.view(run_id)["state"], "ready")
                 self.call("orch_discard", run_id=run_id)
 
+    def test_no_round_starts_while_an_engine_may_still_change_the_results(self):
+        def timed_out(link, args):  # it goes on running in its engine
+            raise factory_orch_host.EngineFailure("engine", True)
+
+        for operation in (
+            "stage-round",
+            "stage-combine",
+            "stage-resolved",
+            "stage-fixed",
+            "stage-move",
+            "stage-describe",
+            "stage-keep",
+            "stage-adopt",
+        ):
+            with self.subTest(operation=operation):
+                self.engines.override.clear()
+                run_id = self.done(findings=True)
+                ending = threading.Event()
+                self.addCleanup(ending.set)
+
+                def end(link, args, ending=ending):  # once its writes are over
+                    ending.wait(10)
+                    return {"stopped": True}
+
+                def body(ctx, operation=operation):
+                    if operation not in ("stage-round", "stage-keep", "stage-adopt"):
+                        ctx.engine(operation, {}, 60)
+                    return candidate(findings=True)(ctx)
+
+                self.engines.override |= {operation: timed_out, "end": end}
+                self.round(run_id, body)
+                self.assertEqual(self.offered(run_id), [])
+                run = self.orchestrator.runs[run_id]
+                self.refused(
+                    "not-offered",
+                    "orch_fix",
+                    run_id=run_id,
+                    head=run.head,
+                    round=run.rounds + 1,
+                    message="",
+                )
+                text = self.viewed(run_id)["round"]["text"]
+                self.assertIn("may still be changing the stored results", text)
+                ending.set()
+                self.until(lambda: "fix" in self.offered(run_id))
+                self.call("orch_discard", run_id=run_id)
+
     def test_what_a_stopped_round_sends_late_changes_nothing(self):
         run_id = self.done(findings=True)
         before = self.kept(run_id)
@@ -3756,7 +3804,8 @@ class FixRoundTests(RoundCase):
         # Only what was read with the rounds it has had can be applied.
         apply = {"run_id": run_id, "head": HEAD2}
         apply |= {"ack_flags": False, "ack_findings": False}
-        self.refused("head-mismatch", "orch_apply", **apply)
+        self.refused("round-mismatch", "orch_apply", **apply)
+        self.refused("round-mismatch", "orch_apply", **apply, result_round=2)
         self.call("orch_apply", **apply, result_round=1)
         self.in_state(run_id, "applied")
         self.assertEqual(self.applied, [(BASE, HEAD2)])
@@ -3790,6 +3839,40 @@ class FixRoundTests(RoundCase):
         self.refused(
             "not-offered", "orch_fix", run_id=run_id, head=HEAD2, round=1, message=""
         )
+
+    def test_a_fix_that_leaves_no_change_says_so_and_keeps_the_result(self):
+        run_id = self.done(findings=True)
+        before = self.kept(run_id)
+        self.fixed = {"empty": True}
+        run = self.fixed_run(run_id)
+        self.assertEqual(run["round"]["outcome"], "empty")
+        self.assertIn("removed every change", run["round"]["text"])
+        self.assertEqual(self.kept(run_id)[0]["result"]["head"], before[0]["result"]["head"])
+
+    def test_the_message_of_a_round_not_adopted_stays_to_be_sent_again(self):
+        run_id = self.done(findings=True)
+        self.fixed = {"unchanged": True}
+        run = self.fixed_run(run_id, message="Greet by name.")
+        self.assertEqual(run["result"]["unused_message"], "Greet by name.")
+        self.assertEqual(run["result"]["asked"], [])
+        cli = self.command_line(run_id)
+        shown = cli("show", json=False)
+        self.assertIn(protocol.UNUSED_TEXT, shown)
+        self.assertIn(f"oc-box factory fix {run_id} --again", shown)
+        self.fixed = {"head": HEAD2, "changed": ["a"], "changed_total": 1}
+        self.assertIn(
+            "started", cli("fix", message=False, again=True, confirm=True)
+        )
+        run = self.ran(run_id)
+        self.assertEqual(run["result"]["asked"], ["Greet by name."])
+        self.assertEqual(run["result"]["unused_message"], "")
+
+    def test_a_round_without_a_message_keeps_the_unsent_one(self):
+        run_id = self.done(findings=True)
+        self.fixed = {"unchanged": True}
+        self.fixed_run(run_id, message="Greet by name.")
+        run = self.fixed_run(run_id, 2)
+        self.assertEqual(run["result"]["unused_message"], "Greet by name.")
 
     def test_a_round_that_breaks_a_check_keeps_the_previous_result(self):
         run_id = self.done(findings=True)
@@ -3962,7 +4045,7 @@ class FixRoundTests(RoundCase):
         ):
             self.assertIn(text, shown)
         flags = {"ack_flags": False, "ack_replaced": False, "ack_findings": True}
-        with self.assertRaisesRegex(factory_client.FactoryError, "not this run's result"):
+        with self.assertRaisesRegex(factory_client.FactoryError, "--round"):
             cli("apply", head=HEAD2, round=None, **flags)
         self.assertIn("Applied", cli("apply", head=HEAD2, round=1, **flags))
 
@@ -4145,6 +4228,7 @@ class VerifyRoundTests(RoundCase):
 
         self.engines.override["stage-check"] = lost
         self.engines.override["stage-checks-close"] = lambda link, args: {}
+        self.engines.override["end"] = lambda link, args: {"stopped": False}
 
         def body(ctx):
             ctx.engine("stage-check", {"side": "head", "argv": ["true"]}, 60)
@@ -4247,7 +4331,7 @@ class MoveRoundTests(RoundCase):
         self.assertEqual(self.saved(run_id)["base"], NEW_BASE)
         apply = {"run_id": run_id, "ack_flags": False, "ack_findings": False}
         self.refused("head-mismatch", "orch_apply", **apply, head=HEAD)
-        self.refused("head-mismatch", "orch_apply", **apply, head=HEAD2)
+        self.refused("round-mismatch", "orch_apply", **apply, head=HEAD2)
         self.call("orch_apply", **apply, head=HEAD2, result_round=1)
         self.in_state(run_id, "applied")
         self.assertEqual(

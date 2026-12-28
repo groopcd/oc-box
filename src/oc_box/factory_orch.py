@@ -197,6 +197,19 @@ _CHECKS_AGAIN = """Your checks were tried on the unchanged code, in a fresh offl
 {failures}
 You may revise the checks this once. Replace a check that cannot run in that copy by giving its name a new command; keep one that is meant to fail until the work is done or a package that a task asks for is added. You cannot drop a check: one you leave out stays as it is, only a check that failed can get a new command, and the user sees every command you replaced. Reply with only a JSON object in a ```json block with exactly the key checks, holding the whole list of at most 4 checks:
 {{"checks": [{{"name": "...", "argv": ["..."]}}]}}"""
+# Stage operations that may go on after the coordinator stops waiting: a check,
+# and whatever changes a run's stored results.
+_CHECK_OPERATIONS = ("stage-checks-open", "stage-check")
+_RESULT_OPERATIONS = (
+    "stage-combine",
+    "stage-resolved",
+    "stage-fixed",
+    "stage-move",
+    "stage-describe",
+    "stage-round",
+    "stage-keep",
+    "stage-adopt",
+)
 _CHECK_TAIL = 2000  # bytes of a failed check's output shown to the planner
 _FIX_TAIL = 8192  # and to the fixer of a round
 
@@ -753,10 +766,13 @@ class Run:
         self.moved_from = None  # the base before the result was moved
         self.objectors = set()  # reviewers who ever asked for changes
         self.fix_messages = []  # of the adopted fix rounds, for later reviewers
+        self.round_message = ""  # of the fix round that runs
+        self.unused_message = ""  # of the last fix round, if it was not adopted
         self.stash = None  # the previous result while a round runs (``_STASHED``)
         self.driving = False  # a round's thread has not ended yet
         self.epoch = 0  # moves on when a round starts or the run's work ends
-        self.executing = set()  # (link, side) of checks not known to be over
+        # (link, side or operation) of engine work not known to be over.
+        self.unconfirmed = set()
         self.outcome, self.why = None, ""  # of the last round
         self.result_round = 0  # that made the result, 0 for the first pass
         self.earlier = []  # reviews of results a round replaced or did not adopt
@@ -1131,20 +1147,44 @@ class Orchestrator:
             with contextlib.suppress(protocol.EngineError):
                 reply = link.call("end", {"keep": keep}, 300)
                 self._removed(run, reply)
-                if reply.get("stopped") is True:  # all its check copies
-                    self._executed(run, lambda key: key[0] is link)
+                if reply.get("stopped") is True:  # its checks and writes
+                    self._confirmed(run, lambda key: key[0] is link)
             self._discard_link(link)
 
         thread = threading.Thread(target=close, daemon=True)
         thread.start()
         self._closers.append(thread)
 
-    def _executed(self, run, over):
-        """Forget the checks an engine confirmed to be over: ``over(key)``."""
+    def _confirmed(self, run, over):
+        """Forget the engine work confirmed to be over: ``over(key)``."""
         with self.lock:
-            if done := {key for key in run.executing if over(key)}:
-                run.executing -= done
+            if done := {key for key in run.unconfirmed if over(key)}:
+                run.unconfirmed -= done
                 self._touch(run)
+
+    def _stage_op(self, run, link, operation, args, timeout):
+        """Send a stage operation. One that runs a check or changes the stored
+        results is noted until it answers, or its engine confirms it stopped."""
+        check = operation in _CHECK_OPERATIONS
+        writes = operation in _RESULT_OPERATIONS
+        key = link, args.get("side") if check else operation
+        if check or writes:
+            with self.lock:
+                run.unconfirmed.add(key)
+        reply = link.call(operation, args, timeout)
+        # A check whose engine could not end it answers with an error.
+        if writes or (check and "error" not in reply):
+            self._confirmed(run, key.__eq__)
+        elif operation == "stage-checks-close" and reply.get("stopped") is True:
+            self._confirmed(run, (link, args.get("side")).__eq__)
+        return reply
+
+    def _stage_call(self, run, link, operation, args, timeout=600):
+        """A stage operation of the engine; its refusal ends what asked for it."""
+        reply = self._stage_op(run, link, operation, args, timeout)
+        if error := reply.get("error"):
+            raise _Fail(error if error in protocol.REASONS else "engine")
+        return reply
 
     def _removed(self, run, reply):
         """Note an engine's confirmation, so a later start does not try again."""
@@ -1766,7 +1806,7 @@ class Orchestrator:
                     raise _Cancelled
             if info.get("sandbox") is not None:
                 raise _Fail("sandbox")
-            _stage_call(link, "stage-round", {"head": head})
+            self._stage_call(run, link, "stage-round", {"head": head})
             models = {run.models["builder"], run.models["reviewer"]}
             link.call("resolve", {"models": sorted(models)}, 120)
             with self.lock:
@@ -1821,7 +1861,7 @@ class Orchestrator:
             head = run.result["head"]
         # The slot first, then the saved head, then what older releases read: at
         # any point between, the head that is saved can be read.
-        _stage_call(link, "stage-keep", {"head": head})
+        self._stage_call(run, link, "stage-keep", {"head": head})
         with self.lock:
             self._check(run)
             before, base = run.stash["result"], run.stash["base"]
@@ -1832,6 +1872,7 @@ class Orchestrator:
             )
             run.result_round, run.outcome = run.rounds, "adopted"
             if run.kind == "fix":
+                run.unused_message = ""
                 run.fix_messages = ctx.fix_messages
                 run.round_files = ctx.changed
                 run.round_files_total = ctx.changed_total
@@ -1842,7 +1883,7 @@ class Orchestrator:
             saved = not self.broken
         if saved:
             with contextlib.suppress(_Fail, protocol.EngineError):
-                _stage_call(link, "stage-adopt", {"head": head})
+                self._stage_call(run, link, "stage-adopt", {"head": head})
 
     def _keep_previous(self, run, outcome, why=""):
         """End a round without adopting what it made."""
@@ -1859,6 +1900,8 @@ class Orchestrator:
         run.stash = None
         run.outcome = outcome
         run.why = protocol.clip(why, protocol.FAILURE_BYTES, prose=True, shown=True)
+        if run.kind == "fix" and run.round_message:
+            run.unused_message = run.round_message
         if outcome == "unmoved":  # the checkout fits again
             run.moved = run.checkout_blocked = False
             run.details.pop("apply", None)
@@ -2851,8 +2894,8 @@ class Orchestrator:
         if failed := _held(run):
             stage = "combine" if failed[0].id == "resolver" else "build"
             held[stage] = _held_text(run)
-        if run.executing and _holds_results(run):  # why no round is offered
-            held["verify"] = protocol.UNSTOPPED_TEXT
+        if run.unconfirmed and _holds_results(run):  # why no round is offered
+            held["verify"] = _unconfirmed_text(run)
         stages = []
         for index, stage in enumerate(protocol.STAGES):
             detail = (
@@ -2965,16 +3008,8 @@ class Orchestrator:
             if view["result"] is not None:
                 view["result"] |= {
                     "moved_from": run.moved_from,
-                    "asked": [
-                        protocol.clip(
-                            text,
-                            protocol.MESSAGE_BYTES,
-                            lines=True,
-                            prose=True,
-                            shown=True,
-                        )
-                        for text in run.fix_messages
-                    ],
+                    "asked": [_shown_message(text) for text in run.fix_messages],
+                    "unused_message": _shown_message(run.unused_message),
                     "earlier": [
                         {**entry, "reviews": _shown_reviews(entry["reviews"])}
                         for entry in run.earlier
@@ -3370,6 +3405,7 @@ class Orchestrator:
                 "failed_checks": [c["name"] for c in previous["failed_checks"]],
                 "requested_changes": previous["requested_changes"],
             }
+            run.round_message = message if message.strip() else ""
             told = list(run.fix_messages)
             told += [message] if message.strip() else []
 
@@ -3610,9 +3646,11 @@ class Orchestrator:
         """Refuse unless what was confirmed is still what would be applied."""
         if run.state != "ready":
             raise FactoryError("not-appliable")
-        # A round can add objections to the same head, so it must be seen.
-        if run.head != head or result_round != run.rounds:
+        if run.head != head:
             raise FactoryError("head-mismatch")
+        # A round can add objections to the same head, so it must be seen.
+        if result_round != run.rounds:
+            raise FactoryError("round-mismatch")
         self._results(run)
         if run.result is None:
             raise FactoryError("not-appliable")
@@ -3741,7 +3779,8 @@ class Orchestrator:
         try:
             link, _ = self._engine(run.id, "tool")
             read = {"base": run.base, "head": run.head}  # the slot holding it
-            summary = _stored(link.call("stage-describe", read, 1800))
+            described = self._stage_op(run, link, "stage-describe", read, 1800)
+            summary = _stored(described)
             if summary["head"] != run.head:
                 raise _Fail("artifact")
             pages, offset = [], 0
@@ -3999,16 +4038,9 @@ class _Stages:
 
     def engine(self, operation, args, timeout):
         self.sent.add(operation)
-        key = self._link, args.get("side")
-        running = operation in ("stage-checks-open", "stage-check")
-        if running:  # until it answers, or its copy is confirmed stopped
-            with self._orchestrator.lock:
-                self._run.executing.add(key)
-        reply = self._link.call(operation, args, timeout)
-        if (running and "error" not in reply) or (
-            operation == "stage-checks-close" and reply.get("stopped") is True
-        ):
-            self._orchestrator._executed(self._run, key.__eq__)
+        reply = self._orchestrator._stage_op(
+            self._run, self._link, operation, args, timeout
+        )
         if operation == "stage-apply" and reply.get("state") == "refused":
             self.refusal = reply.get("code")
         return reply
@@ -4057,14 +4089,6 @@ class _Stages:
         with self._orchestrator.lock:
             if not self.cancelled():
                 self._orchestrator._output(self._run, name, text)
-
-
-def _stage_call(link, operation, args, timeout=600):
-    """A stage operation of the engine; its refusal ends what asked for it."""
-    reply = link.call(operation, args, timeout)
-    if error := reply.get("error"):
-        raise _Fail(error if error in protocol.REASONS else "engine")
-    return reply
 
 
 def _before(run):
@@ -4448,7 +4472,7 @@ def _round_refusal(run, kind):
     """Why no round of ``kind`` can be started now, or ""."""
     if run.stash is not None or run.driving or run.restored or _recoverable(run):
         return "not-offered"
-    if run.executing:  # every round may run a check again
+    if run.unconfirmed:  # a round would run a check again, or write beside it
         return "not-offered"
     result = run.result
     if (
@@ -4509,6 +4533,17 @@ def _fix_material(run, message):
     }
 
 
+def _unconfirmed_text(run):
+    writing = any(key[1] in _RESULT_OPERATIONS for key in run.unconfirmed)
+    return protocol.UNWRITTEN_TEXT if writing else protocol.UNSTOPPED_TEXT
+
+
+def _shown_message(text):
+    return protocol.clip(
+        text, protocol.MESSAGE_BYTES, lines=True, prose=True, shown=True
+    )
+
+
 def _round_view(run):
     if not run.rounds:
         return None
@@ -4522,7 +4557,7 @@ def _round_view(run):
             run.kind,
             run.fixes,
             outcome,
-            protocol.UNSTOPPED_TEXT if run.executing and outcome else run.why,
+            _unconfirmed_text(run) if run.unconfirmed and outcome else run.why,
         ),
     }
 
