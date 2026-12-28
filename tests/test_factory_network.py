@@ -686,7 +686,7 @@ ready, go = os.pipe(), os.pipe()
 guest = os.fork()
 if not guest:
     factory_sandbox._syscall(
-        factory_sandbox._SYS_UNSHARE, factory_sandbox._CLONE_NEWNET
+        factory_sandbox._number("unshare"), factory_sandbox._CLONE_NEWNET
     )
     factory_sandbox._loopback_up()
     os.write(ready[1], b"1")
