@@ -21,6 +21,7 @@ from urllib.request import urlopen
 from oc_box import (
     activity_log,
     factory_orch_host,
+    history_recovery as service_recovery,
     lifecycle_output,
     native_tabs,
     oc_box as box,
@@ -2502,11 +2503,39 @@ class WorkspaceServiceTests(unittest.TestCase):
             self.assertIsNone(service._DEVICE_LEASE.get())
             with self.assertRaisesRegex(box.BoxError, "local device engine binding"):
                 service.client_command(box, data, connection, ["/bin/true"])
+        stream.settimeout.assert_any_call(service._ATTACH_REPLY_TIMEOUT)
         validate.assert_called_once_with(box, self.path, data, engine_env=engine)
         inspect.assert_called_once_with(
             box, self.path, data, running=True, attach_only=True, engine_env=engine
         )
         stream.close.assert_called_once()
+
+    def test_a_slow_machine_gets_time_to_choose_the_attach_session(self):
+        self.data["opencode_version"] = "2.6.7"
+        owner = service.Owner(box, self.path, self.data)
+        owner.connection, owner.session = dict(self.connection), "ses_shared"
+        seen = {}
+
+        def inspect(*_args, timeout, **_kwargs):
+            seen["tabs"] = timeout, service_recovery.remaining()
+            return box.native_tabs.Snapshot("valid", ("ses_shared",))
+
+        def inventory(*_args, timeout, **_kwargs):
+            seen["inventory"] = timeout
+            return []
+
+        with (
+            patch.object(box.native_tabs, "inspect", side_effect=inspect),
+            patch.object(service, "tab_inventory", side_effect=inventory),
+            patch.object(box.native_tabs, "revalidate", return_value="ses_shared"),
+        ):
+            self.assertEqual(owner.default_session(admission=True), "ses_shared")
+        read, remaining = seen["tabs"]
+        # Two seconds a read failed once Podman itself took that long.
+        self.assertEqual((read, seen["inventory"]), (8, 8))
+        self.assertGreater(remaining, 14)
+        # The client must outwait the choice it is waiting for.
+        self.assertGreater(service._ATTACH_REPLY_TIMEOUT, service._SELECT_BUDGET)
 
     def test_factory_readiness_probes_owner_without_a_lease_or_credentials(self):
         owner = service.Owner(box, self.path, self.data)

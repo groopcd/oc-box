@@ -2653,6 +2653,14 @@ def _require_runtime_release(release):
     opencode_compat.require_runtime_release(release)
 
 
+# Choosing the session for an attaching client reads the container up to three
+# times, and a loaded or slow machine takes seconds for each. The client has to
+# wait for that choice.
+_SELECT_BUDGET = 15
+_SELECT_READ_TIMEOUT = 8
+_ATTACH_REPLY_TIMEOUT = 20
+
+
 class Owner:
     def __init__(
         self,
@@ -3038,14 +3046,14 @@ class Owner:
             engine_options = (
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
             )
-            with history_recovery.budget(4):
+            with history_recovery.budget(_SELECT_BUDGET):
                 live = False
                 if not may_reselect:
                     report = ui_state.read_snapshot(
                         self.box,
                         self.data,
                         self.connection,
-                        timeout=2,
+                        timeout=_SELECT_READ_TIMEOUT,
                         owner_tabs=True,
                         **engine_options,
                     )
@@ -3059,6 +3067,7 @@ class Owner:
                         self.box,
                         self.data,
                         connection=self.connection,
+                        timeout=_SELECT_READ_TIMEOUT,
                         **engine_options,
                     )
                 if snapshot.status == "invalid":
@@ -3085,7 +3094,12 @@ class Owner:
                 if not members:
                     return None, replacement_verified
                 inventory = tab_inventory(
-                    self.box, self.data, self.connection, members, **engine_options
+                    self.box,
+                    self.data,
+                    self.connection,
+                    members,
+                    timeout=_SELECT_READ_TIMEOUT,
+                    **engine_options,
                 )
                 selected = native_tabs.revalidate(
                     snapshot,
@@ -3346,7 +3360,7 @@ def _attach_control(box, path, data, *, named=None, create_runtime=True, holder=
         )
     stream = socket.socket(socket.AF_UNIX)
     try:
-        stream.settimeout(5)
+        stream.settimeout(_ATTACH_REPLY_TIMEOUT)
         stream.connect(
             str(
                 socket_path(box, data, **({} if create_runtime else {"create": False}))
