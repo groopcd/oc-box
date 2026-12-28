@@ -724,7 +724,7 @@ An OpenCode 2.x workspace, opened with @code{oc-box start} or @code{oc-box web}.
 @item
 A project folder that is the top folder of a Git repository with at least one commit.
 @item
-On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled. The container uses the host kernel; check with @code{uname -r}. Before Linux 7.1 agents cannot use Unix sockets; see @code{factory — Linux 6.12 to 7.0}.
+On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled. The container uses the host kernel; check with @code{uname -r}. Before Linux 7.1 agents cannot listen or connect on Unix sockets; see @code{factory — Linux 6.12 to 7.0}.
 @item
 A rootless Podman workspace container that allows its user to create unprivileged user namespaces, private mounts and networks, and a system call filter.
 @item
@@ -735,7 +735,7 @@ There is no weaker fallback. If any part of the sandbox cannot be set up, the ru
 
 @section factory — Linux 6.12 to 7.0
 
-Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a system folder, such as the socket of a database or another service. So on these kernels agents and checks cannot create Unix sockets at all: @code{socket(AF_UNIX)} fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback and stream or sequenced-packet socket pairs still work, which covers ordinary subprocesses.
+Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a system folder, such as the socket of a database or another service. So on these kernels agents and checks cannot create a Unix socket to listen or connect with: @code{socket(AF_UNIX)} fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback and stream or sequenced-packet socket pairs still work, which covers ordinary subprocesses.
 
 These do not work there:
 
@@ -1218,7 +1218,7 @@ Inside an agent's sandbox:
 @item
 There are no new pseudo-terminals, no @code{/dev/tty} and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
 @item
-Before Linux 7.1 there are no new Unix sockets; see @code{factory — Linux 6.12 to 7.0}.
+Before Linux 7.1 nothing can listen or connect on a Unix socket; see @code{factory — Linux 6.12 to 7.0}.
 @item
 System folders are read-only, so an agent cannot install system packages itself; it can ask for them.
 @item

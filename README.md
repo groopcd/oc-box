@@ -307,8 +307,8 @@ until you apply the combined changes. If a check fails or a reviewer objects,
 you can start up to two fix rounds, and a result can be moved onto a newer
 commit or verified again, six such rounds per run at most. It needs a Git
 repository and Linux 6.12 or later on x86_64 or arm64 (before 7.1, agents and
-checks cannot use Unix sockets), and it spends model usage on every agent and
-every round or retry you start. Its commands are under
+checks cannot listen or connect on Unix sockets), and it spends model usage on
+every agent and every round or retry you start. Its commands are under
 `oc-box factory`; [read the requirements and limits](docs/cli.md#factory) before
 the first run.
 A run that needs you raises a [desktop and terminal alert](docs/cli.md#factory--alerts),

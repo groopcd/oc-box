@@ -985,7 +985,9 @@ def _apply_landlock(rules, abi):
             try:
                 if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
                     rights &= _FILE_RIGHTS
-                if not rights & handled:  # the kernel refuses an empty rule
+                # Below ABI 9 a rule may hold the socket path right alone. One
+                # empty from the start still reaches the kernel, which refuses it.
+                if rights and not rights & handled:
                     continue
                 rule = PathRule(rights & handled, descriptor)
                 _syscall(_SYS_LANDLOCK_ADD, ruleset, 1, ctypes.byref(rule), 0)
