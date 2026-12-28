@@ -185,7 +185,12 @@ def _file_digest(handle, algorithm, crlf):
     return "100755" if current.st_mode & 0o100 else "100644", hasher.hexdigest()
 
 
-def _matches(dir_fd, name, mode, expected, algorithm, filemode, crlf=False):
+def _converts(data):
+    """Whether writing ``data`` with CRLF line endings changes it."""
+    return b"\n" in data and b"\0" not in data and b"\r" not in data
+
+
+def _matches(dir_fd, name, mode, expected, algorithm, filemode=True, crlf=False):
     info = _lstat(dir_fd, name)
     found = (
         None if info is None else _fingerprint(dir_fd, name, info, algorithm, crlf=crlf)
@@ -254,6 +259,26 @@ def _inside_repository_layouts(root_fd, entries, gone):
         if _repository_layout(names):
             found.add(folder)
     return sorted(path for path in new if found.intersection(parents(path)))
+
+
+def line_endings(project, writeset):
+    """The paths apply would write with CRLF line endings, as the checkout is
+    now: their bytes then differ from what the diff shows. They hold the
+    committed content with CRLF, among those the workspace says Git checks out
+    so."""
+    found = set()
+    algorithm = "sha1" if len(writeset.base) == 40 else "sha256"
+    with contextlib.suppress(OSError), _open(project) as root_fd:
+        for path in sorted(writeset.crlf):
+            old, mode, data = writeset.entries[path]
+            if not old or mode in (None, "120000") or not _converts(data):
+                continue
+            with contextlib.suppress(OSError), _parent(root_fd, path) as (folder, name):
+                if not _matches(folder, name, *old, algorithm) and _matches(
+                    folder, name, *old, algorithm, crlf=True
+                ):
+                    found.add(path)
+    return frozenset(found)
 
 
 def layouts(project, writeset):
@@ -357,9 +382,10 @@ class _Plan:
     folders: dict  # removed folder: [mode, group] to make it again with
 
 
-def _plan(root_fd, git_fd, forbidden, writeset, index, mounts):
-    """Check every precondition. Writes nothing."""
-    base, entries, filemode = writeset.base, writeset.entries, writeset.filemode
+def _plan(root_fd, git_fd, forbidden, writeset, index, mounts, confirmed):
+    """Check every precondition. Writes nothing. ``confirmed`` are the paths
+    that were said to be written with CRLF."""
+    base, entries = writeset.base, writeset.entries
     gone = {path for path, (_, mode, _) in entries.items() if mode is None}
     algorithm = "sha1" if len(base) == 40 else "sha256"
     device = os.fstat(root_fd).st_dev
@@ -407,7 +433,7 @@ def _plan(root_fd, git_fd, forbidden, writeset, index, mounts):
         with _parent(root_fd, path) as (folder, name):
             if info.st_uid != os.geteuid() or os.fstat(folder).st_dev != device:
                 problems.append(("filesystem", path))
-            elif not _matches(folder, name, *old, algorithm, filemode):
+            elif not _matches(folder, name, *old, algorithm):
                 differing.append(path)
         existing[path] = info
 
@@ -417,13 +443,20 @@ def _plan(root_fd, git_fd, forbidden, writeset, index, mounts):
         old = entries[path][0]
         with _parent(root_fd, path) as (folder, name):
             if path in writeset.crlf and _matches(
-                folder, name, *old, algorithm, filemode, crlf=True
+                folder, name, *old, algorithm, crlf=True
             ):
                 crlf.add(path)
             else:
                 problems.append(("dirty", path))
     for path in _inside_repository_layouts(root_fd, entries, gone):
         problems.append(("bare", path))
+    converted = {
+        path
+        for path in crlf
+        if entries[path][1] not in (None, "120000") and _converts(entries[path][2])
+    }
+    # The checkout's line endings changed since the bytes were confirmed.
+    problems.extend(("dirty", path) for path in sorted(converted ^ confirmed))
     refuse_problems()
 
     # Folders emptied by the deletions go away, as Git does on checkout.
@@ -468,7 +501,7 @@ def _plan(root_fd, git_fd, forbidden, writeset, index, mounts):
             root_fd, path, data, entries, gone, forbidden
         ):
             problems.append(("symlink", path))
-        if path in crlf and b"\0" not in data and b"\r" not in data:
+        if path in converted:
             data = data.replace(b"\n", b"\r\n")
         writes[path] = data
         before = existing.get(path)
@@ -1069,7 +1102,6 @@ def _require_base(git_fd, base):
 def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
     """Move originals aside, fix the folders, then publish the new files."""
     ops = list(enumerate(journal["ops"]))
-    filemode = journal["filemode"]
     algorithm = "sha1" if len(base) == 40 else "sha256"
     with _open(_STAGE, git_fd) as stage_fd, _open("old", stage_fd) as old_fd:
 
@@ -1079,12 +1111,7 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                 for number, op in ops
                 if op["old"]
                 and not _matches(
-                    old_fd,
-                    str(number),
-                    *op["old"],
-                    algorithm,
-                    filemode,
-                    crlf=op["crlf"],
+                    old_fd, str(number), *op["old"], algorithm, crlf=op["crlf"]
                 )
             ]
             if changed:
@@ -1102,7 +1129,7 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                                 info is not None
                                 and _identity(info) == made[number]
                                 and not info.st_mode & 0o7000
-                                and _matches(folder, name, *op["new"], None, filemode)
+                                and _matches(folder, name, *op["new"], None)
                             )
                         else:
                             good = info is None or (
@@ -1159,12 +1186,23 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
             raise ApplyError("kept", changed)
 
 
-def apply(project, writeset, *, journal, head=None, check_root=None, mounts=()):
+def apply(
+    project,
+    writeset,
+    *,
+    journal,
+    head=None,
+    check_root=None,
+    mounts=(),
+    crlf=frozenset(),
+):
     """Write the verified ``writeset`` into the checkout's working tree.
 
     ``journal`` is the host's ``Journal``; ``head`` names the result for a later
     ``recover``; ``mounts`` are the paths in the project that the workspace has
-    mounted something else at. Raises ApplyError with the checkout as it was,
+    mounted something else at; ``crlf`` are the confirmed ``line_endings``, and
+    the apply is refused where the checkout's are now different. Raises
+    ApplyError with the checkout as it was,
     except: ``kept`` when files changed while applying were left as they are, and
     ``incomplete`` when ``recover`` is needed.
     """
@@ -1192,12 +1230,20 @@ def apply(project, writeset, *, journal, head=None, check_root=None, mounts=()):
             index = gitstate.index(git_fd, len(base))
         except gitstate.GitStateError as error:
             raise ApplyError("index" if error.split else "repository") from None
-        plan = _plan(root_fd, git_fd, forbidden, writeset, index, frozenset(mounts))
+        plan = _plan(
+            root_fd,
+            git_fd,
+            forbidden,
+            writeset,
+            index,
+            frozenset(mounts),
+            frozenset(crlf),
+        )
         record = {
             "state": "applying",
             "id": secrets.token_hex(16),  # tells this staging folder from others
             "head": head,
-            "filemode": writeset.filemode,
+            "filemode": True,  # read by an older release
             "ops": [
                 {
                     "path": path,

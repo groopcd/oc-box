@@ -1022,9 +1022,8 @@ def _export(project, base, changes):
             else [path, None, None]
             for path, _, new, _ in changes
         ],
-        # Hints on how Git checks files out, which the host does not ask Git.
+        # A hint on which files to look at; the host does not ask Git.
         "crlf": sorted(_converted(project, modified)) if modified else [],
-        "filemode": _config(project, "core.filemode", "bool") != "false",
     }
     return json.dumps(value, separators=(",", ":"))
 

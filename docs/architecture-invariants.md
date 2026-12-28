@@ -1227,9 +1227,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     `commondir`; what is read from it goes through no link, with size limits,
     and never widens what is written.
   - Open every path one component at a time without following links, never
-    write into an existing inode, create with `O_EXCL`, refuse paths below the
-    container's mounts, and pin the root to the workspace's recorded filesystem
-    identity. Never write through links, into `.git`, or into submodules.
+    write into an existing inode, refuse paths below the container's mounts, and
+    pin the root to the workspace's recorded filesystem identity. Never write
+    through links, into `.git`, or into submodules.
+  - Never publish from the checkout: a file is written while unnamed
+    (`O_TMPFILE`), recorded in host state, and only then linked without
+    replacing. Refuse a filesystem that cannot do this; add no named-file
+    fallback. A set-aside file is restored only from a pinned descriptor, and
+    only if it is the committed content or the file the running apply moved.
+  - Take no hint from the workspace into a comparison: modes are strict, and
+    CRLF conversion is decided from the files, named by the digest and shown.
   - Refuse, changing nothing, when HEAD moved, a merge, rebase, cherry-pick or
     revert is in progress, a changed path is edited, staged or obstructed, or a
     file cannot be replaced safely.
@@ -1238,11 +1245,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Persist `applying` before anything is written, hold workspace admission, and
     never exit while writing. Any doubt is `uncertain`; never retry.
   - The journal is written to the host's Factory state before the first change
-    and recovery follows only that; the copy in the Git folder is for older
-    releases. A journal with no host copy is theirs: recover it with the engine
-    (`stage-recover`), never on the host. Move originals aside by rename and add
-    new files by hard link. Rollback is uninterruptible, never replaces or
-    deletes a later edit, and reports every path that does not hold what it held.
+    and recovery follows only that; the copy in the Git folder has a state that
+    makes older releases refuse. A journal with no host copy is theirs: recover
+    it with the engine (`stage-recover`), never on the host. Rollback is
+    uninterruptible, never replaces or deletes a later edit, leaves recovery
+    incomplete while an original is missing, and reports every path that does
+    not hold what it held.
   - An unfinished journal refuses every later apply until the user runs
     recovery, which is safe to repeat.
   - Known, accepted limit: the host's confirmation names the result, but this

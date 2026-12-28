@@ -434,9 +434,15 @@ class WorkspaceHost:
             writeset, before, reported=reported, bare=bare, protect=protect
         )
 
-    def apply(self, writeset, head, state):
-        """Write ``writeset`` into the project. ``state`` is the descriptor of the
-        private Factory state folder, which holds the journal."""
+    def line_endings(self, writeset):
+        """The paths ``apply`` would write with CRLF, as the checkout is now."""
+        project = os.path.realpath(self.data["project"])
+        return factory_checkout.line_endings(project, writeset)
+
+    def apply(self, writeset, head, state, crlf):
+        """Write ``writeset`` into the project, with the confirmed ``crlf``
+        paths. ``state`` is the descriptor of the private Factory state folder,
+        which holds the journal."""
         try:
             mounts = self.mounted()
         except FactoryError:  # nothing has been written
@@ -448,6 +454,7 @@ class WorkspaceHost:
             head=head,
             check_root=self._registered,
             mounts=mounts,
+            crlf=crlf,
         )
 
     def recover(self, state):

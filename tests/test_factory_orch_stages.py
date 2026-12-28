@@ -229,8 +229,9 @@ class Context:
             os.close(descriptor)
 
     def write(self):
+        endings = self.host.line_endings(self.writeset)
         with self.state() as state:
-            self.host.apply(self.writeset, self.head, state)
+            self.host.apply(self.writeset, self.head, state, endings)
 
     def restore(self):
         with self.state() as state:

@@ -359,6 +359,10 @@ NEEDS_TEXT = {
     "replaced": "Confirm the replaced checks.",
     "findings": "Confirm the reviewers' objections.",
 }
+# Said where a result is confirmed, above the files it is true of.
+CRLF_TEXT = (
+    "Written with CRLF line endings, as your checkout holds them (the diff shows LF):"
+)
 # A coordinator from before the host wrote results cannot name what it would write.
 OUTDATED_TEXT = (
     "This Factory was started by an earlier oc-box. Stop the workspace, start it "
@@ -1303,6 +1307,9 @@ _VIEWED_RESULT = _object(
         ),
         # The digest of the changes the host verified, which apply names.
         "write_set": _match(WRITE_SET),
+        # Where the bytes written differ from the diff's by their line endings.
+        "crlf": _list(_PATH, FILES),
+        "crlf_total": _int(),
         "dropped": _list(
             _object({"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}),
             TASKS,
@@ -1864,7 +1871,12 @@ def fit_run(run):
     for agent in run["agents"]:
         del agent["changes"][CHANGES:]
     result = run["result"] or {}
-    for key, limit in (("files", FILES), ("flags", FLAGS), ("conflicts", CONFLICTS)):
+    for key, limit in (
+        ("files", FILES),
+        ("flags", FLAGS),
+        ("conflicts", CONFLICTS),
+        ("crlf", FILES),
+    ):
         del result.get(key, [])[limit:]
 
     limit = LARGE_REPLY_LIMIT - _ENVELOPE
@@ -1891,6 +1903,7 @@ def fit_run(run):
     for agent in run["agents"]:
         replace(agent, "task", clip(agent["task"], 200, lines=True))
     trim(result.get("flags", []))
+    trim(result.get("crlf", []))
     for check in result.get("checks", []):
         replace(check, "argv", [])  # the plan holds the same commands
     trim(result.get("round_files", []))

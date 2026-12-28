@@ -1070,19 +1070,23 @@ Apply writes the reviewed changes into your working tree. Nothing is staged or c
 .IP "\(bu" 2
 A merge, rebase, cherry\-pick or revert is in progress.
 .IP "\(bu" 2
-A file it would change has staged or unstaged edits.
+A file it would change has staged or unstaged edits. An executable bit that differs from the commit counts, also where Git ignores it (\fBcore.filemode=false\fR).
 .IP "\(bu" 2
 An untracked or ignored file is in the way.
 .IP "\(bu" 2
 A file it would change is over 256 MiB in your checkout.
 .IP "\(bu" 2
-A file cannot be replaced safely, for example because of its filesystem or access rules, or because the workspace has a volume mounted over it.
+A file cannot be replaced safely, for example because of its access rules, or because the workspace has a volume mounted over it. The filesystem must let a file be written before it has a name (\fBO_TMPFILE\fR) and take hard links: network shares and Windows drives in WSL usually do not.
+.IP "\(bu" 2
+A folder the changes would empty has access rules or other attributes of its own.
 .IP "\(bu" 2
 \fB\&.git\fR is not a folder in the project, as in a linked worktree or a submodule, or the index is split (\fBgit update\-index \-\-no\-split\-index\fR joins it).
 .PP
+Where your checkout holds a file with CRLF line endings, the new content is written with CRLF, although the diff shows LF. The confirmation and \fBshow\fR list those files, and apply asks you to confirm again if that changes.
+.PP
 Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label, or an IMA or EVM signature, on it is not kept. Apply refuses a file with any other \fBsecurity.\fR attribute, such as Samba or Smack access rules or file capabilities.
 .PP
-If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Your computer keeps its own record of the apply, out of the workspace's reach, and follows only that. An apply left unfinished by an earlier release is recovered in the workspace, as it was made there. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
+If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Your computer keeps its own record of the apply, out of the workspace's reach, and follows only that. An apply left unfinished by an earlier release is recovered in the workspace, as it was made there. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. The files set aside for recovery are inside the checkout, so one is put back only while it still has the committed content. Where an original is missing or was altered, recovery stops and names the file: restore it with \fBgit checkout HEAD \-\- FILE\fR, then recover again, and the altered copy is saved in \fBoc\-box\-saved\fR\&. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
 .PP
 \fBv2.1.338.dev0\fR could discard such a run, which took away its \fBrecover\fR\&. Your original files are still in \fBoc\-box\-apply\fR inside the Git folder: take another run as far as \fBapply\fR, which then reports the unfinished apply and offers \fBrecover\fR\&.
 .SS factory — required checks

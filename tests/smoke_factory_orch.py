@@ -599,6 +599,7 @@ class Host:
 
     # The host's own reading and writing of the checkout, which needs no Podman.
     verify = factory_orch_host.WorkspaceHost.verify
+    line_endings = factory_orch_host.WorkspaceHost.line_endings
     apply = factory_orch_host.WorkspaceHost.apply
     recover = factory_orch_host.WorkspaceHost.recover
 

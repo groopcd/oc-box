@@ -106,10 +106,11 @@ def blocked_reason(path, old_mode, new_mode, data):
 
 
 # ---- the write set ----------------------------------------------------------------
-def digest(base, entries):
+def digest(base, entries, crlf=()):
     """The identity a user approves: base, paths, modes and exact new content.
 
     ``entries`` is ``{path: (old, mode, data)}``; ``old`` is ``(mode, object)``.
+    ``crlf`` are the paths written with CRLF in place of ``data``'s line endings.
     """
     rows = [
         [
@@ -119,7 +120,8 @@ def digest(base, entries):
         ]
         for path, (old, mode, data) in sorted(entries.items())
     ]
-    text = json.dumps(["oc-box-factory-apply-v1", base, rows], separators=(",", ":"))
+    named = ["oc-box-factory-apply-v1", base, rows, sorted(crlf)]
+    text = json.dumps(named, separators=(",", ":"))
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
@@ -127,18 +129,17 @@ def digest(base, entries):
 class WriteSet:
     """Verified changes to the commit ``base``. ``entries`` is ``{path: (old,
     mode, data)}``, ``mode`` None for a deletion. ``gitlinks`` are folders that
-    are submodules at base. ``crlf`` and ``filemode`` are the workspace's hints on
-    how Git checks the files out; neither is part of the digest."""
+    are submodules at base. ``crlf`` is the workspace's hint of the paths Git
+    checks out with CRLF: it only says which files to look at."""
 
     base: str
     entries: dict
     gitlinks: frozenset = frozenset()
     crlf: frozenset = frozenset()
-    filemode: bool = True
 
-    @property
-    def digest(self):
-        return digest(self.base, self.entries)
+    def digest(self, converted=frozenset()):
+        """``converted`` are the paths apply would write with CRLF."""
+        return digest(self.base, self.entries, converted)
 
 
 def _object_id(algorithm, kind, content):
@@ -208,9 +209,9 @@ def read_export(data, base):
         if len(data) > EXPORT_LIMIT or not OBJECT.fullmatch(base):
             raise ResultError("size")
         value = json.loads(data)
-        if set(value) != {"version", "objects", "entries", "crlf", "filemode"}:
+        if set(value) != {"version", "objects", "entries", "crlf"}:
             raise ResultError("shape")
-        if value["version"] != 1 or type(value["filemode"]) is not bool:
+        if value["version"] != 1:
             raise ResultError("shape")
         algorithm = "sha1" if len(base) == 40 else "sha256"
         objects, trees = {}, 0
@@ -259,9 +260,7 @@ def read_export(data, base):
         raise
     except (ValueError, TypeError, KeyError, IndexError, RecursionError):
         raise ResultError("shape") from None
-    writeset = WriteSet(
-        base, entries, frozenset(gitlinks), crlf, filemode=value["filemode"]
-    )
+    writeset = WriteSet(base, entries, frozenset(gitlinks), crlf)
     return writeset, before
 
 

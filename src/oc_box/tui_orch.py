@@ -418,6 +418,10 @@ def result_content(run, width=40):
         parts.extend(_delta(item))
         parts.append("\n")
     more(result["files_total"], len(result["files"]))
+    if endings := result.get("crlf"):
+        parts.append((f"  {protocol.CRLF_TEXT}\n", "$warning"))
+        parts.extend(f"    {_line(path)}\n" for path in endings)
+        more(result["crlf_total"], len(endings))
     if result["flags"]:
         head("Flagged files · read these before applying")
         for flag in result["flags"]:

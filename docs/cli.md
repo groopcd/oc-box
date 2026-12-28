@@ -3067,13 +3067,23 @@ refuses and leaves your files unchanged when:
 * `HEAD` is no longer the commit the run started from; move the result first
   (see `factory — moving and verifying again`).
 * A merge, rebase, cherry-pick or revert is in progress.
-* A file it would change has staged or unstaged edits.
+* A file it would change has staged or unstaged edits. An executable bit that
+  differs from the commit counts, also where Git ignores it
+  (`core.filemode=false`).
 * An untracked or ignored file is in the way.
 * A file it would change is over 256 MiB in your checkout.
-* A file cannot be replaced safely, for example because of its filesystem or
-  access rules, or because the workspace has a volume mounted over it.
+* A file cannot be replaced safely, for example because of its access rules, or
+  because the workspace has a volume mounted over it. The filesystem must let a
+  file be written before it has a name (`O_TMPFILE`) and take hard links:
+  network shares and Windows drives in WSL usually do not.
+* A folder the changes would empty has access rules or other attributes of its
+  own.
 * `.git` is not a folder in the project, as in a linked worktree or a submodule,
   or the index is split (`git update-index --no-split-index` joins it).
+
+Where your checkout holds a file with CRLF line endings, the new content is
+written with CRLF, although the diff shows LF. The confirmation and `show` list
+those files, and apply asks you to confirm again if that changes.
 
 Edits to other files are fine. A replaced file keeps its access control lists
 and ordinary extended attributes, and apply refuses rather than lose access
@@ -3086,7 +3096,11 @@ original files back, or confirms that the apply had finished. Your computer keep
 its own record of the apply, out of the workspace's reach, and follows only that.
 An apply left unfinished by an earlier release is recovered in the workspace, as
 it was made there. Files you changed since are kept, and an original that cannot
-return to its place is saved in `oc-box-saved` inside the Git folder. Do not delete the `oc-box-apply` files
+return to its place is saved in `oc-box-saved` inside the Git folder. The files
+set aside for recovery are inside the checkout, so one is put back only while it
+still has the committed content. Where an original is missing or was altered,
+recovery stops and names the file: restore it with `git checkout HEAD -- FILE`,
+then recover again, and the altered copy is saved in `oc-box-saved`. Do not delete the `oc-box-apply` files
 there by hand. An apply whose outcome could not be confirmed leaves the run
 `uncertain`: check your checkout, then recover. `discard` removes the results of
 a finished run or of one waiting to be applied; a run that still needs recovery

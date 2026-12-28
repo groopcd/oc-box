@@ -332,6 +332,16 @@ def round_lines(result):
     return lines
 
 
+def endings_lines(result):
+    """Where apply writes other bytes than the diff shows."""
+    if not (paths := result.get("crlf")):
+        return []
+    lines = [protocol.CRLF_TEXT, *(f"  {_one(path)}" for path in paths)]
+    if (more := result["crlf_total"] - len(paths)) > 0:
+        lines.append(f"  … {more} more")
+    return lines
+
+
 def _result_text(run):
     result = run["result"]
     plural = "" if result["files_total"] == 1 else "s"
@@ -351,6 +361,7 @@ def _result_text(run):
         lines.append(f"  {item['status']} {_one(item['path'])}  {delta}")
     if result["files_total"] > len(result["files"]):
         lines.append(f"  … {result['files_total'] - len(result['files'])} more")
+    lines.extend(endings_lines(result))
     if result["flags"]:
         lines.append("Flagged files · read these before applying")
         lines.extend(

@@ -679,6 +679,12 @@ def _print_result(protocol, run, result):
         if "write_set" not in result:
             print(f"  {protocol.OUTDATED_TEXT}")
             return
+        if endings := result.get("crlf"):
+            print(f"  {protocol.CRLF_TEXT}")
+            for path in endings:
+                print(f"    {path}")
+            if (more := result["crlf_total"] - len(endings)) > 0:
+                print(f"    … {more} more")
         print(
             f"  Apply: oc-box factory apply {run['id']} --head {result['head']}"
             f" --write-set {result['write_set']}{flags}"

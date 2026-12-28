@@ -69,7 +69,6 @@ class Repository:
                 for path, data in wanted
             ],
             "crlf": [],
-            "filemode": True,
             **changes,
         }
         return json.dumps(value).encode()
@@ -172,7 +171,7 @@ class ReadExportTests(unittest.TestCase):
             {"entries": [[1, "100644", ""]]},
             {"entries": [["", "100644", ""]]},
             {"objects": [["tag", ""]]},
-            {"filemode": 1},
+            {"filemode": False},  # no such hint is taken
             {"extra": 1},
         ):
             with self.subTest(changes=changes):

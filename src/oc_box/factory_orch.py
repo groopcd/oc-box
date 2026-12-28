@@ -3338,11 +3338,12 @@ class Orchestrator:
         replies=False,
         said=False,
         messages=False,
-        writes=False,
+        endings=None,
     ):
         """``extras``, ``rounds``, ``replies``, ``said``, ``messages`` and
-        ``writes`` add keys or entries that a client from before them would
-        refuse."""
+        ``endings`` add keys or entries that a client from before them would
+        refuse. ``endings`` are the CRLF paths of the run's write set, for a
+        client that will name it."""
         waiting = {request.agent_id for request in run.requests}
         waiting |= {agent.id for agent in _held(run)}
         option = {"system_installs": True} if run.system_installs else {}
@@ -3422,8 +3423,14 @@ class Orchestrator:
                     ],
                     **run.history,  # after a restart, what was on screen before
                 }
-        if writes and view["result"] and run.writeset is not None:
-            view["result"]["write_set"] = run.writeset[1].digest
+        if endings is not None and view["result"] and run.writeset is not None:
+            view["result"]["write_set"] = run.writeset[1].digest(endings)
+            if endings:
+                view["result"]["crlf"] = [
+                    protocol.clip(protocol.visible(path, raw=True), protocol.PATH_BYTES)
+                    for path in sorted(endings)[: protocol.FILES]
+                ]
+                view["result"]["crlf_total"] = len(endings)
         return view
 
     # ---- requests -----------------------------------------------------------------
@@ -3480,6 +3487,15 @@ class Orchestrator:
             )
             raise FactoryError("results-loading" if self.owner else "owner-required")
 
+    def _line_endings(self, run_id):
+        """``(write set, the paths it would be written to with CRLF)``, or None.
+        The checkout is read without the lock."""
+        with self.lock:
+            writeset = self._find(run_id).writeset
+        if writeset is None:
+            return None
+        return writeset, self._host.line_endings(writeset[1])
+
     def _orch_run(
         self,
         run_id,
@@ -3490,11 +3506,14 @@ class Orchestrator:
         messages=False,
         writes=False,
     ):
+        read = self._line_endings(run_id) if writes else None
         with self.lock:
             run = self._find(run_id)
             if _unloaded(run):
                 self._want(run)
-            view = self._view(run, extras, rounds, replies, said, messages, writes)
+            current = read is not None and read[0] is run.writeset
+            endings = read[1] if current else None
+            view = self._view(run, extras, rounds, replies, said, messages, endings)
             data = {
                 "workspace_id": self.workspace_id,
                 "generation": self.generation,
@@ -4153,7 +4172,8 @@ class Orchestrator:
             "replaced": ack_replaced,
             "findings": ack_findings,
         }
-        confirmed = head, acknowledged, result_round, write_set
+        read = self._line_endings(run_id)
+        confirmed = head, acknowledged, result_round, write_set, read
         with self.lock:
             run = self._find(run_id)
             self._appliable(run, *confirmed)
@@ -4172,7 +4192,7 @@ class Orchestrator:
             if self.broken:  # "applying" must be on disk before anything is written
                 run.state = "ready"
                 raise FactoryError("storage")
-        self._writer(self._apply, run)
+        self._writer(self._apply, run, read[1])
         return {"ok": True}
 
     def _required_still_passed(self, run):
@@ -4190,7 +4210,7 @@ class Orchestrator:
             self._touch(run)
             raise FactoryError("checks-changed")
 
-    def _appliable(self, run, head, acknowledged, result_round, write_set):
+    def _appliable(self, run, head, acknowledged, result_round, write_set, read):
         """Refuse unless what was confirmed is still what would be applied."""
         if run.state != "ready":
             raise FactoryError("not-appliable")
@@ -4202,8 +4222,12 @@ class Orchestrator:
         self._results(run)
         if run.result is None or run.writeset is None or run.writeset[0] != head:
             raise FactoryError("not-appliable")
-        # The head is a name the workspace gave; this names what is written.
-        if write_set != run.writeset[1].digest:
+        # The head is a name the workspace gave; this names the bytes written.
+        if (
+            read is None
+            or read[0] is not run.writeset
+            or write_set != run.writeset[1].digest(read[1])
+        ):
             raise FactoryError("write-mismatch")
         apply = run.result["apply"]
         if any(b in ("checks", "review") for b in apply["blockers"]):
@@ -4211,12 +4235,13 @@ class Orchestrator:
         if not all(acknowledged[need] for need in apply["needs"]):
             raise FactoryError("ack-required")
 
-    def _apply(self, run):
+    def _apply(self, run, endings):
         outcome, context = None, None
         try:
             with self._host.admission(30):
                 self._host.identity()  # the workspace must still be the run's
                 context = _Stages(self, run, None)
+                context.endings = endings  # as confirmed
                 outcome = factory_orch_stages.run_apply(context)
                 if outcome.state == "applied":
                     self._remove_applied(run)
@@ -4608,6 +4633,7 @@ class _Stages:
         self.sent = set()
         self.refusal = None  # why the apply was refused
         self.writeset = run.writeset  # ``(head, changes)`` verified on the host
+        self.endings = frozenset()  # the confirmed CRLF paths of an apply
         # In a round: its number and allowance, what the previous result was
         # asked, and what the fix changed.
         self.fixes, self.allowance = run.fixes, None  # which fix round this is
@@ -4669,7 +4695,10 @@ class _Stages:
         self.sent.add("write")
         try:
             self._orchestrator._host.apply(
-                self.writeset[1], self.head, self._orchestrator._directory
+                self.writeset[1],
+                self.head,
+                self._orchestrator._directory,
+                self.endings,
             )
         except factory_checkout.ApplyError as error:
             self.refusal = error.code

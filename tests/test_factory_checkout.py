@@ -321,11 +321,11 @@ class CheckoutFixture(unittest.TestCase):
         )
 
     def apply(self, payload, **options):
+        writeset = self.writeset(payload)
+        # As said on the screen confirmed just before.
+        options.setdefault("crlf", checkout.line_endings(str(self.project), writeset))
         return checkout.apply(
-            str(self.project),
-            self.writeset(payload),
-            journal=self.journal,
-            **options,
+            str(self.project), writeset, journal=self.journal, **options
         )
 
     def recover(self):
@@ -411,10 +411,10 @@ class ApplyTests(CheckoutFixture):
         self.assertEqual(raised.exception.code, "dirty")
 
     def test_the_digest_names_every_byte_mode_and_path(self):
-        first = self.writeset(self.payload(("app.py", b"value = 2\n"))).digest
+        first = self.writeset(self.payload(("app.py", b"value = 2\n"))).digest()
         self.assertRegex(first, "^[a-f0-9]{64}$")
         self.assertEqual(
-            self.writeset(self.payload(("app.py", b"value = 2\n"))).digest, first
+            self.writeset(self.payload(("app.py", b"value = 2\n"))).digest(), first
         )
         for other in (
             self.payload(("app.py", b"value = 3\n")),
@@ -423,7 +423,7 @@ class ApplyTests(CheckoutFixture):
             self.payload(("app.py", b"value = 2\n"), ("keep.txt", None)),
             self.payload(("other.py", b"value = 2\n")),
         ):
-            self.assertNotEqual(self.writeset(other).digest, first)
+            self.assertNotEqual(self.writeset(other).digest(), first)
 
     def test_apply_runs_no_program(self):
         writeset = self.writeset(self.payload(("app.py", b"value = 2\n")))
@@ -1401,6 +1401,33 @@ class HostileWorkspaceTests(CheckoutFixture):
         self.assertEqual(self.recover()["state"], "restored")
         self.assertEqual(list(self.project.glob("gone/**/planted")), [])
         self.assertEqual(snapshot(self.project), before)
+
+    def test_a_checkout_setting_cannot_hide_an_execute_bit(self):
+        git(self.project, "config", "core.filemode", "false")
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        app = self.project / "app.py"
+        with self.before_link("keep.txt", lambda: os.chmod(app, 0o755)):
+            with self.assertRaises(checkout.ApplyError) as raised:
+                self.apply(payload)
+        self.assertEqual(raised.exception.code, "kept")
+        # Nor what counts as uncommitted before anything is written.
+        app.unlink()
+        git(self.project, "checkout", "-q", "app.py")
+        os.chmod(app, 0o755)
+        self.assert_refused("dirty", payload, ["app.py"])
+
+    def test_converted_line_endings_are_part_of_what_is_confirmed(self):
+        git(self.project, "config", "core.autocrlf", "true")
+        (self.project / "app.py").unlink()
+        git(self.project, "checkout", "-q", "app.py")
+        payload = self.payload(("app.py", b"value = 2\n"))
+        writeset = self.writeset(payload)
+        endings = checkout.line_endings(str(self.project), writeset)
+        self.assertEqual(endings, {"app.py"})
+        self.assertNotEqual(writeset.digest(endings), writeset.digest())
+        self.assert_refused("dirty", payload, ["app.py"], crlf=frozenset())
+        self.apply(payload, crlf=endings)
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\r\n")
 
     def test_a_written_file_changed_before_the_end_fails_the_apply(self):
         payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))

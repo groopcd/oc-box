@@ -269,6 +269,7 @@ class Host:
     def __init__(self, engines=None):
         self.engines = engines
         self.owner = True
+        self.endings = ()  # paths the checkout would have written with CRLF
         self.container = ("c" * 64, "start", 1)
         self.stop_token = "t"
         self.leases = 0
@@ -321,7 +322,10 @@ class Host:
     def verify(self, base, export, reported, protect=()):
         return written(base), json.loads(export)
 
-    def apply(self, writeset, head, state):
+    def line_endings(self, writeset):
+        return frozenset(self.endings)
+
+    def apply(self, writeset, head, state, crlf):
         """The write is the fake engines' to answer, as ``stage-apply``."""
         args = {"base": writeset.base, "head": head}
         reply = self.engines.handle(None, "stage-apply", args)
@@ -3560,6 +3564,21 @@ class ApplyTests(OrchestratorCase):
             self.apply_run(run_id)
         self.assertEqual(raised.exception.code, "not-appliable")
 
+    def test_a_change_of_line_endings_asks_for_the_confirmation_again(self):
+        run_id = self.ready()
+        lf = self.write_set(run_id)
+        self.host.endings = ("a",)
+        run = self.call("orch_run", run_id=run_id, writes=True)["run"]
+        self.assertEqual(
+            (run["result"]["crlf"], run["result"]["crlf_total"]), (["a"], 1)
+        )
+        self.assertNotEqual(run["result"]["write_set"], lf)
+        apply = {"run_id": run_id, "head": HEAD, "write_set": lf}
+        apply |= {"ack_flags": False, "ack_findings": False}
+        self.refused("write-mismatch", "orch_apply", **apply)
+        self.call("orch_apply", **apply | {"write_set": self.write_set(run_id)})
+        self.in_state(run_id, "applied")
+
     def test_an_earlier_unfinished_apply_is_offered_for_recovery(self):
         run_id = self.ready()
         self.assertFalse(self.view(run_id)["recoverable"])
@@ -6011,7 +6030,7 @@ class MoveRoundTests(RoundCase):
         self.refused(
             "write-mismatch", "orch_apply", **apply, head=HEAD2, result_round=1
         )
-        stale = written(BASE).digest  # what was confirmed before the move
+        stale = written(BASE).digest()  # what was confirmed before the move
         self.refused(
             "write-mismatch",
             "orch_apply",

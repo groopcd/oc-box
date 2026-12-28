@@ -242,6 +242,7 @@ class FakeOrchestrator:
         self.revision = 1
         self.available, self.unavailable = True, None
         self.owner = True
+        self.line_endings = []  # paths the host would write with CRLF
         self.models_state, self.models = "ready", list(MODELS)
         self.calls = []
         self.closed = False
@@ -870,6 +871,9 @@ class FakeOrchestrator:
             view.pop("round", None)
         if writes and view["result"] is not None and view["result"]["head"]:
             view["result"]["write_set"] = write_set(view["result"]["head"])
+            if self.line_endings:
+                view["result"]["crlf"] = list(self.line_endings)
+                view["result"]["crlf_total"] = len(self.line_endings)
         if extras:
             view.setdefault("usage", None)
             view["offers"] = self._offers(view)

@@ -55,7 +55,7 @@ The engine no longer writes the checkout for an apply (`stage-apply` and
 {"version": 1,
  "objects": [["commit", "<base64>"], ["tree", "<base64>"], ["blob", "<base64>"]],
  "entries": [["path", "100644", "<base64 new content>"], ["gone", null, null]],
- "crlf": ["path"], "filemode": true}
+ "crlf": ["path"]}
 ```
 
 - The host computes each object's ID itself (`<type> <size>\0<content>`, SHA-1
@@ -83,17 +83,19 @@ The engine no longer writes the checkout for an apply (`stage-apply` and
 
 The export carries no claim the host relies on except "these are the new bytes",
 and those are exactly what is shown and written. `crlf` (paths Git checks out
-with CRLF, by attributes and configuration) and `filemode` are **hints** for the
-cleanliness check, outside the digest, so the host needs neither Git nor a
-configuration parser. A false `crlf` can only make the host accept a file that
-equals the committed text with every line ending in CRLF, and it then keeps
-those endings. A false `filemode` can only make it ignore an execute bit.
+with CRLF, by attributes and configuration) is a **hint** naming files to look
+at, so the host needs neither Git nor a configuration parser. The host itself
+decides whether such a file holds the committed text with CRLF, and writing it
+with CRLF is then part of the digest and said on the confirmation. No
+`core.filemode` hint is taken: every mode comparison is strict.
 
 ## Binding the confirmation
 
-- Digest: the existing `oc-box-factory-apply-v1` hash over base, and per path the
-  proven old `(mode, ID)`, new mode and SHA-256 of the new content.
-- A run view asked with `writes` carries `result.write_set`.
+- Digest: the `oc-box-factory-apply-v1` hash over base, per path the proven old
+  `(mode, ID)`, new mode and SHA-256 of the new content, and the paths that are
+  written with CRLF, as the checkout is when the view is made.
+- A run view asked with `writes` carries `result.write_set`, and `result.crlf`
+  where there are such paths. The writer refuses if they differ by then.
 - `orch_apply` carries `write_set`. The coordinator refuses (`write-mismatch`)
   unless it equals the digest of the write set it holds for that head, checked
   again under the lock that enters `applying`. The held object is what is
@@ -104,11 +106,20 @@ those endings. A false `filemode` can only make it ignore an execute bit.
 
 ## Writing safely
 
-The writer is the existing journaled writer (originals renamed aside, new files
-hard-linked in), moved to `factory_checkout.py` and fed from host-read facts.
-The staging folder is inside the checkout, so the final check compares each
-written path with the file the host **created** (by inode, content and mode),
-not with whatever is in the staging folder by then.
+The writer is the journaled writer (originals renamed aside), moved to
+`factory_checkout.py` and fed from host-read facts. **Nothing is published from
+the checkout's staging folder**, which the workspace can change:
+
+- A new file is created without a name (`O_TMPFILE`) in its destination folder,
+  written, given its attributes, and only then linked to its name, which fails
+  rather than replace. Nothing else can reach it before that. A filesystem that
+  cannot do this is refused before anything moves.
+- A symbolic link is created directly at its name, which also fails rather than
+  replace.
+- Before a file gets its name, the host records its inode in its own state.
+  Rollback removes only those, and the final check compares with them.
+- Folders that must go are removed with `rmdir`, and made again by a rollback,
+  empty, with their mode and group. One with attributes of its own is refused.
 
 - **Root**: the registered project folder, opened without following links, and
   matched against the recorded filesystem identity of the workspace through that
@@ -124,10 +135,10 @@ not with whatever is in the staging folder by then.
   volumes, read-only ones included) are refused; so is another device, as
   before. The host must not write where the container sees something else.
 - **Modes**: only `100644`, `100755`, `120000`; no set-ID or other bits. An
-  existing file keeps its permissions and attributes, only execution changes.
-- **Hard links**: no existing inode is ever written into. Files the host makes
-  inside the project are created `O_EXCL`. A file another name also points to is
-  replaced, the other name keeps its content.
+  existing file keeps its permissions and attributes (read before anything
+  moves), only execution changes.
+- **Hard links**: no existing inode is ever written into. A file another name
+  also points to is replaced, the other name keeps its content.
 - **Owners**: a file of another user is refused.
 - **Special files**: reads use `O_NONBLOCK` and require a regular file, with
   size limits, so a FIFO or endless file cannot hang or exhaust the host.
@@ -168,10 +179,15 @@ says when the checkout did not hold it when it finished.
   folder (`apply-journal.json`), and the same journal into `.git/oc-box-apply/`
   as before, so that an older release can recover after a downgrade.
 - The host recovers only from its own journal; the copy in the project is never
-  followed. Originals in `.git/oc-box-apply/old` are restored as before; a
-  changed one is set aside. Afterwards every path is compared with the committed
-  content and whatever differs is named, so a deleted or altered backup is
-  reported, not taken as success. Git holds the originals in any case.
+  followed. A set-aside original in `.git/oc-box-apply/old` is put back only if
+  it holds the committed content, or if it is the very file the running apply
+  moved there (a save made during the apply goes back where it was). It is
+  opened first and that open file is linked, never by name, never replacing;
+  there is no rename fallback. Where an original can then not be put back,
+  recovery is **incomplete**: it names the file and keeps its journal, until the
+  path is filled again (`git checkout`), after which the altered copy is saved.
+- The journal in the project has a state older releases do not know, so after a
+  downgrade they refuse rather than undo it their way.
 - A journal with no host copy is from an older release (or planted): it is
   recovered **inside the container** by the engine, as before. The host never
   acts on instructions the container wrote.
@@ -222,6 +238,10 @@ impossible from the container.
 - `factory apply` needs `--write-set`.
 - A split index, a linked worktree or submodule checkout (`.git` as a file) and
   paths under a container mount are refused.
+- A filesystem without `O_TMPFILE` is refused (network shares, and likely
+  Windows drives in WSL, where apply may have worked before).
+- An executable bit that differs counts as a change even with
+  `core.filemode=false`. A folder with ACLs or other attributes is not removed.
 - While a coordinator from before an upgrade runs, apply is refused.
 - A checkout whose Git folder the host user cannot write is refused.
 
