@@ -674,17 +674,33 @@ class SystemCallFilterTests(unittest.TestCase):
                     )
 
 
+# What the sandbox does first. A host rule, such as Ubuntu's AppArmor one, may
+# let the namespaces be made and then refuse their use.
+NAMESPACE_PROBE = r"""
+import ctypes, os, sys
+
+libc, uid, gid = ctypes.CDLL(None), os.getuid(), os.getgid()
+if libc.unshare(0x10000000 | 0x40000000 | 0x20000):
+    sys.exit(1)
+for name, text in (
+    ("setgroups", "deny"),
+    ("uid_map", f"0 {uid} 1"),
+    ("gid_map", f"0 {gid} 1"),
+):
+    with open("/proc/self/" + name, "w") as handle:
+        handle.write(text)
+sys.exit(libc.mount(None, b"/", None, 16384 | 1 << 18, None) != 0)  # private mounts
+"""
+
+
 def namespaces_available():
     """Independent of the code under test, so a broken launcher cannot skip."""
     try:
         sandbox.check_host()
     except sandbox.Refused:
         return False
-    probe = (
-        "import ctypes,sys;"
-        "sys.exit(ctypes.CDLL(None).unshare(0x10000000|0x40000000|0x20000)!=0)"
-    )
-    return subprocess.run([sys.executable, "-c", probe]).returncode == 0
+    probe = [sys.executable, "-c", NAMESPACE_PROBE]
+    return subprocess.run(probe, capture_output=True).returncode == 0
 
 
 PROBE = r"""
