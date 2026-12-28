@@ -170,7 +170,8 @@ references/commands/include-host-settings-for-migration.md and
 references/commands/restore-host-settings-on-a-new-machine.md first.
 
 **Closed the Studio tab.** The Studio link opens Studio once. After closing or
-reloading the tab, run `oc-box web` again.
+reloading the tab, run `oc-box web` again. A Studio terminal's shell is still
+reachable with `oc-box terminal` while Studio or an `oc-box` window is running.
 
 **Browser certificate warning.** It can only come from `oc-box web --ssl`; see
 references/options/ssl.md. Never ask the user to paste the Studio link, which
