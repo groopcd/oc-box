@@ -492,6 +492,8 @@ Optional restriction flags @code{--read-only} and @code{--send-only} (mutually e
 
 The one-use link waits about 30 seconds for a browser to connect, or 5 minutes with @code{--ssl}, @code{--ssh} or @code{--ssh-host}. If none finishes connecting, @code{oc-box web} says so on the same terminal and ends with exit status 0; run it again for a new link.
 
+It also says why if it closes for another reason you did not choose: the workspace it serves stops, its local web server stops, a @code{--read-only} or @code{--send-only} read review is not approved, or Studio has been open for 12 hours.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on @code{127.0.0.1} (@code{manager} and @code{native}) with exact @code{Host}/@code{Origin} port checks, both ports must be forwarded 1:1. Two workflows are supported.

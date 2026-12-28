@@ -2274,6 +2274,23 @@ def _auto_arm_settings(state, grant):
     return state.arm_manager_settings(grant)
 
 
+def _say_why_closed(terminal, owner, coordinator, expires_at=None):
+    """Say why Studio closed, unless the user closed it."""
+    if not owners._foreground(owner):
+        reason = "the workspace it was serving stopped"
+    elif not coordinator._live():
+        reason = "its local web server stopped"
+    elif expires_at is not None and monotonic() >= expires_at:
+        reason = f"it reached its {LIVE_GRANT_SECONDS // 3600}-hour limit"
+    else:
+        return
+    terminal.write(
+        f"\noc-box: Studio closed because {reason}.\n"
+        "Run the command again to reopen it.\n",
+        deadline=monotonic() + 5,
+    )
+
+
 def _wait_interactive(
     terminal,
     *,
@@ -2614,6 +2631,8 @@ def run_live_studio(
                             "Run the command again for a new link, and open it right away.\n",
                             deadline=monotonic() + 5,
                         )
+                    else:
+                        _say_why_closed(terminal, attached, coordinator)
                     return 0
 
                 # Auto-approve read capabilities immediately in default live mode;
@@ -2646,6 +2665,15 @@ def run_live_studio(
                     grant_seconds=LIVE_GRANT_SECONDS,
                 )
                 if grant is None:
+                    reviewed = not full_mode and getattr(terminal, "interactive", False)
+                    if reviewed and live_pre_enroll():
+                        terminal.write(
+                            "\noc-box: Studio closed because the read review was not "
+                            "approved.\n",
+                            deadline=monotonic() + 5,
+                        )
+                    else:
+                        _say_why_closed(terminal, attached, coordinator)
                     return 0
 
                 settings_broker = None
@@ -2669,6 +2697,7 @@ def run_live_studio(
                     settings_broker=settings_broker,
                     session_actions=session_actions,
                 )
+                _say_why_closed(terminal, attached, coordinator, grant.expires_at)
                 return 0
             except (EOFError, OSError, TimeoutError, termios.error):
                 return 0

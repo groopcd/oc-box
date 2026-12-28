@@ -1457,6 +1457,11 @@ minutes with ‘--ssl’, ‘--ssh’ or ‘--ssh-host’.  If none finishes
 connecting, ‘oc-box web’ says so on the same terminal and ends with exit
 status 0; run it again for a new link.
 
+It also says why if it closes for another reason you did not choose: the
+workspace it serves stops, its local web server stops, a ‘--read-only’
+or ‘--send-only’ read review is not approved, or Studio has been open
+for 12 hours.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on ‘127.0.0.1’ (‘manager’ and
@@ -8237,20 +8242,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options266450
-Node: Lifecycle and persistence370746
-Node: Distribution images373400
-Node: Sessions and recovery379059
-Node: Devices and host permissions386029
-Node: Resource reports388386
-Node: Configuration and environment390748
-Node: Files411939
-Node: Exit status422937
-Node: Examples424345
-Node: Troubleshooting426513
-Node: Installation and manuals439268
-Node: Authors and license450059
-Node: See also450666
+Node: Options266687
+Node: Lifecycle and persistence370983
+Node: Distribution images373637
+Node: Sessions and recovery379296
+Node: Devices and host permissions386266
+Node: Resource reports388623
+Node: Configuration and environment390985
+Node: Files412176
+Node: Exit status423174
+Node: Examples424582
+Node: Troubleshooting426750
+Node: Installation and manuals439505
+Node: Authors and license450296
+Node: See also450903
 
 End Tag Table
 

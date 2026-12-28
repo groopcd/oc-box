@@ -1,4 +1,4 @@
-"""`oc-box web` says why it ended when its one-use link times out."""
+"""`oc-box web` says why it ended, unless the user ended it."""
 
 import contextlib
 import io
@@ -27,10 +27,22 @@ class StudioLinkExpiryTests(unittest.TestCase):
         key=None,
         connects=False,
         owner_checks=None,
+        server_checks=None,
+        grant=None,
+        lost_while_serving=None,
+        interactive=False,
         **options,
     ):
         written = []
         checks = []
+        server = []
+        lost = set()
+
+        def server_live():
+            server.append(True)
+            if "server" in lost:
+                return False
+            return server_checks is None or len(server) <= server_checks
 
         def line(*, deadline, cancelled):
             if isinstance(key, BaseException):
@@ -40,23 +52,27 @@ class StudioLinkExpiryTests(unittest.TestCase):
             return key
 
         terminal = SimpleNamespace(
-            write=lambda text, *, deadline=None: written.append(text), line=line
+            write=lambda text, *, deadline=None: written.append(text),
+            line=line,
+            interactive=interactive,
         )
 
         def bind(**_kwargs):
             return SimpleNamespace(
-                coordinator=SimpleNamespace(start=lambda: True, _live=lambda: True),
+                coordinator=SimpleNamespace(start=lambda: True, _live=server_live),
                 take_invitation=lambda: b"1234567890abcdef",
                 _expires=monotonic() + lifetime,
                 _reads=SimpleNamespace(expect_attached_review=lambda: None),
                 _review_ready=lambda: connects,
                 _chat_ready=lambda: False,
-                approve_manager_reads=lambda *_args, **_kwargs: None,
+                approve_manager_reads=lambda *_args, **_kwargs: grant,
                 close=lambda: None,
             )
 
         def foreground(_owner):
             checks.append(True)
+            if "workspace" in lost:
+                return False
             return owner_checks is None or len(checks) <= owner_checks
 
         attached = SimpleNamespace(
@@ -77,6 +93,11 @@ class StudioLinkExpiryTests(unittest.TestCase):
                 attach.studio_init_offer,
                 "terminal",
                 return_value=contextlib.nullcontext(terminal if tty else None),
+            ),
+            patch.object(
+                attach,
+                "_wait_interactive",
+                lambda *_args, **_kwargs: lost.update({lost_while_serving} - {None}),
             ),
             contextlib.redirect_stdout(out),
         ):
@@ -100,17 +121,55 @@ class StudioLinkExpiryTests(unittest.TestCase):
                 self.assertTrue(text.endswith(_EXPIRED), text)
                 self.assertEqual(text.count("/studio#"), 1)
 
-    def test_other_endings_add_no_expiry_message(self):
+    def test_closing_it_yourself_says_nothing(self):
+        serving = {"connects": True, "read_only": True}
         for label, options in (
             ("Enter", {"key": b"\n"}),
             ("Ctrl-C", {"key": KeyboardInterrupt()}),
-            ("browser connected", {"connects": True}),
-            ("owner lost", {"owner_checks": 1}),
+            ("served then closed", {**serving, "grant": self.grant(3600)}),
         ):
             with self.subTest(label):
                 text = self.run_studio(lifetime=30, **options)
                 self.assertIn("/studio#", text)
-                self.assertNotIn("expired", text)
+                self.assertNotIn("closed because", text)
+
+    def grant(self, seconds):
+        return SimpleNamespace(expires_at=monotonic() + seconds)
+
+    def test_every_other_ending_says_why(self):
+        serving = {"connects": True, "read_only": True}
+        workspace = "the workspace it was serving stopped"
+        server = "its local web server stopped"
+        for label, options, reason in (
+            ("workspace lost before connecting", {"owner_checks": 1}, workspace),
+            ("server lost before connecting", {"server_checks": 0}, server),
+            (
+                "workspace lost while serving",
+                {**serving, "grant": self.grant(3600)}
+                | {"lost_while_serving": "workspace"},
+                workspace,
+            ),
+            (
+                "server lost while serving",
+                {**serving, "grant": self.grant(3600)}
+                | {"lost_while_serving": "server"},
+                server,
+            ),
+            (
+                "time limit",
+                {**serving, "grant": self.grant(-1)},
+                "it reached its 12-hour limit",
+            ),
+            (
+                "review declined",
+                {**serving, "interactive": True},
+                "the read review was not approved",
+            ),
+        ):
+            with self.subTest(label):
+                text = self.run_studio(lifetime=30, **options)
+                self.assertIn(f"\noc-box: Studio closed because {reason}.\n", text)
+                self.assertEqual(text.count("closed because"), 1)
 
 
 if __name__ == "__main__":

@@ -1294,6 +1294,10 @@ with `--ssl`, `--ssh` or `--ssh-host`. If none finishes connecting, `oc-box web`
 says so on the same terminal and ends with exit status 0; run it again for a new
 link.
 
+It also says why if it closes for another reason you did not choose: the
+workspace it serves stops, its local web server stops, a `--read-only` or
+`--send-only` read review is not approved, or Studio has been open for 12 hours.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on `127.0.0.1` (`manager` and
