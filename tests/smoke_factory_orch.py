@@ -1597,6 +1597,18 @@ def drive_steer(box, config, project, reviewer):
         and (status, said) == (0, "required\n"),
         (status, said, after),
     )
+    status, shown = cli(box, "show", run_id)
+    keys = ("asked", "round_files", "round_files_total", "earlier")
+    check(
+        "and what the fix round was asked and that it ran",
+        "Say changed." in "".join(after["asked"])
+        and all(after.get(key) == before.get(key) for key in keys)
+        and after.get("round_before") == f"Before the restart: {run['round']['text']}"
+        and again["round"] is None
+        and "Say changed." in shown
+        and run["round"]["text"] in shown,
+        (status, shown, after),
+    )
     apply = ("apply", run_id, "--head", after["head"], "--ack-flags")
     status, output = cli(box, *apply)
     check(
