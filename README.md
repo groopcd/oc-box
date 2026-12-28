@@ -303,8 +303,9 @@ validation scopes. Older `1.x` releases do not necessarily include all of them.
 **Factory orchestrator (development `2.1` pre-releases, from `2.1.338.dev0`;
 not in stable `2.0`):** state a goal, and a planner and several sandboxed agents
 build it in private copies of your committed files. Nothing touches your project
-until you apply the combined changes. It needs a Git repository and Linux 7.1 or
-later on x86_64, and it spends model usage on every agent. Its commands are
+until you apply the combined changes. It needs a Git repository and Linux 6.12 or
+later on x86_64 or arm64 (before 7.1, agents and checks cannot use Unix
+sockets), and it spends model usage on every agent. Its commands are
 under `oc-box factory`;
 [read the requirements and limits](docs/cli.md#factory) before the first run.
 
