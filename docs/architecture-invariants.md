@@ -314,6 +314,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   container is captured with the history worker's payload limits
   (`run(..., output_limit=...)`) and refused past them with a fixed message.
   Never capture it through an unbounded file or `memfd`.
+- **An oversized session costs only itself:** a refused export is marked
+  `history_session_oversized` (direct capture) or answered with the non-fatal
+  `OVERSIZED` reply (history workers, which keep serving; the host reads past an
+  over-limit body without buffering it). The pass keeps that session's last
+  archive, writes no checkpoint or snapshot stamp for it, synchronizes the rest,
+  and still fails with no retry eligibility. Audited and guarded purge passes,
+  and any unverified cleanup, stop at once. Background sync defers it to quit
+  instead of exporting unchanged content again.
 - **No in-container background service (V2):** only `serve --service` resumes
   claimed sessions, and it cannot see that another server on the same database
   is still running them. The copied config sets `disabled: true` in

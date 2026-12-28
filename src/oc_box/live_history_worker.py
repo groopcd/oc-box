@@ -43,6 +43,7 @@ HISTORY_TRANSPORT = "Private OpenCode 2.x history source connection was interrup
 UNSETTLED = "OpenCode 2.x history is unsettled; retry sync after completion."
 CHANGED = "OpenCode 2.x history changed or omitted messages; retry sync."
 WORKER = "OpenCode 2.x history worker failed."
+OVERSIZED = "OpenCode 2.x session export exceeds oc-box's size limit."
 PENDING = frozenset((UNSETTLED, CHANGED))
 INTERRUPTED = "ocBoxInterrupted"
 
@@ -2684,7 +2685,8 @@ def main():
                     "export-wire": MAX_EXPORT_PAYLOAD,
                 }.get(action, MAX_PAYLOAD)
                 if len(body) > min(action_limit, MAX_PAYLOAD):
-                    raise FixedError(WORKER)
+                    del body
+                    raise FixedError(OVERSIZED if action.startswith("export") else WORKER)
                 write_reply(header, body, end=max(act_deadline, reply_deadline()))
                 del body
             except _HTTPStatus as err:
@@ -2696,7 +2698,7 @@ def main():
                 if err.pending_reason is not None:
                     reply["pending_reason"] = err.pending_reason
                 write_reply(reply, end=reply_deadline())
-                if reason not in PENDING:
+                if reason not in PENDING and reason != OVERSIZED:
                     sys.exit(2)
             except Exception:
                 write_reply({"id": seq, "error": WORKER}, end=reply_deadline())

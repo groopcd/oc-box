@@ -2912,16 +2912,31 @@ class _Exports:
                 reason = response["error"]
                 if not isinstance(reason, str) or reason not in bridge.FIXED_MESSAGES:
                     raise self.fail("history-response")
-                self.failed = reason not in bridge.PENDING_MESSAGES
+                self.failed = (
+                    reason not in bridge.PENDING_MESSAGES and reason != bridge.OVERSIZED
+                )
                 return subprocess.CompletedProcess([], 2, "", bridge.MARKER + reason)
+            limit = bridge.history_worker_payload_limit(action)
             if (
                 set(response) != {"id", "size"}
                 or type(response["size"]) is not int
                 or not 0
                 < response["size"]
-                <= bridge.history_worker_payload_limit(action)
+                <= (
+                    max(limit, bridge.HISTORY_WORKER_PAYLOAD)
+                    if action == "export"
+                    else limit
+                )
             ):
                 raise self.fail("history-response")
+            if response["size"] > limit:
+                # Read past the body in small pieces so the next reply lines up.
+                left = response["size"]
+                while left:
+                    left -= len(self.read(min(65536, left), deadline))
+                return subprocess.CompletedProcess(
+                    [], 2, "", bridge.MARKER + bridge.OVERSIZED
+                )
             value = self.read(response["size"], deadline).decode("utf-8")
             if time.monotonic() >= deadline:
                 raise self.fail("deadline")

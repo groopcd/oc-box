@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 from oc_box import (
+    activity_log,
     history_overlap_writer,
     history_sync_reporting,
     lifecycle_output,
@@ -2146,6 +2147,271 @@ class SessionSyncTests(unittest.TestCase):
             self.assertFalse(
                 box.history_recovery.exit_retry_eligible(box, data, raised.exception)
             )
+
+    def test_oversized_session_does_not_block_other_sessions_and_is_reported(self):
+        # The real capture limit, with a container that never stops answering
+        # for one session.
+        container = (
+            "import json, sys\n"
+            "exports = json.loads(sys.argv[1])\n"
+            "ident = (sys.argv[2:] or [None])[0]\n"
+            "if ident is None:\n"
+            "    ident = json.load(sys.stdin)['session']\n"
+            "if ident == 'ses_big':\n"
+            "    while True: sys.stdout.write('private-content ' * 4096)\n"
+            "print(json.dumps(exports[ident]))\n"
+        )
+        real_run = box.run
+        for version in ("2.2.6", "1.2.0"):
+            with self.subTest(version=version):
+                v2_source = version.startswith("2.")
+                data = {**self.data, "opencode_version": version}
+                infos = [self.session("ses_big", 3), self.session("ses_other", 2)]
+                infos.append(self.session("ses_last"))
+                if not v2_source:
+                    infos = [
+                        {
+                            "id": item["id"],
+                            "directory": str(self.project),
+                            "updated": item["time"]["updated"],
+                        }
+                        for item in infos
+                    ]
+                exports = {item["id"]: {"info": item, "messages": []} for item in infos}
+                big = box.archive_session(exports["ses_big"], data)["info"]["id"]
+                archive = self.path.parent / "history" / (big + ".json")
+                archive.parent.mkdir(exist_ok=True, mode=0o700)
+                archive.write_text("last good archive")
+                box.atomic_json(
+                    box.session_file(self.path),
+                    {
+                        "sessions": [item["id"] for item in infos],
+                        "last": "ses_big",
+                        "synced": {"ses_big": "previous"},
+                        "host_sessions": {"ses_big": big},
+                        "db_hashes": {"ses_big": {}},
+                        "db_snapshot_stamp": {},
+                    },
+                )
+                host, imports, deletes = {}, [], []
+
+                def command(_data, args):
+                    named = [value for value in args if value in exports]
+                    return [
+                        sys.executable,
+                        "-c",
+                        container,
+                        json.dumps(exports),
+                        *named,
+                    ]
+
+                def run(argv, **kwargs):
+                    if kwargs.get("output_limit") is not None:
+                        return real_run(argv, **kwargs)
+                    if "import" in argv:
+                        archived = box.read_json(
+                            Path(argv[-1 if not v2_source else -2])
+                        )
+                        imports.append(archived["info"]["id"])
+                        if v2_source:
+                            archived["info"]["location"] = {
+                                "directory": str(self.path.parent / "controller")
+                            }
+                        host[archived["info"]["id"]] = archived
+                    elif "delete" in argv:
+                        deletes.append(argv[argv.index("delete") + 1])
+                    elif "export" in argv:
+                        return self.result(host[argv[argv.index("export") + 1]])
+                    elif "api" in argv:
+                        return self.result({"data": [], "cursor": {}})
+                    return self.result(None)
+
+                errors = io.StringIO()
+                with (
+                    patch.object(box, "list_container_sessions", return_value=infos),
+                    patch.object(box, "exec_command", side_effect=command),
+                    patch.object(box, "run", side_effect=run),
+                    patch.object(
+                        box.opencode_v2_io,
+                        "history_worker_payload_limit",
+                        return_value=1024 * 1024,
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(errors),
+                ):
+                    with self.assertRaises(box.BoxError) as raised:
+                        box.sync_sessions(self.path, data)
+
+                state = box.session_state(self.path)
+                self.assertEqual(len(imports), 2)
+                self.assertNotIn(big, imports)
+                self.assertEqual(deletes, [])
+                self.assertEqual(state["synced"]["ses_big"], "previous")
+                self.assertEqual(
+                    set(state["synced"]), {"ses_big", "ses_other", "ses_last"}
+                )
+                self.assertEqual(archive.read_text(), "last good archive")
+                self.assertNotIn("ses_big", state.get("db_hashes", {}))
+                self.assertNotIn("db_snapshot_stamp", state)
+                message = str(raised.exception)
+                self.assertIn("1 session(s) not updated", message)
+                self.assertIn("size limit", message)
+                self.assertNotIsInstance(raised.exception, box.HistoryPending)
+                self.assertIn("ses_big", errors.getvalue())
+                self.assertIn("size limit", errors.getvalue())
+                self.assertNotIn("private-content", errors.getvalue() + message)
+                self.assertEqual(
+                    box._history_failure_reason(raised.exception), "session-size"
+                )
+                self.assertIn(
+                    box.history_recovery.journal_reason("session-size"),
+                    activity_log.REASONS,
+                )
+                # No automatic deletion of job rows while a session is uncopied.
+                self.assertNotIn("session-size", box._AUTO_CLEAR_SAFE_REASONS)
+                for release in ("2.3.2", "2.4.3", "2.5.0"):
+                    self.assertFalse(
+                        box.history_recovery.exit_retry_eligible(
+                            box,
+                            {**data, "opencode_version": release},
+                            raised.exception,
+                        ),
+                        release,
+                    )
+
+    def oversized_error(self, **flags):
+        error = box.BoxError("Session data is over the size limit.")
+        error.history_session_oversized = True
+        for name, value in flags.items():
+            setattr(error, name, value)
+        return error
+
+    def test_oversized_session_is_reported_beside_other_unsynced_sessions(self):
+        infos = [self.session("ses_big", 2), self.session("ses_stuck")]
+
+        def export(_data, ident):
+            if ident == "ses_big":
+                raise self.oversized_error()
+            raise box.HistoryPending(v2.UNSETTLED)
+
+        with (
+            patch.object(box, "list_container_sessions", return_value=infos),
+            patch.object(box, "export_container_session", side_effect=export),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(box.HistoryPending) as raised,
+        ):
+            box.sync_sessions(self.path, self.data)
+        message = str(raised.exception)
+        self.assertIn("1 session(s) not settled yet", message)
+        self.assertIn("1 session(s) not updated: larger than", message)
+        self.assertEqual(box._history_failure_reason(raised.exception), "pending")
+
+    def test_oversized_session_stops_a_pass_that_must_copy_everything(self):
+        infos = [self.session("ses_big", 2), self.session("ses_other")]
+        state = {"sessions": ["ses_big", "ses_other"], "last": "ses_big", "synced": {}}
+        guarded = Mock()
+        guarded.inventory.return_value = copy.deepcopy(state)
+        audited = SimpleNamespace(audited_host=object())
+        cases = {
+            "guarded-purge": (box._GUARDED_PURGE_HISTORY, guarded, {}),
+            "audited": (box.history_reader.CURRENT, audited, {}),
+            "source-cleanup": (None, None, {"history_source_cleanup_failed": True}),
+            "local-cleanup": (None, None, {"history_local_cleanup_failed": True}),
+        }
+        for name, (variable, value, flags) in cases.items():
+            with self.subTest(case=name):
+                box.atomic_json(box.session_file(self.path), state)
+                error = self.oversized_error(**flags)
+                token = variable.set(value) if variable is not None else None
+                try:
+                    with (
+                        patch.object(
+                            box, "list_container_sessions", return_value=infos
+                        ),
+                        patch.object(
+                            box, "export_container_session", side_effect=error
+                        ) as export,
+                        self.assertRaises(box.BoxError) as raised,
+                    ):
+                        box._sync_sessions(
+                            self.path,
+                            self.data,
+                            box.time.monotonic(),
+                            "standalone",
+                            dict.fromkeys(
+                                (
+                                    "sessions",
+                                    "exported",
+                                    "unchanged",
+                                    "updated",
+                                    "pending",
+                                    "interrupted",
+                                ),
+                                0,
+                            ),
+                        )
+                finally:
+                    if token is not None:
+                        variable.reset(token)
+                self.assertIs(raised.exception, error)
+                export.assert_called_once()
+
+    def test_capture_limit_keeps_unverified_local_cleanup(self):
+        def unverified(*_args, **_kwargs):
+            error = box.history_recovery.RecoveryError("output-limit")
+            error.history_local_cleanup_failed = True
+            raise error
+
+        with self.assertRaises(box.BoxError) as raised:
+            box._capture_limited(unverified, ["podman"], 16, one_session=True)
+        self.assertTrue(raised.exception.history_session_oversized)
+        self.assertTrue(raised.exception.history_local_cleanup_failed)
+
+    def test_purge_refuses_while_a_session_is_too_large_to_copy(self):
+        infos = [self.session("ses_big", 2), self.session("ses_other")]
+
+        def export(_data, ident):
+            if ident == "ses_big":
+                raise self.oversized_error()
+            return {"info": infos[1], "messages": []}
+
+        def run(argv, **_kwargs):
+            if "export" in argv:
+                archived = box.read_json(imported[0])
+                archived["info"]["location"] = {
+                    "directory": str(self.path.parent / "controller")
+                }
+                return self.result(archived)
+            if "import" in argv:
+                imported.append(Path(argv[-2]))
+            elif "api" in argv:
+                return self.result({"data": [], "cursor": {}})
+            return self.result(None)
+
+        imported = []
+        args = SimpleNamespace(yes=True, delete_sessions=False, all=False)
+        with (
+            patch.object(box.dependencies, "require"),
+            patch.object(box, "detect_opencode_release", return_value="2.2.6"),
+            patch.object(
+                box, "inspect_owned", return_value={"State": {"Running": True}}
+            ),
+            patch.object(box, "list_container_sessions", return_value=infos),
+            patch.object(box, "export_container_session", side_effect=export),
+            patch.object(box, "run", side_effect=run),
+            patch.object(box, "stop_container") as stop,
+            patch.object(box, "remove_resources") as remove,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(box.BoxError, "size limit"),
+        ):
+            box.purge(self.path, self.data, args)
+        remove.assert_not_called()
+        stop.assert_called_once()
+        self.assertEqual(len(imported), 1)
+        self.assertTrue(self.path.exists())
+        self.assertTrue((self.project / box.MARKER).exists())
 
     def test_pending_session_does_not_block_other_sessions_and_is_reported(self):
         infos = [

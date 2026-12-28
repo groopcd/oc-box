@@ -1425,6 +1425,27 @@ for line in sys.stdin.buffer:
                 self.assertNotIn("Check for an oc-box update", self.output.getvalue())
                 self.assertNotIn("upgrade OpenCode", self.output.getvalue())
 
+    def test_oversized_session_gets_one_snapshot_and_is_not_reported_as_saved(
+        self,
+    ):
+        def oversized(*_args, **_kwargs):
+            error = box.BoxError("private-sentinel")
+            error.history_session_oversized = True
+            raise error
+
+        report = recovery.Report(manual=False)
+        token = recovery.REPORT.set(report)
+        try:
+            result, _lease, sync = self.recover(sync=oversized)
+        finally:
+            recovery.REPORT.reset(token)
+        self.assertFalse(result)
+        sync.assert_called_once()
+        self.assertFalse(self.running)
+        self.assertEqual(report.reason, "session-size")
+        self.assertIn("size limit were not copied", self.output.getvalue())
+        self.assertNotIn("private-sentinel", self.output.getvalue())
+
     def test_reader_exit_failure_cannot_be_reported_as_saved(self):
         self.reader.__exit__.side_effect = box.BoxError("private-sentinel")
         result, _lease, sync = self.recover()

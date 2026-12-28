@@ -1107,10 +1107,14 @@ even when stopped; use ‘reset’ for that case.
 
 Session data read from a container is held in host memory and limited:
 at most 512 MiB per session export, less on hosts short of free memory,
-and 16 MiB per session listing.  When a container returns more, oc-box
-stops the command, copies nothing from that reply and stops the sync
-with a fixed message.  Sessions not yet reached are left for a later
-sync, and the conversations stay in the workspace.
+and 16 MiB per session listing.  oc-box copies nothing from a reply past
+these limits.  A session whose export is too large is skipped and named
+by ID: its last host copy is kept, every other session still
+synchronizes, and the command reports a failure.  It stays in the
+workspace, so a plain ‘purge’ refuses while it cannot be copied.
+Freeing host memory can raise a lowered limit for the next sync; an
+encrypted ‘oc-box backup’ keeps the conversation at any size.  A session
+listing past its limit stops the whole sync.
 
 Ordinary manual ‘sync’ retains runtime preparation and native service
 startup, including configured integrations and native scheduling
@@ -8048,20 +8052,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options255040
-Node: Lifecycle and persistence359336
-Node: Distribution images361990
-Node: Sessions and recovery367649
-Node: Devices and host permissions374619
-Node: Resource reports376976
-Node: Configuration and environment379338
-Node: Files400529
-Node: Exit status411527
-Node: Examples412935
-Node: Troubleshooting415103
-Node: Installation and manuals427858
-Node: Authors and license438649
-Node: See also439256
+Node: Options255311
+Node: Lifecycle and persistence359607
+Node: Distribution images362261
+Node: Sessions and recovery367920
+Node: Devices and host permissions374890
+Node: Resource reports377247
+Node: Configuration and environment379609
+Node: Files400800
+Node: Exit status411798
+Node: Examples413206
+Node: Troubleshooting415374
+Node: Installation and manuals428129
+Node: Authors and license438920
+Node: See also439527
 
 End Tag Table
 

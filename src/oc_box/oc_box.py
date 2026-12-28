@@ -1527,7 +1527,9 @@ _OVERSIZED_OUTPUT = (
 _LIMITED_ERROR_BYTES = 4 * 1024 * 1024
 
 
-def _capture_limited(invoke, command, limit, *, input="", **options):
+def _capture_limited(
+    invoke, command, limit, *, input="", one_session=False, **options
+):
     """Capture a container's output, stopping the command once it passes limit."""
     if invoke is subprocess.run:
         invoke = functools.partial(
@@ -1542,7 +1544,13 @@ def _capture_limited(invoke, command, limit, *, input="", **options):
         )
     except history_recovery.RecoveryError as exc:
         if exc.reason == "output-limit":
-            raise BoxError(_OVERSIZED_OUTPUT) from None
+            error = BoxError(_OVERSIZED_OUTPUT)
+            # Only one session's export can be skipped; a listing cannot.
+            if one_session:
+                error.history_session_oversized = True
+            if history_recovery.local_cleanup_unverified(exc):
+                error.history_local_cleanup_failed = True
+            raise error from None
         if exc.reason == "deadline" and "action_deadline" not in options:
             raise subprocess.TimeoutExpired(command, options["timeout"]) from None
         raise
@@ -1561,6 +1569,7 @@ def run(
     detail_step=None,
     action_deadline=None,
     output_limit=None,
+    one_session=False,
     **kwargs,
 ):
     remaining = history_recovery.remaining()
@@ -1670,7 +1679,9 @@ def run(
             else:
                 kwargs["input"] = bytes(stdin_prefix) + (existing_input or b"")
         if capture and output_limit is not None:
-            result = _capture_limited(invoke, command, output_limit, **kwargs)
+            result = _capture_limited(
+                invoke, command, output_limit, one_session=one_session, **kwargs
+            )
         elif capture:
             # `podman exec -i` reads its stdin, so a captured call given no
             # input would take what the user is typing into the window.
@@ -5275,6 +5286,8 @@ def run_v2_history(data, action, **settings):
             error.history_pending_reason = opencode_v2_io.pending_reason(result.stderr)
             raise error
         error = BoxError(message or fallback)
+        if message == opencode_v2_io.OVERSIZED:
+            error.history_session_oversized = True
         if message == opencode_v2_io.HISTORY_TRANSPORT:
             profile = history_reader.snapshot_profile(data.get("opencode_version"))
             error.history_source_read_failed = (
@@ -5491,6 +5504,7 @@ def run_v2_history(data, action, **settings):
             private=True,
             timeout=180,
             output_limit=opencode_v2_io.history_worker_payload_limit(action),
+            one_session=action == "export",
         )
     except BoxError as error:
         if source_is_live and isinstance(error.__cause__, subprocess.TimeoutExpired):
@@ -5990,6 +6004,7 @@ with tempfile.TemporaryFile() as output:
         capture=True,
         timeout=60,
         output_limit=opencode_v2_io.history_worker_payload_limit("export"),
+        one_session=True,
     )
     exported = json.loads(result.stdout)
     validate_session_export(exported, ident)

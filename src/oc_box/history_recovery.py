@@ -719,6 +719,8 @@ def journal_reason(reason):
     """Keep detailed console reasons compatible with older journal writers."""
     if reason == "snapshot-timeout":
         return "timeout"
+    if reason == "session-size":
+        return "sync-failed"
     if reason in (
         "destination-unverified",
         "engine-unverified",
@@ -1243,6 +1245,8 @@ def _recover(
             category = "control-state"
         elif isinstance(exc, box.HistoryPending):
             category = "snapshot-incomplete"
+        elif getattr(exc, "history_session_oversized", False):
+            category = "session-size"
         elif _stopped_by_budget(exc) and reader_reason in (
             None,
             "active-query",
@@ -1297,6 +1301,7 @@ def _recover(
             "reader-cleanup-failed": "cleanup-unverified",
             "reader-history-cleanup": "cleanup-unverified",
             "snapshot-incomplete": "pending",
+            "session-size": "session-size",
             "stop-requested": "stop-requested",
             "deadline": "snapshot-timeout" if snapshot_started else "timeout",
             "reader-deadline": "snapshot-timeout" if snapshot_started else "timeout",
@@ -1341,6 +1346,11 @@ def _recover(
         failure_message = (
             "Persisted-history snapshot refused: a host archive write is unresolved. "
             "Independently verify the destination before any retry."
+        )
+    elif category == "session-size":
+        failure_message = (
+            "Sessions larger than oc-box's size limit were not copied; the other "
+            "sessions were synchronized. Container data retained."
         )
     if lifecycle_output.concise():
         if not saved:
