@@ -18,6 +18,11 @@ from oc_box.version_info import VERSION_SERIES, get_version_info
 APP = Path(__file__).resolve().parents[1]
 
 
+# A guard against a hung installer, not a speed limit: a run takes about 15 s on an
+# idle machine and many times that on a loaded one.
+INSTALL_HANG = 300
+
+
 class UpdateTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="oc-box-update-test-")
@@ -799,7 +804,7 @@ class UpdateTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=True,
-                timeout=30,
+                timeout=INSTALL_HANG,
             )
             minimal = (target / "current").resolve()
             self.assertFalse((minimal / "vault-support.json").exists())
@@ -961,7 +966,7 @@ class UpdateTests(unittest.TestCase):
             "CUSTOM_SECRET": "synthetic-custom",
         }
         result = subprocess.run(
-            command, env=env, capture_output=True, text=True, timeout=30
+            command, env=env, capture_output=True, text=True, timeout=INSTALL_HANG
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         called = json.loads(record.read_text())
