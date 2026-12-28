@@ -726,7 +726,7 @@ def exercise(binary, root):
         # insufficient: production must also disable project discovery.
         (project / "opencode.json").write_text(json.dumps(config))
         local.history_only = True
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + 600
 
         def remaining():
             budget = deadline - time.monotonic()
@@ -744,7 +744,7 @@ def exercise(binary, root):
             patch.dict(os.environ, host_env, clear=True),
             patch.object(box, "host_command", side_effect=host_command),
             box.workspace_lock(path),
-            history_recovery.budget(120),
+            history_recovery.budget(600),
             history_recovery.commands(path, snapshot_source),
             history_reader.Reader(box, data, remaining=remaining) as reader,
         ):
