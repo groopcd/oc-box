@@ -1374,10 +1374,13 @@ Optional restriction flags ‘--read-only’ and ‘--send-only’ (mutually
 exclusive) limit Studio to read-only browsing or text-Send-only access
 without composer setters, terminals, or manager writes.  These modes
 offer **Chat** and **Original OpenCode** views for the selected session.
-‘--no-open’ prints the one-use Studio link without launching a host
-browser, and ‘--port N’ selects the manager loopback port (‘0’ by
-default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to
-disconnect Studio cleanly.
+Known problem: with ‘--send-only’ the page cannot show the conversation
+and says that the original transcript could not be verified.  Messages
+you send still reach the session; use ‘--read-only’ or the default mode
+to read it.  ‘--no-open’ prints the one-use Studio link without
+launching a host browser, and ‘--port N’ selects the manager loopback
+port (‘0’ by default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive
+terminal) to disconnect Studio cleanly.
 
 **Accessing Studio over SSH**
 
@@ -7088,20 +7091,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options209336
-Node: Lifecycle and persistence308905
-Node: Distribution images311324
-Node: Sessions and recovery316980
-Node: Devices and host permissions323784
-Node: Resource reports326141
-Node: Configuration and environment328481
-Node: Files347588
-Node: Exit status358498
-Node: Examples359906
-Node: Troubleshooting362074
-Node: Installation and manuals374825
-Node: Authors and license385409
-Node: See also386016
+Node: Options209572
+Node: Lifecycle and persistence309141
+Node: Distribution images311560
+Node: Sessions and recovery317216
+Node: Devices and host permissions324020
+Node: Resource reports326377
+Node: Configuration and environment328717
+Node: Files347824
+Node: Exit status358734
+Node: Examples360142
+Node: Troubleshooting362310
+Node: Installation and manuals375061
+Node: Authors and license385645
+Node: See also386252
 
 End Tag Table
 
