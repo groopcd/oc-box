@@ -2042,7 +2042,10 @@ def _restore_workspace(
                     raise BackupError(
                         "Project backup marker does not match the encrypted manifest."
                     )
-                marker.write_text(ident + "\n")
+                with marker.open("w") as stream:
+                    stream.write(ident + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 project_extracted = True
                 _check_reviewed_parent(destination.parent, expected_parent)
                 _check_stage_entry(staged_target, stage_identity)
