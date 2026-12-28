@@ -2703,7 +2703,8 @@ shows the command, `oc-box factory recover RUN_ID`, to run in the project folder
 **This is on by default, even if you never use Factory.** While a window that
 offers `/factory` is open, any program in the workspace, outside the agents'
 sandboxes, can use what these screens use. It can start Factory and paid runs on
-your host, read runs, **approve plans and answer permission questions and
+your host, also with a second reviewer model or web access for reviewer 2, read
+runs, **approve plans and answer permission questions and
 package and service requests, those for system packages included**, message,
 stop, retry, start fix rounds, moves and verifications, discard and remove
 finished runs.
@@ -2860,6 +2861,12 @@ pass is only as good as those tests. A plan may have no check at all; the run
 list, the results and the apply confirmation then say `Not tested: no check ran on
 these changes.` and only the reviewers have read them.
 
+Check verdicts have a known, accepted limit. Factory inside the workspace
+container runs the checks and reports how each did; your computer does not run
+them. A hostile program in that container, such as one the workspace's own
+OpenCode session runs, which is not sandboxed, could report a pass for a check
+that failed or never ran, required checks included, and apply would accept it.
+
 A failed check fails the run, which names it, and those changes can never be
 applied; a fix round can make new ones (see `factory — fix rounds`). The run
 keeps its work until you discard it: `diff` and `show` still
@@ -2977,6 +2984,10 @@ globs it has now, must be among those the run passed on the result being applied
 or apply refuses with a message naming the change. Removing a check does not
 block. A list that cannot be read refuses to start and to apply.
 
+That a run passed them is what Factory inside the workspace container reported.
+Requiring a check keeps agents from changing it, not a hostile workspace from
+reporting a pass; see the limit under `factory — checks, reviews and apply`.
+
 `--add` refuses while a coordinator of an earlier release runs, which would not
 enforce it; run `oc-box factory shutdown` or `oc-box stop` first. An earlier
 oc-box release ignores the required checks, so they do not protect a workspace
@@ -2999,9 +3010,12 @@ offered, when a run becomes ready, failed or stopped, and on apply and discard.
 A report holds the run's ID, times, base and head, models and options, goal,
 plan, check results with the last 16 KiB of each output, reviews, changed and
 flagged paths, conflicts, outcome, the confirmations given at apply and your plan
-and fix comments. It never holds the diff, transcripts, final replies, agent
-notes, permission questions or commands, package or service requests, grants or
-keys. Goals and check output can contain secrets committed to the project.
+and fix comments. Factory does not copy the diff, transcripts, final replies,
+agent notes, permission questions or commands, package or service requests,
+grants or its model and tool keys into a report. It saves free text as written,
+without looking for secrets in it: your goal and comments, the planner's text,
+check commands and output, and review notes and findings. A key or other secret
+that any of those quotes is in the report.
 
 Turning reports off keeps what exists. The newest 50 are kept. `delete-run`,
 `clear-finished` and making room for new runs keep them; `purge` and uninstall

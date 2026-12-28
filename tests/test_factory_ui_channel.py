@@ -222,10 +222,40 @@ class ActionTests(_GatewayCase):
         offered = gateway_module.START_FIELDS
         # Set by the host, or an opt-in of the host's own CLI.
         kept = {"base", "source", "system_installs"}
-        known = set(protocol._REQUESTS["orch_start"]) | {"system_installs"}
+        optional = {
+            key for action, key, _ in protocol.OPTIONAL if action == "orch_start"
+        }
+        known = set(protocol._REQUESTS["orch_start"]) | optional
         # Fails when a start gains a field: decide whether the container may set it.
         self.assertEqual(known, offered | kept)
         self.assertFalse(offered & kept)
+
+    def test_the_workspace_may_set_the_new_reviewer_and_planner_options_only(self):
+        new = {"reviewer2_model": "x/o", "reviewer_web": True, "ask_first": True}
+        self.assertEqual(
+            {key for action, key, _ in protocol.OPTIONAL if action == "orch_start"}
+            & gateway_module.START_FIELDS,
+            set(new),
+        )
+        for options in (new, *({key: value} for key, value in new.items())):
+            with self.subTest(options=sorted(options)):
+                self.assertTrue(self.ask(written("orch_start", **options))["ok"])
+                self.assertEqual(
+                    self.calls[-1][1],
+                    {**START, **options, "base": "HEAD", "source": "terminal"},
+                )
+        sent = len(self.calls)
+        for options in (
+            {**new, "system_installs": True},
+            {**new, "source": "cli"},
+            {"reviewer_web": False},
+            {"required": []},
+        ):
+            with self.subTest(refused=sorted(options)):
+                self.assertEqual(
+                    self.ask(written("orch_start", **options))["error"], "invalid"
+                )
+        self.assertEqual(len(self.calls), sent)
 
     def test_offered_actions_reach_the_coordinator_as_checked(self):
         for action in gateway_module.READS:

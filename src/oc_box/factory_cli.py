@@ -186,8 +186,10 @@ def _orchestrator_commands(command, run_command):
     checks = command(
         "checks",
         "List or change the checks you require of every run: your own commands, "
-        "which run first in each check copy, and without whose pass nothing can be "
-        "applied. 'checks --add NAME [--protect GLOB]... -- CMD [ARG]...' adds or "
+        "which run first in each check copy, and without whose reported pass "
+        "nothing can be applied. The workspace container runs them and reports the "
+        "verdicts, so a hostile workspace could report a pass. "
+        "'checks --add NAME [--protect GLOB]... -- CMD [ARG]...' adds or "
         "replaces one. This fixes which command runs, not what project code does "
         "when it runs: a Makefile, conftest.py or module the agents wrote can make "
         "it pass, which --protect and the reviewers help to catch. An older oc-box "
@@ -211,8 +213,8 @@ def _orchestrator_commands(command, run_command):
         "reports",
         "Turn saved run reports of this workspace on or off, or list, show or "
         "remove them. Off by default. A report keeps a run's goal, plan, your "
-        "comments, check output and review results on this computer; goals and "
-        "check output can hold secrets committed to the project.",
+        "comments, check output and review results on this computer, as written: "
+        "nothing looks for secrets in them.",
     )
     which = reports.add_mutually_exclusive_group()
     which.add_argument("--on", action="store_true", help="save reports from now on")
@@ -811,8 +813,8 @@ def _reports(box, protocol, daemon, path, data, args):
     if args.on:
         print(
             "Each run's goal, plan, your comments, check output and review results "
-            "are then kept on this computer. Goals and output can hold secrets "
-            "committed to the project."
+            "are then kept on this computer as written. Any secret they quote is "
+            "in the report."
         )
         if daemon.lacks(data["id"], "reports", state_root=box.state_root()):
             print(

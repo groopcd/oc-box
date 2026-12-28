@@ -180,6 +180,11 @@ AGENT_ID` (at most three attempts per task), `stop-agent RUN_ID AGENT_ID` to dro
 the task, or `stop-run`, which loses the finished tasks' work:
 references/commands/factory-following-and-steering-a-run.md.
 
+**Require checks of every Factory run.** `oc-box factory checks --add NAME --
+CMD [ARG]...`, on the host: without a reported pass nothing is applied. Say that
+the workspace container reports the verdicts, so a hostile workspace could report
+a pass: references/commands/factory-required-checks.md.
+
 **Move to another computer.** Exit OpenCode, then:
 
 1. `oc-box backup --host --project PATH --output FILE.ocbox`

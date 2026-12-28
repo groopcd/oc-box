@@ -64,8 +64,10 @@ except language toolchains, stay outside. An optional second reviewer can be let
 fetch web pages, and can then send out what it reads. Saved run reports, off
 unless you turn them on from the host, keep goals, plans, your comments, check
 output and review results unencrypted in oc-box's private state on your
-computer; goals and check output can contain secrets committed to the project.
-Known gaps are listed in the
+computer. That text is saved as written, so a report holds any secret it quotes.
+Check verdicts, those of your required checks too, are reported by Factory inside
+the workspace container: a hostile program there could report a pass, a known,
+accepted limit. Known gaps are listed in the
 [CLI reference](docs/cli.md#factory--sandbox-limits-and-what-is-not-protected).
 
 A Factory alert is one of four fixed sentences, with nothing from a run. In

@@ -1,11 +1,12 @@
 """Saved run reports, off unless the host user turns them on for a workspace.
 
 A report holds a run's goal and options, its plan, the user's comments, check
-output, review results and the changed paths: never a diff, a transcript, an
-agent's note, a permission question, a package or service request, a grant or a
-key. The coordinator writes them and only the host command reads them: nothing
-reads one back into a run or a decision, and none is logged or sent over the
-channel.
+output, review results and the changed paths. No diff, transcript, agent's note,
+permission question, package or service request or grant is copied into one.
+Its free text is saved as written and not scrubbed, so it can quote a key or
+another secret. The coordinator writes reports and only the host command reads
+them: nothing reads one back into a run or a decision, and none is logged or sent
+over the channel.
 """
 
 import contextlib

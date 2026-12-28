@@ -351,7 +351,7 @@ const { words } = data;
   const studio = await mount(data.views.ready);
   const results = studio.find("[data-orch-results]");
   assert.ok(results.textContent.includes(words.replies));
-  assert.equal(studio.find("[data-orch-asked-title]").textContent, words.instructions);
+  assert.equal(studio.find("[data-orch-asked-title]").textContent, words.asked_title);
   assert.ok(studio.find("[data-orch-replies]").textContent.includes("<b>Done.</b>\nSee the tests."));
   assert.ok(studio.find("[data-orch-checks] strong").textContent.endsWith("(yours)"));
   assert.ok(studio.find("[data-orch-flags]").textContent.includes("Protected by your required check"));

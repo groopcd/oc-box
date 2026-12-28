@@ -276,6 +276,9 @@ The maintainer accepted these after the security review.
   reading the code, not demonstrated. Listed keys are readable by agents anyway.
 - The check for links to keys knows the usual key and sign-in files and
   OpenCode's data folder, not every place a secret may be kept.
+- Check verdicts, those of the user's required checks too, are what the engine in
+  the workspace container reports, so a hostile workspace could report a pass.
+  Wanted later, not built: the host runs the required checks itself.
 
 ## Build plan
 

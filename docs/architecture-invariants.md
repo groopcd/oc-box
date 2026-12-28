@@ -395,7 +395,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   anything but `1`: an unrecognised value must turn it off. See
   [the design](plans/factory-native-ui.md).
   - Any process in the container can use it. By decision, that includes starting
-    runs, retrying a failed agent, starting a fix round, approving plans, asking
+    runs, also with a second reviewer model or web access for reviewer 2
+    (`START_FIELDS`; never `system_installs`), retrying a failed agent, starting a fix round, approving plans, asking
     for changes to them and answering permission, package and service requests
     and the planner's questions. Apply
     is the exception: only the host's own screen may send `orch_apply`. Never
@@ -790,6 +791,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     command runs, not what project code does when it runs.
     A coordinator that does not report `required-checks` would ignore the file:
     `checks --add` refuses while one runs.
+  - Known, accepted limit: check verdicts, of required checks too, are what the
+    workspace's engine reports, so a hostile workspace could report a pass, and
+    the apply gate compares definitions with reported passes. Never describe it
+    as protection against the workspace. Having the host run required checks
+    itself is wanted later and is not built.
   - The planner's checks are tried on the unchanged code, in the same kind of
     copy as the base side of verification, before the plan is offered or any
     agent starts. The planner hears each failure, its output clipped and given
@@ -932,7 +938,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   report holds goal, plan, the user's comments, check output and review results
   in `factory/reports/`, and nothing else above. Never write these anywhere
   else, never read a report back to decide anything, never send or log one; a
-  failed write never marks run storage broken. An agent's own database holds its prompts only in
+  failed write never marks run storage broken. Free text in a report is saved as
+  written and not scrubbed: never claim a report holds no secret or key.
+  An agent's own database holds its prompts only in
   its sandbox folder, which goes when the agent finishes. The combined bundle and
   diff stay in the workspace home until apply or discard; after a restart `ready`
   and kept results are derived from them again, and what was only in memory is

@@ -63,6 +63,8 @@ WRITES = (
 START_FIELDS = frozenset(
     {"request_key", "goal", "approval", "permissions", "max_agents"}
     | {role + "_model" for role in protocol.ROLES}
+    # What the screens' start form offers besides.
+    | {"reviewer2_model", "reviewer_web", "ask_first"}
 )
 START = "start"  # start the coordinator
 APPLY = "apply"  # ask the host to confirm and apply one result

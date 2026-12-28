@@ -869,30 +869,34 @@ _REQUESTS = {
 }
 
 
+# (action, key, check) of the keys a request may leave out, so that older clients
+# need not send them.
+OPTIONAL = (
+    ("orch_start", "system_installs", _bool),
+    # Sent only for another model than the first reviewer's.
+    ("orch_start", "reviewer2_model", _match(MODEL)),
+    ("orch_start", "reviewer_web", _yes),
+    ("orch_start", "ask_first", _yes),
+    ("orch_fix", "comments", _COMMENTS),
+    ("orch_fix", "findings", _PICKS),
+    ("orch_apply", "ack_replaced", _bool),
+    # The rounds the result was read with, once the run has had any.
+    ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
+    # Ask for newer keys of a run view, which an older client would refuse.
+    ("orch_run", "extras", _yes),
+    ("orch_run", "rounds", _yes),
+    ("orch_run", "replies", _yes),
+)
+
+
 def valid_request(action, payload):
     if not isinstance(action, str) or action not in _REQUESTS:
         return False
     fields = _REQUESTS[action]
     if action == "orch_models" and type(payload) is dict and "model" in payload:
         fields = {"model": _match(MODEL)}  # one model's entries, variants included
-    # Optional, so that older clients need not send them.
     if type(payload) is dict:
-        for name, key, check in (
-            ("orch_start", "system_installs", _bool),
-            # Sent only for another model than the first reviewer's.
-            ("orch_start", "reviewer2_model", _match(MODEL)),
-            ("orch_start", "reviewer_web", _yes),
-            ("orch_start", "ask_first", _yes),
-            ("orch_fix", "comments", _COMMENTS),
-            ("orch_fix", "findings", _PICKS),
-            ("orch_apply", "ack_replaced", _bool),
-            # The rounds the result was read with, once the run has had any.
-            ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
-            # Ask for newer keys of a run view, which an older client would refuse.
-            ("orch_run", "extras", _yes),
-            ("orch_run", "rounds", _yes),
-            ("orch_run", "replies", _yes),
-        ):
+        for name, key, check in OPTIONAL:
             if action == name and key in payload:
                 fields = {**fields, key: check}
     return _object(fields)(payload)

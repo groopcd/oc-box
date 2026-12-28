@@ -320,8 +320,10 @@ starting runs and rounds, and applying, stay on your computer.
 history, your OpenCode instructions, skills and plugins, and, for builders, the
 command lines and environment variables of the local MCP servers you list. The
 planner, builders, the conflict resolver and the fixer of a fix round can reach
-public websites, so anything they can read can be sent there as well as to your
-model provider, and web searches go to Exa unless you name another provider. See
+public websites, and the second reviewer too if you let it, so anything they can
+read can be sent there as well as to your model provider, and web searches go to
+Exa unless you name another provider. Check results are what Factory inside the
+workspace container reports, so a hostile workspace could report a pass. See
 [the limits and risks](docs/cli.md#factory--sandbox-limits-and-what-is-not-protected).
 
 <a id="integrations-and-permissions"></a>
