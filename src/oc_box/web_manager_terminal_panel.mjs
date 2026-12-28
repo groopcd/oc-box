@@ -186,7 +186,13 @@ export function createManagerTerminalPanel(mount, {
     return false;
   }
 
+  // The browser keeps Ctrl+W, which shells use to delete a word, so the tab asks
+  // before it closes or reloads under an open terminal.
+  const askFirst = event => event.preventDefault();
+
   function sync() {
+    const open = attempt?.phase === "local-client" && !attempt.fenced;
+    document.defaultView?.[open ? "addEventListener" : "removeEventListener"]?.("beforeunload", askFirst);
     if (active === null) return;
     const view = attempt?.view;
     const projected = view?.docked && view.displayed;

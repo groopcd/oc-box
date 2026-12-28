@@ -421,6 +421,30 @@ function fixture(inputOptions = {}) {
   };
 }
 
+test("closing the tab asks first only while a terminal is open", async () => {
+  const asks = f => !f.document.defaultView.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+  const idle = fixture();
+  idle.start();
+  idle.report(status("new"));
+  assert.equal(asks(idle), false);
+  for (const [how, end] of Object.entries({
+    "idle close": f => f.respond(retirement("idle")),
+    "lost display": f => f.output(1, 0, frame()),
+    "view closed": f => f.view.show(null),
+    "panel destroyed": f => f.view.destroy(),
+  })) {
+    const f = fixture();
+    f.open();
+    assert.equal(asks(f), true, how);
+    await end(f);
+    assert.equal(asks(f), false, how);
+  }
+  const f = fixture();
+  f.open();
+  f.click(detach);
+  assert.equal(asks(f), false, "detach");
+});
+
 test("mounting and showing controls are idle and do not touch the native frame or draft", () => {
   const f = fixture();
   assert.deepEqual(f.mount.children, []);
