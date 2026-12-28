@@ -6106,9 +6106,10 @@ container is set up.  ‘pass_env’ is ignored with a global vault,
 ‘selected’ or ‘none’ credentials, and vault entries and ‘--env’ cannot
 name proxy variables.  In those cases ‘--podman-arg=--http-proxy’
 restores Podman's own forwarding: every host proxy variable, including
-any password in it, is stored in the container configuration.  A
-container created by an earlier release keeps the proxy variables it
-received until it is recreated.
+any password in it, is stored in the container configuration.  Podman
+copies the values unchanged, so a proxy on ‘127.0.0.1’ or ‘localhost’
+cannot be reached this way.  A container created by an earlier release
+keeps the proxy variables it received until it is recreated.
 
 Separate password creation minimums can be saved in the same JSON
 object:
@@ -7068,13 +7069,13 @@ Node: Sessions and recovery315490
 Node: Devices and host permissions322176
 Node: Resource reports324533
 Node: Configuration and environment326873
-Node: Files345866
-Node: Exit status356776
-Node: Examples358184
-Node: Troubleshooting360352
-Node: Installation and manuals373103
-Node: Authors and license383687
-Node: See also384294
+Node: Files345980
+Node: Exit status356890
+Node: Examples358298
+Node: Troubleshooting360466
+Node: Installation and manuals373217
+Node: Authors and license383801
+Node: See also384408
 
 End Tag Table
 
