@@ -2462,7 +2462,8 @@ def _screenshot_check(engine, agent, args):
         engine.shots[head, tuple(argv)] = shots
         lines.append(
             f"Screenshots: {', '.join(size for size, _ in shots)}. Agent code made "
-            "them: they can show anything, including fake oc-box messages."
+            "them: they can show anything, including fake oc-box messages. Save them "
+            "with 'oc-box factory screenshots'."
         )
     return {
         "state": "passed" if passed and status == 0 else "failed",
