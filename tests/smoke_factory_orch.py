@@ -190,6 +190,9 @@ def _script(prompt, answered=False):
     """What an agent does, told apart by the goal and task in its prompt.
     ``answered`` once a request of its has been."""
     again = "This is attempt 2 of 3." in prompt
+    if "SCENARIO-STEER" in prompt:
+        said = "changed" if "You are the fixer" in prompt else "steered"
+        return [_shell(f"printf '{said}\\n' > steer.txt")]
     if "You are the fixer" in prompt:
         if "SCENARIO-MOVE" in prompt:
             return [_shell("printf 'bye\\n' > bye.txt")]
@@ -358,8 +361,18 @@ class Model(BaseHTTPRequestHandler):
             if "You now supervise" in latest:
                 verdict = {"decision": "approve", "message": ""}
                 delta = {"content": f"```json\n{json.dumps(verdict)}\n```"}
+            elif (
+                "You are the planner" in prompt
+                and "SCENARIO-STEER" in prompt
+                and "answers to your questions" not in latest
+                and "asks you to change the plan" not in latest
+            ):
+                asked = {"version": 1, "questions": [STEER_QUESTION]}
+                delta = {"content": f"```json\n{json.dumps(asked)}\n```"}
             elif "You are the planner" in prompt:
                 plan = _plan(prompt)
+                if "asks you to change the plan" in latest:
+                    plan = {**plan, "tasks": plan["tasks"][:1]}
                 if "revise the checks" in latest:  # no tests yet: keep that check
                     plan = {
                         "checks": [
@@ -1454,6 +1467,106 @@ def drive_fix(box, project):
     git(project, "commit", "-qm", "no rules after the fix")
 
 
+STEER_QUESTION = "Which word should the note hold?"
+REQUIRED = ("python3", "-c", "print('required')")
+
+
+def drive_steer(box, project, reviewer):
+    """A required check, a question before the plan, a revised plan, a second
+    reviewer with web access, a saved report and a comment on the result."""
+    check_add = ("checks", "--add", "mine", "--protect", "steer.*", "--", *REQUIRED)
+    status, output = cli(box, *check_add)
+    check("the user requires a check", status == 0, (status, output))
+    status, output = cli(box, "reports", "--on")
+    check("the user turns reports on", status == 0, (status, output))
+    seen = len(Model.seen)
+    run_id = start_run(
+        box,
+        "SCENARIO-STEER: write a note.",
+        "--ask-first",
+        "--reviewer-web",
+        "--reviewer2",
+        reviewer,
+    )
+    run = wait_for(box, run_id, lambda run: run["requests"] or settled(run))
+    asked = [(r["kind"], r["message"]) for r in run["requests"]]
+    check("the planner asks first", asked == [("question", STEER_QUESTION)], run)
+    status, output = cli(
+        box, "answer", run_id, run["requests"][0]["id"], "once", "--reply",
+        stdin=b"The word steered.",
+    )  # fmt: skip
+    check("the user answers", status == 0, (status, output))
+    run = wait_for(box, run_id, lambda run: run["state"] == "awaiting_plan")
+    checks = [(c["name"], c.get("required")) for c in run["plan"]["checks"]]
+    check("the plan holds the required check", checks == [("mine", True)], run)
+    status, output = cli(box, "revise-plan", run_id, stdin=b"One task only.")
+    check("the user asks for changes", status == 0, (status, output))
+    run = wait_for(
+        box,
+        run_id,
+        lambda run: run["state"] == "awaiting_plan" and run["plan"]["revision"] == 2,
+    )
+    check("the plan is revised", len(run["plan"]["tasks"]) == 1, run)
+    cli(box, "approve-plan", run_id)
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    result = run["result"] or {}
+    check(
+        "the result passes the required check and flags the protected path",
+        run["state"] == "ready"
+        and [c["state"] for c in result["checks"]] == ["passed"]
+        and {"path": "steer.txt", "category": "required-check"} in result["flags"]
+        and result["replies"],
+        run,
+    )
+    reviews = [r for r in Model.seen[seen:] if "Review the combined" in r["prompt"]]
+    web = [r for r in reviews if "You may check claims" in r["prompt"]]
+    plain = [r for r in reviews if r not in web]
+    check(
+        "only the second reviewer may fetch web pages",
+        web
+        and plain
+        and all("webfetch" in r["tools"] for r in web)
+        and not any({"webfetch", "websearch"} & set(r["tools"]) for r in plain)
+        and not any({"websearch", "shell", "bash"} & set(r["tools"]) for r in web),
+        [r["tools"] for r in reviews],
+    )
+    head = result["head"]
+    status, output = cli(
+        box, "fix", run_id, "--comments", "--head", head, "--confirm",
+        stdin=b"steer.txt:1: Say changed.",
+    )  # fmt: skip
+    check("the user comments on a line", status == 0, (status, output))
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    status, diff = cli(box, "diff", run_id)
+    check(
+        "the fix changes the line and is verified again",
+        run["state"] == "ready" and "+changed" in diff,
+        run,
+    )
+    apply = ("apply", run_id, "--head", run["result"]["head"], "--ack-flags")
+    status, output = cli(box, *apply, "--round", "1")
+    check(
+        "the fixed result is applied",
+        status == 0 and (project / "steer.txt").read_text() == "changed\n",
+        (status, output),
+    )
+    status, output = cli(box, "reports", "--show", run_id)
+    check(
+        "the report holds the goal, the comments and the outcome",
+        status == 0
+        and "SCENARIO-STEER" in output
+        and "One task only." in output
+        and "State: applied" in output,
+        (status, output),
+    )
+    cli(box, "reports", "--off")
+    cli(box, "checks", "--remove", "mine")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "steered")
+
+
 def drive_move(box, project):
     """A result without checks whose reviews cannot be read is verified again,
     changed by a message, moved onto a conflicting commit and applied."""
@@ -2058,6 +2171,7 @@ def main(argv=None):
         drive_planted(box, project, retried=True)
         drive_fix(box, project)
         drive_move(box, project)
+        drive_steer(box, project, reviewer)
         drive_subagent(box, config, project)
         drive_package(box, config, project, open_network=False)
         drive_stop(box, config, project)
