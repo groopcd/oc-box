@@ -124,6 +124,13 @@ artifacts. Read
     site files are included, and inspect release artifacts and notes for leaked
     secrets, private paths, or unintended files. Never waive or bypass a
     failed, skipped, or incomplete security audit.
+  - **Skill and documentation review (release blocker):** read the changes since
+    the last release against `src/oc_box/agent_skill.md` (the `oc-box-guide`
+    skill), `.opencode/skills/`, `docs/` and `README.md`, and fix what is stale
+    or missing. Then run `python3 tools/check_release_review.py --record`, commit
+    the record and check it with `python3 tools/check_release_review.py` before
+    tagging. Any later change to code or documents needs a new review; never
+    record one that was not done.
   - If CLI behavior changed, update `docs/cli.md` and regenerate committed
     manuals with `python3 tools/build_docs.py` (requires GNU `makeinfo`).
   - Run required source, package, native, and distro checks on the exact clean
@@ -138,6 +145,9 @@ artifacts. Read
     publishing.
   - **Then** publish the draft. Once published, GitHub locks the tag and assets;
     post-publish asset uploads or tag moves fail.
+  - `publish.yml` run with `publish=true` on the release branch does both steps
+    itself: create the draft with its notes, then start the workflow. Do not
+    upload or publish by hand.
 - **Trusted Publishing and verification:**
   - The Trusted Publishing workflow must bind and recheck source and exact
     artifacts, verify existing release assets by checksum before reuse, and

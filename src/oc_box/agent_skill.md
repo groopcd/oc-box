@@ -104,6 +104,7 @@ references/commands/factory-starting-a-run.md,
 references/commands/factory-plan-approval-and-permissions.md,
 references/commands/factory-network-and-notes.md,
 references/commands/factory-mcp-servers-and-their-keys.md,
+references/commands/factory-package-and-service-requests.md,
 references/commands/factory-following-and-steering-a-run.md,
 references/commands/factory-checks-reviews-and-apply.md,
 references/commands/factory-closing-quitting-and-stopping.md,
@@ -144,6 +145,17 @@ images only. For a PDF, the user pastes its host path into the prompt (host drop
 up to 8 MiB), attaches it in `oc-box web`, or copies it into the project folder.
 Whatever you read goes to the model provider.
 
+**Network fails behind a proxy.** New containers do not receive the host's proxy
+variables. Read the Proxies part of
+references/topics/configuration-and-environment.md before suggesting anything:
+`pass_env` is ignored with a global vault and with `selected` or `none`
+credentials, and the other way stores proxy passwords in the container.
+
+**Use an MCP server in Factory.** Factory agents start a local MCP server only
+when the user lists it with `oc-box factory tool-keys --allow NAME`. Say first
+that agents can read its environment values and could send them elsewhere:
+references/commands/factory-mcp-servers-and-their-keys.md.
+
 **Move to another computer.** Exit OpenCode, then:
 
 1. `oc-box backup --host --project PATH --output FILE.ocbox`
@@ -156,6 +168,9 @@ Host OpenCode 2.x sign-ins need an extra export step, and existing files are
 never replaced: read
 references/commands/include-host-settings-for-migration.md and
 references/commands/restore-host-settings-on-a-new-machine.md first.
+
+**Closed the Studio tab.** The Studio link opens Studio once. After closing or
+reloading the tab, run `oc-box web` again.
 
 **Browser certificate warning.** It can only come from `oc-box web --ssl`; see
 references/options/ssl.md. Never ask the user to paste the Studio link, which
@@ -184,6 +199,10 @@ holds a one-use token.
   starts the workspace, not to a running one. Preferences saved with
   `oc-box preferences` apply to clients that connect afterwards.
 - `oc-box sync` stops the container afterwards, even if it was running.
+- When a stop, crash or restart cut work off, `oc-box sync` copies what had
+  finished. A conversation too large to copy is skipped and named while the
+  others are copied, and `purge` refuses while it cannot be; `oc-box backup`
+  keeps it.
 - Quitting OpenCode 2.x while turns, background commands or subagents (yours
   included) are running makes `oc-box` ask whether to wait (Enter) or stop (`s`).
   Closing the terminal window skips that question and the history sync, and
@@ -207,6 +226,9 @@ holds a one-use token.
   not host `*_API_KEY` or `*_TOKEN` variables. With no vault set up, those host
   variables are forwarded. Standalone workspaces forward none by default.
   Never ask the user to paste a secret into the chat.
+- A restored workspace starts with credential mode `none`: no host variables,
+  vault entries or saved logins until the user types `keep-credentials` during
+  the restore or chooses with `oc-box credentials`.
 - `oc-box repair` accepts a changed directory identity at the same path; it cannot
   move a workspace. Never edit or delete `.oc-box-id`.
 - In `oc-box list`, STATUS describes the project directory, not whether the

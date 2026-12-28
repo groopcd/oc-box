@@ -97,6 +97,12 @@ class SkillContentTests(unittest.TestCase):
         self.assertGreater(len(links), 40)
         self.assertEqual(sorted(set(links) - set(self.references)), [])
 
+    def test_guide_names_every_command_page(self):
+        # A new page the guide never names is one an agent does not know to read.
+        links = set(re.findall(r"\breferences/([\w./-]+\.md)", self.guide))
+        pages = {name for name in self.references if name.startswith("commands/")}
+        self.assertEqual(sorted(pages - links), [])
+
     def test_references_hold_the_whole_manual_with_working_links(self):
         manual = (APP / "docs/cli.md").read_text(encoding="utf-8")
         combined = "\n".join(self.references.values())
