@@ -441,6 +441,8 @@ def result_content(run, width=40):
     head("Checks")
     if result["details_lost"]:
         parts.append((f"  {protocol.DETAILS_LOST_TEXT}\n", "$warning"))
+    if result.get("from_report"):
+        parts.append((f"  {protocol.FROM_REPORT_TEXT}\n", "$warning"))
     if not result["checks"]:
         parts.append((f"  {protocol.NOT_TESTED_TEXT}\n", "$warning"))
     for check in result["checks"]:

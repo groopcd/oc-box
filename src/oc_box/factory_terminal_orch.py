@@ -357,6 +357,8 @@ def _result_text(run):
     lines.append("Checks")
     if result["details_lost"]:
         lines.append(f"  {protocol.DETAILS_LOST_TEXT}")
+    if result.get("from_report"):
+        lines.append(f"  {protocol.FROM_REPORT_TEXT}")
     if not result["checks"]:
         lines.append(f"  {protocol.NOT_TESTED_TEXT}")
     for check in result["checks"]:

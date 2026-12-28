@@ -23,6 +23,7 @@ from unittest.mock import patch
 from oc_box import activity_log, factory_cli, factory_client
 from oc_box import factory_orch
 from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
+from oc_box import factory_terminal_orch
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
 from oc_box import oc_box, workspace_control, workspace_service
@@ -5515,6 +5516,156 @@ class ReportTests(StoredResultsCase):
         self.assertLessEqual(path.stat().st_size, factory_reports.LIMIT)
         self.assertEqual(len(saved["result"]["checks"][0]["output"]), 4096)
         self.assertEqual(len(large["result"]["checks"][0]["output"]), 16384)
+
+
+class RestoredDetailTests(StoredResultsCase):
+    """With reports on, a result reopened after a restart shows its review and
+    check details again; they change nothing about what may be done with it."""
+
+    FINDING = {"path": "a", "line": 1, "text": "Odd."}
+
+    def setUp(self):
+        super().setUp()
+        self.turn(True)
+
+    def turn(self, on):
+        with factory_orch_daemon.state_folder(self.registration, create=True) as fd:
+            factory_reports.set_enabled(fd, on)
+
+    def combine(self, ctx):
+        view = result(**self.result_options)
+        view["reviews"][1].update(notes="Look at it.", findings=[self.FINDING])
+        ctx.publish(view, DIFF)
+        ctx.check_output("Unit", "CHECK-OUTPUT\n")
+        state = "failed" if view["apply"]["blockers"] else "ready"
+        return protocol.Outcome(state, "checks" if state == "failed" else None, HEAD)
+
+    def done(self, **options):
+        self.result_options = options
+        run_id = self.start()
+        self.in_state(run_id, "ready", "failed")
+        return run_id
+
+    def viewed(self, run_id):
+        return self.call("orch_run", run_id=run_id, extras=True, rounds=True)["run"]
+
+    def restart(self, run_id):
+        self.shut_down()
+        self.start_coordinator()
+        return self.until(lambda: (r := self.viewed(run_id))["result"] and r)
+
+    def output(self, run_id):
+        return self.call("orch_output", run_id=run_id, check="Unit", offset=0)["text"]
+
+    def apply_args(self, run_id, **ack):
+        given = {"ack_flags": False, "ack_findings": False, **ack}
+        return {"run_id": run_id, "head": HEAD, **given}
+
+    def test_they_are_shown_again_and_apply_takes_what_it_did(self):
+        run_id = self.done(findings=True)
+        before = self.viewed(run_id)["result"]
+        self.assertNotIn("from_report", before)
+        run = self.restart(run_id)
+        after = run["result"]
+        self.assertEqual((after["from_report"], after["details_lost"]), (True, False))
+        for key in ("checks", "reviews", "apply"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertEqual(self.output(run_id), "CHECK-OUTPUT\n")
+        # Nothing comes back with them: no round, and the same confirmations.
+        self.assertEqual(run["offers"], [])
+        self.refused(
+            "not-offered",
+            "orch_fix",
+            run_id=run_id,
+            head=HEAD,
+            round=1,
+            message="x",
+        )
+        self.refused("ack-required", "orch_apply", **self.apply_args(run_id))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        for shown in (output.getvalue(), factory_terminal_orch._result_text(run)):
+            self.assertIn(protocol.FROM_REPORT_TEXT, shown)
+            self.assertIn("Look at it.", shown)
+            self.assertIn("Odd.", shown)
+        self.call("orch_apply", **self.apply_args(run_id, ack_findings=True))
+        self.in_state(run_id, "applied")
+
+    def test_work_kept_after_a_failed_check_shows_it_again_and_stays_blocked(self):
+        run_id = self.done(check="failed")
+        run = self.restart(run_id)
+        self.assertEqual((run["state"], run["reason"]), ("failed", "checks"))
+        self.assertEqual(run["summary"], "Check failed: Unit; changes kept")
+        self.assertTrue(run["result"]["from_report"])
+        self.assertEqual(run["result"]["checks"][0]["state"], "failed")
+        self.assertEqual(run["result"]["apply"]["blockers"], ["checks"])
+        self.assertEqual(self.output(run_id), "CHECK-OUTPUT\n")
+        self.refused("not-appliable", "orch_apply", **self.apply_args(run_id))
+
+    def test_output_is_waited_for_and_without_reports_they_stay_lost(self):
+        run_id = self.done()
+        self.gate.clear()
+        self.shut_down()
+        self.start_coordinator()
+        self.refused(
+            "results-loading", "orch_output", run_id=run_id, check="Unit", offset=0
+        )
+        self.gate.set()
+        self.until(lambda: self.view(run_id)["result"])
+        self.assertEqual(self.output(run_id), "CHECK-OUTPUT\n")
+        self.turn(False)
+        run = self.restart(run_id)
+        self.assertTrue(run["result"]["details_lost"])
+        self.assertNotIn("from_report", run["result"])
+        self.refused(
+            "output-lost", "orch_output", run_id=run_id, check="Unit", offset=0
+        )
+
+    def test_a_report_that_disagrees_or_is_of_another_result_is_not_used(self):
+        run_id = self.done(findings=True, check="failed")
+        path = self.registration.parent / "factory" / "reports" / f"{run_id}.json"
+        saved = path.read_text()
+
+        def changed(edit):
+            report = json.loads(saved)
+            edit(report, report["result"])
+            return json.dumps(report)
+
+        def passed(report, result_):
+            result_["checks"][0].update(state="passed", exit=0)
+
+        def approved(report, result_):
+            result_["reviews"][1]["decision"] = "approve"
+
+        cases = {
+            "another head": changed(lambda r, _: r.update(head="c" * 40)),
+            "another base": changed(lambda r, _: r.update(base="c" * 40)),
+            "a passed check": changed(passed),
+            "a withdrawn objection": changed(approved),
+            "a missing review": changed(lambda _, x: x["reviews"].pop()),
+            "a replaced check": changed(
+                lambda _, x: x["checks"][0].update(replaced=["make"])
+            ),
+            "a control character": changed(
+                lambda _, x: x["reviews"][1].update(notes="\x1b[2J")
+            ),
+            "an added key": changed(lambda _, x: x["checks"][0].update(extra=1)),
+            "lost details": changed(lambda _, x: x.update(details_lost=True)),
+            "not a report": "[1]",
+            "not JSON": "{",
+        }
+        for name, content in cases.items():
+            with self.subTest(name):
+                path.write_text(content)
+                run = self.restart(run_id)
+                self.assertNotIn("from_report", run["result"])
+                self.assertTrue(run["result"]["details_lost"])
+                apply = run["result"]["apply"]
+                self.assertIn("checks", apply["blockers"])
+                self.assertIn("findings", apply["needs"])
+        path.write_text(saved)
+        self.assertTrue(self.restart(run_id)["result"]["from_report"])
 
 
 class RequiredGateTests(StoredResultsCase):

@@ -145,8 +145,13 @@ def _words(run, remote=False):
             else ""
         ),
         "setup": protocol.setup_sections(setup) if setup else [],
+        # Where the details are not those of the run: gone, or read from a report.
         "details_lost": (
-            protocol.DETAILS_LOST_TEXT if result.get("details_lost") else ""
+            protocol.DETAILS_LOST_TEXT
+            if result.get("details_lost")
+            else protocol.FROM_REPORT_TEXT
+            if result.get("from_report")
+            else ""
         ),
         # Which answers each question can take: not all of it may be showable.
         "answers": {

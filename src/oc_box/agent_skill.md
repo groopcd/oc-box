@@ -185,6 +185,11 @@ CMD [ARG]...`, on the host: without a reported pass nothing is applied. Say that
 the workspace container reports the verdicts, so a hostile workspace could report
 a pass: references/commands/factory-required-checks.md.
 
+**Keep Factory review notes and check output across a restart.** They end with
+the coordinator, which a stop or quit ends, unless `oc-box factory reports --on`
+was run on the host before the result became ready. Reports are saved
+unencrypted, as written: references/commands/factory-saved-run-reports.md.
+
 **Move to another computer.** Exit OpenCode, then:
 
 1. `oc-box backup --host --project PATH --output FILE.ocbox`

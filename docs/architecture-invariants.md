@@ -937,10 +937,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   (`factory_reports.py`): only the host CLI turns reports on, per workspace. A
   report holds goal, plan, the user's comments, check output and review results
   in `factory/reports/`, and nothing else above. Never write these anywhere
-  else, never read a report back to decide anything, never send or log one; a
-  failed write never marks run storage broken. Free text in a report is saved as
-  written and not scrubbed: never claim a report holds no secret or key.
-  An agent's own database holds its prompts only in
+  else, never read a report back to decide anything, never send a report itself
+  over the channel or log one; a failed write never marks run storage broken.
+  Free text in a report is saved as written and not scrubbed: never claim a
+  report holds no secret or key. An agent's own database holds its prompts only in
   its sandbox folder, which goes when the agent finishes. The combined bundle and
   diff stay in the workspace home until apply or discard; after a restart `ready`
   and kept results are derived from them again, and what was only in memory is
@@ -953,6 +953,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   last. Only their absence fails the run; anything else keeps it `ready` to be
   tried again. The old folder is kept, for a rollback, until the user removes the
   run (discard, delete or clear-finished); then it is removed, through no link.
+  - While reports are on, a reload may read one back to show its own result
+    (`_reopened`): same run, base and head, only where its checks, replaced marks
+    and review decisions agree with the saved verdicts, and only after the view
+    validators. It fills what is read, marked `from_report`; `apply` needs and
+    blockers stay as derived from the saved facts and the engine's describe, the
+    run stays `restored` (no round), and a report that is off, damaged, of another
+    result or in disagreement leaves `details_lost`. Never let a saved file grant
+    or unblock anything, or withdraw an acknowledgement.
 - **Factory coordinator ownership and lifecycle (`factory_orch_daemon.py`,
   `factory_orch_host.py`, `factory_service.py`):** One coordinator per workspace,
   detached (`factory serve --detached`: own session, no terminal, no secret in
@@ -985,8 +993,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     results came from: a coordinator that could not save may be followed by one
     that loads older state.
   - Nothing resumes after a restart: `applying` becomes `uncertain`, other active
-    runs `failed/interrupted`. A reopened result is marked `details_lost`; say so
-    rather than show it as complete. Saved results not read yet are
+    runs `failed/interrupted`. A reopened result is marked `details_lost`, or
+    `from_report` where its saved report gave the details back; say so rather
+    than show it as complete. Saved results not read yet are
     `results-loading`, never missing. Listing saved runs without a coordinator reads private state
     and starts nothing.
   - A run that may still need recovery (`uncertain`, or `ready` and blocked by

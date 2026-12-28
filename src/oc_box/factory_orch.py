@@ -8,7 +8,8 @@ Goals, titles, plans, notes, commands, grants, output and keys stay in memory
 (model keys never leave the engine). Only the run facts in ``_SAVED`` are
 written to ``factory/orch-v1.json``, and which of the runs had a check replaced
 to ``factory/replaced-v1.json``. A saved run report (``factory_reports``), only
-where the host user turned them on, is the one exception.
+where the host user turned them on, is the one exception; it is read back only to
+show a reopened result's review and check details.
 """
 
 import collections
@@ -899,6 +900,7 @@ class Run:
         self.verify_failed = 0  # tries in a row
         self.wanted = 0  # higher: a user waits for these results
         self.restored = False  # saved by an earlier coordinator
+        self.from_report = False  # its details were read back from its report
         self.removed = False  # the engine confirmed the run's folder is gone
         self.removing = False  # an engine is removing it now
         self.leftover = False  # an earlier coordinator may have left the folder
@@ -3370,6 +3372,8 @@ class Orchestrator:
                 }
             if view["result"] is not None:
                 view["result"]["dropped"] = _dropped(run)
+        if run.from_report and view["result"] is not None:
+            view["result"]["from_report"] = True
         if replies and view["result"] is not None:
             view["result"]["replies"] = _reply_views(run.replies)
         if rounds:
@@ -3467,8 +3471,10 @@ class Orchestrator:
     def _orch_output(self, run_id, check, offset):
         with self.lock:
             run = self._find(run_id)
-            if run.restored and check not in run.outputs:
-                raise FactoryError("output-lost")  # never saved
+            # A run report may still bring it, once the results are read.
+            coming = _unloaded(run) and factory_reports.enabled(self._directory)
+            if run.restored and check not in run.outputs and not coming:
+                raise FactoryError("output-lost")
             self._results(run)
             if check not in run.outputs:
                 raise FactoryError("not-found")
@@ -4222,6 +4228,17 @@ class Orchestrator:
         return {"ok": True}
 
     # ---- restart -------------------------------------------------------------------
+    def _saved_detail(self, run, result):
+        """``_reopened`` details of ``result`` from the run's saved report, while
+        the user has reports on; None without them."""
+        if not factory_reports.enabled(self._directory):
+            return None
+        try:
+            report = factory_reports.read(self._directory, run.id)
+        except (OSError, ValueError, RecursionError):
+            return None
+        return None if report is None else _reopened(run, result, report)
+
     def _verify_stored(self, run):
         """After a restart, a ``ready`` run keeps only what still checks out.
 
@@ -4258,6 +4275,7 @@ class Orchestrator:
         finally:
             if link is not None:
                 self._discard_link(link)
+        detail = self._saved_detail(run, result) if result else None
         with self.lock:
             if not (run.verify and _holds_results(run)):
                 return
@@ -4278,6 +4296,11 @@ class Orchestrator:
                     self._end(run, "failed", "artifact", quiet=run.restored)
                 return
             run.result, run.diff = result, protocol.visible(diff)
+            run.from_report = detail is not None
+            if detail is not None:  # to read; apply still follows the saved facts
+                run.result, outputs, run.earlier = detail
+                for name, output in outputs.items():
+                    self._output(run, name, output)
             self._touch(run)
 
     # ---- the clock ----------------------------------------------------------------
@@ -5512,6 +5535,62 @@ def _stored_result(run, summary):
         needs.append("findings")
     result["apply"] = {"allowed": not blockers, "needs": needs, "blockers": blockers}
     return result
+
+
+def _reopened(run, result, report):
+    """``(result, outputs, earlier)``: ``result`` with the checks and reviews of
+    the run's saved report, their output and the earlier objections. None where
+    the report is of another result or does not agree with the saved verdicts.
+
+    For reading only. Whether it may be applied and what that takes stays as
+    ``result`` says, from the saved facts and the engine."""
+    detail = factory_reports.detail(report, run.id, run.base, run.head)
+    if detail is None:
+        return None
+    checks, outputs, reviews, earlier, conflicts = detail
+    result = {
+        **result,
+        "conflicts": conflicts,
+        "checks": checks,
+        "reviews": reviews,
+        "details_lost": False,
+    }
+    if not protocol.valid_restored(result, earlier):
+        return None
+    if not _same_verdicts(run, checks, reviews, earlier):
+        return None
+    return result, outputs, earlier
+
+
+def _same_verdicts(run, checks, reviews, earlier):
+    states = [check["state"] for check in checks]
+    passed = None
+    if any(state in ("failed", "timeout") for state in states):
+        passed = False
+    elif states and all(state == "passed" for state in states):
+        passed = True
+    # A kept run whose verification did not finish is saved as failed.
+    if passed != run.checks_passed and not (
+        passed is None and run.checks_passed is False and run.keeps_work
+    ):
+        return False
+    if any("replaced" in check for check in checks) != run.checks_replaced:
+        return False
+    shown = {review["agent_id"]: review["decision"] for review in reviews}
+    objected = {
+        review["agent_id"]
+        for entry in earlier
+        for review in entry["reviews"]
+        if review["decision"] == "changes-requested"
+    }
+    saved = {review["agent_id"]: review["decision"] for review in run.reviews}
+    return saved.keys() == shown.keys() and all(
+        decision == shown[agent]
+        # An earlier objection stays saved over a later approval.
+        or (decision, shown[agent]) == ("changes-requested", "approve")
+        and agent in objected
+        for agent, decision in saved.items()
+    )
 
 
 def _valid_saved(run):

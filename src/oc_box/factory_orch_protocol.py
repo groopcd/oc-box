@@ -407,6 +407,11 @@ DETAILS_LOST_TEXT = (
     "Review and check details were not kept after a restart, and nothing can be "
     "fixed, moved or verified again; read the diff."
 )
+# For a reopened result whose details its saved run report still held.
+FROM_REPORT_TEXT = (
+    "Review notes, findings and check output are from this run's report, saved "
+    "before Factory restarted. Nothing can be fixed, moved or verified again."
+)
 # A builder or resolver that failed with one of these waits for the user; any
 # other reason ends the run.
 RETRYABLE = (
@@ -1191,16 +1196,17 @@ def _offer(value):
     return _object(fields, optional=optional)(value)
 
 
+# Reviews of results a round replaced, and of rounds not adopted.
+_EARLIER = _list(
+    _object({"round": _int(0, RUN_ROUNDS), "reviews": _RESULT_FIELDS["reviews"]}),
+    EARLIER,
+)
 _VIEWED_RESULT = _object(
     _RESULT_FIELDS,
     optional={
-        # Reviews of results a round replaced, and of rounds not adopted.
-        "earlier": _list(
-            _object(
-                {"round": _int(0, RUN_ROUNDS), "reviews": _RESULT_FIELDS["reviews"]}
-            ),
-            EARLIER,
-        ),
+        "earlier": _EARLIER,
+        # Details read back from the run's saved report, after a restart.
+        "from_report": _yes,
         # The commit the agents started from, once the result was moved.
         "moved_from": _null_or(_match(OBJECT_ID)),
         # What the fix rounds behind this result were asked, in order.
@@ -1364,6 +1370,11 @@ def valid_reply(action, data):
 def valid_result(result):
     """A ``result`` view, as the combine stage publishes it."""
     return _RESULT(result)
+
+
+def valid_restored(result, earlier):
+    """A result and its earlier objections, as read back from a saved report."""
+    return _RESULT(result) and _EARLIER(earlier)
 
 
 def request_answers(request):

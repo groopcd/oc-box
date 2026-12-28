@@ -1495,9 +1495,10 @@ STEER_QUESTION = "Which word should the note hold?"
 REQUIRED = ("python3", "-c", "print('required')")
 
 
-def drive_steer(box, project, reviewer):
+def drive_steer(box, config, project, reviewer):
     """A required check, a question before the plan, a revised plan, a second
-    reviewer with web access, a saved report and a comment on the result."""
+    reviewer with web access, a saved report, a comment on the result and a
+    restart that the report brings the details back after."""
     check_add = ("checks", "--add", "mine", "--protect", "steer.*", "--", *REQUIRED)
     status, output = cli(box, *check_add)
     check("the user requires a check", status == 0, (status, output))
@@ -1579,8 +1580,21 @@ def drive_steer(box, project, reviewer):
         run["state"] == "ready" and "+changed" in diff,
         run,
     )
-    apply = ("apply", run_id, "--head", run["result"]["head"], "--ack-flags")
-    status, output = cli(box, *apply, "--round", "1")
+    stop_coordinator(config)  # a new one knows no round, and reads the report
+    again = wait_for(box, run_id, lambda run: run["result"])
+    before, after = run["result"], again["result"]
+    status, said = cli(box, "output", run_id, "mine")
+    check(
+        "after a restart the report brings the review and check details back",
+        after.get("from_report")
+        and after["reviews"] == before["reviews"]
+        and after["checks"] == before["checks"]
+        and after["apply"] == before["apply"]
+        and (status, said) == (0, "required\n"),
+        (status, said, after),
+    )
+    apply = ("apply", run_id, "--head", after["head"], "--ack-flags")
+    status, output = cli(box, *apply)
     check(
         "the fixed result is applied",
         status == 0 and (project / "steer.txt").read_text() == "changed\n",
@@ -2207,7 +2221,7 @@ def main(argv=None):
     try:
         reviewer = connect_keys(config, project)
         if args.steer_only:
-            drive_steer(box, project, reviewer)
+            drive_steer(box, config, project, reviewer)
         else:
             drive(box, config, project, reviewer)
             drive_conflict(box, config, project, reviewer)
@@ -2215,7 +2229,7 @@ def main(argv=None):
             drive_planted(box, project, retried=True)
             drive_fix(box, project)
             drive_move(box, project)
-            drive_steer(box, project, reviewer)
+            drive_steer(box, config, project, reviewer)
             drive_subagent(box, config, project)
             drive_package(box, config, project, open_network=False)
             drive_stop(box, config, project)

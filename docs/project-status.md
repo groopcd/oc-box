@@ -74,8 +74,9 @@ Tumbleweed virtual machine with a scripted model; the [testing
 record](testing.md#factory-orchestrator-and-agent-sandbox) says what was seen.
 
 Not yet published, and not checked in a virtual machine or with a real model: your
-required checks, a second reviewer model and its web access, saved run reports,
-questions before a plan, and comments on plans and diffs. Check verdicts are what
+required checks, a second reviewer model and its web access, saved run reports
+and what they bring back after a restart, questions before a plan, and comments
+on plans and diffs. Check verdicts are what
 the workspace container reports, a
 [known, accepted limit](cli.md#factory--checks-reviews-and-apply).
 

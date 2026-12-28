@@ -214,7 +214,8 @@ def _orchestrator_commands(command, run_command):
         "Turn saved run reports of this workspace on or off, or list, show or "
         "remove them. Off by default. A report keeps a run's goal, plan, your "
         "comments, check output and review results on this computer, as written: "
-        "nothing looks for secrets in them.",
+        "nothing looks for secrets in them. While on, a report also shows a "
+        "result's review notes and check output again after a restart of Factory.",
     )
     which = reports.add_mutually_exclusive_group()
     which.add_argument("--on", action="store_true", help="save reports from now on")
@@ -613,6 +614,8 @@ def _print_result(protocol, run, result):
         print(f"  {protocol.NOT_TESTED_TEXT}")
     if result["details_lost"]:
         print("  " + protocol.DETAILS_LOST_TEXT)
+    if result.get("from_report"):
+        print("  " + protocol.FROM_REPORT_TEXT)
     for review in result["reviews"]:
         print(f"  Review {review['agent_id']}: {review['decision']}")
         if review["notes"]:
@@ -1297,7 +1300,8 @@ def _print_held(protocol, runs):
         )
     print(
         "Or end it all with 'oc-box stop': working runs are interrupted, and ready "
-        "results and kept changes stay saved without their plan and review details."
+        "results and kept changes stay saved without their plan, and without review "
+        "details unless saved run reports are on."
     )
     print("Until it ends, 'oc-box factory serve' is unavailable.")
 

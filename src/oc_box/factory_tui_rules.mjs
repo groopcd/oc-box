@@ -577,6 +577,8 @@ export const DECISIONS = {
 }
 export const DETAILS_LOST_TEXT = "Review and check details were not kept after a restart, and nothing can be " +
   "fixed, moved or verified again; read the diff."
+export const FROM_REPORT_TEXT = "Review notes, findings and check output are from this run's report, saved " +
+  "before Factory restarted. Nothing can be fixed, moved or verified again."
 export const ATTEMPTS = 3 // of a builder's or the resolver's task
 export const RETRY_WARNING = "It starts over in a fresh copy. What the last attempt did outside its copy, " +
   "such as posts through tools or installed packages, is not undone."
@@ -941,6 +943,7 @@ export function resultText(run) {
   }
   lines.push("", "Checks")
   if (result.details_lost) lines.push(`  ${DETAILS_LOST_TEXT}`)
+  if (result.from_report) lines.push(`  ${FROM_REPORT_TEXT}`)
   if (!result.checks.length) lines.push(`  ${NOT_TESTED_TEXT}`)
   for (const check of result.checks) {
     lines.push(`  ${checkName(check)}: ${name(check.state)}` +

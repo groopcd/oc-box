@@ -65,6 +65,9 @@ fetch web pages, and can then send out what it reads. Saved run reports, off
 unless you turn them on from the host, keep goals, plans, your comments, check
 output and review results unencrypted in oc-box's private state on your
 computer. That text is saved as written, so a report holds any secret it quotes.
+While reports are on, one also brings a result's review notes and check output
+back to the screens after a restart, to be read only: it never changes what may
+be applied.
 Check verdicts, those of your required checks too, are reported by Factory inside
 the workspace container: a hostile program there could report a pass, a known,
 accepted limit. Known gaps are listed in the

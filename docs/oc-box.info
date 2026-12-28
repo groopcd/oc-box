@@ -2998,8 +2998,9 @@ you leave it without applying, and not at all in that window after three
 times.  It closes after ten minutes without input, or when the workspace
 or OpenCode is stopping, and then says why and waits for an Enter on an
 empty line, discarding what is typed meanwhile.  After a Factory restart
-the reviewers' notes and check output are gone; it says so and offers
-the whole diff there.
+the reviewers' notes and check output are gone, unless saved run reports
+are on (see ‘factory — saved run reports’); where they are gone, it says
+so and offers the whole diff there.
 
 An apply that did not finish is recovered on your computer.  The run's
 screen shows the command, ‘oc-box factory recover RUN_ID’, to run in the
@@ -3347,10 +3348,22 @@ or other secret that any of those quotes is in the report.
 Turning reports off keeps what exists.  The newest 50 are kept.
 ‘delete-run’, ‘clear-finished’ and making room for new runs keep them;
 ‘purge’ and uninstall remove them.  Full backups include them,
-encrypted, and a restore does not bring them back.  A report is never
-read back into a run or a decision, and nothing inside the workspace can
-turn reports on, read or remove them.  A report that cannot be written
-adds a line to the run's notes and stops nothing.
+encrypted, and a restore does not bring them back.  Nothing inside the
+workspace can turn reports on, read them or remove them.  A report that
+cannot be written adds a line to the run's notes and stops nothing.
+
+While reports are on, a result that was ready, or kept work, when
+Factory restarted shows its review notes, findings, earlier objections
+and check output again, from its report: in ‘show’ and ‘output’, in the
+screens (those inside the workspace too, as before the restart) and in
+the apply confirmation, which all say that they come from the report.  A
+report is used only for that very result, and only where its verdicts
+agree with those Factory saved; otherwise the details stay lost, as
+without reports.  It is read to be shown and never to decide: what
+applying needs and what blocks it come from the saved verdicts, and no
+fix, move or verification is offered after a restart.  Check output is
+then its last 16 KiB. A file on your computer is all a report is, so
+treat what it shows as you treat the rest of an agent's text.
 
 4.30 factory — fix rounds
 =========================
@@ -3523,7 +3536,7 @@ there when you come back.  It holds up neither quitting nor starting,
 
 So read the plan, findings and check output you care about before you
 quit OpenCode.  The changes are kept, but those details end with the
-coordinator.
+coordinator, unless saved run reports are on for the workspace.
 
 If it ends while the apply confirmation waits for you to read or type,
 as one from before an upgrade can, nothing is sent: the confirmation
@@ -3553,10 +3566,13 @@ starts a coordinator again, which first rereads the saved changes.  You
 can still read the diff and apply, or for a run whose checks failed only
 read and discard.  The file list, flagged files and the verdicts of
 checks and reviews are kept; the plan, notes, check commands and output
-and review findings are not, and the result says so.  That the planner
-replaced a check is kept too, without its commands, and apply still
-needs ‘--ack-replaced’.  Runs that were working are marked interrupted,
-and nothing resumes by itself.
+and review findings are not, and the result says so.  With saved run
+reports on, the checks, their output and the reviewers' notes and
+findings are shown again from the report (see ‘factory — saved run
+reports’).  That the planner replaced a check is kept too, without its
+commands where there is no report, and apply still needs
+‘--ack-replaced’.  Runs that were working are marked interrupted, and
+nothing resumes by itself.
 
 The screens list saved runs while Factory is stopped, and start it only
 when you ask: ‘g’ or a new goal in the dashboard, ‘n’ or ‘s’ on the
@@ -8821,20 +8837,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options296772
-Node: Lifecycle and persistence401869
-Node: Distribution images405308
-Node: Sessions and recovery410967
-Node: Devices and host permissions418055
-Node: Resource reports420412
-Node: Configuration and environment422774
-Node: Files443965
-Node: Exit status454963
-Node: Examples456371
-Node: Troubleshooting458539
-Node: Installation and manuals472041
-Node: Authors and license482832
-Node: See also483439
+Node: Options297897
+Node: Lifecycle and persistence402994
+Node: Distribution images406433
+Node: Sessions and recovery412092
+Node: Devices and host permissions419180
+Node: Resource reports421537
+Node: Configuration and environment423899
+Node: Files445090
+Node: Exit status456088
+Node: Examples457496
+Node: Troubleshooting459664
+Node: Installation and manuals473166
+Node: Authors and license483957
+Node: See also484564
 
 End Tag Table
 

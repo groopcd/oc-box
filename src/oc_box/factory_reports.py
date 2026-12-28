@@ -4,9 +4,9 @@ A report holds a run's goal and options, its plan, the user's comments, check
 output, review results and the changed paths. No diff, transcript, agent's note,
 permission question, package or service request or grant is copied into one.
 Its free text is saved as written and not scrubbed, so it can quote a key or
-another secret. The coordinator writes reports and only the host command reads
-them: nothing reads one back into a run or a decision, and none is logged or sent
-over the channel.
+another secret. The coordinator writes reports and the host command reads them.
+The coordinator reads one back only to show a result it reopened after a restart,
+and never to decide anything. None is logged, and none is sent over the channel.
 """
 
 import contextlib
@@ -102,6 +102,29 @@ def clear(directory):
     except FileNotFoundError:
         return 0
     return len(names)
+
+
+def detail(report, run_id, base, head):
+    """``(checks, outputs, reviews, earlier, conflicts)`` of the result a saved
+    report holds, if it is this very one; None otherwise. All of it is untrusted
+    and only its shape was looked at."""
+    try:
+        if (report["run_id"], report["base"], report["head"]) != (run_id, base, head):
+            return None
+        saved = report["result"]
+        if saved["details_lost"] is not False:
+            return None
+        checks, outputs = [], {}
+        for check in saved["checks"]:
+            check = dict(check)
+            output = check.pop("output")
+            if not isinstance(output, str):
+                return None
+            outputs[check["name"]] = output
+            checks.append(check)
+        return checks, outputs, saved["reviews"], saved["earlier"], saved["conflicts"]
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def content(run, previous):
