@@ -1458,10 +1458,13 @@ Optional restriction flags ‘--read-only’ and ‘--send-only’ (mutually
 exclusive) limit Studio to read-only browsing or text-Send-only access
 without composer setters, terminals, or manager writes.  These modes
 offer **Chat** and **Original OpenCode** views for the selected session.
-‘--no-open’ prints the one-use Studio link without launching a host
-browser, and ‘--port N’ selects the manager loopback port (‘0’ by
-default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to
-disconnect Studio cleanly.
+Known problem: with ‘--send-only’ the page cannot show the conversation
+and says that the original transcript could not be verified.  Messages
+you send still reach the session; use ‘--read-only’ or the default mode
+to read it.  ‘--no-open’ prints the one-use Studio link without
+launching a host browser, and ‘--port N’ selects the manager loopback
+port (‘0’ by default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive
+terminal) to disconnect Studio cleanly.
 
 The one-use link waits about 30 seconds for a browser to connect, or 5
 minutes with ‘--ssl’, ‘--ssh’ or ‘--ssh-host’.  If none finishes
@@ -8327,20 +8330,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options269915
-Node: Lifecycle and persistence374221
-Node: Distribution images377660
-Node: Sessions and recovery383319
-Node: Devices and host permissions390407
-Node: Resource reports392764
-Node: Configuration and environment395126
-Node: Files416317
-Node: Exit status427315
-Node: Examples428723
-Node: Troubleshooting430891
-Node: Installation and manuals444439
-Node: Authors and license455230
-Node: See also455837
+Node: Options270151
+Node: Lifecycle and persistence374457
+Node: Distribution images377896
+Node: Sessions and recovery383555
+Node: Devices and host permissions390643
+Node: Resource reports393000
+Node: Configuration and environment395362
+Node: Files416553
+Node: Exit status427551
+Node: Examples428959
+Node: Troubleshooting431127
+Node: Installation and manuals444675
+Node: Authors and license455466
+Node: See also456073
 
 End Tag Table
 
