@@ -1427,7 +1427,7 @@ class SandboxAgent(factory_agent.Agent):
         )
 
 
-@unittest.skipUnless(namespaces_available(), "needs Linux 7.1 and user namespaces")
+@unittest.skipUnless(namespaces_available(), "needs Linux 6.12 and user namespaces")
 class SandboxedStageTests(SeamFixture):
     factory = SandboxAgent
 

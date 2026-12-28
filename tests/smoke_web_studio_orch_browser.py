@@ -1653,7 +1653,7 @@ class Flow:
     def unavailable(self):
         expect = self.expect
         self.scenario("unavailable")
-        self.text("[data-orch-notice-text]", "Linux 7.1 or later")
+        self.text("[data-orch-notice-text]", "Linux 6.12 or later")
         expect(self.button("Start agents")).to_be_disabled()
         self.shot("unavailable")
         self.scenario("mockup")

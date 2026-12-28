@@ -540,8 +540,8 @@ export const HIDDEN_PATTERNS_NOTICE =
 export const LONG_NOTICE = "A long request is only allowed once; answer 'once' or 'deny'."
 export const SANDBOX_TEXT = {
   platform: "The agent sandbox needs Linux on x86_64.",
-  kernel: "The agent sandbox needs Linux 7.1 or later.",
-  landlock: "The agent sandbox needs Landlock ABI 9 or later to be enabled.",
+  kernel: "The agent sandbox needs Linux 6.12 or later.",
+  landlock: "The agent sandbox needs Landlock ABI 6 or later to be enabled.",
   userns: "The agent sandbox needs unprivileged user namespaces in this container.",
   mounts: "The agent sandbox could not set up its private mounts.",
   network: "The agent sandbox could not set up its private network.",

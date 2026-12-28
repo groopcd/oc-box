@@ -52,11 +52,17 @@ def evaluate(program, number, *args, arch=0xC000003E):
 
 
 class RequirementTests(unittest.TestCase):
-    def test_only_linux_7_1_or_later_qualifies(self):
-        for release in ("7.1", "7.1.0-rc1", "7.3.9-1-default", "10.0.1"):
+    def test_only_linux_6_12_or_later_qualifies(self):
+        for release in (
+            "6.12",
+            "6.12.122+deb13-amd64",
+            "7.0.0-48-generic",
+            "7.1.0-rc1",
+            "10.0.1",
+        ):
             with self.subTest(release=release):
                 self.assertTrue(sandbox.kernel_supported(release))
-        for release in ("7.0.99", "6.18.68-1-longterm", "2.6.61", "", "kernel 7.3"):
+        for release in ("6.11.9", "6.8.0-71-generic", "2.6.61", "", "kernel 7.3"):
             with self.subTest(release=release):
                 self.assertFalse(sandbox.kernel_supported(release))
 
@@ -64,15 +70,15 @@ class RequirementTests(unittest.TestCase):
         good = {
             "platform": "linux",
             "machine": "x86_64",
-            "release": "7.1.0",
+            "release": "6.12.0",
             "abi": sandbox.MIN_LANDLOCK_ABI,
         }
-        sandbox.check_host(**good)
+        self.assertEqual(sandbox.check_host(**good), 6)
         for change, code in (
             ({"platform": "darwin"}, "platform"),
             ({"machine": "aarch64"}, "platform"),
-            ({"release": "7.0.12"}, "kernel"),
-            ({"abi": 8}, "landlock"),
+            ({"release": "6.11.12"}, "kernel"),
+            ({"abi": 5}, "landlock"),
             ({"abi": 0}, "landlock"),
         ):
             with self.subTest(change=change):
@@ -80,6 +86,41 @@ class RequirementTests(unittest.TestCase):
                     sandbox.check_host(**{**good, **change})
                 self.assertEqual(raised.exception.code, code)
                 self.assertEqual(str(raised.exception), sandbox.REASONS[code])
+
+    def test_only_landlock_abi_9_leaves_a_command_its_unix_sockets(self):
+        self.assertEqual(
+            [sandbox.unix_sockets(abi) for abi in (6, 7, 8, 9, 11)],
+            [False, False, False, True, True],
+        )
+
+    def test_below_abi_9_the_socket_path_right_is_neither_handled_nor_granted(self):
+        def granted(abi):
+            handled, rules = [], []
+
+            def syscall(number, *args):
+                if number == 444:
+                    handled.append(args[0]._obj.handled_access_fs)
+                    return os.open("/dev/null", os.O_RDONLY)
+                if number == 445:
+                    rules.append(args[2]._obj.allowed_access)
+                return 0
+
+            with unittest.mock.patch.object(sandbox, "_syscall", syscall):
+                sandbox._apply_landlock(
+                    [("/", sandbox._OWN), ("/", sandbox.RESOLVE_UNIX)], abi
+                )
+            return handled[0], rules
+
+        without = ~sandbox.RESOLVE_UNIX
+        for abi in (6, 8):
+            with self.subTest(abi=abi):
+                self.assertEqual(
+                    granted(abi),
+                    (sandbox.ALL_RIGHTS & without, [sandbox._OWN & without]),
+                )
+        self.assertEqual(
+            granted(9), (sandbox.ALL_RIGHTS, [sandbox._OWN, sandbox.RESOLVE_UNIX])
+        )
 
     def test_unknown_refusal_codes_collapse_to_the_generic_reason(self):
         self.assertEqual(sandbox.Refused("/home/user/secret").code, "setup")
@@ -463,7 +504,7 @@ class SystemCallFilterTests(unittest.TestCase):
     ALLOW, EPERM, ENOSYS = 0x7FFF0000, 0x50000 | errno.EPERM, 0x50000 | errno.ENOSYS
 
     def test_verdicts(self):
-        program = sandbox.seccomp_program()
+        program = sandbox.seccomp_program(unix=True)
         new_user = 0x10000000
         cases = [
             ("read", (0,), self.ALLOW),
@@ -511,6 +552,37 @@ class SystemCallFilterTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertEqual(evaluate(program, *call), expected)
         self.assertEqual(evaluate(program, 0, arch=0x40000003), 0x80000000)
+
+    def test_without_unix_sockets_only_pairs_that_stay_joined_remain(self):
+        full = sandbox.seccomp_program(unix=True)
+        program = sandbox.seccomp_program(unix=False)
+        cloexec, nonblock = 0o2000000, 0o4000
+        cases = [
+            ("stream", (41, 1, 1, 0), self.EPERM),
+            ("datagram", (41, 1, 2, 0), self.EPERM),
+            ("raw", (41, 1, 3, 0), self.EPERM),
+            ("seqpacket", (41, 1, 5 | cloexec, 0), self.EPERM),
+            ("high bits", (41, 0x100000001, 1, 0), self.EPERM),
+            ("stream pair", (53, 1, 1, 0), self.ALLOW),
+            ("flagged stream pair", (53, 1, 1 | cloexec | nonblock, 0), self.ALLOW),
+            ("seqpacket pair", (53, 1, 5 | cloexec, 0), self.ALLOW),
+            ("datagram pair", (53, 1, 2, 0), self.EPERM),
+            ("flagged datagram pair", (53, 1, 2 | cloexec, 0), self.EPERM),
+            ("raw pair", (53, 1, 3, 0), self.EPERM),
+            ("tipc pair", (53, 30, 1, 0), self.EPERM),
+        ]
+        for label, call, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(evaluate(program, *call), expected)
+        # Nothing else differs from the filter of a newer kernel.
+        for number in range(sandbox._LAST_SYSCALL + 2):
+            for args in ((0, 0, 0), (2, 1, 6), (10, 2, 17), (16, 3, 0)):
+                if number not in (41, 53) or args[0] != 1:
+                    self.assertEqual(
+                        evaluate(program, number, *args),
+                        evaluate(full, number, *args),
+                        (number, args),
+                    )
 
 
 def namespaces_available():
@@ -639,8 +711,7 @@ print(json.dumps(report))
 """
 
 
-@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
-class KernelSandboxTests(unittest.TestCase):
+class SandboxCase(unittest.TestCase):
     def setUp(self):
         base = Path(HOME) / ".cache"
         base.mkdir(exist_ok=True)
@@ -679,6 +750,16 @@ class KernelSandboxTests(unittest.TestCase):
         }
         return sandbox.spawn(spec, **options)
 
+    def refuse(self, code, **popen):
+        marker = self.agent_dir / "started"
+        with self.assertRaises(sandbox.Refused) as raised:
+            self.launch(self.spec(["/usr/bin/touch", str(marker)]), **popen)
+        self.assertEqual(raised.exception.code, code)
+        self.assertFalse(marker.exists())
+
+
+@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
+class KernelSandboxTests(SandboxCase):
     def test_command_cannot_reach_anything_outside_its_folder(self):
         secret = self.root / "home-secret"
         secret.write_text("SYNTHETIC-HOME-SECRET")
@@ -799,13 +880,6 @@ class KernelSandboxTests(unittest.TestCase):
             self.assertEqual(client.recv(100), b"answer-to:hello")
         _, errors = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 0, errors.decode())
-
-    def refuse(self, code, **popen):
-        marker = self.agent_dir / "started"
-        with self.assertRaises(sandbox.Refused) as raised:
-            self.launch(self.spec(["/usr/bin/touch", str(marker)]), **popen)
-        self.assertEqual(raised.exception.code, code)
-        self.assertFalse(marker.exists())
 
     def test_a_kernel_that_reports_itself_older_is_refused(self):
         def uname26():
@@ -1285,6 +1359,142 @@ class KernelSandboxTests(unittest.TestCase):
         output, errors = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 0, errors.decode())
         self.assertNotIn(str(self.project), output.decode())
+
+
+# What a command tries where it may not create Unix sockets.
+UNIX_PROBE = r"""
+import asyncio, json, multiprocessing, socket, subprocess, sys
+
+outside = sys.argv[1:]
+report = {}
+
+def attempt(name, action):
+    try:
+        action()
+        report[name] = "allowed"
+    except OSError as error:
+        report[name] = error.errno
+    except EOFError:  # a helper process of it could not make its listener
+        report[name] = "ended"
+
+for kind in ("STREAM", "DGRAM", "SEQPACKET", "RAW"):
+    family, value = socket.AF_UNIX, getattr(socket, "SOCK_" + kind)
+    attempt("socket " + kind, lambda: socket.socket(family, value).close())
+    attempt("pair " + kind, lambda: socket.socketpair(family, value))
+for kind in ("STREAM", "SEQPACKET"):
+    for index, address in enumerate(outside):
+        first, second = socket.socketpair(socket.AF_UNIX, getattr(socket, "SOCK_" + kind))
+        attempt(f"connect {kind} {index}", lambda: first.connect(address))
+        attempt(f"send {kind} {index}", lambda: first.sendto(b"escaped", address))
+# What ordinary tools build on pairs and pipes keeps working.
+attempt("subprocess", lambda: subprocess.run(["true"], check=True, capture_output=True))
+
+async def child():
+    process = await asyncio.create_subprocess_exec("true")
+    assert await process.wait() == 0
+
+attempt("asyncio", lambda: asyncio.run(child()))
+with multiprocessing.get_context("fork").Pool(2) as pool:
+    report["pool"] = sum(pool.map(abs, [-1, -2]))
+attempt("manager", lambda: multiprocessing.get_context("fork").Manager().shutdown())
+print(json.dumps(report))
+"""
+
+
+@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
+class OlderKernelSandboxTests(SandboxCase):
+    """The path of Landlock ABI 6 to 8, on any kernel: the launcher is told ABI 8."""
+
+    def setUp(self):
+        super().setUp()
+        wrapper = self.root / "older/factory_sandbox.py"
+        wrapper.parent.mkdir()
+        package = str(Path(sandbox.__file__).parent)
+        wrapper.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {package!r})\n"
+            "import factory_sandbox\n"
+            "factory_sandbox.landlock_abi = lambda: 8\n"
+            "sys.exit(factory_sandbox.main(sys.argv))\n"
+        )
+        patcher = unittest.mock.patch.object(sandbox, "__file__", str(wrapper))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    test_nothing_outside_is_reached = (
+        KernelSandboxTests.test_command_cannot_reach_anything_outside_its_folder
+    )
+    test_the_forwarder_still_reaches_its_sockets = (
+        KernelSandboxTests.test_only_the_given_sockets_cross_the_private_network
+    )
+
+    def test_no_unix_socket_leads_outside(self):
+        # A folder that commands see, so only the filter can keep them out.
+        parent = "/opt" if os.access("/opt", os.W_OK) else None
+        if parent is None:
+            self.skipTest("no visible system folder is writable here")
+        folder = Path(tempfile.mkdtemp(prefix="oc-box-outside-", dir=parent))
+        self.addCleanup(shutil.rmtree, folder, True)
+        folder.chmod(0o755)
+        listeners = []
+        for name, kind in (("stream", 1), ("datagram", 2), ("seqpacket", 5)):
+            listener = socket.socket(socket.AF_UNIX, kind)
+            self.addCleanup(listener.close)
+            listener.bind(str(folder / name))
+            if kind != 2:
+                listener.listen()
+            listener.setblocking(False)
+            listeners.append(listener)
+
+        process = self.launch(
+            self.spec(
+                [
+                    "/usr/bin/python3",
+                    "-I",
+                    "-c",
+                    UNIX_PROBE,
+                    *(
+                        str(folder / name)
+                        for name in ("stream", "datagram", "seqpacket")
+                    ),
+                ]
+            )
+        )
+        output, errors = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        report = json.loads(output)
+
+        for kind in ("STREAM", "DGRAM", "SEQPACKET", "RAW"):
+            self.assertEqual(report[f"socket {kind}"], errno.EPERM, kind)
+        self.assertEqual(report["pair DGRAM"], errno.EPERM)
+        self.assertEqual(report["pair RAW"], errno.EPERM)
+        for name in ("pair STREAM", "pair SEQPACKET", "subprocess", "asyncio"):
+            self.assertEqual(report[name], "allowed", name)
+        self.assertEqual(report["pool"], 3)
+        self.assertEqual(report["manager"], "ended")
+        # A pair is joined for good. A listener of its own type is the case that
+        # could work; another type is already wrong by its type.
+        self.assertEqual(report["connect STREAM 0"], errno.EISCONN)
+        self.assertEqual(report["connect SEQPACKET 2"], errno.EISCONN)
+        for kind in ("STREAM", "SEQPACKET"):
+            for index in range(3):
+                self.assertNotEqual(report[f"connect {kind} {index}"], "allowed")
+        for index in range(3):
+            self.assertNotEqual(report[f"send STREAM {index}"], "allowed")
+        # A seqpacket pair ignores an address; what arrived shows where it went.
+        for listener in (listeners[0], listeners[2]):
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+        with self.assertRaises(BlockingIOError):
+            listeners[1].recv(100)
+
+    def test_a_socket_handed_in_is_refused(self):
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        for stream in ("stdin", "stdout", "stderr"):
+            with self.subTest(stream):
+                self.refuse("setup", **{stream: theirs})
 
 
 if __name__ == "__main__":
