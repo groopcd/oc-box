@@ -5163,5 +5163,76 @@ class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
             reader._check_database(db, version="2.6.0")
 
 
+class LeftoverCopyTests(unittest.TestCase):
+    """A helper killed while it holds a copy must not leave it for good."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name).resolve()
+        patcher = patch.object(tempfile, "tempdir", str(self.tmp))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def plant(self, name):
+        store = self.tmp / name / "copy" / "opencode"
+        store.mkdir(parents=True)
+        (store / "oc-box-v2.db").write_bytes(b"synthetic credential")
+        return self.tmp / name / "copy"
+
+    def lease(self):
+        with reader._remote_environment(str(self.tmp / "home")):
+            pass
+
+    def test_any_history_lease_removes_a_leftover_copy(self):
+        leftover = self.plant("oc-box-history-dead")
+        unrelated = self.plant("somebody-elses")
+        self.lease()
+        self.assertFalse(leftover.exists())
+        self.assertTrue(unrelated.exists())
+
+    def test_a_copy_a_live_helper_holds_is_kept(self):
+        held = self.plant("oc-box-history-live")
+        descriptor = reader._lock_copy(held.parent, os.O_CREAT)
+        try:
+            self.lease()
+            self.assertTrue(held.exists())
+        finally:
+            os.close(descriptor)
+        self.lease()
+        self.assertFalse(held.exists())
+
+    def test_a_copy_made_for_reading_is_held_while_its_helper_lives(self):
+        source = self.tmp / "home" / ".local/share/opencode"
+        source.mkdir(parents=True, mode=0o700)
+        with contextlib.closing(sqlite3.connect(source / "oc-box-v2.db")) as db, db:
+            db.execute("CREATE TABLE session_v2 (id TEXT)")
+        (source / "oc-box-v2.db").chmod(0o600)
+        root = self.tmp / "oc-box-history-mine"
+        root.mkdir(mode=0o700)
+        data_home = reader.copy_history_source(
+            str(self.tmp / "home"), root, time.monotonic() + 30
+        )
+        self.lease()
+        self.assertTrue((data_home / "opencode" / "oc-box-v2.db").exists())
+
+    def test_links_are_never_followed(self):
+        outside = self.plant("somebody-elses")
+        (self.tmp / "oc-box-history-link").symlink_to(outside.parent)
+        (self.tmp / "oc-box-history-inner").mkdir()
+        (self.tmp / "oc-box-history-inner" / "copy").symlink_to(outside)
+        (self.tmp / "oc-box-history-lock").mkdir()
+        (self.tmp / "oc-box-history-lock" / "copy").mkdir()
+        (self.tmp / "oc-box-history-lock" / "copy.lock").symlink_to(
+            self.tmp / "created-through-link"
+        )
+        self.lease()
+        self.assertEqual(
+            (outside / "opencode" / "oc-box-v2.db").read_bytes(),
+            b"synthetic credential",
+        )
+        self.assertFalse((self.tmp / "created-through-link").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ It is also copied verbatim to ``python -c``; keep module imports stdlib-only.
 
 import contextlib
 import contextvars
+import fcntl
 import hashlib
 import json
 import math
@@ -2328,9 +2329,49 @@ def assert_host_safe(
         raise failure from None
 
 
+# Held by the helper that owns a copy, so that no other helper removes it.
+_COPY_LOCK = "copy.lock"
+
+
+def _lock_copy(root, flags=0):
+    """Lock a helper's copy, or raise OSError while another helper holds it."""
+    descriptor = os.open(
+        Path(root) / _COPY_LOCK, os.O_RDWR | os.O_NOFOLLOW | flags, 0o600
+    )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _discard_stale_copies(parent):
+    """Remove private history copies that a killed helper left behind.
+
+    A copy can still hold credentials, if its helper died before clearing them.
+    One that cannot be examined is left alone and does not stop the caller.
+    """
+    for stale in Path(parent).glob("oc-box-history-*/copy"):
+        with contextlib.suppress(OSError):
+            info = stale.parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                continue
+            # Copies made before the lock existed have none to hold.
+            descriptor = _lock_copy(stale.parent, os.O_CREAT)
+            try:
+                # rmtree refuses a symlink and never follows one inside.
+                shutil.rmtree(stale, ignore_errors=True)
+            finally:
+                os.close(descriptor)
+
+
 @contextlib.contextmanager
 def _remote_environment(home, *, version=None):
     """Private empty discovery roots, with only the real source data directory."""
+    # Every read of history passes here, so a leftover copy does not wait for
+    # the next one that needs a copy.
+    _discard_stale_copies(tempfile.gettempdir())
     with tempfile.TemporaryDirectory(prefix="oc-box-history-") as temporary:
         root = Path(temporary)
         for name in ("home", "config", "state", "cache"):
@@ -2417,12 +2458,10 @@ def copy_history_source(home, root, deadline):
                     or info.st_mode & 0o022
                 ):
                     raise Refusal("database-unsafe")
-        # A killed helper can leave an earlier copy. The workspace lock means
-        # none is in use.
-        for stale in Path(root).parent.glob("oc-box-history-*/copy"):
-            info = stale.parent.lstat()
-            if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
-                shutil.rmtree(stale, ignore_errors=True)
+        _discard_stale_copies(Path(root).parent)
+        Path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Never closed: the lock lasts as long as this helper does.
+        _lock_copy(root, os.O_CREAT)
         (target / "blobs").mkdir(mode=0o700, parents=True)
         blobs = []
         with contextlib.suppress(FileNotFoundError):

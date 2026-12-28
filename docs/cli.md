@@ -1059,7 +1059,9 @@ scheduled work, is read from a private copy instead. A native server is never
 started on it. The copy is made inside the container, with queued, scheduled and
 background work, push, video, remote workspace and machine records, execution
 claims and stored credentials removed. The same denying policy applies to it, and
-it is deleted afterward. The workspace's own database is only read. `sync` says
+it is deleted afterward. If the process reading it is killed, the next history
+read in that workspace deletes what it left. The workspace's own database is only
+read. `sync` says
 when it does this and why. It needs free space for a copy of the database. If the
 space is missing, or native OpenCode cannot open the copy either, the command
 fails and reports the reason. Some refusals are not about what the database
