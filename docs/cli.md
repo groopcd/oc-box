@@ -2359,8 +2359,9 @@ stderr and never delete or repair records automatically.
 A workspace whose record cannot be read, for example one left empty by a crash,
 is listed as `damaged record`, and stderr names the record's path. Other
 workspaces keep working and new ones can be created; `status` without a selector
-leaves it out. Commands for the damaged workspace itself fail, because `oc-box`
-cannot rebuild a record; its container and volumes are not touched. Opening files
+leaves it out. Commands for the damaged workspace itself fail and say that its
+record is damaged, because `oc-box` cannot rebuild one; its container and volumes
+are not touched. Opening files
 on the host and installing the web certificate authority are also refused until
 that workspace's folder under `~/.local/state/oc-box/workspaces/` is moved
 elsewhere, since they cannot tell which folders it uses. Keep the moved folder
@@ -5206,8 +5207,10 @@ exception also refuses a session that is currently active. An inactive session
 is archived as that native export; the archive annotation records the omitted
 count and `sync` prints a notice with the number of affected sessions, never
 their titles, IDs or content. Other failures show a fixed explanation when
-the private history bridge can name one, otherwise only `podman failed (exit N)`;
-native error text and private data are never printed.
+the private history bridge can name one, otherwise only `podman failed (exit N)`,
+which for exit 137 adds that the process was killed, for example because the
+container stopped or ran out of memory. Native error text and private data are
+never printed.
 
 For `--import-session`, quit the source client first. Its project must match
 the selected directory. A private source export is saved in
