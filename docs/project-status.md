@@ -69,12 +69,16 @@ package code that matches `v2.1.770.dev0` apart from the oc-box guide text.
 This is not a release host acceptance; the
 [design record](plans/factory-subagent-parity.md) says what was checked.
 
+Factory alerts and Factory in Studio over SSH were checked in a disposable
+Tumbleweed virtual machine with a scripted model; the [testing
+record](testing.md#factory-orchestrator-and-agent-sandbox) says what was seen.
+
 Not established: any real API-key provider, GitHub Copilot Enterprise, release
 acceptance on hosts other than openSUSE Tumbleweed, logout survival, and large
-real tasks. Factory alerts and Factory in Studio over SSH have not been checked
-on a real phone, desktop notification service or SSH tunnel to Studio.
-Real-model runs used a small synthetic project with local stand-ins for Podman
-and the workspace owner; rootless Podman virtual machines used a fake Copilot.
+real tasks, and Factory alerts and Factory in Studio over SSH on a real phone or
+desktop. Real-model runs used a small synthetic project with local stand-ins for
+Podman and the workspace owner; rootless Podman virtual machines used a fake
+Copilot.
 
 ## Historical observations retained from the project overview
 

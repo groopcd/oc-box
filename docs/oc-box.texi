@@ -1008,7 +1008,7 @@ No goal, title, run ID, agent, path or command is in an alert. There is none for
 @item
 **Toast.** A window that offers @code{/factory} checks every 5 seconds and shows it, except over the Factory screens.
 @item
-**Terminal notification.** The same window asks OpenCode to notify you while the terminal is not focused. OpenCode does so only with its @code{attention.notifications} setting on (it is off by default), and only for a terminal it recognises from the terminal's own reply. With simulated replies, kitty, foot, WezTerm, Ghostty, iTerm2 and VTE got one; XTerm, Konsole and Alacritty did not. This one also reaches you over SSH.
+**Terminal notification.** The same window asks OpenCode to notify you while the terminal is not focused. OpenCode does so only with its @code{attention.notifications} setting on (it is off by default), and only for a terminal it recognises from the terminal's own reply. With simulated replies, kitty, foot, WezTerm, Ghostty, iTerm2 and VTE got one; XTerm, Konsole and Alacritty did not. In a virtual machine kitty and WezTerm showed it, and xfce4-terminal, which uses VTE 0.84, showed nothing, even for the sequence sent by hand. This one also reaches you over SSH.
 @end itemize
 
 Turn all of them off with @code{oc-box preferences --factory-alerts off}, which applies at once, or in Settings in Studio or the dashboard. Studio sends no notification of its own, and nothing reaches a locked phone.

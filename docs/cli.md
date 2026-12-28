@@ -2702,7 +2702,9 @@ coordinator reads back, also one whose results then turn out to be unreadable.
   `attention.notifications` setting on (it is off by default), and only for a
   terminal it recognises from the terminal's own reply. With simulated replies,
   kitty, foot, WezTerm, Ghostty, iTerm2 and VTE got one; XTerm, Konsole and
-  Alacritty did not. This one also reaches you over SSH.
+  Alacritty did not. In a virtual machine kitty and WezTerm showed it, and
+  xfce4-terminal, which uses VTE 0.84, showed nothing, even for the sequence
+  sent by hand. This one also reaches you over SSH.
 
 Turn all of them off with `oc-box preferences --factory-alerts off`, which
 applies at once, or in Settings in Studio or the dashboard. Studio sends no

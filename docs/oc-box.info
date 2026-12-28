@@ -2998,8 +2998,10 @@ turn out to be unreadable.
      its ‘attention.notifications’ setting on (it is off by default),
      and only for a terminal it recognises from the terminal's own
      reply.  With simulated replies, kitty, foot, WezTerm, Ghostty,
-     iTerm2 and VTE got one; XTerm, Konsole and Alacritty did not.  This
-     one also reaches you over SSH.
+     iTerm2 and VTE got one; XTerm, Konsole and Alacritty did not.  In a
+     virtual machine kitty and WezTerm showed it, and xfce4-terminal,
+     which uses VTE 0.84, showed nothing, even for the sequence sent by
+     hand.  This one also reaches you over SSH.
 
 Turn all of them off with ‘oc-box preferences --factory-alerts off’,
 which applies at once, or in Settings in Studio or the dashboard.
@@ -8618,20 +8620,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options285541
-Node: Lifecycle and persistence390638
-Node: Distribution images394077
-Node: Sessions and recovery399736
-Node: Devices and host permissions406824
-Node: Resource reports409181
-Node: Configuration and environment411543
-Node: Files432734
-Node: Exit status443732
-Node: Examples445140
-Node: Troubleshooting447308
-Node: Installation and manuals460810
-Node: Authors and license471601
-Node: See also472208
+Node: Options285695
+Node: Lifecycle and persistence390792
+Node: Distribution images394231
+Node: Sessions and recovery399890
+Node: Devices and host permissions406978
+Node: Resource reports409335
+Node: Configuration and environment411697
+Node: Files432888
+Node: Exit status443886
+Node: Examples445294
+Node: Troubleshooting447462
+Node: Installation and manuals460964
+Node: Authors and license471755
+Node: See also472362
 
 End Tag Table
 
