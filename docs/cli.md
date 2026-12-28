@@ -2192,6 +2192,13 @@ Options of `goal`:
   first model is never used instead.
 * `--reviewer-web` lets the second reviewer, and no other, fetch web pages to
   check facts; see `factory — checks, reviews and apply`.
+* `--ask-first` lets the planner ask you up to four questions, once, before its
+  plan. Answer each with `answer RUN_ID REQUEST_ID once --reply`, or skip it with
+  `answer RUN_ID REQUEST_ID deny`. The planner holds no agent slot and no time
+  counts while it waits; `stop-run` ends a waiting run, and a restart of Factory
+  interrupts it. Your answers go to the planner and, as part of the goal, to the
+  builders and reviewers. Any program in the workspace can answer, as it can
+  approve. With `--approval start` the run still starts after the plan.
 * `--approval ask` (default) waits for you to approve the plan; `start` does not.
 * `--permissions ask` (default) or `auto`; see
   `factory — plan approval and permissions`.

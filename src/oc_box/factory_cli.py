@@ -124,6 +124,12 @@ def _orchestrator_commands(command, run_command):
         "mislead it, and it can send out what it reads",
     )
     goal.add_argument(
+        "--ask-first",
+        action="store_true",
+        help="let the planner ask you questions before its plan; answer each with "
+        "'answer RUN_ID REQUEST_ID once --reply', or deny to skip it",
+    )
+    goal.add_argument(
         "--approval",
         choices=("ask", "start"),
         default="ask",
@@ -452,6 +458,12 @@ def _print_run(protocol, run):
                 f"{request['host']}. {protocol.NETWORK_WARNING}"
                 + ("" if request["held"] else " (the connection already gave up)")
             )
+        elif request["kind"] == "question":
+            print(f"Question {request['id']} from the planner:")
+            print("  " + _indent(request["message"]))
+            answer = f"oc-box factory answer {run['id']} {request['id']}"
+            print(f"  {answer} once --reply  (type the answer; 'deny' skips it)")
+            continue
         elif request["kind"] in protocol.ASKED_KINDS:
             words = protocol.REQUEST_WORDS.get(request["action"], "asks for something")
             named = ", ".join(request["resources"])
@@ -944,6 +956,8 @@ def _orchestrate(box, client, path, data, args):
             payload["system_installs"] = True
         if args.reviewer_web:
             payload["reviewer_web"] = True
+        if args.ask_first:
+            payload["ask_first"] = True
         if payload.get("reviewer2_model") == payload["reviewer_model"]:
             del payload["reviewer2_model"]
         run_id = write("orch_start", payload, view)["run_id"]

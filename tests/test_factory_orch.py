@@ -2089,6 +2089,112 @@ class PlannedCheckTests(OrchestratorCase):
         self.assertEqual(self.engines.called("open", "t1"), [])
 
 
+class AskFirstTests(OrchestratorCase):
+    """The planner may ask questions before its plan, once."""
+
+    def asking(self, *questions, **changes):
+        self.engines.plans = [{"version": 1, "questions": list(questions)}]
+        run_id = self.start(ask_first=True, **changes)
+        run = self.until(lambda: (r := self.view(run_id))["requests"] and r)
+        return run_id, run
+
+    def answer(self, run_id, request, answer="once", message=""):
+        self.call(
+            "orch_answer",
+            run_id=run_id,
+            request_id=request["id"],
+            answer=answer,
+            message=message,
+        )
+
+    def test_the_answers_go_back_once_and_reach_those_that_build(self):
+        run_id, run = self.asking("One?", "Two?", "Three?", "Four?", approval="ask")
+        self.assertEqual(run["state"], "planning")
+        self.assertEqual(run["group"], "needs_you")
+        self.assertEqual(run["summary"], "4 questions waiting")
+        self.assertEqual(
+            [(r["kind"], r["agent_id"], r["message"]) for r in run["requests"]],
+            [("question", "planner", q) for q in ("One?", "Two?", "Three?", "Four?")],
+        )
+        (planner,) = run["agents"]
+        self.assertEqual(planner["state"], "queued")  # it holds no slot
+        self.assertEqual(self.call("orch_snapshot")["slots"]["used"], 0)
+        first, second, third, fourth = run["requests"]
+        self.assertEqual(protocol.request_answers(first), ("once", "deny"))
+        for code, answer, message in (
+            ("invalid", "run", "x"),
+            ("answer-required", "once", " "),
+        ):
+            self.refused(
+                code,
+                "orch_answer",
+                run_id=run_id,
+                request_id=first["id"],
+                answer=answer,
+                message=message,
+            )
+        self.answer(run_id, first, message="Uno.")
+        self.answer(run_id, second, "deny")
+        self.answer(run_id, third, message="Tres.")
+        self.assertEqual(len(self.engines.called("prompt", "planner")), 1)
+        self.answer(run_id, fourth, "deny")
+        run = self.in_state(run_id, "awaiting_plan")
+        prompts = self.engines.prompts[run_id, "planner"]
+        self.assertIn("ask only what you cannot settle", prompts[0].lower())
+        told = json.loads(prompts[1].split("\n")[1])
+        self.assertEqual(
+            [item["answer"] for item in told], ["Uno.", None, "Tres.", None]
+        )
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.in_state(run_id, "ready")
+        built = self.engines.prompts[run_id, "t1"][0]
+        self.assertIn('- "One?": "Uno."', built)
+        self.assertNotIn("Two?", built)
+
+    def test_zero_or_too_many_questions_are_asked_again_once(self):
+        for questions in ([], ["?"] * 5, ["x" * 301]):
+            with self.subTest(count=len(questions)):
+                self.engines.plans = [{"version": 1, "questions": questions}]
+                run_id = self.start(ask_first=True)
+                run = self.in_state(run_id, "ready")
+                self.assertEqual(run["requests"], [])
+                again = self.engines.prompts[run_id, "planner"][1]
+                self.assertIn("Ask 1 to 4 questions", again)
+
+    def test_questions_are_taken_only_once_and_only_when_asked_for(self):
+        more = {"version": 1, "questions": ["Again?"]}
+        run_id, run = self.asking("One?")
+        self.engines.plans = [more]
+        self.answer(run_id, run["requests"][0], "deny")
+        run = self.in_state(run_id, "ready")
+        self.assertIn(
+            "Ask no questions now", self.engines.prompts[run_id, "planner"][2]
+        )
+        # Without the option they are not a plan.
+        self.engines.plans = [more, more]
+        run_id = self.start()
+        self.assertEqual(self.in_state(run_id, "failed")["reason"], "plan")
+
+    def test_stopping_ends_a_waiting_run_and_a_restart_interrupts_it(self):
+        run_id, _ = self.asking("One?")
+        self.call("orch_stop", run_id=run_id)
+        self.assertEqual(self.view(run_id)["requests"], [])
+        run_id, _ = self.asking("One?")
+        self.shut_down()
+        self.start_coordinator()
+        run = self.view(run_id)
+        self.assertEqual((run["state"], run["reason"]), ("failed", "interrupted"))
+
+    def test_the_command_line_says_how_to_answer(self):
+        run_id, run = self.asking("Which greeting?")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        shown = output.getvalue()
+        self.assertIn("from the planner:\n  Which greeting?\n", shown)
+        self.assertIn(f"answer {run_id} q1 once --reply", shown)
+
+
 class RequiredCheckTests(OrchestratorCase):
     """The user's own checks, which no agent can change."""
 

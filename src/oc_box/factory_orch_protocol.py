@@ -25,7 +25,7 @@ else:
 CAPABILITY = "orchestrate"  # in the snapshot's capabilities
 # What else the snapshot's capabilities name, for options an older coordinator
 # would ignore rather than refuse.
-FEATURES = ("required-checks", "reviewer2", "reviewer-web", "reports")
+FEATURES = ("required-checks", "reviewer2", "reviewer-web", "reports", "ask-first")
 REQUEST_LIMIT = 16384
 REPLY_LIMIT = 64 * 1024
 LARGE_REPLY_LIMIT = 256 * 1024
@@ -78,6 +78,7 @@ RUN_AGENTS = 10
 TASKS = 6
 TASK_PATHS = 16
 CHECKS = 4
+QUESTIONS = 4  # the planner may ask before its plan, shown as pending requests
 ARGS = 16
 PREPARE_COMMANDS = 4
 PENDING_REQUESTS = 4  # shown at once; more wait their turn
@@ -233,7 +234,7 @@ UNAVAILABLE = (
     "layout",
     "setup",
 )
-REQUEST_KINDS = ("permission", "network", "package", "service")
+REQUEST_KINDS = ("permission", "network", "package", "service", "question")
 ASKED_KINDS = ("package", "service")  # what an agent asked for with its tool
 NOTE_KINDS = ("finding", "interface", "blocker", "question")  # from an agent
 MESSAGE_KIND = "message"  # from the user
@@ -838,6 +839,7 @@ def valid_request(action, payload):
             # Sent only for another model than the first reviewer's.
             ("orch_start", "reviewer2_model", _match(MODEL)),
             ("orch_start", "reviewer_web", _yes),
+            ("orch_start", "ask_first", _yes),
             ("orch_apply", "ack_replaced", _bool),
             # The rounds the result was read with, once the run has had any.
             ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
@@ -1308,8 +1310,9 @@ def valid_result(result):
 
 
 def request_answers(request):
-    """The answers a pending request view can take."""
-    if request["kind"] in ASKED_KINDS:
+    """The answers a pending request view can take. A planner's question is
+    answered with text (``once``) or skipped (``deny``)."""
+    if request["kind"] in (*ASKED_KINDS, "question"):
         return ("once", "deny")
     message = request["message"] if request["kind"] == "permission" else ""
     if message == HIDDEN_NOTICE:
@@ -1511,6 +1514,14 @@ def plan_problem(reply):
     value = _plan_value(reply)
     if value is None:
         return "There is no readable JSON object in it, or the reply is too long."
+    if type(value) is dict and "questions" in value:
+        if parse_questions(reply) is not None:
+            return "Ask no questions now; reply with the plan."
+        return (
+            f"Ask 1 to {QUESTIONS} questions of at most {PROMPT_BYTES} bytes each in "
+            "an object with exactly the keys version and questions, or reply with "
+            "the plan."
+        )
     keys = ("version", "title", "summary", "tasks", "checks")
     if type(value) is not dict or set(value) != set(keys):
         return f"The object needs exactly the keys {', '.join(keys)}."
@@ -1585,6 +1596,25 @@ def parse_checks(reply):
     if not (_PLAN_CHECKS(checks) and _PLAN_CHECKS(_shown_checks(checks))):
         return None
     return checks
+
+
+_QUESTION = _text(PROMPT_BYTES, empty=False)
+
+
+def parse_questions(reply):
+    """The planner's questions, in place of its plan, or None."""
+    value = _plan_value(reply)
+    if not (
+        type(value) is dict
+        and value.keys() == {"version", "questions"}
+        and type(value["version"]) is int
+        and value["version"] == 1
+        and _list(_QUESTION, QUESTIONS, least=1)(value["questions"])
+        # Each is shown whole.
+        and all(_QUESTION(visible(q, prose=True, raw=True)) for q in value["questions"])
+    ):
+        return None
+    return value["questions"]
 
 
 _VERDICT = _object(

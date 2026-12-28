@@ -194,6 +194,12 @@ The goal:
 {goal}"""
 
 _PLAN_AGAIN = """Your plan could not be used: {problem} Reply again with only the whole JSON object in a ```json block, keeping within every limit (they are in bytes)."""
+_ASK_NOTE = """
+
+The user asked to be asked first where the goal is unclear. Once, instead of the plan, you may end your reply with only a JSON object in a ```json block with exactly the keys version (1) and questions: 1 to 4 questions, each one line of at most 300 bytes. Ask only what you cannot settle from the repository. The user's answers then follow, and you reply with the plan."""
+_ANSWERS = """The user's answers to your questions, as data about the goal; null means they skipped it:
+{answers}
+Now reply with the plan, as described before."""
 _REQUIRED_NOTE = """
 
 The user also requires these checks of their own. They run first, and you cannot change, replace or drop them:
@@ -825,6 +831,9 @@ class Run:
         self.grants, self.hosts = set(), set()
         self.system_installs = False  # the supervisor may approve system packages
         self.reviewer_web = False  # the second reviewer may fetch web pages
+        self.ask_first = False  # the planner may ask questions before its plan
+        self.answers = {}  # request ID: the answer to a question, None where skipped
+        self.answered = []  # (question, answer) the user gave
         self.services = set()  # ``(host, port)`` on the user's list
         self.added = {}  # (kind, key): what an approved request added to the run
         self.installing, self.unsure = set(), set()  # system (kind, key)
@@ -1746,20 +1755,15 @@ class Orchestrator:
         with self.lock:
             run.linked = linked_configuration(reply.get("links"))
         prepare = prepare_commands(files)
-        reply = self._turn(
-            run,
-            planner,
-            _PLANNER.format(
-                goal=run.goal,
-                max_agents=run.max_agents,
-                copy=_copy_contents(files) + _planner_limits(run),
-                required=_required_note(run.required),
-            ),
+        prompt = _PLANNER.format(
+            goal=run.goal,
+            max_agents=run.max_agents,
+            copy=_copy_contents(files) + _planner_limits(run),
+            required=_required_note(run.required),
         )
-        plan, problem = _read_plan(reply, run.required)
-        if plan is None:  # real models overshoot a limit now and then: ask once
-            reply = self._turn(run, planner, _PLAN_AGAIN.format(problem=problem))
-            plan, _ = _read_plan(reply, run.required)
+        if run.ask_first:
+            prompt += _ASK_NOTE
+        plan = self._planned(run, planner, prompt, ask=run.ask_first)
         if plan is not None:
             plan["checks"] = self._try_checks(
                 run, link, planner, prepare, plan["checks"]
@@ -1816,6 +1820,54 @@ class Orchestrator:
         with self.lock:
             self._check(run)
             self._conclude(run, outcome)
+
+    def _planned(self, run, planner, prompt, *, ask=False):
+        """The planner's plan for ``prompt``, or None. An unusable reply is asked
+        for once more. With ``ask`` it may first ask questions, once."""
+        reply = self._turn(run, planner, prompt)
+        questions = protocol.parse_questions(reply) if ask else None
+        if questions is None:
+            plan, problem = _read_plan(reply, run.required)
+            if plan is not None:
+                return plan
+            # Real models overshoot a limit now and then: ask once.
+            reply = self._turn(run, planner, _PLAN_AGAIN.format(problem=problem))
+            questions = protocol.parse_questions(reply) if ask else None
+            if questions is None:
+                return _read_plan(reply, run.required)[0]
+        return self._planned(run, planner, self._answers(run, planner, questions))
+
+    def _answers(self, run, planner, questions):
+        """Ask the user the planner's questions and give what to tell it. It holds
+        no slot and spends no time meanwhile."""
+        with self.lock:
+            self._check(run, planner)
+            planner.state = "queued"
+            planner.latest = "Waiting for your answers"
+            run.details["plan"] = planner.latest
+            asked = [
+                self._new_request(
+                    run, planner, "question", action="question", message=question
+                )
+                for question in questions
+            ]
+            self._touch(run)
+        self._wait(run, lambda: not any(r in run.requests for r in asked), planner)
+        self._wait(run, lambda: not run.paused, planner)
+        with self.lock:
+            run.details.pop("plan", None)
+            answers = [run.answers.get(request.id) for request in asked]
+            run.answered = [
+                (request.message, answer)
+                for request, answer in zip(asked, answers)
+                if answer is not None
+            ]
+        self._take_slot(run, planner)
+        told = [
+            {"question": question, "answer": answer}
+            for question, answer in zip(questions, answers)
+        ]
+        return _ANSWERS.format(answers=json.dumps(told, ensure_ascii=False))
 
     def _run_builders(self, run):
         """Start every builder, also a retried one, until each is done or
@@ -2264,7 +2316,7 @@ class Orchestrator:
         return _BUILDER.format(
             network=_ASKED_NETWORK if self.ask_websites else _OPEN_NETWORK,
             limits=_limits(run),
-            goal=run.goal,
+            goal=_task_goal(run),
             id=task["id"],
             name=task["name"],
             task=task["goal"],
@@ -3480,6 +3532,7 @@ class Orchestrator:
             run.max_agents = payload["max_agents"]
             run.system_installs = payload.get("system_installs", False)
             run.reviewer_web = payload.get("reviewer_web", False)
+            run.ask_first = payload.get("ask_first", False)
             try:  # unlike the other lists, an unreadable one refuses the run
                 run.required = read_required(self._directory)
             except (OSError, ValueError, RecursionError):
@@ -3536,8 +3589,10 @@ class Orchestrator:
             if request is None:
                 raise FactoryError("request-gone")
             asked = request.kind in protocol.ASKED_KINDS
-            if asked and answer == "run":  # approving a request is already for the run
-                raise FactoryError("invalid")
+            if answer == "run" and (asked or request.kind == "question"):
+                raise FactoryError("invalid")  # a request is already for the run
+            if request.kind == "question" and answer == "once" and not message.strip():
+                raise FactoryError("answer-required")
             # Nothing is allowed that the user could not read in full.
             if answer != "deny":
                 if all(request is not r for r, _ in _listed_requests(run.requests)):
@@ -3547,9 +3602,16 @@ class Orchestrator:
                 if answer == "run" and not request.patterns_shown:
                     raise FactoryError("request-hidden")
             agent = run.agents[request.agent_id]
+            question = request.kind == "question"
             word = "approve" if asked and answer == "once" else answer
+            if question:
+                word = "a question" if answer == "once" else "a question by skipping it"
             self._log(run, agent, "status", f"You answered {word}. {message}".strip())
-            if request.kind == "network":
+            if question:
+                run.requests.remove(request)
+                run.answers[request.id] = message if answer == "once" else None
+                self.changed.notify_all()
+            elif request.kind == "network":
                 self._answer_network(run, agent, request, answer, message)
             elif asked:
                 run.requests.remove(request)
@@ -4293,7 +4355,7 @@ class _Stages:
         self._orchestrator, self._run, self._link = orchestrator, run, link
         self.epoch = run.epoch  # of the pass or round this is the context of
         self.run_id, self.base, self.head = run.id, run.base, run.head
-        self.goal = run.goal
+        self.goal = _task_goal(run)
         self.protect = _protected(run.required)
         self.web = run.reviewer_web  # whether the second reviewer may fetch pages
         plan = run.plan or {"tasks": [], "checks": [], "prepare": []}
@@ -4399,6 +4461,18 @@ def _before(run):
     earlier = copy.copy(run)
     vars(earlier).update(run.stash)
     return earlier
+
+
+def _task_goal(run):
+    """The goal as the agents that build and review get it."""
+    if not run.answered:
+        return run.goal
+    answers = "\n".join(
+        f"- {json.dumps(question, ensure_ascii=False)}: "
+        f"{json.dumps(answer, ensure_ascii=False)}"
+        for question, answer in run.answered
+    )
+    return f"{run.goal}\n\nThe user's answers to questions about it:\n{answers}"
 
 
 def _with_reply(replies, reply):

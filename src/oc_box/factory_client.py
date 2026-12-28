@@ -24,7 +24,7 @@ REPLY_LIMIT = 64 * 1024
 STATUS_REPLY_LIMIT = 96 * 1024
 VERSION = 1
 # Options of a request that a coordinator from before them calls invalid.
-NEWER_OPTIONS = {"orch_start": ("reviewer2_model", "reviewer_web")}
+NEWER_OPTIONS = {"orch_start": ("reviewer2_model", "reviewer_web", "ask_first")}
 
 ERRORS = {
     "unavailable": "Factory is not available for this workspace.",
@@ -46,6 +46,7 @@ ERRORS = {
     "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
     "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
     "request-gone": "That question no longer waits for an answer.",
+    "answer-required": "Type your answer, or deny to skip the question.",
     "request-hidden": "'run' is not offered for this request, so nothing was allowed. Answer once, or deny.",
     "request-unreadable": "Not all of this request can be shown, so nothing was allowed. It can only be denied.",
     "request-later": "That question is not shown yet. Answer the ones shown first.",
