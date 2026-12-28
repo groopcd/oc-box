@@ -583,7 +583,9 @@ class VerifyTests(SeamFixture):
                 ("passed", "not-run", 0),
             ],
         )
-        self.assertTrue(ctx.outputs["check 0"].endswith("END\n"))
+        # On a kernel older than Linux 7.1 a note follows the check's own output.
+        output = ctx.outputs["check 0"].removesuffix("\n" + engine_stages._NO_SOCKETS)
+        self.assertTrue(output.endswith("END\n"))
         self.assertIn("checks", ctx.result["apply"]["blockers"])
         self.assertFalse(ctx.result["apply"]["allowed"])
         self.assertIn("one.txt", ctx.diff)
