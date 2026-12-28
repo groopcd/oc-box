@@ -2117,18 +2117,43 @@ The orchestrator needs:
 * An OpenCode 2.x workspace, opened with `oc-box start` or `oc-box web`.
 * A project folder that is the top folder of a Git repository with at least one
   commit.
-* On the host, Linux 7.1 or later on x86_64, with Landlock enabled (ABI 9 or
-  later). The container uses the host kernel; check with `uname -r`.
+* On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled.
+  The container uses the host kernel; check with `uname -r`. Before Linux 7.1
+  agents cannot use Unix sockets; see `factory — Linux 6.12 to 7.0`.
 * A rootless Podman workspace container that allows its user to create
   unprivileged user namespaces, private mounts and networks, and a system call
   filter.
 * A model agents can use; see `factory — models, sign-ins and spending`.
 
 There is no weaker fallback. If any part of the sandbox cannot be set up, the run
-fails with a fixed reason, for example that the agent sandbox needs Linux 7.1 or
+fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or
 later, and no agent runs. `auto` permissions and starting right away change
 nothing about this. The orchestrator has been exercised with rootless Podman on
 openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+
+### factory — Linux 6.12 to 7.0
+
+Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a
+system folder, such as the socket of a database or another service. So on these
+kernels agents and checks cannot create Unix sockets at all: `socket(AF_UNIX)`
+fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback
+and stream or sequenced-packet socket pairs still work, which covers ordinary
+subprocesses.
+
+These do not work there:
+
+* Python's `multiprocessing` with `forkserver`, which is the default on Linux
+  from Python 3.14, also for `ProcessPoolExecutor`; and
+  `multiprocessing.Manager`.
+* A server that listens on a socket path, and a client that connects to one,
+  such as a local database reached that way.
+* Other tools that need such a socket, for example some test daemons and
+  headless browsers.
+
+A check that needs one fails there even when the code is right, and a failed
+check blocks apply. The run shows a warning before you approve its plan, its
+agents are told not to work around the limit, and the output of a check that did
+not pass says that sockets may be why. On Linux 7.1 or later nothing is limited.
 
 ### factory — starting a run
 
@@ -3109,6 +3134,8 @@ Inside an agent's sandbox:
 * `ps`, `pkill` and libraries such as `psutil` fail, so tests that use them fail.
 * There are no new pseudo-terminals, no `/dev/tty` and no GPU, KVM or other
   special devices, and no mounting, new namespaces or containers.
+* Before Linux 7.1 there are no new Unix sockets; see
+  `factory — Linux 6.12 to 7.0`.
 * System folders are read-only, so an agent cannot install system packages
   itself; it can ask for them.
 * Of your workspace home, agents see language toolchain folders such as

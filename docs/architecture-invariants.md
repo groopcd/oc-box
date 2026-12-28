@@ -424,12 +424,21 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   file name, not an edit in place.
 - **Factory agent sandbox (`factory_sandbox.py`, `factory_agent.py`,
   `factory_result.py`):** An agent runs stock OpenCode in private user, mount,
-  network, IPC, UTS and PID namespaces, with Landlock ABI 9 (Linux 7.1) and a
-  seccomp filter. Every step must succeed or nothing runs; never add a weaker
-  fallback, and never let `auto` permissions or start-right-away widen it. The
+  network, IPC, UTS and PID namespaces, with Landlock ABI 6 (Linux 6.12) or
+  later and a seccomp filter, on x86_64 or arm64 with 64-bit pointers. Every step
+  must succeed or nothing runs; never add a weaker fallback, and never let `auto` permissions or start-right-away widen it. The
   project, the workspace home (except toolchain folders and, read only, the
   folders of the OpenCode setup that `factory_setup` names), added volumes and
   private system files are hidden, and only the agent's folder is writable.
+  - Only Landlock ABI 9 (Linux 7.1) judges `connect()` to a socket file. Below
+    it the command and the launch's first process create no Unix socket: no
+    `socket(AF_UNIX)`, only stream and seqpacket `socketpair`, and a socket as
+    standard stream is refused. Never give one back by another route (`io_uring`,
+    a descriptor handed in, a newer system call) without something that keeps it
+    inside. The forwarder alone keeps the full filter. A run on such a kernel
+    says so to the user and to its agents.
+  - Another architecture needs its own system call numbers, checked against the
+    kernel's headers and run on a real or emulated kernel.
   - Never grant a tree that holds `/etc`, `/opt` or `/usr/local`. A mask is
     dropped when its file is replaced from outside, so only files public at
     launch get a rule, each checked on the descriptor the rule is made from.
