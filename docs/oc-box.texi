@@ -776,6 +776,12 @@ Options of @code{goal}:
 @item
 @code{--model} sets the model for all roles. @code{--planner}, @code{--builder} and @code{--reviewer} override one role. Without @code{--model}, give all three. A model is @code{provider/model} or @code{provider/model#variant}.
 @item
+@code{--reviewer2 MODEL} gives the second reviewer another model; by default both use the first one's. Its provider receives the changes and the project files it reads. If it cannot be used, its review is missing, which blocks apply; the first model is never used instead.
+@item
+@code{--reviewer-web} lets the second reviewer, and no other, fetch web pages to check facts; see @code{factory — checks, reviews and apply}.
+@item
+@code{--ask-first} lets the planner ask you up to four questions, once, before its plan. Answer each with @code{answer RUN_ID REQUEST_ID once --reply}, or skip it with @code{answer RUN_ID REQUEST_ID deny}. The planner holds no agent slot and no time counts while it waits; @code{stop-run} ends a waiting run, and a restart of Factory interrupts it. Your answers go to the planner and, as part of the goal, to the builders and reviewers. Any program in the workspace can answer, as it can approve. With @code{--approval start} the run still starts after the plan.
+@item
 @code{--approval ask} (default) waits for you to approve the plan; @code{start} does not.
 @item
 @code{--permissions ask} (default) or @code{auto}; see @code{factory — plan approval and permissions}.
@@ -797,7 +803,7 @@ A workspace keeps at most four unfinished runs, including runs whose changes wai
 
 Both are chosen for each run.
 
-With plan approval @code{ask}, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run, the commands that install dependencies and the MCP servers builders get (see @code{factory — MCP servers and their keys}). Start the agents with @code{approve-plan} or with the approve action in the screens. A plan cannot be edited: stop the run and start again with a clearer goal. With @code{start}, agents start as soon as the plan is made.
+With plan approval @code{ask}, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run, the commands that install dependencies and the MCP servers builders get (see @code{factory — MCP servers and their keys}). Start the agents with @code{approve-plan} or with the approve action in the screens. To change a waiting plan, comment on it with @code{revise-plan RUN_ID} (read from stdin) or **Ask for changes** in the screens; the planner sends a new revision, and the old one can no longer be approved. A plan can be revised five times. A revision may remove the planner's own checks, and the plan lists each command removed; your required checks stay. Where the planner cannot revise it (an unreadable reply twice, a spent budget, a time limit or a lost planner), the plan stays as it was. With @code{start}, agents start as soon as the plan is made.
 
 The planner is told that a check copy holds only the system's tools and what the dependency files in the project's top folder install. Before the plan is offered, or before agents start with @code{start}, its checks run once on your committed code, unchanged, in such a copy. When one does not pass, the planner sees its name, exit status and the end of its output, and may revise the checks once. It can give a failing check a new command under the same name, and add checks while there is room for four; it may keep one that should fail until the work is done. It cannot drop a check: one it leaves out is kept. The plan says for each check whether it passes or fails on the unchanged code now, shows the original command of each one the planner replaced, and says which it tried to drop.
 
@@ -991,7 +997,7 @@ A builder that fails, reaches a limit, or reports a blocker without changing any
 
 A retry is offered only once the last attempt is confirmed stopped and its copy removed, and while the run's own limit is not used up; @code{show} says when it is not. Nothing is ever retried by itself. What an attempt did outside its copy, such as posts through MCP tools, installed system packages or calls to services, is not undone. The resolver waits in the same way when it fails or leaves a conflict, and can be retried but not dropped. In a fix round or a move there is no waiting: a resolver or fixer that fails, reaches a limit or leaves a conflict ends that round, and the result it started from is kept. A failing planner, a lost workspace container or engine, and @code{oc-box stop} still end the run, and so does a restart of Factory while it waits. Where the combined changes were already described, the run keeps them to be verified again (see @code{factory — moving and verifying again}).
 
-@code{delete-run RUN_ID --confirm} removes an applied, discarded, failed or stopped run from the list, and @code{clear-finished --confirm} removes all of those at once. A run whose checks failed or whose verification did not finish loses the work it keeps. Without @code{--confirm} they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. @code{clear-finished} also removes the program folders that earlier releases left in the workspace home (and under @code{/root}, where @code{v2.1.338.dev0} kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
+@code{delete-run RUN_ID --confirm} removes an applied, discarded, failed or stopped run from the list (a saved run report stays), and @code{clear-finished --confirm} removes all of those at once. A run whose checks failed or whose verification did not finish loses the work it keeps. Without @code{--confirm} they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. @code{clear-finished} also removes the program folders that earlier releases left in the workspace home (and under @code{/root}, where @code{v2.1.338.dev0} kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
 
 A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. Asking again never takes an objection back: if the first reply asked for changes or listed findings, the review requests changes, and a second reply can approve only if the first one already plainly did. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated unless you verify again. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder, the resolver or the fixer, and 15 for each installation or check command.
 
@@ -999,7 +1005,7 @@ A plan or review that cannot be read is asked for once more, saying what was wro
 
 @code{/factory}, or **Open Factory** in the command palette, shows Factory as screens of the running OpenCode terminal. @code{esc} goes back.
 
-| Screen | Keys | | --- | --- | | Runs, grouped by what they need | arrows and @code{enter} open a run; @code{n} new goal; @code{o} models; @code{c} clear finished runs; @code{s} start Factory when it is not running | | New goal, several lines of text | @code{ctrl+s}, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions | | One run | read @code{p} plan, @code{r} results, @code{d} changes, @code{w} waiting questions, @code{t} transcripts, @code{o} check output, @code{n} notes; @code{z} pause or resume; @code{g} message an agent; @code{e} retry a failed agent; @code{s} stop an agent, the run or a round, or drop a failed task; @code{f} start a fix round; @code{m} move onto your newer commit; @code{v} verify again; @code{y} apply; @code{x} discard; @code{X} remove | | A question | @code{o} allow once (approve a package or service), @code{R} allow for this run, @code{d} deny, with an optional reply |
+| Screen | Keys | | --- | --- | | Runs, grouped by what they need | arrows and @code{enter} open a run; @code{n} new goal; @code{o} models; @code{c} clear finished runs; @code{s} start Factory when it is not running | | New goal, several lines of text | @code{ctrl+s}, then a model and variant for the planner, builders and reviewers, agents at once, plan approval, permissions and more options: a second reviewer model, web access for reviewer 2 and questions first | | One run | read @code{p} plan, @code{r} results, @code{d} changes, @code{w} waiting questions, @code{t} transcripts, @code{o} check output, @code{n} notes; @code{z} pause or resume; @code{g} message an agent; @code{e} retry a failed agent; @code{s} stop an agent, the run or a round, or drop a failed task; @code{f} start a fix round, ticking reviewer findings and adding line comments as @code{path:12: text}; @code{m} move onto your newer commit; @code{v} verify again; @code{y} apply; @code{x} discard; @code{X} remove | | A question | @code{o} allow once (approve a package or service), @code{R} allow for this run, @code{d} deny, with an optional reply; a planner's question takes @code{a} to answer and @code{d} to skip | | A waiting plan | @code{c} ask for changes, @code{a} approve |
 
 A plan or a question is approved or allowed only after all of it has been on screen, a second after the last row. Jumping to the end does not count, nor do rows under a dialog or a toast. Stop, discard and remove use a list that starts on keeping what there is. A finished run that keeps no results is only removed.
 
@@ -1076,7 +1082,13 @@ The checks in the plan, at most four, run offline on a fresh copy: dependencies 
 
 A failed check fails the run, which names it, and those changes can never be applied; a fix round can make new ones (see @code{factory — fix rounds}). The run keeps its work until you discard it: @code{diff} and @code{show} still give the diff, the changed and flagged files and the reviews, and @code{output RUN_ID CHECK} what the checks printed. As for changes waiting to be applied, review findings and check output last only while the coordinator runs. An earlier release shows such a run as waiting to be applied, with apply blocked by the failed check.
 
-Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. When a review requests changes, applying needs @code{--ack-findings}. When the planner replaced a check, applying needs @code{--ack-replaced}. A missing or unreadable review blocks apply.
+Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. They decide nothing about claims the repository cannot settle, such as a latest version or how an outside service behaves, do not take a builder's word for them, and list them in their notes after @code{Not checked:}; this needs no confirmation, and a model may not follow it.
+
+Reviewers have no network. With @code{--reviewer-web}, the second one alone may fetch web pages (@code{webfetch}), with open network access, or a question per website where Factory asks about each; it gets no web search, shell, setup, MCP server or local service, and your rules that refuse pages stay. A page can mislead it, and it can send out what it reads, which includes the changes and project files. The first reviewer stays without network, and any reviewer's requested changes need your confirmation, so the second one cannot lift the first one's objection. The run says that reviewer 2 has web access, and its notes start @code{Had web access.}
+
+Results also show the final replies of the builders, the resolver and fixers, where bugs they found and did not fix are said first. They are the agents' own claims, not checked, and are kept only while the coordinator runs.
+
+When a review requests changes, applying needs @code{--ack-findings}. When the planner replaced a check, applying needs @code{--ack-replaced}. A missing or unreadable review blocks apply.
 
 Files that could run or instruct later are flagged: for example OpenCode settings and plugins, Git hooks, CI, build files, scripts, executables, symbolic links, ignore rules, files your ignore rules hide, and content that is binary or too large to show. Read them; applying then needs @code{--ack-flags}. At most 100 flagged entries are listed, most pressing first, with folders of many files summed up. You can still apply when there are more, and the diff shows every changed file, binary and very large ones by size and hash. A submodule change, an unsafe path, a link leaving the project or a diff over 8 MiB fails the run.
 
@@ -1105,6 +1117,41 @@ If an apply was interrupted, @code{show} offers @code{recover RUN_ID}. It puts y
 
 @code{v2.1.338.dev0} could discard such a run, which took away its @code{recover}. Your original files are still in @code{oc-box-apply} inside the Git folder: take another run as far as @code{apply}, which then reports the unfinished apply and offers @code{recover}.
 
+@section factory — required checks
+
+You can require your own checks of every run of a workspace. Only this host command changes them; nothing in the workspace, the screens or a run can.
+
+@example
+oc-box factory checks
+oc-box factory checks --add unit --protect 'tests/*' -- python -m unittest
+oc-box factory checks --remove unit
+@end example
+
+@code{--add NAME} requires the command after @code{--}, run without a shell, and replaces a check of that name. A workspace requires at most four checks, and they share the limit of four with the checks the planner proposes: the planner is told yours and how many it may add, and it cannot change or drop them. Screens and results mark them @code{yours}. They run first in every check copy, so that a check the planner wrote cannot rewrite what yours runs.
+
+Required checks are also tried on the unchanged code. Where one fails there, the plan says so and the result can only be applied if the agents make it pass; a run started with @code{--approval start} then waits for your approval instead. Builders are given the commands, and reviewers are told to look for changes that make such a check pass without doing the work.
+
+This fixes which command runs, not what the project's code does when it runs: a @code{Makefile}, @code{conftest.py} or a module the agents wrote, which shadows the tool, can make a check pass. @code{--protect GLOB} helps: a change to a matching path, added, changed, deleted or renamed, is flagged @code{required-check}, listed first and needs @code{--ack-flags} before apply. @code{*} also matches @code{/}, and each check takes at most eight globs. The reviewers and the other flags help too.
+
+Applying reads your checks again. Every check required now, with the command and globs it has now, must be among those the run passed on the result being applied, or apply refuses with a message naming the change. Removing a check does not block. A list that cannot be read refuses to start and to apply.
+
+@code{--add} refuses while a coordinator of an earlier release runs, which would not enforce it; run @code{oc-box factory shutdown} or @code{oc-box stop} first. An earlier oc-box release ignores the required checks, so they do not protect a workspace after a downgrade. A restored workspace keeps them.
+
+@section factory — saved run reports
+
+Off by default. Only this host command turns reports on, reads and removes them:
+
+@example
+oc-box factory reports                  # the setting and the saved reports
+oc-box factory reports --on             # or --off
+oc-box factory reports --show RUN_ID
+oc-box factory reports --remove RUN_ID  # or --clear
+@end example
+
+While they are on for a workspace, the coordinator writes one report per run in the private @code{factory/reports/} folder of the workspace's state, when a plan is offered, when a run becomes ready, failed or stopped, and on apply and discard. A report holds the run's ID, times, base and head, models and options, goal, plan, check results with the last 16 KiB of each output, reviews, changed and flagged paths, conflicts, outcome, the confirmations given at apply and your plan and fix comments. It never holds the diff, transcripts, final replies, agent notes, permission questions or commands, package or service requests, grants or keys. Goals and check output can contain secrets committed to the project.
+
+Turning reports off keeps what exists. The newest 50 are kept. @code{delete-run}, @code{clear-finished} and making room for new runs keep them; @code{purge} and uninstall remove them. Full backups include them, encrypted, and a restore does not bring them back. A report is never read back into a run or a decision, and nothing inside the workspace can turn reports on, read or remove them. A report that cannot be written adds a line to the run's notes and stops nothing.
+
 @section factory — fix rounds
 
 For any result not yet applied, you can have Factory try to fix it: @code{f} in the dashboard and on the @code{/factory} screens, **Fix** in Studio, or:
@@ -1114,6 +1161,17 @@ oc-box factory fix RUN_ID            # says what a round does and costs
 oc-box factory fix RUN_ID --confirm
 printf '%s\n' 'Greet by name.' | oc-box factory fix RUN_ID -m --confirm
 @end example
+
+To say what to change on particular lines, comment on the diff, or pick the reviewer findings the fixer settles, as @code{show} numbers them:
+
+@example
+printf '%s\n' 'app.py:12: Keep the old name.' 'app.py:old:30: This was needed.' \
+  'docs/usage.md: Say how to run it.' |
+  oc-box factory fix RUN_ID --comments --head HEAD_COMMIT --confirm
+oc-box factory fix RUN_ID --finding r1:2 --finding r2:1 --confirm
+@end example
+
+@code{--comments} reads one comment per line: @code{path:12:} for a line of the new file, @code{path:old:12:} for a removed or unchanged line of the old one and @code{path:} for a whole file, at most 12 of 500 bytes each, on the result named by @code{--head}. A line or file that is not in the result's diff is refused. The fixer gets your comments as instructions, each with the diff line it is about as data, and with comments or @code{--finding} (at most 10) it is given only the findings you picked, not every requested change. The reviewers get your comments as part of the goal. In the screens, tick the findings; in Studio, select a line of the diff to comment on it, and in the dashboard and @code{/factory} screens type comments as above. Drafts stay in the screen until the round starts.
 
 @code{-m} sends a message read from stdin. It is optional when a check failed or a reviewer asked for changes. Otherwise it is required: reviewers can approve a result that is still wrong, and then only you can say what to change. The fixer gets your message, and so do the reviewers of this and later rounds, as your instruction, so that they do not object to what you asked for. Every result and apply screen lists those messages, since a program in the workspace can start rounds too. A run can have two fix rounds, and each has an allowance of its own: 150 model requests and 4 million tokens. Only you start a round; nothing starts one by itself.
 
@@ -1160,7 +1218,7 @@ Starting a run, applying and recovering need the workspace open.
 
 Logging out of the host may end the coordinator or the container; this depends on the system and has not been tested.
 
-The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in @code{orch-v1.json}, and which runs had a check replaced, in @code{replaced-v1.json}. An earlier release reads such a run as one whose checks failed, so it cannot apply it. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only. Changes waiting to be applied, and those of runs whose checks failed, are kept in the workspace's private home.
+The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in @code{orch-v1.json}, which runs had a check replaced, in @code{replaced-v1.json}, and which required checks each result passed, in @code{required-verified.json}. An earlier release reads a run with a replaced check as one whose checks failed, so it cannot apply it. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only, except in a saved run report that you turned on (see @code{factory — saved run reports}). Changes waiting to be applied, and those of runs whose checks failed, are kept in the workspace's private home.
 
 While the container keeps running, the coordinator stays as long as a run is unfinished or keeps work after failed checks, including one whose changes wait for you, so that its plan, findings and check output are there when you come back. It holds up neither quitting nor starting, @code{reset} or @code{backup}. It exits:
 
