@@ -2355,9 +2355,16 @@ The orchestrator needs:
 There is no weaker fallback.  If any part of the sandbox cannot be set
 up, the run fails with a fixed reason, for example that the agent
 sandbox needs Linux 6.12 or later, and no agent runs.  ‘auto’
-permissions and starting right away change nothing about this.  The
-orchestrator has been exercised with rootless Podman on openSUSE
-Tumbleweed only; other distributions may restrict user namespaces.
+permissions and starting right away change nothing about this.  Whole
+runs have been exercised with rootless Podman on openSUSE Tumbleweed
+only.  The agent sandbox was also checked inside workspaces on Debian 13
+and Ubuntu 26.04 hosts.  Other systems may restrict user namespaces.
+
+Ubuntu restricts them for ordinary programs through AppArmor.  On 26.04
+that does not stop a rootless Podman workspace, whose runtime ‘crun’ is
+allowed to use them.  Where such a restriction does apply to the
+workspace, the run fails saying that the sandbox needs unprivileged user
+namespaces.
 
 4.17 factory — Linux 6.12 to 7.0
 ================================
@@ -8515,20 +8522,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options280857
-Node: Lifecycle and persistence385163
-Node: Distribution images388602
-Node: Sessions and recovery394261
-Node: Devices and host permissions401349
-Node: Resource reports403706
-Node: Configuration and environment406068
-Node: Files427259
-Node: Exit status438257
-Node: Examples439665
-Node: Troubleshooting441833
-Node: Installation and manuals455335
-Node: Authors and license466126
-Node: See also466733
+Node: Options281237
+Node: Lifecycle and persistence385543
+Node: Distribution images388982
+Node: Sessions and recovery394641
+Node: Devices and host permissions401729
+Node: Resource reports404086
+Node: Configuration and environment406448
+Node: Files427639
+Node: Exit status438637
+Node: Examples440045
+Node: Troubleshooting442213
+Node: Installation and manuals455715
+Node: Authors and license466506
+Node: See also467113
 
 End Tag Table
 

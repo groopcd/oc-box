@@ -689,7 +689,9 @@ A rootless Podman workspace container that allows its user to create unprivilege
 .IP "\(bu" 2
 A model agents can use; see \fBfactory — models, sign\-ins and spending\fR\&.
 .PP
-There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or later, and no agent runs. \fBauto\fR permissions and starting right away change nothing about this. The orchestrator has been exercised with rootless Podman on openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or later, and no agent runs. \fBauto\fR permissions and starting right away change nothing about this. Whole runs have been exercised with rootless Podman on openSUSE Tumbleweed only. The agent sandbox was also checked inside workspaces on Debian 13 and Ubuntu 26.04 hosts. Other systems may restrict user namespaces.
+.PP
+Ubuntu restricts them for ordinary programs through AppArmor. On 26.04 that does not stop a rootless Podman workspace, whose runtime \fBcrun\fR is allowed to use them. Where such a restriction does apply to the workspace, the run fails saying that the sandbox needs unprivileged user namespaces.
 .SS factory — Linux 6.12 to 7.0
 .PP
 Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a system folder, such as the socket of a database or another service. So on these kernels agents and checks cannot create a Unix socket to listen or connect with: \fBsocket(AF_UNIX)\fR fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback and stream or sequenced\-packet socket pairs still work, which covers ordinary subprocesses.
