@@ -127,6 +127,7 @@ export const REFUSED_TEXT = {
   "not-offered": "That is not offered for this run now. Read the run again.",
   "message-required": "No check failed and no reviewer asked for changes, so say what to change.",
   "rounds-used": "This run has had both of its fix rounds.",
+  "no-rounds-left": "This run has had all 6 rounds, so no more can be started.",
   "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
   "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
   "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",

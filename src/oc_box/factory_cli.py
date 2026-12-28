@@ -756,8 +756,11 @@ def _orchestrate(box, client, path, data, args):
         shown = ask("orch_run", {**run, "extras": True, "rounds": True})["run"]
         latest = shown.get("round") or {"number": 0, "fixes": 0}
         if not (offer := protocol.offered(shown, action)):
-            used = action == "fix" and latest["fixes"] >= protocol.ROUNDS
-            code = "rounds-used" if used else "not-offered"
+            code = "not-offered"
+            if latest["number"] >= protocol.RUN_ROUNDS:
+                code = "no-rounds-left"
+            elif action == "fix" and latest["fixes"] >= protocol.ROUNDS:
+                code = "rounds-used"
             raise box.BoxError(client.ERRORS[code])
         if action == "fix" and args.again:
             text = shown["result"].get("unused_message", "")

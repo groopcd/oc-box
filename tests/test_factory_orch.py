@@ -3679,6 +3679,45 @@ class RoundRaceTests(RoundCase):
                 self.until(lambda: "fix" in self.offered(run_id))
                 self.call("orch_discard", run_id=run_id)
 
+    def test_identical_starts_at_once_make_one_run(self):
+        ready = self.host.owner_ready
+
+        def both_asking(barrier):
+            def owner_ready():
+                if threading.current_thread() is not self.orchestrator._ticker:
+                    barrier.wait()  # both are past the first look at the key
+                return ready()
+
+            return owner_ready
+
+        def start(arguments, replies):
+            try:
+                reply = self.orchestrator.handle("orch_start", arguments)
+                replies.append(reply["run_id"])
+            except factory_client.FactoryError as error:
+                replies.append(error.code)
+
+        for name, goal, runs in (("same", None, 1), ("other goal", "Other.", 1)):
+            with self.subTest(name=name):
+                first = self.start_arguments()
+                second = {**first, "goal": goal or first["goal"]}
+                self.host.owner_ready = both_asking(threading.Barrier(2, timeout=10))
+                before, replies = len(self.orchestrator.runs), []
+                threads = [
+                    threading.Thread(target=start, args=(arguments, replies))
+                    for arguments in (first, second)
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(20)
+                self.host.owner_ready = ready
+                self.assertEqual(len(self.orchestrator.runs) - before, runs, replies)
+                if goal:
+                    self.assertIn("request-conflict", replies)
+                else:
+                    self.assertEqual(replies[0], replies[1])
+
     def test_what_a_stopped_round_sends_late_changes_nothing(self):
         run_id = self.done(findings=True)
         before = self.kept(run_id)
@@ -4360,6 +4399,48 @@ class MoveRoundTests(RoundCase):
                 blocked = "checkout" in run["result"]["apply"]["blockers"]
                 self.assertEqual(blocked, outcome != "unmoved")
                 self.call("orch_discard", run_id=run_id)
+
+    def test_a_run_has_six_rounds_of_any_kind_and_two_of_them_fixes(self):
+        run_id = self.done(check="failed")
+        self.moved = {"unmoved": True}
+        self.engines.override["stage-fixed"] = lambda link, args: {"unchanged": True}
+        for number, kind in enumerate(("fix", "fix", *["move"] * 4), 1):
+            request = {"run_id": run_id, "head": HEAD, "round": number}
+            if kind == "fix":
+                request["message"] = ""
+            self.call(f"orch_{kind}", **request)
+            run = self.ran(run_id)
+            if number == 2:
+                self.assertEqual(self.offered(run_id), ["move"])
+                self.assertTrue(
+                    run["round"]["text"].endswith(" Both fix rounds are used.")
+                )
+                self.refused(
+                    "rounds-used",
+                    "orch_fix",
+                    run_id=run_id,
+                    head=HEAD,
+                    round=3,
+                    message="",
+                )
+        self.assertEqual(self.offered(run_id), [])
+        limit = "All 6 rounds of this run are used, so no more can be started."
+        self.assertTrue(run["round"]["text"].endswith(limit), run["round"])
+        for action, number in (("orch_move", 7), ("orch_move", 6), ("orch_fix", 7)):
+            request = {"run_id": run_id, "head": HEAD, "round": number}
+            if action == "orch_fix":
+                request["message"] = "More."
+            self.refused("no-rounds-left", action, **request)
+        cli = self.command_line(run_id)
+        self.assertIn(limit, cli("show", json=False))
+        with self.assertRaisesRegex(RuntimeError, "all 6 rounds"):
+            cli("move", confirm=True)
+        # Also where a round starts, whatever asks for it.
+        run = self.orchestrator.runs[run_id]
+        with self.orchestrator.lock:
+            with self.assertRaises(factory_client.FactoryError):
+                self.orchestrator._start_round(run, lambda ctx: None, "verify")
+        self.assertEqual((run.rounds, run.fixes, run.stash), (6, 2, None))
 
     def test_the_command_line_confirms_a_move(self):
         run_id = self.done()

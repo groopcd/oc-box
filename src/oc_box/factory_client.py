@@ -55,6 +55,7 @@ ERRORS = {
     "message-required": "No check failed and no reviewer asked for changes, so say "
     "what to change.",
     "rounds-used": "This run has had both of its fix rounds.",
+    "no-rounds-left": "This run has had all 6 rounds, so no more can be started.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
     "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
     "orch-outdated": "The running Factory coordinator is from an older release. Run 'oc-box stop' (it interrupts working runs; runs waiting to be applied carry over), open the workspace again and retry. With no run unfinished, 'oc-box factory shutdown' is enough.",

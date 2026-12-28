@@ -580,6 +580,7 @@ class FakeOrchestrator:
             result is None
             or view["state"] not in ("ready", "failed")
             or view["recoverable"]
+            or (view.get("round") or {}).get("number", 0) >= protocol.RUN_ROUNDS
         ):
             return []
         asked = any(
@@ -605,7 +606,8 @@ class FakeOrchestrator:
             "fixes": run.fixes,
             "kind": kind,
             "outcome": outcome,
-            "text": protocol.round_text(kind, run.fixes, outcome),
+            "text": protocol.round_text(kind, run.fixes, outcome)
+            + (protocol.used_up_text(number, run.fixes) if outcome else ""),
         }
 
     def end_round(self, run_id, outcome="adopted", head="c" * 40, files=("app.py",)):

@@ -819,8 +819,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     later reviewers say. `orch_apply` must name the rounds that were read
     (`result_round`), and every apply screen shows the round's changed files and
     earlier objections.
-  - Moves and verifications are rounds too, without a limit of their own:
-    `round` counts every round, `fixes` the fix rounds.
+  - Moves and verifications are rounds too: a run has at most `RUN_ROUNDS` (6)
+    rounds of every kind, of which `ROUNDS` (2) fix rounds. `_start_round`, the
+    only place a round starts, enforces the total; the round's line says when a
+    limit is reached (`used_up_text`). `round` counts every round, `fixes` the
+    fix rounds.
+  - `orch_start` looks its request key up again under the lock that creates the
+    run, since the owner check releases it (`_started`).
   - A move (`stage-move`) merges the result onto the checkout's `HEAD` with the
     result's base as merge base, so rewritten history works while that commit
     exists, and a resolver settles conflicts in a copy at `HEAD`. The new base

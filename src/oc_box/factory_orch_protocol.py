@@ -63,8 +63,8 @@ SLOTS = 4  # agents at once in one workspace, all roles
 MIN_AGENTS, DEFAULT_AGENTS, MAX_AGENTS = 1, 3, 4
 UNFINISHED_RUNS = 4
 ATTEMPTS = 3  # of a builder's or the resolver's task, the first included
-ROUNDS = 2  # fix rounds a run may have; moves and verifications are not limited
-MAX_ROUND = 999  # rounds of every kind
+ROUNDS = 2  # fix rounds a run may have
+RUN_ROUNDS = 6  # rounds of every kind, fix rounds included
 EARLIER = 6  # earlier results whose objections are kept to be read
 ROUND_REQUESTS, ROUND_TOKENS = 150, 4_000_000  # each round's own allowance
 KEPT_RUNS = 12
@@ -607,6 +607,16 @@ def offered(run, kind):
     return next((o for o in run.get("offers", ()) if o["action"] == kind), None)
 
 
+def used_up_text(rounds, fixes):
+    """What the round's line adds once a limit is reached; "" before."""
+    if rounds >= RUN_ROUNDS:
+        return (
+            f" All {RUN_ROUNDS} rounds of this run are used, so no more can be "
+            "started."
+        )
+    return " Both fix rounds are used." if fixes >= ROUNDS else ""
+
+
 def moved_text(old, new):
     """What a moved result says under its changes."""
     return f"Moved from commit {old[:12]} to {new[:12]}."
@@ -738,21 +748,22 @@ _REQUESTS = {
     },
     # ``head`` is the result read and ``round`` the one to start, so that a
     # repeated request starts no other.
+    # One more than there are, so that asking for it is refused in plain words.
     "orch_fix": {
         **_RUN_REQUEST,
         "head": _match(OBJECT_ID),
-        "round": _int(1, MAX_ROUND),
+        "round": _int(1, RUN_ROUNDS + 1),
         "message": _text(MESSAGE_BYTES, lines=True),
     },
     "orch_move": {
         **_RUN_REQUEST,
         "head": _match(OBJECT_ID),
-        "round": _int(1, MAX_ROUND),
+        "round": _int(1, RUN_ROUNDS + 1),
     },
     "orch_verify": {
         **_RUN_REQUEST,
         "head": _match(OBJECT_ID),
-        "round": _int(1, MAX_ROUND),
+        "round": _int(1, RUN_ROUNDS + 1),
     },
     "orch_stop": _RUN_REQUEST,
     "orch_pause": _RUN_REQUEST,
@@ -784,7 +795,7 @@ def valid_request(action, payload):
             ("orch_start", "system_installs", _bool),
             ("orch_apply", "ack_replaced", _bool),
             # The rounds the result was read with, once the run has had any.
-            ("orch_apply", "result_round", _int(0, MAX_ROUND)),
+            ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
             # Ask for newer keys of a run view, which an older client would refuse.
             ("orch_run", "extras", _yes),
             ("orch_run", "rounds", _yes),
@@ -1066,7 +1077,7 @@ _VIEWED_RESULT = _object(
         # Reviews of results a round replaced, and of rounds not adopted.
         "earlier": _list(
             _object(
-                {"round": _int(0, MAX_ROUND), "reviews": _RESULT_FIELDS["reviews"]}
+                {"round": _int(0, RUN_ROUNDS), "reviews": _RESULT_FIELDS["reviews"]}
             ),
             EARLIER,
         ),
@@ -1130,7 +1141,7 @@ _viewed_run = _object(
         "round": _null_or(
             _object(
                 {
-                    "number": _int(1, MAX_ROUND),  # rounds started
+                    "number": _int(1, RUN_ROUNDS),  # rounds started
                     "fixes": _int(0, ROUNDS),
                     "kind": _choice(ROUND_KINDS),
                     "outcome": _null_or(_choice(ROUND_OUTCOMES)),  # None: running

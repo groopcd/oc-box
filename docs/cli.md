@@ -2764,6 +2764,11 @@ rounds too. A run can have two fix rounds, and each has an allowance of its own:
 150 model requests and 4 million tokens. Only you start a round; nothing starts
 one by itself.
 
+A run can have at most six rounds in all: fix rounds, moves and verifications
+together, however they are started, also when they fail or are stopped. Of the
+six, at most two can be fix rounds. Once a limit is reached no such round is
+offered any more, and the run says so.
+
 A fixer works on the combined changes in a fresh copy, given the failed checks
 with their output, the requested changes, the goal and the tasks. Like the
 resolver, its OpenCode takes no configuration from the copy. The checks,
@@ -2823,9 +2828,9 @@ first that its process has ended. Where the engine or container was lost before
 it could, the work stays readable, and `show` says why nothing more is offered.
 
 Each move and each verification has an allowance of its own, 150 model requests
-and 4 million tokens, and you start each one yourself; they are not limited in
-number. Like fix rounds, they are offered only while the run's results are in
-memory, so not after Factory restarts.
+and 4 million tokens, and you start each one yourself. They count toward the
+run's six rounds (see `factory — fix rounds`). Like fix rounds, they are offered
+only while the run's results are in memory, so not after Factory restarts.
 
 ### factory — closing, quitting and stopping
 

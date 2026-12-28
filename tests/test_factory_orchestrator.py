@@ -100,10 +100,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(protocol.valid_request("orch_run", {**run, "extras": False}))
         self.assertTrue(protocol.valid_request("orch_run", {**run, "rounds": True}))
         self.assertFalse(protocol.valid_request("orch_run", {**run, "rounds": 1}))
-        for number in (0, protocol.MAX_ROUND + 1, True):
+        for number in (0, protocol.RUN_ROUNDS + 2, True):
             fix = {**good["orch_fix"], "round": number}
             self.assertFalse(protocol.valid_request("orch_fix", fix))
-        for number, valid in ((0, True), (999, True), (1000, False), (None, False)):
+        for number, valid in ((0, True), (6, True), (7, False), (None, False)):
             apply = {**good["orch_apply"], "result_round": number}
             self.assertEqual(protocol.valid_request("orch_apply", apply), valid)
         for attempt in (1, protocol.ATTEMPTS + 1, True):

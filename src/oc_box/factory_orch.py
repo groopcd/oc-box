@@ -1754,6 +1754,8 @@ class Orchestrator:
     def _start_round(self, run, body, kind="fix"):
         """Put the result aside and let ``body(ctx)`` make a candidate in a new
         engine. Called with the lock held."""
+        if run.rounds >= protocol.RUN_ROUNDS:  # whatever asks for the round
+            raise FactoryError("no-rounds-left")
         run.stash = {name: getattr(run, name) for name in _STASHED}
         run.epoch += 1
         run.rounds += 1
@@ -3160,6 +3162,16 @@ class Orchestrator:
         )
 
     # ---- writes -------------------------------------------------------------------
+    def _started(self, key, digest):
+        """The run an earlier start of this request made, or None; with other
+        inputs the request is refused. Called with the lock held."""
+        if key not in self._keys:
+            return None
+        known, run_id = self._keys[key]
+        if known != digest:
+            raise FactoryError("request-conflict")
+        return {"run_id": run_id}
+
     def _orch_start(self, **payload):
         # Only the host's CLI offers this: neither a screen nor anything the
         # container sends may let the supervisor approve system packages.
@@ -3170,11 +3182,8 @@ class Orchestrator:
             json.dumps(payload, sort_keys=True).encode("utf-8", "surrogatepass")
         ).hexdigest()
         with self.lock:
-            if key in self._keys:
-                known, run_id = self._keys[key]
-                if known != digest:
-                    raise FactoryError("request-conflict")
-                return {"run_id": run_id}
+            if reply := self._started(key, digest):
+                return reply
             if key.partition(".")[0] != self.generation:
                 raise FactoryError("receipt-expired")
             # The host itself cannot sandbox; other refusals may pass next time.
@@ -3183,6 +3192,9 @@ class Orchestrator:
         if not self._host.owner_ready():
             raise FactoryError("owner-required")
         with self.lock:
+            # The same request may have started its run while the lock was free.
+            if reply := self._started(key, digest):
+                return reply
             unfinished = sum(
                 r.state not in protocol.FINISHED_STATES for r in self.runs.values()
             )
@@ -4474,13 +4486,10 @@ def _round_refusal(run, kind):
         return "not-offered"
     if run.unconfirmed:  # a round would run a check again, or write beside it
         return "not-offered"
+    if run.rounds >= protocol.RUN_ROUNDS:
+        return "no-rounds-left"
     result = run.result
-    if (
-        not _holds_results(run)
-        or result is None
-        or result["details_lost"]
-        or run.rounds >= protocol.MAX_ROUND
-    ):
+    if not _holds_results(run) or result is None or result["details_lost"]:
         return "not-offered"
     if kind == "move":  # a kept run cannot learn from an apply that HEAD moved
         return "" if run.moved or run.keeps_work else "not-offered"
@@ -4548,17 +4557,16 @@ def _round_view(run):
     if not run.rounds:
         return None
     outcome = None if run.stash is not None else run.outcome
+    why = _unconfirmed_text(run) if run.unconfirmed and outcome else run.why
+    text = protocol.round_text(run.kind, run.fixes, outcome, why)
+    if outcome is not None:
+        text += protocol.used_up_text(run.rounds, run.fixes)
     return {
         "number": run.rounds,
         "fixes": run.fixes,
         "kind": run.kind,
         "outcome": outcome,
-        "text": protocol.round_text(
-            run.kind,
-            run.fixes,
-            outcome,
-            _unconfirmed_text(run) if run.unconfirmed and outcome else run.why,
-        ),
+        "text": text,
     }
 
 
