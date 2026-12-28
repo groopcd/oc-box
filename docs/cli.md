@@ -1141,8 +1141,9 @@ that owner to review interrupted subagent sessions:
 * Other conversations may keep working while the guide checks. Each step on a
   listed session requires only that session to stay unchanged while it is read,
   and a refused check gives the reason. Sessions that OpenCode still counts as
-  running are skipped, even when they are only waiting for a model reply; let
-  them finish or interrupt them, then run the command again.
+  running are skipped, even when they are only waiting for a model reply. The
+  guide lists their top-level conversations by ID and title; let them finish or
+  interrupt them, then run the command again.
 * If the read-only snapshot also sees running `shell` or settled/missing-child
   `subagent` job rows, the guide prints a note: quitting the workspace can clear
   dead rows automatically; otherwise stop the workspace and run

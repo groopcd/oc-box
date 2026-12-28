@@ -475,6 +475,7 @@ class Capabilities(NamedTuple):
     time_idle: bool
     session_inbox: bool
     job_table: bool = True
+    title: bool = False
 
 
 _REQUIRED_COLUMNS = {
@@ -519,7 +520,7 @@ _OPTIONAL_INBOX_COLUMNS = {
 _COLUMNS = {
     "session_v2": (
         "id project_id workspace_id parent_id directory agent revert time_suspended "
-        "time_archived time_compacting time_busy time_idle"
+        "time_archived time_compacting time_busy time_idle title"
     ).split(),
     "session_message": ("id", "session_id", "type", "seq", "time_created", "data"),
     "session_inbox": ("session_id",),
@@ -611,6 +612,7 @@ def _probe_schema(connection):
         time_idle="time_idle" in session_cols,
         session_inbox=inbox_cols is not None,
         job_table=job_cols is not None,
+        title="title" in session_cols,
     )
 
 
@@ -633,6 +635,7 @@ def _authorizer(sqlite):
                     "length",
                     "lower",
                     "max",
+                    "substr",
                     "typeof",
                     "json_valid",
                     "json_type",
@@ -793,6 +796,11 @@ ORDER BY m.seq DESC LIMIT 2
 _TAIL_SIZE_SQL = """
 SELECT m.seq, length(m.data) FROM main.session_message AS m WHERE m.session_id = ?
 ORDER BY m.seq DESC LIMIT 1
+"""
+# Short enough that the largest reply stays within the host's private pipe bound.
+_TITLE_SQL = """
+SELECT CASE WHEN typeof(title) = 'text' THEN substr(title, 1, 80) END
+FROM main.session_v2 WHERE id = ?
 """
 _ORIGINAL_SQL = f"""
 SELECT m.seq, {_COMPLETION}, {_CREATED_AT}
@@ -1125,6 +1133,18 @@ def _orphan_job_count(connection, capabilities=None):
     return shell_count + subagent_count
 
 
+def _titles(connection, rows, capabilities):
+    """Names of the top-level conversations behind the listed subagents."""
+    if not capabilities.title:
+        return {}
+    titles = {}
+    for top in {row.get("root", row["parent"]) for row in rows}:
+        found = connection.execute(_TITLE_SQL, (top,)).fetchone()
+        if found and found[0]:
+            titles[top] = found[0]
+    return titles
+
+
 def _tail_sizes(connection, rows):
     """Position and size of each last message, which rows alone do not show."""
     return [
@@ -1174,10 +1194,12 @@ def _snapshot(sqlite, source, directory, targets, deadline):
             _require(connection.in_transaction, "sqlite-state")
             connection.set_authorizer(_authorizer(sqlite))
             rows = _rows(connection, directory, targets, capabilities)
+            titles = {}
             if targets is None:
                 orphan_shells, orphan_subagents = _orphan_job_breakdown(
                     connection, capabilities
                 )
+                titles = _titles(connection, rows, capabilities)
             else:
                 orphan_shells, orphan_subagents = 0, 0
                 sizes = _tail_sizes(connection, rows)
@@ -1200,7 +1222,7 @@ def _snapshot(sqlite, source, directory, targets, deadline):
         _require(source.sqlite_fds(source.files) == database_fds, "sqlite-descriptors")
     source.sqlite_fds(())
     source.recheck()
-    return rows, orphan_shells + orphan_subagents, orphan_shells
+    return rows, orphan_shells + orphan_subagents, orphan_shells, titles
 
 
 def _read(sqlite, directory, db, pid, targets, deadline):
@@ -1253,7 +1275,7 @@ def _main():
         import sqlite3
 
         directory, db, pid, targets = _request()
-        rows, orphan_jobs, orphan_shells = _read(
+        rows, orphan_jobs, orphan_shells, titles = _read(
             sqlite3, directory, db, pid, targets, deadline
         )
         _require(time.monotonic() < deadline, "deadline")
@@ -1261,6 +1283,7 @@ def _main():
         if targets is None:
             reply["orphan_job_count"] = orphan_jobs
             reply["orphan_shell_count"] = orphan_shells
+            reply["titles"] = titles
         print(json.dumps(reply, separators=(",", ":")), flush=True)
         return 0
     except _Refusal as error:

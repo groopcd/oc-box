@@ -1,5 +1,6 @@
 """Foreground review of a confirmed interrupted native subagent session."""
 
+import collections
 import contextlib
 import json
 import os
@@ -129,9 +130,22 @@ def _matches(pattern, value):
 
 def _rows(reply):
     if type(reply) is not dict or not (
-        {"rows"} <= set(reply) <= {"rows", "orphan_job_count", "orphan_shell_count"}
+        {"rows"}
+        <= set(reply)
+        <= {"rows", "orphan_job_count", "orphan_shell_count", "titles"}
     ):
         raise Unverified("Invalid interrupted-session metadata.")
+    if "titles" in reply:
+        titles = reply["titles"]
+        if (
+            type(titles) is not dict
+            or len(titles) > LIMIT
+            or any(
+                not _matches(SESSION, key) or type(value) is not str
+                for key, value in titles.items()
+            )
+        ):
+            raise Unverified("Invalid interrupted-session metadata.")
     if "orphan_job_count" in reply:
         orphan = reply["orphan_job_count"]
         if type(orphan) is not int or not 0 <= orphan <= 10000:
@@ -208,6 +222,19 @@ def _orphan_shell_count(reply):
     if type(reply) is dict and "orphan_shell_count" in reply:
         return reply["orphan_shell_count"]
     return None
+
+
+def _titles(reply):
+    """Titles as text that cannot control or visually reorder the terminal."""
+    found = reply.get("titles", {}) if type(reply) is dict else {}
+    cleaned = {}
+    for key, value in found.items():
+        text = interrupted_repair_jobs._sanitize_text(value, 80) or ""
+        # Bidi overrides, zero-width characters and the like are not printable.
+        text = "".join(character for character in text if character.isprintable())
+        if text:
+            cleaned[key] = text
+    return cleaned
 
 
 def _quiet_leaf(row):
@@ -367,6 +394,7 @@ class Owner:
         self.control = None
         self.orphan_job_count = 0
         self.orphan_shell_count = None
+        self.titles = {}
         try:
             self.stop_token, uncertain = workspace_control.disposal_observation(path)
         except workspace_control.ControlError:
@@ -530,6 +558,7 @@ class Owner:
         if target is None:
             self.orphan_job_count = _orphan_job_count(reply)
             self.orphan_shell_count = _orphan_shell_count(reply)
+            self.titles = _titles(reply)
         return rows
 
     def discard(self, connection, reviewed):
@@ -936,6 +965,19 @@ def _print_orphan_hint(workspace_id, count, *, shell_count=None):
         )
 
 
+def _print_running(skipped, titles):
+    counts = collections.Counter(row.get("root", row["parent"]) for row in skipped)
+    print(
+        "Still running in OpenCode; open these conversations to let them finish "
+        "or interrupt them:"
+    )
+    for session, count in counts.most_common():
+        line = f"  {session}  ({count} subagent{'s' if count != 1 else ''})"
+        if session in titles:
+            line += f"  {titles[session]}"
+        print(line)
+
+
 def guide(box, args):
     if (
         sys.platform != "linux"
@@ -1027,7 +1069,9 @@ def guide(box, args):
                     (row["session"], row["parent"], row.get("root"))
                 )
             ]
-            skipped_active = len(eligible_all) - len(candidates)
+            skipped = [row for row in eligible_all if row not in candidates]
+            skipped_active = len(skipped)
+            titles = getattr(owner, "titles", {})
             if not candidates:
                 if skipped_active > 0:
                     print(
@@ -1035,6 +1079,7 @@ def guide(box, args):
                         f"({skipped_active} skipped because the child or its parent session "
                         "is currently active; wait until idle and re-run). No sync was run."
                     )
+                    _print_running(skipped, titles)
                 else:
                     print(
                         "No eligible interrupted subagent runs were verified. No sync was run."
@@ -1051,6 +1096,7 @@ def guide(box, args):
                     f"Note: Skipped {skipped_active} interrupted subagent session(s) "
                     "because the child or its parent is currently active."
                 )
+                _print_running(skipped, titles)
             all_resolved, _settled, discarded = _review_candidates(
                 owner, connection, candidates, box_error=box.BoxError
             )

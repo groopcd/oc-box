@@ -258,7 +258,8 @@ class GuidedRepairTest(unittest.TestCase):
             _create_schema(db, _SCHEMA_242)
             capabilities = observer._probe_schema(db)
             self.assertEqual(
-                capabilities, observer.Capabilities(True, True, True, True, True)
+                capabilities,
+                observer.Capabilities(True, True, True, True, True, title=True),
             )
             db.execute(
                 "INSERT INTO session_v2 (id, project_id, directory) VALUES (?, 'p', '/demo')",
@@ -302,6 +303,19 @@ class GuidedRepairTest(unittest.TestCase):
 
             first = rows(None)[0]
             self.assertTrue(repair._candidate(first))
+            db.execute("UPDATE session_v2 SET title = ?", ("x" * 200,))
+            db.set_authorizer(observer._authorizer(sqlite3))
+            try:
+                # Only top-level conversations are named, and only briefly.
+                self.assertEqual(
+                    observer._titles(db, [first], capabilities), {parent: "x" * 80}
+                )
+                self.assertEqual(
+                    observer._titles(db, [first], capabilities._replace(title=False)),
+                    {},
+                )
+            finally:
+                db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
             self.assertEqual(first["created_at"], 1)
             db.execute(
                 "UPDATE job SET recovery = json_set(recovery, '$.agent', 'Explore')"
@@ -407,14 +421,14 @@ class GuidedRepairTest(unittest.TestCase):
             (
                 "2.4.2",
                 _SCHEMA_242,
-                observer.Capabilities(True, True, True, True, True),
+                observer.Capabilities(True, True, True, True, True, title=True),
                 "general",
                 "General",
             ),
             (
                 "2.5.x",
                 schema_25,
-                observer.Capabilities(True, True, True, True, True),
+                observer.Capabilities(True, True, True, True, True, title=True),
                 "explore",
                 "Explore",
             ),
@@ -428,7 +442,7 @@ class GuidedRepairTest(unittest.TestCase):
             (
                 "future-2.x",
                 schema_future,
-                observer.Capabilities(True, True, True, True, True),
+                observer.Capabilities(True, True, True, True, True, title=True),
                 "qa_bot.v2",
                 "QA_BOT.V2",
             ),
@@ -1212,6 +1226,10 @@ class GuidedRepairTest(unittest.TestCase):
         ):
             self.assertIn(text, table)
 
+        for titles in ([], {"not a session": "x"}, {"ses_parent": 1}):
+            with self.subTest(titles=titles), self.assertRaises(repair.Unverified):
+                repair._rows({"rows": [], "titles": titles})
+
         # Selection parser validation.
         self.assertEqual(repair._parse_selection("all", 3), [0, 1, 2])
         self.assertEqual(repair._parse_selection("2", 3), [1])
@@ -1589,6 +1607,9 @@ class GuidedRepairTest(unittest.TestCase):
             def observe(self):
                 self.orphan_job_count = 1
                 self.orphan_shell_count = 1
+                self.titles = repair._titles(
+                    {"titles": {row["parent"]: "Fix\x1b[31m\u202e the\nbuild\u200b"}}
+                )
                 return {row["session"]: row}
 
         attached = SimpleNamespace(
@@ -1633,6 +1654,9 @@ class GuidedRepairTest(unittest.TestCase):
             "1 skipped because the child or its parent session is currently active",
             text,
         )
+        self.assertIn(f"  {row['parent']}  (1 subagent)  Fix[31m the build\n", text)
+        for hidden in ("\x1b", "\u202e", "\u200b"):
+            self.assertNotIn(hidden, text)
         # Running shell row is accurately described as possibly active or stale (not falsely dropped).
         self.assertIn(
             "Found 1 running shell job row(s) (may be active in this workspace or stale from an earlier run)",

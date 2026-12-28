@@ -1293,7 +1293,8 @@ attaches to that owner to review interrupted subagent sessions:
      step on a listed session requires only that session to stay
      unchanged while it is read, and a refused check gives the reason.
      Sessions that OpenCode still counts as running are skipped, even
-     when they are only waiting for a model reply; let them finish or
+     when they are only waiting for a model reply.  The guide lists
+     their top-level conversations by ID and title; let them finish or
      interrupt them, then run the command again.
    • If the read-only snapshot also sees running ‘shell’ or
      settled/missing-child ‘subagent’ job rows, the guide prints a note:
@@ -8246,20 +8247,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options266927
-Node: Lifecycle and persistence371223
-Node: Distribution images373877
-Node: Sessions and recovery379536
-Node: Devices and host permissions386506
-Node: Resource reports388863
-Node: Configuration and environment391225
-Node: Files412416
-Node: Exit status423414
-Node: Examples424822
-Node: Troubleshooting426990
-Node: Installation and manuals439745
-Node: Authors and license450536
-Node: See also451143
+Node: Options266996
+Node: Lifecycle and persistence371292
+Node: Distribution images373946
+Node: Sessions and recovery379605
+Node: Devices and host permissions386575
+Node: Resource reports388932
+Node: Configuration and environment391294
+Node: Files412485
+Node: Exit status423483
+Node: Examples424891
+Node: Troubleshooting427059
+Node: Installation and manuals439814
+Node: Authors and license450605
+Node: See also451212
 
 End Tag Table
 

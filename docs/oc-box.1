@@ -409,7 +409,7 @@ While the workspace has a verified private owner running, the guide attaches to 
 .IP "\(bu" 2
 The guide uses capability\-checked job and session metadata and a targeted checked export to verify eligible candidates with exactly one saved subagent job still marked running. Each child session must have an unfinished assistant tail and be a direct leaf child of an editable root at the exact internal workspace directory. The guide refuses activity in the child or parent, queued input, further descendants, revert state, shell work or compaction.
 .IP "\(bu" 2
-Other conversations may keep working while the guide checks. Each step on a listed session requires only that session to stay unchanged while it is read, and a refused check gives the reason. Sessions that OpenCode still counts as running are skipped, even when they are only waiting for a model reply; let them finish or interrupt them, then run the command again.
+Other conversations may keep working while the guide checks. Each step on a listed session requires only that session to stay unchanged while it is read, and a refused check gives the reason. Sessions that OpenCode still counts as running are skipped, even when they are only waiting for a model reply. The guide lists their top\-level conversations by ID and title; let them finish or interrupt them, then run the command again.
 .IP "\(bu" 2
 If the read\-only snapshot also sees running \fBshell\fR or settled/missing\-child \fBsubagent\fR job rows, the guide prints a note: quitting the workspace can clear dead rows automatically; otherwise stop the workspace and run \fBoc\-box sync \-\-repair\-interrupted \-\-workspace ID\fR to clear them safely.
 .IP "\(bu" 2
