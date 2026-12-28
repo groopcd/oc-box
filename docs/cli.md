@@ -2410,7 +2410,8 @@ and plugin addresses with a user name or a query are not used at all. Of the
 experimental settings only `todo` and `subagent_depth` are copied. An instruction
 file or a local server's script is not copied when it is, or links to, a file of
 keys or sign-ins or a file in OpenCode's data folder; other links, as a dotfile
-manager makes them, are followed.
+manager makes them, are followed. Only known key and sign-in files are
+recognized, so a link to a secret you keep elsewhere is followed.
 
 A skill folder your settings name is shared only when it is one of the `.claude`,
 `.agents` or `.opencode` skill folders, or when it is in no hidden folder of your
@@ -2443,6 +2444,10 @@ it may ask again.
 | Python or npm package | Installed into the check copies and into agents started later; the agent that asked installs it in its own copy | The supervisor |
 | System package | Installed into the workspace container, which your OpenCode session shares, and kept until `oc-box reset` | You; the supervisor with `--supervisor-installs` |
 | Local service, `HOST:PORT` | Opened to every agent of the run | The supervisor for services on your list; otherwise you |
+
+The supervisor decides Python and npm packages without asking you. An agent
+started later with a listed Node MCP server could load such an npm package while
+holding that server's key. This is a known, accepted limit.
 
 The supervisor approves, refuses with a reason or suggests something else. When it
 cannot decide, because it stopped, ran out of its budget, took over five minutes

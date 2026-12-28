@@ -2673,7 +2673,8 @@ not used at all.  Of the experimental settings only ‘todo’ and
 ‘subagent_depth’ are copied.  An instruction file or a local server's
 script is not copied when it is, or links to, a file of keys or sign-ins
 or a file in OpenCode's data folder; other links, as a dotfile manager
-makes them, are followed.
+makes them, are followed.  Only known key and sign-in files are
+recognized, so a link to a secret you keep elsewhere is followed.
 
 A skill folder your settings name is shared only when it is one of the
 ‘.claude’, ‘.agents’ or ‘.opencode’ skill folders, or when it is in no
@@ -2713,6 +2714,11 @@ OpenCode session shares, and kept until ‘oc-box reset’ | You; the
 supervisor with ‘--supervisor-installs’ | | Local service, ‘HOST:PORT’ |
 Opened to every agent of the run | The supervisor for services on your
 list; otherwise you |
+
+The supervisor decides Python and npm packages without asking you.  An
+agent started later with a listed Node MCP server could load such an npm
+package while holding that server's key.  This is a known, accepted
+limit.
 
 The supervisor approves, refuses with a reason or suggests something
 else.  When it cannot decide, because it stopped, ran out of its budget,
@@ -8231,20 +8237,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options266126
-Node: Lifecycle and persistence370422
-Node: Distribution images373076
-Node: Sessions and recovery378735
-Node: Devices and host permissions385705
-Node: Resource reports388062
-Node: Configuration and environment390424
-Node: Files411615
-Node: Exit status422613
-Node: Examples424021
-Node: Troubleshooting426189
-Node: Installation and manuals438944
-Node: Authors and license449735
-Node: See also450342
+Node: Options266450
+Node: Lifecycle and persistence370746
+Node: Distribution images373400
+Node: Sessions and recovery379059
+Node: Devices and host permissions386029
+Node: Resource reports388386
+Node: Configuration and environment390748
+Node: Files411939
+Node: Exit status422937
+Node: Examples424345
+Node: Troubleshooting426513
+Node: Installation and manuals439268
+Node: Authors and license450059
+Node: See also450666
 
 End Tag Table
 

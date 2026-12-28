@@ -260,7 +260,7 @@ still carry text written to mislead a reviewer.
 
 ### Accepted limits
 
-The maintainer accepted these two after the security review.
+The maintainer accepted these after the security review.
 
 - `ask` confirms the agent's shell commands and edits of configuration. An agent
   can still edit a script that the project's own plugin or MCP server runs, and
@@ -269,6 +269,11 @@ The maintainer accepted these two after the security review.
 - Skill folders from the user's setup are shared whole (each folder that is
   shared), and allowed plugin settings are passed to agents as written, so a
   secret placed in either reaches agents. Nothing filters it.
+- The supervisor approves npm packages without asking the user. A later agent's
+  listed Node MCP server could load one while holding its key. It was found by
+  reading the code, not demonstrated. Listed keys are readable by agents anyway.
+- The check for links to keys knows the usual key and sign-in files and
+  OpenCode's data folder, not every place a secret may be kept.
 
 ## Build plan
 
