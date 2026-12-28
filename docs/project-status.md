@@ -62,7 +62,8 @@ workspace ends the coordinator, with the plans, findings and check output it hel
 Open network access for agents and their parity with OpenCode subagents,
 including MCP servers, passed disposable virtual machine checks on openSUSE
 Tumbleweed and Fedora 45 with SELinux enforcing and rootless Podman, using a
-scripted model, before the later security fixes, which were not rerun there.
+scripted model. The later security fixes were then rechecked on both, on
+package code that matches `v2.1.770.dev0` apart from the oc-box guide text.
 This is not a release host acceptance; the
 [design record](plans/factory-subagent-parity.md) says what was checked.
 
