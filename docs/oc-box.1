@@ -2869,6 +2869,11 @@ oc\-box \-\-workspace WORKSPACE_ID \-\-resume
 If multiple records share the path, a path\-only repair does not guess. Choose the intended workspace by ID; another workspace's existing marker is not overwritten. If a replacement is already in use, retain it and remove the stale record with plain ID\-selected purge as described in Sessions and recovery.
 .PP
 If the marker has no matching host registry, check \fBOC_BOX_STATE_HOME\fR and \fBXDG_STATE_HOME\fR and restore the original registry before resuming. The default registry is \fB~/\:.local/\:state/\:oc\-box\fR, separate from \fB~/\:.cache\fR\&.
+.SS An unreadable workspace record
+.PP
+If a command stops with \fBCannot read .../\:workspace.json\fR, that workspace's record is damaged. Before this release a power cut or crash could leave it empty. \fBoc\-box\fR now writes it to disk before replacing it, but does not repair a record that is already damaged. One damaged record also stops \fBoc\-box list\fR and the creation of new workspaces.
+.PP
+To get those working again, move the workspace's folder, the one named in the message, out of the \fBworkspaces\fR folder. \fBoc\-box sync\fR still refuses the affected project. Its conversations and home folder stay in the Podman volume \fBoc\-box\-home\-ID\fR, where \fBID\fR is the folder's name: keep the volume and the folder you moved, and delete neither.
 .SS Missing delegated CPU or memory controllers
 .PP
 On some openSUSE hosts a vendor user\-manager drop\-in clears delegation. Startup then fails on \fBmemory.swap.max\fR or missing cgroup controllers despite kernel support. The launcher reports this before starting the container. From a host terminal, substitute your numeric UID for 1000:

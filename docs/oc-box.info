@@ -7994,7 +7994,22 @@ and ‘XDG_STATE_HOME’ and restore the original registry before resuming.
 The default registry is ‘~/.local/state/oc-box’, separate from
 ‘~/.cache’.
 
-15.4 Missing delegated CPU or memory controllers
+15.4 An unreadable workspace record
+===================================
+
+If a command stops with ‘Cannot read .../workspace.json’, that
+workspace's record is damaged.  Before this release a power cut or crash
+could leave it empty.  ‘oc-box’ now writes it to disk before replacing
+it, but does not repair a record that is already damaged.  One damaged
+record also stops ‘oc-box list’ and the creation of new workspaces.
+
+To get those working again, move the workspace's folder, the one named
+in the message, out of the ‘workspaces’ folder.  ‘oc-box sync’ still
+refuses the affected project.  Its conversations and home folder stay in
+the Podman volume ‘oc-box-home-ID’, where ‘ID’ is the folder's name:
+keep the volume and the folder you moved, and delete neither.
+
+15.5 Missing delegated CPU or memory controllers
 ================================================
 
 On some openSUSE hosts a vendor user-manager drop-in clears delegation.
@@ -8017,7 +8032,7 @@ Check effective delegation in
 Retry the existing workspace without reset or purge.  Do not edit vendor
 files.
 
-15.5 Project mount denied by SELinux
+15.6 Project mount denied by SELinux
 ====================================
 
 New mounts use Podman's shared ‘:z’ project relabeling.  Older mounts
@@ -8029,7 +8044,7 @@ Resume normally; no session reimport/reset is needed.  Device-node
 labeling is separate: use the device-policy diagnostics in Devices and
 host permissions.
 
-15.6 Slow first launch or blank terminal
+15.7 Slow first launch or blank terminal
 ========================================
 
 Cold creation performs package and plugin downloads.  Timed stage output
@@ -8039,7 +8054,7 @@ runtime are normalized inside the copied config, not by modifying host
 configuration.  Preserve the environment when diagnosing a wait; reset
 discards the OS cache and can repeat cold setup.
 
-15.7 Active workspace lock or failed import
+15.8 Active workspace lock or failed import
 ===========================================
 
 Exit the active launcher before sync/reset/repair/maintenance/purge.
@@ -8051,7 +8066,7 @@ export without overwriting existing container work.  For a failed
 archive sync, use ‘sync’; the original live DB remains in its volume.  A
 deleted private volume cannot be recovered from session metadata alone.
 
-15.8 Maintenance shell environment
+15.9 Maintenance shell environment
 ==================================
 
 Use ‘oc-box terminal --maintenance’ to debug an existing container
@@ -8323,9 +8338,9 @@ Node: Files416317
 Node: Exit status427315
 Node: Examples428723
 Node: Troubleshooting430891
-Node: Installation and manuals443646
-Node: Authors and license454437
-Node: See also455044
+Node: Installation and manuals444439
+Node: Authors and license455230
+Node: See also455837
 
 End Tag Table
 
