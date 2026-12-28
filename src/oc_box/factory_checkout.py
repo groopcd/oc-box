@@ -72,8 +72,6 @@ _OPERATIONS = (
 )
 
 REASONS = {
-    "request": "The apply request is not valid.",
-    "digest": "The changes differ from the ones that were approved.",
     "repository": "The project is not a Git checkout that can be changed here.",
     "index": "A split Git index cannot be checked. Run: "
     "git update-index --no-split-index",

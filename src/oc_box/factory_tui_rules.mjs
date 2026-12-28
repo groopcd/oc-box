@@ -217,6 +217,8 @@ export const APPLY_TEXT = {
   "confirm-unavailable": `The confirmation could not be shown. ${BY_COMMAND}`,
   "confirm-too-large": `This result is too large to confirm here. ${BY_COMMAND}`,
   "head-mismatch": "This run's result is not the one you read. Read the results again.",
+  "apply-outdated": "This Factory was started by an earlier oc-box. Stop the workspace, start it again, then apply.",
+  "write-mismatch": "The changes are not the ones you read. Read the results again.",
   "round-mismatch": "A round has run since you read these results. Read them again.",
   "not-appliable": "These changes cannot be applied now. Read the run's results.",
   "ack-required": "Confirm the flagged files, replaced checks and review objections before applying.",

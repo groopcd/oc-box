@@ -298,12 +298,11 @@ class DescribeTests(unittest.TestCase):
             return data + generator.choice([b"", b"\n"])
 
         for limit in (writesets._DIFF_CELLS, 0):  # and shown as replaced whole
-            with unittest.mock.patch.object(writesets, "_DIFF_CELLS", limit):
-                for _ in range(400):
-                    before, after = text(), text()
-                    if before != after:
-                        change = writesets.hunks(before, after)
-                        self.assertEqual(apply(before, change), after, change)
+            for _ in range(400):
+                before, after = text(), text()
+                if before != after:
+                    change, _ = writesets.hunks(before, after, limit)
+                    self.assertEqual(apply(before, change), after, change)
 
 
 GIT_ENV = {

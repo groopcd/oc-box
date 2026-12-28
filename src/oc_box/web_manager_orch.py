@@ -125,7 +125,12 @@ def _words(run, remote=False):
         # Set only for a failed run whose work stays until it is discarded.
         "kept": protocol.kept_text(run) if kept else "",
         "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]] + option,
-        "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
+        "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())]
+        + (
+            [protocol.OUTDATED_TEXT]
+            if run["state"] == "ready" and result and "write_set" not in result
+            else []
+        ),
         "network": protocol.NETWORK_WARNING,
         "attempts": protocol.ATTEMPTS,
         "retry_warning": protocol.RETRY_WARNING,
@@ -244,6 +249,7 @@ def _view(client, state_root, path, workspace_id, generation, payload, remote):
                 "replies": True,
                 "said": True,
                 "messages": True,
+                "writes": True,
             },
             state_root=state_root,
             generation=snapshot["generation"],

@@ -368,6 +368,12 @@ def _orchestrator_commands(command, run_command):
         "--head", metavar="COMMIT", required=True, help="the head shown by 'show'"
     )
     apply.add_argument(
+        "--write-set",
+        metavar="DIGEST",
+        required=True,
+        help="the changes to write, as 'show' names them",
+    )
+    apply.add_argument(
         "--ack-flags", action="store_true", help="confirm the flagged files"
     )
     apply.add_argument(
@@ -670,8 +676,12 @@ def _print_result(protocol, run, result):
             flags = f" --round {latest['number']}{flags}"
         if not result["checks"]:  # next to the command that confirms it
             print(f"  {protocol.NOT_TESTED_TEXT}")
+        if "write_set" not in result:
+            print(f"  {protocol.OUTDATED_TEXT}")
+            return
         print(
-            f"  Apply: oc-box factory apply {run['id']} --head {result['head']}{flags}"
+            f"  Apply: oc-box factory apply {run['id']} --head {result['head']}"
+            f" --write-set {result['write_set']}{flags}"
         )
 
 
@@ -1064,7 +1074,7 @@ def _orchestrate(box, client, path, data, args):
     elif action == "show":
         deadline = time.monotonic() + _LOAD_WAIT
         run = {**run, "extras": True, "rounds": True, "replies": True, "said": True}
-        run["messages"] = True
+        run["messages"] = run["writes"] = True
         shown = ask("orch_run", run)
         while (  # a ready run without its result is still being read
             view["owner"]
@@ -1263,6 +1273,7 @@ def _orchestrate(box, client, path, data, args):
             payload = {
                 **run,
                 "head": args.head,
+                "write_set": args.write_set,
                 "ack_flags": args.ack_flags,
                 "ack_findings": args.ack_findings,
             }

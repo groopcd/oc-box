@@ -1067,8 +1067,11 @@ class _ApplyReview(_OrchModal):
             or run["result"] is None
             or run["result"]["head"] != self.head
             or _round_number(run) != _round_number(self.run)
+            or run["result"].get("write_set") != self.run["result"].get("write_set")
         ):
             problem = "These results changed. Close and read them again."
+        elif "write_set" not in run["result"]:
+            problem = protocol.OUTDATED_TEXT
         elif not run["result"]["apply"]["allowed"]:
             blockers = run["result"]["apply"]["blockers"]
             problem = " ".join(protocol.BLOCKER_TEXT[item] for item in blockers)
@@ -1079,6 +1082,7 @@ class _ApplyReview(_OrchModal):
         payload = {
             "run_id": self.run_id,
             "head": self.head,
+            "write_set": self.run["result"]["write_set"],
             "ack_flags": self._ack("flags"),
             "ack_findings": self._ack("findings"),
         }
@@ -2227,6 +2231,7 @@ class OrchPanel(Vertical, can_focus=True):
                             "replies": True,
                             "said": True,
                             "messages": True,
+                            "writes": True,
                         },
                         **options,
                     )["run"]

@@ -13,13 +13,18 @@ import json
 import re
 
 if __package__:
+    from . import factory_checkout, factory_relay, factory_writeset
     from . import factory_orch_protocol as protocol
-    from . import factory_relay, factory_screenshot, file_preview_png
+    from . import factory_screenshot, file_preview_png
+    from .factory_text import visible
 else:
+    import factory_checkout
     import factory_orch_protocol as protocol
     import factory_relay
     import factory_screenshot
+    import factory_writeset
     import file_preview_png
+    from factory_text import visible
 
 
 Outcome = protocol.Outcome
@@ -80,7 +85,7 @@ _REFUSALS = {
     "memory": "Git needed too much memory on your checkout",
     "time": "Git took too long on your checkout",
     "failed": "Writing failed; nothing changed",
-    "digest": "Not applied: the stored changes are not the ones shown",
+    "index": "A split Git index cannot be checked",
     "repository": "This checkout cannot be changed here",
 }
 # Refusals that mean the checkout no longer fits. The surfaces explain these as a
@@ -148,6 +153,26 @@ def _extra(ctx, name, *args):
     """Report something the seam has no field for, if the coordinator takes it."""
     if method := getattr(ctx, name, None):
         method(*args)
+
+
+def exported(page):
+    """The engine's export, read part by part; ``page(offset)`` gets one."""
+    parts, offset, size = [], 0, 0
+    while offset is not None:
+        reply = page(offset)
+        text, after = reply.get("text"), reply.get("next")
+        if not isinstance(text, str):
+            break
+        size += len(text)
+        if size > factory_writeset.EXPORT_LIMIT or not (
+            after is None or text and type(after) is int and after > offset
+        ):
+            break
+        parts.append(text)
+        offset = after
+    else:
+        return "".join(parts).encode("utf-8", "replace")
+    return b""  # no result can be verified from it
 
 
 def _path(text, *, shown=True):
@@ -246,13 +271,13 @@ def _checked(ctx, result, carried=None):
     protect = getattr(ctx, "protect", [])
     summary = _call(ctx, "stage-describe", {"base": ctx.base, **_protecting(protect)})
     head = summary["head"]
-    pages, offset = [], 0
-    while offset is not None:
-        page = _call(ctx, "stage-diff", {"offset": offset})
-        pages.append(page["text"])
-        offset = page["next"]
-    diff = "".join(pages)
-    _show(result, summary)
+    export = exported(lambda offset: _call(ctx, "stage-export", {"offset": offset}))
+    # What is shown and can be applied is what the host read for itself.
+    shown = ctx.verify(summary, export)
+    if shown is None:
+        raise _End(Outcome("failed", "artifact"))
+    diff = shown["diff"]
+    _show(result, {**summary, **shown})
     result["checks"] = [
         {
             "name": check["name"],
@@ -269,7 +294,8 @@ def _checked(ctx, result, carried=None):
         {"agent_id": agent, "decision": "pending", "findings": [], "notes": ""}
         for agent in _REVIEWERS
     ]
-    if summary["blocked"]:  # apply would refuse, so do not spend checks or reviews
+    # Apply would refuse, so do not spend checks or reviews.
+    if shown["blocked"] or summary["blocked"]:
         result["checks"], result["reviews"] = [], []
         ctx.publish(result, diff)
         return Outcome("failed", "artifact", head)
@@ -1019,7 +1045,7 @@ def run_recover(ctx):
     """
     ctx.progress("apply", "Recovering the unfinished apply")
     try:
-        reply = ctx.engine("stage-recover", {}, timeout=_STEP_SECONDS)
+        reply = ctx.restore()
     except Exception:
         reply = {}
     state = reply.get("state")
@@ -1040,44 +1066,32 @@ def run_recover(ctx):
 
 
 def run_apply(ctx):
-    """Apply the approved head. Only ever called on the user's request.
+    """Write the confirmed result, on the host. Only ever on the user's request.
 
     Never repeated here: an unclear result is ``uncertain``. ``("ready",
     "checkout")`` means the checkout no longer fits and was not changed. Any
     other ``ready`` reason was refused for itself, as the stage's detail says.
     """
     ctx.progress("apply", "Writing the changes into your checkout")
-    state = error = None
+    code, paths = None, []
     try:
-        reply = ctx.engine(
-            "stage-apply",
-            {"base": ctx.base, "head": ctx.head},
-            timeout=_STEP_SECONDS,
-        )
-        state, error = reply.get("state"), reply.get("error")
-    except protocol.EngineError as failure:
-        if not failure.uncertain:
-            return Outcome("ready", "engine")  # it did not take effect
+        ctx.write()
+        return Outcome("applied")
+    except factory_checkout.ApplyError as error:
+        code = error.code
+        paths = [visible(path, raw=True)[:200] for path in error.paths[:20]]
     except Exception:
         pass  # unclear, like an unconfirmed call
-    if state == "applied":
-        return Outcome("applied")
-    if error:  # stopped before anything was written
-        ctx.progress("apply", "The stored result could not be read back")
-        if error == "artifact":
-            return Outcome("failed", "artifact")
-        return Outcome("ready", error if error in protocol.REASONS else "engine")
-    if state == "refused":
-        code = reply.get("code")
+    if code and code not in ("incomplete", "kept"):  # the checkout is as it was
         detail = _REFUSALS.get(code, "Apply was refused")
-        if paths := reply.get("paths"):
+        if paths:
             detail = f"{detail}: {paths[0]}"
         ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES, shown=True))
         return Outcome("ready", "checkout" if code in _CHECKOUT_REFUSALS else code)
     detail = "Unclear result: check your checkout"
-    if state == "uncertain" and reply.get("code") == "incomplete":
+    if code == "incomplete":
         detail = "Not every file was restored; recover the apply"
-    elif state == "uncertain" and reply.get("paths"):
-        detail = f"Kept files you changed: {reply['paths'][0]}"
+    elif paths:
+        detail = f"Kept files you changed: {paths[0]}"
     ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES, shown=True))
     return Outcome("uncertain", "uncertain")

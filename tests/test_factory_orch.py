@@ -23,7 +23,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oc_box import activity_log, factory_agent, factory_cli, factory_client
+from oc_box import activity_log, factory_agent, factory_checkout, factory_cli
+from oc_box import factory_client, factory_writeset
 from oc_box import factory_orch
 from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
 from oc_box import factory_terminal_orch
@@ -36,6 +37,16 @@ from test_factory_screenshot import png
 WORKSPACE = "3" * 32
 BASE, HEAD = "a" * 40, "b" * 40
 DIFF = "diff --git a/a b/a\n+one\n"
+
+
+def exported(diff=DIFF):
+    """What the fake engine exports; the fake host shows it as it is."""
+    return {"text": json.dumps({"diff": diff, "blocked": []}), "next": None}
+
+
+def written(base):
+    """The write set the fake host verifies."""
+    return factory_writeset.WriteSet(base, {"a": (None, "100644", b"one\n")})
 
 
 def plan(tasks=2, checks=1):
@@ -153,6 +164,8 @@ class Engines:
             return {"stopped": True}
         if op == "base":
             return {"files": ["uv.lock"], "links": []}
+        if op == "stage-export":
+            return exported("")
         if op == "setup":
             return {"servers": [], "left_out": []}
         if op == "stage-checks-open":
@@ -253,7 +266,8 @@ class Link:
 
 
 class Host:
-    def __init__(self):
+    def __init__(self, engines=None):
+        self.engines = engines
         self.owner = True
         self.container = ("c" * 64, "start", 1)
         self.stop_token = "t"
@@ -304,6 +318,19 @@ class Host:
     def admission(self, timeout):
         return contextlib.nullcontext()
 
+    def verify(self, base, export, reported, protect=()):
+        return written(base), json.loads(export)
+
+    def apply(self, writeset, head, state):
+        """The write is the fake engines' to answer, as ``stage-apply``."""
+        args = {"base": writeset.base, "head": head}
+        reply = self.engines.handle(None, "stage-apply", args)
+        if reply.get("state") == "refused":
+            raise factory_checkout.ApplyError(reply["code"])
+
+    def recover(self, state):
+        return None  # nothing in the host's journal: the fake engines answer
+
 
 class OrchestratorCase(unittest.TestCase):
     def setUp(self):
@@ -313,7 +340,8 @@ class OrchestratorCase(unittest.TestCase):
         self.registration = self.root / "reg" / WORKSPACE / "workspace.json"
         self.registration.parent.mkdir(parents=True, mode=0o700)
         self.registration.write_text("{}")
-        self.host, self.engines = Host(), Engines()
+        self.engines = Engines()
+        self.host = Host(self.engines)
         self.outcomes, self.combined, self.applied = [], [], []
         self.result_options = {}
         self.window = True  # the window that started the coordinator is open
@@ -339,6 +367,7 @@ class OrchestratorCase(unittest.TestCase):
         ctx.progress("combine", "Merging")
         ctx.progress("verify", "Checking")
         view = result(**self.result_options)
+        ctx.writeset = view["head"], written(ctx.base)
         ctx.publish(view, DIFF)
         ctx.check_output("Unit", "ok\n")
         if view["apply"]["blockers"]:
@@ -397,6 +426,14 @@ class OrchestratorCase(unittest.TestCase):
             state_root=self.root / "state",
             generation=generation,
         )
+
+    def write_set(self, run_id):
+        """What a client names to apply: the digest in the view it showed."""
+        try:
+            run = self.call("orch_run", run_id=run_id, writes=True)["run"]
+        except factory_client.FactoryError:
+            return "0" * 64
+        return (run["result"] or {}).get("write_set", "0" * 64)
 
     def refused(self, code, action, **payload):
         with self.assertRaises(factory_client.FactoryError) as raised:
@@ -898,12 +935,14 @@ class RunTests(OrchestratorCase):
             "orch_apply",
             run_id=run_id,
             head="c" * 40,
+            write_set=self.write_set(run_id),
             ack_flags=False,
             ack_findings=False,
         )
         self.call(
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=False,
             ack_findings=False,
@@ -3480,6 +3519,7 @@ class ApplyTests(OrchestratorCase):
         return self.call(
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=flags,
             ack_findings=findings,
@@ -3526,7 +3566,8 @@ class ApplyTests(OrchestratorCase):
         self.refused("not-appliable", "orch_recover", run_id=run_id)
 
         def refused(ctx):
-            ctx.engine("stage-apply", {}, timeout=1)
+            with contextlib.suppress(factory_checkout.ApplyError):
+                ctx.write()
             ctx.progress("apply", "Recover the unfinished apply first")
             return protocol.Outcome("ready", "checkout")
 
@@ -3608,7 +3649,12 @@ class UnrecoveredRunTests(OrchestratorCase):
 
     def apply_run(self, run_id):
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
         )
 
     def unconfirmed(self):
@@ -3623,7 +3669,8 @@ class UnrecoveredRunTests(OrchestratorCase):
         run_id = self.ready()
 
         def refused(ctx):
-            ctx.engine("stage-apply", {}, timeout=1)
+            with contextlib.suppress(factory_checkout.ApplyError):
+                ctx.write()
             return protocol.Outcome("ready", "checkout")
 
         self.engines.override["stage-apply"] = lambda link, args: {
@@ -3767,7 +3814,12 @@ class RemovingRunsTests(OrchestratorCase):
     def apply_run(self, run_id, *outcome):
         self.outcomes = [outcome]
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
         )
         self.in_state(run_id, outcome[0])
         return run_id
@@ -4072,10 +4124,7 @@ class RestartTests(OrchestratorCase):
             "flags_total": 0,
             "blocked": [],
         }
-        self.engines.override["stage-diff"] = lambda link, args: {
-            "text": DIFF,
-            "next": None,
-        }
+        self.engines.override["stage-export"] = lambda link, args: exported()
         self.start_coordinator()
         run = self.view(busy)
         self.assertEqual((run["state"], run["reason"]), ("failed", "interrupted"))
@@ -5019,6 +5068,7 @@ class RoundRaceTests(RoundCase):
             with self.subTest(name=name):
                 run_id = self.done()
                 apply = {"run_id": run_id, "head": HEAD}
+                apply |= {"write_set": self.write_set(run_id)}
                 apply |= {"ack_flags": False, "ack_findings": False}
                 self.round_while_asking_the_owner(run_id, body)
                 with self.assertRaises(factory_client.FactoryError):
@@ -5180,7 +5230,7 @@ class FixRoundCase(RoundCase):
                 "flags_total": 0,
                 "blocked": [],
             },
-            "stage-diff": lambda link, args: {"text": "fixed diff\n", "next": None},
+            "stage-export": lambda link, args: exported("fixed diff\n"),
         }
         self.verdict("approve")
 
@@ -5269,6 +5319,7 @@ class FixRoundTests(FixRoundCase):
             self.assertIn("weakened", judged)
         # Only what was read with the rounds it has had can be applied.
         apply = {"run_id": run_id, "head": HEAD2}
+        apply |= {"write_set": self.write_set(run_id)}
         apply |= {"ack_flags": False, "ack_findings": False}
         self.refused("round-mismatch", "orch_apply", **apply)
         self.refused("round-mismatch", "orch_apply", **apply, result_round=2)
@@ -5293,6 +5344,7 @@ class FixRoundTests(FixRoundCase):
             self.saved(run_id)["reviews"][1]["decision"], "changes-requested"
         )
         apply = {"run_id": run_id, "head": HEAD2, "result_round": 1}
+        apply |= {"write_set": self.write_set(run_id)}
         apply |= {"ack_flags": False, "ack_findings": False}
         self.refused("ack-required", "orch_apply", **apply)
         # A new coordinator still asks, counts the round and offers none.
@@ -5371,6 +5423,7 @@ class FixRoundTests(FixRoundCase):
         )
         # The result that was kept still applies, reporting as usual.
         apply = {"run_id": run_id, "head": HEAD, "result_round": 2}
+        apply |= {"write_set": self.write_set(run_id)}
         apply |= {"ack_flags": False, "ack_findings": True}
         self.call("orch_apply", **apply)
         self.in_state(run_id, "applied")
@@ -5451,6 +5504,7 @@ class FixRoundTests(FixRoundCase):
         self.assertEqual(run["result"]["checks"][0]["replaced"], ["false"])
         self.assertIn("replaced", run["result"]["apply"]["needs"])
         apply = {"run_id": run_id, "head": HEAD2, "result_round": 1}
+        apply |= {"write_set": self.write_set(run_id)}
         apply |= {"ack_flags": False, "ack_findings": True}
         self.refused("ack-required", "orch_apply", **apply)
         self.call("orch_apply", **apply, ack_replaced=True)
@@ -5506,10 +5560,12 @@ class FixRoundTests(FixRoundCase):
             protocol.round_text("fix", 1, "adopted"),
             "Changed by the fix rounds' last result",
             "On the first result:",
-            f"--head {HEAD2} --round 1 --ack-findings",
+            f"--head {HEAD2} --write-set {self.write_set(run_id)} --round 1 "
+            "--ack-findings",
         ):
             self.assertIn(text, shown)
         flags = {"ack_flags": False, "ack_replaced": False, "ack_findings": True}
+        flags["write_set"] = self.write_set(run_id)
         with self.assertRaisesRegex(factory_client.FactoryError, "--round"):
             cli("apply", head=HEAD2, round=None, **flags)
         self.assertIn("Applied", cli("apply", head=HEAD2, round=1, **flags))
@@ -5708,7 +5764,7 @@ class VerifyRoundTests(RoundCase):
                 "flags_total": 0,
                 "blocked": [],
             },
-            "stage-diff": lambda link, args: {"text": DIFF, "next": None},
+            "stage-export": lambda link, args: exported(),
         }
         for reviewer in ("r1", "r2"):
             self.review(reviewer, "approve")
@@ -5766,6 +5822,7 @@ class VerifyRoundTests(RoundCase):
         self.call(
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=False,
             ack_findings=False,
@@ -5903,7 +5960,7 @@ class MoveRoundTests(RoundCase):
                 "flags_total": 0,
                 "blocked": [],
             },
-            "stage-diff": lambda link, args: {"text": "moved diff\n", "next": None},
+            "stage-export": lambda link, args: exported("moved diff\n"),
             "stage-resolved": lambda link, args: {"head": HEAD2},
         }
         reply = {
@@ -5922,6 +5979,7 @@ class MoveRoundTests(RoundCase):
 
     def refused_as_moved(self, run_id):
         apply = {"run_id": run_id, "head": HEAD}
+        apply |= {"write_set": self.write_set(run_id)}
         self.call("orch_apply", **apply, ack_flags=False, ack_findings=False)
         self.until(lambda: self.view(run_id)["state"] == "ready")
 
@@ -5950,6 +6008,19 @@ class MoveRoundTests(RoundCase):
         self.assertEqual((opened["base"], opened["prepare"]), (NEW_BASE, prepare))
         self.assertEqual(self.saved(run_id)["base"], NEW_BASE)
         apply = {"run_id": run_id, "ack_flags": False, "ack_findings": False}
+        self.refused(
+            "write-mismatch", "orch_apply", **apply, head=HEAD2, result_round=1
+        )
+        stale = written(BASE).digest  # what was confirmed before the move
+        self.refused(
+            "write-mismatch",
+            "orch_apply",
+            **apply,
+            head=HEAD2,
+            result_round=1,
+            write_set=stale,
+        )
+        apply["write_set"] = self.write_set(run_id)
         self.refused("head-mismatch", "orch_apply", **apply, head=HEAD)
         self.refused("round-mismatch", "orch_apply", **apply, head=HEAD2)
         self.call("orch_apply", **apply, head=HEAD2, result_round=1)
@@ -6116,10 +6187,7 @@ class StoredResultsCase(OrchestratorCase):
             }
 
         self.engines.override["stage-describe"] = describe
-        self.engines.override["stage-diff"] = lambda link, args: {
-            "text": DIFF,
-            "next": None,
-        }
+        self.engines.override["stage-export"] = lambda link, args: exported()
 
     def ready(self):
         run_id = self.start()
@@ -6868,6 +6936,7 @@ class KeptWorkTests(StoredResultsCase):
             "not-appliable",
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=True,
             ack_findings=True,
@@ -6971,7 +7040,12 @@ class KeptWorkTests(StoredResultsCase):
 
     def apply_run(self, run_id):
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
         )
 
     def test_kept_work_keeps_the_coordinator_as_a_ready_run_does(self):
@@ -7064,6 +7138,7 @@ class ReplacedCheckTests(StoredResultsCase):
         return self.call(
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=True,
             ack_findings=True,
@@ -7135,6 +7210,7 @@ class ReplacedCheckTests(StoredResultsCase):
             "storage",
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=True,
             ack_findings=True,
@@ -7160,6 +7236,7 @@ class ReopenTests(StoredResultsCase):
         return {
             "run_id": run_id,
             "head": HEAD,
+            "write_set": self.write_set(run_id),
             "ack_flags": False,
             "ack_findings": False,
         }
@@ -7226,18 +7303,18 @@ class ReopenTests(StoredResultsCase):
     def test_a_passing_fault_while_reloading_keeps_the_results(self):
         run_id = self.ready()
         describe = self.engines.override["stage-describe"]
-        page = self.engines.override["stage-diff"]
+        page = self.engines.override["stage-export"]
         attempts = []
 
         def refused(link, args):
             attempts.append(link.run)
             return {"error": "sandbox" if len(attempts) % 2 else "engine"}
 
-        for stage in ("stage-describe", "stage-diff"):
+        for stage in ("stage-describe", "stage-export"):
             with self.subTest(stage=stage):
                 del attempts[:]
                 self.engines.override["stage-describe"] = describe
-                self.engines.override["stage-diff"] = page
+                self.engines.override["stage-export"] = page
                 self.engines.override[stage] = refused
                 self.shut_down()
                 self.start_coordinator()
@@ -7252,7 +7329,7 @@ class ReopenTests(StoredResultsCase):
 
         self.shut_down()  # the next start, with the fault gone
         self.engines.override["stage-describe"] = describe
-        self.engines.override["stage-diff"] = page
+        self.engines.override["stage-export"] = page
         self.start_coordinator()
         self.until(lambda: self.view(run_id)["result"])
         self.assertEqual(self.call("orch_diff", run_id=run_id, offset=0)["text"], DIFF)
@@ -7311,10 +7388,12 @@ class ReopenTests(StoredResultsCase):
         with self.assertRaises(factory_client.FactoryError) as raised:
             slowly("output", run_id=run_id, check="Unit")
         self.assertEqual(raised.exception.code, "output-lost")
+        written_as = re.search(r"--write-set ([0-9a-f]{64})", shown)[1]
         applied = slowly(
             "apply",
             run_id=run_id,
             head=HEAD,
+            write_set=written_as,
             ack_flags=False,
             ack_findings=False,
             ack_replaced=False,
@@ -7327,11 +7406,13 @@ class ReopenTests(StoredResultsCase):
         shown = self.cli("show", run_id=run_id)
         self.assertIn(f"\n    {protocol.CHECK_REPLACED_TEXT}: make test\n", shown)
         self.assertIn(protocol.NEEDS_TEXT["replaced"], shown)
-        self.assertIn(f"--head {HEAD} --ack-replaced\n", shown)
+        written_as = self.write_set(run_id)
+        self.assertIn(f"--head {HEAD} --write-set {written_as} --ack-replaced\n", shown)
         applied = self.cli(
             "apply",
             run_id=run_id,
             head=HEAD,
+            write_set=written_as,
             ack_flags=False,
             ack_findings=False,
             ack_replaced=True,

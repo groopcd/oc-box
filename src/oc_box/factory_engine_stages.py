@@ -1,86 +1,67 @@
-"""Factory combine, verify and apply steps inside the workspace container.
+"""Factory combine, verify and export steps inside the workspace container.
 
 Git touches agent data only inside agent sandboxes. The handlers at the end are
 what the engine calls for ``factory_orch_stages``; model-written code runs only
 through ``Agent.prepare`` and ``Agent.run_step``.
 
-Apply is the one step that writes the user's checkout, outside any sandbox. Git
-only reads there: this module writes the files itself, so no attribute, filter or
-hook is involved, and nothing is staged or committed. Every file to be replaced
-must hold exactly its committed content. Originals are renamed aside and new files
-linked in, with a journal in the Git folder: a failure puts the originals back,
-and ``recover`` does the same after the process was killed.
-
-Recovery, for the coordinator. It changes the checkout, so only on the user's
-request: ``factory_orch_stages.run_recover(ctx)``, which calls ``stage-recover``
-with ``{}``. It needs no run data, so any engine of the workspace will do. Offer
-it when apply reports an unfinished apply (``code`` ``interrupted``), ends
-uncertain, or a run was left ``applying``. Reply: ``{"state": "clean" |
-"restored" | "applied", "head", "kept": [path], "saved": [[path, place]]}`` or
-``{"state": "incomplete", "code", "paths"}``; calling again is safe. ``head`` is
-the result that was being applied: ``applied`` concerns a run only if it is that
-run's head. ``kept``
-paths hold content the user changed, which was left alone. ``saved`` originals
-could not go back and are at ``place`` below the Git folder.
+Nothing here writes the user's checkout for an apply: the engine exports the
+result and the host verifies, shows and writes it (``factory_writeset``,
+``factory_checkout``). The exception is ``stage-recover``, for an apply that an
+earlier release, running here, did not finish. It changes the checkout, so only
+on the user's request. Reply: ``{"state": "clean" | "restored" | "applied",
+"head", "kept": [path], "saved": [[path, place]]}`` or ``{"state":
+"incomplete", "code", "paths"}``; calling again is safe.
 """
 
 import base64
 import contextlib
 import errno
-import fcntl
 import fnmatch
 import hashlib
 import json
 import os
-import re
 import secrets
-import signal
 import stat
 import subprocess
 import tempfile
-import unicodedata
-from dataclasses import dataclass
 
 if __package__:
     from . import factory_agent, factory_result, factory_sandbox, factory_screenshot
     from . import file_preview_png
+    from .factory_checkout import ApplyError, recover
     from .factory_text import visible
+    from .factory_writeset import (
+        FILE_SHOWN,
+        MAX_CONTENT,
+        MAX_ENTRIES,
+        OBJECT as _OBJECT,
+        blocked_reason,
+        listed_flags,
+        parents,
+        section as _section,
+        unsafe_path,
+    )
 else:
     import factory_agent
     import factory_result
     import factory_sandbox
     import factory_screenshot
     import file_preview_png
+    from factory_checkout import ApplyError, recover
     from factory_text import visible
+    from factory_writeset import (
+        FILE_SHOWN,
+        MAX_CONTENT,
+        MAX_ENTRIES,
+        OBJECT as _OBJECT,
+        blocked_reason,
+        listed_flags,
+        parents,
+        section as _section,
+        unsafe_path,
+    )
 
 
-# Of one result. The content limit counts the changed files before the changes,
-# and apart from that after them.
-MAX_ENTRIES = factory_result.MAX_ENTRIES
-MAX_CONTENT = factory_result.MAX_CONTENT
-MODES = ("100644", "100755", "120000", "160000")
-_JOURNAL_LIMIT = 64 * 1024 * 1024  # holds MAX_ENTRIES with long paths
-_DEPTH_LIMIT = 64  # folders in one path
-_PATH_BYTES = 2048
-_CHUNK = 1 << 20
-_NAME_BYTES = 255
-_OBJECT = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
-# Labels and signatures the kernel makes itself: right to lose with new content.
-# Any other ``security.*`` attribute may be an access rule.
-_KERNEL_LABELS = ("security.selinux", "security.ima", "security.evm")
-_STAGE = "oc-box-apply"  # these three are inside the Git folder
-_LOCK = "oc-box-apply.lock"
-_SAVED = "oc-box-saved"
-_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-_OPERATIONS = (
-    "MERGE_HEAD",
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "rebase-merge",
-    "rebase-apply",
-)
 _GIT_ENV = {
     "PATH": "/usr/bin:/bin",
     "LANG": "C.UTF-8",
@@ -94,167 +75,8 @@ _GIT_ENV = {
     "GIT_ALLOW_PROTOCOL": "",
 }
 
-REASONS = {
-    "request": "The apply request is not valid.",
-    "digest": "The changes differ from the ones that were approved.",
-    "repository": "The project is not a Git checkout that can be changed here.",
-    "moved": "The checkout is no longer at the commit the agents started from.",
-    "operation": "A merge, rebase or similar Git operation is in progress.",
-    "dirty": "Files to be changed have uncommitted changes.",
-    "untracked": "Untracked or ignored files are in the way.",
-    "unsafe": "A changed path is not safe to write.",
-    "submodule": "Apply does not change submodules or nested repositories.",
-    "bare": "A change would leave a folder that Git treats as a repository.",
-    "symlink": "A path or link target goes through a symbolic link or leaves the project.",
-    "filesystem": "The affected files cannot be replaced safely on this filesystem.",
-    "attributes": "Access rules or attributes of the files could not be kept.",
-    "limit": "The changes are too large or too deeply nested to apply safely.",
-    "large": "A file to be changed is over 256 MiB in your checkout, too large to "
-    "compare.",
-    "busy": "Another apply is running on this checkout.",
-    "memory": "Git needed more memory on the checkout than Factory allows it.",
-    "time": "Git took longer on the checkout than Factory allows it.",
-    "interrupted": "An earlier apply did not finish. Recover it first.",
-    "failed": "The changes could not be written. The checkout was left as it was.",
-    "kept": "Files changed during apply were kept. Compare them with HEAD.",
-    "incomplete": "Some files could not be put back. Recover the apply.",
-}
 
-
-class ApplyError(Exception):
-    def __init__(self, code, paths=()):
-        self.code, self.paths = code, list(paths)
-        super().__init__(REASONS[code])
-
-
-# ---- the approved result ------------------------------------------------------
-def unsafe_path(path):
-    """A path that must never be written, or that could mislead a reader."""
-    try:
-        if not path or len(path.encode("utf-8")) > _PATH_BYTES:
-            return True
-    except UnicodeError:
-        return True
-    parts = path.split("/")
-    return len(parts) > _DEPTH_LIMIT or any(
-        part in ("", ".", "..")
-        or len(part.encode("utf-8")) > _NAME_BYTES
-        # Also the spellings other filesystems read as ".git".
-        or part.casefold().partition(":")[0].rstrip(". ") in (".git", "git~1")
-        or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in part)
-        for part in parts
-    )
-
-
-def _link_target(path, data):
-    """Path parts an in-tree relative link leads to, or None."""
-    try:
-        target = data.decode("utf-8")
-    except UnicodeError:
-        return None
-    if not target or target.startswith("/") or len(target) > _PATH_BYTES:
-        return None
-    parts, names = path.split("/")[:-1], []
-    for part in target.split("/"):
-        if part == "..":
-            if names or not parts:
-                return None
-            parts.pop()
-        elif part not in ("", "."):
-            names.append(part)
-    if not names or unsafe_path("/".join(names)):
-        return None
-    return parts + names, len(parts)
-
-
-def blocked_reason(path, old_mode, new_mode, data):
-    """Why apply would refuse this change whatever the checkout holds."""
-    if unsafe_path(path):
-        return "unsafe"
-    if "160000" in (old_mode, new_mode) or path.split("/")[-1] == ".gitmodules":
-        return "submodule"
-    if new_mode == "120000" and _link_target(path, data) is None:
-        return "symlink"
-    return None
-
-
-def _item(item, base):
-    """``(path, old, mode, data)`` of one untrusted entry on the commit ``base``.
-    The new content is base64 text, or bytes where it never was JSON."""
-    if set(item) != {"path", "old", "new"}:
-        raise ValueError
-    path, old, new = item["path"], item["old"], item["new"]
-    mode, data = None, b""
-    if old is not None:
-        old = tuple(old)
-        if old[0] not in MODES or len(old) != 2 or len(old[1]) != len(base):
-            raise ValueError
-        if not _OBJECT.fullmatch(old[1]):
-            raise ValueError
-    if new is not None:
-        mode, data = new
-        if mode not in MODES:
-            raise ValueError
-        if not isinstance(data, bytes):
-            data = base64.b64decode(data, validate=True)
-    if type(path) is not str or old is None and not mode:
-        raise ValueError
-    return path, old, mode, data
-
-
-def _check_whole(entries, total):
-    """What no entry shows by itself; ``entries`` is ``{path: (old, mode, _)}``."""
-    if total > MAX_CONTENT:
-        raise ValueError
-    for path, (_, mode, _) in entries.items():
-        if mode and any(entries.get(p, (0, None))[1] for p in _parents(path)):
-            raise ValueError
-
-
-def _parse(payload):
-    """``(base, {path: (old, mode, data)})`` from an untrusted payload."""
-    try:
-        if set(payload) != {"version", "base", "entries"} or payload["version"] != 1:
-            raise ValueError
-        base, items = payload["base"], payload["entries"]
-        if not _OBJECT.fullmatch(base) or type(items) is not list:
-            raise ValueError
-        if not 0 < len(items) <= MAX_ENTRIES:
-            raise ValueError
-        entries, total = {}, 0
-        for item in items:
-            path, old, mode, data = _item(item, base)
-            if path in entries:
-                raise ValueError
-            total += len(data)
-            entries[path] = (old, mode, data)
-        _check_whole(entries, total)
-    except (ValueError, TypeError, KeyError, IndexError):
-        raise ApplyError("request") from None
-    return base, entries
-
-
-def digest(payload):
-    """The identity a user approves: base, paths, modes and exact new content."""
-    base, entries = _parse(payload)
-    made = {
-        path: (old, mode, mode and hashlib.sha256(data).hexdigest())
-        for path, (old, mode, data) in entries.items()
-    }
-    return _digest_of(base, made)
-
-
-def _digest_of(base, made):
-    """``digest`` from ``{path: (old, mode, sha256 of the new content)}``."""
-    rows = [
-        [path, old, [mode, sha] if mode else None]
-        for path, (old, mode, sha) in sorted(made.items())
-    ]
-    text = json.dumps(["oc-box-factory-apply-v1", base, rows], separators=(",", ":"))
-    return hashlib.sha256(text.encode("ascii")).hexdigest()
-
-
-# ---- the checkout ---------------------------------------------------------------
+# ---- the checkout, only read --------------------------------------------------------
 def _run_git(project, args, env, allowed, data=None):
     try:
         done = factory_sandbox.bounded_run(
@@ -298,970 +120,25 @@ def _config(project, key, kind=None):
     return _run_git(project, args, env, (0, 1)).rstrip("\n")
 
 
-def _head(project):
-    return _git(project, "rev-parse", "--verify", "HEAD^{commit}").strip()
-
-
-def _records(text):
-    """``path: (mode, object, ...)`` entries from ``ls-tree`` or ``ls-files -s``."""
-    found = {}
-    for record in text.split("\0"):
-        if record:
-            fields, _, path = record.partition("\t")
-            found.setdefault(path, []).append(fields.split(" "))
-    return found
-
-
-def _crlf_checkouts(project, paths):
-    """Paths Git itself checks out with CRLF line endings from LF content."""
+def _converted(project, paths):
+    """Paths Git checks out with CRLF line endings from LF content, whatever
+    they hold now."""
     autocrlf = _config(project, "core.autocrlf").lower()
     native = _config(project, "core.eol").lower()
-    found = set()
-    for start in range(0, len(paths), 200):
-        listed = _git(
-            project,
-            "--literal-pathspecs",
-            "ls-files",
-            "--eol",
-            "-z",
-            "--",
-            *paths[start : start + 200],
-        )
-        for record in listed.split("\0"):
-            if not record:
-                continue
-            info, _, path = record.partition("\t")
-            stored, written, attributes = info.split(None, 2)
-            words = attributes.removeprefix("attr/").split()
-            if (stored, written) == ("i/lf", "w/crlf") and (
-                "eol=crlf" in words
-                or (
-                    autocrlf == "true"
-                    and "-text" not in words
-                    and "eol=lf" not in words
-                )
-                or (native == "crlf" and {"text", "text=auto"} & set(words))
-            ):
-                found.add(path)
-    return found
-
-
-def _parents(path):
-    parts = path.split("/")
-    return ["/".join(parts[:index]) for index in range(1, len(parts))]
-
-
-@contextlib.contextmanager
-def _open(path, dir_fd=None):
-    descriptor = os.open(path, _DIR, dir_fd=dir_fd)
-    try:
-        yield descriptor
-    finally:
-        os.close(descriptor)
-
-
-@contextlib.contextmanager
-def _parent(root_fd, path):
-    """The folder holding ``path``, reached without following any link."""
-    *folders, name = path.split("/")
-    descriptor = os.dup(root_fd)
-    try:
-        for folder in folders:
-            child = os.open(folder, _DIR, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-        yield descriptor, name
-    finally:
-        os.close(descriptor)
-
-
-def _lstat(dir_fd, name):
-    try:
-        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-
-
-def _identity(info):
-    return info.st_dev, info.st_ino
-
-
-def _fingerprint(dir_fd, name, info, algorithm=None, crlf=False):
-    """``(mode, digest)`` of a file or link; the Git blob ID given an algorithm.
-
-    With ``crlf`` the digest is of the content with LF line endings, and None
-    unless every line ends in CRLF.
-    """
-    hasher = hashlib.new(algorithm or "sha256")
-
-    def add(data):
-        if algorithm:
-            hasher.update(b"blob %d\0" % len(data))
-        hasher.update(data)
-
-    if stat.S_ISLNK(info.st_mode):
-        add(os.fsencode(os.readlink(name, dir_fd=dir_fd)))
-        return "120000", hasher.hexdigest()
-    if not stat.S_ISREG(info.st_mode):
-        return None
-    with os.fdopen(os.open(name, _READ, dir_fd=dir_fd), "rb") as handle:
-        current = os.fstat(handle.fileno())
-        # Git or apply wrote what can match: at most this, with CRLF endings.
-        if not stat.S_ISREG(current.st_mode) or current.st_size > 2 * MAX_CONTENT:
-            return None
-        if crlf:
-            if not _hash_as_lf(handle, hasher, algorithm, current.st_size):
-                return None
-        else:
-            if algorithm:
-                hasher.update(b"blob %d\0" % current.st_size)
-            for chunk in _pieces(handle, current.st_size):
-                if chunk is None:
-                    return None
-                hasher.update(chunk)
-    return "100755" if current.st_mode & 0o100 else "100644", hasher.hexdigest()
-
-
-def _pieces(handle, size):
-    """The file in pieces, ending with None if it has more than ``size`` bytes:
-    one still being written to is not read to its end."""
-    while chunk := handle.read(min(_CHUNK, size + 1)):
-        size -= len(chunk)
-        if size < 0:
-            yield None
-            return
-        yield chunk
-
-
-def _without_cr(handle, size):
-    """The file's pieces with CRLF made LF, and each piece's LFs that had none."""
-    carried = b""
-    handle.seek(0)
-    for chunk in _pieces(handle, size):
-        if chunk is None:  # it grew, so no line count of it can be trusted
-            yield b"", 1
-            return
-        chunk = carried + chunk
-        carried = b"\r" if chunk.endswith(b"\r") else b""
-        chunk = chunk[: len(chunk) - len(carried)]
-        bare = chunk.count(b"\n") - chunk.count(b"\r\n")
-        yield chunk.replace(b"\r\n", b"\n"), bare
-    yield carried, 0
-
-
-def _hash_as_lf(handle, hasher, algorithm, size):
-    """Hash the content as with LF line endings. False unless every line ends in
-    CRLF. A blob ID starts with the length, so that is counted first."""
-    length = 0
-    for piece, bare in _without_cr(handle, size):
-        length += len(piece)
-        if bare:
-            return False
-    if algorithm:
-        hasher.update(b"blob %d\0" % length)
-    for piece, bare in _without_cr(handle, size):
-        length -= len(piece)
-        if bare:
-            return False
-        hasher.update(piece)
-    return not length  # it changed in between
-
-
-def _matches(dir_fd, name, mode, expected, algorithm, filemode, crlf=False):
-    info = _lstat(dir_fd, name)
-    found = (
-        None if info is None else _fingerprint(dir_fd, name, info, algorithm, crlf=crlf)
-    )
-    return (
-        found is not None
-        and found[1] == expected
-        and (found[0] == mode or not filemode and "120000" not in (mode, found[0]))
-    )
-
-
-def _walk(root_fd, path, gone, forbidden):
-    """``lstat`` of a path, or None. Its folders must be real and ordinary."""
-    *folders, name = path.split("/")
-    descriptor = os.dup(root_fd)
-    try:
-        for index, folder in enumerate(folders):
-            info = _lstat(descriptor, folder)
-            if info is None:
-                return None
-            if not stat.S_ISDIR(info.st_mode):
-                # A file or link this result deletes may become a folder.
-                if "/".join(folders[: index + 1]) in gone:
-                    return None
-                code = "symlink" if stat.S_ISLNK(info.st_mode) else "untracked"
-                raise ApplyError(code, [path])
-            child = os.open(folder, _DIR, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-            # The Git folder under any name, or another repository.
-            if _identity(os.fstat(descriptor)) in forbidden:
-                raise ApplyError("unsafe", [path])
-            if _lstat(descriptor, ".git") is not None:
-                raise ApplyError("submodule", [path])
-        info = _lstat(descriptor, name)
-        if info is not None and _identity(info) in forbidden:
-            raise ApplyError("unsafe", [path])
-        return info
-    finally:
-        os.close(descriptor)
-
-
-def _repository_layout(names):
-    """Git runs commands configured in such a folder as soon as it is used there."""
-    return "head" in names and ("commondir" in names or {"objects", "refs"} <= names)
-
-
-def _inside_repository_layouts(root_fd, entries, gone):
-    """New or changed paths below a folder that would look like a repository."""
-    added = {}
-    new = [path for path, (_, mode, _) in entries.items() if mode]
-    for path in new:
-        parts = path.split("/")
-        for index in range(1, len(parts)):
-            folder = "/".join(parts[:index])
-            added.setdefault(folder, set()).add(parts[index].casefold())
-    found = set()
-    for folder, names in added.items():
-        with contextlib.suppress(OSError):
-            with _parent(root_fd, folder + "/_") as (descriptor, _):
-                names |= {
-                    name.casefold()
-                    for name in os.listdir(descriptor)
-                    if f"{folder}/{name}" not in gone
-                }
-        if _repository_layout(names):
-            found.add(folder)
-    return sorted(path for path in new if found.intersection(_parents(path)))
-
-
-def _attribute_names(descriptor):
-    try:
-        return os.listxattr(descriptor)
-    except OSError as error:
-        if error.errno in (errno.ENOTSUP, errno.ENOSYS):
-            return []
-        raise
-
-
-def _attributes(descriptor):
-    """The attributes apply carries over. Not ``security.*``: a container may not
-    set them, not even the label SELinux gave a file written on the host.
-    """
+    asked = b"".join(os.fsencode(path) + b"\0" for path in paths)
+    answers = _git(
+        project, "check-attr", "-z", "--stdin", "text", "eol", data=asked
+    ).split("\0")
+    attributes = {}
+    for path, name, value in zip(*[iter(answers)] * 3):
+        attributes.setdefault(path, {})[name] = value
     return {
-        name: os.getxattr(descriptor, name)
-        for name in _attribute_names(descriptor)
-        if not name.startswith("security.")
+        path
+        for path, found in attributes.items()
+        if found["eol"] == "crlf"
+        or (autocrlf == "true" and found["text"] != "unset" and found["eol"] != "lf")
+        or (native == "crlf" and found["text"] in ("set", "auto"))
     }
-
-
-def _overflow_group():
-    """The ID shown for every group this user namespace cannot name."""
-    try:
-        with open("/proc/sys/kernel/overflowgid") as handle:
-            return int(handle.read())
-    except (OSError, ValueError):
-        return 65534
-
-
-def _set_group(descriptor, group):
-    """True once the file verifiably has ``group``."""
-    if group == _overflow_group():
-        return False  # any of several groups shows as this one
-    if os.fstat(descriptor).st_gid != group:
-        try:
-            os.fchown(descriptor, -1, group)
-        except OSError:
-            return False
-    return True
-
-
-def _keep_attributes(source, target):
-    """Give a replacement the original's group, ACL and attributes, or refuse."""
-    try:
-        before = os.fstat(source)
-        mode = stat.S_IMODE(before.st_mode)
-        if any(  # Samba or Smack rules, or capabilities: neither lost nor granted
-            name.startswith("security.") and name not in _KERNEL_LABELS
-            for name in _attribute_names(source)
-        ):
-            raise ApplyError("attributes")
-        wanted, present = _attributes(source), _attributes(target)
-        # Shared groups often cannot be named here. Losing one changes nobody's
-        # access only if the group had exactly what everyone else has.
-        if not _set_group(target, before.st_gid) and (
-            (mode >> 3) & 7 != mode & 7 or "system.posix_acl_access" in wanted
-        ):
-            raise ApplyError("attributes")
-        for name in present.keys() - wanted.keys():
-            os.removexattr(target, name)
-        for name, value in wanted.items():
-            if present.get(name) != value:
-                os.setxattr(target, name, value)
-    except OSError:
-        raise ApplyError("attributes") from None
-
-
-@dataclass
-class _Plan:
-    """What the preconditions established; nothing has been written yet."""
-
-    existing: dict  # path: lstat of the file to replace
-    writes: dict  # path: exact bytes to write
-    crlf: set  # paths checked out with CRLF
-    groups: dict  # path: group a new file must get
-    make: list
-    remove: list
-
-
-def _plan(project, root_fd, git_fd, forbidden, base, entries, filemode):
-    """Check every precondition. Writes nothing."""
-    tree = _records(_git(project, "ls-tree", "-r", "-z", "--full-tree", base))
-    index = _records(_git(project, "ls-files", "--stage", "-z"))
-    gone = {path for path, (_, mode, _) in entries.items() if mode is None}
-    algorithm = "sha1" if len(base) == 40 else "sha256"
-    device = os.fstat(root_fd).st_dev
-    problems, existing, differing = [], {}, []
-
-    def refuse_problems():
-        if problems:
-            code = problems[0][0]
-            raise ApplyError(code, [path for found, path in problems if found == code])
-
-    staged_folders = {p for path in index if path not in gone for p in _parents(path)}
-    for path, (old, _, _) in sorted(entries.items()):
-        committed = tree.get(path)
-        committed = committed and (committed[0][0], committed[0][2])
-        if committed != old:
-            raise ApplyError("request", [path])
-        if any(tree.get(p, [[""]])[0][0] == "160000" for p in _parents(path)):
-            problems.append(("submodule", path))
-            continue
-        expected = [[*old, "0"]] if old else None
-        if index.get(path) != expected or (
-            old is None
-            and (
-                path in staged_folders
-                or any(p in index and p not in gone for p in _parents(path))
-            )
-        ):
-            problems.append(("dirty", path))
-            continue
-        try:
-            info = _walk(root_fd, path, gone, forbidden)
-        except ApplyError as error:
-            problems.append((error.code, path))
-            continue
-        except OSError:
-            problems.append(("filesystem", path))
-            continue
-        if old is None:
-            if info is not None and not stat.S_ISDIR(info.st_mode):
-                problems.append(("untracked", path))
-            continue
-        if info is None:
-            problems.append(("dirty", path))
-            continue
-        with _parent(root_fd, path) as (folder, name):
-            if info.st_uid != os.geteuid() or os.fstat(folder).st_dev != device:
-                problems.append(("filesystem", path))
-            elif stat.S_ISREG(info.st_mode) and info.st_size > 2 * MAX_CONTENT:
-                problems.append(("large", path))
-            elif not _matches(folder, name, *old, algorithm, filemode):
-                differing.append(path)
-        existing[path] = info
-
-    # A clean checkout may hold the committed lines with CRLF endings.
-    crlf = _crlf_checkouts(project, differing) if differing else set()
-    for path in differing:
-        old = entries[path][0]
-        with _parent(root_fd, path) as (folder, name):
-            if path not in crlf or not _matches(
-                folder, name, *old, algorithm, filemode, crlf=True
-            ):
-                problems.append(("dirty", path))
-    for path in _inside_repository_layouts(root_fd, entries, gone):
-        problems.append(("bare", path))
-    refuse_problems()
-
-    # Folders emptied by the deletions go away, as Git does on checkout.
-    kept = {p for path, (_, mode, _) in entries.items() if mode for p in _parents(path)}
-    emptied = {p for path in gone for p in _parents(path)} - kept
-    remove = []
-    for folder in sorted(emptied, key=lambda p: -p.count("/")):
-        with _parent(root_fd, folder) as (above, name):
-            info = _lstat(above, name)
-            if info is None or not stat.S_ISDIR(info.st_mode):
-                continue
-            with _open(name, above) as descriptor:
-                inside = [f"{folder}/{child}" for child in os.listdir(descriptor)]
-        if all(child in gone or child in remove for child in inside):
-            remove.append(folder)
-
-    make, writes, groups = set(), {}, {}
-    for path, (old, mode, data) in sorted(entries.items()):
-        if not mode:
-            continue
-        nearest = ""  # the deepest folder that already exists
-        for folder in _parents(path):
-            if folder not in make:
-                info = _walk(root_fd, folder, gone, forbidden)
-                if info is None or folder in gone:
-                    make.add(folder)
-                    continue
-                if info.st_dev != device:
-                    problems.append(("filesystem", path))
-                nearest = folder
-        info = _walk(root_fd, path, gone, forbidden)
-        if info is not None and stat.S_ISDIR(info.st_mode) and path not in remove:
-            problems.append(("untracked", path))
-        if mode == "120000" and not _link_stays(
-            root_fd, path, data, entries, gone, forbidden
-        ):
-            problems.append(("symlink", path))
-        if path in crlf and b"\0" not in data and b"\r" not in data:
-            data = data.replace(b"\n", b"\r\n")
-        writes[path] = data
-        before = existing.get(path)
-        if mode != "120000" and (before is None or not stat.S_ISREG(before.st_mode)):
-            # A new file is prepared in the Git folder, so it would not pick up
-            # default access rules or a shared group the way Git's checkout does.
-            with _parent(root_fd, f"{nearest}/_" if nearest else "_") as (above, _):
-                if "system.posix_acl_default" in {
-                    *_attribute_names(above),
-                    *_attribute_names(git_fd),
-                }:
-                    problems.append(("attributes", path))
-                if os.fstat(above).st_mode & stat.S_ISGID:
-                    groups[path] = os.fstat(above).st_gid
-    refuse_problems()
-    make = sorted(make, key=lambda p: (p.count("/"), p))
-    return _Plan(existing, writes, crlf & entries.keys(), groups, make, remove)
-
-
-def _link_stays(root_fd, path, data, entries, gone, forbidden):
-    """A new link must not pass through another link, which could leave the tree."""
-    parts, above = _link_target(path, data)
-    for end in range(above + 1, len(parts) + 1):
-        step = "/".join(parts[:end])
-        if step in entries and entries[step][1] == "120000":
-            return False
-        if step in gone:
-            continue
-        try:
-            info = _walk(root_fd, step, gone, forbidden)
-        except ApplyError:
-            return False
-        if info is not None and stat.S_ISLNK(info.st_mode):
-            return False
-    return True
-
-
-# ---- staging, journal and rollback ----------------------------------------------
-def _acquire(git_fd):
-    """The held lock. Its holder removes the file, so a lock only counts while
-    the file it is on is still the one at that name."""
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-    for _ in range(16):
-        descriptor = os.open(_LOCK, flags, 0o600, dir_fd=git_fd)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            current = _lstat(git_fd, _LOCK)
-            if current is not None and os.path.samestat(current, os.fstat(descriptor)):
-                return descriptor
-        except BlockingIOError:
-            os.close(descriptor)
-            raise ApplyError("busy") from None
-        except BaseException:
-            os.close(descriptor)
-            raise
-        os.close(descriptor)
-    raise ApplyError("busy")
-
-
-@contextlib.contextmanager
-def _locked(project):
-    """``(root_fd, git_fd, forbidden)``, with no other apply on the checkout."""
-    if (
-        type(project) is not str
-        or not os.path.isabs(project)
-        or os.path.realpath(project) != project
-    ):
-        raise ApplyError("repository")
-    top = _git(project, "rev-parse", "--show-toplevel").rstrip("\n")
-    if os.path.realpath(top) != project:
-        raise ApplyError("repository")
-    git_dir = _git(project, "rev-parse", "--absolute-git-dir").rstrip("\n")
-    common = _git(
-        project, "rev-parse", "--path-format=absolute", "--git-common-dir"
-    ).rstrip("\n")
-    try:
-        with _open(project) as root_fd, _open(git_dir) as git_fd:
-            forbidden = {_identity(os.stat(path)) for path in (git_dir, common)}
-            lock = _acquire(git_fd)
-            try:
-                yield root_fd, git_fd, forbidden
-            finally:
-                with contextlib.suppress(OSError):
-                    os.unlink(_LOCK, dir_fd=git_fd)  # while still holding it
-                os.close(lock)
-    except OSError:
-        raise ApplyError("failed") from None
-
-
-def _write_journal(stage_fd, journal):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC
-    descriptor = os.open("journal.tmp", flags, 0o600, dir_fd=stage_fd)
-    with os.fdopen(descriptor, "w") as handle:
-        json.dump(journal, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.rename("journal.tmp", "journal", src_dir_fd=stage_fd, dst_dir_fd=stage_fd)
-    os.fsync(stage_fd)
-
-
-def _read_journal(git_fd):
-    """The journal of an unfinished apply, or None if nothing was changed yet."""
-    try:
-        with _open(_STAGE, git_fd) as stage_fd:
-            with os.fdopen(os.open("journal", _READ, dir_fd=stage_fd), "rb") as handle:
-                data = handle.read(_JOURNAL_LIMIT + 1)
-    except FileNotFoundError:
-        return None
-    try:  # rollback reads nothing that is not checked here
-        journal = json.loads(data)
-        paths = [*journal["make"], *journal["remove"]]
-        for op in journal["ops"]:
-            paths.append(op["path"])
-            for side in (op["old"], op["new"]):
-                if side is not None and not (
-                    side[0] in MODES and _OBJECT.fullmatch(side[1])
-                ):
-                    raise ValueError
-            if type(op["crlf"]) is not bool:
-                raise ValueError
-        if (
-            journal["state"] not in ("applying", "committed")
-            or type(journal["filemode"]) is not bool
-            or not (journal["head"] is None or _OBJECT.fullmatch(journal["head"]))
-            or any(unsafe_path(path) for path in paths)
-        ):
-            raise ValueError
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
-        raise ApplyError("incomplete") from None
-    return journal
-
-
-def _preserve(git_fd, folder_fd, name):
-    """Move something that must not be deleted to a lasting place."""
-    with contextlib.suppress(FileExistsError):
-        os.mkdir(_SAVED, 0o700, dir_fd=git_fd)
-    kept = secrets.token_hex(8)
-    with _open(_SAVED, git_fd) as saved:
-        os.rename(name, kept, src_dir_fd=folder_fd, dst_dir_fd=saved)
-    return f"{_SAVED}/{kept}"
-
-
-def _discard(git_fd):
-    """Remove the staging folder, journal last. Callers know it is not needed."""
-    with contextlib.suppress(OSError), _open(_STAGE, git_fd) as stage_fd:
-        for part in ("new", "old", "dirs"):
-            with contextlib.suppress(FileNotFoundError):
-                with _open(part, stage_fd) as folder:
-                    for name in os.listdir(folder):
-                        remove = os.rmdir if part == "dirs" else os.unlink
-                        try:
-                            remove(name, dir_fd=folder)
-                        except OSError:  # something was put into it since
-                            _preserve(git_fd, folder, name)
-                os.rmdir(part, dir_fd=stage_fd)
-        # Anything else a killed process left, then the journal.
-        for name in sorted(os.listdir(stage_fd), key=lambda name: name == "journal"):
-            os.unlink(name, dir_fd=stage_fd)
-        os.rmdir(_STAGE, dir_fd=git_fd)
-
-
-@contextlib.contextmanager
-def _uninterrupted():
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGNALS)
-    try:
-        yield
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-
-
-@dataclass
-class _Undone:
-    replaced: list  # someone else's content is at the path now, and stays
-    edited: list  # our new file, changed since: it stays
-    saved: list  # (path, place) of changed originals that had to be set aside
-    failed: list  # could not be restored; the journal is kept
-
-
-def _rollback(root_fd, git_fd, journal):
-    """Put the originals back. Never replaces or deletes anyone's changes.
-
-    Works from the journal and what is on disk, so it is safe after any
-    interruption and safe to repeat. An original that still has its committed
-    content need not be kept when something else now holds its place.
-    """
-    undone = _Undone([], [], [], [])
-    ops = list(enumerate(journal["ops"]))
-    filemode = journal["filemode"]
-    with _open(_STAGE, git_fd) as stage_fd:
-        for part in ("new", "old", "dirs"):  # may be gone after a partial tidy-up
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(part, 0o700, dir_fd=stage_fd)
-        with (
-            _open("new", stage_fd) as new_fd,
-            _open("old", stage_fd) as old_fd,
-            _open("dirs", stage_fd) as dirs_fd,
-        ):
-            for number, op in ops:
-                staged = _lstat(new_fd, str(number))
-                if not op["new"] or staged is None:
-                    continue
-                try:
-                    with _parent(root_fd, op["path"]) as (folder, name):
-                        info = _lstat(folder, name)
-                        if info is None or not os.path.samestat(info, staged):
-                            continue
-                        if _matches(folder, name, *op["new"], None, filemode):
-                            os.unlink(name, dir_fd=folder)
-                        else:
-                            undone.edited.append(op["path"])
-                except (FileNotFoundError, NotADirectoryError):
-                    pass
-                except OSError as error:
-                    if error.errno != errno.ENAMETOOLONG:  # then it is not there
-                        undone.failed.append(op["path"])
-            for path in reversed(journal["make"]):
-                with contextlib.suppress(OSError), _parent(root_fd, path) as (up, name):
-                    os.rmdir(name, dir_fd=up)
-            for number, path in sorted(
-                enumerate(journal["remove"]), key=lambda item: item[1].count("/")
-            ):
-                if _lstat(dirs_fd, str(number)) is None:
-                    continue
-                try:
-                    with _parent(root_fd, path) as (above, name):
-                        if _lstat(above, name) is None:
-                            os.rename(
-                                str(number),
-                                name,
-                                src_dir_fd=dirs_fd,
-                                dst_dir_fd=above,
-                            )
-                        else:  # made again meanwhile
-                            os.rmdir(str(number), dir_fd=dirs_fd)
-                except OSError:
-                    undone.failed.append(path)
-            for number, op in ops:
-                backup = _lstat(old_fd, str(number))
-                if backup is None:
-                    continue
-                path, old = op["path"], op["old"]
-                try:
-                    with _parent(root_fd, path) as (folder, name):
-                        current = _lstat(folder, name)
-                        if current is None:
-                            _restore(old_fd, str(number), folder, name)
-                        elif os.path.samestat(current, backup):
-                            os.unlink(str(number), dir_fd=old_fd)
-                        elif _matches(
-                            old_fd,
-                            str(number),
-                            *old,
-                            "sha1" if len(old[1]) == 40 else "sha256",
-                            filemode,
-                            crlf=op["crlf"],
-                        ):
-                            os.unlink(str(number), dir_fd=old_fd)  # Git has it
-                            if path not in undone.edited:
-                                undone.replaced.append(path)
-                        else:
-                            place = _preserve(git_fd, old_fd, str(number))
-                            undone.saved.append((path, place))
-                except OSError:
-                    undone.failed.append(path)
-    return undone
-
-
-def _undo(root_fd, git_fd, journal):
-    """Roll back, then remove the staging unless something could not be restored."""
-    try:
-        undone = _rollback(root_fd, git_fd, journal)
-    except OSError:
-        raise ApplyError("incomplete") from None
-    if undone.failed:
-        paths = undone.failed + [path for path, _ in undone.saved]
-        raise ApplyError("incomplete", sorted(set(paths)))
-    _discard(git_fd)
-    return undone
-
-
-def _restore(old_fd, backup, folder, name):
-    try:
-        os.link(
-            backup, name, src_dir_fd=old_fd, dst_dir_fd=folder, follow_symlinks=False
-        )
-    except FileExistsError:
-        raise
-    except OSError:  # no hard link allowed here; the name was just seen to be free
-        os.rename(backup, name, src_dir_fd=old_fd, dst_dir_fd=folder)
-    else:
-        os.unlink(backup, dir_fd=old_fd)
-
-
-def _stage(root_fd, git_fd, entries, plan, ops):
-    os.mkdir(_STAGE, 0o700, dir_fd=git_fd)
-    with _open(_STAGE, git_fd) as stage_fd:
-        for part in ("new", "old", "dirs"):
-            os.mkdir(part, 0o700, dir_fd=stage_fd)
-        with _open("new", stage_fd) as new_fd:
-            for number, op in enumerate(ops):
-                path = op["path"]
-                mode = entries[path][1]
-                if not mode:
-                    continue
-                data = plan.writes[path]
-                if mode == "120000":
-                    os.symlink(data, str(number), dir_fd=new_fd)
-                    continue
-                executable = mode == "100755"
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
-                descriptor = os.open(
-                    str(number), flags, 0o777 if executable else 0o666, dir_fd=new_fd
-                )
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(data)
-                    handle.flush()
-                    before = plan.existing.get(path)
-                    if before is not None and stat.S_ISREG(before.st_mode):
-                        with _parent(root_fd, path) as (folder, name):
-                            source = os.open(name, _READ, dir_fd=folder)
-                        try:
-                            _keep_attributes(source, handle.fileno())
-                        except ApplyError as error:
-                            raise ApplyError(error.code, [path]) from None
-                        finally:
-                            os.close(source)
-                        # Keep the user's permissions; change only execution.
-                        permissions = stat.S_IMODE(before.st_mode) & 0o777
-                        if executable:
-                            permissions |= (permissions & 0o444) >> 2
-                        else:
-                            permissions &= ~0o111
-                        os.fchmod(handle.fileno(), permissions)
-                    elif path in plan.groups and not _set_group(
-                        handle.fileno(), plan.groups[path]
-                    ):
-                        # The shared group cannot be given: grant the other
-                        # group no more than everyone gets.
-                        current = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
-                        os.fchmod(
-                            handle.fileno(),
-                            current & ~0o070 | current & (current & 7) << 3,
-                        )
-                    os.fsync(handle.fileno())
-            os.fsync(new_fd)
-        _require_hard_links(stage_fd)
-
-
-def _require_hard_links(stage_fd):
-    """Without them a new file could not be added without risking an overwrite."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
-    os.close(os.open("probe", flags, 0o600, dir_fd=stage_fd))
-    try:
-        os.link("probe", "linked", src_dir_fd=stage_fd, dst_dir_fd=stage_fd)
-        os.unlink("linked", dir_fd=stage_fd)
-    except OSError:
-        raise ApplyError("filesystem") from None
-    finally:
-        os.unlink("probe", dir_fd=stage_fd)
-
-
-def _write(project, root_fd, git_fd, base, journal):
-    """Move originals aside, fix the folders, then link the new files in."""
-    ops = list(enumerate(journal["ops"]))
-    filemode = journal["filemode"]
-    algorithm = "sha1" if len(base) == 40 else "sha256"
-    with (
-        _open(_STAGE, git_fd) as stage_fd,
-        _open("new", stage_fd) as new_fd,
-        _open("old", stage_fd) as old_fd,
-        _open("dirs", stage_fd) as dirs_fd,
-    ):
-
-        def nothing_changed():
-            changed = [
-                op["path"]
-                for number, op in ops
-                if op["old"]
-                and not _matches(
-                    old_fd,
-                    str(number),
-                    *op["old"],
-                    algorithm,
-                    filemode,
-                    crlf=op["crlf"],
-                )
-            ]
-            if changed:
-                raise ApplyError("dirty", changed)
-            for number, path in enumerate(journal["remove"]):
-                if _lstat(dirs_fd, str(number)) is not None:
-                    with _open(str(number), dirs_fd) as moved:
-                        if os.listdir(moved):
-                            raise ApplyError("untracked", [path])
-
-        for number, op in ops:
-            if op["old"]:
-                with _parent(root_fd, op["path"]) as (folder, name):
-                    os.rename(name, str(number), src_dir_fd=folder, dst_dir_fd=old_fd)
-        nothing_changed()  # an edit may have landed since the check
-        # Moved rather than removed, so rolling back restores them exactly.
-        for number, path in sorted(
-            enumerate(journal["remove"]), key=lambda item: -item[1].count("/")
-        ):
-            with _parent(root_fd, path) as (above, name):
-                os.rename(name, str(number), src_dir_fd=above, dst_dir_fd=dirs_fd)
-        nothing_changed()
-        for path in journal["make"]:
-            with _parent(root_fd, path) as (above, name):
-                os.mkdir(name, dir_fd=above)
-        for number, op in ops:
-            if not op["new"]:
-                continue
-            with _parent(root_fd, op["path"]) as (folder, name):
-                try:
-                    # Fails instead of overwriting a file that just appeared.
-                    os.link(
-                        str(number),
-                        name,
-                        src_dir_fd=new_fd,
-                        dst_dir_fd=folder,
-                        follow_symlinks=False,
-                    )
-                except FileExistsError:
-                    raise ApplyError("untracked", [op["path"]]) from None
-                os.fsync(folder)
-        if _head(project) != base:
-            raise ApplyError("moved")
-        nothing_changed()
-
-
-def apply(project, payload, approved, head=None):
-    """Write the approved changes into the checkout's working tree.
-
-    ``approved`` is the digest of the result the user was shown; ``head`` names
-    that result for a later ``recover``. Raises ApplyError with the checkout as
-    it was, except: ``kept`` when files changed while applying were left as they
-    are, and ``incomplete`` when ``recover`` is needed.
-    """
-    base, entries = _parse(payload)
-    if approved != digest(payload):
-        raise ApplyError("digest")
-    blocked = []
-    for path, (old, mode, data) in sorted(entries.items()):
-        if code := blocked_reason(path, old and old[0], mode, data):
-            blocked.append((code, path))
-    if blocked:
-        code = blocked[0][0]
-        raise ApplyError(code, [path for found, path in blocked if found == code])
-
-    with _locked(project) as (root_fd, git_fd, forbidden):
-        journal = _read_journal(git_fd)
-        if journal is not None and journal["state"] != "committed":
-            raise ApplyError("interrupted")
-        _discard(git_fd)
-        if _head(project) != base:
-            raise ApplyError("moved")
-        if any(_lstat(git_fd, name) is not None for name in _OPERATIONS):
-            raise ApplyError("operation")
-        filemode = _config(project, "core.filemode", "bool") != "false"
-        if os.fstat(git_fd).st_dev != os.fstat(root_fd).st_dev:
-            raise ApplyError("filesystem")
-        plan = _plan(project, root_fd, git_fd, forbidden, base, entries, filemode)
-        journal = {
-            "state": "applying",
-            "head": head,
-            "filemode": filemode,
-            "ops": [
-                {
-                    "path": path,
-                    "old": old,
-                    "crlf": path in plan.crlf,
-                    "new": [mode, hashlib.sha256(plan.writes[path]).hexdigest()]
-                    if mode
-                    else None,
-                }
-                for path, (old, mode, _) in sorted(entries.items())
-            ],
-            "make": plan.make,
-            "remove": plan.remove,
-        }
-        # A journal that could not be read back would block recovery.
-        if len(json.dumps({**journal, "state": "committed"})) > _JOURNAL_LIMIT:
-            raise ApplyError("limit")
-        touching = False
-        try:
-            _stage(root_fd, git_fd, entries, plan, journal["ops"])
-            with _open(_STAGE, git_fd) as stage_fd:
-                _write_journal(stage_fd, journal)
-            touching = True  # from here the checkout may differ
-            _write(project, root_fd, git_fd, base, journal)
-            with _open(_STAGE, git_fd) as stage_fd:
-                _write_journal(stage_fd, {**journal, "state": "committed"})
-        except BaseException as error:
-            with _uninterrupted():
-                if not touching:
-                    _discard(git_fd)
-                else:  # from memory, whatever happened to the file on disk
-                    undone = _undo(root_fd, git_fd, journal)
-                    if undone.edited or undone.saved:
-                        paths = undone.edited + [path for path, _ in undone.saved]
-                        raise ApplyError("kept", sorted(set(paths))) from None
-            if isinstance(error, ApplyError) or not isinstance(error, Exception):
-                raise
-            raise ApplyError("failed") from None
-        _discard(git_fd)
-    return {
-        "state": "applied",
-        "written": sorted(p for p, (_, mode, _) in entries.items() if mode),
-        "removed": sorted(p for p, (_, mode, _) in entries.items() if not mode),
-    }
-
-
-def recover(project):
-    """Finish an apply that did not: restore the originals, or tidy up.
-
-    Only on explicit request, never as part of another call. Returns ``state``
-    (``clean``, ``restored`` or ``applied``), the ``head`` of the apply that was
-    unfinished, which need not be the caller's, the ``kept`` paths whose current
-    content was left alone, and ``saved`` (path, place) pairs of originals set
-    aside in the Git folder. Raises ApplyError; calling again is safe.
-    """
-    with _locked(project) as (root_fd, git_fd, _):
-        journal = _read_journal(git_fd)
-        head = journal and journal["head"]
-        result = {"state": "clean", "head": head, "kept": [], "saved": []}
-        if journal is None or journal["state"] == "committed":
-            result["state"] = "clean" if journal is None else "applied"
-            _discard(git_fd)
-        else:
-            with _uninterrupted():
-                undone = _undo(root_fd, git_fd, journal)
-            result = {
-                "state": "restored",
-                "head": head,
-                "kept": sorted(set(undone.replaced + undone.edited)),
-                "saved": undone.saved,
-            }
-    return result
 
 
 # ---- Git on agent data: only ever inside an agent sandbox --------------------------
@@ -1274,7 +151,6 @@ _OBJECT_LIMIT = factory_result.OBJECT_LIMIT
 _FOLDER_LIMIT = factory_result.FOLDER_LIMIT
 # What the derive script writes to disk: both sides, the hunks and a line each.
 _STREAM_LIMIT = 2 * MAX_CONTENT + _DIFF_LIMIT + 64 * 1024 * 1024
-_FILE_SHOWN = 1024 * 1024
 _PAGE = 64 * 1024  # characters; below the 1 MiB protocol line however escaped
 _TAIL = 64 * 1024
 _STEP_TIMEOUT = 1800
@@ -1953,145 +829,6 @@ def _keep(engine, agent, head):
 
 
 # ---- what the user sees ---------------------------------------------------------------
-# Most severe first: the order of the listed flags.
-_SEVERITY = (
-    "required-check",
-    "opencode",
-    "git-hook",
-    "ignored",
-    "submodule",
-    "ci",
-    "tooling",
-    "symlink",
-    "build",
-    "ignore-rules",
-    "executable",
-    "script",
-    "not-shown",
-)
-
-
-_FLAG_LIMIT = 100
-
-
-def _runs_by_itself(path, category):
-    """Plugins, hooks and the settings that start them."""
-    parts = path.lower().split("/")
-    if category == "git-hook":
-        return True
-    return category == "opencode" and (
-        (
-            ".opencode" in parts
-            and not {"plugin", "plugins", "tool", "tools"}.isdisjoint(parts[:-1])
-        )
-        or (".claude" in parts and "hooks" in parts)
-        or parts[-1]
-        in (
-            "opencode.json",
-            "opencode.jsonc",
-            ".mcp.json",
-            "settings.json",
-            "settings.local.json",
-        )
-    )
-
-
-def _summed_up(entries, folder_of):
-    """Fold bulk folders into one entry each until the list fits."""
-    groups = {}
-    for entry in entries:
-        _, category, _, urgent = entry
-        groups.setdefault((urgent, category, folder_of(entry)), []).append(entry)
-    spare, result = len(entries) - _FLAG_LIMIT, []
-    # Not what the user protects, then not what runs by itself, then the largest.
-    for key, members in sorted(
-        groups.items(),
-        key=lambda item: (
-            item[0][1] == "required-check",
-            item[0][0],
-            -len(item[1]),
-            item[0],
-        ),
-    ):
-        urgent, category, folder = key
-        if spare > 0 and len(members) > 1 and folder:
-            spare -= len(members) - 1
-            count = sum(member[2] for member in members)
-            result.append((folder, category, count, urgent))
-        else:
-            result.extend(members)
-    return result
-
-
-def _top_folder(entry):
-    path, _, count, _ = entry
-    return path.split("/")[0] if "/" in path or count > 1 else ""
-
-
-def _listed(flags):
-    """At most a hundred ``(path, category)``, most pressing first.
-
-    Nothing is dropped while folders can still be summed up, and what runs by
-    itself keeps its own line as long as anything else can give way.
-    """
-
-    def order(entry):
-        path, category, _, urgent = entry
-        rank = _SEVERITY.index(category) if category in _SEVERITY else len(_SEVERITY)
-        return category != "required-check", not urgent, rank, path
-
-    entries = [(p, c, 1, _runs_by_itself(p, c)) for p, c in flags]
-    entries = _summed_up(entries, lambda entry: os.path.dirname(entry[0]))
-    entries = _summed_up(entries, _top_folder)
-    entries.sort(key=order)
-    rows = [
-        (path if count == 1 else f"{path}/ ({count} files)", category)
-        for path, category, count, _ in entries[:_FLAG_LIMIT]
-    ]
-    # What the diff leaves out ranks last, and a cut must not take the warning
-    # about it along: the files that would be cut are counted on the last line.
-    if any(category == "not-shown" for _, category, _, _ in entries[_FLAG_LIMIT:]):
-        cut = sum(
-            count
-            for _, category, count, _ in entries[_FLAG_LIMIT - 1 :]
-            if category == "not-shown"
-        )
-        rows[-1] = (f"({cut} more file{'s' * (cut > 1)})", "not-shown")
-    return rows
-
-
-def _section(path, old, new, hunks, note=""):
-    """``(diff text, lines added, lines removed, content left out)``."""
-    label = visible(path, raw=True)
-    header = f"diff --git a/{label} b/{label}\n"
-    if old is None:
-        header += f"new file mode {new[0]}\n"
-    elif new is None:
-        header += f"deleted file mode {old[0]}\n"
-    elif old[0] != new[0]:
-        header += f"old mode {old[0]}\nnew mode {new[0]}\n"
-    header += note
-    before, after = old[2] if old else b"", new[2] if new else b""
-    if before == after:
-        return header, 0, 0, False
-    if hunks is not None:
-        with contextlib.suppress(UnicodeError):
-            lines = [
-                visible(line, raw=True) for line in hunks.decode("utf-8").split("\n")
-            ]
-            added = sum(line.startswith("+") for line in lines)
-            removed = sum(line.startswith("-") for line in lines)
-            first = "/dev/null" if old is None else f"a/{label}"
-            second = "/dev/null" if new is None else f"b/{label}"
-            body = f"--- {first}\n+++ {second}\n" + "\n".join(lines)
-            return header + body, added, removed, False
-    summary = (
-        f"Content not shown (binary or large): {len(before)} -> {len(after)} bytes, "
-        f"new sha256 {hashlib.sha256(after).hexdigest()}\n"
-    )
-    return header + summary, None, None, True
-
-
 def _line(stream):
     """The next line the derive script wrote; it ends the step with an error one."""
     try:
@@ -2195,7 +932,7 @@ def _behind_links(project, paths):
     """The paths with a symbolic link among their folders."""
     links, behind = {}, set()
     for path in paths:
-        for folder in _parents(path):
+        for folder in parents(path):
             if folder not in links:
                 links[folder] = os.path.islink(os.path.join(project, folder))
             if links[folder]:
@@ -2218,7 +955,7 @@ def _derive(engine, base, excludes=b""):
                     engine,
                     agent,
                     _DERIVE_SCRIPT,
-                    [base, str(_FILE_SHOWN), str(_DIFF_LIMIT)],
+                    [base, str(FILE_SHOWN), str(_DIFF_LIMIT)],
                     [_load(engine, _COMBINED), excludes],
                     stream,
                 )
@@ -2239,9 +976,57 @@ def _derive(engine, base, excludes=b""):
         yield state, changes, header
 
 
-def _entry(path, old, new):
-    """A change as an entry of a payload, the new content as it is."""
-    return {"path": path, "old": old and list(old[:2]), "new": new and [new[0], new[2]]}
+def _export(project, base, changes):
+    """The result as data for the host, which verifies it against ``base``: the
+    new content, the commit and trees that prove what was there, and the old
+    content to show the difference with."""
+
+    def encoded(kind, data):
+        return [kind, base64.b64encode(data).decode("ascii")]
+
+    def stored(*args, data=None):
+        found = _git(project, *args, data=data)
+        return found.encode("utf-8", "surrogateescape")
+
+    folders = {folder for path, *_ in changes for folder in parents(path)}
+    listed = _git(project, "ls-tree", "-d", "-r", "-z", "--full-tree", base)
+    wanted = [_git(project, "rev-parse", "--verify", base + "^{tree}").strip()]
+    for record in listed.split("\0"):
+        fields, _, path = record.partition("\t")
+        if record and path in folders:
+            wanted.append(fields.split(" ")[2])
+    objects = [encoded("commit", stored("cat-file", "commit", base))]
+    batch = stored(
+        "cat-file", "--batch", data="".join(f"{o}\n" for o in wanted).encode()
+    )
+    at = 0
+    for _ in wanted:
+        end = batch.index(b"\n", at)
+        size = int(batch[at:end].split()[2])
+        objects.append(encoded("tree", batch[end + 1 : end + 1 + size]))
+        at = end + size + 2
+    total, modified = 0, []
+    for path, old, new, _ in changes:
+        if old and new:
+            modified.append(path)
+        if old and old[0] != "160000" and len(old[2]) <= FILE_SHOWN:
+            total += len(old[2])
+            if total <= MAX_CONTENT:
+                objects.append(encoded("blob", old[2]))
+    value = {
+        "version": 1,
+        "objects": objects,
+        "entries": [
+            [path, new[0], base64.b64encode(new[2]).decode("ascii")]
+            if new
+            else [path, None, None]
+            for path, _, new, _ in changes
+        ],
+        # Hints on how Git checks files out, which the host does not ask Git.
+        "crlf": sorted(_converted(project, modified)) if modified else [],
+        "filemode": _config(project, "core.filemode", "bool") != "false",
+    }
+    return json.dumps(value, separators=(",", ":"))
 
 
 # ---- the engine's handlers ---------------------------------------------------------------
@@ -2385,7 +1170,6 @@ def _describe(engine, args):
     project = os.path.realpath(engine.project)
     excludes, hooks, excludes_file = _local_rules(project)
     files, flags, blocked, sections, size = [], set(), [], [], 0
-    made, total = {}, 0  # what ``digest`` takes of each, the content left behind
     with _derive(engine, base, excludes) as (state, changes, report):
         added = [
             path
@@ -2399,7 +1183,9 @@ def _describe(engine, args):
             note = ""
             if path in ignored:
                 note = "(ignored here: git status will not show this file)\n"
-            section, added, removed, hidden = _section(path, old, new, hunks, note)
+            section, added, removed, hidden = _section(
+                path, old and (old[0], old[2]), new and (new[0], new[2]), hunks, note
+            )
             size += len(section.encode("utf-8"))
             if size > _DIFF_LIMIT:
                 raise StageError("artifact", "diff")
@@ -2428,39 +1214,32 @@ def _describe(engine, args):
             )
             if reason or path in layouts:
                 blocked.append([shown, reason or "bare"])
-            try:  # what apply later writes must be what is shown here
-                name, before, mode, data = _item(_entry(path, old, new), base)
-                if name in made:
-                    raise ValueError
-            except (ValueError, TypeError, KeyError, IndexError):
-                raise StageError("artifact") from None
-            total += len(data)
-            made[name] = before, mode, mode and hashlib.sha256(data).hexdigest()
-    try:
-        _check_whole(made, total)
-    except ValueError:
-        raise StageError("artifact") from None
-    approved = _digest_of(base, made)
+        engine.export = _export(project, base, list(changes()))
     _save(engine, _SHOWN, "".join(sections).encode("utf-8"))
-    state = {**state, "described": True, "digest": approved}
+    state = {**state, "described": True}
     _save(engine, _STATE, json.dumps(state).encode())
     return {
         "head": state["head"],
         "files": files[:200],
         "files_total": len(files),
         "flags": [
-            {"path": path, "category": category} for path, category in _listed(flags)
+            {"path": path, "category": category}
+            for path, category in listed_flags(flags)
         ],
         "flags_total": len(flags),
         "blocked": blocked[:20],
     }
 
 
-def _diff_page(engine, args):
-    _select(engine, args)
-    text = _load(engine, _SHOWN).decode("utf-8")
+def _export_page(engine, args):
+    """A part of what the last ``stage-describe`` prepared for the host."""
+    text = engine.export
+    if text is None:
+        raise StageError("artifact")
     start = args["offset"]
     end = start + _PAGE
+    if end >= len(text):
+        engine.export = None
     return {"text": text[start:end], "next": end if end < len(text) else None}
 
 
@@ -2719,33 +1498,9 @@ def _check(engine, args):
     return {"state": state, "exit": status, "output": "\n".join(lines)}
 
 
-def _apply_stored(engine, args):
-    """Write the approved commit's changes into the user's checkout."""
-    _select(engine, args)
-    base = args["base"]
-    with _derive(engine, base) as (state, changes, _):
-        if state["head"] != args["head"]:
-            raise StageError("artifact")
-        entries = [_entry(path, old, new) for path, old, new, _ in changes()]
-    try:
-        apply(
-            os.path.realpath(engine.project),
-            {"version": 1, "base": base, "entries": entries},
-            state.get("digest"),  # recorded when the diff was made
-            head=state["head"],
-        )
-    except ApplyError as error:
-        doubtful = error.code in ("incomplete", "kept")
-        return {
-            "state": "uncertain" if doubtful else "refused",
-            "code": error.code,
-            "paths": [visible(path, raw=True)[:200] for path in error.paths[:20]],
-        }
-    return {"state": "applied"}
-
-
 def _recover_apply(engine, args):
-    """Needs no run data: any engine for the workspace can finish an apply."""
+    """An apply that ran here did not finish. Needs no run data: any engine for
+    the workspace can finish it."""
     try:
         result = recover(os.path.realpath(engine.project))
     except ApplyError as error:
@@ -2873,13 +1628,12 @@ HANDLERS = {
     "stage-fixed": _handler(_fixed),
     "stage-move": _handler(_move),
     "stage-describe": _handler(_describe),
-    "stage-diff": _handler(_diff_page),
+    "stage-export": _handler(_export_page),
     "stage-checks-open": _handler(_checks_open),
     "stage-check": _handler(_check),
     "stage-checks-close": _handler(_checks_close),
     "stage-shot": _handler(_shot),
     "stage-browser": _handler(_browser),
-    "stage-apply": _handler(_apply_stored),
     "stage-recover": _handler(_recover_apply),
     "stage-round": _handler(_round_open),
     "stage-keep": _handler(_slot_keep),

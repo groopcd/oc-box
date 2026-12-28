@@ -359,6 +359,11 @@ NEEDS_TEXT = {
     "replaced": "Confirm the replaced checks.",
     "findings": "Confirm the reviewers' objections.",
 }
+# A coordinator from before the host wrote results cannot name what it would write.
+OUTDATED_TEXT = (
+    "This Factory was started by an earlier oc-box. Stop the workspace, start it "
+    "again, then apply."
+)
 NETWORK_WARNING = "The agent can send data to this site."
 # What an agent asks for and what approving it does, by the request's action.
 REQUEST_WORDS = {
@@ -554,6 +559,7 @@ MODEL = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}/[A-Za-z0-9][A-Za-z0-9_./:-]{0,126}(?:#[A-Za-z0-9][A-Za-z0-9_.-]{0,62})?"
 )
 OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+WRITE_SET = re.compile(r"[0-9a-f]{64}")
 PENDING_ID = re.compile(r"q[1-9][0-9]{0,8}")
 SHOT_SIZE = re.compile(r"[1-9][0-9]{2,3}x[1-9][0-9]{2,3}")
 
@@ -936,12 +942,16 @@ OPTIONAL = (
     ("orch_apply", "ack_replaced", _bool),
     # The rounds the result was read with, once the run has had any.
     ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
+    # Names the exact changes confirmed. Required to apply, optional here so
+    # that an older client is told why it was refused.
+    ("orch_apply", "write_set", _match(WRITE_SET)),
     # Ask for newer keys of a run view, which an older client would refuse.
     ("orch_run", "extras", _yes),
     ("orch_run", "rounds", _yes),
     ("orch_run", "replies", _yes),
     ("orch_run", "said", _yes),
     ("orch_run", "messages", _yes),  # those to builders, in ``said`` too
+    ("orch_run", "writes", _yes),
 )
 
 
@@ -1291,6 +1301,8 @@ _VIEWED_RESULT = _object(
             ),
             REPLIES,
         ),
+        # The digest of the changes the host verified, which apply names.
+        "write_set": _match(WRITE_SET),
         "dropped": _list(
             _object({"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}),
             TASKS,

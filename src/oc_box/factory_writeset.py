@@ -10,6 +10,7 @@ itself, starting at the commit ID the caller already holds.
 import base64
 import contextlib
 import difflib
+import fnmatch
 import hashlib
 import json
 import os
@@ -40,6 +41,7 @@ FILE_SHOWN = 1024 * 1024  # larger files are summed up
 # Lines of the old side times lines of the new side that are still matched;
 # above it the changed stretch is shown as removed and added whole.
 _DIFF_CELLS = 25_000_000
+_TOTAL_CELLS = 8 * _DIFF_CELLS  # over all files of one result
 
 
 class ResultError(Exception):
@@ -266,6 +268,7 @@ def read_export(data, base):
 # ---- what the user sees ---------------------------------------------------------------
 # Most severe first: the order of the listed flags.
 _SEVERITY = (
+    "required-check",
     "opencode",
     "git-hook",
     "ignored",
@@ -313,9 +316,15 @@ def _summed_up(entries, folder_of):
         _, category, _, urgent = entry
         groups.setdefault((urgent, category, folder_of(entry)), []).append(entry)
     spare, result = len(entries) - _FLAG_LIMIT, []
-    # Not what runs by itself first, then the largest.
+    # Not what the user protects, then not what runs by itself, then the largest.
     for key, members in sorted(
-        groups.items(), key=lambda item: (item[0][0], -len(item[1]), item[0])
+        groups.items(),
+        key=lambda item: (
+            item[0][1] == "required-check",
+            item[0][0],
+            -len(item[1]),
+            item[0],
+        ),
     ):
         urgent, category, folder = key
         if spare > 0 and len(members) > 1 and folder:
@@ -342,7 +351,7 @@ def listed_flags(flags):
     def order(entry):
         path, category, _, urgent = entry
         rank = _SEVERITY.index(category) if category in _SEVERITY else len(_SEVERITY)
-        return not urgent, rank, path
+        return category != "required-check", not urgent, rank, path
 
     entries = [(p, c, 1, _runs_by_itself(p, c)) for p, c in flags]
     entries = _summed_up(entries, lambda entry: os.path.dirname(entry[0]))
@@ -413,11 +422,11 @@ def _span(start, stop):
     return b"%d,%d" % (start + 1 if count else start, count)
 
 
-def hunks(before, after):
-    """The unified hunks that turn ``before`` into ``after``, or None where the
-    content is binary or too large to show."""
+def hunks(before, after, cells=_DIFF_CELLS):
+    """``(hunks, cells matched)``: the unified hunks that turn ``before`` into
+    ``after``, or None where the content is binary or too large to show."""
     if any(len(side) > FILE_SHOWN or b"\0" in side for side in (before, after)):
-        return None
+        return None, 0
     old, new = _lines(before), _lines(after)
     head, tail, shortest = 0, 0, min(len(old), len(new))
     while head < shortest and old[head] == new[head]:
@@ -427,10 +436,11 @@ def hunks(before, after):
     # Three lines of context on each side of the changed stretch.
     skip, keep = max(head - 3, 0), max(tail - 3, 0)
     a, b = old[skip : len(old) - keep], new[skip : len(new) - keep]
-    if (len(old) - head - tail) * (len(new) - head - tail) <= _DIFF_CELLS:
+    cost = (len(old) - head - tail) * (len(new) - head - tail)
+    if cost <= cells:
         groups = difflib.SequenceMatcher(None, a, b).get_grouped_opcodes(3)
     else:
-        start, end = head - skip, tail - keep
+        cost, start, end = 0, head - skip, tail - keep
         groups = [
             [
                 ("equal", 0, start, 0, start),
@@ -458,17 +468,20 @@ def hunks(before, after):
             else:
                 add(b"-", a[i1:i2])
                 add(b"+", b[j1:j2])
-    return b"".join(out)
+    return b"".join(out), cost
 
 
-def describe(writeset, before, *, reported=(), bare=()):
+def describe(writeset, before, *, reported=(), bare=(), protect=()):
     """What is shown of a verified write set, derived here from its content.
 
     ``reported`` are the workspace's flags: only those that need the checkout's
     Git settings are added, so it can warn but never silence. ``bare`` are paths
-    the checkout itself shows to be inside a hidden repository.
+    the checkout itself shows to be inside a hidden repository. A change to a
+    path matching ``protect``, the globs of the user's required checks, is
+    flagged ``required-check``.
     """
     files, flags, blocked, sections, size = [], set(), [], [], 0
+    left = _TOTAL_CELLS
     ignored = {item["path"] for item in reported if item.get("category") == "ignored"}
     for path, (old, mode, data) in sorted(writeset.entries.items()):
         shown = visible(path, raw=True)[:200]
@@ -479,7 +492,10 @@ def describe(writeset, before, *, reported=(), bare=()):
         note = ""
         if shown in ignored:
             note = "(ignored here: git status will not show this file)\n"
-        change = hunks(content or b"", data) if known else None
+        change, spent = None, 0
+        if known:
+            change, spent = hunks(content or b"", data, min(left, _DIFF_CELLS))
+        left -= spent
         text, added, removed, hidden = section(path, old_side, new_side, change, note)
         size += len(text.encode("utf-8", "replace"))
         if size > DIFF_LIMIT:
@@ -492,6 +508,8 @@ def describe(writeset, before, *, reported=(), bare=()):
             {"path": shown, "status": status, "added": added, "removed": removed}
         )
         found = set(factory_result.categories(mode or old[0], path))
+        if any(fnmatch.fnmatchcase(path, glob) for glob in protect):
+            found.add("required-check")
         if path.split("/")[-1] == ".gitignore":
             found.add("ignore-rules")  # can hide new files from status
         if hidden:
