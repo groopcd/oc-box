@@ -901,6 +901,7 @@ class Run:
         self.wanted = 0  # higher: a user waits for these results
         self.restored = False  # saved by an earlier coordinator
         self.from_report = False  # its details were read back from its report
+        self.history = {}  # of its rounds, from that report: shown, never used
         self.removed = False  # the engine confirmed the run's folder is gone
         self.removing = False  # an engine is removing it now
         self.leftover = False  # an earlier coordinator may have left the folder
@@ -1163,7 +1164,7 @@ class Orchestrator:
             return
         try:
             previous = factory_reports.read(self._directory, run.id)
-            report = factory_reports.content(run, previous)
+            report = factory_reports.content(run, previous, _history(run))
             if report is not None:
                 factory_reports.write(self._directory, report)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -3380,15 +3381,12 @@ class Orchestrator:
             view["round"] = _round_view(run)
             if view["result"] is not None:
                 view["result"] |= {
-                    "moved_from": run.moved_from,
-                    "asked": [_shown_message(text) for text in run.fix_messages],
-                    **_unused_view(run.unused_request),
+                    **_round_result(run),
                     "earlier": [
                         {**entry, "reviews": _shown_reviews(entry["reviews"])}
                         for entry in run.earlier
                     ],
-                    "round_files": list(run.round_files),
-                    "round_files_total": run.round_files_total,
+                    **run.history,  # after a restart, what was on screen before
                 }
         return view
 
@@ -4298,7 +4296,8 @@ class Orchestrator:
             run.result, run.diff = result, protocol.visible(diff)
             run.from_report = detail is not None
             if detail is not None:  # to read; apply still follows the saved facts
-                run.result, outputs, run.earlier = detail
+                run.result, outputs, run.earlier, run.history, warnings = detail
+                run.warnings = list(dict.fromkeys([*warnings, *run.warnings]))
                 for name, output in outputs.items():
                     self._output(run, name, output)
             self._touch(run)
@@ -5258,6 +5257,27 @@ def _unused_view(request):
     return view
 
 
+def _round_result(run):
+    """What a result says about its rounds, besides what its reviews say."""
+    return {
+        "moved_from": run.moved_from,
+        "asked": [_shown_message(text) for text in run.fix_messages],
+        **_unused_view(run.unused_request),
+        "round_files": list(run.round_files),
+        "round_files_total": run.round_files_total,
+    }
+
+
+def _history(run):
+    """For the run's saved report, to be shown again after a restart."""
+    latest = _round_view(run)
+    return {
+        **_round_result(run),
+        "round_before": f"Before the restart: {latest['text']}" if latest else "",
+        "warnings": list(run.warnings),
+    }
+
+
 def _round_view(run):
     if not run.rounds:
         return None
@@ -5538,8 +5558,9 @@ def _stored_result(run, summary):
 
 
 def _reopened(run, result, report):
-    """``(result, outputs, earlier)``: ``result`` with the checks and reviews of
-    the run's saved report, their output and the earlier objections. None where
+    """``(result, outputs, earlier, history, warnings)``: ``result`` with the
+    checks and reviews of the run's saved report, their output, the earlier
+    objections, what it says of its rounds and the run's warnings. None where
     the report is of another result or does not agree with the saved verdicts.
 
     For reading only. Whether it may be applied and what that takes stays as
@@ -5547,7 +5568,13 @@ def _reopened(run, result, report):
     detail = factory_reports.detail(report, run.id, run.base, run.head)
     if detail is None:
         return None
-    checks, outputs, reviews, earlier, conflicts = detail
+    checks, outputs, reviews, earlier, conflicts, history = detail
+    if not isinstance(history, dict):
+        return None
+    history = dict(history)
+    warnings = history.pop("warnings", None)
+    if history.get("round_before") == "":
+        del history["round_before"]  # no round had run
     result = {
         **result,
         "conflicts": conflicts,
@@ -5555,11 +5582,11 @@ def _reopened(run, result, report):
         "reviews": reviews,
         "details_lost": False,
     }
-    if not protocol.valid_restored(result, earlier):
+    if not protocol.valid_restored(result, earlier, history, warnings):
         return None
     if not _same_verdicts(run, checks, reviews, earlier):
         return None
-    return result, outputs, earlier
+    return result, outputs, earlier, history, warnings
 
 
 def _same_verdicts(run, checks, reviews, earlier):

@@ -3011,8 +3011,8 @@ the private `factory/reports/` folder of the workspace's state, when a plan is
 offered, when a run becomes ready, failed or stopped, and on apply and discard.
 A report holds the run's ID, times, base and head, models and options, goal,
 plan, check results with the last 16 KiB of each output, reviews, changed and
-flagged paths, conflicts, outcome, the confirmations given at apply and your plan
-and fix comments. Factory does not copy the diff, transcripts, final replies,
+flagged paths, conflicts, outcome, the confirmations given at apply, your plan
+and fix comments, and what the result says of its rounds and warnings. Factory does not copy the diff, transcripts, final replies,
 agent notes, permission questions or commands, package or service requests,
 grants or its model and tool keys into a report. It saves free text as written,
 without looking for secrets in it: your goal and comments, the planner's text,
@@ -3030,7 +3030,10 @@ While reports are on, a result that was ready, or kept work, when Factory
 restarted shows its review notes, findings, earlier objections and check output
 again, from its report: in `show` and `output`, in the screens (those inside the
 workspace too, as before the restart) and in the apply confirmation, which all
-say that they come from the report. A report is used only for that very result,
+say that they come from the report. The latest round's line, what fix rounds were
+asked, adopted or not, the files they changed, the commit a move started from and
+the run's warnings are shown again too; the agents' final replies are not kept.
+A report is used only for that very result,
 and only where its verdicts agree with those Factory saved; otherwise the details
 stay lost, as without reports. It is read to be shown and never to decide: what
 applying needs and what blocks it come from the saved verdicts, and no fix, move
@@ -3076,7 +3079,7 @@ result that is still wrong, and then only you can say what to change. The fixer
 gets your message, and so do the reviewers of this and later rounds, as your
 instruction, so that they do not object to what you asked for. Every result and
 apply screen lists those messages, since a program in the workspace can start
-rounds too. A run can have two fix rounds, and each has an allowance of its own:
+rounds too; after a Factory restart only with saved run reports on. A run can have two fix rounds, and each has an allowance of its own:
 150 model requests and 4 million tokens. Only you start a round; nothing starts
 one by itself.
 
@@ -3226,10 +3229,10 @@ Once the coordinator has ended, `runs` lists the saved runs, by ID, without
 starting anything. With the workspace open, `show RUN_ID` starts a coordinator
 again, which first rereads the saved changes. You can still read the diff and
 apply, or for a run whose checks failed only read and discard. The file list, flagged files and the verdicts of checks and reviews are
-kept; the plan, notes, check commands and output and review findings are not, and
-the result says so. With saved run reports on, the checks, their output and the
-reviewers' notes and findings are shown again from the report (see
-`factory — saved run reports`). That the planner replaced a check is kept too,
+kept; the plan, notes, check commands and output, review findings and what fix
+rounds were asked are not, and the result says so. With saved run reports on, the
+checks, their output, the reviewers' notes and findings and what was asked of fix
+rounds are shown again from the report (see `factory — saved run reports`). That the planner replaced a check is kept too,
 without its commands where there is no report, and apply still needs
 `--ack-replaced`. Runs that were working are marked interrupted, and nothing
 resumes by itself.

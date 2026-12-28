@@ -3338,13 +3338,14 @@ when a plan is offered, when a run becomes ready, failed or stopped, and
 on apply and discard.  A report holds the run's ID, times, base and
 head, models and options, goal, plan, check results with the last 16 KiB
 of each output, reviews, changed and flagged paths, conflicts, outcome,
-the confirmations given at apply and your plan and fix comments.
-Factory does not copy the diff, transcripts, final replies, agent notes,
-permission questions or commands, package or service requests, grants or
-its model and tool keys into a report.  It saves free text as written,
-without looking for secrets in it: your goal and comments, the planner's
-text, check commands and output, and review notes and findings.  A key
-or other secret that any of those quotes is in the report.
+the confirmations given at apply, your plan and fix comments, and what
+the result says of its rounds and warnings.  Factory does not copy the
+diff, transcripts, final replies, agent notes, permission questions or
+commands, package or service requests, grants or its model and tool keys
+into a report.  It saves free text as written, without looking for
+secrets in it: your goal and comments, the planner's text, check
+commands and output, and review notes and findings.  A key or other
+secret that any of those quotes is in the report.
 
 Turning reports off keeps what exists.  The newest 50 are kept.
 ‘delete-run’, ‘clear-finished’ and making room for new runs keep them;
@@ -3357,7 +3358,10 @@ While reports are on, a result that was ready, or kept work, when
 Factory restarted shows its review notes, findings, earlier objections
 and check output again, from its report: in ‘show’ and ‘output’, in the
 screens (those inside the workspace too, as before the restart) and in
-the apply confirmation, which all say that they come from the report.  A
+the apply confirmation, which all say that they come from the report.
+The latest round's line, what fix rounds were asked, adopted or not, the
+files they changed, the commit a move started from and the run's
+warnings are shown again too; the agents' final replies are not kept.  A
 report is used only for that very result, and only where its verdicts
 agree with those Factory saved; otherwise the details stay lost, as
 without reports.  It is read to be shown and never to decide: what
@@ -3402,10 +3406,11 @@ reviewers can approve a result that is still wrong, and then only you
 can say what to change.  The fixer gets your message, and so do the
 reviewers of this and later rounds, as your instruction, so that they do
 not object to what you asked for.  Every result and apply screen lists
-those messages, since a program in the workspace can start rounds too.
-A run can have two fix rounds, and each has an allowance of its own: 150
-model requests and 4 million tokens.  Only you start a round; nothing
-starts one by itself.
+those messages, since a program in the workspace can start rounds too;
+after a Factory restart only with saved run reports on.  A run can have
+two fix rounds, and each has an allowance of its own: 150 model requests
+and 4 million tokens.  Only you start a round; nothing starts one by
+itself.
 
 A run can have at most six rounds in all: fix rounds, moves and
 verifications together, however they are started, also when they fail or
@@ -3566,14 +3571,14 @@ without starting anything.  With the workspace open, ‘show RUN_ID’
 starts a coordinator again, which first rereads the saved changes.  You
 can still read the diff and apply, or for a run whose checks failed only
 read and discard.  The file list, flagged files and the verdicts of
-checks and reviews are kept; the plan, notes, check commands and output
-and review findings are not, and the result says so.  With saved run
-reports on, the checks, their output and the reviewers' notes and
-findings are shown again from the report (see ‘factory — saved run
-reports’).  That the planner replaced a check is kept too, without its
-commands where there is no report, and apply still needs
-‘--ack-replaced’.  Runs that were working are marked interrupted, and
-nothing resumes by itself.
+checks and reviews are kept; the plan, notes, check commands and output,
+review findings and what fix rounds were asked are not, and the result
+says so.  With saved run reports on, the checks, their output, the
+reviewers' notes and findings and what was asked of fix rounds are shown
+again from the report (see ‘factory — saved run reports’).  That the
+planner replaced a check is kept too, without its commands where there
+is no report, and apply still needs ‘--ack-replaced’.  Runs that were
+working are marked interrupted, and nothing resumes by itself.
 
 The screens list saved runs while Factory is stopped, and start it only
 when you ask: ‘g’ or a new goal in the dashboard, ‘n’ or ‘s’ on the
@@ -8838,20 +8843,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options297930
-Node: Lifecycle and persistence403027
-Node: Distribution images406466
-Node: Sessions and recovery412125
-Node: Devices and host permissions419213
-Node: Resource reports421570
-Node: Configuration and environment423932
-Node: Files445123
-Node: Exit status456121
-Node: Examples457529
-Node: Troubleshooting459697
-Node: Installation and manuals473199
-Node: Authors and license483990
-Node: See also484597
+Node: Options298304
+Node: Lifecycle and persistence403401
+Node: Distribution images406840
+Node: Sessions and recovery412499
+Node: Devices and host permissions419587
+Node: Resource reports421944
+Node: Configuration and environment424306
+Node: Files445497
+Node: Exit status456495
+Node: Examples457903
+Node: Troubleshooting460071
+Node: Installation and manuals473573
+Node: Authors and license484364
+Node: See also484971
 
 End Tag Table
 

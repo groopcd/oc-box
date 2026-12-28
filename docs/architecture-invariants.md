@@ -961,6 +961,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     run stays `restored` (no round), and a report that is off, damaged, of another
     result or in disagreement leaves `details_lost`. Never let a saved file grant
     or unblock anything, or withdraw an acknowledgement.
+  - Everything the confirmation showed of rounds is saved with the result
+    (`_history`) and shown again, so a round a workspace program started stays
+    visible. Keep it in `run.history`, never in `run.rounds`, `fix_messages` or
+    the other fields rounds and apply read; its line is `result.round_before`,
+    because clients send `result_round` whenever a view has `round`. A new line
+    on a result belongs in both `_round_result` and this history.
 - **Factory coordinator ownership and lifecycle (`factory_orch_daemon.py`,
   `factory_orch_host.py`, `factory_service.py`):** One coordinator per workspace,
   detached (`factory serve --detached`: own session, no terminal, no secret in

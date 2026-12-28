@@ -404,13 +404,14 @@ PROJECT_LOCAL_TEXT = ", from the project's config"
 LEFT_OUT_TITLE = "Not given to agents (a change needs a new run)"
 # For a result with ``details_lost``, reopened after a restart.
 DETAILS_LOST_TEXT = (
-    "Review and check details were not kept after a restart, and nothing can be "
-    "fixed, moved or verified again; read the diff."
+    "Review and check details, and any fix instructions, were not kept after a "
+    "restart, and nothing can be fixed, moved or verified again; read the diff."
 )
 # For a reopened result whose details its saved run report still held.
 FROM_REPORT_TEXT = (
-    "Review notes, findings and check output are from this run's report, saved "
-    "before Factory restarted. Nothing can be fixed, moved or verified again."
+    "Review notes, findings, check output and fix instructions are from this run's "
+    "report, saved before Factory restarted. Agents' final replies were not kept, "
+    "and nothing can be fixed, moved or verified again."
 )
 # A builder or resolver that failed with one of these waits for the user; any
 # other reason ends the run.
@@ -1201,24 +1202,33 @@ _EARLIER = _list(
     _object({"round": _int(0, RUN_ROUNDS), "reviews": _RESULT_FIELDS["reviews"]}),
     EARLIER,
 )
+_WARNING_CODES = _list(_choice(WARNINGS), len(WARNINGS), unique=True)
+# What a result says about its rounds besides its reviews. After a restart
+# these come from the run's saved report.
+_HISTORY_FIELDS = {
+    # The commit the agents started from, once the result was moved.
+    "moved_from": _null_or(_match(OBJECT_ID)),
+    # What the fix rounds behind this result were asked, in order.
+    "asked": _list(_text(INSTRUCTION_BYTES, lines=True), ROUNDS),
+    # Of the last fix round, where it was not adopted: "" otherwise, and
+    # its comments and picked findings only where it had them.
+    "unused_message": _text(MESSAGE_BYTES, lines=True),
+    "unused_comments": _COMMENTS,
+    "unused_findings": _PICKS,
+    # What the last adopted fix round changed.
+    "round_files": _list(_PATH, FILES),
+    "round_files_total": _int(),
+    # The latest round's line, where that round ran before a restart.
+    "round_before": _text(FAILURE_BYTES * 3, empty=False),
+}
+_HISTORY = _object({}, optional=_HISTORY_FIELDS)
 _VIEWED_RESULT = _object(
     _RESULT_FIELDS,
     optional={
         "earlier": _EARLIER,
         # Details read back from the run's saved report, after a restart.
         "from_report": _yes,
-        # The commit the agents started from, once the result was moved.
-        "moved_from": _null_or(_match(OBJECT_ID)),
-        # What the fix rounds behind this result were asked, in order.
-        "asked": _list(_text(INSTRUCTION_BYTES, lines=True), ROUNDS),
-        # Of the last fix round, where it was not adopted: "" otherwise, and
-        # its comments and picked findings only where it had them.
-        "unused_message": _text(MESSAGE_BYTES, lines=True),
-        "unused_comments": _COMMENTS,
-        "unused_findings": _PICKS,
-        # What the last adopted fix round changed.
-        "round_files": _list(_PATH, FILES),
-        "round_files_total": _int(),
+        **_HISTORY_FIELDS,
         "replies": _list(
             _object(
                 {
@@ -1249,7 +1259,7 @@ _RUN_FIELDS = {
         {role: _match(MODEL) for role in ROLES},
         optional={"reviewer2": _match(MODEL)},
     ),
-    "warnings": _list(_choice(WARNINGS), len(WARNINGS), unique=True),
+    "warnings": _WARNING_CODES,
     "truncated": _bool,
     "stages": _list(
         _object(
@@ -1372,9 +1382,15 @@ def valid_result(result):
     return _RESULT(result)
 
 
-def valid_restored(result, earlier):
-    """A result and its earlier objections, as read back from a saved report."""
-    return _RESULT(result) and _EARLIER(earlier)
+def valid_restored(result, earlier, history, warnings):
+    """A result, its earlier objections, what it says of its rounds and the run's
+    warnings, as read back from a saved report."""
+    return (
+        _RESULT(result)
+        and _EARLIER(earlier)
+        and _HISTORY(history)
+        and _WARNING_CODES(warnings)
+    )
 
 
 def request_answers(request):

@@ -858,9 +858,9 @@ offered where the run can take them; see
 [following and steering a run](cli.md#factory--following-and-steering-a-run).
 
 A run whose checks failed cannot be applied but keeps its results until you
-discard it (`D`). A finished result keeps its findings and check output only
-while the coordinator runs, which a normal quit of the workspace ends, unless
-saved run reports are on. Without them, read those before you quit; see
+discard it (`D`). A finished result keeps its findings, check output and fix
+instructions only while the coordinator runs, which a normal quit of the
+workspace ends, unless saved run reports are on. Without them, read those before you quit; see
 [closing, quitting and stopping](cli.md#factory--closing-quitting-and-stopping).
 
 ### Paths and passwords

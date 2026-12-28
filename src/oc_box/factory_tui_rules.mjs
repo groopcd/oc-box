@@ -575,10 +575,11 @@ export const DECISIONS = {
   "changes-requested": "requests changes",
   invalid: "unreadable review",
 }
-export const DETAILS_LOST_TEXT = "Review and check details were not kept after a restart, and nothing can be " +
-  "fixed, moved or verified again; read the diff."
-export const FROM_REPORT_TEXT = "Review notes, findings and check output are from this run's report, saved " +
-  "before Factory restarted. Nothing can be fixed, moved or verified again."
+export const DETAILS_LOST_TEXT = "Review and check details, and any fix instructions, were not kept after a restart, and " +
+  "nothing can be fixed, moved or verified again; read the diff."
+export const FROM_REPORT_TEXT = "Review notes, findings, check output and fix instructions are from this run's report, " +
+  "saved before Factory restarted. Agents' final replies were not kept, and nothing can be " +
+  "fixed, moved or verified again."
 export const ATTEMPTS = 3 // of a builder's or the resolver's task
 export const RETRY_WARNING = "It starts over in a fresh copy. What the last attempt did outside its copy, " +
   "such as posts through tools or installed packages, is not undone."
@@ -785,7 +786,8 @@ export function runLines(run) {
   add(run.stages.map((stage) => word(STAGE_NAMES, stage.id) + (STAGE_MARKS[stage.state] ?? "")).join(" → "), "muted")
   add(stateText(run), run.recoverable ? "warn" : "base")
   if (run.recoverable) add(`  oc-box factory recover ${name(run.id)}`, "warn")
-  if (run.round) add(one(run.round.text), "warn")
+  const round = run.round?.text ?? run.result?.round_before
+  if (round) add(one(round), "warn")
   const detail = stageDetail(run)
   if (detail) add(detail, "muted")
   if (run.usage) add(`Used: ${one(run.usage.text)}`, "muted")
@@ -922,7 +924,8 @@ export function earlierLines(result) {
 
 export function resultText(run) {
   const result = run.result
-  const lines = run.round ? [one(run.round.text), ""] : []
+  const round = run.round?.text ?? result.round_before
+  const lines = round ? [one(round), ""] : []
   lines.push(`Changes · ${counted(result.files_total, "file")}`)
   if (result.moved_from) lines.push(movedText(result.moved_from, run.base))
   for (const file of result.files) {

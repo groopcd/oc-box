@@ -105,8 +105,8 @@ def clear(directory):
 
 
 def detail(report, run_id, base, head):
-    """``(checks, outputs, reviews, earlier, conflicts)`` of the result a saved
-    report holds, if it is this very one; None otherwise. All of it is untrusted
+    """``(checks, outputs, reviews, earlier, conflicts, history)`` of the result a
+    saved report holds, if it is this very one; None otherwise. All of it is untrusted
     and only its shape was looked at."""
     try:
         if (report["run_id"], report["base"], report["head"]) != (run_id, base, head):
@@ -122,12 +122,13 @@ def detail(report, run_id, base, head):
                 return None
             outputs[check["name"]] = output
             checks.append(check)
-        return checks, outputs, saved["reviews"], saved["earlier"], saved["conflicts"]
+        keys = ("reviews", "earlier", "conflicts", "history")
+        return checks, outputs, *(saved[key] for key in keys)
     except (KeyError, TypeError, ValueError):
         return None
 
 
-def content(run, previous):
+def content(run, previous, history):
     """``run``'s report, keeping of the ``previous`` one what the run no longer
     holds; None where there is nothing to say. A run loaded after a restart only
     updates how an existing report ended."""
@@ -164,13 +165,13 @@ def content(run, previous):
         keys = ("revision", "summary", "tasks", "checks", "dropped")
         report["plan"] = {key: run.plan[key] for key in keys if key in run.plan}
     if run.result is not None:
-        report["result"] = _result(run)
+        report["result"] = _result(run, history)
     elif previous and "result" in previous:  # applied or discarded since
         report["result"], report["head"] = previous["result"], previous.get("head")
     return report
 
 
-def _result(run):
+def _result(run, history):
     result = run.result
     checks = []
     for check in result["checks"]:
@@ -183,6 +184,7 @@ def _result(run):
         "checks": checks,
         "reviews": result["reviews"],
         "earlier": list(run.earlier),
+        "history": history,
     }
 
 
@@ -206,7 +208,13 @@ def _fitted(report):
         ]
         if len(encoded := data()) <= LIMIT:
             return encoded
-    result["earlier"], result["files"] = [], result["files"][:50]
+    result["files"] = result["files"][:50]
+    if history := result.get("history"):
+        result["history"] = {**history, "round_files": history["round_files"][:50]}
+    if len(encoded := data()) <= LIMIT:
+        return encoded
+    # Without the earlier objections it is not shown as the result again.
+    result["earlier"], result["details_lost"] = [], True
     if len(encoded := data()) <= LIMIT:
         return encoded
     raise ValueError

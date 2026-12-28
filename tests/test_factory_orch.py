@@ -5592,6 +5592,44 @@ class RestoredDetailTests(StoredResultsCase):
         self.call("orch_apply", **self.apply_args(run_id, ack_findings=True))
         self.in_state(run_id, "applied")
 
+    def test_every_reason_to_stop_and_look_is_still_there(self):
+        described = self.engines.override["stage-describe"]
+        # What the engine says of the same result, then and after the restart.
+        flags = {"flags": [{"path": "a", "category": "script"}], "flags_total": 1}
+        cases = {
+            "flags": ({"flags": ("a",)}, protocol.NEEDS_TEXT["flags"]),
+            "replaced": ({"replaced": True}, protocol.CHECK_REPLACED_TEXT),
+            "findings": ({"findings": True}, protocol.NEEDS_TEXT["findings"]),
+            "untested": ({"checks": False}, protocol.NOT_TESTED_TEXT),
+        }
+        for reports in (True, False):
+            self.turn(reports)
+            for name, (options, words) in cases.items():
+                with self.subTest(name, reports=reports):
+                    self.engines.override["stage-describe"] = lambda link, args: {
+                        **described(link, args),
+                        **(flags if name == "flags" else {}),
+                    }
+                    run_id = self.done(**options)
+                    before = self.viewed(run_id)
+                    after = self.restart(run_id)
+                    self.assertEqual(
+                        after["result"]["apply"]["needs"],
+                        before["result"]["apply"]["needs"],
+                    )
+                    for run in (before, after):
+                        said = io.StringIO()
+                        with contextlib.redirect_stdout(said):
+                            factory_cli._print_result(protocol, run, run["result"])
+                        host = factory_terminal_orch._result_text(run)
+                        wanted = words
+                        # Without a report only that it was replaced is known.
+                        if name == "replaced" and run is after and not reports:
+                            wanted = protocol.CHECK_LOST_TEXT
+                        self.assertIn(wanted, said.getvalue())
+                        self.assertIn(wanted, host)
+                    self.call("orch_discard", run_id=run_id)
+
     def test_work_kept_after_a_failed_check_shows_it_again_and_stays_blocked(self):
         run_id = self.done(check="failed")
         run = self.restart(run_id)
@@ -5666,6 +5704,148 @@ class RestoredDetailTests(StoredResultsCase):
                 self.assertIn("findings", apply["needs"])
         path.write_text(saved)
         self.assertTrue(self.restart(run_id)["result"]["from_report"])
+
+
+class RestoredRoundTests(FixRoundCase):
+    """With reports on, a result reopened after a restart still says that fix
+    rounds ran, what they were asked and what they changed."""
+
+    DIFF = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n"
+    FINDING = {"path": "a", "line": 1, "text": "Odd."}
+    ROUNDS_KEYS = (
+        "asked",
+        "unused_message",
+        "unused_comments",
+        "round_files",
+        "round_files_total",
+        "moved_from",
+        "earlier",
+        "checks",
+        "reviews",
+        "flags",
+        "apply",
+    )
+
+    def setUp(self):
+        super().setUp()
+        with factory_orch_daemon.state_folder(self.registration, create=True) as fd:
+            factory_reports.set_enabled(fd, True)
+        self.engines.override["stage-diff"] = lambda link, args: {
+            "text": self.DIFF,
+            "next": None,
+        }
+        flags = {"flags": [{"path": "a", "category": "ci"}], "flags_total": 1}
+        described = self.engines.override["stage-describe"]
+        self.engines.override["stage-describe"] = lambda link, args: {
+            **described(link, args),
+            **flags,
+        }
+
+    def combine(self, ctx):
+        view = result(findings=True, flags=("ci",))
+        view["reviews"][1]["findings"] = [self.FINDING]
+        ctx.publish(view, self.DIFF)
+        ctx.check_output("Unit", "ok\n")
+        return protocol.Outcome("ready", None, HEAD)
+
+    def shown(self, run):
+        """The result of ``run`` on the command line and the host's own screen."""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            factory_cli._print_result(protocol, run, run["result"])
+        return said.getvalue(), factory_terminal_orch._result_text(run)
+
+    def two_rounds(self):
+        """One adopted fix round, then one that is not."""
+        run_id = self.done()
+        comment = {"path": "a", "side": "new", "line": 1, "text": "Use the old one."}
+        pick = {"agent_id": "r2", "number": 1}
+        run = self.fixed_run(
+            run_id, message="First ask.", comments=[comment], findings=[pick]
+        )
+        self.assertEqual(run["round"]["outcome"], "adopted")
+        for reviewer in ("r1", "r2"):
+            self.engines.replies[reviewer] = "no verdict"
+        later = {**comment, "text": "And this."}
+        run = self.fixed_run(
+            run_id, 2, head=HEAD2, message="Second ask.", comments=[later]
+        )
+        self.assertNotEqual(run["round"]["outcome"], "adopted")
+        return run_id
+
+    def restart(self, run_id):
+        self.shut_down()
+        self.start_coordinator()
+        return self.until(lambda: (r := self.viewed(run_id))["result"] and r)
+
+    def test_nothing_the_confirmation_showed_of_the_rounds_is_missing(self):
+        run_id = self.two_rounds()
+        before = self.viewed(run_id)
+        said = self.shown(before)
+        after = self.restart(run_id)
+        for key in self.ROUNDS_KEYS:
+            self.assertEqual(after["result"].get(key), before["result"].get(key), key)
+        line = before["round"]["text"]
+        self.assertIsNone(after["round"])
+        self.assertEqual(after["result"]["round_before"], f"Before the restart: {line}")
+        whole = io.StringIO()
+        with contextlib.redirect_stdout(whole):
+            factory_cli._print_run(protocol, after)
+        self.assertIn(f"Before the restart: {line}\n", whole.getvalue())
+        for old, new in zip(said, self.shown(after)):
+            # The apply command there names the rounds, which are gone.
+            missing = [
+                row
+                for row in old.splitlines()
+                if row not in new and "factory apply" not in row and row != line
+            ]
+            self.assertEqual(missing, [])
+            for words in ("First ask.", "Second ask.", "Use the old one.", "Odd."):
+                self.assertIn(words, new)
+            for words in ("And this.", protocol.FROM_REPORT_TEXT):
+                self.assertIn(words, new)
+        # The rounds are only shown: apply names none, and still needs its flags.
+        given = {"run_id": run_id, "head": HEAD2, "ack_flags": False}
+        self.refused("ack-required", "orch_apply", ack_findings=True, **given)
+        given["ack_flags"] = True
+        self.refused(
+            "round-mismatch",
+            "orch_apply",
+            ack_findings=True,
+            result_round=2,
+            **given,
+        )
+        self.call("orch_apply", ack_findings=True, **given)
+        self.in_state(run_id, "applied")
+
+    def test_a_round_history_that_is_not_one_is_not_used(self):
+        run_id = self.two_rounds()
+        path = self.registration.parent / "factory" / "reports" / f"{run_id}.json"
+        saved = path.read_text()
+
+        def changed(edit):
+            report = json.loads(saved)
+            edit(report["result"])
+            return json.dumps(report)
+
+        cases = {
+            "no history": changed(lambda x: x.pop("history")),
+            "not a mapping": changed(lambda x: x.update(history=[])),
+            "another key": changed(lambda x: x["history"].update(apply={})),
+            "earlier in it": changed(lambda x: x["history"].update(earlier=[])),
+            "a control character": changed(
+                lambda x: x["history"].update(asked=["\x1b[2J"])
+            ),
+            "an unknown warning": changed(
+                lambda x: x["history"].update(warnings=["allow"])
+            ),
+        }
+        for name, content in cases.items():
+            with self.subTest(name):
+                path.write_text(content)
+                result_ = self.restart(run_id)["result"]
+                self.assertTrue(result_["details_lost"])
+                self.assertNotIn("round_before", result_)
 
 
 class RequiredGateTests(StoredResultsCase):

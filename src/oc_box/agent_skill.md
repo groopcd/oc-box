@@ -195,8 +195,8 @@ references/commands/factory-starting-a-run.md,
 references/commands/factory-plan-approval-and-permissions.md and
 references/commands/factory-fix-rounds.md.
 
-**Keep Factory review notes and check output across a restart.** They end with
-the coordinator, which a stop or quit ends, unless `oc-box factory reports --on`
+**Keep Factory review notes, check output and fix instructions across a
+restart.** They end with the coordinator, which a stop or quit ends, unless `oc-box factory reports --on`
 was run on the host before the result became ready. Reports are saved
 unencrypted, as written: references/commands/factory-saved-run-reports.md.
 

@@ -215,7 +215,8 @@ def _orchestrator_commands(command, run_command):
         "remove them. Off by default. A report keeps a run's goal, plan, your "
         "comments, check output and review results on this computer, as written: "
         "nothing looks for secrets in them. While on, a report also shows a "
-        "result's review notes and check output again after a restart of Factory.",
+        "result's review notes, check output and fix instructions again after a "
+        "restart of Factory.",
     )
     which = reports.add_mutually_exclusive_group()
     which.add_argument("--on", action="store_true", help="save reports from now on")
@@ -423,6 +424,8 @@ def _print_run(protocol, run):
         print(protocol.SYSTEM_INSTALLS_TEXT)
     if latest := run.get("round"):
         print(latest["text"])
+    elif line := (run.get("result") or {}).get("round_before"):
+        print(line)
     if usage := run.get("usage"):
         print("Used: " + usage["text"])
     print(

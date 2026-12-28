@@ -216,6 +216,28 @@ class OrchestratorResultTests(OrchestratorViewCase):
             self.assertEqual(shown[box - 1], protocol.DETAILS_LOST_TEXT)
             self.assertIn(protocol.DETAILS_LOST_TEXT, shown[0])
 
+    async def test_rounds_from_a_saved_report_are_said_before_applying(self):
+        line = "Before the restart: Fix round 1 of 2: updated the result."
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["result"].update(
+                from_report=True, round_before=line, asked=["Greet by name."]
+            )
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            shown = text(app, "#orch-result")
+            await self.press(app, pilot, "a")
+            for words in (shown, text(app, "#orch-apply-result")):
+                self.assertIn(line, words)
+                self.assertIn("Greet by name.", words)
+            await self.page_through(app, pilot)
+            for box in app.screen.query(Checkbox):
+                box.value = True
+                await pilot.pause()
+            await self.click(app, pilot, "#orch-apply-confirm")
+            ((_, payload),) = self.writes(fake)
+            self.assertNotIn("result_round", payload)
+
     async def test_an_apply_in_progress_cannot_be_stopped(self):
         async with self.dashboard("ready") as (app, pilot, fake, panel):
             fake._runs[-1].view["state"] = "applying"
