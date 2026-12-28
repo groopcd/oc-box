@@ -3037,7 +3037,10 @@ whole file, at most 12 of 500 bytes each, on the result named by `--head`. A lin
 or file that is not in the result's diff is refused. The fixer gets your comments
 as instructions, each with the diff line it is about as data, and with comments
 or `--finding` (at most 10) it is given only the findings you picked, not every
-requested change. The reviewers get your comments as part of the goal.
+requested change. The reviewers get your comments as part of the goal. In the
+screens, tick the findings; in Studio, select a line of the diff to comment on
+it, and in the dashboard and `/factory` screens type comments as above. Drafts
+stay in the screen until the round starts.
 
 `-m` sends a message read from stdin. It is optional when a check failed or a
 reviewer asked for changes. Otherwise it is required: reviewers can approve a
