@@ -538,6 +538,12 @@ def run_client(
             )
         assert not opened.exists()
         click("WEB_LINK", 0)
+        # The opener runs on its own, so its file appears after the click.
+        end = time.monotonic() + 9
+        while time.monotonic() < end and not (
+            opened.exists() and opened.read_text().endswith("\n")
+        ):
+            pump(0.1)
         assert opened.read_text().strip() == "https://example.invalid/preview-test"
     finally:
         if child.poll() is None:
