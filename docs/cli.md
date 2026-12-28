@@ -2673,9 +2673,10 @@ of the running OpenCode terminal. `esc` goes back.
 | Screen | Keys |
 | --- | --- |
 | Runs, grouped by what they need | arrows and `enter` open a run; `n` new goal; `o` models; `c` clear finished runs; `s` start Factory when it is not running |
-| New goal, several lines of text | `ctrl+s`, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions |
-| One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `e` retry a failed agent; `s` stop an agent, the run or a round, or drop a failed task; `f` start a fix round; `m` move onto your newer commit; `v` verify again; `y` apply; `x` discard; `X` remove |
-| A question | `o` allow once (approve a package or service), `R` allow for this run, `d` deny, with an optional reply |
+| New goal, several lines of text | `ctrl+s`, then a model and variant for the planner, builders and reviewers, agents at once, plan approval, permissions and more options: a second reviewer model, web access for reviewer 2 and questions first |
+| One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `e` retry a failed agent; `s` stop an agent, the run or a round, or drop a failed task; `f` start a fix round, ticking reviewer findings and adding line comments as `path:12: text`; `m` move onto your newer commit; `v` verify again; `y` apply; `x` discard; `X` remove |
+| A question | `o` allow once (approve a package or service), `R` allow for this run, `d` deny, with an optional reply; a planner's question takes `a` to answer and `d` to skip |
+| A waiting plan | `c` ask for changes, `a` approve |
 
 A plan or a question is approved or allowed only after all of it has been on
 screen, a second after the last row. Jumping to the end does not count, nor do
