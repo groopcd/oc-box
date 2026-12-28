@@ -63,6 +63,12 @@ provider. Model keys, uncommitted and ignored files and the rest of your home,
 except language toolchains, stay outside. Known gaps are listed in the
 [CLI reference](docs/cli.md#factory--sandbox-limits-and-what-is-not-protected).
 
+A Factory alert is one of four fixed sentences, with nothing from a run. In
+Studio over SSH the host refuses Factory's apply, recovery, discard and new agent
+work. That limits this view only: full Studio still has a terminal in the
+workspace, and a tunnel set up by hand to a Studio started without `--ssh` gets no
+limits ([details](docs/cli.md#factory--over-ssh-and-from-a-phone)).
+
 By default the host home, host OpenCode DB, private oc-box registry, engine
 socket, SSH agent, desktop sockets, host PID/network namespaces, and host devices
 are not mounted/exposed. The default container has resource ceilings but no disk

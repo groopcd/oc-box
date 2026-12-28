@@ -216,8 +216,10 @@ holds a one-use token.
   `oc-box preferences --factory off` saves that choice.
 - A Factory run that needs the user raises a desktop and terminal alert;
   `oc-box preferences --factory-alerts off` turns it off.
-- In Studio over SSH (`oc-box web --ssh` or `--ssh-host`) Factory follows and
-  steers runs. Start, apply, recover and discard them on the computer itself.
+- In Studio over SSH (`oc-box web --ssh` or `--ssh-host`), also from a phone,
+  Factory follows and steers runs. Starting, applying, recovering, discarding and
+  anything that starts more agent work are done on the computer itself. For a
+  tunnel to save, `oc-box web --ssh --port N` uses ports N and N+1.
 
 **Timing**
 

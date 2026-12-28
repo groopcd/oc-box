@@ -71,9 +71,10 @@ This is not a release host acceptance; the
 
 Not established: any real API-key provider, GitHub Copilot Enterprise, release
 acceptance on hosts other than openSUSE Tumbleweed, logout survival, and large
-real tasks. Real-model
-runs used a small synthetic project with local stand-ins for Podman and the
-workspace owner; rootless Podman virtual machines used a fake Copilot.
+real tasks. Factory alerts and Factory in Studio over SSH have not been checked
+on a real phone, desktop notification service or SSH tunnel to Studio.
+Real-model runs used a small synthetic project with local stand-ins for Podman
+and the workspace owner; rootless Podman virtual machines used a fake Copilot.
 
 ## Historical observations retained from the project overview
 

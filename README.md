@@ -310,6 +310,10 @@ repository and Linux 7.1 or later on x86_64, and it spends model usage on every
 agent and every round or retry you start. Its commands are under
 `oc-box factory`; [read the requirements and limits](docs/cli.md#factory) before
 the first run.
+A run that needs you raises a [desktop and terminal alert](docs/cli.md#factory--alerts),
+and Studio over SSH, also from a phone, can
+[follow and steer runs](docs/cli.md#factory--over-ssh-and-from-a-phone) while
+starting runs and rounds, and applying, stay on your computer.
 
 **What Factory agents can read and send:** your committed files with their
 history, your OpenCode instructions, skills and plugins, and, for builders, the
