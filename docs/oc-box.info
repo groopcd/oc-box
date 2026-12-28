@@ -2617,6 +2617,17 @@ mismatch means another workspace is selected for that path.
 Recovery/cleanup hints go to stderr and never delete or repair records
 automatically.
 
+A workspace whose record cannot be read, for example one left empty by a
+crash, is listed as ‘damaged record’, and stderr names the record's
+path.  Other workspaces keep working and new ones can be created;
+‘status’ without a selector leaves it out.  Commands for the damaged
+workspace itself fail, because ‘oc-box’ cannot rebuild a record; its
+container and volumes are not touched.  Opening files on the host and
+installing the web certificate authority are also refused until that
+workspace's folder under ‘~/.local/state/oc-box/workspaces/’ is moved
+elsewhere, since they cannot tell which folders it uses.  Keep the moved
+folder and the volume if you want the history.
+
 SESSION ID is the original container session used for resume, or ‘none’.
 Local metadata is refreshed at startup/sync; a new conversation in a
 running client may not be reflected until the next sync or launch.  With
@@ -7074,20 +7085,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options208616
-Node: Lifecycle and persistence308185
-Node: Distribution images310604
-Node: Sessions and recovery316260
-Node: Devices and host permissions322946
-Node: Resource reports325303
-Node: Configuration and environment327643
-Node: Files346750
-Node: Exit status357660
-Node: Examples359068
-Node: Troubleshooting361236
-Node: Installation and manuals373987
-Node: Authors and license384571
-Node: See also385178
+Node: Options209307
+Node: Lifecycle and persistence308876
+Node: Distribution images311295
+Node: Sessions and recovery316951
+Node: Devices and host permissions323637
+Node: Resource reports325994
+Node: Configuration and environment328334
+Node: Files347441
+Node: Exit status358351
+Node: Examples359759
+Node: Troubleshooting361927
+Node: Installation and manuals374678
+Node: Authors and license385262
+Node: See also385869
 
 End Tag Table
 

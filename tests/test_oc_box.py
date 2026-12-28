@@ -139,6 +139,58 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertNotIn("ses_host_archive", output.getvalue())
                 podman.assert_not_called()
 
+    def damaged_workspace(self):
+        """A second workspace whose record a crash left empty."""
+        other = self.root / "damaged project"
+        other.mkdir()
+        path, data = box.create_workspace(other, "ubuntu")
+        path.write_text("")
+        return other, path, data["id"]
+
+    def test_a_damaged_record_does_not_stop_list(self):
+        _, path, ident = self.damaged_workspace()
+        output, errors = io.StringIO(), io.StringIO()
+        with (
+            patch("sys.stdout", output),
+            patch("sys.stderr", errors),
+            patch.object(box, "podman"),
+        ):
+            self.assertEqual(box.main(["list"]), 0)
+        self.assertIn(self.data["id"], output.getvalue())
+        self.assertRegex(output.getvalue(), ident + r".*damaged record")
+        self.assertIn(str(path), errors.getvalue())
+
+    def test_a_damaged_record_does_not_stop_status_for_the_others(self):
+        _, path, _ = self.damaged_workspace()
+        errors = io.StringIO()
+        with (
+            patch("sys.stdout", io.StringIO()),
+            patch("sys.stderr", errors),
+            patch.object(box, "check_backend"),
+            patch("oc_box.status_report.collect_reports") as collect,
+            patch("oc_box.status_report.print_report"),
+        ):
+            self.assertEqual(box.main(["status"]), 0)
+        self.assertEqual(
+            [data["id"] for _, data in collect.call_args.args[0]], [self.data["id"]]
+        )
+        self.assertIn(str(path), errors.getvalue())
+
+    def test_a_damaged_record_does_not_stop_a_new_workspace(self):
+        _, path, _ = self.damaged_workspace()
+        fresh = self.root / "new project"
+        fresh.mkdir()
+        errors = io.StringIO()
+        with patch("sys.stderr", errors):
+            self.assertEqual(box.find_workspace(fresh), (None, None))
+        self.assertIn(str(path), errors.getvalue())
+
+    def test_the_damaged_workspace_itself_is_still_refused(self):
+        other, path, _ = self.damaged_workspace()
+        with self.assertRaisesRegex(box.BoxError, "Cannot read"):
+            box.find_workspace(other)
+        self.assertEqual(path.read_text(), "")
+
     def test_list_aligns_columns_for_different_path_lengths_and_missing_directories(
         self,
     ):
