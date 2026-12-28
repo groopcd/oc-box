@@ -2362,8 +2362,20 @@ def _discard_stale_copies(parent):
     A copy can still hold credentials, if its helper died before clearing them.
     One that cannot be examined is left alone and does not stop the caller.
     """
-    for stale in Path(parent).glob("oc-box-history-*/copy"):
-        with contextlib.suppress(OSError):
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith("oc-box-history-"):
+            continue
+        stale = Path(parent) / name / "copy"
+        # Anyone in the container can plant these names, so nothing found
+        # under one may stop the read. Python 3.11 can raise either.
+        with contextlib.suppress(OSError, RecursionError):
+            # Only a folder that has a copy: a helper that is still starting
+            # has not made one, and must be able to take its lock.
+            stale.lstat()
             info = stale.parent.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
                 continue

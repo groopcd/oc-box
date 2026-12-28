@@ -5216,6 +5216,22 @@ class LeftoverCopyTests(unittest.TestCase):
         self.lease()
         self.assertTrue((data_home / "opencode" / "oc-box-v2.db").exists())
 
+    def test_nothing_planted_stops_a_history_read(self):
+        # Python 3.11 raises while following the first and deleting the second.
+        (self.tmp / "oc-box-history-long").symlink_to("x" * 300)
+        deep = self.plant("oc-box-history-deep")
+        leftover = self.plant("oc-box-history-dead")
+        real = shutil.rmtree
+
+        def too_deep(path, *args, **kwargs):
+            if Path(path) == deep:
+                raise RecursionError
+            return real(path, *args, **kwargs)
+
+        with patch.object(reader.shutil, "rmtree", side_effect=too_deep):
+            self.lease()
+        self.assertFalse(leftover.exists())
+
     def test_links_are_never_followed(self):
         outside = self.plant("somebody-elses")
         (self.tmp / "oc-box-history-link").symlink_to(outside.parent)
