@@ -23,6 +23,8 @@ from oc_box import factory_sandbox as sandbox
 
 
 HOME = os.path.realpath(os.path.expanduser("~"))
+# Ends one thread only; the number differs by architecture.
+SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(os.uname().machine)
 
 
 def evaluate(program, number, *args, arch=0xC000003E):
@@ -74,9 +76,16 @@ class RequirementTests(unittest.TestCase):
             "abi": sandbox.MIN_LANDLOCK_ABI,
         }
         self.assertEqual(sandbox.check_host(**good), 6)
+        self.assertEqual(sandbox.check_host(**{**good, "machine": "aarch64"}), 6)
+        with unittest.mock.patch.object(sandbox.ctypes, "sizeof", return_value=4):
+            with self.assertRaises(sandbox.Refused) as raised:
+                sandbox.check_host(**good)
+        self.assertEqual(raised.exception.code, "platform")
         for change, code in (
             ({"platform": "darwin"}, "platform"),
-            ({"machine": "aarch64"}, "platform"),
+            ({"machine": "aarch64_be"}, "platform"),
+            ({"machine": "armv7l"}, "platform"),
+            ({"machine": "riscv64"}, "platform"),
             ({"release": "6.11.12"}, "kernel"),
             ({"abi": 5}, "landlock"),
             ({"abi": 0}, "landlock"),
@@ -504,7 +513,7 @@ class SystemCallFilterTests(unittest.TestCase):
     ALLOW, EPERM, ENOSYS = 0x7FFF0000, 0x50000 | errno.EPERM, 0x50000 | errno.ENOSYS
 
     def test_verdicts(self):
-        program = sandbox.seccomp_program(unix=True)
+        program = sandbox.seccomp_program(unix=True, machine="x86_64")
         new_user = 0x10000000
         cases = [
             ("read", (0,), self.ALLOW),
@@ -553,9 +562,84 @@ class SystemCallFilterTests(unittest.TestCase):
                 self.assertEqual(evaluate(program, *call), expected)
         self.assertEqual(evaluate(program, 0, arch=0x40000003), 0x80000000)
 
+    def test_verdicts_on_arm64(self):
+        program = sandbox.seccomp_program(unix=True, machine="aarch64")
+        without = sandbox.seccomp_program(unix=False, machine="aarch64")
+        new_user = 0x10000000
+        arm64 = 0xC00000B7
+        denied = {
+            "mount": 40,
+            "umount2": 39,
+            "pivot_root": 41,
+            "syslog": 116,
+            "setns": 268,
+            "open_by_handle_at": 265,
+            "add_key": 217,
+            "request_key": 218,
+            "keyctl": 219,
+            "bpf": 280,
+            "userfaultfd": 282,
+            "perf_event_open": 241,
+            "open_tree": 428,
+            "mount_setattr": 442,
+            "open_tree_attr": 467,
+        }
+        cases = [(name, (number,), self.EPERM) for name, number in denied.items()]
+        cases += [
+            ("read", (63,), self.ALLOW),
+            ("getrusage, x86 mount's number", (165,), self.ALLOW),
+            ("io_uring_setup", (425,), self.ENOSYS),
+            ("clone3", (435,), self.ENOSYS),
+            ("newer than reviewed", (472,), self.ENOSYS),
+            ("plain clone", (220, 0x00000011), self.ALLOW),
+            ("clone new user", (220, new_user), self.EPERM),
+            ("unshare new net", (97, 0x40000000), self.EPERM),
+            ("own prlimit", (261, 0), self.ALLOW),
+            ("other prlimit", (261, 41), self.EPERM),
+            ("own priority", (140, 0, 0), self.ALLOW),
+            ("other priority", (140, 0, 41), self.EPERM),
+            ("own io priority", (30, 1, 0), self.ALLOW),
+            ("user io priority", (30, 3, 0), self.EPERM),
+            ("other parameters", (118, 41), self.EPERM),
+            ("other scheduler", (119, 41), self.EPERM),
+            ("other affinity", (122, 41), self.EPERM),
+            ("other attributes", (274, 41), self.EPERM),
+            ("window size", (29, 1, 0x5413), self.ALLOW),
+            ("terminal injection", (29, 0, 0x5412), self.EPERM),
+            ("console injection", (29, 0, 0x541C), self.EPERM),
+            ("unix socket", (198, 1, 1, 0), self.ALLOW),
+            ("tcp", (198, 2, 1, 0), self.ALLOW),
+            ("mptcp", (198, 2, 1, 262), self.EPERM),
+            ("vsock", (198, 40, 1, 0), self.EPERM),
+            ("unix socketpair", (199, 1, 1, 0), self.ALLOW),
+            ("tipc socketpair", (199, 30, 1, 0), self.EPERM),
+        ]
+        for label, call, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(evaluate(program, *call, arch=arm64), expected)
+        for label, call, expected in (
+            ("unix socket", (198, 1, 1, 0), self.EPERM),
+            ("datagram pair", (199, 1, 2, 0), self.EPERM),
+            ("stream pair", (199, 1, 1, 0), self.ALLOW),
+        ):
+            with self.subTest(label, unix=False):
+                self.assertEqual(evaluate(without, *call, arch=arm64), expected)
+        # x86_64 calls and 32-bit ARM calls end the process.
+        for other in (0xC000003E, 0x40000028):
+            self.assertEqual(evaluate(program, 0, arch=other), 0x80000000)
+
+    def test_every_filtered_call_has_a_number_on_each_architecture(self):
+        for name in (*sandbox._DENIED, *sandbox._SELF_ONLY):
+            if isinstance(name, str):
+                self.assertIn(name, sandbox._SYSCALLS)
+        for column in (0, 1):
+            numbers = [pair[column] for pair in sandbox._SYSCALLS.values()]
+            self.assertEqual(len(numbers), len(set(numbers)))
+            self.assertLess(max(numbers), 424)  # above that they are all alike
+
     def test_without_unix_sockets_only_pairs_that_stay_joined_remain(self):
-        full = sandbox.seccomp_program(unix=True)
-        program = sandbox.seccomp_program(unix=False)
+        full = sandbox.seccomp_program(unix=True, machine="x86_64")
+        program = sandbox.seccomp_program(unix=False, machine="x86_64")
         cloexec, nonblock = 0o2000000, 0o4000
         cases = [
             ("stream", (41, 1, 1, 0), self.EPERM),
@@ -903,18 +987,19 @@ class KernelSandboxTests(SandboxCase):
 
             return install
 
-        for label, number, error, code in (
+        number = sandbox._number
+        for label, call, error, code in (
             ("Landlock absent", 444, errno.ENOSYS, "landlock"),
             ("Landlock disabled", 444, errno.EOPNOTSUPP, "landlock"),
-            ("user namespaces restricted", 272, errno.EPERM, "userns"),
-            ("mounts restricted", 165, errno.EPERM, "mounts"),
+            ("user namespaces restricted", number("unshare"), errno.EPERM, "userns"),
+            ("mounts restricted", number("mount"), errno.EPERM, "mounts"),
             ("mount attributes absent", 442, errno.ENOSYS, "mounts"),
-            ("capability drop refused", 126, errno.EPERM, "setup"),
+            ("capability drop refused", number("capset"), errno.EPERM, "setup"),
             ("Landlock rules refused", 445, errno.EPERM, "landlock"),
-            ("system call filter refused", 317, errno.EPERM, "seccomp"),
+            ("system call filter refused", number("seccomp"), errno.EPERM, "seccomp"),
         ):
             with self.subTest(label):
-                self.refuse(code, preexec_fn=deny(number, error))
+                self.refuse(code, preexec_fn=deny(call, error))
 
     def test_a_planted_symlink_cannot_redirect_the_private_tmp(self):
         shutil.rmtree(self.agent_dir / "tmp")
@@ -959,7 +1044,7 @@ class KernelSandboxTests(SandboxCase):
             "if os.fork() == 0:\n"
             "    hide()\n"
             "    threading.Thread(target=beat).start()\n"
-            "    ctypes.CDLL(None).syscall(60, 0)  # only the first thread exits\n"
+            f"    ctypes.CDLL(None).syscall({SYS_EXIT}, 0)  # only the first thread exits\n"
             "if os.fork() == 0:\n"
             "    hide()\n"
             "    end, last = time.time() + 30, 0\n"

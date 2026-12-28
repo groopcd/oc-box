@@ -47,7 +47,7 @@ PROCESS_LIMIT = 1024
 COMMAND_LIMITS = "/run/oc-box-command-limits"
 
 REASONS = {
-    "platform": "The agent sandbox needs Linux on x86_64.",
+    "platform": "The agent sandbox needs Linux on x86_64 or arm64.",
     "kernel": "The agent sandbox needs Linux 6.12 or later.",
     "landlock": "The agent sandbox needs Landlock ABI 6 or later to be enabled.",
     "userns": "The agent sandbox needs unprivileged user namespaces in this container.",
@@ -112,7 +112,37 @@ _OWN = ALL_RIGHTS & ~(MAKE_CHAR | MAKE_BLOCK)
 _FILE_RIGHTS = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV | RESOLVE_UNIX
 _SCOPES = 1 | 2  # abstract Unix sockets and signals
 
-_SYS_MOUNT, _SYS_CAPSET, _SYS_UNSHARE, _SYS_SECCOMP = 165, 126, 272, 317
+# The architectures with a reviewed table: its column below and audit number.
+_ARCHITECTURES = {"x86_64": (0, 0xC000003E), "aarch64": (1, 0xC00000B7)}
+# System calls numbered differently, as (x86_64, arm64). From 424 up all agree.
+_SYSCALLS = {
+    "ioctl": (16, 29),
+    "socket": (41, 198),
+    "socketpair": (53, 199),
+    "clone": (56, 220),
+    "syslog": (103, 116),
+    "capset": (126, 91),
+    "setpriority": (141, 140),
+    "sched_setparam": (142, 118),
+    "sched_setscheduler": (144, 119),
+    "pivot_root": (155, 41),
+    "mount": (165, 40),
+    "umount2": (166, 39),
+    "sched_setaffinity": (203, 122),
+    "add_key": (248, 217),
+    "request_key": (249, 218),
+    "keyctl": (250, 219),
+    "ioprio_set": (251, 30),
+    "unshare": (272, 97),
+    "perf_event_open": (298, 241),
+    "prlimit64": (302, 261),
+    "open_by_handle_at": (304, 265),
+    "setns": (308, 268),
+    "sched_setattr": (314, 274),
+    "seccomp": (317, 277),
+    "bpf": (321, 280),
+    "userfaultfd": (323, 282),
+}
 _SYS_MOUNT_SETATTR, _SYS_LANDLOCK_CREATE = 442, 444
 _SYS_LANDLOCK_ADD, _SYS_LANDLOCK_RESTRICT = 445, 446
 # Newest system call reviewed for this filter (rseq_slice_yield). Later numbers
@@ -269,6 +299,11 @@ def kernel_supported(release):
     return bool(match) and (int(match[1]), int(match[2])) >= MIN_KERNEL
 
 
+def _number(name, machine=None):
+    """The system call ``name`` on this machine, or on ``machine``."""
+    return _SYSCALLS[name][_ARCHITECTURES[machine or os.uname().machine][0]]
+
+
 def landlock_abi():
     try:
         return _syscall(_SYS_LANDLOCK_CREATE, None, 0, 1)
@@ -284,9 +319,12 @@ def unix_sockets(abi):
 
 def check_host(*, platform=None, machine=None, release=None, abi=None):
     """Refuse hosts that cannot enforce the whole sandbox; return the Landlock ABI."""
-    if (platform or sys.platform) != "linux" or (
-        machine or os.uname().machine
-    ) != "x86_64":
+    if (
+        (platform or sys.platform) != "linux"
+        or (machine or os.uname().machine) not in _ARCHITECTURES
+        # A 32-bit program makes other system calls than the table lists.
+        or ctypes.sizeof(ctypes.c_void_p) != 8
+    ):
         raise Refused("platform")
     if not kernel_supported(os.uname().release if release is None else release):
         raise Refused("kernel")
@@ -497,48 +535,53 @@ _KILL = 0x80000000
 _EPERM = 0x00050000 | errno.EPERM
 _ENOSYS = 0x00050000 | errno.ENOSYS
 _DENIED = (
-    165,  # mount
-    166,  # umount2
-    155,  # pivot_root
+    "mount",
+    "umount2",
+    "pivot_root",
+    "syslog",
+    "setns",
+    "open_by_handle_at",
+    "add_key",
+    "request_key",
+    "keyctl",
+    "bpf",
+    "userfaultfd",
+    "perf_event_open",
     428,  # open_tree
     429,  # move_mount
-    103,  # syslog
     430,  # fsopen
     431,  # fsconfig
     432,  # fsmount
     433,  # fspick
     442,  # mount_setattr
-    467,  # open_tree_attr
-    308,  # setns
-    304,  # open_by_handle_at
-    248,  # add_key
-    249,  # request_key
-    250,  # keyctl
-    321,  # bpf
-    323,  # userfaultfd
-    298,  # perf_event_open
     460,  # lsm_set_self_attr
+    467,  # open_tree_attr
 )
 _UNAVAILABLE = (425, 435)  # io_uring_setup; clone3 (libc falls back to clone)
 # Calls that name another process: allow them only for the caller itself.
 _SELF_ONLY = {
-    302: ((0, 0),),  # prlimit64(pid)
-    141: ((0, 0), (1, 0)),  # setpriority(PRIO_PROCESS, 0)
-    251: ((0, 1), (1, 0)),  # ioprio_set(IOPRIO_WHO_PROCESS, 0)
-    142: ((0, 0),),  # sched_setparam
-    144: ((0, 0),),  # sched_setscheduler
-    203: ((0, 0),),  # sched_setaffinity
-    314: ((0, 0),),  # sched_setattr
+    "prlimit64": ((0, 0),),  # (pid)
+    "setpriority": ((0, 0), (1, 0)),  # (PRIO_PROCESS, 0)
+    "ioprio_set": ((0, 1), (1, 0)),  # (IOPRIO_WHO_PROCESS, 0)
+    "sched_setparam": ((0, 0),),
+    "sched_setscheduler": ((0, 0),),
+    "sched_setaffinity": ((0, 0),),
+    "sched_setattr": ((0, 0),),
 }
 
 
-def seccomp_program(*, unix):
+def seccomp_program(*, unix, machine=None):
     """Classic BPF as (code, jump-true, jump-false, value) tuples.
 
     Without ``unix`` no new Unix socket can be had: none from ``socket``, and only
     pairs that stay joined to each other.
     """
+    machine = machine or os.uname().machine
+    audit = _ARCHITECTURES[machine][1]
     source = []
+
+    def number_of(name):
+        return _number(name, machine) if isinstance(name, str) else name
 
     def argument(index):
         return (_LD, 16 + 8 * index)
@@ -552,11 +595,11 @@ def seccomp_program(*, unix):
     source.extend(
         [
             (_LD, 4),
-            (_JEQ, 0xC000003E, "x86_64", None),
-            (_RET, _KILL),
-            "x86_64",
+            (_JEQ, audit, "own-architecture", None),
+            (_RET, _KILL),  # 32-bit calls
+            "own-architecture",
             (_LD, 0),
-            (_JGE, 0x40000000, None, "native"),  # x32 aliases
+            (_JGE, 0x40000000, None, "native"),  # x32 aliases on x86_64
             (_RET, _EPERM),
             "native",
             (_JGE, _LAST_SYSCALL + 1, None, "known"),
@@ -564,11 +607,11 @@ def seccomp_program(*, unix):
             "known",
         ]
     )
-    for number in _DENIED:
-        rule(number, (_RET, _EPERM))
+    for name in _DENIED:
+        rule(number_of(name), (_RET, _EPERM))
     for number in _UNAVAILABLE:
         rule(number, (_RET, _ENOSYS))
-    for number in (56, 272):  # clone, unshare
+    for number in (number_of("clone"), number_of("unshare")):
         rule(
             number,
             argument(0),
@@ -577,13 +620,13 @@ def seccomp_program(*, unix):
             f"plain-{number}",
             (_RET, _ALLOW),
         )
-    for number, wanted in _SELF_ONLY.items():
-        body = []
+    for name, wanted in _SELF_ONLY.items():
+        number, body = number_of(name), []
         for index, value in wanted:
             body += [argument(index), (_JEQ, value, None, f"deny-{number}")]
         rule(number, *body, (_RET, _ALLOW), f"deny-{number}", (_RET, _EPERM))
     rule(
-        16,  # ioctl: no terminal input injection
+        number_of("ioctl"),  # no terminal input injection
         argument(1),
         (_JEQ, 0x5412, "tty", None),
         (_JEQ, 0x541C, "tty", None),
@@ -604,11 +647,11 @@ def seccomp_program(*, unix):
             (_RET, _EPERM),
             "pair-allow",
         ]
-    rule(53, *pair, (_RET, _ALLOW), "pair-deny", (_RET, _EPERM))
+    rule(number_of("socketpair"), *pair, (_RET, _ALLOW), "pair-deny", (_RET, _EPERM))
     # socket: Unix, route netlink, and plain TCP or UDP. This rules out MPTCP,
     # which Landlock network rules do not see, and vsock or packet sockets.
     rule(
-        41,
+        number_of("socket"),
         argument(0),
         *([(_JEQ, 1, "sock-allow", None)] if unix else []),
         (_JEQ, 16, "netlink", None),
@@ -670,12 +713,12 @@ def install_seccomp(program):
         ]
 
     filters = (Instruction * len(program))(*(Instruction(*item) for item in program))
-    _syscall(_SYS_SECCOMP, 1, 0, ctypes.byref(Program(len(program), filters)))
+    _syscall(_number("seccomp"), 1, 0, ctypes.byref(Program(len(program), filters)))
 
 
 # ---- enforcement -------------------------------------------------------------
 def _mount(source, target, fstype, flags, data=None):
-    _syscall(_SYS_MOUNT, source, target, fstype, flags, data)
+    _syscall(_number("mount"), source, target, fstype, flags, data)
 
 
 def _set_read_only(path, read_only=True, recursive=True):
@@ -872,7 +915,7 @@ def _new_namespaces(gid):
     with contextlib.suppress(PermissionError):
         os.setgroups([])
     _syscall(
-        _SYS_UNSHARE,
+        _number("unshare"),
         _CLONE_NEWUSER
         | _CLONE_NEWNS
         | _CLONE_NEWNET
@@ -905,7 +948,7 @@ def _drop_capabilities():
     _c_library().prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT_CLEAR_ALL
     header = (ctypes.c_uint32 * 2)(0x20080522, 0)
     data = (ctypes.c_uint32 * 6)()
-    _syscall(_SYS_CAPSET, header, data)
+    _syscall(_number("capset"), header, data)
     _prctl(38, 1)  # PR_SET_NO_NEW_PRIVS
 
 
