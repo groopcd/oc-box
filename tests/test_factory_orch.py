@@ -3679,6 +3679,19 @@ class RoundRaceTests(RoundCase):
                 self.until(lambda: "fix" in self.offered(run_id))
                 self.call("orch_discard", run_id=run_id)
 
+    def test_a_write_that_surely_did_not_run_keeps_rounds_offered(self):
+        def refused(link, args):  # never sent, or the engine had already ended
+            raise factory_orch_host.EngineFailure("engine", False)
+
+        self.engines.override |= {
+            "stage-adopt": refused,
+            "end": lambda link, args: {"stopped": False},
+        }
+        run_id = self.done(findings=True)
+        self.round(run_id, candidate(findings=True))
+        self.until(lambda: "fix" in self.offered(run_id))
+        self.assertEqual(self.orchestrator.runs[run_id].unconfirmed, set())
+
     def test_identical_starts_at_once_make_one_run(self):
         ready = self.host.owner_ready
 

@@ -463,39 +463,102 @@ class DiscardTests(unittest.TestCase):
         self.engine.op_end({"keep": False})
         self.assertTrue(os.path.isdir(self.engine.run_dir))
 
-    def test_end_answers_only_once_a_running_result_write_is_over(self):
-        sent, release, running = [], threading.Event(), threading.Event()
-        self.addCleanup(release.set)
+    def dispatching(self):
+        """What the engine answers, and a way to send it messages."""
+        sent = []
         self.engine.send = sent.append
-
-        def writing(engine, args):
-            running.set()
-            release.wait(10)
-            return {}
 
         def send(sequence, operation, **args):
             message = {"seq": sequence, "op": operation, "args": args}
             self.engine.dispatch(json.dumps(message).encode())
 
+        return sent, send
+
+    def replies(self, sent, count):
+        for _ in range(200):
+            if len(sent) >= count:
+                break
+            time.sleep(0.05)
+        return {reply["seq"]: reply["ok"] for reply in sent}
+
+    def test_end_answers_only_once_a_running_result_write_is_over(self):
         stages = factory_engine.factory_engine_stages
-        for sequence, name in ((1, "stage-adopt"), (3, "stage-keep")):
+        for name in ("stage-adopt", "stage-keep"):
             with self.subTest(operation=name):
-                release.clear()
-                running.clear()
-                del sent[:]
+                self.setUp()  # an engine that ended takes no further write
+                release, running = threading.Event(), threading.Event()
+                self.addCleanup(release.set)
+                sent, send = self.dispatching()
+
+                def writing(engine, args, release=release, running=running):
+                    running.set()
+                    release.wait(10)
+                    return {}
+
                 with patch.dict(stages.HANDLERS, {name: writing}):
-                    send(sequence, name)
+                    send(1, name)
                     self.assertTrue(running.wait(10))
-                    send(sequence + 1, "end", keep=True)
+                    send(2, "end", keep=True)
                     time.sleep(0.3)
                     self.assertEqual(sent, [])
                     release.set()
-                    for _ in range(100):
-                        if len(sent) == 2:
-                            break
-                        time.sleep(0.05)
-                    answered = [reply["seq"] for reply in sent]
-                    self.assertEqual(answered, [sequence, sequence + 1])
+                    self.replies(sent, 2)
+                    self.assertEqual([reply["seq"] for reply in sent], [1, 2])
+
+    def test_no_writer_is_admitted_once_the_end_is_read(self):
+        stages = factory_engine.factory_engine_stages
+        names = (*factory_engine._WRITERS, *factory_engine._RESULT_WRITERS)
+        release, running, written = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+        sent, send = self.dispatching()
+
+        def writing(engine, args):
+            if args.get("held"):
+                running.set()
+                release.wait(10)
+            else:
+                written.append(args["name"])
+            return {}
+
+        def late(first):
+            for sequence, name in enumerate((*names, "remove"), first):
+                send(sequence, name, name=name)
+            return set(range(first, first + len(names) + 1))
+
+        def removing(args):
+            written.append("remove")
+            return {}
+
+        with (
+            patch.dict(stages.HANDLERS, dict.fromkeys(names, writing)),
+            patch.object(self.engine, "op_remove", removing),
+        ):
+            send(1, "stage-adopt", held=True)
+            self.assertTrue(running.wait(10))
+            send(2, "end", keep=True)
+            refused = late(100)  # while "end" waits for the write
+            release.set()
+            self.replies(sent, 2 + len(refused))
+            refused |= late(200)  # and once it has answered
+            replies = self.replies(sent, 2 + len(refused))
+        self.assertEqual(written, [])
+        self.assertEqual({seq for seq, ok in replies.items() if not ok}, refused)
+        self.assertEqual({seq for seq, ok in replies.items() if ok}, {1, 2})
+
+    def test_an_engine_that_shuts_down_admits_no_writer(self):
+        stages = factory_engine.factory_engine_stages
+        written = []
+        sent, send = self.dispatching()
+
+        def writing(engine, args):
+            written.append(True)
+            return {}
+
+        self.engine.close_agents()  # as on a lost pipe: no "end" is read
+        with patch.dict(stages.HANDLERS, {"stage-adopt": writing}):
+            send(1, "stage-adopt")
+            self.assertEqual(self.replies(sent, 1), {1: False})
+        self.assertEqual(written, [])
 
     def test_usage_is_told_when_it_changes(self):
         sent, spent = [], {"used_requests": 0, "used_tokens": 0}

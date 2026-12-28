@@ -84,6 +84,8 @@ _RESULT_WRITERS = (
     "stage-keep",
     "stage-adopt",
 )
+# An ending engine takes none of these: nothing would wait for it any more.
+_CLOSED_AT_END = (*_WRITERS, *_RESULT_WRITERS, "remove")
 _CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
 _LINKS, _LINK_CHARS = 200, 1000  # of one commit, what the coordinator is told
 _INSTRUCTIONS = 256 * 1024  # of the project's own, for an agent that reads none
@@ -973,7 +975,7 @@ class Engine:
         self.members = {}
         self.opening = set()  # agent IDs whose ``open`` has not returned
         self.copies = []  # agents made for the stages
-        self.ended = False  # its agents are being stopped: no new copy
+        self.ended = False  # its agents are being stopped: no new copy or write
         self.results = {}
         self.writers, self.result_writers = [], []
         self.notes = self.requests_made = 0
@@ -1914,13 +1916,22 @@ class Engine:
         thread = threading.Thread(
             target=self._run, args=(sequence, operation, args), daemon=True
         )
-        if name in _WRITERS:
-            self.writers.append(thread)
-        if name in _RESULT_WRITERS:
-            self.result_writers.append(thread)
-        if name == "install":
-            self.installs.append(thread)
-        thread.start()
+        # Under the lock ``close_agents`` sets ``ended`` with: a writer is either
+        # admitted before, and waited for, or refused.
+        with self.lock:
+            if name == "end":
+                self.ended = True
+            refused = self.ended and name in _CLOSED_AT_END
+            if not refused:
+                if name in _WRITERS:
+                    self.writers.append(thread)
+                if name in _RESULT_WRITERS:
+                    self.result_writers.append(thread)
+                if name == "install":
+                    self.installs.append(thread)
+                thread.start()
+        if refused:
+            self.send(_failure(sequence, "engine", "ended"))
 
 
 def _failure(sequence, code, detail="", uncertain=False):

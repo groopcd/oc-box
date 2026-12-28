@@ -1164,14 +1164,20 @@ class Orchestrator:
 
     def _stage_op(self, run, link, operation, args, timeout):
         """Send a stage operation. One that runs a check or changes the stored
-        results is noted until it answers, or its engine confirms it stopped."""
+        results is noted until it answers, or its engine confirms it stopped. A
+        write that surely never ran, or that raised, is over too."""
         check = operation in _CHECK_OPERATIONS
         writes = operation in _RESULT_OPERATIONS
         key = link, args.get("side") if check else operation
         if check or writes:
             with self.lock:
                 run.unconfirmed.add(key)
-        reply = link.call(operation, args, timeout)
+        try:
+            reply = link.call(operation, args, timeout)
+        except protocol.EngineError as error:
+            if writes and not error.uncertain:
+                self._confirmed(run, key.__eq__)
+            raise
         # A check whose engine could not end it answers with an error.
         if writes or (check and "error" not in reply):
             self._confirmed(run, key.__eq__)

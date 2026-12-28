@@ -847,10 +847,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     stored results is not known to be over (`run.unconfirmed`), since it goes on
     after the coordinator stops waiting: its reply, or an `end` that answers
     `stopped`, confirms it, and for a check also a `stage-checks-close` that
-    does. The engine answers `end` only once its result writers
-    (`_RESULT_WRITERS`, in step with `_RESULT_OPERATIONS`) are over. A check
-    copy is registered before it is prepared, and kept until its cleanup
-    succeeds.
+    does. A write whose call fails with `uncertain` false (never sent, refused,
+    or raised) is over too. The engine answers `end` only once its result writers
+    (`_RESULT_WRITERS`, in step with `_RESULT_OPERATIONS`) are over, and from
+    reading `end`, or from shutting down, it admits no writer and no `remove`
+    (`_CLOSED_AT_END`); admission and `ended` share `Engine.lock`. A check copy
+    is registered before it is prepared, and kept until its cleanup succeeds.
   - A failing run that holds described, not fully verified work keeps it
     (`_keep_unverified`), marked before the engine link closes, since a run-mode
     engine removes the results of a run it was not told to keep. It is saved so
