@@ -3096,7 +3096,9 @@ original files back, or confirms that the apply had finished. Your computer keep
 its own record of the apply, out of the workspace's reach, and follows only that.
 An apply left unfinished by an earlier release is recovered in the workspace, as
 it was made there. Files you changed since are kept, and an original that cannot
-return to its place is saved in `oc-box-saved` inside the Git folder. The files
+return to its place is saved in `oc-box-saved` inside the Git folder. Neither
+apply nor recovery deletes what it cannot show to be its own: such a file, one
+saved over a set-aside original for example, is moved there too. The files
 set aside for recovery are inside the checkout, so one is put back only while it
 still has the committed content. Where an original is missing or was altered,
 recovery stops and names the file: restore it with `git checkout HEAD -- FILE`,

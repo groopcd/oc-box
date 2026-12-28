@@ -3423,16 +3423,18 @@ computer keeps its own record of the apply, out of the workspace's
 reach, and follows only that.  An apply left unfinished by an earlier
 release is recovered in the workspace, as it was made there.  Files you
 changed since are kept, and an original that cannot return to its place
-is saved in ‘oc-box-saved’ inside the Git folder.  The files set aside
-for recovery are inside the checkout, so one is put back only while it
-still has the committed content.  Where an original is missing or was
-altered, recovery stops and names the file: restore it with ‘git
-checkout HEAD -- FILE’, then recover again, and the altered copy is
-saved in ‘oc-box-saved’.  Do not delete the ‘oc-box-apply’ files there
-by hand.  An apply whose outcome could not be confirmed leaves the run
-‘uncertain’: check your checkout, then recover.  ‘discard’ removes the
-results of a finished run or of one waiting to be applied; a run that
-still needs recovery cannot be discarded until it is recovered.
+is saved in ‘oc-box-saved’ inside the Git folder.  Neither apply nor
+recovery deletes what it cannot show to be its own: such a file, one
+saved over a set-aside original for example, is moved there too.  The
+files set aside for recovery are inside the checkout, so one is put back
+only while it still has the committed content.  Where an original is
+missing or was altered, recovery stops and names the file: restore it
+with ‘git checkout HEAD -- FILE’, then recover again, and the altered
+copy is saved in ‘oc-box-saved’.  Do not delete the ‘oc-box-apply’ files
+there by hand.  An apply whose outcome could not be confirmed leaves the
+run ‘uncertain’: check your checkout, then recover.  ‘discard’ removes
+the results of a finished run or of one waiting to be applied; a run
+that still needs recovery cannot be discarded until it is recovered.
 
 ‘v2.1.338.dev0’ could discard such a run, which took away its ‘recover’.
 Your original files are still in ‘oc-box-apply’ inside the Git folder:
@@ -9309,20 +9311,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options317728
-Node: Lifecycle and persistence427885
-Node: Distribution images431566
-Node: Sessions and recovery437225
-Node: Devices and host permissions444895
-Node: Resource reports447252
-Node: Configuration and environment450232
-Node: Files471423
-Node: Exit status482421
-Node: Examples483829
-Node: Troubleshooting485997
-Node: Installation and manuals501660
-Node: Authors and license512451
-Node: See also513058
+Node: Options317881
+Node: Lifecycle and persistence428038
+Node: Distribution images431719
+Node: Sessions and recovery437378
+Node: Devices and host permissions445048
+Node: Resource reports447405
+Node: Configuration and environment450385
+Node: Files471576
+Node: Exit status482574
+Node: Examples483982
+Node: Troubleshooting486150
+Node: Installation and manuals501813
+Node: Authors and license512604
+Node: See also513211
 
 End Tag Table
 

@@ -1167,7 +1167,7 @@ class HardeningTests(CheckoutFixture):
     def test_an_unfinished_apply_keeps_the_name_of_its_result(self):
         payload = self.payload(("app.py", b"value = 2\n"))
         with (
-            unittest.mock.patch.object(checkout, "_discard", lambda descriptor: None),
+            unittest.mock.patch.object(checkout, "_discard", lambda *args: False),
             unittest.mock.patch.object(self.journal, "remove", lambda: None),
         ):
             self.apply(payload, head="a" * 40)
@@ -1496,6 +1496,144 @@ class HostileWorkspaceTests(CheckoutFixture):
         self.assertEqual(checkout.recover(str(self.project))["state"], "restored")
         reply = self.recover()
         self.assertEqual((reply["state"], reply["kept"]), ("restored", []))
+
+    def arriving(self, name, data):
+        """Put another file at ``name`` just before something takes it away."""
+        real = {call: getattr(os, call) for call in ("unlink", "rename")}
+        arrived = []
+
+        def before(call):
+            def then(source, *args, **kwargs):
+                if source == name and not arrived:
+                    arrived.append(True)
+                    real["unlink"](self.project / name)
+                    self.write(name, data)
+                return real[call](source, *args, **kwargs)
+
+            return then
+
+        return unittest.mock.patch.multiple(
+            os, unlink=before("unlink"), rename=before("rename")
+        )
+
+    def test_a_file_that_arrives_while_rolling_back_is_not_deleted(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        done = self.process(payload, "SIGKILL", 3)  # app.py has been published
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        with self.arriving("app.py", b"theirs\n"):
+            self.recover()
+        self.assertEqual((self.project / "app.py").read_bytes(), b"theirs\n")
+        self.assertEqual((self.project / "keep.txt").read_bytes(), b"keep\n")
+        self.assert_no_leftovers()
+
+    def test_a_file_taken_by_a_rollback_that_was_then_cut_short_is_kept(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        done = self.process(payload, "SIGKILL", 3)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        stop = unittest.mock.patch.object(
+            checkout, "_give_back", side_effect=KeyboardInterrupt
+        )
+        with self.arriving("app.py", b"theirs\n"), stop:
+            with self.assertRaises(KeyboardInterrupt):
+                self.recover()
+        reply = self.recover()
+        ((path, place),) = reply["saved"]
+        self.assertEqual((reply["state"], path), ("restored", "app.py"))
+        self.assertEqual((self.project / ".git" / place).read_bytes(), b"theirs\n")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 1\n")
+        self.assert_no_leftovers()
+
+    def test_a_set_aside_file_is_deleted_only_while_git_holds_it(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        write = checkout._write_journal
+
+        def late(folder, record):
+            write(folder, record)
+            if record["state"] == "committed":  # saved through an open handle
+                (self.project / ".git/oc-box-apply/old/0").write_bytes(b"late\n")
+
+        with unittest.mock.patch.object(checkout, "_write_journal", late):
+            self.assertEqual(self.apply(payload)["state"], "applied")
+        saved = (self.project / ".git/oc-box-saved").glob("*")
+        self.assertEqual([path.read_bytes() for path in saved], [b"late\n"])
+        self.assert_no_leftovers()
+
+    def test_a_folder_apply_did_not_make_is_not_removed(self):
+        payload = self.payload(("made/new.txt", b"x\n"))
+        real = os.mkdir
+
+        def first(name, *args, **kwargs):
+            if name == "made":
+                real(name, *args, **kwargs)  # someone else, just before
+            return real(name, *args, **kwargs)
+
+        with unittest.mock.patch.object(os, "mkdir", first):
+            with self.assertRaises(checkout.ApplyError):
+                self.apply(payload)
+        self.assertTrue((self.project / "made").is_dir())
+
+    def test_a_rollback_cut_short_is_never_taken_for_success(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", None))
+        cut = (
+            "def killed(*args): os.kill(os.getpid(), signal.SIGKILL)\n"
+            "checkout._restore = killed\n"
+        )
+        failures = {
+            "the checkout's journal cannot be updated": (
+                "write = checkout._write_journal\n"
+                "def failing(folder, record):\n"
+                "    if record['state'] == 'committed': raise OSError(5, 'io')\n"
+                "    write(folder, record)\n"
+                "checkout._write_journal = failing\n"
+            ),
+            "the host's journal fails after it is written": (
+                "write = checkout.Journal.write\n"
+                "def failing(self, record):\n"
+                "    write(self, record)\n"
+                "    if record['state'] == 'committed': raise OSError(5, 'io')\n"
+                "checkout.Journal.write = failing\n"
+            ),
+        }
+        for name, failure in failures.items():
+            with self.subTest(name):
+                git(self.project, "reset", "-q", "--hard")
+                before = snapshot(self.project)
+                script = self.child(failure + cut) + "print(run())\n"
+                done = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", script],
+                    input=payload.encode(),
+                    capture_output=True,
+                    timeout=120,
+                )
+                reply = self.recover()
+                if done.returncode == 0:  # nothing was ever undone
+                    self.assertEqual(done.stdout, b"applied\n")
+                    app = self.project / "app.py"
+                    self.assertEqual(app.read_bytes(), b"value = 2\n")
+                    self.assertFalse((self.project / "keep.txt").exists())
+                else:
+                    self.assertEqual(reply["state"], "restored")
+                    self.assertEqual(snapshot(self.project), before)
+
+    def test_nothing_is_undone_while_the_record_may_say_it_finished(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        write, states = checkout.Journal.write, []
+
+        def failing(journal, record):
+            states.append(record["state"])
+            if len(states) == 3:  # it cannot be taken back
+                raise OSError(5, "io")
+            write(journal, record)
+            if record["state"] == "committed":
+                raise OSError(5, "io")
+
+        with unittest.mock.patch.object(checkout.Journal, "write", failing):
+            with self.assertRaises(checkout.ApplyError) as raised:
+                self.apply(payload)
+        self.assertEqual(raised.exception.code, "incomplete")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
+        self.assertEqual(self.recover()["state"], "applied")
+        self.assert_no_leftovers()
 
     def test_endless_and_special_files_cannot_hold_the_host(self):
         payload = self.payload(("app.py", b"value = 2\n"))

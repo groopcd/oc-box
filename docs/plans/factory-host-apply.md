@@ -188,6 +188,18 @@ says when the checkout did not hold it when it finished.
   path is filled again (`git checkout`), after which the altered copy is saved.
 - The journal in the project has a state older releases do not know, so after a
   downgrade they refuse rather than undo it their way.
+- **Nothing is deleted on a look at its name.** A rollback moves what has to
+  leave a path aside in one step, looks at where it went, and gives back what is
+  not its new file. A set-aside file is deleted only if the record shows it loses
+  nothing (an original Git holds, or an unchanged new file of this apply);
+  anything else goes to `oc-box-saved`. A folder is removed by a rollback only if
+  apply is recorded to have made it. What is left: Linux has no delete by inode,
+  so a process that writes into the private staging folder between that proof
+  and the deletion could have a file it put there deleted.
+- **One commit point**: the host record saying `committed`. The copy in the
+  project follows it and cannot undo it. Before anything is undone the host
+  record is durably set back to `applying`; if that fails nothing is undone and
+  the run is uncertain.
 - A journal with no host copy is from an older release (or planted): it is
   recovered **inside the container** by the engine, as before. The host never
   acts on instructions the container wrote.

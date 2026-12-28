@@ -1251,6 +1251,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     uninterruptible, never replaces or deletes a later edit, leaves recovery
     incomplete while an original is missing, and reports every path that does
     not hold what it held.
+  - Never delete or discard what is not proven: move a name aside before
+    judging it, delete only in `_discard` against the record, preserve the rest.
+  - The host record saying `committed` is the only commit point. Nothing after
+    it may roll back, and nothing is undone before the record says `applying`
+    again.
   - An unfinished journal refuses every later apply until the user runs
     recovery, which is safe to repeat.
   - Claim no more than this: the workspace keeps write access to the project and

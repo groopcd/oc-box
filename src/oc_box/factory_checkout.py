@@ -748,23 +748,65 @@ def _preserve(git_fd, folder_fd, name):
     return f"{_SAVED}/{kept}"
 
 
-def _discard(git_fd):
-    """Remove the staging folder, journal last. Callers know it is not needed."""
+def _discard(git_fd, record=None, made=None):
+    """Remove the staging folder, journal last; True once it is gone.
+
+    A file set aside there is deleted only where ``record`` shows it is safe: an
+    original that Git holds, or a new file of this apply that still holds what
+    was approved. Everything else is moved to the saved folder.
+    """
     with contextlib.suppress(OSError), _open(_STAGE, git_fd) as stage_fd:
-        for part in ("new", "old", "dirs"):
+        for part in ("held", "new", "old", "dirs"):
             with contextlib.suppress(FileNotFoundError):
                 with _open(part, stage_fd) as folder:
                     for name in os.listdir(folder):
-                        remove = os.rmdir if part == "dirs" else os.unlink
-                        try:
-                            remove(name, dir_fd=folder)
-                        except OSError:  # something was put into it since
+                        if part == "dirs":
+                            try:
+                                os.rmdir(name, dir_fd=folder)
+                            except OSError:  # something was put into it since
+                                _preserve(git_fd, folder, name)
+                        elif _proven(folder, name, part, record, made or {}):
+                            os.unlink(name, dir_fd=folder)
+                        else:
                             _preserve(git_fd, folder, name)
                 os.rmdir(part, dir_fd=stage_fd)
         # Anything else a killed process left, then the journal.
         for name in sorted(os.listdir(stage_fd), key=lambda name: name == "journal"):
-            os.unlink(name, dir_fd=stage_fd)
+            if name in ("journal", "journal.tmp") or name.startswith("probe-"):
+                os.unlink(name, dir_fd=stage_fd)
+            else:
+                _preserve(git_fd, stage_fd, name)
         os.rmdir(_STAGE, dir_fd=git_fd)
+    with contextlib.suppress(OSError):  # a finished apply must not fail here
+        return _lstat(git_fd, _STAGE) is None
+    return False
+
+
+def _proven(folder_fd, name, part, record, made):
+    """Whether deleting ``name`` from the staging folder ``part`` loses nothing.
+    It starts with the number of its file in ``record``."""
+    number = name.partition("-")[0]
+    if record is None or not number.isdecimal() or int(number) >= len(record["ops"]):
+        return False
+    op = record["ops"][int(number)]
+    side = op["old" if part == "old" else "new"]
+    if side is None:
+        return False
+    pin = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=folder_fd)
+    try:
+        if part == "old":
+            return _pinned_matches(
+                pin, old=side, filemode=record["filemode"], crlf=op["crlf"]
+            )
+        # What an older release staged has no record of which file it is.
+        if "id" in record or part == "held":
+            if made.get(int(number)) != _identity(os.fstat(pin)):
+                return False
+        return _pinned_matches(
+            pin, old=side, filemode=record["filemode"], crlf=False, blob=False
+        )
+    finally:
+        os.close(pin)
 
 
 @contextlib.contextmanager
@@ -787,6 +829,8 @@ class _Undone:
 def _rollback(root_fd, git_fd, journal, made, moved):
     """Put the originals back. Never replaces or deletes anyone's changes.
 
+    Nothing is deleted here: what has to leave a path is moved aside in one step
+    and looked at where it went, and ``_discard`` deletes only what is proven.
     Works from the journal and what is on disk, so it is safe after any
     interruption and safe to repeat. ``made`` are the new files this apply made
     and ``moved`` the originals it moved away, by number; what is set aside is in
@@ -798,39 +842,57 @@ def _rollback(root_fd, git_fd, journal, made, moved):
     filemode = journal["filemode"]
     legacy = "id" not in journal  # an older release's, which staged under names
     with _open(_STAGE, git_fd) as stage_fd:
-        for part in ("new", "old", "dirs"):  # may be gone after a partial tidy-up
+        for part in ("held", "new", "old", "dirs"):  # some may be gone already
             with contextlib.suppress(FileExistsError):
                 os.mkdir(part, 0o700, dir_fd=stage_fd)
         with (
+            _open("held", stage_fd) as held_fd,
             _open("new", stage_fd) as new_fd,
             _open("old", stage_fd) as old_fd,
             _open("dirs", stage_fd) as dirs_fd,
         ):
+            # Left where a rollback was cut short, so perhaps someone else's.
+            for name in os.listdir(held_fd):
+                if not _proven(held_fd, name, "held", journal, made):
+                    number = name.partition("-")[0]
+                    known = number.isdecimal() and int(number) < len(ops)
+                    path = journal["ops"][int(number)]["path"] if known else name
+                    undone.saved.append((path, _preserve(git_fd, held_fd, name)))
             for number, op in ops:
                 if not op["new"]:
                     continue
                 staged = _lstat(new_fd, str(number)) if legacy else None
+                if staged is not None:
+                    made[number] = _identity(staged)
                 try:
                     with _parent(root_fd, op["path"]) as (folder, name):
                         info = _lstat(folder, name)
-                        if info is None or not (
-                            made.get(number) == _identity(info)
-                            or staged is not None
-                            and os.path.samestat(info, staged)
-                        ):
+                        if info is None or made.get(number) != _identity(info):
                             continue
-                        if _matches(folder, name, *op["new"], None, filemode):
-                            os.unlink(name, dir_fd=folder)
-                        else:
+                        if not _matches(folder, name, *op["new"], None, filemode):
                             undone.edited.append(op["path"])
+                            continue
+                        held = f"{number}-{secrets.token_hex(8)}"
+                        os.rename(name, held, src_dir_fd=folder, dst_dir_fd=held_fd)
+                        if _proven(held_fd, held, "held", journal, made):
+                            continue
+                        # Something else arrived between the look and the move.
+                        undone.replaced.append(op["path"])
+                        if not _give_back(held_fd, held, folder, name):
+                            place = _preserve(git_fd, held_fd, held)
+                            undone.saved.append((op["path"], place))
                 except (FileNotFoundError, NotADirectoryError):
                     pass
                 except OSError as error:
                     if error.errno != errno.ENAMETOOLONG:  # then it is not there
                         undone.failed.append(op["path"])
-            for path in reversed(journal["make"]):
+            for index, path in reversed(list(enumerate(journal["make"]))):
                 with contextlib.suppress(OSError), _parent(root_fd, path) as (up, name):
-                    os.rmdir(name, dir_fd=up)
+                    info = _lstat(up, name)
+                    # Only a folder this apply is recorded to have made; rmdir
+                    # takes none that holds anything.
+                    if info and (legacy or made.get(-1 - index) == _identity(info)):
+                        os.rmdir(name, dir_fd=up)
             if not legacy:
                 for path in sorted(journal["remove"], key=lambda p: p.count("/")):
                     try:
@@ -882,7 +944,7 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                             ):
                                 undone.failed.append(path)
                         elif os.path.samestat(current, backup):
-                            os.unlink(str(number), dir_fd=old_fd)
+                            continue  # it is back already
                         elif _matches(
                             old_fd,
                             str(number),
@@ -890,8 +952,7 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                             "sha1" if len(old[1]) == 40 else "sha256",
                             filemode,
                             crlf=op["crlf"],
-                        ):
-                            os.unlink(str(number), dir_fd=old_fd)  # Git has it
+                        ):  # Git has it, so it need not come back
                             if path not in undone.edited:
                                 undone.replaced.append(path)
                         else:
@@ -900,6 +961,24 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                 except OSError:
                     undone.failed.append(path)
     return undone
+
+
+def _give_back(held_fd, held, folder, name):
+    """Put what was taken from ``name`` back, without replacing anything."""
+    try:
+        pin = os.open(held, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=held_fd)
+        try:
+            if not stat.S_ISDIR(os.fstat(pin).st_mode):
+                _name(pin, folder, name)
+            elif _lstat(folder, name) is None:  # at most an empty folder is there
+                os.rename(held, name, src_dir_fd=held_fd, dst_dir_fd=folder)
+            else:
+                return False
+        finally:
+            os.close(pin)
+    except OSError:
+        return False
+    return True
 
 
 def _make_again(root_fd, path, mode, group):
@@ -922,14 +1001,15 @@ def _undo(root_fd, git_fd, journal, made, moved):
     if undone.failed:
         paths = undone.failed + [path for path, _ in undone.saved]
         raise ApplyError("incomplete", sorted(set(paths)))
-    _discard(git_fd)
+    _discard(git_fd, journal, made)
     return undone
 
 
-def _pinned_matches(pin, *, old, filemode, crlf):
-    """Whether the file ``pin`` holds open is the committed ``old``."""
+def _pinned_matches(pin, *, old, filemode, crlf, blob=True):
+    """Whether the file ``pin`` holds open is ``old``: ``(mode, Git blob ID)``,
+    or without ``blob`` the SHA-256 of the content, as a new file is recorded."""
     mode, oid = old
-    algorithm = "sha1" if len(oid) == 40 else "sha256"
+    algorithm = ("sha1" if len(oid) == 40 else "sha256") if blob else None
     if stat.S_ISLNK(os.fstat(pin).st_mode):
         found = _link_digest(os.readlink("", dir_fd=pin), algorithm)
     else:
@@ -957,12 +1037,9 @@ def _restore(old_fd, backup, folder, name, committed, moved):
         if _identity(os.fstat(pin)) != moved and not committed(pin):
             return False
         _name(pin, folder, name)
-        if _identity(os.fstat(pin)) != moved and not committed(pin):
-            return False
+        return _identity(os.fstat(pin)) == moved or committed(pin)
     finally:
         os.close(pin)
-    os.unlink(backup, dir_fd=old_fd)
-    return True
 
 
 def _vacant(root_fd, path):
@@ -1157,9 +1234,11 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                     if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
                         raise
                     raise ApplyError("untracked", [path]) from None
-        for path in journal["make"]:
+        for index, path in enumerate(journal["make"]):
             with _parent(root_fd, path) as (above, name):
                 os.mkdir(name, dir_fd=above)
+                made_here = os.stat(name, dir_fd=above, follow_symlinks=False)
+                note(-1 - index, _identity(made_here))
         for number, op in ops:
             if not op["new"]:
                 continue
@@ -1219,8 +1298,9 @@ def apply(
         for found in (journal.read(), _read_journal(git_fd)):
             if found is not None and found["state"] != "committed":
                 raise ApplyError("interrupted")
+        # A finished apply's leftovers; only the host's record shows what they are.
+        _discard(git_fd, journal.read(), journal.made())
         journal.remove()
-        _discard(git_fd)
         _require_base(git_fd, base)
         if any(gitstate.exists(git_fd, name) for name in _OPERATIONS):
             raise ApplyError("operation")
@@ -1278,15 +1358,19 @@ def apply(
                 _write_journal(stage_fd, {**record, "state": "writing"})
             touching = True  # from here the checkout may differ
             _write(root_fd, git_fd, base, record, plan, kept, note, made, moved)
-            journal.write(committed)
-            with _open(_STAGE, git_fd) as stage_fd:
-                _write_journal(stage_fd, committed)
+            journal.write(committed)  # the apply is finished from here
         except BaseException as error:
             with _uninterrupted():
                 if not touching:
-                    _discard(git_fd)
+                    _discard(git_fd, record, made)
                     journal.remove()
                 else:  # from memory, whatever happened to the files on disk
+                    # A rollback cut short must not be taken for success, so
+                    # nothing is undone unless the record says it is unfinished.
+                    try:
+                        journal.write(record)
+                    except OSError:
+                        raise ApplyError("incomplete") from None
                     undone = _undo(root_fd, git_fd, record, made, moved)
                     journal.remove()
                     kept = undone.edited + [path for path, _ in undone.saved]
@@ -1297,8 +1381,15 @@ def apply(
             if isinstance(error, ApplyError) or not isinstance(error, Exception):
                 raise
             raise ApplyError("failed") from None
-        _discard(git_fd)
-        journal.remove()
+        # Finished: nothing from here on may undo it.
+        mirrored = False
+        with contextlib.suppress(OSError):
+            with _open(_STAGE, git_fd) as stage_fd:
+                _write_journal(stage_fd, committed)
+            mirrored = True
+        # Without either, the copy left behind would be taken for unfinished.
+        if _discard(git_fd, committed, made) or mirrored:
+            journal.remove()
     return {
         "state": "applied",
         "written": sorted(p for p, (_, mode, _) in entries.items() if mode),
@@ -1327,25 +1418,26 @@ def recover(project, *, journal=None, check_root=None):
                 return None
         head = record and record["head"]
         result = {"state": "clean", "head": head, "kept": [], "saved": []}
+        made = journal.made() if journal is not None else {}
+        gone = True
         if record is None or record["state"] == "committed":
             result["state"] = "clean" if record is None else "applied"
-            _discard(git_fd)
+            gone = _discard(git_fd, record, made)
         else:
             with _uninterrupted():
                 undone = _Undone([], [], [], [])
                 stage = _lstat(git_fd, _STAGE)
                 # Without it an older release recovered, or it was removed.
                 if stage is not None and stat.S_ISDIR(stage.st_mode):
-                    made = journal.made() if journal is not None else {}
                     undone = _undo(root_fd, git_fd, record, made, {})
                 kept = set(undone.replaced + undone.edited)
                 if journal is not None:
-                    if gone := [
+                    if missing := [
                         op["path"]
                         for op in record["ops"]
                         if op["old"] and _vacant(root_fd, op["path"])
                     ]:
-                        raise ApplyError("incomplete", gone)
+                        raise ApplyError("incomplete", missing)
                     kept.update(_differing(root_fd, record))
                     kept.difference_update(path for path, _ in undone.saved)
             result = {
@@ -1354,7 +1446,8 @@ def recover(project, *, journal=None, check_root=None):
                 "kept": sorted(kept),
                 "saved": undone.saved,
             }
-        if journal is not None:
+        # A finished apply's record stays while its leftovers do.
+        if journal is not None and (gone or record is None):
             journal.remove()
     return result
 
