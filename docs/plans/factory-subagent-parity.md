@@ -314,7 +314,7 @@ the block on unlisted servers, and none covers a commit after `a6d9acbe`.
 | 5 | Verification: the user's own required checks, a second reviewer model, opt-in saved run reports |
 | 6 | Steering: comments on plans and diffs, "ask me first" |
 | 7 | Terminal and desktop alerts; Factory in Studio over SSH |
-| 8 | UI checking: a headless browser and screenshot checks |
+| 8 | UI checking: a headless browser and screenshot checks (screenshot checks built; no browser tool for agents and no pictures in Studio) |
 | 9 | Staged tasks, a queue, schedules, more package managers, research reports, a study of older kernels without weakening the sandbox |
 | 10 | Stable release: documentation, security audit, virtual machine acceptance |
 

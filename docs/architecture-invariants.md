@@ -521,6 +521,26 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     before stopping an agent.
   - Server replies, exports, paths and command output are untrusted. OpenCode
     prompts are not a boundary.
+- **Factory screenshot checks (`factory_screenshot.py`,
+  `factory_engine_stages.py`, `factory_orch_stages.py`, `factory_cli.py`):** A
+  check whose program is `oc-box-screenshot` is an ordinary plan check, shown
+  whole wherever checks are approved. The engine runs the driver inside the
+  offline check sandbox, on this check's own loopback pages only.
+  - Chromium runs with `--no-sandbox`. Never weaken the agent sandbox to keep
+    Chromium's own: no user namespaces, writable `/proc` or Unix sockets for it.
+    Use it only for these offline checks; give no agent with network access a
+    way to browse with it through oc-box.
+  - The page, the server and the driver share one sandbox, so the whole report is
+    untrusted: a pass is evidence, never a security gate or a reason to skip a
+    review or an acknowledgement.
+  - Pictures leave only on the sandbox's standard output, never by path. Both the
+    engine and the host normalize them (`file_preview_png`), bounded per picture
+    and per run. They stay in memory, apart from a reviewer's own copy; never put
+    them in result bundles, state files, the journal or logs, and never print
+    image escape sequences. The host chooses file names and writes them private
+    without replacing, only on the user's command, with a warning that agent code
+    drew them. Nothing opens them on its own.
+
 - **Factory model relay and keys (`factory_relay.py`, `factory_engine.py`):**
   The relay holds the model key outside every sandbox; an agent holds only its
   own relay token. It forwards only allowlisted, re-serialized requests (no

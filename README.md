@@ -300,17 +300,18 @@ validation scopes. Older `1.x` releases do not necessarily include all of them.
 > Sharing, importing and attachments can disclose data to
 > model providers or history. [Compare the workflows and consent rules](docs/guides/host-files.md).
 
-**Factory orchestrator (development `2.1` pre-releases, from `2.1.338.dev0`; not
-in stable `2.0`):** state a goal, and a planner and several sandboxed agents
-build it in private copies of your committed files. Nothing touches your project
-until you apply the combined changes. If a check fails or a reviewer objects,
-you can start up to two fix rounds, and a result can be moved onto a newer
-commit or verified again, six such rounds per run at most. It needs a Git
-repository and Linux 6.12 or later on x86_64 or arm64 (before 7.1, agents and
-checks cannot listen or connect on Unix sockets), and it spends model usage on
-every agent and every round or retry you start. Its commands are under
-`oc-box factory`; [read the requirements and limits](docs/cli.md#factory) before
-the first run.
+**Factory orchestrator (development `2.1` pre-releases, from `2.1.338.dev0`;
+not in stable `2.0`):** state a goal, and a planner and several sandboxed
+agents build it in private copies of your committed files. Nothing touches your
+project until you apply the combined changes. With a Chromium installed in the
+workspace, a check can also take screenshots of a page your project serves. If
+a check fails or a reviewer objects, you can start up to two fix rounds, and a
+result can be moved onto a newer commit or verified again, six such rounds per
+run at most. It needs a Git repository and Linux 6.12 or later on x86_64 or
+arm64 (before 7.1, agents and checks cannot listen or connect on Unix sockets),
+and it spends model usage on every agent and every round or retry you start.
+Its commands are under `oc-box factory`; [read the requirements and
+limits](docs/cli.md#factory) before the first run.
 
 **What Factory agents can read and send:** your committed files with their
 history, your OpenCode instructions, skills and plugins, and, for builders, the
