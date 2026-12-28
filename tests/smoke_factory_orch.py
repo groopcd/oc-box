@@ -807,18 +807,22 @@ def until(condition, seconds=30):
     return condition()
 
 
-def agent_settings():
-    """``(formatter, lsp)`` of each builder's server that runs now."""
+def agent_settings(config):
+    """``(formatter, lsp)`` of each builder's server of this smoke that runs now;
+    others on the machine run their own Factory agents."""
     found = set()
+    own = str(Path(config["pid_file"]).parent).encode()
     for name in os.listdir("/proc"):
         if name.isdigit():
             with contextlib.suppress(OSError, ValueError):
                 entries = Path(f"/proc/{name}/environ").read_bytes().split(b"\0")
+                if not any(own in entry for entry in entries):
+                    continue
                 for entry in entries:
                     key, _, value = entry.partition(b"=")
                     if key == b"OPENCODE_CONFIG_CONTENT" and b"note.py" in value:
-                        config = json.loads(value)
-                        found.add((config.get("formatter"), config.get("lsp")))
+                        settings = json.loads(value)
+                        found.add((settings.get("formatter"), settings.get("lsp")))
     return found
 
 
@@ -940,7 +944,7 @@ def drive(box, config, project, reviewer):
             key = request["id"]
             if key in {a[0] for a in answered}:
                 continue
-            settings |= agent_settings()
+            settings |= agent_settings(config)
             if request["kind"] == "network":
                 status, _ = cli(box, "answer", run_id, key, "deny")
             elif request["resources"] == ["sleep 6"]:
@@ -1944,8 +1948,8 @@ def drive_stop(box, config, project):
     run = show(box, run_id)
     check(
         "agents that do not ask keep the workspace's formatter",
-        {formatter for formatter, _ in agent_settings()} == {True},
-        agent_settings(),
+        {formatter for formatter, _ in agent_settings(config)} == {True},
+        agent_settings(config),
     )
     check(
         "the run shows two working agents",
