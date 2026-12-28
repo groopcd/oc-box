@@ -461,6 +461,13 @@ builds), a focused diff review of code/workflows/permissions/secret hygiene,
 and artifact/content inspection. A failed, skipped, stale, or incomplete audit
 blocks publication.
 
+**A stale skill or stale documentation blocks every release.** At freeze, review
+everything since the last release against the `oc-box-guide` skill
+(`src/oc_box/agent_skill.md`, on branches that have it), the project skills, `docs/`, `README.md`, this file
+and the website's own pages, and commit the fixes. Then record the review with
+`python3 tools/check_release_review.py --record` and commit the record.
+Publishing fails if there is no record or if code or documents changed after it.
+
 Optional LinkedIn feature announcements are configured separately through
 [Buffer](docs/release-announcements.md). They are disabled by default and run
 only after successful package publication, never as publication approval or a

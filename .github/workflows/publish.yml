@@ -50,6 +50,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ github.sha }}
+      - name: Require a current skill and documentation review
+        if: github.event_name == 'release' || inputs.publish
+        run: python3 tools/check_release_review.py
       - id: resolve
         name: Pin the release or preflight candidate
         env:

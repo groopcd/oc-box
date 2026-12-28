@@ -60,6 +60,15 @@ Every agent working in this repository must always follow these rules:
   bundled files). A failed, skipped, stale, or incomplete audit blocks
   publication; explicit pre-authorization to publish never waives the security
   audit.
+- **A stale skill or stale documentation blocks every release:** no stable or
+  development release is published unless the `oc-box-guide` skill
+  (`src/oc_box/agent_skill.md`, on branches that have it), the project skills under `.opencode/skills/`,
+  `docs/`, the generated manuals and `README.md` describe the code being
+  released. A change to behaviour updates them in the same change. At freeze,
+  review everything since the last release against them, commit the fixes, then
+  run `python3 tools/check_release_review.py --record` and commit the record.
+  `publish.yml` refuses to publish when code or documents changed after it.
+  Never record without having done the review.
 - **Always ask before merging, publishing, or release actions (unless explicitly
   pre-authorized):** Never merge or fast-forward branches (`devel`, `master`, or
   feature branches), open or merge pull requests, tag releases, publish to
