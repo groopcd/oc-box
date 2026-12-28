@@ -1132,6 +1132,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   unrelated sessions keep writing: a targeted check confirms its rows and last-message
   sizes unchanged in a second, newer read transaction. Discovery is one snapshot and
   authorizes nothing; every action re-reviews its target.
+  Discovery looks messages up per session (`CROSS JOIN`); left to choose, SQLite
+  scans every message first and overruns the deadline on a large database.
   Failed helpers are explained only with fixed host text for closed categories or
   whitelisted bridge messages, never their output.
   Strictly after a workspace container is positively verified stopped (outside the

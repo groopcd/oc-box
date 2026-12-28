@@ -685,10 +685,12 @@ def _discovery_sql(capabilities):
         )
     else:
         job_predicate = ""
+    # CROSS JOIN fixes the join order. Left to choose, SQLite reads every message
+    # first, which overruns the deadline on a large database that is not cached.
     return f"""
 SELECT DISTINCT CASE WHEN length(s.id) = 30 THEN s.id END
 {_relation_sql(capabilities)}
-JOIN main.session_message AS m ON m.session_id = s.id AND m.seq = (
+CROSS JOIN main.session_message AS m ON m.session_id = s.id AND m.seq = (
   SELECT max(tail.seq) FROM main.session_message AS tail WHERE tail.session_id = s.id
 )
  WHERE s.directory = ? AND s.id != p.id AND (p.parent_id IS NULL OR g.id IS NOT NULL)
