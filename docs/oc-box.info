@@ -2939,7 +2939,8 @@ moves and verifications, discard and remove finished runs.  Its runs
 keep the workspace running until they end; one that waits for you or is
 paused does not end by itself, and ‘oc-box stop’ ends it.  It can also
 draw a look-alike over your terminal.  It cannot confirm an apply, or
-start a run with ‘--supervisor-installs’.
+start a run with ‘--supervisor-installs’; a round it starts on such a
+run keeps that option.
 
 To turn this off, save ‘oc-box preferences --factory off’ for the
 workspace, or start once with ‘--no-factory’; there is then no
@@ -8472,20 +8473,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options278349
-Node: Lifecycle and persistence382655
-Node: Distribution images386094
-Node: Sessions and recovery391753
-Node: Devices and host permissions398841
-Node: Resource reports401198
-Node: Configuration and environment403560
-Node: Files424751
-Node: Exit status435749
-Node: Examples437157
-Node: Troubleshooting439325
-Node: Installation and manuals452827
-Node: Authors and license463618
-Node: See also464225
+Node: Options278400
+Node: Lifecycle and persistence382706
+Node: Distribution images386145
+Node: Sessions and recovery391804
+Node: Devices and host permissions398892
+Node: Resource reports401249
+Node: Configuration and environment403611
+Node: Files424802
+Node: Exit status435800
+Node: Examples437208
+Node: Troubleshooting439376
+Node: Installation and manuals452878
+Node: Authors and license463669
+Node: See also464276
 
 End Tag Table
 

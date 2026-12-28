@@ -409,8 +409,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     `START_FIELDS`; the host sets `base` and `source`. Replies carry data or a
     fixed code, never error text.
   - `system_installs` is the host CLI's alone: the gateway refuses it, and so
-    does the coordinator for any other `source`. A new start field is refused
-    from the channel until it is added to `START_FIELDS` on purpose.
+    does the coordinator for any other `source`. A round keeps the run's option,
+    whoever starts it. A new start field is refused from the channel until it is
+    added to `START_FIELDS` on purpose.
   - The host listens on nothing and gives the relay no credential. A channel
     that cannot start never stops a launch.
   - Requests run in the opening window's context: `factory_menu_ready` reads

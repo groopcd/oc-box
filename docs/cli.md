@@ -2644,7 +2644,7 @@ Its runs keep the
 workspace running until they end; one that waits for you or is paused does not
 end by itself, and `oc-box stop` ends it. It can also draw a look-alike over your
 terminal. It cannot confirm an apply, or start a run with
-`--supervisor-installs`.
+`--supervisor-installs`; a round it starts on such a run keeps that option.
 
 To turn this off, save `oc-box preferences --factory off` for the workspace, or
 start once with `--no-factory`; there is then no `/factory`. To turn off only the

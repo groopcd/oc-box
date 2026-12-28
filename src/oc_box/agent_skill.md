@@ -107,6 +107,8 @@ references/commands/factory-mcp-servers-and-their-keys.md,
 references/commands/factory-package-and-service-requests.md,
 references/commands/factory-following-and-steering-a-run.md,
 references/commands/factory-checks-reviews-and-apply.md,
+references/commands/factory-fix-rounds.md,
+references/commands/factory-moving-and-verifying-again.md,
 references/commands/factory-closing-quitting-and-stopping.md,
 references/commands/factory-models-sign-ins-and-spending.md,
 references/commands/factory-sandbox-limits-and-what-is-not-protected.md and
