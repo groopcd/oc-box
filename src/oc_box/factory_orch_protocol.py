@@ -196,7 +196,7 @@ REASONS = (
 )
 STAGES = ("plan", "build", "combine", "verify", "apply")
 STAGE_STATES = ("waiting", "active", "done", "failed")
-WARNINGS = ("uncommitted", "prepare", "skipped", "tools")
+WARNINGS = ("uncommitted", "prepare", "skipped", "tools", "sockets")
 _RULES, _RULE_BYTES = 500, 1000
 # The codes of factory_sandbox.REASONS, which also holds their text.
 UNAVAILABLE = (
@@ -268,6 +268,8 @@ WARNING_TEXT = {
     "prepare": "Installing dependencies failed; packages may be missing.",
     "skipped": "A task was skipped because its agent was stopped.",
     "tools": "Agents lack some of your tools; their timelines say which.",
+    "sockets": "Linux here is older than 7.1: agents and checks cannot create Unix "
+    "sockets, so what needs one fails, even if the code is right.",
 }
 BLOCKER_TEXT = {
     "checks": "A check failed.",
@@ -1141,9 +1143,7 @@ def permission_rules(value):
             for word in (action, resource)
         ):
             return None
-        rules.append(
-            {"action": action, "resource": resource, "effect": item["effect"]}
-        )
+        rules.append({"action": action, "resource": resource, "effect": item["effect"]})
     return rules
 
 

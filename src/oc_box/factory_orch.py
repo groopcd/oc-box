@@ -219,7 +219,7 @@ If you find a bug in the existing code that your task does not ask you to fix, d
 
 Ask with the factory_request tool before you depend on any package the project did not already declare, also one you add to requirements.txt, pyproject.toml or package.json, and a test tool: the checks install only what was declared before your change, so without an approved request your new code and tests cannot run there, even when they work in your copy. Ask the same way for a system package or a local service. The answer arrives as a message.
 
-{network} A command you leave running in the background is stopped two minutes after you finish.
+{network}{limits} A command you leave running in the background is stopped two minutes after you finish.
 
 {budget}
 
@@ -433,6 +433,16 @@ def prepare_commands(files):
     if "package-lock.json" in files:
         commands.append(["npm", "ci", "--ignore-scripts"])
     return commands
+
+
+def _limits(run):
+    """What a run's agents are told where the kernel keeps them from something."""
+    return factory_orch_stages.SOCKETS_NOTE if "sockets" in run.warnings else ""
+
+
+def _planner_limits(run):
+    limits = _limits(run)
+    return limits + " Propose no check that needs one." if limits else ""
 
 
 def _copy_contents(files):
@@ -1329,6 +1339,8 @@ class Orchestrator:
                 raise _Cancelled
         if info.get("sandbox") is not None:
             raise _Fail("sandbox")
+        if info.get("unix_sockets") is False:  # before a plan is made or approved
+            self._warn(run, "sockets")
         link.call("resolve", {"models": sorted(set(run.models.values()))}, 120)
         reply = link.call("rules", {}, 150)
         general = protocol.permission_rules(reply.get("rules"))
@@ -1385,7 +1397,7 @@ class Orchestrator:
             _PLANNER.format(
                 goal=run.goal,
                 max_agents=run.max_agents,
-                copy=_copy_contents(files),
+                copy=_copy_contents(files) + _planner_limits(run),
             ),
         )
         plan = protocol.parse_plan(reply)
@@ -1612,6 +1624,7 @@ class Orchestrator:
         )
         return _BUILDER.format(
             network=_ASKED_NETWORK if self.ask_websites else _OPEN_NETWORK,
+            limits=_limits(run),
             goal=run.goal,
             id=task["id"],
             name=task["name"],
@@ -3338,6 +3351,11 @@ class _Stages:
     @prepare.setter
     def prepare(self, commands):
         self._prepare = commands
+
+    @property
+    def limits(self):
+        """What the resolver and reviewers are told the kernel keeps from them."""
+        return _limits(self._run)
 
     @property
     def added(self):

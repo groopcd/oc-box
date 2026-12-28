@@ -1016,15 +1016,15 @@ class Engine:
             # Keeps the folder while agents' own folders come and go.
             with open(os.path.join(self.run_dir, "run"), "a"):
                 pass
-        sandbox = None
+        sandbox, sockets = None, True
         try:
-            factory_sandbox.check_host()
+            sockets = factory_sandbox.unix_sockets(factory_sandbox.check_host())
             factory_sandbox.check_layout(
                 os.path.join(self.run_dir, "agent", "box"), self.project, self.home
             )
         except factory_sandbox.Refused as refused:
             sandbox = refused.code
-        return {"home": self.home, "sandbox": sandbox}
+        return {"home": self.home, "sandbox": sandbox, "unix_sockets": sockets}
 
     def _catalog(self, wanted=()):
         if self.workspace is None:

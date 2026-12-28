@@ -366,7 +366,9 @@ class OrchestratorCase(unittest.TestCase):
         self.addCleanup(shut_down)
 
     def call(self, action, **payload):
-        generation = self.orchestrator.generation if action in protocol.WRITE_ACTIONS else None
+        generation = (
+            self.orchestrator.generation if action in protocol.WRITE_ACTIONS else None
+        )
         return factory_client.orch(
             WORKSPACE,
             action,
@@ -404,7 +406,9 @@ class OrchestratorCase(unittest.TestCase):
 
     def start_arguments(self, **changes):
         payload = {
-            "request_key": factory_client.new_review_request_key(self.orchestrator.generation),
+            "request_key": factory_client.new_review_request_key(
+                self.orchestrator.generation
+            ),
             "base": "HEAD",
             "goal": "Add the thing.\nSECRET-GOAL-WORDS",
             "approval": "start",
@@ -1356,6 +1360,30 @@ class PlannedCheckTests(OrchestratorCase):
             (["README.md"], "no package is installed"),
         ):
             self.assertIn(expected, factory_orch._copy_contents(files))
+
+    def test_a_kernel_without_unix_sockets_is_told_before_the_plan_is_approved(self):
+        def older(link, args):
+            link.run = args["run_id"]
+            return {"home": "/home", "sandbox": None, "unix_sockets": False}
+
+        note = factory_orch.factory_orch_stages.SOCKETS_NOTE
+        for limited in (False, True):
+            with self.subTest(limited=limited):
+                if limited:
+                    self.engines.override["init"] = older
+                run_id, run = self.planned([])
+                self.assertEqual(run["warnings"], ["sockets"] if limited else [])
+                self.call("orch_approve", run_id=run_id, plan_revision=1)
+                self.in_state(run_id, "ready")
+                planner = self.engines.prompts[run_id, "planner"][0]
+                builder = self.engines.prompts[run_id, "t1"][0]
+                self.assertEqual(note in planner, limited)
+                self.assertEqual("needs one." in planner, limited)
+                between = note if limited else ""
+                self.assertIn(
+                    f"{factory_orch._OPEN_NETWORK}{between} A command you leave",
+                    builder,
+                )
 
     def test_the_planner_may_replace_failing_checks_once(self):
         pytest, nose = ("python", "-m", "pytest"), ("python", "-m", "nose")
@@ -2318,9 +2346,7 @@ class SafetyTests(OrchestratorCase):
         run_id = self.building()
 
         def timeline():
-            page = self.call(
-                "orch_transcript", run_id=run_id, agent_id="t1", offset=0
-            )
+            page = self.call("orch_transcript", run_id=run_id, agent_id="t1", offset=0)
             return [e["text"] for e in page["entries"] if "Asked:" in e["text"]]
 
         self.ask("per_1", ["cd build", "ls", "rm -rf ."])
@@ -3144,9 +3170,7 @@ class ReopenTests(StoredResultsCase):
         return output.getvalue()
 
     def test_only_listed_servers_give_agents_their_keys(self):
-        self.assertIn(
-            "no local MCP server", self.cli("tool-keys", allow=[], remove=[])
-        )
+        self.assertIn("no local MCP server", self.cli("tool-keys", allow=[], remove=[]))
         shown = self.cli("tool-keys", allow=["search", "files"], remove=[])
         self.assertIn("Agents get these local MCP servers: files, search", shown)
         self.assertIn("could send them", shown)
