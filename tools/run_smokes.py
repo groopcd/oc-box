@@ -23,6 +23,13 @@ import time
 _ENV_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _SAFE_FLAG_VALUE_FLAGS = frozenset({"--producer-close", "--hook-state", "--release"})
 _SAFE_BOOL_FLAGS = frozenset({"--foreground", "--inline", "--v2-only"})
+# npm answers like this while a release's packages are still being published, so
+# the same install usually succeeds a little later. No other failure is repeated.
+_NPM_NOT_PUBLISHED = re.compile(
+    r"npm (?:error|ERR!) (?:code ETARGET\b"
+    r"|404 Not Found - GET https://registry\.npmjs\.org/)"
+)
+_NPM_RETRY_DELAYS = (60, 120)
 
 
 def _parse_workers(spec):
@@ -145,10 +152,8 @@ def _cleanup_tempdir(path, *, attempts=6, base_delay=0.03):
     shutil.rmtree(path, ignore_errors=True)
 
 
-def run_command(index, argv, *, cwd, base_env):
+def _run_once(argv, *, cwd, base_env):
     """Run one smoke command in an isolated subprocess with its own short TMPDIR."""
-    label = label_for_command(argv)
-    started = time.monotonic()
     cmd_tmp = tempfile.mkdtemp(prefix="s", dir=_short_tmp_parent())
     try:
         env = dict(base_env)
@@ -173,6 +178,27 @@ def run_command(index, argv, *, cwd, base_env):
             output = f"Failed to execute {argv[0]!r}: {exc}\n"
     finally:
         _cleanup_tempdir(cmd_tmp)
+    return returncode, output
+
+
+def run_command(index, argv, *, cwd, base_env):
+    """Run one smoke command, again if npm did not have a version yet."""
+    label = label_for_command(argv)
+    started = time.monotonic()
+    notes = ""
+    attempts = len(_NPM_RETRY_DELAYS) + 1
+    for attempt, delay in enumerate((*_NPM_RETRY_DELAYS, None), start=1):
+        returncode, output = _run_once(argv, cwd=cwd, base_env=base_env)
+        if returncode == 0 or delay is None or not _NPM_NOT_PUBLISHED.search(output):
+            break
+        note = (
+            f"run_smokes: npm did not have a version yet; running {label} again "
+            f"in {delay}s (attempt {attempt + 1} of {attempts}).\n"
+        )
+        print(note, end="", flush=True)
+        notes += note
+        time.sleep(delay)
+    output = notes + output
     elapsed = time.monotonic() - started
     return {
         "index": index,

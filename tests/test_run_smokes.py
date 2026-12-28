@@ -4,6 +4,7 @@ import contextlib
 import errno
 import importlib.util
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -130,6 +131,41 @@ class ParallelSmokeRunnerTests(unittest.TestCase):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = run_smokes.main(["--file", str(empty_file)])
             self.assertEqual(rc, 1)
+
+    def test_only_a_command_that_met_an_unpublished_npm_version_runs_again(self):
+        script = (
+            "import pathlib, sys\n"
+            "count = pathlib.Path(sys.argv[1])\n"
+            "run = int(count.read_text()) + 1 if count.exists() else 1\n"
+            "count.write_text(str(run))\n"
+            "print(sys.argv[2])\n"
+            "sys.exit(0 if run > int(sys.argv[3]) else 1)\n"
+        )
+        lagging = "npm error code ETARGET"
+        missing = (
+            "npm error 404 Not Found - GET "
+            "https://registry.npmjs.org/@example/pkg/-/pkg-1.0.0.tgz"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            count = Path(directory) / "count"
+
+            def run(message, failures):
+                count.unlink(missing_ok=True)
+                argv = [sys.executable, "-c", script, str(count), message]
+                with patch.object(run_smokes, "_NPM_RETRY_DELAYS", (0, 0)):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        result = run_smokes.run_command(
+                            1,
+                            [*argv, str(failures)],
+                            cwd=REPO_ROOT,
+                            base_env=dict(os.environ),
+                        )
+                return result["ok"], int(count.read_text())
+
+            self.assertEqual(run(lagging, 1), (True, 2))
+            self.assertEqual(run(missing, 2), (True, 3))
+            self.assertEqual(run(lagging, 9), (False, 3))
+            self.assertEqual(run("AssertionError: history lost", 1), (False, 1))
 
     def test_cleanup_tempdir_retries_enotempty_and_cli_rejects_bad_workers(self):
         with tempfile.TemporaryDirectory(prefix="oc-box-smoke-cleanup-") as parent:

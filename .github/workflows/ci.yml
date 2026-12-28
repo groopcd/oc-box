@@ -286,7 +286,10 @@ jobs:
         with:
           python-version: '3.13'
       - name: Upgrade the native CLI and require a clean plugin SDK audit
-        run: python3 -B tests/smoke_runtime_upgrade_v2.py
+        run: |
+          python3 -B tools/run_smokes.py --workers 1 --github-annotations <<'EOF'
+          python3 -B tests/smoke_runtime_upgrade_v2.py
+          EOF
 
   studio-browser-e2e:
     runs-on: ubuntu-latest
