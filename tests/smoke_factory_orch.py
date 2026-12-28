@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """A whole orchestrator run from the CLI, with stock OpenCode and a fake model.
 
-python3 -B tests/smoke_factory_orch.py [--keep]
+python3 -B tests/smoke_factory_orch.py [--keep] [--internet] [--steer-only]
+
+``--internet`` also has both reviewers of the steering scenario call ``webfetch``
+on a public page, which only the second may get; ``--steer-only`` runs just that
+scenario.
 
 Runs where the agent sandbox works, normally inside a workspace container. Real:
 the ``factory`` CLI, the detached coordinator started by it, its socket, the
@@ -326,6 +330,7 @@ def _plan(prompt):
 class Model(BaseHTTPRequestHandler):
     seen = []
     unreadable = False  # whether SCENARIO-MOVE's reviewers can be read
+    internet = False  # whether SCENARIO-STEER's reviewers try a real page
 
     def log_message(self, *args):
         pass
@@ -383,6 +388,24 @@ class Model(BaseHTTPRequestHandler):
                 elif first_run and "could not be used" not in latest:
                     plan = {**plan, "title": "A title " * 12}
                 delta = {"content": f"```json\n{json.dumps(plan)}\n```"}
+            elif (
+                Model.internet
+                and "Review the combined changes" in prompt
+                and "SCENARIO-STEER" in prompt
+                and not any(m.get("role") == "tool" for m in messages[users[0] :])
+            ):
+                fetch = {"name": "webfetch", "arguments": json.dumps({"url": PAGE})}
+                delta = {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": f"call_{len(self.seen)}",
+                            "type": "function",
+                            "function": fetch,
+                        }
+                    ]
+                }
+                finish = "tool_calls"
             elif "Review the combined changes" in prompt:
                 review = {
                     "change_set": re.search(r"CS-[A-Z2-7]{8}", prompt)[0],
@@ -1467,6 +1490,7 @@ def drive_fix(box, project):
     git(project, "commit", "-qm", "no rules after the fix")
 
 
+PAGE, PAGE_WORDS = "https://example.com/", "documentation examples"
 STEER_QUESTION = "Which word should the note hold?"
 REQUIRED = ("python3", "-c", "print('required')")
 
@@ -1531,6 +1555,16 @@ def drive_steer(box, project, reviewer):
         and not any({"websearch", "shell", "bash"} & set(r["tools"]) for r in web),
         [r["tools"] for r in reviews],
     )
+    if Model.internet:
+        got = [any(PAGE_WORDS in text for text in r["results"]) for r in web]
+        refused = [text for r in plain for text in r["results"]]
+        check(
+            "reviewer 2 fetched a real page, and reviewer 1 was refused it",
+            any(got)
+            and refused
+            and not any(PAGE_WORDS in text for text in refused),
+            (got, refused[:1], [r["results"][:1] for r in web][-1:]),
+        )
     head = result["head"]
     status, output = cli(
         box, "fix", run_id, "--comments", "--head", head, "--confirm",
@@ -2119,7 +2153,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--serve", metavar="CONFIG", help=argparse.SUPPRESS)
     parser.add_argument("--keep", action="store_true", help="keep the work folder")
+    parser.add_argument(
+        "--internet", action="store_true", help="let reviewer 2 fetch a real page"
+    )
+    parser.add_argument(
+        "--steer-only", action="store_true", help="run only the steering scenario"
+    )
     args = parser.parse_args(argv)
+    Model.internet = args.internet
     if args.serve:
         config = json.loads(Path(args.serve).read_text())
         return serve(config)
@@ -2165,20 +2206,23 @@ def main(argv=None):
     factory_orch_host.WorkspaceHost = lambda box, path, data: Host(config)
     try:
         reviewer = connect_keys(config, project)
-        drive(box, config, project, reviewer)
-        drive_conflict(box, config, project, reviewer)
-        drive_planted(box, project)
-        drive_planted(box, project, retried=True)
-        drive_fix(box, project)
-        drive_move(box, project)
-        drive_steer(box, project, reviewer)
-        drive_subagent(box, config, project)
-        drive_package(box, config, project, open_network=False)
-        drive_stop(box, config, project)
-        drive_reopen(box, config, project)
-        drive_upgrade(box, config, project)
-        restart_coordinator(box, config, work, open_network=True)
-        drive_package(box, config, project, open_network=True)
+        if args.steer_only:
+            drive_steer(box, project, reviewer)
+        else:
+            drive(box, config, project, reviewer)
+            drive_conflict(box, config, project, reviewer)
+            drive_planted(box, project)
+            drive_planted(box, project, retried=True)
+            drive_fix(box, project)
+            drive_move(box, project)
+            drive_steer(box, project, reviewer)
+            drive_subagent(box, config, project)
+            drive_package(box, config, project, open_network=False)
+            drive_stop(box, config, project)
+            drive_reopen(box, config, project)
+            drive_upgrade(box, config, project)
+            restart_coordinator(box, config, work, open_network=True)
+            drive_package(box, config, project, open_network=True)
     finally:
         with contextlib.suppress(Exception):
             cli(box, "shutdown")
