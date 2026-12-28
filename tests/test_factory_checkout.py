@@ -1348,6 +1348,23 @@ class HostileWorkspaceTests(CheckoutFixture):
         self.assertEqual(reply["kept"], ["app.py", "keep.txt"])
         self.assertEqual(self.recover()["state"], "clean")
 
+    def test_another_applys_staging_folder_is_not_recovered_by_an_old_record(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        done = self.process(payload, "SIGKILL", 2)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        # As after a downgrade: that one was recovered, and another left behind.
+        stage = self.project / ".git/oc-box-apply"
+        record = json.loads((stage / "journal").read_text())
+        del record["id"]
+        (stage / "journal").write_text(json.dumps(record))
+        before = snapshot(self.project)
+        self.assertIsNone(self.recover())
+        self.assertEqual(snapshot(self.project), before)
+        self.assertTrue((self.host / "apply-journal.json").exists())
+        self.assertEqual(checkout.recover(str(self.project))["state"], "restored")
+        reply = self.recover()
+        self.assertEqual((reply["state"], reply["kept"]), ("restored", []))
+
     def test_endless_and_special_files_cannot_hold_the_host(self):
         payload = self.payload(("app.py", b"value = 2\n"))
         (self.project / "app.py").unlink()

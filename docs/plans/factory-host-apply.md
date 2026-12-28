@@ -175,6 +175,10 @@ says when the checkout did not hold it when it finished.
 - A journal with no host copy is from an older release (or planted): it is
   recovered **inside the container** by the engine, as before. The host never
   acts on instructions the container wrote.
+- Each record has a random ID, also in the copy. If the staging folder holds an
+  unfinished journal with another ID (an older release ran an apply after a
+  downgrade), the host's record must not be replayed on it: that one is
+  recovered first, in the container.
 - An interrupted apply keeps the run `uncertain`/blocked and offers recovery, as
   now. `close()` and SIGTERM wait for a running apply.
 

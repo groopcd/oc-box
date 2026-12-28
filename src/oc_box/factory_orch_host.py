@@ -428,7 +428,8 @@ class WorkspaceHost:
         where it cannot be vouched for. ``protect`` are the globs of the user's
         required checks, which the workspace is not asked about."""
         writeset, before = factory_writeset.read_export(export, base)
-        bare = factory_checkout.layouts(self.data["project"], writeset)
+        project = os.path.realpath(self.data["project"])
+        bare = factory_checkout.layouts(project, writeset)
         return writeset, factory_writeset.describe(
             writeset, before, reported=reported, bare=bare, protect=protect
         )
@@ -441,7 +442,7 @@ class WorkspaceHost:
         except FactoryError:  # nothing has been written
             raise factory_checkout.ApplyError("failed") from None
         factory_checkout.apply(
-            self.data["project"],
+            os.path.realpath(self.data["project"]),
             writeset,
             journal=factory_checkout.Journal(state),
             head=head,
@@ -453,7 +454,7 @@ class WorkspaceHost:
         """Recover from the host's journal; None where only one written in the
         workspace is there."""
         return factory_checkout.recover(
-            self.data["project"],
+            os.path.realpath(self.data["project"]),
             journal=factory_checkout.Journal(state),
             check_root=self._registered,
         )

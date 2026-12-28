@@ -1052,6 +1052,7 @@ def apply(project, writeset, *, journal, head=None, check_root=None, mounts=()):
         plan = _plan(root_fd, git_fd, forbidden, writeset, index, frozenset(mounts))
         record = {
             "state": "applying",
+            "id": secrets.token_hex(16),  # tells this staging folder from others
             "head": head,
             "filemode": writeset.filemode,
             "ops": [
@@ -1113,16 +1114,19 @@ def recover(project, *, journal=None, check_root=None):
 
     Only on explicit request, never as part of another call; calling again is
     safe. With ``journal``, the host's, only that record is followed, and None is
-    returned when there is none but the checkout holds one written in the
-    workspace, which only the workspace may act on. Without, the checkout's own
-    is followed: for the engine only. Raises ApplyError.
+    returned when the checkout holds a journal the workspace must act on first:
+    there is no record of the host's, or the staging folder is another apply's.
+    Without, the checkout's own is followed: for the engine only. Raises
+    ApplyError.
     """
     with _locked(project, check_root) as (root_fd, git_fd, _):
         if journal is None:
             record = _read_journal(git_fd)
         else:
             record = journal.read()
-            if record is None and _holds_journal(git_fd):
+            if _holds_journal(git_fd) and (
+                record is None or _another_apply(git_fd, record)
+            ):
                 return None
         head = record and record["head"]
         result = {"state": "clean", "head": head, "kept": [], "saved": []}
@@ -1149,6 +1153,20 @@ def recover(project, *, journal=None, check_root=None):
         if journal is not None:
             journal.remove()
     return result
+
+
+def _another_apply(git_fd, record):
+    """Whether the staging folder is that of another, unfinished apply, as after
+    an older release ran one: this record's numbers would name its files."""
+    try:
+        found = _read_journal(git_fd)
+    except (ApplyError, OSError):
+        return False  # damaged: the host's record stands
+    return (
+        found is not None
+        and found["state"] != "committed"
+        and found.get("id") != record.get("id")
+    )
 
 
 def _holds_journal(git_fd):
