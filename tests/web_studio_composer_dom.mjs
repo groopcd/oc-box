@@ -504,8 +504,6 @@ async function managerChat({ readOnly = false, sendOnly = false } = {}) {
   choice.dataset = { session: chatRoot };
   const chat = append(choice, "button", "studio-open-chat");
   const stock = append(choice, "button", "studio-open-stock");
-  const check = sendOnly ? append(choice, "button", "studio-check-turn") : null;
-  const originalStatus = sendOnly ? append(choice, "p", "studio-original-turn-status") : null;
   chat.focus = stock.focus = function () {
     if (!this.disabled) document.activeElement = this;
   };
@@ -578,7 +576,7 @@ async function managerChat({ readOnly = false, sendOnly = false } = {}) {
     return value => result.settle({ value, status: 200 });
   }
   const first = projection("verified before Send");
-  reply(sendOnly ? { ...first, turnStatus: "none" } : first);
+  reply(first);
   const offer = makeChat(document, window, { origin: managerOrigin }, crypto, { now: () => now },
     timer, id => timers.delete(id), fetch);
   const modules = [{ createStudioTranscriptView }];
@@ -591,7 +589,6 @@ async function managerChat({ readOnly = false, sendOnly = false } = {}) {
   const sendStatus = composer?.tree.find(node => node.attrs.get("role") === "status");
   return {
     advance, reply, hold, calls, document, host, chat, stock, refresh, transcript, notice, editor, send, sendStatus,
-    check, originalStatus,
     kinds: () => calls.map(({ kind }) => kind),
     loseDocument: () => { live = false; window.fire("popstate", true); },
     pagehide: () => window.fire("pagehide", true),
@@ -603,7 +600,6 @@ async function managerChat({ readOnly = false, sendOnly = false } = {}) {
 test("read-only Chat makes only signed reads and keeps two independent drafts", async () => {
   const f = await managerChat({ readOnly: true });
   assert.equal(f.send, undefined);
-  assert.equal(f.check, null);
   assert.equal(f.host.children.length, 0);
   f.type("unsent in Chat");
   f.editor.fire("keydown", true, { key: "Enter" });
@@ -630,101 +626,7 @@ test("read-only Chat makes only signed reads and keeps two independent drafts", 
   assert.equal(f.editor.value, "");
 });
 
-test("Original Check turn sends one signed read and displays status without touching either draft", async () => {
-  const f = await managerChat({ sendOnly: true });
-  assert(f.check.hidden && f.check.disabled);
-  await f.check.fire("click", true);
-  assert.deepEqual(f.kinds(), [1]);
-  f.type("unsent in Chat");
-  await f.openOriginal();
-  assert.deepEqual(f.kinds(), [1, 3]);
-  const frame = f.host.children[0];
-  const original = frame.contentWindow;
-  original.draft = "unsent in Original";
-  f.chat.focus = f.stock.focus = () => assert.fail("Check turn must not refocus");
-  await f.check.fire("click", false);
-  assert.deepEqual(f.kinds(), [1, 3]);
-
-  const late = f.hold();
-  const checking = f.check.fire("click", true);
-  await setImmediate();
-  assert(f.check.disabled);
-  await f.check.fire("click", true);
-  late({ ...projection("private transcript only", chatRoot), turnStatus: "verified" });
-  await checking;
-  f.advance(6500);
-
-  assert.deepEqual(f.kinds(), [1, 3, 1]);
-  assert(f.calls.every(({ text }) => text === ""));
-  assert(!f.host.hidden && !f.host.inert);
-  assert.equal(f.host.children[0], frame);
-  assert.equal(frame.contentWindow, original);
-  assert.equal(original.draft, "unsent in Original");
-  assert.equal(f.editor.value, "unsent in Chat");
-  assert.equal(f.originalStatus.textContent, "Native turn verified.");
-  assert(!f.originalStatus.hidden);
-  assert.match(f.transcript.textContent, /verified before Send/);
-  assert.doesNotMatch(f.document.body.textContent, /private transcript only/);
-});
-
-test("Original Check turn declines foreign or malformed status and discards late results", async () => {
-  for (const reason of [
-    "wrong root", "invalid status", "view switch", "visibility",
-    "frame load", "frame window changed", "root binding changed", "document loss",
-  ]) {
-    const f = await managerChat({ sendOnly: true });
-    await f.openOriginal();
-    const frame = f.host.children[0];
-    const late = f.hold();
-    const checking = f.check.fire("click", true);
-    await setImmediate();
-    if (reason === "view switch") await f.chat.fire("click", true);
-    if (reason === "visibility") {
-      f.document.hidden = true;
-      f.document.fire("visibilitychange", true);
-      f.document.hidden = false;
-      f.document.fire("visibilitychange", true);
-    }
-    if (reason === "frame load") frame.fire("load", true);
-    if (reason === "frame window changed") frame.contentWindow = {};
-    if (reason === "root binding changed") f.chat.parentNode.dataset.session = "ses_foreign";
-    if (reason === "document loss") f.loseDocument();
-    late({
-      ...projection("undisclosed transcript", reason === "wrong root" ? "ses_foreign" : chatRoot),
-      turnStatus: reason === "invalid status" ? "raw status" : "verified",
-    });
-    await checking;
-    if (reason === "wrong root" || reason === "invalid status") {
-      assert.equal(f.originalStatus.textContent, "The native turn could not be checked.", reason);
-    } else {
-      assert(f.calls.at(-1).signal.aborted, reason);
-      assert.equal(f.originalStatus.textContent, "", reason);
-    }
-    if (reason === "frame load") {
-      assert(f.check.hidden && f.check.disabled);
-      await f.check.fire("click", true);
-    }
-    assert.equal(f.host.children[0], frame, reason);
-    assert.deepEqual(f.kinds(), [1, 3, 1], reason);
-    assert.doesNotMatch(f.document.body.textContent, /undisclosed transcript|raw status|Native turn verified/, reason);
-  }
-});
-
-test("Original Check turn never dispatches when visibility is lost during signing", async () => {
-  const f = await managerChat({ sendOnly: true });
-  await f.openOriginal();
-  const checking = f.check.fire("click", true);
-  f.document.hidden = true;
-  f.document.fire("visibilitychange", true);
-  f.document.hidden = false;
-  f.document.fire("visibilitychange", true);
-  await checking;
-  assert.deepEqual(f.kinds(), [1, 3]);
-  assert.equal(f.originalStatus.textContent, "");
-  assert(!f.host.hidden);
-});
-
-test("Send-only Chat displays only fixed status on a checked same-root transcript read", async () => {
+test("Send-only Chat shows the transcript and reads it once after a Send", async () => {
   const f = await managerChat({ sendOnly: true });
   assert.equal(f.notice.textContent, "");
   f.type("unsent draft");
@@ -733,38 +635,28 @@ test("Send-only Chat displays only fixed status on a checked same-root transcrip
     await f.refresh.fire("click", true);
     await setImmediate();
   }
-  for (const [turnStatus, caption] of [
-    ["pending", "Native turn pending."],
-    ["unconfirmed", "Native turn outcome unconfirmed."],
-    ["verified", "Native turn verified."],
-  ]) {
-    await refresh({ ...projection("verified transcript"), turnStatus });
-    assert.equal(f.notice.textContent, caption);
-    assert.match(f.transcript.textContent, /verified transcript/);
-  }
-  for (const reply of [
-    projection("missing status must not render"),
-    { ...projection("untrusted text must not render"), turnStatus: "raw native data" },
-    { ...projection("wrong root must not render", "ses_foreign"), turnStatus: "verified" },
-  ]) {
-    await refresh(reply);
-    assert.match(f.notice.textContent, /could not be verified/);
-    assert.match(f.transcript.textContent, /verified transcript/);
-  }
-  f.advance(6000);
-  assert.deepEqual(f.kinds(), [1, 1, 1, 1, 1, 1, 1]);
-  assert.equal(f.editor.value, "unsent draft");
-  f.reply({ status: "queued", turnStatus: "verified" });
-  await f.send.fire("click", true);
-  f.advance(6000);
-  assert.deepEqual(f.kinds(), [1, 1, 1, 1, 1, 1, 1, 2]);
-  assert.match(f.sendStatus.textContent, /Send unconfirmed/);
+  await refresh(projection("refreshed transcript"));
+  assert.equal(f.notice.textContent, "");
+  assert.match(f.transcript.textContent, /refreshed transcript/);
+  await refresh(projection("wrong root must not render", "ses_foreign"));
   assert.match(f.notice.textContent, /could not be verified/);
+  assert.match(f.transcript.textContent, /refreshed transcript/);
+  f.reply({ status: "queued" });
+  await f.send.fire("click", true);
+  f.reply(projection("reply after Send"));
+  f.advance(750);
+  await setImmediate();
+  assert.match(f.transcript.textContent, /reply after Send/);
+  assert.match(f.notice.textContent, /Refresh transcript/);
+  assert.deepEqual(f.kinds(), [1, 1, 1, 2, 1]);
+  f.type("second message");
+  f.reply({ status: "queued", extra: true });
+  await f.send.fire("click", true);
+  assert.match(f.sendStatus.textContent, /Send unconfirmed/);
 });
 
 test("manager Chat takes one signed snapshot after queued, without attributing assistant text or changing a new draft", async () => {
   const f = await managerChat();
-  assert.equal(f.check, null);
   f.type("exactly one explicit Send");
   await f.send.fire("click", false);
   assert.deepEqual(f.kinds(), [1]);
