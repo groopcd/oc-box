@@ -999,6 +999,7 @@ class InterruptedRepairJobsHostTests(unittest.TestCase):
             self.assertIn(
                 "Orphaned background job rows in stopped workspace (3):", text
             )
+            self.assertIn("'no partial reply': the subagent finished", text)
             self.assertIn("Unknown action.", text)
             self.assertIn("Clear cancelled. No job rows were deleted.", text)
             self.assertIn("Cleared 2 orphaned job row(s).", text)
@@ -1490,10 +1491,23 @@ class ObserverOrphanJobCountTests(unittest.TestCase):
             try:
                 # 1 running shell + 1 settled subagent + 1 missing-child subagent = 3.
                 self.assertEqual(observer._orphan_job_count(db, caps), 3)
+                shells, children = observer._orphan_job_breakdown(db, caps)
+                self.assertEqual(
+                    (shells, sorted(children)), (1, ["ses_missing", "ses_settled"])
+                )
             finally:
                 db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
 
         # 3. repair._rows accepts optional orphan_job_count & orphan_shell_count and rejects invalid types.
+        counts = {"rows": [], "orphan_job_count": 3, "orphan_shell_count": 1}
+        self.assertEqual(
+            repair._rows({**counts, "orphan_children": ["ses_a", "ses_b"]}), {}
+        )
+        for children in (None, "ses_a", ["not a session"], ["ses_a"] * 3):
+            with self.subTest(children=children), self.assertRaises(repair.Unverified):
+                repair._rows({**counts, "orphan_children": children})
+        with self.assertRaises(repair.Unverified):
+            repair._rows({"rows": [], "orphan_job_count": 1, "orphan_children": []})
         self.assertEqual(repair._rows({"rows": [], "orphan_job_count": 3}), {})
         self.assertEqual(
             repair._rows({"rows": [], "orphan_job_count": 3, "orphan_shell_count": 1}),

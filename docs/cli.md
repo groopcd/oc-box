@@ -1144,9 +1144,9 @@ that owner to review interrupted subagent sessions:
   running are skipped, even when they are only waiting for a model reply. The
   guide lists their top-level conversations by ID and title; let them finish or
   interrupt them, then run the command again.
-* If the read-only snapshot also sees running `shell` or settled/missing-child
-  `subagent` job rows, the guide prints a note: quitting the workspace can clear
-  dead rows automatically; otherwise stop the workspace and run
+* If the read-only snapshot also sees running `shell` job rows, or `subagent`
+  job rows whose session is not running and has no half-written reply, the guide
+  prints a note. If they remain after you quit, stop the workspace and run
   `oc-box sync --repair-interrupted --workspace ID` to clear them safely.
 * All eligible candidates are listed in a numbered summary table showing the
   child session ID, immediate parent ID, agent name and age. From the
@@ -1188,7 +1188,9 @@ inside `podman unshare` for orphaned background `job` rows still marked
   database paths fail closed.
 * Eligible orphaned rows are running `shell` rows (no shell process can survive
   container stop) and running `subagent` rows whose child session is missing or
-  already settled (no unfinished assistant tail). Running `subagent` rows whose
+  has no half-written reply. The table shows the latter as `no partial reply`:
+  the subagent finished, or was cut off before or between replies. Clearing
+  removes only the job row, not the conversation. Running `subagent` rows whose
   child still has an unfinished assistant tail are counted separately and left
   for the live `guide`/`discard` review after starting the workspace.
 * Eligible rows are shown in a numbered table (`#`, `Kind`, `Job ID`,
@@ -5863,7 +5865,7 @@ existing workspaces with saved `--device` mappings or `--podman-arg` options),
 with browser-guided settling (`guide`) or explicitly confirmed native
 leaf-session deletion (`discard`), or—when the workspace container is
 positively verified stopped—inspect and explicitly `clear` orphaned running
-`shell` and settled/missing-child `subagent` rows from the workspace `job`
+`shell` rows and `subagent` rows with no half-written reply from the workspace `job`
 table without touching conversations. Requires an interactive host terminal.
 Only `--project PATH` or `--workspace ID` may accompany the option; it cannot
 be combined with `--persisted` or other sync options. See

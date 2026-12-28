@@ -1467,7 +1467,8 @@ def _format_age(created_at, *, now_ms=None):
 
 
 def _format_state(row):
-    state = row["state"]
+    # "settled" only means there is no half-written reply.
+    state = "no partial reply" if row["state"] == "settled" else row["state"]
     if row.get("other_worktree"):
         return f"{state} (other worktree)"
     return state
@@ -1502,6 +1503,11 @@ def _format_job_table(rows, *, now_ms=None):
         lines.append(
             f"  {number:>{num_w}}  {kind:<{kind_w}}  {job_id:<{job_w}}  "
             f"{session_id:<{sess_w}}  {state:<{state_w}}  {age}"
+        )
+    if any(row.get("state") == "settled" for row in rows):
+        lines.append(
+            "'no partial reply': the subagent finished, or was cut off before or between "
+            "replies. Clearing removes only its job row, not the conversation."
         )
     return "\n".join(lines)
 

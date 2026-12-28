@@ -1662,13 +1662,15 @@ class GuidedRepairTest(unittest.TestCase):
             "Found 1 running shell job row(s) (may be active in this workspace or stale from an earlier run)",
             text,
         )
-        self.assertNotIn("settled or missing-child subagent job row(s)", text)
+        self.assertNotIn("subagent job row(s)", text)
 
         # If 2 orphan rows exist (1 shell + 1 settled/missing subagent), report both categories clearly.
         class FakeOwnerMixed(FakeOwner):
             def observe(self):
-                self.orphan_job_count = 2
+                # One shell row, one idle child and one child that is still running.
+                self.orphan_job_count = 3
                 self.orphan_shell_count = 1
+                self.orphan_children = ["ses_idle", row["parent"]]
                 return {}
 
         out2 = StringIO()
@@ -1705,7 +1707,7 @@ class GuidedRepairTest(unittest.TestCase):
             rc2 = repair.guide(box, args)
         self.assertEqual(rc2, 0)
         text2 = out2.getvalue()
-        self.assertIn("Found 1 settled or missing-child subagent job row(s)", text2)
+        self.assertIn("Found 1 subagent job row(s) with no half-written reply", text2)
         self.assertIn("Found 1 running shell job row(s)", text2)
 
     def test_observer_rejects_recovery_only_job_reference_and_non_leaf_in_discovery(

@@ -1296,11 +1296,11 @@ attaches to that owner to review interrupted subagent sessions:
      when they are only waiting for a model reply.  The guide lists
      their top-level conversations by ID and title; let them finish or
      interrupt them, then run the command again.
-   • If the read-only snapshot also sees running ‘shell’ or
-     settled/missing-child ‘subagent’ job rows, the guide prints a note:
-     quitting the workspace can clear dead rows automatically; otherwise
-     stop the workspace and run ‘oc-box sync --repair-interrupted
-     --workspace ID’ to clear them safely.
+   • If the read-only snapshot also sees running ‘shell’ job rows, or
+     ‘subagent’ job rows whose session is not running and has no
+     half-written reply, the guide prints a note.  If they remain after
+     you quit, stop the workspace and run ‘oc-box sync
+     --repair-interrupted --workspace ID’ to clear them safely.
    • All eligible candidates are listed in a numbered summary table
      showing the child session ID, immediate parent ID, agent name and
      age.  From the interactive review prompt, choose how to handle
@@ -1344,10 +1344,12 @@ background ‘job’ rows still marked ‘running’:
      schemas or symlinked database paths fail closed.
    • Eligible orphaned rows are running ‘shell’ rows (no shell process
      can survive container stop) and running ‘subagent’ rows whose child
-     session is missing or already settled (no unfinished assistant
-     tail).  Running ‘subagent’ rows whose child still has an unfinished
-     assistant tail are counted separately and left for the live
-     ‘guide’/‘discard’ review after starting the workspace.
+     session is missing or has no half-written reply.  The table shows
+     the latter as ‘no partial reply’: the subagent finished, or was cut
+     off before or between replies.  Clearing removes only the job row,
+     not the conversation.  Running ‘subagent’ rows whose child still
+     has an unfinished assistant tail are counted separately and left
+     for the live ‘guide’/‘discard’ review after starting the workspace.
    • Eligible rows are shown in a numbered table (‘#’, ‘Kind’, ‘Job ID’,
      ‘Session’, ‘State’, ‘Age’).  Choose ‘clear <all|N|N,M,...>’ or
      ‘quit’ (or Enter).  Clearing requires a fresh typed confirmation
@@ -6479,12 +6481,13 @@ an already-running verified private OpenCode 2.x owner on local Podman
 ‘--podman-arg’ options), with browser-guided settling (‘guide’) or
 explicitly confirmed native leaf-session deletion (‘discard’), or—when
 the workspace container is positively verified stopped—inspect and
-explicitly ‘clear’ orphaned running ‘shell’ and settled/missing-child
-‘subagent’ rows from the workspace ‘job’ table without touching
-conversations.  Requires an interactive host terminal.  Only ‘--project
-PATH’ or ‘--workspace ID’ may accompany the option; it cannot be
-combined with ‘--persisted’ or other sync options.  See [Guided repair
-of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
+explicitly ‘clear’ orphaned running ‘shell’ rows and ‘subagent’ rows
+with no half-written reply from the workspace ‘job’ table without
+touching conversations.  Requires an interactive host terminal.  Only
+‘--project PATH’ or ‘--workspace ID’ may accompany the option; it cannot
+be combined with ‘--persisted’ or other sync options.  See [Guided
+repair of an interrupted
+subagent](#guided-repair-of-an-interrupted-subagent).
 
 5.106 -plan
 ===========
@@ -8247,20 +8250,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options266996
-Node: Lifecycle and persistence371292
-Node: Distribution images373946
-Node: Sessions and recovery379605
-Node: Devices and host permissions386575
-Node: Resource reports388932
-Node: Configuration and environment391294
-Node: Files412485
-Node: Exit status423483
-Node: Examples424891
-Node: Troubleshooting427059
-Node: Installation and manuals439814
-Node: Authors and license450605
-Node: See also451212
+Node: Options267174
+Node: Lifecycle and persistence371480
+Node: Distribution images374134
+Node: Sessions and recovery379793
+Node: Devices and host permissions386763
+Node: Resource reports389120
+Node: Configuration and environment391482
+Node: Files412673
+Node: Exit status423671
+Node: Examples425079
+Node: Troubleshooting427247
+Node: Installation and manuals440002
+Node: Authors and license450793
+Node: See also451400
 
 End Tag Table
 

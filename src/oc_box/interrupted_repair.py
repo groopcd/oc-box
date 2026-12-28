@@ -132,7 +132,13 @@ def _rows(reply):
     if type(reply) is not dict or not (
         {"rows"}
         <= set(reply)
-        <= {"rows", "orphan_job_count", "orphan_shell_count", "titles"}
+        <= {
+            "rows",
+            "orphan_job_count",
+            "orphan_shell_count",
+            "orphan_children",
+            "titles",
+        }
     ):
         raise Unverified("Invalid interrupted-session metadata.")
     if "titles" in reply:
@@ -157,6 +163,15 @@ def _rows(reply):
             or type(shells) is not int
             or not 0 <= shells <= 10000
             or shells > reply["orphan_job_count"]
+        ):
+            raise Unverified("Invalid interrupted-session metadata.")
+    if "orphan_children" in reply:
+        children = reply["orphan_children"]
+        if (
+            "orphan_shell_count" not in reply
+            or type(children) is not list
+            or len(children) > reply["orphan_job_count"] - reply["orphan_shell_count"]
+            or any(not _matches(SESSION, child) for child in children)
         ):
             raise Unverified("Invalid interrupted-session metadata.")
     rows = reply["rows"]
@@ -394,6 +409,7 @@ class Owner:
         self.control = None
         self.orphan_job_count = 0
         self.orphan_shell_count = None
+        self.orphan_children = []
         self.titles = {}
         try:
             self.stop_token, uncertain = workspace_control.disposal_observation(path)
@@ -558,6 +574,7 @@ class Owner:
         if target is None:
             self.orphan_job_count = _orphan_job_count(reply)
             self.orphan_shell_count = _orphan_shell_count(reply)
+            self.orphan_children = reply.get("orphan_children", [])
             self.titles = _titles(reply)
         return rows
 
@@ -952,9 +969,10 @@ def _print_orphan_hint(workspace_id, count, *, shell_count=None):
     dead_subagents = max(0, count - shell_count)
     if dead_subagents > 0:
         print(
-            f"Note: Found {dead_subagents} settled or missing-child subagent job row(s) "
-            "that can be cleared only while the workspace is stopped. "
-            f"Quitting the workspace clears dead job rows automatically, or stop the workspace and run:\n  {command}"
+            f"Note: Found {dead_subagents} subagent job row(s) with no half-written reply "
+            "(finished, missing, or cut off before or between replies). They can be cleared "
+            "only while the workspace is stopped. If they remain after you quit, stop the "
+            f"workspace and run:\n  {command}"
         )
     if shell_count > 0:
         print(
@@ -1061,6 +1079,11 @@ def guide(box, args):
             owner.recheck()
             orphan_count = getattr(owner, "orphan_job_count", 0)
             orphan_shells = getattr(owner, "orphan_shell_count", None)
+            # A running subagent between replies has a job row but is not orphaned.
+            orphan_count -= sum(
+                child in active | recent
+                for child in getattr(owner, "orphan_children", ())
+            )
             eligible_all = [row for row in rows.values() if _candidate(row)]
             candidates = [
                 row

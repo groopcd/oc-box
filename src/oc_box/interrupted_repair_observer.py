@@ -1095,9 +1095,9 @@ def _subagent_child_settled_or_missing(connection, child_id):
 
 
 def _orphan_job_breakdown(connection, capabilities=None):
-    """Return (running_shell_count, settled_or_missing_subagent_count) read-only."""
+    """Return the running shell count and the children of job rows without a partial reply."""
     if capabilities is not None and not capabilities.job_table:
-        return 0, 0
+        return 0, []
     shell_row = connection.execute(
         "SELECT count(*) FROM ("
         "  SELECT 1 FROM main.job WHERE status = 'running' AND kind = 'shell' LIMIT ?"
@@ -1105,7 +1105,7 @@ def _orphan_job_breakdown(connection, capabilities=None):
         (_MAX_COUNTS,),
     ).fetchone()
     shell_count = shell_row[0] if shell_row and type(shell_row[0]) is int else 0
-    subagent_count = 0
+    children = []
     subagents = connection.execute(
         "SELECT child_session_id, id, "
         "CASE WHEN typeof(recovery) = 'text' AND json_valid(recovery) "
@@ -1123,14 +1123,14 @@ def _orphan_job_breakdown(connection, capabilities=None):
         if mismatch:
             continue
         if _subagent_child_settled_or_missing(connection, child_id):
-            subagent_count += 1
-    return shell_count, subagent_count
+            children.append(child_id)
+    return shell_count, children
 
 
 def _orphan_job_count(connection, capabilities=None):
     """Count running shell and missing/settled-child subagent job rows read-only."""
-    shell_count, subagent_count = _orphan_job_breakdown(connection, capabilities)
-    return shell_count + subagent_count
+    shell_count, children = _orphan_job_breakdown(connection, capabilities)
+    return shell_count + len(children)
 
 
 def _titles(connection, rows, capabilities):
@@ -1196,12 +1196,12 @@ def _snapshot(sqlite, source, directory, targets, deadline):
             rows = _rows(connection, directory, targets, capabilities)
             titles = {}
             if targets is None:
-                orphan_shells, orphan_subagents = _orphan_job_breakdown(
+                orphan_shells, orphan_children = _orphan_job_breakdown(
                     connection, capabilities
                 )
                 titles = _titles(connection, rows, capabilities)
             else:
-                orphan_shells, orphan_subagents = 0, 0
+                orphan_shells, orphan_children = 0, []
                 sizes = _tail_sizes(connection, rows)
         finally:
             # Keep the query fence in place through retirement. Python 3.10
@@ -1222,7 +1222,8 @@ def _snapshot(sqlite, source, directory, targets, deadline):
         _require(source.sqlite_fds(source.files) == database_fds, "sqlite-descriptors")
     source.sqlite_fds(())
     source.recheck()
-    return rows, orphan_shells + orphan_subagents, orphan_shells, titles
+    orphans = (orphan_shells + len(orphan_children), orphan_shells, orphan_children)
+    return rows, orphans, titles
 
 
 def _read(sqlite, directory, db, pid, targets, deadline):
@@ -1275,14 +1276,15 @@ def _main():
         import sqlite3
 
         directory, db, pid, targets = _request()
-        rows, orphan_jobs, orphan_shells, titles = _read(
-            sqlite3, directory, db, pid, targets, deadline
-        )
+        rows, orphans, titles = _read(sqlite3, directory, db, pid, targets, deadline)
         _require(time.monotonic() < deadline, "deadline")
         reply = {"rows": rows}
         if targets is None:
-            reply["orphan_job_count"] = orphan_jobs
-            reply["orphan_shell_count"] = orphan_shells
+            reply["orphan_job_count"], reply["orphan_shell_count"], children = orphans
+            # The host knows which sessions are running; these let it leave them out.
+            reply["orphan_children"] = [
+                child for child in children if _id(_SESSION_ID_LOOSE, child)
+            ]
             reply["titles"] = titles
         print(json.dumps(reply, separators=(",", ":")), flush=True)
         return 0
