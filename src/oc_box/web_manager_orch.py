@@ -69,7 +69,7 @@ def _words(run):
         "move": protocol.MOVE_TEXT,
         "verify": protocol.VERIFY_TEXT,
         "not_tested": protocol.NOT_TESTED_TEXT,
-        "asked": protocol.ASKED_TEXT,
+        "asked_title": protocol.ASKED_TEXT,
         "unused": protocol.UNUSED_TEXT,
         "dropped": protocol.DROPPED_TEXT,
         "check_replaced": protocol.CHECK_REPLACED_TEXT,

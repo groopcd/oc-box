@@ -1121,7 +1121,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const changed = result.round_files ?? [];
     const asked = result.asked ?? [];
     ui["asked-box"].hidden = !asked.length;
-    setText(ui["asked-title"], view.words.asked);
+    setText(ui["asked-title"], view.words.asked_title);
     list(ui.asked, asked, message => element("li", message));
     ui["unused-box"].hidden = !result.unused_message;
     setText(ui["unused-title"], view.words.unused);

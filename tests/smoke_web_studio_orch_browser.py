@@ -1174,6 +1174,7 @@ class Flow:
         self.allow(yes)
         assert self.studio.last_call("orch_fix", before)["message"] == "Greet by name."
         self.studio("end_round")
+        self.text("[data-orch-asked-title]", protocol.ASKED_TEXT)
         self.text("[data-orch-asked]", "Greet by name.")
         self.checked.append("move_verify_and_message_confirmed")
 

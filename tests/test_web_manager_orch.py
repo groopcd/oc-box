@@ -1,5 +1,6 @@
 import json
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -193,6 +194,35 @@ class StudioOrchestratorTests(unittest.TestCase):
             view = self.read(self.text("view", {"run_id": row["id"], "revision": -1}))
             self.assertEqual(view["words"]["answers"][permission["id"]], answers)
             self.assertEqual(view["words"]["answers"][network["id"]], protocol.ANSWERS)
+
+    def test_every_heading_the_panels_set_from_the_words_is_text(self):
+        # A key given twice keeps its last value, which left a heading an object.
+        module = Path(web_manager_orch.__file__).with_name(
+            "web_manager_orch_panels.mjs"
+        )
+        shown = re.findall(
+            r"setText\([^,]+, view\.words\.(\w+)\)", module.read_text("utf-8")
+        )
+        self.assertIn("unused", shown)
+        run = {
+            "reason": None,
+            "result": None,
+            "warnings": [],
+            "requests": [
+                {
+                    "id": "q1",
+                    "kind": "package",
+                    "action": "system",
+                    "resources": ["tree"],
+                    "message": "To list files",
+                }
+            ],
+        }
+        words = web_manager_orch._words(run)
+        self.assertEqual(
+            [key for key in shown if not isinstance(words.get(key), str)], []
+        )
+        self.assertIn(protocol.ASKED_TEXT, [words[key] for key in shown])
 
     def test_a_request_for_a_package_or_service_is_worded_and_not_for_a_run(self):
         run = {
@@ -388,9 +418,7 @@ class StudioOrchestratorTests(unittest.TestCase):
         sent = {"run_id": row["id"], "head": view["run"]["result"]["head"]}
         sent |= {"round": 1, "message": "Keep it small."}
         with patch.object(factory_orch_daemon, "ensure", Mock()):
-            reply = self.write(
-                self.text("orch_fix", sent, generation=fake.generation)
-            )
+            reply = self.write(self.text("orch_fix", sent, generation=fake.generation))
         self.assertEqual(reply["status"], "ok")
         self.assertEqual(fake.calls, [("orch_fix", sent)])
         view = self.read(self.text("view", payload, generation=fake.generation))
