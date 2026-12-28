@@ -2632,7 +2632,7 @@ already described, the run keeps them to be verified again (see
 `factory — moving and verifying again`).
 
 `delete-run RUN_ID --confirm` removes an applied, discarded, failed or stopped run
-from the list, and `clear-finished --confirm` removes all of those at once. A run
+from the list (a saved run report stays), and `clear-finished --confirm` removes all of those at once. A run
 whose checks failed or whose verification did not finish loses the work it keeps.
 Without `--confirm` they only say
 what would go. A run that is unfinished, waits
@@ -2969,6 +2969,34 @@ enforce it; run `oc-box factory shutdown` or `oc-box stop` first. An earlier
 oc-box release ignores the required checks, so they do not protect a workspace
 after a downgrade. A restored workspace keeps them.
 
+### factory — saved run reports
+
+Off by default. Only this host command turns reports on, reads and removes them:
+
+```sh
+oc-box factory reports                  # the setting and the saved reports
+oc-box factory reports --on             # or --off
+oc-box factory reports --show RUN_ID
+oc-box factory reports --remove RUN_ID  # or --clear
+```
+
+While they are on for a workspace, the coordinator writes one report per run in
+the private `factory/reports/` folder of the workspace's state, when a plan is
+offered, when a run becomes ready, failed or stopped, and on apply and discard.
+A report holds the run's ID, times, base and head, models and options, goal,
+plan, check results with the last 16 KiB of each output, reviews, changed and
+flagged paths, conflicts, outcome, the confirmations given at apply and your plan
+and fix comments. It never holds the diff, transcripts, final replies, agent
+notes, permission questions or commands, package or service requests, grants or
+keys. Goals and check output can contain secrets committed to the project.
+
+Turning reports off keeps what exists. The newest 50 are kept. `delete-run`,
+`clear-finished` and making room for new runs keep them; `purge` and uninstall
+remove them. Full backups include them, encrypted, and a restore does not bring
+them back. A report is never read back into a run or a decision, and nothing
+inside the workspace can turn reports on, read or remove them. A report that
+cannot be written adds a line to the run's notes and stops nothing.
+
 ### factory — fix rounds
 
 For any result not yet applied, you can have Factory try to fix it: `f` in the
@@ -3085,12 +3113,14 @@ Logging out of the host may end the coordinator or the container; this depends o
 the system and has not been tested.
 
 The coordinator saves only run facts, such as state, models, commits and check
-and review verdicts, in `orch-v1.json`, and which runs had a check replaced, in
-`replaced-v1.json`. An earlier release reads such a run as one whose checks
-failed, so it cannot apply it. Goals, titles, plans, notes, questions,
-transcripts, check output and review findings are held in memory only. Changes
-waiting to be applied, and those of runs whose checks failed, are kept in the
-workspace's private home.
+and review verdicts, in `orch-v1.json`, which runs had a check replaced, in
+`replaced-v1.json`, and which required checks each result passed, in
+`required-verified.json`. An earlier release reads a run with a replaced check as
+one whose checks failed, so it cannot apply it. Goals, titles, plans, notes,
+questions, transcripts, check output and review findings are held in memory only,
+except in a saved run report that you turned on (see
+`factory — saved run reports`). Changes waiting to be applied, and those of runs
+whose checks failed, are kept in the workspace's private home.
 
 While the container keeps running, the coordinator stays as long as a run is
 unfinished or keeps work after failed checks, including one whose changes wait

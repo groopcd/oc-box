@@ -7,7 +7,8 @@ untrusted. Every decision is made here.
 Goals, titles, plans, notes, commands, grants, output and keys stay in memory
 (model keys never leave the engine). Only the run facts in ``_SAVED`` are
 written to ``factory/orch-v1.json``, and which of the runs had a check replaced
-to ``factory/replaced-v1.json``.
+to ``factory/replaced-v1.json``. A saved run report (``factory_reports``), only
+where the host user turned them on, is the one exception.
 """
 
 import collections
@@ -27,7 +28,7 @@ import uuid
 if __package__:
     from . import activity_log, factory_alerts, factory_needs, factory_orch_host
     from . import factory_orch_stages
-    from . import factory_relay, factory_sandbox
+    from . import factory_relay, factory_reports, factory_sandbox
     from . import factory_orch_protocol as protocol
     from .factory_client import FactoryError
 else:
@@ -38,6 +39,7 @@ else:
     import factory_orch_protocol as protocol
     import factory_orch_stages
     import factory_relay
+    import factory_reports
     import factory_sandbox
     from factory_client import FactoryError
 
@@ -864,6 +866,10 @@ class Run:
         self.round_files, self.round_files_total = [], 0  # the last adopted one's
         # (agent ID, name, final answer) of those that wrote the changes, never saved
         self.replies = []
+        # For saved reports: what the user wrote, the rounds and what apply took.
+        self.plan_comments, self.fix_requests, self.round_log = [], [], []
+        self.acknowledged = None
+        self.reported = None  # the point the last report was written at
         self.link = None
         self.identity = self.stop_baseline = None
         self.verify = False  # stored results to check again after a restart
@@ -1085,11 +1091,14 @@ class Orchestrator:
             run = _restored(facts, self._order, replaced)
             run.verified = self._saved_verified.get(run.id)
             self.runs[run.id] = run
+            if run.state != facts["state"] and not run.keeps_work:
+                self._report(run)  # interrupted by the restart
         self._save()
 
     # ---- bookkeeping -------------------------------------------------------------
     def _touch(self, run=None):
         if run is not None:
+            self._report(run)
             run.revision += 1
         self.revision += 1
         self._save()
@@ -1111,6 +1120,32 @@ class Orchestrator:
             # the user's own act; an unfinished apply is neither.
             kinds = [kind for kind in kinds if kind == factory_alerts.UNCERTAIN]
         self._alerts.note(kinds)
+
+    def _report(self, run):
+        """Write the run's saved report once it reaches a point of one: a new
+        plan, a result, an end. Called with the lock held."""
+        if run.stash is not None:
+            return  # a round: its previous result stays reported until it ends
+        revision = run.plan["revision"] if run.plan else 0
+        mark = (run.state, revision, run.head, run.rounds, run.outcome)
+        last = run.reported
+        if mark == last:
+            return
+        planned = revision != (last[1] if last else 0)
+        if not (planned or run.state in factory_reports.STATES):
+            return
+        run.reported = mark
+        if not factory_reports.enabled(self._directory):
+            return
+        try:
+            previous = factory_reports.read(self._directory, run.id)
+            report = factory_reports.content(run, previous)
+            if report is not None:
+                factory_reports.write(self._directory, report)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            # Never a reason to stop keeping runs, so storage is not broken.
+            text = "The run report could not be saved."
+            self._new_note(run, "coordinator", "you", "finding", text)
 
     def _find(self, run_id):
         run = self.runs.get(run_id)
@@ -1938,6 +1973,7 @@ class Orchestrator:
         run.stash = {name: getattr(run, name) for name in _STASHED}
         run.epoch += 1
         run.rounds += 1
+        run.round_log.append({"number": run.rounds, "kind": kind, "outcome": None})
         run.fixes += kind == "fix"
         run.kind = kind
         run.driving = True
@@ -1953,6 +1989,7 @@ class Orchestrator:
         self.lost = False
         self._touch(run)
         if self.broken:  # the previous result must be what is saved
+            run.round_log.pop()
             vars(run).update(run.stash)
             run.stash, run.driving = None, False
             run.rounds -= 1
@@ -2054,6 +2091,7 @@ class Orchestrator:
                 run.earlier, run.result_round, before, run.result
             )
             run.result_round, run.outcome = run.rounds, "adopted"
+            run.round_log[-1]["outcome"] = "adopted"
             if run.kind == "fix":
                 run.unused_message = ""
                 run.fix_messages = ctx.fix_messages
@@ -2081,7 +2119,7 @@ class Orchestrator:
         self._close_link(run, keep=True)
         vars(run).update(run.stash)
         run.stash = None
-        run.outcome = outcome
+        run.outcome = run.round_log[-1]["outcome"] = outcome
         run.why = protocol.clip(why, protocol.FAILURE_BYTES, prose=True, shown=True)
         if run.kind == "fix" and run.round_message:
             run.unused_message = run.round_message
@@ -3636,6 +3674,8 @@ class Orchestrator:
                 "requested_changes": previous["requested_changes"],
             }
             run.round_message = message if message.strip() else ""
+            if run.round_message:
+                run.fix_requests.append(message)
             told = list(run.fix_messages)
             told += [message] if message.strip() else []
 
@@ -3867,6 +3907,7 @@ class Orchestrator:
             self._appliable(run, *confirmed)
             self._required_still_passed(run)
             run.state, run.checkout_blocked = "applying", False
+            run.acknowledged = [need for need, given in acknowledged.items() if given]
             run.details.pop("apply", None)
             self._touch(run)
             if self.broken:  # "applying" must be on disk before anything is written

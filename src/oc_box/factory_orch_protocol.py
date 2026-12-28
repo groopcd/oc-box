@@ -25,7 +25,7 @@ else:
 CAPABILITY = "orchestrate"  # in the snapshot's capabilities
 # What else the snapshot's capabilities name, for options an older coordinator
 # would ignore rather than refuse.
-FEATURES = ("required-checks", "reviewer2", "reviewer-web")
+FEATURES = ("required-checks", "reviewer2", "reviewer-web", "reports")
 REQUEST_LIMIT = 16384
 REPLY_LIMIT = 64 * 1024
 LARGE_REPLY_LIMIT = 256 * 1024
@@ -331,6 +331,8 @@ REVIEWER_WEB_TEXT = (
     "Reviewer 2 can fetch web pages. A page can mislead it, and it can send out "
     "what it reads."
 )
+# Said where runs are removed from the list.
+REPORTS_KEPT_TEXT = "Saved run reports are kept."
 # How the notes of a review that had it start.
 HAD_WEB_TEXT = "Had web access."
 # Shown where the run was started with it.

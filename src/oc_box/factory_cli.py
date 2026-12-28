@@ -38,6 +38,7 @@ _ORCH_ACTIONS = {
     "tool-keys",
     "services",
     "checks",
+    "reports",
 }
 _APPLY_WAIT = 600
 _LOAD_WAIT = 60  # for saved results after the coordinator starts
@@ -199,6 +200,21 @@ def _orchestrator_commands(command, run_command):
     checks.add_argument(
         "argv", nargs="*", metavar="CMD", help="with --add, after --: the command"
     )
+    reports = command(
+        "reports",
+        "Turn saved run reports of this workspace on or off, or list, show or "
+        "remove them. Off by default. A report keeps a run's goal, plan, your "
+        "comments, check output and review results on this computer; goals and "
+        "check output can hold secrets committed to the project.",
+    )
+    which = reports.add_mutually_exclusive_group()
+    which.add_argument("--on", action="store_true", help="save reports from now on")
+    which.add_argument(
+        "--off", action="store_true", help="save no more; keep what is there"
+    )
+    which.add_argument("--show", metavar="RUN_ID", help="print one report")
+    which.add_argument("--remove", metavar="RUN_ID", help="remove one report")
+    which.add_argument("--clear", action="store_true", help="remove every report")
     models = command("agent-models", "List the models Factory agents can use.")
     models.add_argument("--json", action="store_true", help="emit the model list")
     runs = command("runs", "List the orchestrator runs.")
@@ -622,6 +638,154 @@ def _checks(box, protocol, daemon, client, path, data, args):
         print("cannot be applied.")
 
 
+def _quoted(text):
+    """Saved text, escaped again, so that none of it can pose as a line."""
+    if __package__:
+        from .factory_text import visible
+    else:
+        from factory_text import visible
+    lines = visible(str(text), prose=True).split("\n")
+    return "\n".join(f"  | {line}" for line in lines)
+
+
+def _print_report(protocol, report):
+    if __package__:
+        from .factory_terminal_orch import command_text, replaced_lines
+        from .factory_text import visible
+    else:
+        from factory_terminal_orch import command_text, replaced_lines
+        from factory_text import visible
+
+    def word(value):
+        return visible(str(value), prose=True).replace("\n", " ")
+
+    def when(seconds):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+
+    reason = f" ({word(report['reason'])})" if report.get("reason") else ""
+    print(f"Report of {word(report['run_id'])}, saved {when(report['updated_at'])}")
+    print(f"Started {when(report['created_at'])}. State: {word(report['state'])}{reason}")
+    print(f"Base: {word(report['base'])}  Head: {word(report.get('head') or '-')}")
+    models = ", ".join(f"{word(k)} {word(v)}" for k, v in report["models"].items())
+    print(f"Models: {models}")
+    options = ", ".join(
+        f"{word(k)} {word(v)}" for k, v in report["options"].items() if v is not False
+    )
+    print(f"Options: {options}")
+    print("Goal:")
+    print(_quoted(report.get("goal", "")))
+    if plan := report.get("plan"):
+        print(f"Plan (revision {plan['revision']}):")
+        print(_quoted(plan["summary"]))
+        for task in plan["tasks"]:
+            print(f"  {word(task['id'])} {word(task['name'])}")
+            print(_quoted(task["goal"]))
+        for check in plan["checks"]:
+            tried = protocol.BASELINE_TEXT.get(check.get("baseline"))
+            name = word(protocol.check_name(check)) + (f" ({tried})" if tried else "")
+            print(f"  Check {name}: {word(command_text(check['argv']))}")
+            for line in replaced_lines(check):
+                print(word(line))
+        for check in plan.get("dropped", ()):
+            print(f"  Dropped check {word(check['name'])}: {word(command_text(check['argv']))}")
+    for title, comments in (
+        ("Your comments on the plan:", report["comments"]["plan"]),
+        ("Asked of fix rounds:", report["comments"]["fix"]),
+    ):
+        if comments:
+            print(title)
+            for comment in comments:
+                print(_quoted(comment))
+    for entry in report.get("rounds", ()):
+        outcome = word(entry["outcome"] or "not finished")
+        print(f"Round {entry['number']} ({word(entry['kind'])}): {outcome}")
+    if result := report.get("result"):
+        files = result["files_total"]
+        print(f"Changes: {files} file{'s' * (files != 1)}")
+        for item in result["files"]:
+            print(f"  {word(item['status'])} {word(item['path'])}")
+        for flag in result["flags"]:
+            print(f"  Flagged: {word(flag['path'])} ({word(flag['category'])})")
+        for conflict in result["conflicts"]:
+            print(f"  Conflict: {word(conflict)}")
+        print("Checks:")
+        for check in result["checks"]:
+            print(f"  {word(protocol.check_name(check))}: {word(check['state'])}")
+            if check["output"]:
+                print(_quoted(check["output"].removesuffix("\n")))
+        if not result["checks"]:
+            print(f"  {protocol.NOT_TESTED_TEXT}")
+        reviews = [("", r) for r in result["reviews"]]
+        reviews += [
+            (" (earlier result)", r)
+            for entry in result["earlier"]
+            for r in entry["reviews"]
+        ]
+        for note, review in reviews:
+            print(f"Review {word(review['agent_id'])}{note}: {word(review['decision'])}")
+            if review["notes"]:
+                print(_quoted(review["notes"]))
+            for finding in review["findings"]:
+                print(f"  {word(finding['path'])}:{word(finding['line'] or '')}")
+                print(_quoted(finding["text"]))
+    if given := report.get("acknowledged"):
+        print(f"Confirmed at apply: {', '.join(map(word, given))}")
+
+
+def _reports(box, protocol, daemon, path, data, args):
+    """The saved run reports. Only private host files are read and changed."""
+    if __package__:
+        from . import factory_reports
+    else:
+        import factory_reports
+
+    run_id = args.show or args.remove
+    if run_id and not protocol.RUN_ID.fullmatch(run_id):
+        raise box.BoxError("Invalid Factory run ID.")
+    with daemon.state_folder(path, create=args.on or args.off) as folder:
+        if args.on or args.off:
+            factory_reports.set_enabled(folder, args.on)
+        on = folder is not None and factory_reports.enabled(folder)
+        if args.show:
+            report = None if folder is None else factory_reports.read(folder, run_id)
+            if report is None:
+                raise box.BoxError("No report of that run is saved.")
+            try:
+                _print_report(protocol, report)
+            except (KeyError, TypeError, ValueError):
+                raise box.BoxError("That report is damaged.") from None
+            return
+        if args.remove:
+            if folder is None or not factory_reports.remove(folder, run_id):
+                raise box.BoxError("No report of that run is saved.")
+            print("Report removed.")
+            return
+        if args.clear:
+            count = 0 if folder is None else factory_reports.clear(folder)
+            print(f"Removed {count} report{'' if count == 1 else 's'}.")
+            return
+        listed = [] if folder is None else factory_reports.listing(folder)
+    print(f"Saved run reports are {'on' if on else 'off'}.")
+    if args.on:
+        print(
+            "Each run's goal, plan, your comments, check output and review results "
+            "are then kept on this computer. Goals and output can hold secrets "
+            "committed to the project."
+        )
+        if daemon.lacks(data["id"], "reports", state_root=box.state_root()):
+            print(
+                "The running Factory coordinator may save none until it is replaced "
+                "('oc-box factory shutdown', or 'oc-box stop')."
+            )
+    for run_id, report in listed:
+        if report is None:
+            print(f"{run_id}  (damaged)")
+            continue
+        state = str(report.get("state", ""))[:20]
+        goal = str(report.get("goal", "")).strip().split("\n")[0][:60]
+        print(_quoted(f"{run_id}  {state}  {goal}").removeprefix("  | "))
+
+
 def _orchestrate(box, client, path, data, args):
     """The orchestrator's host commands."""
     if __package__:
@@ -636,6 +800,9 @@ def _orchestrate(box, client, path, data, args):
 
     if action == "checks":
         _checks(box, protocol, factory_orch_daemon, client, path, data, args)
+        return
+    if action == "reports":
+        _reports(box, protocol, factory_orch_daemon, path, data, args)
         return
 
     def ask(name, payload=None, generation=None):
@@ -922,7 +1089,8 @@ def _orchestrate(box, client, path, data, args):
             kept = " and the changes it keeps" * protocol.keeps_work(row)
             raise box.BoxError(
                 f"{row['id']} ({row['state']}) would be removed from the run list"
-                f"{kept}; your checkout is not changed. Add --confirm to remove it."
+                f"{kept}; your checkout is not changed. "
+                f"{protocol.REPORTS_KEPT_TEXT} Add --confirm to remove it."
             )
         write("orch_delete", run, view)
         print("Run removed from the list.")
@@ -937,7 +1105,8 @@ def _orchestrate(box, client, path, data, args):
         if not args.confirm:
             raise box.BoxError(
                 "Add --confirm to remove these runs from the list, and old Factory "
-                "program folders nothing uses. Your checkout is not changed."
+                "program folders nothing uses. Your checkout is not changed. "
+                + protocol.REPORTS_KEPT_TEXT
             )
         run_ids = [row["id"] for row in rows]
         removed = write("orch_clear", {"run_ids": run_ids}, view)["removed"]

@@ -1252,6 +1252,10 @@ class WorkspaceBackupTests(unittest.TestCase):
         required.parent.mkdir(mode=0o700, exist_ok=True)
         required.write_bytes(b'{"version":1,"checks":[]}')
         required.chmod(0o600)
+        report = required.parent / "reports" / f"F-{'0' * 16}.json"
+        report.parent.mkdir(mode=0o700, exist_ok=True)
+        report.write_bytes(b"{}")
+        report.chmod(0o600)
         self.running = True
         self.backup()
         self.assertFalse(self.running)
@@ -1291,6 +1295,10 @@ class WorkspaceBackupTests(unittest.TestCase):
         carried = path.parent / "factory" / "required-checks.json"
         self.assertEqual(carried.read_bytes(), required.read_bytes())
         self.assertEqual(carried.stat().st_mode & 0o777, 0o600)
+        # Reports are in the archive, and are not brought back.
+        archived = path.parent / "recovered-registry" / "factory"
+        self.assertTrue((archived / "reports" / report.name).exists())
+        self.assertFalse((path.parent / "factory" / "reports").exists())
         recovered_policy = path.parent / "recovered-registry" / preferences.FILE_NAME
         self.assertTrue(json.loads(recovered_policy.read_bytes())["host_clipboard"])
         self.assertFalse((path.parent / preferences.FILE_NAME).exists())

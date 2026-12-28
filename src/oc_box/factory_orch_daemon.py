@@ -138,6 +138,27 @@ def required_checks(path, *, add=None, remove=None):
         raise FactoryError("orch-checks") from None
 
 
+@contextlib.contextmanager
+def state_folder(path, *, create=False):
+    """The workspace's private Factory state folder, or None where there is
+    none; ``path`` is the workspace registration. Nothing is started."""
+    folder = path.parent / "factory"
+    directory = None
+    try:
+        if create:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(folder, 0o700)
+        with contextlib.suppress(FileNotFoundError):
+            directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise FactoryError("storage") from None
+    try:
+        yield directory
+    finally:
+        if directory is not None:
+            os.close(directory)
+
+
 def lacks(workspace_id, feature, *, state_root=None):
     """Whether a coordinator runs that does not say it has ``feature``: it would
     ignore what only its files say."""

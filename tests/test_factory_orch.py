@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 from oc_box import activity_log, factory_cli, factory_client
 from oc_box import factory_orch
-from oc_box import factory_orch_daemon, factory_orch_host
+from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
 from oc_box import oc_box, workspace_control, workspace_service
@@ -4912,6 +4912,200 @@ class StoredResultsCase(OrchestratorCase):
         run_id = self.start()
         self.in_state(run_id, "ready")
         return run_id
+
+
+class ReportTests(StoredResultsCase):
+    """Saved run reports: off unless the host user turns them on, and never more
+    than the run's goal, plan, comments, check output and reviews."""
+
+    def combine(self, ctx):
+        view = result(findings=True)
+        view["reviews"][1]["notes"] = "Reviewed."
+        view["reviews"][1]["findings"] = [{"path": "a", "line": 1, "text": "Odd."}]
+        ctx.publish(view, "diff --git a/a b/a\n+CANARY-DIFF\n")
+        ctx.check_output("Unit", "CHECK-OUTPUT\n")
+        return protocol.Outcome("ready", None, HEAD)
+
+    @property
+    def folder(self):
+        return self.registration.parent / "factory"
+
+    def turn(self, on=True):
+        with factory_orch_daemon.state_folder(self.registration, create=True) as fd:
+            factory_reports.set_enabled(fd, on)
+
+    def report(self, run_id):
+        path = self.folder / "reports" / f"{run_id}.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def busy_run(self):
+        """A run whose builder says, asks and notes things no report may hold."""
+        run_id = self.building(approval="ask")
+        self.engines.replies["t1"] = "CANARY-REPLY"
+        self.engines.emit(
+            "update",
+            "t1",
+            latest="CANARY-LATEST",
+            entries=[{"kind": "tool", "text": "CANARY-TRANSCRIPT"}],
+        )
+        self.engines.emit(
+            "note", "t1", to="coordinator", kind="finding", text="CANARY-NOTE"
+        )
+        self.request("per_1", "echo CANARY-COMMAND")
+        asked = self.until(lambda: self.view(run_id)["requests"])[0]
+        self.call(
+            "orch_answer",
+            run_id=run_id,
+            request_id=asked["id"],
+            answer="deny",
+            message="CANARY-ANSWER",
+        )
+        self.finish_builders(run_id)
+        return run_id
+
+    def building(self, **changes):
+        self.engines.hold |= {"t1", "t2"}
+        run_id = self.start(**changes)
+        self.in_state(run_id, "awaiting_plan")
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.until(lambda: len(self.engines.called("prompt", "t2")))
+        self.until(lambda: len(self.engines.called("prompt", "t1")))
+        return run_id
+
+    def test_nothing_is_written_while_they_are_off(self):
+        run_id = self.busy_run()
+        self.in_state(run_id, "ready")
+        self.assertFalse((self.folder / "reports").exists())
+        saved = b"".join(p.read_bytes() for p in self.folder.iterdir() if p.is_file())
+        for text in (b"SECRET-GOAL-WORDS", b"CHECK-OUTPUT", b"CANARY"):
+            self.assertNotIn(text, saved)
+
+    def test_one_report_of_the_listed_facts_is_kept_and_updated(self):
+        self.turn()
+        self.engines.hold |= {"t1", "t2"}
+        run_id = self.start(approval="ask")
+        self.in_state(run_id, "awaiting_plan")
+        report = self.until(lambda: self.report(run_id))
+        self.assertEqual(report["state"], "awaiting_plan")
+        self.assertEqual(report["plan"]["tasks"][0]["goal"], "Part 1.")
+        self.assertNotIn("result", report)
+        self.call("orch_stop", run_id=run_id)
+        self.assertEqual(self.report(run_id)["state"], "stopped")
+
+        run_id = self.busy_run()
+        self.in_state(run_id, "ready")
+        path = self.folder / "reports" / f"{run_id}.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        report = self.report(run_id)
+        self.assertEqual(report["goal"], "Add the thing.\nSECRET-GOAL-WORDS")
+        self.assertEqual(report["models"]["builder"], "x/m")
+        (check,) = report["result"]["checks"]
+        self.assertEqual(check["output"], "CHECK-OUTPUT\n")
+        self.assertEqual(report["result"]["reviews"][1]["findings"][0]["text"], "Odd.")
+        self.assertNotIn(b"CANARY", path.read_bytes())
+
+        self.call(
+            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=True
+        )
+        self.in_state(run_id, "applied")
+        applied = self.until(
+            lambda: (r := self.report(run_id))["state"] == "applied" and r
+        )
+        self.assertEqual(applied["acknowledged"], ["findings"])
+        self.assertEqual(applied["result"], report["result"])
+        self.assertEqual(applied["head"], HEAD)
+
+        # Runs removed from the list keep their reports.
+        self.call("orch_delete", run_id=run_id)
+        self.assertEqual(self.report(run_id), applied)
+        self.assertEqual(len(list((self.folder / "reports").iterdir())), 2)
+
+    def test_discarding_keeps_what_was_reported_also_after_a_restart(self):
+        self.turn()
+        run_id = self.ready()
+        before = self.report(run_id)
+        self.shut_down()
+        self.start_coordinator()
+        self.until(lambda: self.view(run_id)["result"])
+        self.call("orch_discard", run_id=run_id)
+        after = self.report(run_id)
+        self.assertEqual(after["state"], "discarded")
+        for key in ("goal", "plan", "result"):
+            self.assertEqual(after[key], before[key], key)
+
+    def test_turned_off_it_writes_no_more_and_keeps_what_exists(self):
+        self.turn()
+        run_id = self.ready()
+        before = self.report(run_id)
+        self.turn(False)
+        self.call("orch_discard", run_id=run_id)
+        self.assertEqual(self.report(run_id), before)
+
+    def test_a_failed_write_says_so_and_stops_nothing(self):
+        self.turn()
+        (self.folder / "reports").write_text("in the way")
+        run_id = self.start()
+        run = self.in_state(run_id, "ready")
+        notes = [note["text"] for note in run["notes"]]
+        self.assertIn("The run report could not be saved.", notes)
+        self.assertFalse(self.orchestrator.broken)
+
+    def test_the_command_line_lists_shows_and_removes_them(self):
+        def cli(*arguments):
+            args = factory_cli.parser().parse_args(["reports", *arguments])
+            output = io.StringIO()
+            box = SimpleNamespace(
+                state_root=lambda: self.root / "state", BoxError=ValueError
+            )
+            with contextlib.redirect_stdout(output):
+                factory_cli._reports(
+                    box,
+                    protocol,
+                    factory_orch_daemon,
+                    self.registration,
+                    {"id": WORKSPACE},
+                    args,
+                )
+            return output.getvalue()
+
+        self.assertEqual(cli(), "Saved run reports are off.\n")
+        self.assertIn("are on", cli("--on"))
+        run_id = self.ready()
+        self.assertIn(f"{run_id}  ready  Add the thing.", cli())
+        shown = cli("--show", run_id)
+        for text in ("  | SECRET-GOAL-WORDS", "  | CHECK-OUTPUT", "  | Odd."):
+            self.assertIn(text, shown)
+        self.assertNotIn("CANARY", shown)
+        self.assertIn("are off", cli("--off"))
+        self.assertIn("Report removed", cli("--remove", run_id))
+        with self.assertRaisesRegex(ValueError, "No report"):
+            cli("--show", run_id)
+        self.assertEqual(cli("--clear"), "Removed 0 reports.\n")
+
+    def test_the_newest_are_kept_and_large_ones_are_cut(self):
+        check = {"name": "c", "argv": ["x"], "state": "passed", "output": "\n" * 16384}
+        with factory_orch_daemon.state_folder(self.registration, create=True) as fd:
+            for n in range(factory_reports.KEPT + 3):
+                factory_reports.write(fd, {"run_id": f"F-{n:016x}", "n": n})
+                os.utime(self.folder / "reports" / f"F-{n:016x}.json", ns=(n, n))
+            kept = [run_id for run_id, _ in factory_reports.listing(fd)]
+            self.assertEqual(len(kept), factory_reports.KEPT)
+            self.assertNotIn(f"F-{0:016x}", kept)
+            large = {
+                "run_id": "F-" + "f" * 16,
+                "result": {
+                    "checks": [check] * 20,
+                    "earlier": [],
+                    "files": [],
+                },
+            }
+            factory_reports.write(fd, large)
+            saved = factory_reports.read(fd, large["run_id"])
+        path = self.folder / "reports" / (large["run_id"] + ".json")
+        self.assertLessEqual(path.stat().st_size, factory_reports.LIMIT)
+        self.assertEqual(len(saved["result"]["checks"][0]["output"]), 4096)
+        self.assertEqual(len(large["result"]["checks"][0]["output"]), 16384)
 
 
 class RequiredGateTests(StoredResultsCase):
