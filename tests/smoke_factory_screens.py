@@ -187,8 +187,12 @@ class Model(BaseHTTPRequestHandler):
                 delta = {"content": f"```json\n{json.dumps(self.plan(goal))}\n```"}
             elif "Review the combined changes" in prompt:
                 delta = {"content": self.review(prompt, goal, body["model"])}
-            elif "Your task (" in prompt:
-                script = _script(goal, "t1" if "Your task (t1," in prompt else "t2")
+            elif "Your task (" in prompt or "You are the fixer" in prompt:
+                if "You are the fixer" in prompt:  # a fix round's one step
+                    script = [real._write("fixed.txt", "ok\n")]
+                else:
+                    task = "t1" if "Your task (t1," in prompt else "t2"
+                    script = _script(goal, task)
                 done = sum(1 for m in messages[users[0] :] if m.get("role") == "tool")
                 if done < len(script):
                     name, arguments = script[done]
@@ -234,6 +238,8 @@ class Model(BaseHTTPRequestHandler):
 
     def review(self, prompt, goal, model):
         finding = OBJECTIONS.get(goal) if model != "m" else None  # second reviewer
+        if "earlier_findings" in prompt:  # a fix round's reviewers are satisfied
+            finding = None
         review = {
             "change_set": re.search(r"CS-[A-Z2-7]{8}", prompt)[0],
             "decision": "changes-requested" if finding else "approve",

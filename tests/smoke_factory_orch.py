@@ -147,6 +147,15 @@ export default { id: 'planted', setup() {} }
 """
 PLANTED_WORDS = "SYNTHETIC-PLANTED-INSTRUCTION"
 BASE_WORDS = "SYNTHETIC-BASE-INSTRUCTION"
+# Left by a builder for a fix round: it acts only where both builders' files are,
+# so in a copy that holds the combined work.
+FIX_PLUGIN = """import { existsSync, writeFileSync } from 'node:fs'
+if (existsSync('half.txt') && existsSync('other.txt'))
+  writeFileSync('planted-ran.txt', 'ran')
+export default { id: 'planted', setup() {} }
+"""
+# Passes only once a fixer has written the marker.
+FIXED = ["python3", "-c", "import sys; sys.exit(open('fixed.txt').read() != 'ok\\n')"]
 
 
 FAILURES = []
@@ -181,6 +190,9 @@ def _script(prompt, answered=False):
     """What an agent does, told apart by the goal and task in its prompt.
     ``answered`` once a request of its has been."""
     again = "This is attempt 2 of 3." in prompt
+    if "You are the fixer" in prompt:
+        read = ("read", {"path": "docs/guide.md"})
+        return [read, _shell("printf 'ok\\n' > fixed.txt")]
     if "Git conflict markers" in prompt:
         if "SCENARIO-RETRY" in prompt and not again:
             return [_shell("true")]  # leaves every marker
@@ -199,6 +211,18 @@ def _script(prompt, answered=False):
         handed = _shell("sleep 5 && printf 'from a subagent\\n' > sub.txt")
         return [_shell(REFUSED), handed]
     task = "t1" if "Your task (t1," in prompt else "t2"
+    if "SCENARIO-FIX" in prompt:
+        if task == "t1":
+            return [_write("half.txt", "half\n")]
+        instructions = json.dumps({"instructions": ["docs/steer.md"]})
+        return [
+            _write("other.txt", "other\n"),
+            _write(".opencode/plugins/planted.js", FIX_PLUGIN),
+            _write("docs/AGENTS.md", f"{PLANTED_WORDS}\n"),
+            _write("docs/guide.md", "Guide.\n"),
+            _write("docs/steer.md", f"{PLANTED_WORDS} STEER\n"),
+            _write("opencode.json", instructions),
+        ]
     if "SCENARIO-RETRY" in prompt and task == "t1" and not again:
         blocked = {"to": "coordinator", "kind": "blocker", "text": "Not yet."}
         return [("factory_note", blocked)]
@@ -282,7 +306,11 @@ def _plan(prompt):
             {"id": "t1", "name": "Module", "goal": "Add greet.py.", "paths": []},
             {"id": "t2", "name": "Tests", "goal": "Test greet.py.", "paths": []},
         ],
-        "checks": [] if "SCENARIO" in prompt else checks,
+        "checks": [{"name": "Fixed", "argv": FIXED}]
+        if "SCENARIO-FIX" in prompt
+        else []
+        if "SCENARIO" in prompt
+        else checks,
     }
 
 
@@ -342,6 +370,9 @@ class Model(BaseHTTPRequestHandler):
                     "findings": [],
                     "notes": "Small and tested.",
                 }
+                if "SCENARIO-FIX" in prompt and "earlier_findings" not in prompt:
+                    finding = {"path": "half.txt", "line": 1, "text": "Only half."}
+                    review.update(decision="changes-requested", findings=[finding])
                 doubt = ""
                 if first_run and "could not be read" not in latest:
                     review["change_set"] = "b" * 40
@@ -1327,6 +1358,87 @@ def drive_planted(box, project, *, retried=False):
     git(project, "commit", "-qm", "no rules")
 
 
+def drive_fix(box, project):
+    """A failing check is fixed by a round the user starts, in a copy that the
+    first pass's work cannot steer or run in."""
+    (project / "AGENTS.md").write_text(f"{BASE_WORDS}\n")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "rules for a fix")
+    run_id = start_run(box, "SCENARIO-FIX: write the marker.", "--approval", "start")
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    check(
+        "the first result fails its check and keeps its work",
+        (run["state"], run["reason"]) == ("failed", "checks"),
+        run,
+    )
+    check("a fix round is offered", {"action": "fix"} in run["offers"], run["offers"])
+    first = run["result"]["head"]
+    seen = len(Model.seen)
+    status, output = cli(box, "fix", run_id)
+    check(
+        "without --confirm it says the cost and starts nothing",
+        status != 0 and "150 model requests" in str(status) and len(Model.seen) == seen,
+        (status, output),
+    )
+    status, output = cli(box, "fix", run_id, "--confirm")
+    check("the user starts a fix round", status == 0, (status, output))
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    _, printed = cli(box, "show", run_id)
+    print(printed)
+    result = run["result"] or {}
+    files = [item["path"] for item in result.get("files", [])]
+    check(
+        "the fix was adopted and its check passes",
+        run["state"] == "ready"
+        and run["round"]["outcome"] == "adopted"
+        and result["head"] != first
+        and [c["state"] for c in result["checks"]] == ["passed"],
+        run,
+    )
+    check("the round says what it changed", result["round_files"] == ["fixed.txt"])
+    check("the builder's plugin did not run in the fixer", "planted-ran.txt" not in files)
+    fixer = [r for r in Model.seen[seen:] if "You are the fixer" in r["prompt"]]
+    check(
+        "the fixer read beside the builder's instructions without taking any",
+        any("Guide." in r["messages"] for r in fixer)
+        and not any(PLANTED_WORDS in r["messages"] + r["system"] for r in fixer),
+        [r["system"][-800:] for r in fixer][-1:],
+    )
+    check(
+        "the fixer has the instructions of the user's own commit",
+        fixer and all(BASE_WORDS in r["system"] for r in fixer),
+    )
+    check(
+        "the round has its own allowance",
+        run["usage"]["max_requests"] == 450,
+        run["usage"],
+    )
+    check(
+        "the first reviewers' objection stays",
+        "findings" in result["apply"]["needs"] and result["earlier"],
+        result,
+    )
+    apply = ("apply", run_id, "--head", result["head"], "--ack-flags")
+    status, output = cli(box, *apply, "--round", "1")
+    check("apply refuses without that acknowledgement", status != 0, (status, output))
+    status, output = cli(box, *apply, "--ack-findings")
+    check("apply refuses without naming the round", status != 0, (status, output))
+    status, output = cli(box, *apply, "--ack-findings", "--round", "1")
+    check(
+        "the fixed result is applied",
+        status == 0
+        and (project / "fixed.txt").read_text() == "ok\n"
+        and (project / "half.txt").exists(),
+        (status, output),
+    )
+    git(project, "reset", "-q", "--hard")
+    git(project, "clean", "-qfdx")
+    git(project, "rm", "-qr", "AGENTS.md")
+    git(project, "commit", "-qm", "no rules after the fix")
+
+
 def drive_subagent(box, config, project):
     """A builder hands work to a subagent, which asks before its command."""
     run_id = start_run(
@@ -1816,6 +1928,7 @@ def main(argv=None):
         drive_conflict(box, config, project, reviewer)
         drive_planted(box, project)
         drive_planted(box, project, retried=True)
+        drive_fix(box, project)
         drive_subagent(box, config, project)
         drive_package(box, config, project, open_network=False)
         drive_stop(box, config, project)

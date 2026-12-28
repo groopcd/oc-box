@@ -273,6 +273,8 @@ with tempfile.TemporaryDirectory(
                     if "resources" in body:
                         request["resources"] = body["resources"]
                     fake._touch(run)
+                elif op == "end_round":  # the running fix round is adopted
+                    fake.end_round(fake._runs[0].view["id"])
                 elif op == "replaced":  # a check whose command the planner changed
                     run = fake._runs[-1]
                     result = run.view["result"]
@@ -1103,6 +1105,37 @@ class Flow:
         self.button("Keep running").click()
         self.checked.append("plan_apply_and_confirmations_armed")
 
+    def a_fix_round_is_confirmed_and_its_result_applied(self):
+        expect = self.expect
+        self.scenario("ready")
+        fix = self.button("Fix\u2026")
+        expect(fix).to_be_visible(timeout=10_000)
+        fix.click()
+        confirm = self.at("[data-orch-run-confirm]")
+        expect(confirm).to_contain_text("150 model requests")
+        yes = confirm.get_by_role("button", name="Start fix round")
+        before = self.count()
+        self.click_now(yes)  # armed as the other confirmations
+        self.nothing_sent(before)
+        self.allow(yes)
+        sent = self.studio.last_call("orch_fix", before)
+        assert (sent["round"], sent["message"]) == (1, ""), sent
+        self.text("[data-orch-run-round]", "Fix round 1 of 2 is running.")
+        expect(self.button("Stop round")).to_be_visible()
+        self.studio("end_round")
+        self.text("[data-orch-run-round]", "updated the result.")
+        self.text("[data-orch-earlier]", "on the first result")
+        self.text("[data-orch-round-files]", "app.py")
+        self.read(self.at("[data-orch-results]"))
+        boxes = self.at("[data-orch-apply] input[type=checkbox]:visible")
+        for box in boxes.all():
+            self.allow(box)
+        before = self.count()
+        self.allow(self.button("Apply to my checkout"))
+        sent = self.studio.last_call("orch_apply", before)
+        assert (sent["head"], sent["result_round"]) == ("c" * 40, 1), sent
+        self.checked.append("fix_round_confirmed_and_applied")
+
     def reads_in_order(self, locator, needle):
         """Whether the characters of ``needle`` are drawn left to right, as written."""
         self.expect(locator).to_contain_text(needle, timeout=10_000)
@@ -1841,6 +1874,7 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                     flow.queued_questions_are_not_approved_unread,
                     flow.whole_request_before_allowing,
                     flow.plan_apply_and_confirmations_are_armed,
+                    flow.a_fix_round_is_confirmed_and_its_result_applied,
                     flow.right_to_left_letters_stay_in_order,
                     flow.lost_details_and_closed_window,
                     flow.arguments_keep_their_boundaries,

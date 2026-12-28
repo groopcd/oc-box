@@ -57,11 +57,13 @@ WAIT = "Wait until the screens stop me."
 QUICK = "Write one file from the screens."
 FLAKY = "Fail once, then write from the screens."
 RETRIED = threading.Event()  # set when the failed builder is to succeed
+FIXABLE = "Fail a check, then fix it from the screens."
 TITLES = {
     GREET: "Greet from the screens",
     WAIT: "Wait to be stopped",
     QUICK: "Write one file",
     FLAKY: "Retry a failed builder",
+    FIXABLE: "Fix a failed check",
 }
 # Long enough that a plan cannot fit on either screen.
 STEPS = "".join(f"- step {n}\n" for n in range(1, 61))
@@ -70,12 +72,24 @@ TASKS = {
     WAIT: (("Sleeper", "Wait."), ("Dreamer", "Wait too.")),
     QUICK: (("Writer", "Write a file."), ("Second", "Write another.")),
     FLAKY: (("Flaky", "Write a file."), ("Steady", "Write another.")),
+    FIXABLE: (("Half", "Write a file."), ("Rest", "Write another.")),
 }
 CHECKS = {
     GREET: [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}],
     WAIT: [],
     QUICK: [],
     FLAKY: [],
+    # Passes only once a fixer has written the marker.
+    FIXABLE: [
+        {
+            "name": "Marker",
+            "argv": [
+                "python3",
+                "-c",
+                "import sys; sys.exit(open('fixed.txt').read() != 'ok\\n')",
+            ],
+        }
+    ],
 }
 WORKFLOW = "name: greet\non: [push]\njobs: {}\n"
 # A flagged script too long for one screen.
@@ -103,7 +117,7 @@ def script(goal, task):
     if goal == FLAKY and task == "t1" and not RETRIED.is_set():
         blocked = {"to": "coordinator", "kind": "blocker", "text": "Not yet."}
         return [("factory_note", blocked)]
-    if goal in (QUICK, FLAKY):
+    if goal in (QUICK, FLAKY, FIXABLE):
         return [write(f"{task}.txt", "done\n")]
     if task == "t1":
         return [
@@ -124,6 +138,7 @@ screens.TASKS.update(TASKS)
 screens.CHECKS.update(CHECKS)
 screens._script = script
 screens.OBJECTIONS[GREET] = ("hello.py", 2, "Greet by name too.")
+screens.OBJECTIONS[FIXABLE] = ("t1.txt", 1, "Say more than done.")
 
 PASTE = "\x1b[200~{}\x1b[201~"
 PAUSE = 6  # seconds the window waits after a refusal, shortened for the smoke
@@ -939,6 +954,87 @@ def retry_failed(it, reviewer):
     it.check("the retried run is removed", status == 0, status)
 
 
+def fix_failed(it, reviewer):
+    """A failed check is fixed by a round started with ``f``, and the result
+    applied from here, confirmed on the host."""
+    term = it.term
+    checkout = Path(it.box.data()["project"])
+    before = it.runs()
+    it.new_goal(
+        (FIXABLE, "Nothing else."), reviewer, start_right_away=True, first=False
+    )
+    it.to_last_row()
+    it.wait_status("s start")
+    it.press("s", settle=0.5)
+    run_id = it.started(before)
+    run = real.wait_for(it.box, run_id, real.settled)
+    it.check(
+        "the check fails and the work is kept",
+        (run["state"], run["reason"]) == ("failed", "checks"),
+        run,
+    )
+    it.wait("f fix")
+    it.press("f", settle=1)
+    it.wait("Not now")
+    term.capture("27-fix-confirm")
+    it.check(
+        "the fix confirmation says its allowance and what is not undone",
+        it.has(factory_orch_protocol.FIX_SHORT),
+    )
+    it.press("enter", settle=1)
+    it.check("Enter alone starts no round", it.run(run_id)["round"] is None)
+    it.press("f", settle=1)
+    it.wait("Not now")
+    it.press("down", "enter", settle=1)
+    it.wait("enter starts the round")
+    it.press("enter", settle=1)
+    it.wait("Fix round 1 requested.")
+    run = real.wait_for(
+        it.box, run_id, lambda r: (r["round"] or {}).get("outcome") is not None
+    )
+    it.check(
+        "the round fixes the check",
+        run["state"] == "ready" and run["round"]["outcome"] == "adopted",
+        run,
+    )
+    it.wait("updated the result.")
+    term.capture("28-fixed")
+    it.press("r", settle=1)
+    it.wait("Changed by the fix rounds")
+    for _ in range(5):
+        if it.has("Say more than done."):
+            break
+        it.press("pagedown", settle=0.5)
+    term.capture("29-fixed-results")
+    it.check(
+        "the results keep the earlier objection",
+        it.has("On the first result:") and it.has("Say more than done."),
+    )
+    it.press("esc", settle=1)
+
+    mark = len(term.raw)
+    it.ask_to_apply()
+    it.press("enter", settle=0.3)
+    code, _ = it.read_confirmation()
+    shown = bytes(term.raw[mark:])
+    it.check(
+        "the host shows the round and the earlier objection before the code",
+        b"updated the result." in shown and b"On the first result:" in shown,
+    )
+    it.press(code, "enter", settle=2)
+    it.wait("Applied to your checkout as uncommitted changes.", 120)
+    it.check(
+        "the fixed result is applied",
+        it.run(run_id)["state"] == "applied"
+        and (checkout / "fixed.txt").read_text() == "ok\n",
+    )
+    screens.back_to_runs(term)
+    status, _ = cli(it.box, "delete-run", run_id, "--confirm")
+    it.check("the fixed run is removed", status == 0, status)
+    for name in ("fixed.txt", "t1.txt", "t2.txt"):
+        (checkout / name).unlink(missing_ok=True)
+
+
 def outdated_approval(it):
     """A plan approved elsewhere while it is open sends nothing from here."""
     term = it.term
@@ -1040,6 +1136,7 @@ def main(argv=None):
                 applied = full_run(it, reviewer)
                 stop_and_tidy(it, reviewer, applied)
                 retry_failed(it, reviewer)
+                fix_failed(it, reviewer)
                 outdated_approval(it)
             except AssertionError as error:
                 check(f"{label}: the run reached its end", False, error)
