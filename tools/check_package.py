@@ -24,25 +24,11 @@ else:
 
 
 _STUDIO_STATIC_FILES = (
-    "web_studio_shell.css",
-    "web_studio_shell.mjs",
     "web_studio_transcript.css",
     "web_studio_transcript.mjs",
     "web_studio_composer.css",
     "web_studio_composer.mjs",
-    "web_named_studio_client.mjs",
-    "web_named_studio_entry.mjs",
 )
-
-_NAMED_STATIC_FILES = (
-    "web_named_login.html",
-    "web_named_login.css",
-    "web_named_login.mjs",
-    "web_named_login_slot.mjs",
-    "web_named_handoff_client.mjs",
-    "web_pake_client.mjs",
-)
-
 
 _HISTORY_RUNTIME = (
     "entrypoint_migration.py",
@@ -67,9 +53,6 @@ _WEB_RUNTIME_FILES = (
     "studio_init_offer.py",
     "web_ssh.py",
     "web_ssl.py",
-    "web_sessions.py",
-    "web_sessions.js",
-    "web_sessions.css",
     "web_manager_access.py",
     "web_manager_acceptors.py",
     "web_manager_owner.py",
@@ -115,10 +98,7 @@ _WEB_RUNTIME_FILES = (
     "web_manager_terminal_window.mjs",
     "web_manager_terminal_viewport.mjs",
     *_STUDIO_STATIC_FILES,
-    *_NAMED_STATIC_FILES,
     "web_studio_conversation.py",
-    "web_studio_read.py",
-    "web_studio_selection.py",
     "web_studio_send.py",
     "web_guest_duplex_exec.py",
     "web_guest_duplex_host.py",
@@ -136,29 +116,10 @@ _WEB_RUNTIME_FILES = (
     "web_history.py",
     "web_tls.py",
     "web_local_origins.py",
-    "web_accounts.py",
     "web_admission.py",
-    "web_handoff.py",
     "web_native_pair.py",
     "web_named_native_profile.py",
-    "web_named_local.py",
-    "web_named_headers.py",
-    "web_named_account_assets.py",
-    "web_named_bootstrap.py",
-    "web_named_handoff.py",
-    "web_named_listeners.py",
-    "web_named_owner.py",
     "web_named_protocol.py",
-    "web_named_relay.py",
-    "web_named_services.py",
-    "web_named_studio_ui.py",
-    "web_named_transport.py",
-    "web_bootstrap.py",
-    "web_account_ingress.py",
-    "web_app_ingress.py",
-    "web_pake_flow.py",
-    "web_pake_profile.py",
-    "web_pake_worker.py",
 )
 
 

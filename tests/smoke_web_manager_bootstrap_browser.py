@@ -31,7 +31,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-from oc_box import oc_box as box, web_native_pair, web_sessions as studio
+from oc_box import oc_box as box, web_native_pair
 from oc_box import workspace_service as service
 
 
@@ -615,7 +615,7 @@ def exercise(browser):
             )
             browser.navigate(
                 session,
-                fresh.gateway.url + studio.INDEX,
+                fresh.gateway.url + "/auth/oc-box-sessions",
                 "document.querySelectorAll('iframe').length === 1 && "
                 "document.getElementById('native')?.contentDocument?.title"
                 " === 'Synthetic native frame'",

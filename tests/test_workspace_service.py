@@ -25,7 +25,6 @@ from oc_box import (
     lifecycle_output,
     native_tabs,
     oc_box as box,
-    web_sessions,
     workspace_service as service,
     vault,
 )
@@ -2793,7 +2792,7 @@ class GatewayHTTPTests(unittest.TestCase):
         )
         for split in range(len(wire) + 1):
             with self.subTest(split=split):
-                route = Mock(return_value=web_sessions.INDEX)
+                route = Mock(return_value="/auth/oc-box-sessions")
                 response = service.NativeResponseHeaders(route)
                 self.assertEqual(
                     response.feed(wire[:split]) + response.feed(wire[split:]), expected

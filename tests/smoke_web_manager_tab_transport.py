@@ -26,7 +26,7 @@ from smoke_web_manager_same_tab_native import (
 )
 from test_web_manager_tab_binding import _Allocation, _matches, _nonce, _Possession
 
-from oc_box import web_native_pair, web_sessions
+from oc_box import web_native_pair, workspace_service
 from oc_box.web_named_native_profile import named_native_port
 
 
@@ -849,7 +849,7 @@ def exercise_case(page, native, names, generation, *, before_mount=False):
             )
             require(attempts == 1, "Replay attempted another pairing.")
 
-            route = web_sessions.native_session_route(origin, _SESSION)
+            route = workspace_service.native_session_route(origin, _SESSION)
             # Normal native navigation inside the same iframe after the
             # stock Location, before the draft exists.
             observer(f"location.assign({_js(route)})")

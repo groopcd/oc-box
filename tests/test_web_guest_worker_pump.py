@@ -15,7 +15,6 @@ from unittest.mock import patch
 from oc_box import web_guest_duplex_host as host
 from oc_box import web_guest_duplex_worker as wire
 from oc_box import web_guest_worker_drain as drain
-from oc_box import web_sessions
 
 
 _SCRIPT = Path(wire.__file__).resolve()
@@ -51,6 +50,8 @@ if sys.argv[1] == "wrong":
     value = tag + tag
 emit(wire.Op.CLOSED, value + b"\\1")
 """
+
+_INDEX = "/auth/oc-box-sessions"
 
 
 class PumpTests(unittest.TestCase):
@@ -169,12 +170,12 @@ class PumpTests(unittest.TestCase):
         )
         expected = (
             response.replace(
-                b"lOcAtIoN: /", b"Location: " + web_sessions.INDEX.encode()
+                b"lOcAtIoN: /", b"Location: " + _INDEX.encode()
             )
             + b"Connection: close\r\n\r\n"
             + body
         )
-        with self.pump(initial, pairing_path=web_sessions.INDEX) as (
+        with self.pump(initial, pairing_path=_INDEX) as (
             _,
             browser,
             listener,

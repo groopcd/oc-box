@@ -8,10 +8,10 @@ from urllib.parse import quote_plus
 
 if __package__:
     from . import web_native_pair as native
-    from .web_sessions import native_session_route
+    from .workspace_service import native_session_route
 else:
     import web_native_pair as native
-    from web_sessions import native_session_route
+    from workspace_service import native_session_route
 
 
 _SESSION = re.compile(r"ses[A-Za-z0-9_-]{1,125}")

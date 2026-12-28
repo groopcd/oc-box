@@ -32,7 +32,6 @@ SRC = APP / "src/oc_box"
 _ALLOWED_LAZY_CORE_TO_STUDIO = {
     ("oc_box", "studio_init_offer"),
     ("oc_box", "web_ssh"),
-    ("web_named_transport", "web_named_studio_ui"),
     ("workspace_service", "web_studio_attach"),
 }
 
@@ -71,8 +70,6 @@ class StudioBoundaryTests(unittest.TestCase):
             "web_ssh.py",
             "web_manager_bootstrap.mjs",
             "web_manager_slash.mjs",
-            "web_studio_shell.mjs",
-            "web_sessions.py",
         ):
             self.assertIn(name, studio)
 
@@ -507,9 +504,7 @@ class OptionalFeatureMatrixTests(unittest.TestCase):
             self.assertFalse(minimal.exists())
             self.assertTrue(vault_file.is_file())
 
-    def test_no_studio_release_supports_interrupted_repair_native_web_helpers_without_web_sessions(
-        self,
-    ):
+    def test_no_studio_release_supports_interrupted_repair_native_web_helpers(self):
         with (
             tempfile.TemporaryDirectory(prefix="oc-box-repair-web-") as temporary,
             patch.object(installation.shutil, "which", return_value=None),
@@ -518,9 +513,7 @@ class OptionalFeatureMatrixTests(unittest.TestCase):
             home.mkdir()
             with contextlib.redirect_stdout(io.StringIO()):
                 minimal = installation.install(APP, home, with_studio=False)
-            self.assertFalse((minimal / "web_sessions.py").exists())
-            # Execute directly against the staged --no-studio release to prove
-            # interrupted_repair's native session helpers never import web_sessions.
+            # Execute directly against the staged --no-studio release.
             probe = (
                 f"import sys; sys.path.insert(0, {str(minimal)!r}); "
                 "import workspace_service, oc_box; "
@@ -528,8 +521,7 @@ class OptionalFeatureMatrixTests(unittest.TestCase):
                 "assert route.endswith('/session/ses_abc123'); "
                 "oc_box.workspace_service.web_session_catalog = lambda *a, **k: [{'id': 'ses_abc123', 'title': 'ok', 'location': {'directory': '/tmp/demo'}, 'time': {'created': 1, 'updated': 2}}]; "
                 "info = workspace_service.explicit_session(oc_box, {'id': 'a'*32}, {'workspace': 'a'*32}, 'ses_abc123'); "
-                "assert info['id'] == 'ses_abc123'; "
-                "assert 'web_sessions' not in sys.modules"
+                "assert info['id'] == 'ses_abc123'"
             )
             result = subprocess.run(
                 [sys.executable, "-B", "-S", "-c", probe],

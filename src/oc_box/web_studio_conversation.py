@@ -1357,8 +1357,7 @@ def conversation(box, data, connection, ident, *, deadline=None):
 
     Return only sessionID/title/messages/hasEarlier, or raise ConversationError.
     Never give this callable a browser-supplied workspace, connection or path.
-    This standalone call does not confirm browser-grant drain. For a registered
-    browser request use the managed bridge in web_studio_read instead.
+    This standalone call does not confirm browser-grant drain.
     """
     return _read_conversation(
         box, data, connection, ident, deadline=deadline, bridge=_read_bridge

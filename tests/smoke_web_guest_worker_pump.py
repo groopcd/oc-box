@@ -27,12 +27,14 @@ from smoke_session_sync_v2 import (
 
 from oc_box import opencode_compat, opencode_v2_io
 from oc_box import web_guest_duplex_host, web_guest_duplex_worker
-from oc_box import web_guest_worker_drain, web_native_pair as pair, web_sessions
+from oc_box import web_guest_worker_drain, web_native_pair as pair
 
 
 _LIMIT = 16500
 _SHA256 = "ec93043f18f8a6b4d8e71ec9260e292ba6f91b66b142782135d40f0b58b0c152"
 _WORKER = Path(web_guest_duplex_worker.__file__).resolve()
+
+_INDEX = "/auth/oc-box-sessions"
 
 
 def _pin(binary, env, project):
@@ -91,7 +93,7 @@ def _exchange(fixture, workers, authority, target, *, cookie=None, pairing=False
                 use,
                 tunnel,
                 request,
-                pairing_path=web_sessions.INDEX if pairing else None,
+                pairing_path=_INDEX if pairing else None,
                 deadline=expires,
             )
             native_end = tunnel.ended
@@ -179,7 +181,7 @@ def _exercise(fixture, workers, evidence):
 
     status, headers, body = fetch("pairing", target, pairing=True)
     require(
-        headers.get("location") == [web_sessions.INDEX],
+        headers.get("location") == [_INDEX],
         "Pairing redirect was not rewritten.",
     )
     # The existing parser checks the native Set-Cookie attributes and exact

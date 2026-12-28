@@ -175,7 +175,7 @@ WebSocket, listener, CLI or installation integration in this slice.
 
 ### Private owner lease boundary
 
-The unserved [`web_named_owner.py`](../../src/oc_box/web_named_owner.py)
+The unserved `web_named_owner.py`
 consumer binds sign-in, `NativeCookie` and the metadata relay to the same
 explicit `VerifiedOwnerLease`. The handle is an internal trust contract, not
 proof that its producer verified anything. It pins the workspace ID, a
@@ -369,7 +369,7 @@ The Node fixture checks both origins and the exact Python wire format with a
 synthetic session that checks its arguments; it does not verify a password,
 make browser requests, or establish browser trust. Run it from a source checkout:
 `PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_web_pake_client.py -v`.
-The separate checkout-only [Chromium/WASM and verifier check](../../tools/web-pake-research/README.md#browser-conformance-scope)
+The separate checkout-only Chromium/WASM and verifier check
 exercises the same contract with pinned artifacts through a private CDP pipe.
 It is not a trusted-HTTPS or host admission test.
 Activation still requires independent review of the exact native/WASM
@@ -385,7 +385,7 @@ controls have no form names and their native form action is blocked. The
 transfer helper clears and removes its submission form. No grant, credential
 or return URL is taken from a query or a workspace-supplied setting.
 
-[`NamedHandoffIngress`](../../src/oc_box/web_named_handoff.py) is an unserved
+`NamedHandoffIngress` is an unserved
 helper for the workspace side. The transport must first select the exact TLS
 role from the listener and SNI and bound the whole request. The receiver
 requires the opposite account Origin, `cross-site` / `navigate` / `document`,
@@ -414,7 +414,7 @@ pairing already in progress was undone.
 
 ### Account assets and deployment contract
 
-[`web_named_account_assets.py`](../../src/oc_box/web_named_account_assets.py)
+`web_named_account_assets.py`
 projects the bounded account card from the approved [Studio sign-in markup
 at `21e966c`](https://github.com/groopcd/oc-box/blob/21e966c/docs/mockups/web-manager.html).
 It keeps the masthead, card, credential layout, Show/Hide control and footer,

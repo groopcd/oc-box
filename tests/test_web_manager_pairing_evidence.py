@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
-from oc_box import oc_box as box, ui_state, web_sessions as studio
+from oc_box import oc_box as box, ui_state
 from oc_box import workspace_service as service
 
 

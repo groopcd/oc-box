@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from smoke_session_sync_v2 import bounded, private_environment
 from smoke_web_manager_bootstrap_browser import Handler, chromium, listen, require
 
-from oc_box import oc_box as box, opencode_v2_io, web_native_pair, web_sessions
+from oc_box import oc_box as box, opencode_v2_io, web_native_pair
 from oc_box import workspace_service
 
 
@@ -175,7 +175,13 @@ def gateway_matrix(native, native_name, manager, auth):
         # This asset used to have one admitted origin on the ordinary Gateway.
         # Studio assets now belong to their own ingress, not this native relay.
         legacy_assets = [
-            wire(address.port, host, web_sessions.SCRIPT, origin=origin, auth=auth)
+            wire(
+                address.port,
+                host,
+                "/auth/oc-box-sessions.js",
+                origin=origin,
+                auth=auth,
+            )
             for host, origin in (
                 (address.netloc, gateway.url),
                 (alias, None),
@@ -300,7 +306,7 @@ def exercise(browser_binary, native):
     port = urlsplit(native.endpoint["url"]).port
     authority = f"{native_name}:{port}"
     origin = "http://" + authority
-    route = web_sessions.native_session_route(origin, _SESSION)
+    route = workspace_service.native_session_route(origin, _SESSION)
     native_url = origin + route
     cookie_name = web_native_pair._cookie_name(authority)
     auth = "Basic " + base64.b64encode(

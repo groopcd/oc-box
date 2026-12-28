@@ -6,12 +6,6 @@ import re
 import subprocess
 from time import monotonic
 
-if __package__:
-    from . import web_named_owner
-else:
-    import web_named_owner
-
-
 # A loaded or slow machine can take seconds to answer. A deadline passed in by the
 # caller still caps it.
 _INSPECT_TIMEOUT = 15
@@ -23,7 +17,11 @@ _STARTED = re.compile(
     r"(?:19[7-9][0-9]|[2-9][0-9]{3})-[0-9]{2}-[0-9]{2}T"
     r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-](?:0[0-9]|1[0-4]):[0-5][0-9])"
 )
-OwnerLeaseError = web_named_owner.OwnerLeaseError
+class OwnerLeaseError(ValueError):
+    """Fixed refusal without paths, identities, or subprocess diagnostics."""
+
+    def __init__(self):
+        super().__init__("Named workspace owner lease could not be verified.")
 
 
 def _match(pattern, value):
