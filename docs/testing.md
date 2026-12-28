@@ -907,7 +907,41 @@ route against stock OpenCode 2.2.6, 2.4.0, 2.5.1 and 2.6.7 slowed the same way.
   paths or tokens.
 
 No real API-key provider was exercised and no other distribution ran the
-sandbox.
+sandbox in the runs above.
+
+Where new namespaces may not be used, the real-sandbox tests skip. Ubuntu's
+AppArmor rule does that to programs outside a container, as on a hosted runner:
+run them inside a workspace there. The skip probe writes a new namespace's ID
+maps and makes a mount private, because that rule allows `unshare` itself.
+
+**Older kernels, disposable virtual machines, 2026-12-28.** The guests ran the
+`feat/factory-phase9` branch with a workspace made by its own
+`oc-box create --standalone` under rootless Podman, stock OpenCode 2.6.7 and
+synthetic models; the whole-run smoke used stand-ins for `podman exec`, the
+workspace owner and container identity. A control run lifted only the Unix
+socket rule: the sandboxed command then reached a socket in `/opt`, and with the
+rule it got `EPERM`.
+
+- **Debian 13, kernel 6.12.122 (Landlock ABI 6), Debian workspace, `e222509e`
+  and `683202c8`:** sandbox tests 50/50. Factory modules: 684 tests, with one
+  module needing `pyte` (15/15 once installed) and one test that did not expect
+  the sockets note (fixed in `683202c8`, rerun). Sandbox smoke 56/57, the same
+  with dependency preparation at 60/61: its Node check needs Node 24, and this
+  image has 20. Whole-run smoke 157/157, showing the sockets warning.
+- **Ubuntu 26.04, kernel 7.0.0-48 (ABI 8), Tumbleweed workspace, AppArmor's
+  user namespace restriction on:** sandbox smoke with preparation 61/61,
+  whole-run smoke 157/157, Factory modules 697/698 (`683202c8`) and, at
+  `9ab1ab6c`, the sandbox, agent, network and stage modules 193 with one skip.
+  Outside a container every launch was refused for user namespaces (AppArmor
+  denied `sys_admin` in the new one); the same modules then skip 65 tests
+  instead of failing. With the restriction off they ran there, including the
+  refusal of a real `io_uring` ring; the one failure was `npm` missing from the
+  guest. Workspaces refuse `io_uring` themselves through Podman's default
+  filter.
+
+One test, the approved package reaching later agents and check copies, failed
+about half of its runs on the Ubuntu guest by timing out. It uses a fake engine
+and failed the same way on unchanged `devel` (`307232ac`).
 
 Factory alerts and Factory over SSH (2026-12-28), before their rebase onto the
 merged fix rounds. On `7a943e19` the full suite (6152 tests, 11 skipped, Python
