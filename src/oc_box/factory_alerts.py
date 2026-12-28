@@ -9,6 +9,7 @@ import collections
 import contextlib
 import os
 import queue
+import re
 import stat
 import subprocess
 import threading
@@ -34,6 +35,11 @@ _SEND_SECONDS = 5
 # A program in the workspace can start runs, so what reaches the desktop is bounded.
 _KIND_SECONDS = 10
 _HOUR_LIMIT = 30
+# What D-Bus takes unescaped in an address value; ``;`` and ``,`` separate.
+_PLAIN = frozenset(
+    b"-_/.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
+_ONE_PATH = re.compile(r"unix:path=(?:[-0-9A-Za-z_/.]|%[0-9a-f]{2})+")
 
 
 def events(before, after):
@@ -66,6 +72,15 @@ def _trusted(path):
     )
 
 
+def _socket_address(path):
+    """The D-Bus address of the socket at ``path`` and of nothing else, or ""."""
+    value = "".join(
+        chr(byte) if byte in _PLAIN else f"%{byte:02x}" for byte in os.fsencode(path)
+    )
+    address = "unix:path=" + value
+    return address if _ONE_PATH.fullmatch(address) else ""
+
+
 def environment(environ):
     """What ``notify-send`` gets, or None without a session bus to reach.
 
@@ -76,13 +91,14 @@ def environment(environ):
     if not runtime.startswith("/"):
         runtime = ""
     bus = environ.get("DBUS_SESSION_BUS_ADDRESS", "")
-    if not (bus and all(part.startswith("unix:") for part in bus.split(";") if part)):
+    addresses = [part for part in bus.split(";") if part]
+    if not (addresses and all(part.startswith("unix:") for part in addresses)):
         bus = ""
         if runtime:
             path = os.path.join(runtime, "bus")
             with contextlib.suppress(OSError):
                 if stat.S_ISSOCK(os.stat(path).st_mode):
-                    bus = "unix:path=" + path
+                    bus = _socket_address(path)
     if not bus:
         return None
     chosen = {

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import unquote_to_bytes
 
 from oc_box import (
     factory_alerts,
@@ -116,6 +117,7 @@ class NotifierTests(unittest.TestCase):
             "tcp:host=example.org,port=1",
             "unix:path=/a;tcp:host=b,port=1",
             "",
+            ";",
         ):
             with self.subTest(address=address):
                 environ = {**runtime, "DBUS_SESSION_BUS_ADDRESS": address}
@@ -130,6 +132,25 @@ class NotifierTests(unittest.TestCase):
                 f"unix:path={self.runtime}/bus",
             )
         self.assertIsNone(factory_alerts.environment({"XDG_RUNTIME_DIR": "relative"}))
+
+    def test_a_runtime_folder_name_cannot_add_an_address(self):
+        # Every character D-Bus reads as a separator, and some it wants escaped.
+        for name in ("a;tcp:host=b,port=1", "x,guid=0", "~ %41", "\u00fc\n*"):
+            with self.subTest(name=name):
+                runtime = os.path.join(self.runtime, name)
+                os.mkdir(runtime)
+                with socket.socket(socket.AF_UNIX) as server:
+                    server.bind(os.path.join(runtime, "bus"))
+                    env = factory_alerts.environment({"XDG_RUNTIME_DIR": runtime})
+                address = env["DBUS_SESSION_BUS_ADDRESS"]
+                self.assertRegex(
+                    address, r"\Aunix:path=(?:[-0-9A-Za-z_/.]|%[0-9a-f]{2})+\Z"
+                )
+                self.assertEqual(
+                    unquote_to_bytes(address.removeprefix("unix:path=")),
+                    os.fsencode(os.path.join(runtime, "bus")),
+                )
+                self.assertEqual(env["XDG_RUNTIME_DIR"], runtime)
 
     def test_an_untrusted_program_is_not_run(self):
         program = Path(self.runtime, "notify-send")
