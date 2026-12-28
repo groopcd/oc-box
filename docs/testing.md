@@ -909,6 +909,31 @@ route against stock OpenCode 2.2.6, 2.4.0, 2.5.1 and 2.6.7 slowed the same way.
 No real API-key provider was exercised and no other distribution ran the
 sandbox.
 
+Factory alerts and Factory over SSH (2026-12-28), before their rebase onto the
+merged fix rounds. On `7a943e19` the full suite (6152 tests, 11 skipped, Python
+3.13) passed. The Factory orchestrator, screens, actions, `/factory` and Copilot
+smokes, the Studio orchestrator browser flows in Chromium and Firefox and with
+the real coordinator, and the live Studio smokes passed on it or on `52c416a1`,
+whose runtime code is the same. A disposable openSUSE Tumbleweed virtual machine
+(Linux 7.3.10, SELinux enforcing, rootless Podman 6.2.1, a standalone workspace,
+a scripted model) then ran `52c416a1`:
+
+- `notify-send` reached `dunst` for a plan to approve, a question, a failed run
+  and, with the owning window closed, a ready result. `oc-box stop` and
+  `--factory-alerts off` raised nothing.
+- The owning window showed the toast. Unfocused, `kitty` and WezTerm showed
+  OpenCode's notification through `podman exec`; `xfce4-terminal` (VTE 0.84)
+  showed none, also for the sequence sent by hand.
+- Through the documented forwarding-only key (OpenSSH 10.6: no shell, sftp,
+  other port or D-Bus socket), a mobile-emulated 360x740 Chromium approved a
+  plan, answered questions, reconnected after the tunnel dropped without
+  reloading or answering twice, and showed the command that then applied there.
+  A tunnel set up by hand to Studio started without `--ssh` had the full view.
+- The coordinator left after 30 minutes without requests, while the owning
+  window stayed open and polled.
+
+Not checked: a real phone or desktop, iOS, and the alert for an unfinished apply.
+
 ### Reviewed 5573965 candidate evidence
 
 The following is a review of retained evidence for clean
