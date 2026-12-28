@@ -980,6 +980,10 @@ class FakeOrchestrator:
             models=models,
         )
         run.view["agents"][0]["model"] = models["planner"]
+        if second := payload.get("reviewer2_model"):
+            run.view["models"] = {**models, "reviewer2": second}
+        if payload.get("reviewer_web"):
+            run.view["reviewer_web"] = True
         self._say(run, "planner", "prompt", payload["goal"])
         self._keys[key] = (dict(payload), run.view["id"])
         return {"run_id": run.view["id"]}
