@@ -11,7 +11,7 @@ non-extractable HMAC-SHA256 subkeys, commit-and-reveal iframe pairing, and
 host-side authority for destructive/secret operations.
 """
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 import hmac
 from importlib import import_module
@@ -2274,7 +2274,7 @@ def _auto_arm_settings(state, grant):
     return state.arm_manager_settings(grant)
 
 
-def _say_why_closed(terminal, owner, coordinator, expires_at=None):
+def _say_why_closed(terminal, owner, coordinator, expires_at=None, otherwise=None):
     """Say why Studio closed, unless the user closed it."""
     if not owners._foreground(owner):
         reason = "the workspace it was serving stopped"
@@ -2282,6 +2282,8 @@ def _say_why_closed(terminal, owner, coordinator, expires_at=None):
         reason = "its local web server stopped"
     elif expires_at is not None and monotonic() >= expires_at:
         reason = f"it reached its {LIVE_GRANT_SECONDS // 3600}-hour limit"
+    elif otherwise:
+        reason = otherwise
     else:
         return
     terminal.write(
@@ -2699,7 +2701,14 @@ def run_live_studio(
                 )
                 _say_why_closed(terminal, attached, coordinator, grant.expires_at)
                 return 0
-            except (EOFError, OSError, TimeoutError, termios.error):
+            except EOFError:
+                return 0  # The user ended the input.
+            except (OSError, TimeoutError, termios.error):
+                # Nothing more is written if the terminal is what failed.
+                with suppress(OSError, TimeoutError, termios.error):
+                    _say_why_closed(
+                        terminal, attached, coordinator, otherwise="of an error"
+                    )
                 return 0
         except KeyboardInterrupt:
             return 0

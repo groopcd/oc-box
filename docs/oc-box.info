@@ -1459,8 +1459,8 @@ status 0; run it again for a new link.
 
 It also says why if it closes for another reason you did not choose: the
 workspace it serves stops, its local web server stops, a ‘--read-only’
-or ‘--send-only’ read review is not approved, or Studio has been open
-for 12 hours.
+or ‘--send-only’ read review is not approved, Studio has been open for
+12 hours, or it hits an error.
 
 **Accessing Studio over SSH**
 
@@ -8242,20 +8242,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options266687
-Node: Lifecycle and persistence370983
-Node: Distribution images373637
-Node: Sessions and recovery379296
-Node: Devices and host permissions386266
-Node: Resource reports388623
-Node: Configuration and environment390985
-Node: Files412176
-Node: Exit status423174
-Node: Examples424582
-Node: Troubleshooting426750
-Node: Installation and manuals439505
-Node: Authors and license450296
-Node: See also450903
+Node: Options266705
+Node: Lifecycle and persistence371001
+Node: Distribution images373655
+Node: Sessions and recovery379314
+Node: Devices and host permissions386284
+Node: Resource reports388641
+Node: Configuration and environment391003
+Node: Files412194
+Node: Exit status423192
+Node: Examples424600
+Node: Troubleshooting426768
+Node: Installation and manuals439523
+Node: Authors and license450314
+Node: See also450921
 
 End Tag Table
 

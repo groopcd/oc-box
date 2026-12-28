@@ -30,6 +30,7 @@ class StudioLinkExpiryTests(unittest.TestCase):
         server_checks=None,
         grant=None,
         lost_while_serving=None,
+        error_while_serving=None,
         interactive=False,
         **options,
     ):
@@ -43,6 +44,11 @@ class StudioLinkExpiryTests(unittest.TestCase):
             if "server" in lost:
                 return False
             return server_checks is None or len(server) <= server_checks
+
+        def serve(*_args, **_kwargs):
+            lost.update({lost_while_serving} - {None})
+            if error_while_serving is not None:
+                raise error_while_serving
 
         def line(*, deadline, cancelled):
             if isinstance(key, BaseException):
@@ -94,11 +100,7 @@ class StudioLinkExpiryTests(unittest.TestCase):
                 "terminal",
                 return_value=contextlib.nullcontext(terminal if tty else None),
             ),
-            patch.object(
-                attach,
-                "_wait_interactive",
-                lambda *_args, **_kwargs: lost.update({lost_while_serving} - {None}),
-            ),
+            patch.object(attach, "_wait_interactive", serve),
             contextlib.redirect_stdout(out),
         ):
             code = attach.run_live_studio(
@@ -126,7 +128,13 @@ class StudioLinkExpiryTests(unittest.TestCase):
         for label, options in (
             ("Enter", {"key": b"\n"}),
             ("Ctrl-C", {"key": KeyboardInterrupt()}),
+            ("Ctrl-D", {"key": EOFError()}),
             ("served then closed", {**serving, "grant": self.grant(3600)}),
+            (
+                "input ended while serving",
+                {**serving, "grant": self.grant(3600)}
+                | {"error_while_serving": EOFError()},
+            ),
         ):
             with self.subTest(label):
                 text = self.run_studio(lifetime=30, **options)
@@ -159,6 +167,19 @@ class StudioLinkExpiryTests(unittest.TestCase):
                 "time limit",
                 {**serving, "grant": self.grant(-1)},
                 "it reached its 12-hour limit",
+            ),
+            (
+                "error while serving",
+                {**serving, "grant": self.grant(3600)}
+                | {"error_while_serving": OSError()},
+                "of an error",
+            ),
+            (
+                "error because the workspace went away",
+                {**serving, "grant": self.grant(3600)}
+                | {"lost_while_serving": "workspace"}
+                | {"error_while_serving": TimeoutError()},
+                workspace,
             ),
             (
                 "review declined",

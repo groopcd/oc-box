@@ -1296,7 +1296,8 @@ link.
 
 It also says why if it closes for another reason you did not choose: the
 workspace it serves stops, its local web server stops, a `--read-only` or
-`--send-only` read review is not approved, or Studio has been open for 12 hours.
+`--send-only` read review is not approved, Studio has been open for 12 hours, or
+it hits an error.
 
 **Accessing Studio over SSH**
 
