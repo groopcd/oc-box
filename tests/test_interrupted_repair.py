@@ -310,6 +310,13 @@ class GuidedRepairTest(unittest.TestCase):
                 self.assertEqual(
                     observer._titles(db, [first], capabilities), {parent: "x" * 80}
                 )
+                db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+                db.execute("UPDATE session_v2 SET title = CAST(x'6869EDA080' AS TEXT)")
+                db.set_authorizer(observer._authorizer(sqlite3))
+                self.assertEqual(
+                    observer._titles(db, [first], capabilities),
+                    {parent: "hi" + "\ufffd" * 3},
+                )
                 self.assertEqual(
                     observer._titles(db, [first], capabilities._replace(title=False)),
                     {},
@@ -795,6 +802,28 @@ class GuidedRepairTest(unittest.TestCase):
             self.assertRaisesRegex(repair.Unverified, "^specific$"),
         ):
             owner.worker("interrupted_repair_observer.py", {})
+
+    def test_discovery_reply_reaches_the_owner_with_cleaned_titles(self):
+        parent, child = "ses_parent", "ses_child"
+        found = ([], (2, 1, [child, "not a session"]), {parent: "Fix\x1b\u202e it"})
+        output = StringIO()
+        with (
+            patch.object(
+                observer,
+                "_request",
+                return_value=(Path("/demo"), Path("/db"), 2, None),
+            ),
+            patch.object(observer, "_read", return_value=found),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(observer._main(), 0)
+        owner = object.__new__(repair.Owner)
+        owner.version, owner.directory, owner.pid = "2.6.7", "/demo", 2
+        owner.data = {"home": "/home/demo"}
+        with patch.object(owner, "worker", return_value=json.loads(output.getvalue())):
+            self.assertEqual(owner.observe(), {})
+        self.assertEqual(owner.orphan_children, [child])
+        self.assertEqual(owner.titles, {parent: "Fix it"})
 
     def test_bad_flag_is_refused_before_journal_or_dispatch(self):
         for command in ("purge", "credentials", "tui"):
@@ -1654,7 +1683,7 @@ class GuidedRepairTest(unittest.TestCase):
             "1 skipped because the child or its parent session is currently active",
             text,
         )
-        self.assertIn(f"  {row['parent']}  (1 subagent)  Fix[31m the build\n", text)
+        self.assertIn(f"  {row['parent']}  (1 subagent)  'Fix[31m the build'\n", text)
         for hidden in ("\x1b", "\u202e", "\u200b"):
             self.assertNotIn(hidden, text)
         # Running shell row is accurately described as possibly active or stale (not falsely dropped).
@@ -1708,6 +1737,7 @@ class GuidedRepairTest(unittest.TestCase):
         self.assertEqual(rc2, 0)
         text2 = out2.getvalue()
         self.assertIn("Found 1 subagent job row(s) with no half-written reply", text2)
+        self.assertIn("Note: 1 subagent(s) are running without a half-written", text2)
         self.assertIn("Found 1 running shell job row(s)", text2)
 
     def test_observer_rejects_recovery_only_job_reference_and_non_leaf_in_discovery(

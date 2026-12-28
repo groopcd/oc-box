@@ -1790,7 +1790,7 @@ def guide_stopped(box, path, data, *, engine_env=None, now_ms=None):
     if not rows:
         if unfinished > 0:
             print(
-                "No orphaned shell or settled-subagent job rows were found. "
+                "No orphaned shell or subagent job rows were found. "
                 f"Found {unfinished} unfinished subagent session(s): start the workspace normally "
                 "and re-run 'oc-box sync --repair-interrupted' to review or discard them with 'guide' or 'discard'."
             )

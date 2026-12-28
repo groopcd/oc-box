@@ -961,7 +961,7 @@ def _print_orphan_hint(workspace_id, count, *, shell_count=None):
     )
     if shell_count is None:
         print(
-            f"Note: Found {count} running shell or settled-subagent job row(s) "
+            f"Note: Found {count} running shell or subagent job row(s) "
             "that can be cleared only while the workspace is stopped. "
             f"Quit the workspace and run:\n  {command}"
         )
@@ -992,8 +992,16 @@ def _print_running(skipped, titles):
     for session, count in counts.most_common():
         line = f"  {session}  ({count} subagent{'s' if count != 1 else ''})"
         if session in titles:
-            line += f"  {titles[session]}"
+            line += f"  {titles[session]!r}"
         print(line)
+
+
+def _print_between_replies(count):
+    if count:
+        print(
+            f"Note: {count} subagent(s) are running without a half-written reply "
+            "(waiting for a reply, or between steps). Let them finish or interrupt them."
+        )
 
 
 def guide(box, args):
@@ -1080,10 +1088,11 @@ def guide(box, args):
             orphan_count = getattr(owner, "orphan_job_count", 0)
             orphan_shells = getattr(owner, "orphan_shell_count", None)
             # A running subagent between replies has a job row but is not orphaned.
-            orphan_count -= sum(
+            between_replies = sum(
                 child in active | recent
                 for child in getattr(owner, "orphan_children", ())
             )
+            orphan_count -= between_replies
             eligible_all = [row for row in rows.values() if _candidate(row)]
             candidates = [
                 row
@@ -1107,6 +1116,7 @@ def guide(box, args):
                     print(
                         "No eligible interrupted subagent runs were verified. No sync was run."
                     )
+                _print_between_replies(between_replies)
                 if orphan_count > 0:
                     _print_orphan_hint(
                         data["id"], orphan_count, shell_count=orphan_shells
@@ -1120,6 +1130,7 @@ def guide(box, args):
                     "because the child or its parent is currently active."
                 )
                 _print_running(skipped, titles)
+            _print_between_replies(between_replies)
             all_resolved, _settled, discarded = _review_candidates(
                 owner, connection, candidates, box_error=box.BoxError
             )

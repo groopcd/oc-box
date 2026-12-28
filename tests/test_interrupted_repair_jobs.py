@@ -1287,7 +1287,7 @@ class InterruptedRepairJobsHostTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             text = out.getvalue()
             self.assertIn("No eligible interrupted subagent runs", text)
-            self.assertIn("4 running shell or settled-subagent job row(s)", text)
+            self.assertIn("4 running shell or subagent job row(s)", text)
             self.assertIn(
                 f"oc-box sync --repair-interrupted --workspace {_WORKSPACE_ID}",
                 text,

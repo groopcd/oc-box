@@ -797,9 +797,10 @@ _TAIL_SIZE_SQL = """
 SELECT m.seq, length(m.data) FROM main.session_message AS m WHERE m.session_id = ?
 ORDER BY m.seq DESC LIMIT 1
 """
-# Short enough that the largest reply stays within the host's private pipe bound.
+# Bytes, so a badly encoded title cannot fail the read. Titles are cut short to
+# keep ordinary replies well within the host's private pipe bound.
 _TITLE_SQL = """
-SELECT CASE WHEN typeof(title) = 'text' THEN substr(title, 1, 80) END
+SELECT CASE WHEN typeof(title) = 'text' THEN substr(CAST(title AS BLOB), 1, 320) END
 FROM main.session_v2 WHERE id = ?
 """
 _ORIGINAL_SQL = f"""
@@ -1141,7 +1142,7 @@ def _titles(connection, rows, capabilities):
     for top in {row.get("root", row["parent"]) for row in rows}:
         found = connection.execute(_TITLE_SQL, (top,)).fetchone()
         if found and found[0]:
-            titles[top] = found[0]
+            titles[top] = found[0].decode("utf-8", "replace")[:80]
     return titles
 
 
