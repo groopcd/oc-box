@@ -21,6 +21,7 @@ _ORCH_ACTIONS = {
     "stop-run",
     "stop-agent",
     "retry",
+    "fix",
     "pause-run",
     "resume-run",
     "diff",
@@ -196,6 +197,20 @@ def _orchestrator_commands(command, run_command):
         action="store_true",
         help="also send a message read from stdin",
     )
+    fix = run_command(
+        "fix",
+        "Start a fix round for a result with failed checks or requested changes: a "
+        "fixer works on it, then it is checked and reviewed again. Each round has "
+        "a model allowance of its own, and the previous result stays unless the "
+        "new one is complete and breaks no check.",
+    )
+    fix.add_argument(
+        "-m",
+        "--message",
+        action="store_true",
+        help="also send a message read from stdin",
+    )
+    fix.add_argument("--confirm", action="store_true", help="start the round")
     run_command("pause-run", "Start nothing new in a run; running turns finish.")
     run_command("resume-run", "Continue a paused run.")
     run_command("diff", "Print the combined changes.")
@@ -220,6 +235,12 @@ def _orchestrator_commands(command, run_command):
     )
     apply.add_argument(
         "--ack-findings", action="store_true", help="confirm the reviewers' objections"
+    )
+    apply.add_argument(
+        "--round",
+        type=int,
+        metavar="N",
+        help="the fix rounds the run had when you read it, as 'show' says",
     )
     run_command(
         "recover",
@@ -283,6 +304,8 @@ def _print_run(protocol, run):
     )
     if run.get("system_installs"):
         print(protocol.SYSTEM_INSTALLS_TEXT)
+    if latest := run.get("round"):
+        print(latest["text"])
     if usage := run.get("usage"):
         print("Used: " + usage["text"])
     print(
@@ -375,6 +398,8 @@ def _print_run(protocol, run):
         )
     if result := run["result"]:
         _print_result(protocol, run, result)
+    if {"action": "fix"} in run.get("offers", ()):
+        print(f"Start a fix round: oc-box factory fix {run['id']}")
     if run["state"] == "awaiting_plan":
         print(f"Start the agents: oc-box factory approve-plan {run['id']}")
     if protocol.keeps_work(run):
@@ -387,7 +412,8 @@ def _print_run(protocol, run):
 
 def _print_offers(protocol, run):
     """What the user can do about failed agents; the run waits for one of these."""
-    offers = run.get("offers")
+    # A fix round is offered for a finished result, which waits for nothing.
+    offers = [o for o in run.get("offers", ()) if o["action"] != "fix"]
     if not offers:
         return
     print("The run waits for you:")
@@ -407,9 +433,9 @@ def _print_offers(protocol, run):
 
 def _print_result(protocol, run, result):
     if __package__:
-        from .factory_terminal_orch import replaced_lines  # worded as the screens do
+        from .factory_terminal_orch import replaced_lines, round_lines
     else:
-        from factory_terminal_orch import replaced_lines
+        from factory_terminal_orch import replaced_lines, round_lines
 
     print(f"Result head: {result['head']} ({result['files_total']} files)")
     for file in result["files"]:
@@ -452,6 +478,8 @@ def _print_result(protocol, run, result):
                 f"    {finding['path']}:{finding['line'] or ''} "
                 f"{_indent(finding['text'])}"
             )
+    for line in round_lines(result):  # worded as the screens do
+        print(line)
     apply = result["apply"]
     for blocker in apply["blockers"]:
         if blocker != "state":
@@ -460,6 +488,8 @@ def _print_result(protocol, run, result):
         flags = "".join(f" --ack-{need}" for need in apply["needs"])
         for need in apply["needs"]:
             print("  " + protocol.NEEDS_TEXT[need])
+        if latest := run.get("round"):
+            flags = f" --round {latest['number']}{flags}"
         print(
             f"  Apply: oc-box factory apply {run['id']} --head {result['head']}{flags}"
         )
@@ -524,7 +554,7 @@ def _orchestrate(box, client, path, data, args):
         text = _read_text(box, protocol.MESSAGE_BYTES, "message")
     elif action == "answer":
         text = _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
-    elif action == "retry":
+    elif action in ("retry", "fix"):
         limit = protocol.MESSAGE_BYTES
         text = _read_text(box, limit, "message") if args.message else ""
 
@@ -631,7 +661,7 @@ def _orchestrate(box, client, path, data, args):
             print(f"{item['model']}  {item['label']}{note}")
     elif action == "show":
         deadline = time.monotonic() + _LOAD_WAIT
-        run = {**run, "extras": True}
+        run = {**run, "extras": True, "rounds": True}
         shown = ask("orch_run", run)
         while (  # a ready run without its result is still being read
             view["owner"]
@@ -682,6 +712,25 @@ def _orchestrate(box, client, path, data, args):
         }
         write("orch_retry_agent", payload, view)
         print(f"Attempt {attempt} of {protocol.ATTEMPTS} started; 'show' follows it.")
+    elif action == "fix":
+        shown = ask("orch_run", {**run, "extras": True, "rounds": True})["run"]
+        number = (shown.get("round") or {}).get("number", 0)
+        if {"action": "fix"} not in shown.get("offers", ()):
+            used = number >= protocol.ROUNDS
+            code = "rounds-used" if used else "not-offered"
+            raise box.BoxError(client.ERRORS[code])
+        if not args.confirm:
+            raise box.BoxError(f"{protocol.FIX_TEXT} Add --confirm to start it.")
+        payload = {
+            **run,
+            "head": shown["result"]["head"],
+            "round": number + 1,
+            "message": text,
+        }
+        write("orch_fix", payload, view)
+        print(
+            f"Fix round {number + 1} of {protocol.ROUNDS} started; 'show' follows it."
+        )
     elif action in ("stop-run", "pause-run", "resume-run", "discard"):
         # Also asked here: a coordinator of an older release would discard it.
         if action == "discard" and any(
@@ -760,6 +809,8 @@ def _orchestrate(box, client, path, data, args):
             }
             if args.ack_replaced:  # an older coordinator takes no such key
                 payload["ack_replaced"] = True
+            if args.round is not None:
+                payload["result_round"] = args.round
             write("orch_apply", payload, view)
         else:
             write("orch_recover", run, view)

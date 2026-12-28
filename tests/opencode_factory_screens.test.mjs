@@ -191,6 +191,7 @@ test("rule 3: a changed plan, result or request is told apart, and nothing may f
     assert.ok(changed(kind, { run: { ...run, result: { ...run.result, head: "c".repeat(40) } } }))
   }
   assert.ok(changed("notes", { run: { ...run, notes: [...run.notes, { seq: 4 }] } }))
+  assert.ok(changed("result", { run: { ...run, round: { number: 1 } } })) // may add objections
   const request = run.requests[0]
   assert.ok(changed("question", { run: { ...reply.run, requests: [] } }, "q1"))
   assert.ok(changed("question", { run: { ...reply.run, requests: [{ ...request, held: false }] } }, "q1"))

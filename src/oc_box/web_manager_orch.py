@@ -65,6 +65,7 @@ def _words(run):
         "network": protocol.NETWORK_WARNING,
         "attempts": protocol.ATTEMPTS,
         "retry_warning": protocol.RETRY_WARNING,
+        "fix": protocol.FIX_TEXT,
         "dropped": protocol.DROPPED_TEXT,
         "check_replaced": protocol.CHECK_REPLACED_TEXT,
         "check_restored": protocol.CHECK_RESTORED_TEXT,
@@ -145,7 +146,7 @@ def _view(client, state_root, path, workspace_id, generation, payload):
         run = client.orch(
             workspace_id,
             "orch_run",
-            {"run_id": run_id, "extras": True},
+            {"run_id": run_id, "extras": True, "rounds": True},
             state_root=state_root,
             generation=snapshot["generation"],
         )["run"]

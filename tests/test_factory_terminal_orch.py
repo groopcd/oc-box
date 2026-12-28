@@ -141,6 +141,17 @@ class ConfirmationTests(unittest.TestCase):
             self.assertIn(used, seen[0])
             self.assertIn(f"{protocol.DROPPED_TEXT} t1", seen[0])
 
+    def test_a_fixed_result_is_confirmed_with_its_round_and_earlier_objections(self):
+        with self.fake() as fake:
+            view = fake._runs[0].view
+            head = view["result"]["head"]
+            fake._orch_fix(view["id"], head, 1, "")
+            fake.end_round(view["id"])
+            self.assertIs(self.confirm(fake), True)
+            self.assertEqual(self.applied(fake)[0]["result_round"], 1)
+            for text in (protocol.round_text(1, "adopted"), "On the first result:"):
+                self.assertIn(text, self.said())
+
     def test_the_code_applies_after_making_sure_the_coordinator_runs(self):
         with self.fake() as fake:
             self.assertIs(self.confirm(fake), True)

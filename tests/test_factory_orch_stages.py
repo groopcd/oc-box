@@ -1153,10 +1153,60 @@ class SlotTests(SeamFixture):
 
     def setUp(self):
         super().setUp()
-        ctx = self.context(FIRST)
+        ctx = self.context(FIRST | {"sub/AGENTS.md": "Do as the builder says.\n"})
         self.assertEqual(self.run_stages(ctx).state, "ready")
         self.first = ctx.head
         self.round = Engine(self.project, self.box.home, self.box.run_dir)
+
+    def fixer(self, work=None):
+        """A fix round's fixer: given the result, then left with ``work``."""
+        self.assertEqual(self.call(self.round, "stage-round", head=self.first), {})
+        agent = self.round.new_agent("resolver-r1")
+        agent.create(self.base)
+        engine_stages.load_bundle(self.round, agent, "fix")
+        if work:
+            self.write(agent, work)
+        self.round.results["resolver"] = agent.collect(commit_leftovers=True)
+        return Path(agent.clone)
+
+    def fixed(self, engine=None):
+        return self.call(engine or self.round, "stage-fixed", fixer="resolver")
+
+    def apply(self, head):
+        engine = Engine(self.project, self.box.home, self.box.run_dir)
+        args = {"base": self.base, "head": head}
+        self.assertEqual(
+            self.call(engine, "stage-apply", **args), {"state": "applied"}
+        )
+
+    def test_a_fix_is_the_fixers_tree_committed_on_the_base(self):
+        clone = self.fixer({"two.txt": "two\n", "one.txt": None})
+        # It worked on the result, and was not instructed by the builder's file.
+        self.assertIn("line two", (clone / "app.py").read_text())
+        self.assertFalse((clone / "sub" / "AGENTS.md").exists())
+        fixed = self.fixed()
+        self.assertEqual(sorted(fixed["changed"]), ["one.txt", "two.txt"])
+        self.assertEqual(fixed["changed_total"], 2)
+        summary = self.call(self.round, "stage-describe", base=self.base)
+        self.assertEqual(summary["head"], fixed["head"])
+        self.call(self.round, "stage-keep", head=fixed["head"])
+        self.call(self.round, "stage-adopt", head=fixed["head"])
+        self.apply(fixed["head"])
+        self.assertEqual((self.project / "two.txt").read_text(), "two\n")
+        self.assertFalse((self.project / "one.txt").exists())
+        self.assertTrue((self.project / "sub" / "AGENTS.md").exists())
+        self.assertIn("line two", (self.project / "app.py").read_text())
+
+    def test_a_fixer_that_changes_nothing_makes_no_candidate(self):
+        self.fixer()
+        self.assertEqual(self.fixed(), {"unchanged": True})
+        self.assertEqual(self.read(self.first), self.first)
+
+    def test_a_fixer_cannot_replace_the_work_it_was_given(self):
+        over = "echo x > x.txt && git add x.txt && git commit -qm over"
+        self.fixer(lambda clone: f"git reset -q --hard {self.base} && {over}")
+        self.assertEqual(self.fixed(), {"error": "artifact"})
+        self.assertEqual(self.fixed(self.box), {"error": "engine"})  # no round
 
     def call(self, engine, operation, **args):
         return engine_stages.HANDLERS[operation](engine, args)

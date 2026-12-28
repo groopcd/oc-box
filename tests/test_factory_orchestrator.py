@@ -61,6 +61,7 @@ class ProtocolTests(unittest.TestCase):
             "orch_message": {**agent, "text": "line\nline"},
             "orch_stop_agent": agent,
             "orch_retry_agent": {**agent, "attempt": 2, "message": ""},
+            "orch_fix": {**run, "head": HEAD, "round": 1, "message": ""},
             "orch_stop": run,
             "orch_pause": run,
             "orch_resume": run,
@@ -95,6 +96,14 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(protocol.valid_request(action, {}))
         self.assertTrue(protocol.valid_request("orch_run", {**run, "extras": True}))
         self.assertFalse(protocol.valid_request("orch_run", {**run, "extras": False}))
+        self.assertTrue(protocol.valid_request("orch_run", {**run, "rounds": True}))
+        self.assertFalse(protocol.valid_request("orch_run", {**run, "rounds": 1}))
+        for number in (0, protocol.ROUNDS + 1, True):
+            fix = {**good["orch_fix"], "round": number}
+            self.assertFalse(protocol.valid_request("orch_fix", fix))
+        for number, valid in ((0, True), (2, True), (3, False), (None, False)):
+            apply = {**good["orch_apply"], "result_round": number}
+            self.assertEqual(protocol.valid_request("orch_apply", apply), valid)
         for attempt in (1, protocol.ATTEMPTS + 1, True):
             retry = {**agent, "attempt": attempt, "message": ""}
             self.assertFalse(protocol.valid_request("orch_retry_agent", retry))

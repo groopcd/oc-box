@@ -124,6 +124,8 @@ export const REFUSED_TEXT = {
   "request-later": "That question is not shown yet. Answer the ones shown first.",
   "agent-finished": "That agent has already finished.",
   "not-retryable": "That task cannot be retried now. Read the run again.",
+  "not-offered": "That is not offered for this run now. Read the run again.",
+  "rounds-used": "This run has had both of its fix rounds.",
   "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
   "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
   "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
@@ -500,6 +502,8 @@ export const RETRY_WARNING = "It starts over in a fresh copy. What the last atte
   "such as posts through tools or installed packages, is not undone."
 export const DROPPED_TEXT = "Dropped tasks, not in these changes"
 export const RETRY_SHORT = "Posts and installs are not undone" // a dialog cuts a longer line
+export const ROUNDS = 2
+export const FIX_SHORT = "150 requests, 4M tokens; posts are not undone"
 export const NETWORK_WARNING = "The agent can send data to this site."
 // What an agent asks for and what approving it does, by the request's action.
 export const REQUEST_WORDS = {
@@ -615,7 +619,8 @@ export function stateText(run) {
 export function stageDetail(run) {
   const stage = run.stages.find((item) => item.state === "active" || item.state === "failed") ?? run.stages.at(-1)
   const counts = stage?.state === "active" && (stage.id === "plan" || stage.id === "build")
-  if (!stage?.detail || (counts && !run.offers?.length)) return "" // a held builder is said
+  // A held builder is said, and what a fix round is at.
+  if (!stage?.detail || (counts && !run.offers?.length && !run.round?.kind)) return ""
   return `${word(STAGE_NAMES, stage.id)}: ${one(stage.detail)}`
 }
 
@@ -671,6 +676,7 @@ export function runLines(run) {
   add(run.stages.map((stage) => word(STAGE_NAMES, stage.id) + (STAGE_MARKS[stage.state] ?? "")).join(" → "), "muted")
   add(stateText(run), run.recoverable ? "warn" : "base")
   if (run.recoverable) add(`  oc-box factory recover ${name(run.id)}`, "warn")
+  if (run.round) add(one(run.round.text), "warn")
   const detail = stageDetail(run)
   if (detail) add(detail, "muted")
   if (run.usage) add(`Used: ${one(run.usage.text)}`, "muted")
@@ -701,6 +707,7 @@ export function runLines(run) {
     add(`Changes · ${counted(result.files_total, "file")} · ${result.flags_total} flagged · ` +
       (result.checks.map((check) => `${name(check.name)} ${name(check.state)}`).join(", ") || "no checks"))
     for (const review of result.reviews) add(`Reviewer ${name(review.agent_id).slice(1)}: ${word(DECISIONS, review.decision)}`)
+    if (earlierLines(result).length) add("Earlier objections still need acknowledging (r reads them)", "warn")
     if (run.state === "ready") {
       for (const [severe, text] of blockerNotes(run)) add(text, severe ? "error" : "warn")
     }
@@ -777,9 +784,29 @@ export const conflictOutcome = (run) => {
   return run.state === "combining" ? "being resolved" : "not resolved"
 }
 
+function reviewLines(review) {
+  const lines = [`  Reviewer ${name(review.agent_id).slice(1)}: ${word(DECISIONS, review.decision)}`]
+  if (review.notes) lines.push(quote(review.notes))
+  for (const finding of review.findings) {
+    lines.push(`    ${name(finding.path)}${finding.line ? `:${finding.line}` : ""}`, quote(finding.text))
+  }
+  return lines
+}
+
+// The objections reviewers had to results that fix rounds replaced or did not adopt.
+export function earlierLines(result) {
+  return (result.earlier ?? []).flatMap((entry) => entry.reviews
+    .filter((review) => review.decision === "changes-requested")
+    .flatMap((review) => [
+      `  On ${entry.round ? `the result of fix round ${entry.round}` : "the first result"}:`,
+      ...reviewLines(review),
+    ]))
+}
+
 export function resultText(run) {
   const result = run.result
-  const lines = [`Changes · ${counted(result.files_total, "file")}`]
+  const lines = run.round ? [one(run.round.text), ""] : []
+  lines.push(`Changes · ${counted(result.files_total, "file")}`)
   for (const file of result.files) {
     const delta = file.added === null || file.removed === null ? "binary" : `+${file.added} -${file.removed}`
     lines.push(`  ${name(file.status)} ${name(file.path)}  ${delta}`)
@@ -805,13 +832,15 @@ export function resultText(run) {
     lines.push(...replacedLines(check))
   }
   lines.push("", "Reviews")
-  for (const review of result.reviews) {
-    lines.push(`  Reviewer ${name(review.agent_id).slice(1)}: ${word(DECISIONS, review.decision)}`)
-    if (review.notes) lines.push(quote(review.notes))
-    for (const finding of review.findings) {
-      lines.push(`    ${name(finding.path)}${finding.line ? `:${finding.line}` : ""}`, quote(finding.text))
+  for (const review of result.reviews) lines.push(...reviewLines(review))
+  if (result.round_files?.length) {
+    lines.push("", "Changed by the fix rounds' last result", ...result.round_files.map((path) => `  ${name(path)}`))
+    if (result.round_files_total > result.round_files.length) {
+      lines.push(`  … ${result.round_files_total - result.round_files.length} more`)
     }
   }
+  const objected = earlierLines(result)
+  if (objected.length) lines.push("", "Earlier objections · they still need acknowledging", ...objected)
   if (run.state === "ready") lines.push("", ...blockerNotes(run).map(([, text]) => text))
   return lines.join("\n")
 }
@@ -889,6 +918,10 @@ export const builders = (run) => (ACTIVE_STATES.includes(run.state)
 export const stoppableAgents = (run) => [...builders(run), ...offeredFor(run, "drop")]
 export const retryAgent = (ask, run, agent, message, generation) => write(ask, "orch_retry_agent",
   { run_id: run.id, agent_id: agent.id, attempt: agent.attempt + 1, message }, generation)
+export const fixable = (run) => (run.offers ?? []).some((offer) => offer.action === "fix")
+export const roundNumber = (run) => run.round?.number ?? 0
+export const fixRun = (ask, run, message, generation) => write(ask, "orch_fix",
+  { run_id: run.id, head: run.result.head, round: roundNumber(run) + 1, message }, generation)
 export const approvable = (run) => run.state === "awaiting_plan" && Boolean(run.plan)
 export const appliable = (run) =>
   run.state === "ready" && Boolean(run.result?.apply.allowed) && !run.recoverable
@@ -970,7 +1003,8 @@ export const binding = {
   // A plan that waits is bound to its coordinator too: the approval names both.
   plan: ({ run, generation }) =>
     JSON.stringify([run.plan?.revision, run.state === "awaiting_plan" && generation]),
-  result: ({ run }) => String(run.result?.head),
+  // A round that is not adopted keeps the head but adds to what is read.
+  result: ({ run }) => `${run.result?.head} ${roundNumber(run)}`,
   diff: ({ run }) => String(run.result?.head),
   output: ({ run }) => String(run.result?.head),
   notes: ({ run }) => String(run.notes.at(-1)?.seq ?? 0),

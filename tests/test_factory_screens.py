@@ -158,7 +158,7 @@ class ScreenRuleTests(unittest.TestCase):
             "CHECK_REPLACED_TEXT CHECK_RESTORED_TEXT CHECK_LOST_TEXT "
             "SERVERS_TITLE SERVERS_WARNING "
             "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE PROJECT_REMOTE_TEXT "
-            "PROJECT_LOCAL_TEXT ATTEMPTS RETRY_WARNING DROPPED_TEXT"
+            "PROJECT_LOCAL_TEXT ATTEMPTS RETRY_WARNING DROPPED_TEXT ROUNDS FIX_SHORT"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("
@@ -204,6 +204,17 @@ class ScreenRuleTests(unittest.TestCase):
         dropped = [{"id": "t2", "name": "Two"}]
         views.append({**done, "result": {**done["result"], "dropped": dropped}})
         self.assertIn(protocol.DROPPED_TEXT, factory_terminal_orch._result_text(views[-1]))
+        finding = {"path": "a.py", "line": 3, "text": "No test."}
+        objection = {"agent_id": "r2", "decision": "changes-requested"}
+        objection |= {"findings": [finding], "notes": "Add one."}
+        rounds = {"earlier": [{"round": 0, "reviews": [objection]}]}
+        rounds |= {"round_files": ["a.py"], "round_files_total": 3}
+        latest = {"number": 1, "limit": 2, "kind": None, "outcome": "adopted"}
+        latest["text"] = protocol.round_text(1, "adopted")
+        views.append({**done, "round": latest, "result": {**done["result"], **rounds}})
+        fixed = factory_terminal_orch._result_text(views[-1])
+        for text in (latest["text"], "On the first result:", "No test.", "2 more"):
+            self.assertIn(text, fixed)
         screens = node(
             "console.log(JSON.stringify(input.map((run) => "
             "run.result && rules.resultText(run))))",

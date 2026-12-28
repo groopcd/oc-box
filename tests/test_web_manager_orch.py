@@ -373,6 +373,24 @@ class StudioOrchestratorTests(unittest.TestCase):
                 self.assertEqual(reply["code"], "unavailable", action)
         self.assertEqual(fake.calls, [])
 
+    def test_a_fix_round_is_offered_worded_and_passed_on(self):
+        fake = self.fake("ready")
+        row = self.read(self.text("view"))["snapshot"]["runs"][0]
+        payload = {"run_id": row["id"], "revision": -1}
+        view = self.read(self.text("view", payload, generation=fake.generation))
+        self.assertIn({"action": "fix"}, view["run"]["offers"])
+        self.assertEqual(view["words"]["fix"], protocol.FIX_TEXT)
+        sent = {"run_id": row["id"], "head": view["run"]["result"]["head"]}
+        sent |= {"round": 1, "message": "Keep it small."}
+        with patch.object(factory_orch_daemon, "ensure", Mock()):
+            reply = self.write(
+                self.text("orch_fix", sent, generation=fake.generation)
+            )
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual(fake.calls, [("orch_fix", sent)])
+        view = self.read(self.text("view", payload, generation=fake.generation))
+        self.assertEqual(view["run"]["round"]["kind"], "fix")
+
     def test_every_write_ensures_the_coordinator_and_reads_never_do(self):
         fake = self.fake()
         run_id = self.read(self.text("view"))["snapshot"]["runs"][0]["id"]

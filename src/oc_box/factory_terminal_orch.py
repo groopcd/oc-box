@@ -207,7 +207,8 @@ def stage_detail(run):
     # The plan's approval and the builders' counts are already on screen, but
     # not what a held builder waits for.
     counts = stage["state"] == "active" and stage["id"] in ("plan", "build")
-    if not stage["detail"] or counts and not run.get("offers"):
+    fixing = (run.get("round") or {}).get("kind")  # says what the round is at
+    if not stage["detail"] or counts and not (run.get("offers") or fixing):
         return ""
     return f"{STAGE_NAMES[stage['id']]}: {_one(stage['detail'])}"
 
@@ -266,10 +267,41 @@ def replaced_lines(check):
     return [*runs, f"    {protocol.CHECK_REPLACED_TEXT}: {before}"]
 
 
+def earlier_lines(result):
+    """The objections reviewers had to results that fix rounds replaced or did
+    not adopt. Applying still needs them acknowledged."""
+    lines = []
+    for entry in result.get("earlier", []):
+        judged = "the first result"
+        if entry["round"]:
+            judged = f"the result of fix round {entry['round']}"
+        for review in entry["reviews"]:
+            if review["decision"] == "changes-requested":
+                lines.append(f"  On {judged}:")
+                lines.extend(_review_lines(review))
+    return lines
+
+
+def round_lines(result):
+    """What a result says about its fix rounds, besides what its reviews say."""
+    lines = []
+    if files := result.get("round_files"):
+        lines.append("Changed by the fix rounds' last result")
+        lines.extend(f"  {_one(path)}" for path in files)
+        if (more := result["round_files_total"] - len(files)) > 0:
+            lines.append(f"  … {more} more")
+    if objected := earlier_lines(result):
+        lines.append("Earlier objections · they still need acknowledging")
+        lines.extend(objected)
+    return lines
+
+
 def _result_text(run):
     result = run["result"]
     plural = "" if result["files_total"] == 1 else "s"
     lines = [f"\nChanges · {result['files_total']} file{plural}"]
+    if latest := run.get("round"):
+        lines.insert(0, f"\n{latest['text']}")
     for item in result["files"]:
         delta = (
             "binary"
@@ -308,6 +340,7 @@ def _result_text(run):
     lines.append("Reviews")
     for review in result["reviews"]:
         lines.extend(_review_lines(review))
+    lines.extend(round_lines(result))
     if run["state"] == "ready":
         lines.extend(text for _, text in blocker_notes(run))
     return "\n".join(lines) + "\n"
@@ -409,6 +442,7 @@ def _objections_text(result):
     for review in result["reviews"]:
         if review["decision"] == "changes-requested":
             lines.extend(_review_lines(review))
+    lines.extend(earlier_lines(result))
     return "\n".join(lines) + "\n"
 
 
@@ -594,6 +628,8 @@ class _Confirm:
         }
         if acknowledged["replaced"]:  # an older coordinator takes no such key
             payload["ack_replaced"] = True
+        if latest := run.get("round"):  # the rounds that were shown here
+            payload["result_round"] = latest["number"]
         return self.change(
             "orch_apply",
             payload,
@@ -604,7 +640,8 @@ class _Confirm:
     def confirm(self, run_id, head, generation):
         """True once applied; a refusal code where the request no longer holds or
         the change was refused; None where the user did not go through with it."""
-        reply = self.read("orch_run", {"run_id": run_id, "extras": True})
+        read = {"run_id": run_id, "extras": True, "rounds": True}
+        reply = self.read("orch_run", read)
         if problem := apply_problem(reply, head, generation):
             return problem
         run = reply["run"]

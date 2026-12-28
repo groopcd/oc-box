@@ -189,6 +189,10 @@ def _finished(agent):
     return agent["state"] in protocol.FINISHED_AGENT_STATES
 
 
+def _round_number(run):
+    return (run.get("round") or {}).get("number", 0)
+
+
 def _offer(run, action, agent_id):
     """Whether the coordinator offers it; an older one offers nothing."""
     offer = {"action": action, "agent_id": agent_id}
@@ -415,8 +419,7 @@ def result_content(run):
         elif check["argv"]:
             command = _line(command_text(check["argv"]))
             parts.append((f"    {command}\n", "$text-muted"))
-    head("Reviews")
-    for review in result["reviews"]:
+    def reviewed(review):
         word, colour = _DECISIONS[review["decision"]]
         parts.append(f"  Reviewer {review['agent_id'][1:]}: ")
         parts.append((word + "\n", colour))
@@ -428,6 +431,26 @@ def result_content(run):
                 where += f":{finding['line']}"
             parts.append((f"    {where}\n", "$warning"))
             parts.append(_block(finding["text"], "      ") + "\n")
+
+    head("Reviews")
+    for review in result["reviews"]:
+        reviewed(review)
+    if files := result.get("round_files"):
+        head("Changed by the fix rounds' last result")
+        for path in files:
+            parts.append(f"  {_line(path)}\n")
+        more(result["round_files_total"], len(files))
+    if objected := [
+        (entry["round"], review)
+        for entry in result.get("earlier", [])
+        for review in entry["reviews"]
+        if review["decision"] == "changes-requested"
+    ]:
+        head("Earlier objections · they still need acknowledging")
+        for number, review in objected:
+            judged = f"fix round {number}" if number else "the first result"
+            parts.append((f"  On {judged}:\n", "$text-muted"))
+            reviewed(review)
     apply = result["apply"]
     if run["state"] == "ready":
         head("Apply")
@@ -953,6 +976,7 @@ class _ApplyReview(_OrchModal):
             or run["state"] != "ready"
             or run["result"] is None
             or run["result"]["head"] != self.head
+            or _round_number(run) != _round_number(self.run)
         ):
             problem = "These results changed. Close and read them again."
         elif not run["result"]["apply"]["allowed"]:
@@ -970,6 +994,8 @@ class _ApplyReview(_OrchModal):
         }
         if "replaced" in self.needs:  # an older coordinator takes no such key
             payload["ack_replaced"] = self._ack("replaced")
+        if latest := self.run.get("round"):  # the rounds that were read here
+            payload["result_round"] = latest["number"]
         self.write("orch_apply", payload, "Apply requested.")
 
 
@@ -1548,6 +1574,7 @@ class OrchPanel(Vertical, can_focus=True):
         Binding("v", "diff", "Diff", show=False),
         Binding("o", "output", "Check output", show=False),
         Binding("a", "apply", "Apply", show=False),
+        Binding("f", "fix", "Fix", show=False),
         Binding("R", "recover", "Recover apply", show=False),
         Binding("D", "discard", "Discard", show=False),
         Binding("escape", "back", "Runs", show=False),
@@ -1627,6 +1654,7 @@ class OrchPanel(Vertical, can_focus=True):
                 ("start_factory", "g", "Start Factory"),
                 ("recover", "R", "Recover apply"),
                 ("apply", "a", "Apply"),
+                ("fix", "f", "Fix"),
                 ("plan", "p", "Plan"),
                 ("transcript", "t", "Transcript"),
                 ("message", "m", "Message"),
@@ -1865,7 +1893,7 @@ class OrchPanel(Vertical, can_focus=True):
                     run = client.orch(
                         scope[0],
                         "orch_run",
-                        {"run_id": target, "extras": True},
+                        {"run_id": target, "extras": True, "rounds": True},
                         **options,
                     )["run"]
                 except client.FactoryError as error:
@@ -2096,6 +2124,8 @@ class OrchPanel(Vertical, can_focus=True):
             parts.append(Content.styled(protocol.SYSTEM_INSTALLS_TEXT, "$warning"))
         if usage := run.get("usage"):
             parts.append(Content.styled(f"Used: {usage['text']}", "$text-muted"))
+        if latest := run.get("round"):
+            parts.append(Content.styled(_line(latest["text"]), "$warning"))
         if detail := stage_detail(run):
             parts.append(Content.styled(_line(detail), "$warning"))
         if waiting:
@@ -2409,7 +2439,13 @@ class OrchPanel(Vertical, can_focus=True):
             return listing and self._selected is not None
         if action == "start_factory":
             return writer and bool(self._saved) and self.snapshot is None
-        if listing and action in ("message", "stop_agent", "retry", "transcript"):
+        if listing and action in (
+            "message",
+            "stop_agent",
+            "retry",
+            "transcript",
+            "fix",
+        ):
             return False
         run = self._run
         if run is None or self.snapshot is None:
@@ -2438,6 +2474,8 @@ class OrchPanel(Vertical, can_focus=True):
             )
         if action == "transcript":
             return agent is not None
+        if action == "fix":
+            return writer and {"action": "fix"} in run.get("offers", ())
         if action == "plan":
             return run["plan"] is not None
         if action == "diff":
@@ -2479,6 +2517,7 @@ class OrchPanel(Vertical, can_focus=True):
             "diff",
             "output",
             "apply",
+            "fix",
             "recover",
             "discard",
             "back",
@@ -2797,8 +2836,57 @@ class OrchPanel(Vertical, can_focus=True):
             ),
         )
 
+    def action_fix(self):
+        if self._writing():
+            return
+        run_id, head = self._run["id"], self._run["result"]["head"]
+        number = _round_number(self._run) + 1
+
+        def build(text):
+            return (
+                "orch_fix",
+                {"run_id": run_id, "head": head, "round": number, "message": text},
+                f"Fix round {number} requested.",
+            )
+
+        def still(run):
+            return (
+                run is not None
+                and {"action": "fix"} in run.get("offers", ())
+                and run["result"] is not None
+                and run["result"]["head"] == head
+                and _round_number(run) + 1 == number
+            )
+
+        self._push(
+            _TextInput(
+                self._scope,
+                self.snapshot["generation"],
+                run_id,
+                title=f"Start fix round {number} of {protocol.ROUNDS}?",
+                context=f"{protocol.FIX_TEXT}\nA message for the fixer is optional.",
+                label="Start fix round",
+                limit=protocol.MESSAGE_BYTES,
+                build=build,
+                check=still,
+                gone=error_text("not-offered"),
+                optional=True,
+            )
+        )
+
     def action_stop_run(self):
         if self._writing():
+            return
+        if (self._run.get("round") or {}).get("kind"):
+            self._confirm(
+                title="Stop this fix round?",
+                text="Its agents end, and the previous result is kept. "
+                "The round still counts.",
+                label="Stop round",
+                action="orch_stop",
+                payload={"run_id": self._run["id"]},
+                check=lambda run: run is not None and _active(run),
+            )
             return
         self._confirm(
             title="Stop this run?",

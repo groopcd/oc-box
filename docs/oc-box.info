@@ -2367,6 +2367,7 @@ coordinator when needed, so ‘oc-box factory serve’ is not required.
      oc-box factory approve-plan RUN_ID
      oc-box factory answer RUN_ID q1 once
      oc-box factory diff RUN_ID
+     oc-box factory fix RUN_ID --confirm
      oc-box factory apply RUN_ID --head HEAD_COMMIT
 
 Options of ‘goal’:
@@ -2894,9 +2895,10 @@ builders and reviewers, agents at once, plan approval and permissions |
 | One run | read ‘p’ plan, ‘r’ results, ‘d’ changes, ‘w’ waiting
 questions, ‘t’ transcripts, ‘o’ check output, ‘n’ notes; ‘z’ pause or
 resume; ‘g’ message an agent; ‘e’ retry a failed agent; ‘s’ stop an
-agent or the run, or drop a failed task; ‘y’ apply; ‘x’ discard; ‘X’
-remove | | A question | ‘o’ allow once (approve a package or service),
-‘R’ allow for this run, ‘d’ deny, with an optional reply |
+agent, the run or a fix round, or drop a failed task; ‘f’ start a fix
+round; ‘y’ apply; ‘x’ discard; ‘X’ remove | | A question | ‘o’ allow
+once (approve a package or service), ‘R’ allow for this run, ‘d’ deny,
+with an optional reply |
 
 A plan or a question is approved or allowed only after all of it has
 been on screen, a second after the last row.  Jumping to the end does
@@ -2928,11 +2930,12 @@ that offers ‘/factory’ is open, any program in the workspace, outside
 the agents' sandboxes, can use what these screens use.  It can start
 Factory and paid runs on your host, read runs, **approve plans and
 answer permission questions and package and service requests, those for
-system packages included**, message, stop, retry, discard and remove
-finished runs.  Its runs keep the workspace running until they end; one
-that waits for you or is paused does not end by itself, and ‘oc-box
-stop’ ends it.  It can also draw a look-alike over your terminal.  It
-cannot confirm an apply, or start a run with ‘--supervisor-installs’.
+system packages included**, message, stop, retry, start fix rounds,
+discard and remove finished runs.  Its runs keep the workspace running
+until they end; one that waits for you or is paused does not end by
+itself, and ‘oc-box stop’ ends it.  It can also draw a look-alike over
+your terminal.  It cannot confirm an apply, or start a run with
+‘--supervisor-installs’.
 
 To turn this off, save ‘oc-box preferences --factory off’ for the
 workspace, or start once with ‘--no-factory’; there is then no
@@ -2971,8 +2974,9 @@ as not tested.  Checks run the combined code, including tests the agents
 changed, so a pass is only as good as those tests.
 
 A failed check fails the run, which names it, and those changes can
-never be applied.  The run keeps its work until you discard it: ‘diff’
-and ‘show’ still give the diff, the changed and flagged files and the
+never be applied; a fix round can make new ones (see ‘factory — fix
+rounds’).  The run keeps its work until you discard it: ‘diff’ and
+‘show’ still give the diff, the changed and flagged files and the
 reviews, and ‘output RUN_ID CHECK’ what the checks printed.  As for
 changes waiting to be applied, review findings and check output last
 only while the coordinator runs.  An earlier release shows such a run as
@@ -3036,7 +3040,43 @@ Your original files are still in ‘oc-box-apply’ inside the Git folder:
 take another run as far as ‘apply’, which then reports the unfinished
 apply and offers ‘recover’.
 
-4.25 factory — closing, quitting and stopping
+4.25 factory — fix rounds
+=========================
+
+When a check failed or a reviewer asked for changes, you can have
+Factory try to fix the result: ‘f’ in the dashboard and on the
+‘/factory’ screens, **Fix** in Studio, or:
+
+     oc-box factory fix RUN_ID            # says what a round does and costs
+     oc-box factory fix RUN_ID --confirm
+
+Add ‘-m’ to also send the fixer a message read from stdin.  A run can
+have two rounds, and each has an allowance of its own: 150 model
+requests and 4 million tokens.  Only you start a round; nothing starts
+one by itself.
+
+A fixer works on the combined changes in a fresh copy, given the failed
+checks with their output, the requested changes, the goal and the tasks.
+Like the resolver, its OpenCode takes no configuration from the copy.
+The checks, unchanged, and both reviewers then run again; the reviewers
+are told what the fix was meant to pass and to look for weakened tests.
+The new result replaces the previous one only if every check has a
+result, both reviews can be read and no check that passed before fails.
+Otherwise the previous result stays, ‘show’ says why, and the fixer's
+transcript holds what the round's failed checks printed.  A round counts
+even when it fails or you stop it, and stopping it keeps the previous
+result.  What the fixer does outside its copy, such as posts through MCP
+tools or installed system packages, is not undone.
+
+A reviewer's requested changes still need ‘--ack-findings’ after a fix,
+even when the new review approves.  ‘show’ lists the files the fix
+changed and the earlier objections, and after a round its apply command
+carries ‘--round N’: an apply naming another number of rounds is
+refused, so what you apply is what you read.  Rounds are offered only
+while the run's results are in memory, so not after Factory restarts,
+and not while an apply is unfinished.
+
+4.26 factory — closing, quitting and stopping
 =============================================
 
 A background coordinator on the host drives the runs, not the window you
@@ -3128,7 +3168,7 @@ The screens list saved runs while Factory is stopped, and start it only
 when you ask: ‘g’ or a new goal in the dashboard, ‘n’ or ‘s’ on the
 ‘/factory’ screens, or **Start Factory** in Studio.
 
-4.26 factory — models, sign-ins and spending
+4.27 factory — models, sign-ins and spending
 ============================================
 
 ‘agent-models’ lists the workspace's chat models and marks those agents
@@ -3183,12 +3223,14 @@ says it for the run.  The run's numbers include every attempt.  Tokens
 are "about", because a request whose size the provider did not report
 counts as what was reserved for it.  They are not prices.  They are kept
 only while the coordinator runs; after a restart nothing is shown.
-Builders, the resolver and reviewers are told these numbers.  The limits
-are fixed and are not a money limit: there is no daily or per-workspace
-cap, several runs can be unfinished at once, and your provider bills or
-counts every request.  Watch your provider's usage page.
+Builders, the resolver and reviewers are told these numbers.  Each fix
+round you start adds its own 150 requests and 4 million tokens to the
+run's limit.  The limits are fixed and are not a money limit: there is
+no daily or per-workspace cap, several runs can be unfinished at once,
+and your provider bills or counts every request.  Watch your provider's
+usage page.
 
-4.27 factory — sandbox limits and what is not protected
+4.28 factory — sandbox limits and what is not protected
 =======================================================
 
 Inside an agent's sandbox:
@@ -3263,7 +3305,7 @@ Not protected:
      and the flagged files; checks and reviewers can miss problems or be
      misled.
 
-4.28 factory — removed workflows
+4.29 factory — removed workflows
 ================================
 
 Development builds of 2.1 also had a two-reviewer review of a committed
@@ -3282,7 +3324,7 @@ private records until you purge the workspace.  oc-box no longer reads
 or changes them, so a build you roll back to finds them as it left them.
 Review replies stay in the workspace's OpenCode sessions.
 
-4.29 terminal
+4.30 terminal
 =============
 
 On V2, the default uses an eligible open workspace session.  If
@@ -3370,7 +3412,7 @@ For example, after mapping an NPU in an earlier reset:
      xrt-smi examine
      exit
 
-4.30 reset
+4.31 reset
 ==========
 
 Use ‘reset --plan’ with the intended options to see which action is
@@ -3457,7 +3499,7 @@ run.  Live changes do not change the saved workspace baseline.  Podman
 may retain a live change across a stop/start of the same container;
 recreation uses the saved limits.
 
-4.31 repair
+4.32 repair
 ===========
 
 Explicitly accept the current directory identity for an existing
@@ -3513,7 +3555,7 @@ identity or an unfinished transition cannot be repaired this way.  When
 already recorded, a matching persistent identity allows ordinary device
 renumbering without another repair.
 
-4.32 purge
+4.33 purge
 ==========
 
 Remove this workspace's labeled containers, owned volumes, owned
@@ -3710,7 +3752,7 @@ apply only to purge.
      oc-box purge --project ~/devel/disposable --all
      oc-box purge --workspace WORKSPACE_ID --all --yes
 
-4.33 list
+4.34 list
 =========
 
 List all registered workspaces with aligned headers: WORKSPACE ID,
@@ -3750,7 +3792,7 @@ machine-readable output.
 
      oc-box list
 
-4.34 distros
+4.35 distros
 ============
 
 List supported distro names, image references, and the detected host
@@ -3761,7 +3803,7 @@ workspace.
      oc-box distros
      oc-box --project ~/devel/demo --distro fedora
 
-4.35 status
+4.36 status
 ===========
 
 Alias of ‘--status’.  Report all registered environments unless
@@ -3780,7 +3822,7 @@ See Resource reports for metric interpretation.
      oc-box --status --json
      oc-box status --project ~/devel/demo --table
 
-4.36 logs
+4.37 logs
 =========
 
 Read the [oc-box activity
@@ -3878,7 +3920,7 @@ journal](#dashboard-state-and-activity-journal).
      oc-box logs --journald --level warn --follow --json
      oc-box logs --table --level warn --follow
 
-4.37 upgrade
+4.38 upgrade
 ============
 
 Update the installed launcher/modules and prebuilt manuals from a
@@ -4046,7 +4088,7 @@ for a reviewed alternate deployment.  Updates inside a container are
 refused because its private HOME is not the host installation.  Git is
 required for public updates; build tools are not.
 
-4.38 uninstall
+4.39 uninstall
 ==============
 
 Run ‘oc-box --uninstall’ as the regular host user from the verified
@@ -4089,7 +4131,7 @@ ownership checks and typed confirmation still apply.  For a
 Python-package installation, use the package manager that owns it
 instead.  Neither option completes Podman cleanup.
 
-4.39 secrets
+4.40 secrets
 ============
 
 Manage an optional encrypted credential vault on the host.  This command
@@ -4265,7 +4307,7 @@ This is not a general redaction filter for OpenCode, provider logs, tool
 output, or session archives: an agent can still print, save, or transmit
 a credential it has received.
 
-4.40 credentials
+4.41 credentials
 ================
 
 View or change **names-only** forwarding policy for an existing
@@ -4369,7 +4411,7 @@ container data.  Selection is reduced forwarding, not an isolation
 boundary from secrets already inside the container.  Delivered keys
 remain readable by the agent/tools with normal container permissions.
 
-4.41 backup
+4.42 backup
 ===========
 
 Create one encrypted ‘.ocbox’ file for an existing workspace (available
@@ -4452,7 +4494,7 @@ file may remain: inspect it with ‘backup-info’ before retrying.  The
 source remains stopped, not reset/deleted.  The temporary capture image
 is removed by its unique tag; shared base images remain.
 
-4.42 Include host settings for migration
+4.43 Include host settings for migration
 ========================================
 
 On supporting stable and development releases, ‘backup --host --output
@@ -4491,7 +4533,7 @@ Treat this archive and its age identity/passphrase as sensitive.  The
 vault remains separately encrypted with its original passphrase.  This
 is neither a whole-machine backup nor a credential revocation mechanism.
 
-4.43 backup-info
+4.44 backup-info
 ================
 
 Decrypt/verify a backup's manifest and ciphertext checksums without
@@ -4527,7 +4569,7 @@ through its final authentication chunk.  Wrong keys, corruption,
 missing/extra components, unsupported versions, or unsafe outer envelope
 paths are rejected before restore activation.
 
-4.44 restore
+4.45 restore
 ============
 
 Streaming failures identify the producer/consumer exit code and a fixed
@@ -4679,7 +4721,7 @@ Orphan staging directories may need manual host removal after
 inspection; the launcher never deletes a caller-supplied tree on marker
 alone.
 
-4.45 Restore host settings on a new machine
+4.46 Restore host settings on a new machine
 ===========================================
 
 Install oc-box, age and the required OpenCode version on the destination
@@ -8365,20 +8407,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options272385
-Node: Lifecycle and persistence376691
-Node: Distribution images380130
-Node: Sessions and recovery385789
-Node: Devices and host permissions392877
-Node: Resource reports395234
-Node: Configuration and environment397596
-Node: Files418787
-Node: Exit status429785
-Node: Examples431193
-Node: Troubleshooting433361
-Node: Installation and manuals446863
-Node: Authors and license457654
-Node: See also458261
+Node: Options274531
+Node: Lifecycle and persistence378837
+Node: Distribution images382276
+Node: Sessions and recovery387935
+Node: Devices and host permissions395023
+Node: Resource reports397380
+Node: Configuration and environment399742
+Node: Files420933
+Node: Exit status431931
+Node: Examples433339
+Node: Troubleshooting435507
+Node: Installation and manuals449009
+Node: Authors and license459800
+Node: See also460407
 
 End Tag Table
 

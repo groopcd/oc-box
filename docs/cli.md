@@ -2135,6 +2135,7 @@ oc-box factory show RUN_ID
 oc-box factory approve-plan RUN_ID
 oc-box factory answer RUN_ID q1 once
 oc-box factory diff RUN_ID
+oc-box factory fix RUN_ID --confirm
 oc-box factory apply RUN_ID --head HEAD_COMMIT
 ```
 
@@ -2603,7 +2604,7 @@ of the running OpenCode terminal. `esc` goes back.
 | --- | --- |
 | Runs, grouped by what they need | arrows and `enter` open a run; `n` new goal; `o` models; `c` clear finished runs; `s` start Factory when it is not running |
 | New goal, several lines of text | `ctrl+s`, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions |
-| One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `e` retry a failed agent; `s` stop an agent or the run, or drop a failed task; `y` apply; `x` discard; `X` remove |
+| One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `e` retry a failed agent; `s` stop an agent, the run or a fix round, or drop a failed task; `f` start a fix round; `y` apply; `x` discard; `X` remove |
 | A question | `o` allow once (approve a package or service), `R` allow for this run, `d` deny, with an optional reply |
 
 A plan or a question is approved or allowed only after all of it has been on
@@ -2633,7 +2634,7 @@ offers `/factory` is open, any program in the workspace, outside the agents'
 sandboxes, can use what these screens use. It can start Factory and paid runs on
 your host, read runs, **approve plans and answer permission questions and
 package and service requests, those for system packages included**, message,
-stop, retry, discard and remove finished runs.
+stop, retry, start fix rounds, discard and remove finished runs.
 Its runs keep the
 workspace running until they end; one that waits for you or is paused does not
 end by itself, and `oc-box stop` ends it. It can also draw a look-alike over your
@@ -2673,7 +2674,8 @@ plan. A plan without checks is reported as not tested. Checks run the combined c
 so a pass is only as good as those tests.
 
 A failed check fails the run, which names it, and those changes can never be
-applied. The run keeps its work until you discard it: `diff` and `show` still
+applied; a fix round can make new ones (see `factory — fix rounds`). The run
+keeps its work until you discard it: `diff` and `show` still
 give the diff, the changed and flagged files and the reviews, and
 `output RUN_ID CHECK` what the checks printed. As for changes waiting to be
 applied, review findings and check output last only while the coordinator runs.
@@ -2732,6 +2734,40 @@ cannot be discarded until it is recovered.
 `v2.1.338.dev0` could discard such a run, which took away its `recover`. Your
 original files are still in `oc-box-apply` inside the Git folder: take another run
 as far as `apply`, which then reports the unfinished apply and offers `recover`.
+
+### factory — fix rounds
+
+When a check failed or a reviewer asked for changes, you can have Factory try to
+fix the result: `f` in the dashboard and on the `/factory` screens, **Fix** in
+Studio, or:
+
+```sh
+oc-box factory fix RUN_ID            # says what a round does and costs
+oc-box factory fix RUN_ID --confirm
+```
+
+Add `-m` to also send the fixer a message read from stdin. A run can have two
+rounds, and each has an allowance of its own: 150 model requests and 4 million
+tokens. Only you start a round; nothing starts one by itself.
+
+A fixer works on the combined changes in a fresh copy, given the failed checks
+with their output, the requested changes, the goal and the tasks. Like the
+resolver, its OpenCode takes no configuration from the copy. The checks,
+unchanged, and both reviewers then run again; the reviewers are told what the
+fix was meant to pass and to look for weakened tests. The new result replaces
+the previous one only if every check has a result, both reviews can be read and
+no check that passed before fails. Otherwise the previous result stays, `show`
+says why, and the fixer's transcript holds what the round's failed checks
+printed. A round counts even when it fails or you stop it, and stopping it keeps
+the previous result. What the fixer does outside its copy, such as posts through
+MCP tools or installed system packages, is not undone.
+
+A reviewer's requested changes still need `--ack-findings` after a fix, even
+when the new review approves. `show` lists the files the fix changed and the
+earlier objections, and after a round its apply command carries `--round N`: an
+apply naming another number of rounds is refused, so what you apply is what you
+read. Rounds are offered only while the run's results are in memory, so not
+after Factory restarts, and not while an apply is unfinished.
 
 ### factory — closing, quitting and stopping
 
@@ -2867,7 +2903,9 @@ the run. The run's numbers include every attempt. Tokens are "about", because a
 request whose size the provider did not report counts as what was reserved for
 it. They are not prices. They are kept only while the coordinator runs; after a
 restart nothing is shown. Builders, the resolver and
-reviewers are told these numbers. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be
+reviewers are told these numbers. Each fix round you start adds its own 150
+requests and 4 million tokens to the run's limit. The limits are fixed and are
+not a money limit: there is no daily or per-workspace cap, several runs can be
 unfinished at once, and your provider bills or counts every request. Watch your
 provider's usage page.
 

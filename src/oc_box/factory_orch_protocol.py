@@ -42,6 +42,7 @@ WRITE_ACTIONS = (
     "orch_message",
     "orch_stop_agent",
     "orch_retry_agent",
+    "orch_fix",
     "orch_stop",
     "orch_pause",
     "orch_resume",
@@ -349,7 +350,26 @@ RETRYABLE = (
 # How a round ended. Only "adopted" replaced the previous result.
 ROUND_OUTCOMES = ("adopted", "unchanged", "incomplete", "worse", "stopped")
 # What a run view's ``offers`` may name. A surface shows exactly these.
-OFFERS = ("retry", "drop")
+OFFERS = ("retry", "drop", "fix")
+# Followed by why, where that is known.
+ROUND_TEXT = {
+    "adopted": "updated the result",
+    "unchanged": "changed nothing, so the previous result is kept",
+    "incomplete": "could not be verified, so the previous result is kept",
+    "worse": "broke a check that passed, so the previous result is kept",
+    "stopped": "was stopped, so the previous result is kept",
+}
+# What a fix round's confirmation says; the short one is for a narrow dialog.
+FIX_TEXT = (
+    "A fix round runs a fixer and both reviewers on an allowance of its own: "
+    f"{ROUND_REQUESTS} model requests and {ROUND_TOKENS // 1_000_000}M tokens. What "
+    "the fixer does outside its copy, such as posts through tools or installed "
+    "packages, is not undone. The previous result stays unless the new one is "
+    "complete and breaks no check."
+)
+FIX_SHORT = (  # for a dialog, which cuts a longer line
+    f"{ROUND_REQUESTS} requests, {ROUND_TOKENS // 1_000_000}M tokens; posts are not undone"
+)
 NO_RETRY_TEXT = {
     "stopping": "Retry is offered once the old attempt is confirmed stopped.",
     "unconfirmed": "The old attempt is not confirmed stopped, so no retry is offered.",
@@ -509,6 +529,15 @@ def _about(tokens):
     return f"{tokens / 1_000_000:.1f}".removesuffix(".0") + "M"
 
 
+def round_text(number, outcome, why=""):
+    """One line about the latest round; ``outcome`` is None while it runs."""
+    named = f"Fix round {number} of {ROUNDS}"
+    if outcome is None:
+        return f"{named} is running. Stopping it keeps the previous result."
+    text = f"{named} {ROUND_TEXT[outcome]}."
+    return f"{text} {why}" if why else text
+
+
 def usage_text(requests, tokens, max_requests=None, max_tokens=None):
     """What was used, for every surface. Tokens are "about": a request of unknown
     size counts as what was reserved for it."""
@@ -540,6 +569,10 @@ def _match(pattern):
 
 def _bool(value):
     return type(value) is bool
+
+
+def _yes(value):
+    return value is True
 
 
 def _null_or(check):
@@ -629,6 +662,14 @@ _REQUESTS = {
         "attempt": _int(2, ATTEMPTS),
         "message": _text(MESSAGE_BYTES, lines=True),
     },
+    # ``head`` is the result read and ``round`` the one to start, so that a
+    # repeated request starts no other.
+    "orch_fix": {
+        **_RUN_REQUEST,
+        "head": _match(OBJECT_ID),
+        "round": _int(1, ROUNDS),
+        "message": _text(MESSAGE_BYTES, lines=True),
+    },
     "orch_stop": _RUN_REQUEST,
     "orch_pause": _RUN_REQUEST,
     "orch_resume": _RUN_REQUEST,
@@ -655,15 +696,17 @@ def valid_request(action, payload):
         fields = {"model": _match(MODEL)}  # one model's entries, variants included
     # Optional, so that older clients need not send them.
     if type(payload) is dict:
-        for name, key in (
-            ("orch_start", "system_installs"),
-            ("orch_apply", "ack_replaced"),
+        for name, key, check in (
+            ("orch_start", "system_installs", _bool),
+            ("orch_apply", "ack_replaced", _bool),
+            # The rounds the result was read with, once the run has had any.
+            ("orch_apply", "result_round", _int(0, ROUNDS)),
+            # Ask for newer keys of a run view, which an older client would refuse.
+            ("orch_run", "extras", _yes),
+            ("orch_run", "rounds", _yes),
         ):
             if action == name and key in payload:
-                fields = {**fields, key: _bool}
-    # Asks for the newer keys of a run view, which an older client would refuse.
-    if action == "orch_run" and type(payload) is dict and "extras" in payload:
-        fields = {**fields, "extras": lambda value: value is True}
+                fields = {**fields, key: check}
     return _object(fields)(payload)
 
 
@@ -922,9 +965,27 @@ _RESULT_FIELDS = (
     }
 )
 _RESULT = _object(_RESULT_FIELDS)
+
+
+def _offer(value):
+    # A fix is of the whole result; the others are of one agent.
+    fields = {"action": _choice(("fix",))}
+    if type(value) is dict and value.get("action") != "fix":
+        fields = {"action": _choice(OFFERS), "agent_id": _choice(AGENT_IDS)}
+    return _object(fields)(value)
 _VIEWED_RESULT = _object(
     _RESULT_FIELDS,
     optional={
+        # Reviews of results a round replaced, and of rounds not adopted.
+        "earlier": _list(
+            _object(
+                {"round": _int(0, ROUNDS), "reviews": _RESULT_FIELDS["reviews"]}
+            ),
+            ROUNDS,
+        ),
+        # What the last adopted round changed.
+        "round_files": _list(_PATH, FILES),
+        "round_files_total": _int(),
         "dropped": _list(
             _object(
                 {"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}
@@ -972,9 +1033,17 @@ _viewed_run = _object(
         "usage": _null_or(
             _object({**_USED, "max_requests": _int(), "max_tokens": _int()})
         ),
-        "offers": _list(
-            _object({"action": _choice(OFFERS), "agent_id": _choice(AGENT_IDS)}),
-            len(OFFERS) * RUN_AGENTS,
+        "offers": _list(_offer, len(OFFERS) * RUN_AGENTS),
+        "round": _null_or(
+            _object(
+                {
+                    "number": _int(1, ROUNDS),
+                    "limit": _int(1),
+                    "kind": _null_or(_choice(("fix",))),  # None once it ended
+                    "outcome": _null_or(_choice(ROUND_OUTCOMES)),
+                    "text": _text(FAILURE_BYTES * 2, empty=False),
+                }
+            )
         ),
     },
 )
@@ -1400,6 +1469,10 @@ def fit_run(run):
     trim(result.get("flags", []))
     for check in result.get("checks", []):
         replace(check, "argv", [])  # the plan holds the same commands
+    trim(result.get("round_files", []))
+    for entry in result.get("earlier", []):
+        for review in entry["reviews"]:
+            trim(review["findings"])
     for review in result.get("reviews", []):
         trim(review["findings"])
     return run

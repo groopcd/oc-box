@@ -151,6 +151,7 @@ _FACTORY = b"""\
             <button type="button" data-orch-act="pause">Pause</button>
             <button type="button" data-orch-act="resume">Resume</button>
             <button type="button" class="studio-orch-danger" data-orch-act="stop">Stop run</button>
+            <button type="button" class="studio-orch-primary" data-orch-act="fix" hidden>Fix\xe2\x80\xa6</button>
             <button type="button" class="studio-orch-primary" data-orch-act="recover" hidden>Recover unfinished apply</button>
             <button type="button" class="studio-orch-danger" data-orch-act="discard">Discard results</button>
           </div>
@@ -158,6 +159,7 @@ _FACTORY = b"""\
         <h3 id="studio-orch-run-title" data-orch-run-title tabindex="-1"></h3>
         <p class="studio-orch-muted" data-orch-run-summary></p>
         <p class="studio-orch-muted" data-orch-run-usage hidden></p>
+        <p class="studio-orch-warning" data-orch-run-round role="status" hidden></p>
         <div class="studio-orch-confirm" data-orch-run-confirm hidden></div>
         <ul class="studio-orch-warnings" data-orch-warnings></ul>
         <ol class="studio-orch-stages" data-orch-stages aria-label="Stages"></ol>
@@ -238,6 +240,10 @@ _FACTORY = b"""\
           <div class="studio-orch-head"><h4>Changed files</h4><span class="studio-orch-pill" data-orch-files-count></span></div>
           <ul class="studio-orch-files" data-orch-files></ul>
         </div>
+        <div data-orch-round-box hidden>
+          <h4>Changed by the fix rounds\' last result</h4>
+          <ul class="studio-orch-files" data-orch-round-files></ul>
+        </div>
         <div data-orch-conflicts-box hidden>
           <h4 data-orch-conflicts-title>Conflicts</h4>
           <ul class="studio-orch-files" data-orch-conflicts></ul>
@@ -258,6 +264,11 @@ _FACTORY = b"""\
         <div data-orch-reviews-box hidden>
           <h4>Reviews</h4>
           <ul class="studio-orch-report" data-orch-reviews></ul>
+          <div data-orch-earlier-box hidden>
+            <h4>Earlier objections</h4>
+            <p class="studio-orch-muted">From before a fix. They still need acknowledging.</p>
+            <ul class="studio-orch-report" data-orch-earlier></ul>
+          </div>
         </div>
         <p class="studio-orch-warning" data-orch-details-lost hidden></p>
         <form data-orch-apply method="post" autocomplete="off" hidden>

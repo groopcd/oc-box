@@ -84,9 +84,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts-title", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
-    "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump",
+    "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files",
+    "earlier-box", "earlier",
   ].map(name => [name, find(name)]));
-  const actions = Object.fromEntries(["pause", "resume", "stop", "recover", "discard"].map(
+  const actions = Object.fromEntries(["pause", "resume", "stop", "fix", "recover", "discard"].map(
     name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
   const goal = ui.goal.elements;
   const roleSelects = [goal.planner_model, goal.builder_model, goal.reviewer_model];
@@ -652,7 +653,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     reconcile(box, [wanted], item => `${item.action}:${item.payload.agent_id ?? ""}`, item => {
       const row = element("div");
       const yes = guardControl(
-        button(item.yes, ["orch_recover", "orch_retry_agent"].includes(item.action) ?
+        button(item.yes, ["orch_recover", "orch_retry_agent", "orch_fix"].includes(item.action) ?
           "studio-orch-primary" : "studio-orch-danger"));
       const no = button(item.no);
       let message = null;
@@ -707,12 +708,16 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     setText(ui["run-summary"], summary.trim());
     ui["run-usage"].hidden = !current.usage;
     setText(ui["run-usage"], current.usage ? `Used: ${current.usage.text}` : "");
+    ui["run-round"].hidden = !current.round;
+    setText(ui["run-round"], current.round?.text ?? "");
     const finished = FINISHED.includes(current.state);
     // A write into the checkout cannot be paused or stopped.
     const active = !finished && !["ready", "applying"].includes(current.state);
     actions.pause.hidden = !active || current.paused;
     actions.resume.hidden = !active || !current.paused;
     actions.stop.hidden = !active;
+    setText(actions.stop, current.round?.kind ? "Stop round" : "Stop run");
+    actions.fix.hidden = !(current.offers ?? []).some(offer => offer.action === "fix");
     actions.recover.hidden = current.recoverable !== true;
     actions.discard.hidden = current.recoverable === true ||
       !(current.state === "ready" || (finished && (current.result || words.kept) &&
@@ -720,6 +725,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     for (const node of Object.values(actions)) node.disabled = !mayWrite();
     actions.recover.disabled ||= !snapshot().owner;  // it writes into the checkout
     if (confirm?.box === "run" && confirm.opener.hidden) confirm = null;
+    // A fix confirmation names the result and the round it was shown for.
+    if (confirm?.action === "orch_fix" && (confirm.payload.head !== current.result?.head ||
+        confirm.payload.round !== (current.round?.number ?? 0) + 1)) confirm = null;
     renderConfirm(ui["run-confirm"], "run");
     list(ui.warnings, [...words.warnings,
       ...(current.truncated ? ["Some older detail was left out to keep this view small."] : [])]);
@@ -853,7 +861,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     setText(ui["agent-failure"], failure ?
       `Failed (attempt ${agent.attempt} of ${view.words.attempts}): ${failure.text} ${failure.no_retry}`.trim() : "");
     ui["agent-message"].hidden = !builder;
-    ui["agent-stop"].hidden = !builder || Boolean(failure) && !drop;
+    ui["agent-stop"].hidden = !builder || Boolean(failure) && !drop || Boolean(current.round?.kind);
     setText(ui["agent-stop"], drop ? "Drop task" : "Stop");
     ui["agent-retry"].hidden = !retry;
     ui["agent-retry"].disabled = !mayWrite();
@@ -1090,8 +1098,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
     setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
-    for (const name of ["files-box", "conflicts-box", "dropped-box", "flags-box", "checks-box", "reviews-box",
-      "details-lost"]) {
+    for (const name of ["files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
+      "reviews-box", "details-lost"]) {
       ui[name].hidden = true;
     }
     ui.apply.hidden = !result;
@@ -1103,6 +1111,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     setText(ui["files-count"], plural(result.files_total, "file"));
     const more = result.files_total - result.files.length;
     list(ui.files, [...result.files, ...(more > 0 ? [{ more }] : [])], fileItem);
+    const changed = result.round_files ?? [];
+    ui["round-box"].hidden = !changed.length;
+    const unlisted = (result.round_files_total ?? 0) - changed.length;
+    list(ui["round-files"], [...changed, ...(unlisted > 0 ? [`and ${plural(unlisted, "more file")}`] : [])],
+      path => element("li", path));
     ui["conflicts-box"].hidden = !result.conflicts.length;
     setText(ui["conflicts-title"], view.words.conflicts);
     list(ui.conflicts, result.conflicts, path => {
@@ -1158,12 +1171,19 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     setText(ui["details-lost"], view.words.details_lost);
     ui["details-lost"].hidden = !view.words.details_lost;
     ui["reviews-box"].hidden = !result.reviews.length;
-    list(ui.reviews, result.reviews, review => {
+    const objected = (result.earlier ?? []).flatMap(entry => entry.reviews
+      .filter(review => review.decision === "changes-requested")
+      .map(review => ({ ...review, judged: entry.round ? `fix round ${entry.round}` : "the first result" })));
+    ui["earlier-box"].hidden = !objected.length;
+    list(ui.earlier, objected, reviewItem);
+    list(ui.reviews, result.reviews, reviewItem);
+    function reviewItem(review) {
       const item = element("li");
       const state = element("span");
       pill(state, label(DECISIONS, review.decision),
         { approve: "ok", "changes-requested": "warn", invalid: "bad" }[review.decision] ?? "quiet");
-      item.append(element("strong", agentName(review.agent_id)), state);
+      const who = review.judged ? `${agentName(review.agent_id)} on ${review.judged}` : agentName(review.agent_id);
+      item.append(element("strong", who), state);
       const findings = element("ul");
       for (const finding of review.findings) {
         const entry = element("li");
@@ -1175,9 +1195,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       if (review.findings.length) item.append(findings);
       if (review.notes) item.append(element("p", review.notes));
       return item;
-    });
+    }
     const applicable = current.state === "ready";
-    const key = `${current.id}/${result.head}/${result.apply.needs}`;
+    const key = `${current.id}/${result.head}/${result.apply.needs}/${current.round?.number ?? 0}`;
     if (key !== ackKey) {
       ackKey = key;
       ui.apply.reset();
@@ -1396,11 +1416,25 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   });
   on(actions.pause, "click", () => act("orch_pause", { run_id: selectedRun }, "Paused. Running turns finish."));
   on(actions.resume, "click", () => act("orch_resume", { run_id: selectedRun }, "Resumed."));
-  on(actions.stop, "click", () => askConfirm({
-    box: "run", action: "orch_stop", payload: { run_id: selectedRun }, opener: actions.stop,
-    text: "Stop this run? Every agent ends and its results are removed.", yes: "Stop run", no: "Keep running",
-    done: "Stopped.",
-  }));
+  on(actions.stop, "click", () => {
+    const round = run()?.round?.kind;
+    askConfirm({
+      box: "run", action: "orch_stop", payload: { run_id: selectedRun }, opener: actions.stop,
+      text: round ? "Stop this fix round? Its agents end and the previous result is kept. The round still counts." :
+        "Stop this run? Every agent ends and its results are removed.",
+      yes: round ? "Stop round" : "Stop run", no: "Keep running", done: "Stopped.",
+    });
+  });
+  on(actions.fix, "click", () => {
+    const current = run();
+    if (!current?.result) return;
+    const round = (current.round?.number ?? 0) + 1;
+    askConfirm({
+      box: "run", action: "orch_fix", payload: { run_id: selectedRun, head: current.result.head, round },
+      opener: actions.fix, text: view.words.fix, message: "A message for the fixer (optional)",
+      yes: "Start fix round", no: "Not now", done: "Fix round requested.",
+    });
+  });
   on(actions.discard, "click", () => askConfirm({
     box: "run", action: "orch_discard", payload: { run_id: selectedRun }, opener: actions.discard,
     text: view.words.kept ? "Discard the kept changes, check output and reviews? They cannot be brought back." :
@@ -1492,6 +1526,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       run_id: current.id, head: current.result.head,
       ack_flags: needs.includes("flags"), ack_findings: needs.includes("findings"),
       ...(needs.includes("replaced") ? { ack_replaced: true } : {}),
+      // The rounds the results were shown with.
+      ...(current.round ? { result_round: current.round.number } : {}),
     }, "Applying to your checkout.");
   }, listenerOptions);
   on(ui.diff, "click", () => openViewer("orch_diff", ui.diff, {}));

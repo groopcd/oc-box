@@ -521,6 +521,7 @@ class FakeOrchestrator:
             outputs=dict(outputs or {}),
             transcripts={},
             interrupted=False,  # an unfinished apply blocks this ready run
+            aside=None,  # the result while a fix round runs
         )
         self._runs.append(run)
         self._touch(run)
@@ -569,6 +570,41 @@ class FakeOrchestrator:
             if agent["id"] in protocol.TASK_IDS:
                 offers.append({"action": "drop", "agent_id": agent["id"]})
         return offers
+
+    def _fix_offers(self, view):
+        result = view["result"]
+        number = (view.get("round") or {}).get("number", 0)
+        asked = result is not None and (
+            any(c["state"] in ("failed", "timeout") for c in result["checks"])
+            or any(r["decision"] == "changes-requested" for r in result["reviews"])
+        )
+        if asked and view["state"] in ("ready", "failed") and not view["recoverable"]:
+            return [{"action": "fix"}] if number < protocol.ROUNDS else []
+        return []
+
+    def _set_round(self, view, number, outcome):
+        view["round"] = {
+            "number": number,
+            "limit": protocol.ROUNDS,
+            "kind": "fix" if outcome is None else None,
+            "outcome": outcome,
+            "text": protocol.round_text(number, outcome),
+        }
+
+    def end_round(self, run_id, outcome="adopted", head="c" * 40, files=("app.py",)):
+        """Finish the fix round a run is in; an adopted one has a new head."""
+        with self._lock:
+            run = self._find(run_id)
+            view = run.view
+            state, result = run.aside
+            run.aside = None
+            if outcome == "adopted":
+                before = {"round": 0, "reviews": copy.deepcopy(result["reviews"])}
+                result |= {"head": head, "earlier": [before]}
+                result |= {"round_files": list(files), "round_files_total": len(files)}
+            view.update(state=state, result=result)
+            self._set_round(view, view["round"]["number"], outcome)
+            self._touch(run)
 
     def _touch(self, run):
         view = run.view
@@ -743,7 +779,7 @@ class FakeOrchestrator:
             "runs": [{key: view[key] for key in _ROW} for view in views],
         }
 
-    def _orch_run(self, run_id, extras=False):
+    def _orch_run(self, run_id, extras=False, rounds=False):
         view = copy.deepcopy(self._find(run_id).view)
         for agent in view["agents"]:
             if extras:
@@ -754,9 +790,22 @@ class FakeOrchestrator:
                 agent.pop("usage", None)
                 agent.pop("attempt", None)
                 agent.pop("failure", None)
+        if view["result"] is not None:
+            added = {"earlier": [], "round_files": [], "round_files_total": 0}
+            for key, empty in added.items():
+                if rounds:
+                    view["result"].setdefault(key, empty)
+                else:
+                    view["result"].pop(key, None)
+        if rounds:
+            view.setdefault("round", None)
+        else:
+            view.pop("round", None)
         if extras:
             view.setdefault("usage", None)
             view["offers"] = self._offers(view)
+            if rounds:
+                view["offers"] += self._fix_offers(view)
             if view["result"] is not None:
                 view["result"]["dropped"] = [
                     {"id": agent["id"], "name": agent["name"]}
@@ -776,6 +825,19 @@ class FakeOrchestrator:
         if offer not in self._offers(run.view) or attempt != agent["attempt"] + 1:
             raise FactoryError("not-retryable")
         agent.update(state="working", latest="", attempt=attempt, failure=None)
+        return self._done(run)
+
+    def _orch_fix(self, run_id, head, round, message):
+        run = self._find(run_id)
+        view = run.view
+        number = (view.get("round") or {}).get("number", 0)
+        if not self._fix_offers(view) or round != number + 1:
+            raise FactoryError("not-offered")
+        if head != view["result"]["head"]:
+            raise FactoryError("head-mismatch")
+        run.aside = view["state"], view["result"]
+        view.update(state="building", reason=None, result=None)
+        self._set_round(view, round, None)
         return self._done(run)
 
     def _orch_models(self, model=None):
@@ -977,12 +1039,15 @@ class FakeOrchestrator:
         self.revision += 1
         return {"ok": True, "removed": len(gone)}
 
-    def _orch_apply(self, run_id, head, ack_flags, ack_findings, ack_replaced=False):
+    def _orch_apply(
+        self, run_id, head, ack_flags, ack_findings, ack_replaced=False, result_round=0
+    ):
         run = self._find(run_id)
         view = run.view
         if view["state"] != "ready":
             raise FactoryError("not-appliable")
-        if view["result"]["head"] != head:
+        number = (view.get("round") or {}).get("number", 0)
+        if view["result"]["head"] != head or result_round != number:
             raise FactoryError("head-mismatch")
         apply = view["result"]["apply"]
         if set(apply["blockers"]) - {"checkout"}:  # "checkout" may be retried

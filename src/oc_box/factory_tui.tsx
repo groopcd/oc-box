@@ -9,7 +9,7 @@ import {
   confirmationGone, confirmOptions, counted, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
   errorText, failureText, gate, GOAL_BYTES, headerText, keepsWork, MESSAGE_BYTES, modelList, normalize, notesText,
-  offeredFor, outputPages, RETRY_SHORT, retryAgent, stoppableAgents,
+  offeredFor, outputPages, RETRY_SHORT, retryAgent, stoppableAgents, fixable, fixRun, FIX_SHORT, roundNumber, ROUNDS,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
   unavailableText, variantsOf, visible, wrapRows, write,
@@ -352,7 +352,7 @@ function Goal(props) {
 
 function Run(props) {
   const { app, color, runID } = props
-  const [reply, error] = live(app, "orch_run", { run_id: runID, extras: true })
+  const [reply, error] = live(app, "orch_run", { run_id: runID, extras: true, rounds: true })
   const run = () => reply()?.run
   const body = measured()
   const [top, setTop] = createSignal(0)
@@ -378,6 +378,7 @@ function Run(props) {
     z: (now) => void pause(app, now),
     g: (now) => void message(app, now),
     e: (now) => void retry(app, now),
+    f: (now) => void fix(app, now),
     s: (now) => void stop(app, now),
     x: (now) => void discard(app, now),
     "shift+x": (now) => void remove(app, now),
@@ -409,7 +410,9 @@ function Run(props) {
     stoppable(run()) && (run().paused ? "z resume" : "z pause"),
     builders(run()).length && "g message",
     offeredFor(run(), "retry").length && "e retry",
-    stoppable(run()) && (offeredFor(run(), "drop").length ? "s stop or drop" : "s stop"),
+    stoppable(run()) && (run().round?.kind ? "s stop round"
+      : offeredFor(run(), "drop").length ? "s stop or drop" : "s stop"),
+    fixable(run()) && "f fix",
     appliable(run()) && "y apply",
     discardable(run()) && "x discard",
     removable(run()) && "X remove",
@@ -458,7 +461,7 @@ async function perform(app, send, done, then) {
 
 // A change chosen in a dialog: the run is read again, as it may have moved on.
 async function change(app, runID, offered, send, done, moved, then) {
-  const reply = await app.ask("orch_run", { run_id: runID, extras: true })
+  const reply = await app.ask("orch_run", { run_id: runID, extras: true, rounds: true })
   if (!reply.ok) return app.say(`${errorText(reply.error)} Nothing was changed.`, "error")
   if (!offered(reply.data.run)) return app.say(moved, "warn")
   await perform(app, send, done, then)
@@ -525,6 +528,13 @@ async function message(app, { run, generation }) {
 
 async function stop(app, { run, generation }) {
   if (!stoppable(run) || app.busy()) return
+  if (run.round?.kind) {
+    const sure = await choose(app, "Stop this fix round?",
+      confirmOptions("Keep it running", "Stop round", "The previous result is kept"))
+    if (sure !== "act") return
+    return change(app, run.id, stoppable, () => write(app.ask, "orch_stop", { run_id: run.id }, generation),
+      "Stop requested.", "The round can no longer be stopped.")
+  }
   const choice = await choose(app, "Stop what?", stopOptions(run))
   if (choice === undefined || choice === "keep") return
   if (choice === "run") {
@@ -555,6 +565,22 @@ async function retry(app, { run, generation }) {
     (latest) => offeredFor(latest, "retry").some((item) => item.id === id && item.attempt === agent.attempt),
     () => retryAgent(app.ask, run, agent, text, generation),
     `Attempt ${agent.attempt + 1} requested.`, "That task cannot be retried now. Nothing was sent.")
+}
+
+async function fix(app, { run, generation }) {
+  if (!fixable(run) || app.busy()) return
+  const number = roundNumber(run) + 1
+  const sure = await choose(app, `Start fix round ${number} of ${ROUNDS}?`,
+    confirmOptions("Not now", "Start round", FIX_SHORT))
+  if (sure !== "act") return
+  const typed = await prompt(app, "A message for the fixer", "Optional · enter starts the round · esc cancels")
+  if (typeof typed !== "string") return
+  const text = normalize(typed).trim()
+  if (text && textProblem(text, MESSAGE_BYTES)) return app.say("The message is too long. Nothing was sent.", "warn")
+  await change(app, run.id,
+    (latest) => fixable(latest) && latest.result?.head === run.result.head && roundNumber(latest) === number - 1,
+    () => fixRun(app.ask, run, text, generation),
+    `Fix round ${number} requested.`, "A fix round cannot be started now. Nothing was sent.")
 }
 
 async function discard(app, { run, generation }) {
@@ -851,7 +877,7 @@ function Reader(props) {
   onCleanup(() => clearInterval(timer))
   if (doc.runID) {
     poll(async () => {
-      const reply = await app.ask("orch_run", { run_id: doc.runID, extras: true })
+      const reply = await app.ask("orch_run", { run_id: doc.runID, extras: true, rounds: true })
       if (reply.ok) setLatest(reply.data)
     })
   }
@@ -866,7 +892,7 @@ function Reader(props) {
     try {
       if (doc.kind) {
         // Polled once a second: asked again, so an older text answers nothing.
-        const reply = await app.ask("orch_run", { run_id: doc.runID, extras: true })
+        const reply = await app.ask("orch_run", { run_id: doc.runID, extras: true, rounds: true })
         if (!reply.ok) return app.say(`${errorText(reply.error)} Nothing was sent.`, "error")
         setLatest(reply.data)
         if (doc.changed(reply.data)) return

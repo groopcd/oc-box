@@ -11,7 +11,7 @@ except ImportError:
     from tests.tui_orch_support import AVAILABLE, WORKSPACE, OrchestratorViewCase, text
 
 if AVAILABLE:
-    from textual.widgets import Button, DataTable, Select, TextArea
+    from textual.widgets import Button, Checkbox, DataTable, Select, TextArea
 
     from oc_box import tui_orch
 
@@ -201,6 +201,40 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             await self.click(app, pilot, "#orch-confirm")
             stopped = ("orch_stop_agent", {"run_id": run_id, "agent_id": "t1"})
             self.assertEqual(self.writes(fake)[1:], [stopped])
+
+    async def test_a_fix_round_is_started_followed_and_its_result_applied(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run_id = fake.run_ids[0]
+            fix = app.query_one("#orch-do-fix")
+            self.assertTrue(fix.display)
+            await self.press(app, pilot, "f")
+            self.assertIsInstance(app.screen, tui_orch._TextInput)
+            self.assertIn("150 model requests", text(app, ".orch-modal-body Static"))
+            self.assertEqual(self.writes(fake), [])
+            await self.click(app, pilot, "#orch-send")  # the message is optional
+            sent = {"run_id": run_id, "head": "b" * 40, "round": 1, "message": ""}
+            self.assertEqual(self.writes(fake), [("orch_fix", sent)])
+            running = protocol.round_text(1, None)
+            self.assertIn(running, text(app, "#orch-head"))
+            self.assertFalse(fix.display)
+            await self.press(app, pilot, "X")
+            self.assertIn("previous result is kept", text(app, ".orch-modal-body Static"))
+            await self.press(app, pilot, "escape")
+
+            fake.end_round(run_id)
+            await self.refresh(app, pilot, panel)
+            shown = text(app, "#orch-result")
+            for expected in ("Changed by the fix rounds", "On the first result:"):
+                self.assertIn(expected, shown)
+            await self.press(app, pilot, "a")
+            await self.page_through(app, pilot)
+            for box in app.screen.query(Checkbox):
+                box.value = True
+            await pilot.pause()
+            await self.click(app, pilot, "#orch-apply-confirm")
+            action, payload = self.writes(fake)[-1]
+            self.assertEqual(action, "orch_apply")
+            self.assertEqual((payload["head"], payload["result_round"]), ("c" * 40, 1))
 
     async def test_model_usage_is_shown_for_the_run_and_the_selected_agent(self):
         async with self.dashboard() as (app, pilot, fake, panel):

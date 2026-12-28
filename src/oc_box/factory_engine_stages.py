@@ -1390,6 +1390,26 @@ done({"head": commit})
 """
 )
 
+_FIXED_SCRIPT = (
+    _PRELUDE
+    + r"""
+base = args[0]
+previous_data, fixed_data = frames()
+previous = fetch(previous_data, "refs/factory/previous")
+fixed = fetch(fixed_data, "refs/factory/fixed")
+# A fixer adds to the work it was given; it cannot rewrite it away.
+if not descends(previous, fixed):
+    done({"error": "artifact"})
+if tree(fixed) == tree(previous):
+    done({"unchanged": True})
+changed = git("diff-tree", "-r", "-z", "--no-renames", "--name-only",
+              tree(previous), tree(fixed)).split(b"\0")
+commit = commit_on(base, tree(fixed))
+git("update-ref", "HEAD", commit)
+done({"head": commit, "changed": [name(path) for path in changed if path]})
+"""
+)
+
 _DERIVE_SCRIPT = (
     _PRELUDE
     + r"""
@@ -2110,6 +2130,32 @@ def _resolved(engine, args):
     return {"head": report["head"]}
 
 
+def _fixed(engine, args):
+    """A fix round's candidate: the fixer's tree, committed on the base."""
+    if not engine.round:
+        raise StageError("engine")
+    state = _state(engine)
+    base = state["base"]
+    result = engine.result(args["fixer"])
+    if not result.commits or result.base != base or result.rewritten:
+        raise StageError("artifact")
+    blobs = [_load(engine, _COMBINED), _bundle(result)]
+    with _copy(engine, "fixed", base) as agent:
+        report = _scripted(engine, agent, _FIXED_SCRIPT, [base], blobs)
+        if report.get("unchanged"):
+            return {"unchanged": True}
+        _keep(engine, agent, report["head"])
+    conflicts = state.get("conflicts") or []
+    state = {"base": base, "head": report["head"], "conflicts": conflicts}
+    _save(engine, _STATE, json.dumps({**state, "resolved": True}).encode())
+    changed = [visible(path, raw=True)[:200] for path in report["changed"]]
+    return {
+        "head": report["head"],
+        "changed": changed[:200],
+        "changed_total": len(changed),
+    }
+
+
 def _describe(engine, args):
     _select(engine, args)
     base = args["base"]
@@ -2200,12 +2246,17 @@ def load_bundle(engine, agent, name):
     """Give a freshly created agent copy the combined result.
 
     Only a resolver, while a collision is unresolved, gets it checked out, with
-    its conflict markers, and only if its OpenCode reads no configuration from
-    the checkout: the builders' files would configure and run in it. Everyone
-    else is a reviewer: the working tree stays at
-    base and ``_factory_review/`` holds ``changes.diff``, ``index.txt`` and the
+    its conflict markers, and a fixer (``name`` "fix"), and only if its OpenCode
+    reads no configuration from the checkout: the builders' files would
+    configure and run in it. Everyone else is a reviewer: the working tree stays
+    at base and ``_factory_review/`` holds ``changes.diff``, ``index.txt`` and the
     new version of each changed file under a neutral name.
     """
+    if name == "fix":
+        if agent.project_config:
+            raise StageError("engine")
+        _checkout(engine, agent, "head", {})
+        return
     if name != "combined":
         raise StageError("artifact")
     state = _state(engine)
@@ -2404,6 +2455,7 @@ def _handler(function):
 HANDLERS = {
     "stage-combine": _handler(_combine),
     "stage-resolved": _handler(_resolved),
+    "stage-fixed": _handler(_fixed),
     "stage-describe": _handler(_describe),
     "stage-diff": _handler(_diff_page),
     "stage-checks-open": _handler(_checks_open),

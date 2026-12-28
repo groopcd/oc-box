@@ -395,8 +395,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   anything but `1`: an unrecognised value must turn it off. See
   [the design](plans/factory-native-ui.md).
   - Any process in the container can use it. By decision, that includes starting
-    runs, retrying a failed agent, approving plans and answering permission,
-    package and service requests. Apply
+    runs, retrying a failed agent, starting a fix round, approving plans and
+    answering permission, package and service requests. Apply
     is the exception: only the host's own screen may send `orch_apply`. Never
     forward it, or accept `ack_flags`/`ack_findings`, from the channel.
   - The relay is not a security boundary. The gateway treats every byte as
@@ -484,17 +484,19 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     (a new one cannot be mounted), so `ps`, `pkill` and `psutil` fail inside.
   - `stop` may come from another thread: every launch takes the same lock, and a
     command it kills makes its operation raise instead of returning a result.
-  - An agent whose copy holds other agents' work (any `source`: reviewers, and
-    the resolver) never loads project configuration: the engine decides that, not
-    the coordinator, and `load_bundle` refuses the collided checkout otherwise. A
+  - An agent whose copy holds other agents' work (any `source`: reviewers, the
+    resolver and a fix round's fixer) never loads project configuration: the
+    engine decides that, not the coordinator, and `load_bundle` refuses the
+    collided or fixer's checkout otherwise. A
     path filter is not enough, as trusted configuration can name any file.
     OpenCode still adds a nested `AGENTS.md` near files it reads: a reviewer's
-    checkout stays at the base, and in the resolver's those the builders changed
-    are as at base in the working tree (skip-worktree keeps theirs in the index).
+    checkout stays at the base, and in the resolver's and fixer's those the
+    builders changed are as at base in the working tree (skip-worktree keeps
+    theirs in the index).
     A collided one is settled in `AGENTS.md.factory-collided` and moved back
     before the resolution is checked.
-  - The resolver keeps the user's setup and its dependencies (`keep_setup`), with
-    no local MCP server, formatter, language server or relative skill folder, as
+  - The resolver and fixer keep the user's setup and its dependencies
+    (`keep_setup`), with no local MCP server, formatter, language server or relative skill folder, as
     each would start in or read from that copy, and with the committed
     `AGENTS.md`. Check what OpenCode loads with project configuration off when
     the image moves to a new one.
@@ -800,6 +802,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     use its slot, so the saved head stays readable after a crash at any point.
     Round agents have folders of their own (`-r<n>`), since earlier folders can
     hold results, and share the round's allowance, not the run's budget.
+  - A fix round is started only by the user (`orch_fix`, which names the result's
+    `head` and the round, so a repeated request starts no other), for a result
+    still in memory with a failed check or requested changes, `ROUNDS` times.
+    The fixer's result must descend from the previous head; only its tree is
+    committed on the base (`stage-fixed`). Checks and both reviewers run again.
+  - An objection is never taken back: while any result of the run had one, the
+    saved verdicts keep it and apply needs `ack_findings` (`_object`), whatever
+    later reviewers say. `orch_apply` must name the rounds that were read
+    (`result_round`), and every apply screen shows the round's changed files and
+    earlier objections.
 - **Factory requests for packages and services (`factory_needs.py`,
   `factory_orch.py`, `factory_engine.py`, `factory_note.py`):** Only builders and
   the resolver get `factory_request`. The coordinator decides; the engine only
