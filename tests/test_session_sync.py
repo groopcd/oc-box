@@ -22,6 +22,7 @@ from oc_box import (
     activity_log,
     history_overlap_writer,
     history_sync_reporting,
+    host_archive_service,
     lifecycle_output,
     oc_box as box,
     opencode_v2_io as v2,
@@ -1228,6 +1229,23 @@ class SessionSyncTests(unittest.TestCase):
         synced = box.session_state(self.path)["synced"]
         self.assertEqual(synced["ses_root"], "previous")
         self.assertIn("ses_other", synced)
+
+    def test_a_host_write_refusal_keeps_the_unverified_cleanup_flag(self):
+        refused = host_archive_service.DirectArchiveError("conflict", mutated=True)
+        refused.history_local_cleanup_failed = True
+        archived = {"info": self.session("ses_root"), "messages": []}
+        with (
+            patch.object(box, "host_command", return_value=["/synthetic/opencode"]),
+            patch.object(box, "private_host_env", return_value={}),
+            patch.object(
+                host_archive_service, "archive_session_direct", side_effect=refused
+            ),
+            self.assertRaisesRegex(box.BoxError, "verification failed") as raised,
+        ):
+            box._archive_host_session_direct(
+                self.path, self.data, archived, replace=False
+            )
+        self.assertTrue(raised.exception.history_local_cleanup_failed)
 
     def test_blocked_archive_with_unverified_cleanup_stops_the_sync(self):
         sources = {

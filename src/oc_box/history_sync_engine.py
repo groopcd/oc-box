@@ -222,6 +222,8 @@ def _archive_host_session_direct(
                 )
             if exc.history_destination_cleanup_failed:
                 error.history_destination_cleanup_failed = True
+            if history_recovery.local_cleanup_unverified(exc):
+                error.history_local_cleanup_failed = True
             raise error from None
         except BaseException as exc:
             if (
