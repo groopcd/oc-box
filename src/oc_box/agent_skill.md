@@ -100,6 +100,7 @@ type part of the workspace ID; never suggest `--yes` to skip that.
 
 Factory has more pages: references/commands/factory-the-factory-screens.md,
 references/commands/factory-requirements.md,
+references/commands/factory-linux-6-12-to-7-0.md,
 references/commands/factory-starting-a-run.md,
 references/commands/factory-plan-approval-and-permissions.md,
 references/commands/factory-network-and-notes.md,
