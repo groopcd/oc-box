@@ -106,13 +106,12 @@ def head(git_fd, length):
 
 
 def _packed(git_fd, name):
-    data = read(git_fd, "packed-refs", _PACKED_LIMIT) or b""
-    wanted = name.encode()
-    for line in data.split(b"\n"):
-        oid, _, ref = line.partition(b" ")
-        if ref == wanted and not line.startswith((b"#", b"^")):
-            return oid.decode("ascii")
-    return None
+    # Searched, not split: a planted file of empty lines must not cost memory.
+    data = b"\n" + (read(git_fd, "packed-refs", _PACKED_LIMIT) or b"") + b"\n"
+    end = data.find(b" " + name.encode() + b"\n")
+    if end < 0:
+        return None
+    return data[data.rfind(b"\n", 0, end) + 1 : end].decode("ascii")
 
 
 def _varint(data, at):
@@ -220,7 +219,10 @@ def index(git_fd, length):
                 name = data[at:end]
                 at = start + ((end - start + 8) & ~7)
             key = name.decode("utf-8", "surrogateescape")
-            found.setdefault(key, []).append([f"{mode:o}", oid, str((flags >> 12) & 3)])
+            stages = found.setdefault(key, [])
+            if not key or len(stages) == 3:  # Git writes no such index
+                raise GitStateError
+            stages.append([f"{mode:o}", oid, str((flags >> 12) & 3)])
         while at < len(data) - size:  # extensions
             if data[at : at + 4] == b"link":
                 raise GitStateError(split=True)

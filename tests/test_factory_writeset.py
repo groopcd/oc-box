@@ -426,6 +426,11 @@ class GitStateTests(unittest.TestCase):
                 except gitstate.GitStateError:
                     pass
             target.write_bytes(good)
+        # Many entries of one name, as a file of zeros makes, are refused at once.
+        header = b"DIRC" + (2).to_bytes(4, "big") + (1 << 31).to_bytes(4, "big")
+        (root / ".git/index").write_bytes(header + bytes(64) * 10_000)
+        with self.assertRaises(gitstate.GitStateError):
+            gitstate.index(git_fd, 40)
         # A pipe cannot hold the reader, and no link is followed.
         (root / ".git/index").unlink()
         os.mkfifo(root / ".git/index")
