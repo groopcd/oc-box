@@ -4,6 +4,12 @@ The browser's signed requests reach this workspace's coordinator only through th
 validated client. Nothing is retried. A write whose reply was lost is reported as
 unconfirmed, and one that was never sent as refused.
 
+``access`` says where the launch may be used from. ``"local"`` may do what Studio
+offers; anything else is treated as ``"remote"`` (``web --ssh``): it follows and
+steers runs, while applying, recovering, discarding and starting wait for the
+computer that runs oc-box. This is checked here, not only in the page. It limits
+this view, not what the rest of full Studio can do in the workspace.
+
 Every string in a reply that came from the coordinator is untrusted plain text.
 """
 
@@ -20,6 +26,43 @@ _PAGES = ("orch_models", "orch_diff", "orch_output", "orch_transcript")
 _HOST_ONLY = ("orch_shutdown", "orch_delete", "orch_clear")
 _WRITES = tuple(a for a in protocol.WRITE_ACTIONS if a not in _HOST_ONLY)
 _TYPED = ("goal", "message", "text")
+# The writes of a remote launch. Everything else, and starting the coordinator,
+# is refused: a list of its own, so that a new action is not offered by itself.
+_REMOTE_WRITES = (
+    "orch_approve",
+    "orch_answer",
+    "orch_message",
+    "orch_stop_agent",
+    "orch_stop",
+    "orch_pause",
+    "orch_resume",
+)
+HOST_ONLY_TEXT = "Over SSH, do this on the computer that runs oc-box."
+DENY_ONLY_TEXT = (
+    "Over SSH this can only be denied. Approve it on the computer that runs oc-box."
+)
+
+
+def remote_answers(kind, action):
+    """What a remote launch may answer a question with: never for the whole run,
+    and never a root install or a local service."""
+    if kind in ("permission", "network") or (
+        kind == "package" and action in ("python", "npm")
+    ):
+        return ("once", "deny")
+    return ("deny",)
+
+
+def _answers(request, remote):
+    answers = protocol.request_answers(request)
+    if not remote:
+        return answers
+    allowed = remote_answers(request["kind"], request["action"])
+    return tuple(answer for answer in answers if answer in allowed)
+
+
+def _host_only():
+    return {"status": "refused", "code": "host-only", "message": HOST_ONLY_TEXT}
 
 
 def _request(text, workspace_id):
@@ -46,7 +89,7 @@ def _refusal(error):
     return {"status": "refused", "code": error.code, "message": str(error)}
 
 
-def _words(run):
+def _words(run, remote=False):
     """The shared fixed wording for one run, so the browser holds no copy of it."""
     result = run["result"] or {}
     apply = result.get("apply", {})
@@ -86,8 +129,15 @@ def _words(run):
         ),
         # Which answers each question can take: not all of it may be showable.
         "answers": {
-            request["id"]: protocol.request_answers(request)
+            request["id"]: _answers(request, remote) for request in run["requests"]
+        },
+        # Why a remote launch is offered fewer.
+        "deny_only": {
+            request["id"]: DENY_ONLY_TEXT
             for request in run["requests"]
+            if remote
+            and "once" in protocol.request_answers(request)
+            and "once" not in _answers(request, remote)
         },
         # How to word a request for a package or service.
         "asked": {
@@ -123,7 +173,7 @@ def _stopped(client, path):
         return {"status": "stopped", "saved": [], "message": str(error)}
 
 
-def _view(client, state_root, path, workspace_id, generation, payload):
+def _view(client, state_root, path, workspace_id, generation, payload, remote):
     """The run list, and the selected run unless the browser already has it."""
     run_id, revision = payload.get("run_id"), payload.get("revision")
     try:
@@ -157,20 +207,23 @@ def _view(client, state_root, path, workspace_id, generation, payload):
         )["run"]
     except client.FactoryError as error:
         return {**view, "error": str(error)}  # the list stands; the detail is missing
-    return {**view, "run": run, "words": _words(run)}
+    return {**view, "run": run, "words": _words(run, remote)}
 
 
-def read(client, state_root, path, workspace_id, text):
+def read(client, state_root, path, workspace_id, text, *, access):
     """Answer one read from the orchestrator view. ``path`` is workspace.json."""
     request = _request(text, workspace_id)
     if request is None:
         return {"status": "refused"}
     action, generation, payload = request
+    remote = access != "local"
     if not callable(getattr(client, "orch", None)):
         return {"status": "orch-unsupported", "workspace_id": workspace_id}
     if action == "view":
-        view = _view(client, state_root, path, workspace_id, generation, payload)
-        return {**view, "workspace_id": workspace_id}
+        view = _view(
+            client, state_root, path, workspace_id, generation, payload, remote
+        )
+        return {**view, "workspace_id": workspace_id, "remote": remote}
     if action not in _PAGES or generation is None:
         return {"status": "refused"}
     try:
@@ -186,14 +239,41 @@ def read(client, state_root, path, workspace_id, text):
     return {"status": "ok", "data": data}
 
 
-def write(client, box, path, data, workspace_id, text):
+def _refuse_remote_answer(client, state_root, workspace_id, generation, payload):
+    """Why a remote launch may not send this answer, or None. The question is
+    read from the coordinator, so that the page cannot say what it asks."""
+    if not protocol.valid_request("orch_answer", payload):
+        return {"status": "refused"}
+    if payload["answer"] == "deny":  # it allows nothing, whatever was asked
+        return None
+    run = client.orch(
+        workspace_id,
+        "orch_run",
+        {"run_id": payload["run_id"]},
+        state_root=state_root,
+        generation=generation,
+    )["run"]
+    asked = next(
+        (item for item in run["requests"] if item["id"] == payload["request_id"]), None
+    )
+    if asked is None:
+        return _refusal(client.FactoryError("request-gone"))
+    if payload["answer"] not in _answers(asked, True):
+        return _host_only()
+    return None
+
+
+def write(client, box, path, data, workspace_id, text, *, access):
     """Carry out one explicit user action, at most once."""
     request = _request(text, workspace_id)
     if request is None or not callable(getattr(client, "orch", None)):
         return {"status": "refused"}
     action, generation, payload = request
+    remote = access != "local"
     if action != "connect" and (action not in _WRITES or generation is None):
         return {"status": "refused"}
+    if remote and action not in _REMOTE_WRITES:
+        return _host_only()
     payload = {
         key: protocol.normalize(value)
         if key in _TYPED and isinstance(value, str)
@@ -206,13 +286,21 @@ def write(client, box, path, data, workspace_id, text):
         import factory_orch_daemon
     state_root = box.state_root()
     try:
-        # Every write is an explicit user action, so it may start the coordinator.
-        factory_orch_daemon.ensure(box, path, data)
+        # Every local write is an explicit user action, so it may start the
+        # coordinator. A remote one never starts it.
+        if not remote:
+            factory_orch_daemon.ensure(box, path, data)
         if action == "connect":
             return {"status": "ok"}
         snapshot = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
         if snapshot["generation"] != generation:
             return {"status": "changed"}
+        if remote and action == "orch_answer":
+            refused = _refuse_remote_answer(
+                client, state_root, workspace_id, generation, payload
+            )
+            if refused:
+                return refused
     except client.FactoryError as error:
         return _refusal(error)  # nothing was asked to change a run
     if action == "orch_start":

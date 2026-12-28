@@ -89,7 +89,9 @@ class StudioCommandTextTests(unittest.TestCase):
         )
 
 
-class StudioOrchestratorTests(unittest.TestCase):
+class _StudioCase(unittest.TestCase):
+    access = "local"
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -115,13 +117,27 @@ class StudioOrchestratorTests(unittest.TestCase):
 
     def read(self, text, client=factory_client):
         return web_manager_orch.read(
-            client, self.state_root, self.registration, WORKSPACE, text
+            client,
+            self.state_root,
+            self.registration,
+            WORKSPACE,
+            text,
+            access=self.access,
         )
 
-    def write(self, text):
+    def write(self, text, client=factory_client):
         return web_manager_orch.write(
-            factory_client, self.box, Path("/fixture"), {}, WORKSPACE, text
+            client,
+            self.box,
+            Path("/fixture"),
+            {},
+            WORKSPACE,
+            text,
+            access=self.access,
         )
+
+
+class StudioOrchestratorTests(_StudioCase):
 
     def test_view_sends_a_run_once_per_revision(self):
         fake = self.fake()
@@ -309,7 +325,12 @@ class StudioOrchestratorTests(unittest.TestCase):
     def test_view_reports_why_there_is_nothing_to_show(self):
         self.assertEqual(
             self.read(self.text("view")),
-            {"status": "stopped", "saved": [], "workspace_id": WORKSPACE},
+            {
+                "status": "stopped",
+                "saved": [],
+                "workspace_id": WORKSPACE,
+                "remote": False,
+            },
         )
         self.assertEqual(
             self.read(self.text("view"), client=SimpleNamespace())["status"],
@@ -459,7 +480,7 @@ class StudioOrchestratorTests(unittest.TestCase):
 
     def test_attached_owner_serves_only_a_verified_local_workspace(self):
         owner = SimpleNamespace(
-            _factory_local=False,
+            _factory_access=None,
             identity=SimpleNamespace(workspace_id=WORKSPACE),
             owner=SimpleNamespace(box=self.box, path=Path("/fixture")),
             data={},
@@ -473,9 +494,212 @@ class StudioOrchestratorTests(unittest.TestCase):
             write(owner, stop, check=Mock()), {"orch": {"status": "refused"}}
         )
         self.assertEqual(fake.calls, [])
-        owner._factory_local = True
+        owner._factory_access = "local"
         view = read(owner, self.text("view"), check=Mock())["orch"]
-        self.assertEqual(view["status"], "ready")
+        self.assertEqual((view["status"], view["remote"]), ("ready", False))
+        owner._factory_access = "remote"
+        view = read(owner, self.text("view"), check=Mock())["orch"]
+        self.assertEqual((view["status"], view["remote"]), ("ready", True))
+        apply = self.text("orch_apply", generation=fake.generation)
+        self.assertEqual(
+            write(owner, apply, check=Mock())["orch"]["code"], "host-only"
+        )
+        self.assertEqual(fake.calls, [])
+
+# The rows of the design: what a launch over SSH may send, and what it may not.
+REMOTE = (
+    "orch_approve",
+    "orch_answer",
+    "orch_message",
+    "orch_stop_agent",
+    "orch_stop",
+    "orch_pause",
+    "orch_resume",
+)
+REFUSED = (
+    "connect",  # start Factory
+    "orch_start",
+    "orch_apply",
+    "orch_recover",
+    "orch_discard",
+    "orch_retry_agent",  # it, and each round, starts new agent work
+    "orch_fix",
+    "orch_move",
+    "orch_verify",
+    "orch_delete",
+    "orch_clear",
+    "orch_shutdown",
+)
+ASKED = (  # (kind, action, what "once" does from a phone)
+    ("permission", "shell", "ok"),
+    ("network", "network", "ok"),
+    ("package", "python", "ok"),
+    ("package", "npm", "ok"),
+    ("package", "system", "host-only"),
+    ("service", "service", "host-only"),
+    ("something-new", "shell", "host-only"),
+)
+
+
+class RemoteStudioTests(_StudioCase):
+    """``web --ssh``: refused by the host, whatever the page shows or sends."""
+
+    access = "remote"
+
+    def stub(self, requests=()):
+        """A coordinator that records what reaches it."""
+        sent = []
+
+        def orch(workspace_id, action, payload=None, **options):
+            if action == "orch_snapshot":
+                return {"generation": "a" * 32}
+            if action == "orch_run":
+                return {"run": {"requests": list(requests)}}
+            sent.append((action, payload))
+            return {"ok": True}
+
+        client = SimpleNamespace(
+            orch=orch, FactoryError=factory_client.FactoryError, sent=sent
+        )
+        return client
+
+    def test_each_action_is_remote_or_host_only(self):
+        self.assertEqual(
+            sorted(REMOTE + REFUSED),
+            sorted((*protocol.WRITE_ACTIONS, "connect")),
+        )
+        self.assertEqual(web_manager_orch._REMOTE_WRITES, REMOTE)
+        for action in REFUSED:
+            with self.subTest(action=action), patch.object(
+                factory_orch_daemon, "ensure", Mock()
+            ) as ensure:
+                client = self.stub()
+                reply = self.write(
+                    self.text(action, generation="a" * 32), client=client
+                )
+                self.assertIn(reply.get("code"), ("host-only", None))
+                self.assertEqual(reply["status"], "refused")
+                self.assertEqual(client.sent, [])
+                ensure.assert_not_called()
+
+    def test_a_hand_built_apply_reaches_no_coordinator(self):
+        fake = self.fake("ready")
+        row = self.read(self.text("view"))["snapshot"]["runs"][0]
+        payload = {
+            "run_id": row["id"],
+            "head": "b" * 40,
+            "ack_flags": True,
+            "ack_findings": True,
+        }
+        for access in ("remote", "", "Local", None):
+            self.access = access
+            with self.subTest(access=access):
+                reply = self.write(
+                    self.text("orch_apply", payload, generation=fake.generation)
+                )
+                self.assertEqual(reply["code"], "host-only")
+        self.assertEqual(fake.calls, [])
+
+    def test_answers_are_checked_against_what_was_asked(self):
+        for kind, action, once in ASKED:
+            for answer, expected in (
+                ("once", once),
+                ("run", "host-only"),
+                ("deny", "ok"),
+            ):
+                with self.subTest(kind=kind, action=action, answer=answer):
+                    message = protocol.NETWORK_WARNING
+                    asked = {"id": "q1", "kind": kind, "action": action}
+                    client = self.stub([{**asked, "message": message}])
+                    payload = {
+                        "run_id": "F-" + "0" * 16,
+                        "request_id": "q1",
+                        "answer": answer,
+                        "message": "",
+                    }
+                    reply = self.write(
+                        self.text("orch_answer", payload, generation="a" * 32),
+                        client=client,
+                    )
+                    got = reply.get("code") or reply["status"]
+                    self.assertEqual(got, expected)
+                    self.assertEqual(len(client.sent), expected == "ok")
+
+    def test_an_answer_to_a_question_that_is_not_listed_is_refused(self):
+        payload = {
+            "run_id": "F-" + "0" * 16,
+            "request_id": "q9",
+            "answer": "once",
+            "message": "",
+        }
+        client = self.stub()
+        reply = self.write(
+            self.text("orch_answer", payload, generation="a" * 32), client=client
+        )
+        self.assertEqual(reply["code"], "request-gone")
+        reply = self.write(
+            self.text("orch_answer", {"answer": "once"}, generation="a" * 32),
+            client=client,
+        )
+        self.assertEqual(reply["status"], "refused")
+        self.assertEqual(client.sent, [])
+
+    def test_the_view_offers_only_what_it_would_accept(self):
+        fake = self.fake()
+        first = self.read(self.text("view", workspace=""))
+        self.assertIs(first["remote"], True)
+        rows = first["snapshot"]["runs"]
+        seen = {}
+        for row in rows:
+            view = self.read(
+                self.text("view", {"run_id": row["id"], "revision": -1})
+            )
+            for request in view["run"]["requests"]:
+                seen[request["id"]] = view["words"]["answers"][request["id"]]
+        self.assertTrue(seen, "the fake scenario asks something")
+        for answers in seen.values():
+            self.assertNotIn("run", answers)
+        self.access = "local"
+        view = self.read(self.text("view", {"run_id": rows[0]["id"], "revision": -1}))
+        self.assertIs(view["remote"], False)
+        self.assertEqual(view["words"]["deny_only"], {})
+        self.assertEqual(fake.calls, [])
+
+    def test_the_words_say_why_only_deny_is_left(self):
+        run = {
+            "reason": None,
+            "result": None,
+            "warnings": [],
+            "state": "building",
+            "summary": "",
+            "requests": [
+                {"id": "q1", "kind": "service", "action": "service", "message": ""},
+                {
+                    "id": "q2",
+                    "kind": "permission",
+                    "action": "shell",
+                    "message": protocol.HIDDEN_NOTICE,
+                },
+            ],
+        }
+        with patch.object(protocol, "keeps_work", return_value=False):
+            words = web_manager_orch._words(run, True)
+        self.assertEqual(words["answers"], {"q1": ("deny",), "q2": ("deny",)})
+        # Too long to show is not because of SSH.
+        self.assertEqual(
+            words["deny_only"], {"q1": web_manager_orch.DENY_ONLY_TEXT}
+        )
+
+    def test_it_never_starts_the_coordinator(self):
+        payload = {"run_id": "F-" + "0" * 16}
+        with patch.object(factory_orch_daemon, "ensure", Mock()) as ensure:
+            reply = self.write(
+                self.text("orch_pause", payload, generation="a" * 32)
+            )
+            view = self.read(self.text("view"))
+        self.assertEqual(reply["status"], "refused")
+        self.assertEqual((view["status"], view["remote"]), ("stopped", True))
+        ensure.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -111,6 +111,7 @@ _FACTORY = b"""\
       </section>
     </div>
     <div class="studio-orch-main">
+      <p class="studio-orch-card studio-orch-muted" data-orch-remote hidden>Studio over SSH: follow runs, approve plans, answer and steer. Start, apply, recover and discard runs on the computer that runs oc-box.</p>
       <form class="studio-orch-card" data-orch-goal method="post" autocomplete="off" aria-label="New run">
         <div class="studio-orch-goal-row">
           <textarea name="goal" rows="1" maxlength="4000" aria-label="Goal" placeholder="Describe what you want done\xe2\x80\xa6"></textarea>
@@ -294,6 +295,10 @@ _FACTORY = b"""\
           </div>
           <p class="studio-orch-read-hint" data-orch-apply-hint>Read the flagged files, replaced checks and objections to apply.</p>
         </form>
+        <div class="studio-orch-host" data-orch-host tabindex="-1" hidden>
+          <h4>On the computer that runs oc-box</h4>
+          <ul class="studio-orch-tasks" data-orch-host-commands></ul>
+        </div>
       </section>
     </div>
   </div>

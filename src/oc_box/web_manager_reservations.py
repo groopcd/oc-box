@@ -155,11 +155,17 @@ class DualReservations:
         manager_port=0,
         manager_port_hint=0,
         native_port_hint=0,
+        native_port=0,
         scheme="http",
     ):
         if scheme not in ("http", "https"):
             raise ReservationError(cleanup_confirmed=True)
-        for candidate in (manager_port, manager_port_hint, native_port_hint):
+        for candidate in (
+            manager_port,
+            manager_port_hint,
+            native_port_hint,
+            native_port,
+        ):
             if type(candidate) is not int or not 0 <= candidate <= 65535:
                 raise ReservationError(cleanup_confirmed=True)
         self._lock = Lock()
@@ -180,7 +186,10 @@ class DualReservations:
                 else _ROLES
             )
             for role in roles:
-                strict_port = (manager_port & 0xFFFF) if role is Role.MANAGER else 0
+                # A port asked for is that port or nothing; a hint may move.
+                strict_port = (
+                    manager_port if role is Role.MANAGER else native_port
+                ) & 0xFFFF
                 hint_port = (
                     0
                     if strict_port

@@ -87,7 +87,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
     "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files", "moved",
     "asked-box", "asked-title", "asked", "untested", "unused-box", "unused-title", "unused",
-    "earlier-box", "earlier",
+    "earlier-box", "earlier", "remote", "host", "host-commands",
   ].map(name => [name, find(name)]));
   const ROUNDS = ["fix", "move", "verify"];
   const actions = Object.fromEntries(["pause", "resume", "stop", ...ROUNDS, "recover", "discard"].map(
@@ -104,6 +104,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   let view = null;  // the last read: snapshot, run, words, sandbox
   let saved = [];  // the runs a stopped coordinator left, listed by ID
   let workspace = "", coordinator = "";
+  // Studio over SSH, as the host says: it follows and steers, and the rest waits
+  // for that computer. The host refuses the rest whatever the page shows.
+  let remote = false;
   let selectedRun = "", selectedAgent = "";
   let epoch = 0, timer = null, reading = false, writing = false;
   let stale = true;  // no writes until a read made after the last write
@@ -330,6 +333,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   function accept(data) {
     if (typeof data?.status !== "string") return lose("error", "Factory's answer could not be read.");
     workspace = typeof data.workspace_id === "string" ? data.workspace_id : workspace;
+    if (typeof data.remote === "boolean") remote = data.remote;
     saved = data.status === "stopped" && Array.isArray(data.saved) ? data.saved : [];
     if (data.status !== "ready") return lose(data.status, data.message);
     const replaced = coordinator !== "" && coordinator !== data.snapshot.generation;
@@ -414,7 +418,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }
 
   function mayStart() {
-    return mayWrite() && !unconfirmedStart && snapshot().owner && !view.sandbox &&
+    return !remote && mayWrite() && !unconfirmedStart && snapshot().owner && !view.sandbox &&
       catalog?.state === "ready" && chosenModels() !== null;
   }
 
@@ -609,6 +613,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         select.value = models.some(item => item.model === chosen && item.supported) ? chosen : "";
       }
     }
+    ui.goal.hidden = remote;
+    ui.remote.hidden = !remote;
     ui.ack.hidden = !unconfirmedStart;
     ui.goal.querySelector("button[type=submit]").disabled = !mayStart();
     let hint = "";
@@ -631,7 +637,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     let text = "";
     if (status === "stopped") {
       text = "Factory is not running for this workspace.";
-      if (saved.some(row => row.id === selectedRun)) text += ` Start Factory to open ${selectedRun}.`;
+      if (remote) text += " Start it on the computer that runs oc-box.";
+      else if (saved.some(row => row.id === selectedRun)) text += ` Start Factory to open ${selectedRun}.`;
       else if (saved.length) text += " Its saved runs are listed; start Factory to open one.";
       if (statusText) text += ` ${statusText}`;
     }
@@ -642,7 +649,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     else if (ready()) text = view.sandbox || view.error;
     ui.notice.hidden = !text;
     setText(ui["notice-text"], text);
-    ui.connect.hidden = status !== "stopped";
+    ui.connect.hidden = status !== "stopped" || remote;
     ui.connect.disabled = writing || !watching();
   }
 
@@ -696,6 +703,31 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }
 
   const running = current => Boolean(current.round) && current.round.outcome === null;
+  const offers = (current, kind) => (current.offers ?? []).some(offer => offer.action === kind);
+  const discards = current => current.recoverable !== true && (current.state === "ready" ||
+    (FINISHED.includes(current.state) && Boolean(current.result || view.words.kept) &&
+      !["applied", "discarded"].includes(current.state)));
+
+  // The commands a remote launch leaves to the computer, for the run shown.
+  function hostCommands(current) {
+    const on = workspace ? ` --workspace ${workspace}` : "";
+    const command = (action, rest = "") => `oc-box factory ${action} ${current.id}${rest}${on}`;
+    const commands = [];
+    const result = current.result;
+    if (current.state === "ready" && result?.apply.allowed === true) {
+      // What has to be confirmed is confirmed there, where it is read again.
+      commands.push(result.apply.needs.length ?
+        ["It has things to confirm before it applies. This lists them, with the command:", command("show")] :
+        ["Apply to your checkout:", command("apply",
+          ` --head ${result.head}${current.round ? ` --round ${current.round.number}` : ""}`)]);
+    }
+    if (current.recoverable === true) commands.push(["Recover the unfinished apply:", command("recover")]);
+    if (discards(current)) commands.push(["Discard the results:", command("discard")]);
+    if (["retry", ...ROUNDS].some(kind => offers(current, kind))) {
+      commands.push(["Start more agent work. This lists what is offered:", command("show")]);
+    }
+    return commands;
+  }
 
   function renderRun() {
     const current = run();
@@ -724,11 +756,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     actions.resume.hidden = !active || !current.paused;
     actions.stop.hidden = !active;
     setText(actions.stop, running(current) ? "Stop round" : "Stop run");
-    for (const kind of ROUNDS) actions[kind].hidden = !(current.offers ?? []).some(offer => offer.action === kind);
-    actions.recover.hidden = current.recoverable !== true;
-    actions.discard.hidden = current.recoverable === true ||
-      !(current.state === "ready" || (finished && (current.result || words.kept) &&
-        !["applied", "discarded"].includes(current.state)));
+    for (const kind of ROUNDS) actions[kind].hidden = remote || !offers(current, kind);
+    actions.recover.hidden = remote || current.recoverable !== true;
+    actions.discard.hidden = remote || !discards(current);
     for (const node of Object.values(actions)) node.disabled = !mayWrite();
     actions.recover.disabled ||= !snapshot().owner;  // it writes into the checkout
     if (confirm?.box === "run" && confirm.opener.hidden) confirm = null;
@@ -870,12 +900,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     ui["agent-message"].hidden = !builder;
     ui["agent-stop"].hidden = !builder || Boolean(failure) && !drop || running(current);
     setText(ui["agent-stop"], drop ? "Drop task" : "Stop");
-    ui["agent-retry"].hidden = !retry;
+    ui["agent-retry"].hidden = remote || !retry;
     ui["agent-retry"].disabled = !mayWrite();
     ui["agent-message"].disabled = !live;
     ui["agent-stop"].disabled = !(live || drop) || !mayWrite();
     if (confirm?.box === "agent" && (confirm.payload.agent_id !== agent.id ||
-        !(confirm.action === "orch_retry_agent" ? retry : live || drop))) confirm = null;
+        !(confirm.action === "orch_retry_agent" ? retry && !remote : live || drop))) confirm = null;
     const key = `${current.id}/${agent.id}`;
     if (key !== messageKey) {
       messageKey = key;
@@ -980,7 +1010,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         // Only what the coordinator says can be allowed; unknown means deny.
         const answers = view.words.answers?.[request.id] ?? ["deny"];
         const sought = view.words.asked?.[request.id];
-        const limited = !sought && (!answers.includes("once") || !answers.includes("run"));
+        // Over SSH "for this run" is never offered, which says nothing about the request.
+        const limited = !sought && (!answers.includes("once") || !remote && !answers.includes("run"));
         const [once, all] = buttons.children;
         once.hidden = !answers.includes("once");
         all.hidden = !answers.includes("run");
@@ -1003,8 +1034,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         setText(refusal, refusals.get(card.dataset.key) ?? "");
         setText(warning, network ? view.words.network : sought?.warning ?? "");
         warning.hidden = !network && !sought?.warning;
-        setText(hold, request.held ? "The agent waits until you answer." :
-          "The connection was already refused. If you allow it, the agent is told to retry.");
+        setText(hold, view.words.deny_only?.[request.id] ?? (request.held ? "The agent waits until you answer." :
+          "The connection was already refused. If you allow it, the agent is told to retry."));
         for (const node of [...buttons.children, card.querySelector("form button")]) {
           node.disabled = !mayWrite();
         }
@@ -1026,12 +1057,14 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (waiting) {
       const [title, text, open] = current.recoverable === true ?
         ["Recover the unfinished apply",
-          "An earlier apply did not finish in your checkout. Recover it before this run can be discarded.",
-          "Go to recovery"] :
+          "An earlier apply did not finish in your checkout. Recover it before this run can be discarded." +
+            (remote ? " Recover it on the computer that runs oc-box." : ""),
+          remote ? "Show the command" : "Go to recovery"] :
         current.state === "awaiting_plan" ? ["Approve the plan", "No agent builds until you approve.", "Go to plan"] :
           loading(current) ? ["Loading the saved results", snapshot().owner ? "The changes appear here shortly." :
             "Open the workspace with oc-box start to load them.", ""] :
-            ["Review the changes", "Apply them to your checkout, or discard them.", "Go to results"];
+            ["Review the changes", remote ? "Apply or discard them on the computer that runs oc-box." :
+              "Apply them to your checkout, or discard them.", "Go to results"];
       setText(ui["attention-title"], title);
       setText(ui["attention-text"], text);
       setText(ui["attention-open"], open);
@@ -1226,14 +1259,30 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     ui["ack-findings"].hidden = !applicable || !result.apply.needs.includes("findings");
     list(ui.blockers, applicable || current.state === "failed" ? view.words.blockers : []);
     ui.diff.disabled = !ready();
-    ui["apply-button"].hidden = !applicable;
+    ui["apply-button"].hidden = remote || !applicable;
     ui["apply-button"].disabled = !mayApply();
+    ui["apply-hint"].hidden = remote;
+    if (remote) for (const name of ["ack-flags", "ack-replaced", "ack-findings"]) ui[name].hidden = true;
+  }
+
+  function renderHost() {
+    const current = run();
+    const commands = remote && current ? hostCommands(current) : [];
+    ui.host.hidden = !commands.length;
+    reconcile(ui["host-commands"], commands, ([, command]) => command, () => {
+      const item = element("li");
+      item.append(element("p"), element("pre"));
+      return item;
+    }, (item, [text, command]) => {
+      setText(item.firstElementChild, text);
+      setText(item.lastElementChild, command);
+    });
   }
 
   function mayApply() {
     const current = run(), apply = current?.result?.apply;
     // A "checkout" blocker leaves apply allowed, so that it can be tried again.
-    return mayWrite() && snapshot().owner && current?.state === "ready" && apply?.allowed === true &&
+    return !remote && mayWrite() && snapshot().owner && current?.state === "ready" && apply?.allowed === true &&
       (!apply.needs.includes("flags") || ui.apply.elements.ack_flags.checked) &&
       (!apply.needs.includes("replaced") || ui.apply.elements.ack_replaced.checked) &&
       (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked);
@@ -1252,6 +1301,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     renderAttention();
     renderNotes();
     renderResults();
+    renderHost();
     if (!run()) closeViewer();
     guard();
   }
@@ -1540,7 +1590,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const current = run();
     const plan = current?.state === "awaiting_plan";
     if (plan) ui["plan-details"].open = true;
-    const target = current?.recoverable === true ? actions.recover : plan ? ui["plan-title"] : ui.diff;
+    const target = current?.recoverable === true ? (remote ? ui.host : actions.recover) :
+      plan ? ui["plan-title"] : ui.diff;
     target.scrollIntoView({ block: "nearest" });
     target.focus({ preventScroll: true });
   });

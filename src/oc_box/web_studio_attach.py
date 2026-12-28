@@ -272,7 +272,8 @@ class AttachedStudioOwner:
         self._retired = False
         self._gateway_claimed = False
         self._reviewed_gateway = None
-        self._factory_local = False
+        # "local", "remote" (``--ssh``) or None without a Factory view.
+        self._factory_access = None
         self._lock = Lock()
         self._status_lock = Lock()
         self._host_sampler = None
@@ -1663,9 +1664,9 @@ class AttachedStudioOwner:
         )
 
     def live_orch_read(self, text, *, check):
-        """Answer the orchestrator view for this verified local workspace."""
+        """Answer the orchestrator view for this verified workspace."""
         check()
-        client = _factory_client() if self._factory_local else None
+        client = _factory_client() if self._factory_access else None
         value = (
             _factory_orch().read(
                 client,
@@ -1673,6 +1674,7 @@ class AttachedStudioOwner:
                 self.owner.path,
                 self.identity.workspace_id,
                 text,
+                access=self._factory_access,
             )
             if client
             else None
@@ -1682,7 +1684,7 @@ class AttachedStudioOwner:
 
     def live_orch_write(self, text, *, check):
         check()
-        client = _factory_client() if self._factory_local else None
+        client = _factory_client() if self._factory_access else None
         if client is None:
             return {"orch": {"status": "refused"}}
         return {
@@ -1693,6 +1695,7 @@ class AttachedStudioOwner:
                 self.data,
                 self.identity.workspace_id,
                 text,
+                access=self._factory_access,
             )
         }
 
@@ -2407,7 +2410,9 @@ def run_live_studio(
     selected_root = attached.resolve_session(requested_session)
     full_mode = not read_only and not send_only
     has_session = selected_root is not None
-    attached._factory_local = full_mode and has_session and not ssh_mode
+    attached._factory_access = (
+        ("remote" if ssh_mode else "local") if full_mode and has_session else None
+    )
 
     allocation = None
     transport = None
@@ -2434,7 +2439,23 @@ def run_live_studio(
                 reserve_kwargs["manager_port_hint"] = manager_hint
             if native_hint:
                 reserve_kwargs["native_port_hint"] = native_hint
-            allocation = ports.DualReservations(**reserve_kwargs)
+            # A tunnel set up by hand needs both ports to stay where they are.
+            # ``--ssh-host`` passes hints for the ports it forwards itself.
+            if ssh_mode and port and not native_hint:
+                if port >= 65535:
+                    raise AttachedStudioError(
+                        "With --ssh, --port N also uses N+1: choose N below 65535."
+                    )
+                reserve_kwargs["native_port"] = port + 1
+            try:
+                allocation = ports.DualReservations(**reserve_kwargs)
+            except ports.ReservationError:
+                if "native_port" not in reserve_kwargs:
+                    raise
+                raise AttachedStudioError(
+                    f"'--ssh --port {port}' needs ports {port} and {port + 1} on "
+                    "127.0.0.1, and could not reserve both. Choose another --port."
+                ) from None
             pair = allocation.take()
             if pair is None:
                 raise AttachedStudioError("Could not reserve Studio loopback origins.")
@@ -2570,6 +2591,12 @@ def run_live_studio(
                             else "Disconnecting an attached Studio leaves the running workspace untouched."
                         )
                         ssl_flag = " --ssl" if ssl_mode else ""
+                        factory_step = (
+                            "Factory over SSH follows and steers runs; start, apply, recover and\n"
+                            "discard them on this computer.\n"
+                            if attached._factory_access == "remote"
+                            else ""
+                        )
                         ssl_step = (
                             "     Accept the transient self-signed certificate warning twice in the same tab.\n"
                             if ssl_mode
@@ -2586,6 +2613,10 @@ def run_live_studio(
                             f"{ssl_step}"
                             f"  3. When finished, {disconnect_keys} (and Ctrl-C on the local ssh tunnel).\n"
                             f"     {disconnect_effect}\n"
+                            "\n"
+                            "For a tunnel you can save (a phone), use 'oc-box web --ssh --port N': it\n"
+                            "listens on N and N+1 every time.\n"
+                            f"{factory_step}"
                             "\n"
                             "Tip: If oc-box is installed on your local machine (no Podman or OpenCode needed there),\n"
                             "run one command locally instead for automatic forwarding and browser launch:\n"

@@ -1508,5 +1508,107 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
         self.assertEqual(closed_called, [])
 
 
+class _Stop(Exception):
+    pass
+
+
+class LaunchProfileTests(unittest.TestCase):
+    """What a launch decides before serving: Factory access and the ports."""
+
+    def launch(self, *, session="ses_fixture", **options):
+        seen = {}
+
+        class Owner:
+            def __init__(self, *args, **kwargs):
+                self.data = {"id": "w1"}
+                self.owning = False
+
+            def resolve_session(self, requested):
+                return session
+
+            def close(self):
+                pass
+
+        class Transport:
+            def __init__(self, owner, allocation, pair):
+                seen["access"] = owner._factory_access
+                seen["ports"] = (pair.manager.address[1], pair.native.address[1])
+
+            def bind(self, **kwargs):
+                raise _Stop
+
+        with patch.object(attach, "AttachedStudioOwner", Owner), patch.object(
+            attach.pairing, "OriginalPairTransport", Transport
+        ), patch.object(
+            attach.studio_init_offer,
+            "terminal",
+            return_value=contextlib.nullcontext(None),
+        ), self.assertRaises(_Stop):
+            attach.run_live_studio(
+                SimpleNamespace(),
+                Path("/fixture"),
+                {"id": "w1"},
+                {"url": "http://127.0.0.1:1"},
+                owning=False,
+                no_open=True,
+                **options,
+            )
+        return seen
+
+    def test_factory_access_for_each_way_of_launching(self):
+        for options, expected in (
+            ({}, "local"),
+            ({"ssh_mode": True}, "remote"),
+            ({"read_only": True}, None),
+            ({"send_only": True}, None),
+            ({"ssh_mode": True, "read_only": True}, None),
+            ({"session": None}, None),
+            ({"ssh_mode": True, "session": None}, None),
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self.launch(**options)["access"], expected)
+
+    def free_pair(self):
+        """A port whose next one is free too."""
+        for _ in range(64):
+            with socket.socket() as first, socket.socket() as second:
+                first.bind(("127.0.0.1", 0))
+                port = first.getsockname()[1]
+                if port >= 65535:
+                    continue
+                try:
+                    second.bind(("127.0.0.1", port + 1))
+                except OSError:
+                    continue
+                return port
+        self.skipTest("no two adjacent loopback ports are free")
+
+    def test_ssh_with_a_port_takes_the_next_one_too(self):
+        port = self.free_pair()
+        got = self.launch(ssh_mode=True, port=port)
+        self.assertEqual(got["ports"], (port, port + 1))
+
+    def test_ssh_refuses_when_the_next_port_is_taken(self):
+        port = self.free_pair()
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", port + 1))
+            with self.assertRaisesRegex(attach.AttachedStudioError, "Choose another"):
+                self.launch(ssh_mode=True, port=port)
+        with self.assertRaisesRegex(attach.AttachedStudioError, "below 65535"):
+            self.launch(ssh_mode=True, port=65535)
+
+    def test_forwarded_hints_and_local_launches_keep_their_own_second_port(self):
+        port = self.free_pair()
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            hint = probe.getsockname()[1]
+        # ``--ssh-host`` forwards the ports it named, so they are what is used.
+        got = self.launch(ssh_mode=True, port=port, port_hints=(port, hint))
+        self.assertEqual(got["ports"], (port, hint))
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", port + 1))
+            self.assertEqual(self.launch(port=port)["ports"][0], port)
+
+
 if __name__ == "__main__":
     unittest.main()

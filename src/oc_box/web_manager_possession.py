@@ -2335,7 +2335,7 @@ def bind_possession(
         and _chat is not None
         and not (_read_only_chat or _send_only_chat or _workspace_only)
         and owners._is_attached(owner)
-        and getattr(owner, "_factory_local", False) is True
+        and getattr(owner, "_factory_access", None) in ("local", "remote")
     )
     try:
         fixed_page = (
