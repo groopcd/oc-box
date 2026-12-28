@@ -107,6 +107,8 @@ references/commands/factory-network-and-notes.md,
 references/commands/factory-mcp-servers-and-their-keys.md,
 references/commands/factory-package-and-service-requests.md,
 references/commands/factory-following-and-steering-a-run.md,
+references/commands/factory-alerts.md,
+references/commands/factory-over-ssh-and-from-a-phone.md,
 references/commands/factory-checks-reviews-and-apply.md,
 references/commands/factory-fix-rounds.md,
 references/commands/factory-moving-and-verifying-again.md,
@@ -212,6 +214,10 @@ holds a one-use token.
 - On OpenCode 2.x `/factory` is on by default, but only on the launch
   that starts the workspace. `--no-factory` leaves it out once;
   `oc-box preferences --factory off` saves that choice.
+- A Factory run that needs the user raises a desktop and terminal alert;
+  `oc-box preferences --factory-alerts off` turns it off.
+- In Studio over SSH (`oc-box web --ssh` or `--ssh-host`) Factory follows and
+  steers runs. Start, apply, recover and discard them on the computer itself.
 
 **Timing**
 

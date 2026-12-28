@@ -21,7 +21,7 @@ oc\-box factory ACTION [\-\-project PATH | \-\-workspace ID] [ACTION\-OPTIONS]
 oc\-box share PATH [\-\-project PATH | \-\-workspace ID] [\-\-acknowledge\-risk]
 oc\-box attach PATH \-\-session ID [\-\-project PATH | \-\-workspace ID] [\-\-text TEXT] [\-\-send] [\-\-acknowledge\-risk]
 oc\-box attach \-\-broker \-\-session ID [\-\-project PATH | \-\-workspace ID]
-oc\-box preferences [\-\-project PATH | \-\-workspace ID] [\-\-host\-drop on|off] [\-\-host\-clipboard on|off] [\-\-host\-clipboard\-symlinks on|off] [\-\-host\-file\-open on|off] [\-\-host\-file\-open\-podman\-args on|off] [\-\-host\-file\-open\-strict on|off] [\-\-image\-preview on|off] [\-\-live\-history\-sync on|off] [\-\-live\-history\-sync\-sidebar on|off] [\-\-features\-sidebar on|off] [\-\-factory on|off] [\-\-startup\-logo ascii|graphics] [\-\-json | \-\-table]
+oc\-box preferences [\-\-project PATH | \-\-workspace ID] [\-\-host\-drop on|off] [\-\-host\-clipboard on|off] [\-\-host\-clipboard\-symlinks on|off] [\-\-host\-file\-open on|off] [\-\-host\-file\-open\-podman\-args on|off] [\-\-host\-file\-open\-strict on|off] [\-\-image\-preview on|off] [\-\-live\-history\-sync on|off] [\-\-live\-history\-sync\-sidebar on|off] [\-\-features\-sidebar on|off] [\-\-factory on|off] [\-\-factory\-alerts on|off] [\-\-startup\-logo ascii|graphics] [\-\-json | \-\-table]
 oc\-box purge [\-\-project PATH | \-\-workspace ID] [\-\-delete\-sessions | \-\-all] [\-y]
 oc\-box purge \-\-workspace ID \-\-discard\-guarded
 oc\-box purge \-\-cleanup
@@ -261,6 +261,7 @@ oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync off
 oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync\-sidebar off
 oc\-box preferences \-\-project ~/devel/demo \-\-features\-sidebar off
 oc\-box preferences \-\-project ~/devel/demo \-\-factory off
+oc\-box preferences \-\-project ~/devel/demo \-\-factory\-alerts off
 oc\-box preferences \-\-project ~/devel/demo \-\-startup\-logo graphics
 oc\-box preferences \-\-project ~/devel/demo \-\-json
 oc\-box preferences \-\-project ~/devel/demo \-\-table
@@ -279,7 +280,7 @@ Web Studio file previews offer **Open on host** when this setting, or the inheri
 .PP
 \fB\-\-project\fR and \fB\-\-workspace\fR are mutually exclusive. With no change option this is read\-only. The independent settings accept \fBon\fR/\fBoff\fR except \fB\-\-startup\-logo\fR:
 .PP
-| Setting | Default when no choice is saved | | \-\-\- | \-\-\- | | \fB\-\-host\-drop\fR | \fBon\fR: pathname/file\-drop imports on supported clients | | \fB\-\-host\-clipboard\fR | \fBoff\fR: no clipboard shortcut | | \fB\-\-host\-clipboard\-symlinks\fR | \fBon\fR: follow ordinary links for clipboard file imports | | \fB\-\-host\-file\-open\fR | Follow the verified installation policy for host file opening | | \fB\-\-host\-file\-open\-podman\-args\fR | \fBon\fR: offer host file opening in workspaces created with \fB\-\-podman\-arg\fR | | \fB\-\-host\-file\-open\-strict\fR | \fBoff\fR: do not refuse mounts only because a container could have redirected them | | \fB\-\-image\-preview\fR | \fBoff\fR: no launcher image\-preview override; keep native settings | | \fB\-\-live\-history\-sync\fR | \fBon\fR: run paced background history sync during owning V2 launches | | \fB\-\-live\-history\-sync\-sidebar\fR | \fBon\fR: show live history sync status in the right sidebar when live sync is enabled | | \fB\-\-features\-sidebar\fR | \fBon\fR: show active oc\-box features in the right sidebar on native V2 TUI clients | | \fB\-\-factory\fR | \fBon\fR: offer \fB/\:factory\fR on launches that start the workspace | | \fB\-\-startup\-logo ascii\e|graphics\fR | \fBgraphics\fR: cube PNG where supported; otherwise \fB[/\:]\fR |
+| Setting | Default when no choice is saved | | \-\-\- | \-\-\- | | \fB\-\-host\-drop\fR | \fBon\fR: pathname/file\-drop imports on supported clients | | \fB\-\-host\-clipboard\fR | \fBoff\fR: no clipboard shortcut | | \fB\-\-host\-clipboard\-symlinks\fR | \fBon\fR: follow ordinary links for clipboard file imports | | \fB\-\-host\-file\-open\fR | Follow the verified installation policy for host file opening | | \fB\-\-host\-file\-open\-podman\-args\fR | \fBon\fR: offer host file opening in workspaces created with \fB\-\-podman\-arg\fR | | \fB\-\-host\-file\-open\-strict\fR | \fBoff\fR: do not refuse mounts only because a container could have redirected them | | \fB\-\-image\-preview\fR | \fBoff\fR: no launcher image\-preview override; keep native settings | | \fB\-\-live\-history\-sync\fR | \fBon\fR: run paced background history sync during owning V2 launches | | \fB\-\-live\-history\-sync\-sidebar\fR | \fBon\fR: show live history sync status in the right sidebar when live sync is enabled | | \fB\-\-features\-sidebar\fR | \fBon\fR: show active oc\-box features in the right sidebar on native V2 TUI clients | | \fB\-\-factory\fR | \fBon\fR: offer \fB/\:factory\fR on launches that start the workspace | | \fB\-\-factory\-alerts\fR | \fBon\fR: [alert](#factory\-\-alerts) when a Factory run needs you; applies at once | | \fB\-\-startup\-logo ascii\e|graphics\fR | \fBgraphics\fR: cube PNG where supported; otherwise \fB[/\:]\fR |
 .PP
 The symlink preference can be saved independently, even while clipboard importing is off; it takes effect on a later enabled client. The strict symlink choice remains saved when clipboard importing is later disabled, so re\-enabling does not silently restore link following. This command also works without a TTY. It does not discover desktop helpers or read the clipboard, even when saving an enable choice. Host opening resolves the current launch flag first, then the saved workspace choice, then the installation policy. The preference reports the requested policy, not whether the current TUI supports it. An image\-preview preference applies only on the next owning native V2 start/reset; additional clients inherit their running owner's setting, not a preference changed after that owner started. A live history sync preference applies on the next owning native V2 \fBstart\fR, \fBreset\fR, or \fBweb\fR launch; setting it to \fBoff\fR disables paced background syncing while the session is open, without disabling authoritative Quit history synchronization. The \fB\-\-live\-history\-sync\-sidebar\fR preference can be saved independently, even while live history sync is off; it stays saved if live history sync is toggled off and back on, and activates only when live history sync is enabled on an owning native V2 TUI launch. JSON output includes the effective \fBhost_clipboard\fR and \fBhost_clipboard_symlinks\fR booleans. It includes \fBhost_file_open\fR, \fBimage_preview\fR, \fBlive_history_sync\fR, \fBlive_history_sync_sidebar\fR, \fBfeatures_sidebar\fR and \fBstartup_logo\fR only when explicitly saved; absence means use their default rules. \fBsource\fR still describes the preference file, not each field. Use \fB\-\-table\fR to see the choices and which are saved, default, or inherited. These are requests for future clients, not a live availability check. The presentation does not save a preference by itself.
 .PP
@@ -444,7 +445,7 @@ Studio binds two isolated host\-loopback \fB\&.localhost\fR origins (\fBhttp:/\:
 .PP
 In default interactive mode, Studio automatically activates all workspace views and panels after cryptographic enrollment completes:
 .PP
-\- **Chat** for the active session, with full agent/model composer switching.   When attaching, Studio checks verified open terminal tabs before using a   remembered session and shows the Sessions rail loading while it checks. Use   \fB\-\-session ID\fR to open a specific active root session. Later tab refreshes   leave the selected conversation and unsent draft in place. On OpenCode   releases with native question forms, **Questions** appear above the composer.   Recent history starts collapsed. Studio can preview PNG links from the active   container's filesystem and verified private home.   Choose or type answers, or dismiss the question. Questions answered in the TUI   also clear from Studio.   Completed questions and their answers stay visible in the conversation timeline.   The composer accepts up to 4 attachments per message (PNG, JPEG, GIF or WebP   images, PDF, or text files), at most 20 MiB each and 25 MiB in total.   Attachments need the default full mode, not \fB\-\-read\-only\fR or \fB\-\-send\-only\fR\&. \- **Status**, **Sessions** (paginated workspace catalog, favorites, archive,   unarchive, tree inspection, and session\-tree delete with host\-TTY   confirmation), **Logs** (private activity and preparation rings), and   **Storage** (with explicit measurement). \- **Terminals** (persistent native session shell PTY with resize, pop\-out,   docking, detach, and reconnect). \- **Settings** (saves of Studio display choices and future\-client workspace   preferences in \fBui\-preferences.json\fR, host logging settings and automatic   resource ceilings). \- **Factory** (a view next to Chat, with a session open; not with \fB\-\-ssh\fR or   \fB\-\-ssh\-host\fR): orchestrator runs. See [factory](#factory).
+\- **Chat** for the active session, with full agent/model composer switching.   When attaching, Studio checks verified open terminal tabs before using a   remembered session and shows the Sessions rail loading while it checks. Use   \fB\-\-session ID\fR to open a specific active root session. Later tab refreshes   leave the selected conversation and unsent draft in place. On OpenCode   releases with native question forms, **Questions** appear above the composer.   Recent history starts collapsed. Studio can preview PNG links from the active   container's filesystem and verified private home.   Choose or type answers, or dismiss the question. Questions answered in the TUI   also clear from Studio.   Completed questions and their answers stay visible in the conversation timeline.   The composer accepts up to 4 attachments per message (PNG, JPEG, GIF or WebP   images, PDF, or text files), at most 20 MiB each and 25 MiB in total.   Attachments need the default full mode, not \fB\-\-read\-only\fR or \fB\-\-send\-only\fR\&. \- **Status**, **Sessions** (paginated workspace catalog, favorites, archive,   unarchive, tree inspection, and session\-tree delete with host\-TTY   confirmation), **Logs** (private activity and preparation rings), and   **Storage** (with explicit measurement). \- **Terminals** (persistent native session shell PTY with resize, pop\-out,   docking, detach, and reconnect). \- **Settings** (saves of Studio display choices and future\-client workspace   preferences in \fBui\-preferences.json\fR, host logging settings and automatic   resource ceilings). \- **Factory** (a view next to Chat, with a session open): orchestrator runs.   With \fB\-\-ssh\fR and \fB\-\-ssh\-host\fR it follows and steers them only. See   [factory](#factory) and   [over SSH and from a phone](#factory\-\-over\-ssh\-and\-from\-a\-phone).
 .PP
 In the **Terminals** view, type as in a terminal: dead keys, input methods and Alt, Control and Shift combinations work. Paste with \fBShift+Insert\fR, \fBCtrl+Shift+V\fR, \fBCtrl+V\fR or a middle click, up to 64 KiB. Select with the mouse (double click a word, triple click a line) and copy with \fBCtrl+Shift+C\fR or \fBCtrl+Insert\fR; on macOS use \fBCommand+C\fR and \fBCommand+V\fR\&. \fBCtrl+C\fR always interrupts. A program that has not asked for bracketed paste, as the container's shell has not, runs each pasted line as it arrives. A very large paste into a program that stops reading may arrive only in part and close the terminal: open it again and press \fBCtrl+C\fR before pasting again. The browser keeps some shortcuts, such as \fBCtrl+W\fR, \fBCtrl+T\fR and \fBCtrl+N\fR, for itself. While a terminal is attached, closing or reloading the Studio tab asks first: the one\-use link cannot open Studio again. If you do close it, \fBoc\-box terminal\fR on the host reaches the same shell while Studio or an \fBoc\-box\fR window is still running. The terminal closes after 30 minutes without typing or pasting; output does not count. Request a terminal attachment to reopen it: the shell and what it was running are still there. It also closes when Studio ends or the workspace stops, and Studio itself ends after 12 hours.
 .PP
@@ -923,6 +924,48 @@ An apply that did not finish is recovered on your computer. The run's screen sho
 To turn this off, save \fBoc\-box preferences \-\-factory off\fR for the workspace, or start once with \fB\-\-no\-factory\fR; there is then no \fB/\:factory\fR\&. To turn off only the channel, set \fBOC_BOX_FACTORY_CHANNEL\fR to any value but \fB1\fR, such as \fB0\fR, before \fBoc\-box start\fR; \fB/\:factory\fR then says that its screens are off, and you use the dashboard or the host commands.
 .PP
 \fB/\:factory\fR also says so, and what to use instead, when the installed OpenCode cannot show the screens, when Factory cannot be reached, or when the running Factory is from an older release.
+.SS factory — alerts
+.PP
+A run that needs you raises an alert, titled \fBoc\-box Factory\fR, with one of four fixed sentences:
+.PP
+| When | Alert | | \-\-\- | \-\-\- | | A plan waits for approval, or a question or a failed task waits for you | A run is waiting for you. | | A result is ready | A run is ready to apply. | | A run failed | A run failed. | | An apply did not finish | An apply did not finish. |
+.PP
+No goal, title, run ID, agent, path or command is in an alert. There is none for what you did yourself (stop, discard, apply), for a run that \fBoc\-box stop\fR ended, for a request the planner is still deciding, or for runs a restarted coordinator reads back.
+.IP "\(bu" 2
+**Desktop notification.** The coordinator sends it on your computer, also after the window that started the runs has closed. It needs \fBnotify\-send\fR at \fB/\:usr/\:bin/\:notify\-send\fR (package \fBlibnotify\fR, or \fBlibnotify\-bin\fR on Debian and Ubuntu) and your desktop's D\-Bus session, taken from the environment that started the coordinator. At most one of each kind is sent in 10 seconds, and 30 in an hour. Where it cannot be shown, nothing else changes.
+.IP "\(bu" 2
+**Toast.** A window that offers \fB/\:factory\fR checks every 5 seconds and shows it, except over the Factory screens.
+.IP "\(bu" 2
+**Terminal notification.** The same window asks OpenCode to notify you while the terminal is not focused. OpenCode does so only with its \fBattention.notifications\fR setting on (it is off by default), and only for a terminal it recognises from the terminal's own reply. With simulated replies, kitty, foot, WezTerm, Ghostty, iTerm2 and VTE got one; XTerm, Konsole and Alacritty did not. This one also reaches you over SSH.
+.PP
+Turn all of them off with \fBoc\-box preferences \-\-factory\-alerts off\fR, which applies at once, or in Settings in Studio or the dashboard. Studio sends no notification of its own, and nothing reaches a locked phone.
+.SS factory — over SSH and from a phone
+.PP
+\fBoc\-box web \-\-ssh\fR, and \fB\-\-ssh\-host\fR, which runs it for you, serve Studio with a reduced Factory view:
+.PP
+| Over SSH you can | Only on the computer that runs oc\-box | | \-\-\- | \-\-\- | | Read runs, plans, transcripts, diffs and check output | Start Factory or a run | | Approve a plan | Apply or recover | | Allow a command, or a Python or npm package, once; deny anything | Discard or remove | | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website | | Pause, resume or stop a run | Retry a failed task, fix, move or verify |
+.PP
+The host checks this for every request, not only the page, and never starts Factory for one. Where something is left to the computer, the page shows the command to run there.
+.PP
+**This limits Factory's view, not the phone.** Full Studio also has Chat and a terminal in the workspace, where your project is writable. While a window offers \fB/\:factory\fR, a program in that terminal can also use the window's channel to start runs, approve plans, answer and discard (not apply). Whoever holds an unlocked phone with Studio open can change your checkout. And a tunnel you set up by hand to a Studio started without \fB\-\-ssh\fR gets no limits at all: the option chooses what Studio offers, it is not access control.
+.PP
+**From a phone.** You need an SSH app that forwards local ports; Android with Termux is the intended setup, and iOS is not tested.
+.PP
+1. On the computer, keep a session that survives the SSH connection, such as    \fBtmux\fR\&. Start the workspace with \fBoc\-box start\fR in one window, and    \fBoc\-box web \-\-ssh \-\-port 18080\fR in another. A Studio that attaches to a running    workspace leaves it running when it ends. 2. On the phone, forward both ports, to the same numbers:
+.PP
+   ``\fBsh    ssh \-N \-o ExitOnForwardFailure=yes \e      \-L 127.0.0.1:18080:127.0.0.1:18080 \-L 127.0.0.1:18081:127.0.0.1:18081 user@computer    \fR\fB\fR\fB 3. Within 5 minutes, open the printed link in the phone's browser. The link is a    secret until it is used: do not send it through chat or mail. 4. Leave \fR\-\-ssl` off. SSH already encrypts, and the certificate would be    self\-signed.
+.PP
+Reloading or closing the tab loses access, as the link works once: run the command again. Other apps on the phone can reach the forwarded ports, which the one\-use link and signed requests cover; if one takes a port first, the tunnel fails to start.
+.PP
+**A key that can only forward.** The SSH key is the larger risk: it usually gives a shell. To limit the phone's key, put this before it in the computer's \fB~/\:.ssh/\:authorized_keys\fR, and start Studio on the computer yourself:
+.PP
+.nf
+.fam C
+restrict,port\-forwarding,permitopen="127.0.0.1:18080",permitopen="127.0.0.1:18081",permitlisten="127.0.0.1:1",command="/bin/false" ssh\-ed25519 AAAA... phone
+.fam T
+.fi
+.PP
+With OpenSSH 10.6 such a key gets no shell or sftp, no other TCP port, no forwarding to a Unix socket and no TCP listener. It can still create new Unix sockets in your account (\fBssh \-R /\:path:...\fR). An administrator can stop that with \fBAllowStreamLocalForwarding no\fR for your account in a \fBMatch User\fR block of \fBsshd_config\fR\&.
 .SS factory — checks, reviews and apply
 .PP
 When the builders finish, their commits are merged in task order; work they left uncommitted is committed for them. Text conflicts go to a resolver agent. Binary conflicts fail the run. A resolver that fails or leaves a conflict waits for you to retry it or stop the run. The results list the files that collided and say whether they were resolved.
@@ -1653,7 +1696,7 @@ With \fBweb\fR, open Studio in read\-only mode without Send, composer setters, t
 Tui\-only. Use synthetic data, force read\-only mode and ignore workspace selectors. No host service, real registry, journal or workspace action is used. A demo may run inside a container but still requires optional TUI dependencies and an interactive terminal. It is not live host acceptance.
 .SS \-\-port N
 .PP
-Web only. Select the host\-loopback Studio manager port: 0 (default) chooses a free port; explicit ports are 1..65535. Binding failure is reported without replacing an existing listener. The sibling native origin and container service loopback ports stay ephemeral and private.
+Web only. Select the host\-loopback Studio manager port: 0 (default) chooses a free port; explicit ports are 1..65535. Binding failure is reported without replacing an existing listener. The sibling native origin and container service loopback ports stay ephemeral and private, except that \fB\-\-ssh \-\-port N\fR puts the native origin on \fBN+1\fR, so that a saved tunnel keeps working; Studio refuses to start unless both are free. \fB\-\-ssh\-host\fR forwards whatever ports the two ends agreed on.
 .SS \-\-no\-open
 .PP
 Web only. Print the one\-use Studio browser link instead of invoking the host browser. Studio still runs until Ctrl\-C or workspace stop.
@@ -1718,10 +1761,12 @@ Web only (mutually exclusive with \fB\-\-ssh\-host\fR). Run on a remote host ins
 # On the remote host:
 oc\-box web \-\-ssh \-\-project ~/devel/demo
 
-# Fix the manager port (the sibling native port is still printed for you):
+# Fix both ports, 18080 and 18081, for a tunnel you save:
 oc\-box web \-\-ssh \-\-project ~/devel/demo \-\-port 18080
 .fam T
 .fi
+.PP
+Over SSH the Factory view follows and steers runs. Starting, applying, recovering and discarding stay on this computer. See [over SSH and from a phone](#factory\-\-over\-ssh\-and\-from\-a\-phone).
 .SS \-\-ssh\-host DEST
 .PP
 Web only (mutually exclusive with \fB\-\-ssh\fR). Run on your local machine to open a remote host's Studio in your local browser in one command without needing local Podman or local OpenCode. Requires an explicit \fB\-\-project REMOTE_PATH\fR or \fB\-\-workspace ID\fR so remote \fB$HOME\fR is not selected implicitly. Uses OpenSSH multiplexing with a private \fB0700\fR \fBControlPath\fR, \fBForwardAgent=no\fR, \fBForwardX11=no\fR, \fBClearAllForwardings=yes\fR, \fBGatewayPorts=no\fR, and \fBExitOnForwardFailure=yes\fR, locates remote \fBoc\-box\fR on remote \fBPATH\fR or standard user install directories (\fB~/\:.local/\:bin/\:oc\-box\fR, \fB~/\:.local/\:share/\:oc\-box/\:bin/\:oc\-box\fR, \fB/\:usr/\:local/\:bin/\:oc\-box\fR), forwards both remote Studio loopback ports 1:1 on \fB127.0.0.1\fR, and opens the Studio link locally once both tunnels are active (unless \fB\-\-no\-open\fR is passed). Remote vault, backup, and confirmation prompts remain on the interactive SSH terminal.
@@ -2220,6 +2265,15 @@ No coordinator starts at launch, and opening the screens starts nothing: only a 
 .SS \-\-no\-factory
 .PP
 Start without \fB/\:factory\fR this time, whatever the saved choice. Only \fBstart\fR accepts it. Use \fBoc\-box preferences \-\-factory off\fR to save the choice.
+.SS \-\-factory\-alerts on|off
+.PP
+\fBpreferences\fR only. Save whether a Factory run that needs you raises a desktop notification, a toast and a terminal notification for the workspace. It is **on** by default and applies at once, also to runs already going. See [factory alerts](#factory\-\-alerts).
+.PP
+.nf
+.fam C
+oc\-box preferences \-\-project ~/devel/demo \-\-factory\-alerts off
+.fam T
+.fi
 .SS \-\-features\-sidebar
 .PP
 V2\-only, for an **owning** \fBstart\fR (the default command) or \fBreset\fR launch, or with \fBon|off\fR under \fBpreferences\fR\&. Enables the right\-sidebar \fBoc\-box\fR features section on native V2 TUI clients (showing active, skipped, unavailable, and disabled host/TUI preferences using the MCP sidebar layout with off items at the end), and saves \fBfeatures_sidebar: true\fR in host\-only \fBui\-preferences.json\fR for future native V2 TUI clients. Enabled **by default**.

@@ -167,7 +167,7 @@ click away.
 > Development preview: the orchestrator is in the `2.1.338.dev0` prerelease and
 > later, not in stable `2.0`. It needs Linux 7.1 or later on x86_64.
 
-In full local Studio with a session open, **Factory** sits next to **Chat**. It
+In full Studio with a session open, **Factory** sits next to **Chat**. It
 lists orchestrator runs, starts one from a goal, shows the plan, agents, open
 questions, notes, changed and flagged files, checks and reviews, and applies the
 changes when you say so. A failed builder or resolver keeps its run waiting:
@@ -176,5 +176,13 @@ failed keeps its changes until you discard it. Looking at it starts no coordinat
 Factory is stopped it lists the saved runs, and **Start Factory** starts it.
 Buttons that allow, approve or apply unlock once their text has been on screen,
 and wait 0.8 seconds after they appear or change. The view is absent with
-`--read-only`, `--send-only`, `--ssh` and `--ssh-host`. Requirements, spending
-limits and sandbox boundaries are in the [command reference](cli.md#factory).
+`--read-only` and `--send-only`. Requirements, spending limits and sandbox
+boundaries are in the [command reference](cli.md#factory).
+
+With `--ssh` and `--ssh-host` the view follows and steers runs: you can read them,
+approve a plan, answer a question once or deny it, message or stop an agent, and
+pause, resume or stop a run. Starting, applying, recovering and discarding are
+left to the computer that runs oc-box, and the page shows the command for each.
+It fits a phone's screen. See
+[over SSH and from a phone](cli.md#factory--over-ssh-and-from-a-phone) for what
+this limits and how to reach Studio from one.

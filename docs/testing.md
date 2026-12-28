@@ -851,7 +851,8 @@ orchestrator smokes drive a whole run from the CLI, but replace `podman exec`, t
 workspace owner and container identity with local stand-ins. The first Studio
 browser smoke uses a fake coordinator; the second uses the real one with the same
 stand-ins. Repeat both with `--browser firefox`. None of them is rootless-Podman
-acceptance.
+acceptance. The first ends with Studio over SSH at 360x740, which `--phone-only`
+runs alone; it emulates a phone and is not a check on one.
 
 Recorded results, each for the source named. Among the source changes after
 `c9d658d`, holding back Studio's older-workflows section until the orchestrator

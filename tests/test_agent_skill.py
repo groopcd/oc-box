@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import agent_skill, installation, oc_box as box, sync_config
+from oc_box import workspace_preferences
 
 
 APP = Path(__file__).resolve().parents[1]
@@ -46,6 +47,12 @@ def _options():
     """Every long option any launcher parser declares, including sub-commands."""
     # --uninstall is dispatched before argparse ever sees the arguments.
     found = {"--help", "--uninstall"}
+    # Preference options come from their registry, not from literal arguments.
+    found.update(
+        value
+        for action in workspace_preferences.parser()._actions
+        for value in action.option_strings
+    )
     for source in (APP / "src/oc_box").glob("*.py"):
         for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
             if (

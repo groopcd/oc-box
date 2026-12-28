@@ -88,8 +88,9 @@ the right: Status, Sessions, Logs, Storage, Terminals and Settings. **Chat
 focus** gives the conversation the full width, and **Workspace manager** shows
 the inspector sections at full width. The **Sessions**, **Sidebar** and
 **Inspector** buttons show or hide those panes. Development `2.1` also offers a
-[Factory](../cli.md#factory) view beside Chat in local Studio with a session
-open. With `--read-only` or `--send-only`, the only views are **Chat** and
+[Factory](../cli.md#factory) view beside Chat in Studio with a session open;
+[over SSH](../cli.md#factory--over-ssh-and-from-a-phone) it follows and steers
+runs only. With `--read-only` or `--send-only`, the only views are **Chat** and
 **Original OpenCode**, the native web view of the same session with its own
 draft. See the [Studio tour](../web-studio.md) for screenshots.
 

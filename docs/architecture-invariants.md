@@ -960,12 +960,34 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Buttons that allow, approve or apply stay inert for 0.8 seconds after they
     appear or change. Studio never focuses one, and ignores key repeat and
     double clicks on it.
+  - In both, another width starts reading over and another height alone does
+    not: a phone's address bar changes the height on every scroll.
   - Apply stays confirmable with more than 100 flagged files: they are summed by
     folder and listed most pressing first, and the diff shows every file. Files
     whose content the diff leaves out are counted even when the list is cut.
   - No screen starts Factory to look: a stopped one is listed from its saved
     facts or said to be stopped, and only `g`, `n` or `s` on the `/factory`
     screens, Start Factory or a new goal starts it.
+- **Factory alerts (`factory_alerts.py`, `factory_orch.py`,
+  `factory_tui_rules.mjs`):** The coordinator decides, from each run's state and
+  what waits for the user, also after its window has closed.
+  - An alert is one of four fixed sentences. Never add a goal, title, run ID,
+    agent name, path, command or anything else from a run, and keep the counts
+    a window polls (`orch_alerts`) to the four numbers.
+  - None for the user's own acts: stop, discard, what an apply or recovery left
+    ready, a run `oc-box stop` ended (an unfinished apply still alerts), runs a
+    restarted coordinator read back, or a closing coordinator.
+  - `notify-send` runs from its fixed path, root-owned and not writable by
+    others, with fixed argv and only the Unix session bus, `XDG_RUNTIME_DIR` and
+    locale in its environment; never start a bus. One attempt with a timeout, off
+    the coordinator's lock, and no failure touches a run. Keep it rate limited:
+    a program in the workspace can start runs.
+  - `orch_alerts` never starts a coordinator or keeps one from idling.
+  - The plugin only shows a toast and calls OpenCode's attention API; write no
+    bell or escape sequence of our own, and no toast over the Factory screens.
+  - The `factory_alerts` preference is read at each event and each poll, and a
+    value that cannot be read is off. Tests inject the sender: none may reach a
+    real desktop.
 - **Factory engine starts:** Browsing never starts the coordinator, a workspace
   or the vault: `runs`, `status`, screen refreshes and tab visits only read.
   Listing models starts an engine, so only a goal form in use or `agent-models`
@@ -998,10 +1020,25 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     checking and writing move to the host.
 - **Studio Factory requests (signed kinds 24 and 25):** Kind 24 reads (the view,
   and pages of models, diff, check output and transcript); kind 25 is one write,
-  or `connect`, which only starts the coordinator. Both exist only in full local
-  Studio with a session: refuse them for `--read-only`, `--send-only`,
-  workspace-only, unattached and SSH launches, in the ingress and not only in the
-  page. Kinds 20–23 served removed workflows and stay refused.
+  or `connect`, which only starts the coordinator. Both exist only in full Studio
+  with a session: refuse them for `--read-only`, `--send-only`, workspace-only
+  and unattached launches, in the ingress and not only in the page. Kinds 20–23
+  served removed workflows and stay refused.
+  - `--ssh` launches (`--ssh-host` uses them) get the remote profile, decided on
+    the host (`web_manager_orch`, `AttachedStudioOwner._factory_access`): any
+    access other than `"local"` is remote.
+  - Remote writes are the list `_REMOTE_WRITES`: approve a plan, answer, message,
+    stop an agent, pause, resume, stop a run. Never apply, recover, discard,
+    delete, clear, shut down, start a run or anything else that starts agent work
+    (retry, fix, move, verify), and never start the coordinator. A new action is
+    refused until it is listed.
+  - A remote answer is checked against the question as the coordinator holds it:
+    `once` only for a permission or a Python or npm package, `deny` for anything,
+    never `run`.
+  - The profile limits this view, not full Studio, and a hand-made tunnel to a
+    local launch is not limited: never document it as access control.
+  - `--ssh --port N` without `--ssh-host`'s port hints binds N and N+1 or
+    refuses.
   - A request names this workspace (only a first view may omit it). Every write
     and page carries the coordinator generation the user saw.
   - Attempt a write once: a lost reply is `unconfirmed`, never resent. Studio

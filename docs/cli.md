@@ -20,7 +20,7 @@ oc-box factory ACTION [--project PATH | --workspace ID] [ACTION-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--factory-alerts on|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box purge --workspace ID --discard-guarded
 oc-box purge --cleanup
@@ -663,6 +663,7 @@ oc-box preferences --project ~/devel/demo --live-history-sync off
 oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
 oc-box preferences --project ~/devel/demo --features-sidebar off
 oc-box preferences --project ~/devel/demo --factory off
+oc-box preferences --project ~/devel/demo --factory-alerts off
 oc-box preferences --project ~/devel/demo --startup-logo graphics
 oc-box preferences --project ~/devel/demo --json
 oc-box preferences --project ~/devel/demo --table
@@ -725,6 +726,7 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--live-history-sync-sidebar` | `on`: show live history sync status in the right sidebar when live sync is enabled |
 | `--features-sidebar` | `on`: show active oc-box features in the right sidebar on native V2 TUI clients |
 | `--factory` | `on`: offer `/factory` on launches that start the workspace |
+| `--factory-alerts` | `on`: [alert](#factory--alerts) when a Factory run needs you; applies at once |
 | `--startup-logo ascii\|graphics` | `graphics`: cube PNG where supported; otherwise `[/]` |
 
 The symlink preference can be saved independently, even while clipboard
@@ -1268,8 +1270,10 @@ and panels after cryptographic enrollment completes:
 - **Settings** (saves of Studio display choices and future-client workspace
   preferences in `ui-preferences.json`, host logging settings and automatic
   resource ceilings).
-- **Factory** (a view next to Chat, with a session open; not with `--ssh` or
-  `--ssh-host`): orchestrator runs. See [factory](#factory).
+- **Factory** (a view next to Chat, with a session open): orchestrator runs.
+  With `--ssh` and `--ssh-host` it follows and steers them only. See
+  [factory](#factory) and
+  [over SSH and from a phone](#factory--over-ssh-and-from-a-phone).
 
 In the **Terminals** view, type as in a terminal: dead keys, input methods and
 Alt, Control and Shift combinations work. Paste with `Shift+Insert`,
@@ -2667,6 +2671,104 @@ dashboard or the host commands.
 `/factory` also says so, and what to use instead, when the installed OpenCode
 cannot show the screens, when Factory cannot be reached, or when the running
 Factory is from an older release.
+
+### factory — alerts
+
+A run that needs you raises an alert, titled `oc-box Factory`, with one of four
+fixed sentences:
+
+| When | Alert |
+| --- | --- |
+| A plan waits for approval, or a question or a failed task waits for you | A run is waiting for you. |
+| A result is ready | A run is ready to apply. |
+| A run failed | A run failed. |
+| An apply did not finish | An apply did not finish. |
+
+No goal, title, run ID, agent, path or command is in an alert. There is none for
+what you did yourself (stop, discard, apply), for a run that `oc-box stop`
+ended, for a request the planner is still deciding, or for runs a restarted
+coordinator reads back.
+
+* **Desktop notification.** The coordinator sends it on your computer, also
+  after the window that started the runs has closed. It needs `notify-send` at
+  `/usr/bin/notify-send` (package `libnotify`, or `libnotify-bin` on Debian and
+  Ubuntu) and your desktop's D-Bus session, taken from the environment that
+  started the coordinator. At most one of each kind is sent in 10 seconds, and 30
+  in an hour. Where it cannot be shown, nothing else changes.
+* **Toast.** A window that offers `/factory` checks every 5 seconds and shows
+  it, except over the Factory screens.
+* **Terminal notification.** The same window asks OpenCode to notify you while
+  the terminal is not focused. OpenCode does so only with its
+  `attention.notifications` setting on (it is off by default), and only for a
+  terminal it recognises from the terminal's own reply. With simulated replies,
+  kitty, foot, WezTerm, Ghostty, iTerm2 and VTE got one; XTerm, Konsole and
+  Alacritty did not. This one also reaches you over SSH.
+
+Turn all of them off with `oc-box preferences --factory-alerts off`, which
+applies at once, or in Settings in Studio or the dashboard. Studio sends no
+notification of its own, and nothing reaches a locked phone.
+
+### factory — over SSH and from a phone
+
+`oc-box web --ssh`, and `--ssh-host`, which runs it for you, serve Studio with a
+reduced Factory view:
+
+| Over SSH you can | Only on the computer that runs oc-box |
+| --- | --- |
+| Read runs, plans, transcripts, diffs and check output | Start Factory or a run |
+| Approve a plan | Apply or recover |
+| Allow a command, or a Python or npm package, once; deny anything | Discard or remove |
+| Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website |
+| Pause, resume or stop a run | Retry a failed task, fix, move or verify |
+
+The host checks this for every request, not only the page, and never starts
+Factory for one. Where something is left to the computer, the page shows the
+command to run there.
+
+**This limits Factory's view, not the phone.** Full Studio also has Chat and a
+terminal in the workspace, where your project is writable. While a window
+offers `/factory`, a program in that terminal can also use the window's channel
+to start runs, approve plans, answer and discard (not apply). Whoever holds an
+unlocked phone with Studio open can change your checkout. And a tunnel you set
+up by hand to a Studio started without `--ssh` gets no limits at all: the option
+chooses what Studio offers, it is not access control.
+
+**From a phone.** You need an SSH app that forwards local ports; Android with
+Termux is the intended setup, and iOS is not tested.
+
+1. On the computer, keep a session that survives the SSH connection, such as
+   `tmux`. Start the workspace with `oc-box start` in one window, and
+   `oc-box web --ssh --port 18080` in another. A Studio that attaches to a running
+   workspace leaves it running when it ends.
+2. On the phone, forward both ports, to the same numbers:
+
+   ```sh
+   ssh -N -o ExitOnForwardFailure=yes \
+     -L 127.0.0.1:18080:127.0.0.1:18080 -L 127.0.0.1:18081:127.0.0.1:18081 user@computer
+   ```
+3. Within 5 minutes, open the printed link in the phone's browser. The link is a
+   secret until it is used: do not send it through chat or mail.
+4. Leave `--ssl` off. SSH already encrypts, and the certificate would be
+   self-signed.
+
+Reloading or closing the tab loses access, as the link works once: run the
+command again. Other apps on the phone can reach the forwarded ports, which the
+one-use link and signed requests cover; if one takes a port first, the tunnel
+fails to start.
+
+**A key that can only forward.** The SSH key is the larger risk: it usually
+gives a shell. To limit the phone's key, put this before it in the computer's
+`~/.ssh/authorized_keys`, and start Studio on the computer yourself:
+
+```text
+restrict,port-forwarding,permitopen="127.0.0.1:18080",permitopen="127.0.0.1:18081",permitlisten="127.0.0.1:1",command="/bin/false" ssh-ed25519 AAAA... phone
+```
+
+With OpenSSH 10.6 such a key gets no shell or sftp, no other TCP port, no
+forwarding to a Unix socket and no TCP listener. It can still create new Unix
+sockets in your account (`ssh -R /path:...`). An administrator can stop that with
+`AllowStreamLocalForwarding no` for your account in a `Match User` block of
+`sshd_config`.
 
 ### factory — checks, reviews and apply
 
@@ -4469,7 +4571,10 @@ interactive terminal. It is not live host acceptance.
 Web only. Select the host-loopback Studio manager port: 0 (default) chooses a
 free port; explicit ports are 1..65535. Binding failure is reported without
 replacing an existing listener. The sibling native origin and container service
-loopback ports stay ephemeral and private.
+loopback ports stay ephemeral and private, except that `--ssh --port N` puts the
+native origin on `N+1`, so that a saved tunnel keeps working; Studio refuses to
+start unless both are free. `--ssh-host` forwards whatever ports the two ends
+agreed on.
 
 ### --no-open
 
@@ -4593,9 +4698,13 @@ two-port `ssh -N -L` command, the one-use Studio URL, and a one-command
 # On the remote host:
 oc-box web --ssh --project ~/devel/demo
 
-# Fix the manager port (the sibling native port is still printed for you):
+# Fix both ports, 18080 and 18081, for a tunnel you save:
 oc-box web --ssh --project ~/devel/demo --port 18080
 ```
+
+Over SSH the Factory view follows and steers runs. Starting, applying,
+recovering and discarding stay on this computer. See
+[over SSH and from a phone](#factory--over-ssh-and-from-a-phone).
 
 ### --ssh-host DEST
 
@@ -5920,6 +6029,17 @@ what programs in the workspace can do through them.
 
 Start without `/factory` this time, whatever the saved choice. Only `start`
 accepts it. Use `oc-box preferences --factory off` to save the choice.
+
+### --factory-alerts on|off
+
+`preferences` only. Save whether a Factory run that needs you raises a desktop
+notification, a toast and a terminal notification for the workspace. It is **on**
+by default and applies at once, also to runs already going. See
+[factory alerts](#factory--alerts).
+
+```sh
+oc-box preferences --project ~/devel/demo --factory-alerts off
+```
 
 ### --features-sidebar
 
