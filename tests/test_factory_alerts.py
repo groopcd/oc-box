@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -12,11 +13,13 @@ from unittest.mock import patch
 
 from oc_box import (
     factory_alerts,
+    factory_orch,
     factory_orch_host,
     factory_orch_protocol as protocol,
     workspace_preferences,
 )
 from test_factory_orch import HEAD, WORKSPACE, OrchestratorCase
+from test_factory_screens import node
 
 
 WAITING, READY, FAILED, UNCERTAIN = factory_alerts.KINDS
@@ -330,6 +333,60 @@ class CoordinatorAlertTests(OrchestratorCase):
         self.assertEqual(self.view(ready)["state"], "ready")
         self.assertEqual(self.raised(), {})
         self.assertEqual(self.sent, [])
+
+    def test_a_restored_run_that_does_not_read_back_says_nothing(self):
+        ready = self.start()
+        self.in_state(ready, "ready")
+        self.shut_down()
+        self.engines.override["stage-describe"] = lambda link, args: {
+            "error": "artifact"
+        }
+        self.start_coordinator()
+        self.in_state(ready, "failed")
+        self.assertEqual((self.raised(), self.sent), ({}, []))
+
+    def test_an_apply_that_ends_unfinished_as_it_closes_still_alerts(self):
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def apply(ctx):
+            entered.set()
+            release.wait(10)
+            return protocol.Outcome("uncertain", "uncertain")
+
+        with patch.object(factory_orch.factory_orch_stages, "run_apply", apply):
+            self.apply_run(run_id)
+            self.assertTrue(entered.wait(10))
+            closer = threading.Thread(target=self.orchestrator.close, daemon=True)
+            closer.start()
+            self.until(lambda: self.orchestrator.closing)
+            release.set()
+            closer.join(20)
+        self.assertEqual(self.sent, [READY, UNCERTAIN])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_the_screens_read_the_real_replies_across_a_restart(self):
+        self.in_state(self.start(), "ready")
+        self.until(lambda: self.raised() == {READY: 1})
+        first = self.call("orch_alerts")
+        self.shut_down()
+        self.engines.override["stage-describe"] = lambda link, args: {
+            "error": "engine"
+        }
+        self.start_coordinator()
+        self.in_state(self.start(), "ready")
+        self.until(lambda: self.raised() == {READY: 1})
+        second = self.call("orch_alerts")
+        # The later coordinator's one result is new, though the count is the same.
+        texts = node(
+            "const seen = rules.newAlerts(undefined, { ok: true, data: input[0] }).seen\n"
+            "const next = rules.newAlerts(seen, { ok: true, data: input[1] })\n"
+            "console.log(JSON.stringify(next.texts))",
+            [first, second],
+        )
+        self.assertEqual(texts, [factory_alerts.TEXT[READY]])
 
     def test_off_applies_at_once(self):
         self.on = False

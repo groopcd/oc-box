@@ -2687,7 +2687,7 @@ fixed sentences:
 No goal, title, run ID, agent, path or command is in an alert. There is none for
 what you did yourself (stop, discard, apply), for a run that `oc-box stop`
 ended, for a request the planner is still deciding, or for runs a restarted
-coordinator reads back.
+coordinator reads back, also one whose results then turn out to be unreadable.
 
 * **Desktop notification.** The coordinator sends it on your computer, also
   after the window that started the runs has closed. It needs `notify-send` at
@@ -2717,13 +2717,14 @@ reduced Factory view:
 | --- | --- |
 | Read runs, plans, transcripts, diffs and check output | Start Factory or a run |
 | Approve a plan | Apply or recover |
-| Allow a command, or a Python or npm package, once; deny anything | Discard or remove |
+| Allow a command once; approve a Python or npm package; deny anything | Discard or remove |
 | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website |
 | Pause, resume or stop a run | Retry a failed task, fix, move or verify |
 
 The host checks this for every request, not only the page, and never starts
-Factory for one. Where something is left to the computer, the page shows the
-command to run there.
+Factory for one. An approved Python or npm package is for the rest of the run,
+as everywhere. For a run's apply, recovery, discarding and further agent work
+the page shows the command to run on the computer.
 
 **This limits Factory's view, not the phone.** Full Studio also has Chat and a
 terminal in the workspace, where your project is writable. While a window

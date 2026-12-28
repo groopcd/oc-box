@@ -2981,7 +2981,8 @@ is ready | A run is ready to apply.  | | A run failed | A run failed.  |
 No goal, title, run ID, agent, path or command is in an alert.  There is
 none for what you did yourself (stop, discard, apply), for a run that
 ‘oc-box stop’ ended, for a request the planner is still deciding, or for
-runs a restarted coordinator reads back.
+runs a restarted coordinator reads back, also one whose results then
+turn out to be unreadable.
 
    • **Desktop notification.** The coordinator sends it on your
      computer, also after the window that started the runs has closed.
@@ -3013,15 +3014,17 @@ Studio with a reduced Factory view:
 
 | Over SSH you can | Only on the computer that runs oc-box | | -- | -- |
 | Read runs, plans, transcripts, diffs and check output | Start Factory
-or a run | | Approve a plan | Apply or recover | | Allow a command, or a
-Python or npm package, once; deny anything | Discard or remove | |
+or a run | | Approve a plan | Apply or recover | | Allow a command once;
+approve a Python or npm package; deny anything | Discard or remove | |
 Message or stop an agent, drop a failed task | Allow for the whole run;
 approve a system package, local service or website | | Pause, resume or
 stop a run | Retry a failed task, fix, move or verify |
 
 The host checks this for every request, not only the page, and never
-starts Factory for one.  Where something is left to the computer, the
-page shows the command to run there.
+starts Factory for one.  An approved Python or npm package is for the
+rest of the run, as everywhere.  For a run's apply, recovery, discarding
+and further agent work the page shows the command to run on the
+computer.
 
 **This limits Factory's view, not the phone.** Full Studio also has Chat
 and a terminal in the workspace, where your project is writable.  While
@@ -8604,20 +8607,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options284890
-Node: Lifecycle and persistence389987
-Node: Distribution images393426
-Node: Sessions and recovery399085
-Node: Devices and host permissions406173
-Node: Resource reports408530
-Node: Configuration and environment410892
-Node: Files432083
-Node: Exit status443081
-Node: Examples444489
-Node: Troubleshooting446657
-Node: Installation and manuals460159
-Node: Authors and license470950
-Node: See also471557
+Node: Options285059
+Node: Lifecycle and persistence390156
+Node: Distribution images393595
+Node: Sessions and recovery399254
+Node: Devices and host permissions406342
+Node: Resource reports408699
+Node: Configuration and environment411061
+Node: Files432252
+Node: Exit status443250
+Node: Examples444658
+Node: Troubleshooting446826
+Node: Installation and manuals460328
+Node: Authors and license471119
+Node: See also471726
 
 End Tag Table
 

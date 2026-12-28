@@ -180,9 +180,10 @@ and wait 0.8 seconds after they appear or change. The view is absent with
 boundaries are in the [command reference](cli.md#factory).
 
 With `--ssh` and `--ssh-host` the view follows and steers runs: you can read them,
-approve a plan, answer a question once or deny it, message or stop an agent, and
-pause, resume or stop a run. Starting, applying, recovering and discarding are
-left to the computer that runs oc-box, and the page shows the command for each.
-It fits a phone's screen. See
+approve a plan, allow or deny a question without granting it for the whole run,
+message or stop an agent, and pause, resume or stop a run. Starting, applying,
+recovering and discarding are left to the computer that runs oc-box; for a run's
+apply, recovery and discarding the page shows the command. It fits a phone's
+screen. See
 [over SSH and from a phone](cli.md#factory--over-ssh-and-from-a-phone) for what
 this limits and how to reach Studio from one.

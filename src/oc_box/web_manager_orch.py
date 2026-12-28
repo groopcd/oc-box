@@ -44,9 +44,9 @@ DENY_ONLY_TEXT = (
 
 
 def remote_answers(kind, action):
-    """What a remote launch may answer a question with: never for the whole run,
-    and nothing that lasts or leads out of the sandbox, so no root install, local
-    service or website."""
+    """What a remote launch may answer a question with: never "for this run",
+    and no root install, local service or website. A Python or npm package may be
+    approved, which as everywhere covers the rest of the run."""
     if kind == "permission" or (kind == "package" and action in ("python", "npm")):
         return ("once", "deny")
     return ("deny",)

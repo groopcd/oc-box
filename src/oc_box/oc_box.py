@@ -9611,6 +9611,18 @@ def main(argv=None):
             except web_ssl.WebSSLError as error:
                 raise BoxError(str(error)) from None
         workspace_service.preflight_port(web.port)
+        # ``--ssh --port N`` also takes N+1, unless ``--ssh-host`` forwards its own.
+        if web.ssh and web.port and port_hints is None:
+            refusal = (
+                f"'--ssh --port {web.port}' also needs port {web.port + 1} on "
+                "127.0.0.1, which is not free. Choose another --port."
+            )
+            if web.port >= 65535:
+                raise BoxError(refusal)
+            try:
+                workspace_service.preflight_port(web.port + 1)
+            except OSError:
+                raise BoxError(refusal) from None
     else:
         args = parser().parse_args(argv)
     _validate_logging_options(args)

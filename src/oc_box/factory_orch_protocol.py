@@ -1210,9 +1210,8 @@ _REPLIES = {
     # Counts of this coordinator, or null while alerts are off.
     "orch_alerts": _object(
         {
-            "counts": _null_or(
-                _object({kind: _int() for kind in ALERT_KINDS})
-            )
+            "generation": _match(GENERATION),
+            "counts": _null_or(_object({kind: _int() for kind in ALERT_KINDS})),
         }
     ),
     "orch_clear": _object(

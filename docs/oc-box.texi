@@ -1000,7 +1000,7 @@ A run that needs you raises an alert, titled @code{oc-box Factory}, with one of 
 
 | When | Alert | | --- | --- | | A plan waits for approval, or a question or a failed task waits for you | A run is waiting for you. | | A result is ready | A run is ready to apply. | | A run failed | A run failed. | | An apply did not finish | An apply did not finish. |
 
-No goal, title, run ID, agent, path or command is in an alert. There is none for what you did yourself (stop, discard, apply), for a run that @code{oc-box stop} ended, for a request the planner is still deciding, or for runs a restarted coordinator reads back.
+No goal, title, run ID, agent, path or command is in an alert. There is none for what you did yourself (stop, discard, apply), for a run that @code{oc-box stop} ended, for a request the planner is still deciding, or for runs a restarted coordinator reads back, also one whose results then turn out to be unreadable.
 
 @itemize @bullet
 @item
@@ -1017,9 +1017,9 @@ Turn all of them off with @code{oc-box preferences --factory-alerts off}, which 
 
 @code{oc-box web --ssh}, and @code{--ssh-host}, which runs it for you, serve Studio with a reduced Factory view:
 
-| Over SSH you can | Only on the computer that runs oc-box | | --- | --- | | Read runs, plans, transcripts, diffs and check output | Start Factory or a run | | Approve a plan | Apply or recover | | Allow a command, or a Python or npm package, once; deny anything | Discard or remove | | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website | | Pause, resume or stop a run | Retry a failed task, fix, move or verify |
+| Over SSH you can | Only on the computer that runs oc-box | | --- | --- | | Read runs, plans, transcripts, diffs and check output | Start Factory or a run | | Approve a plan | Apply or recover | | Allow a command once; approve a Python or npm package; deny anything | Discard or remove | | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website | | Pause, resume or stop a run | Retry a failed task, fix, move or verify |
 
-The host checks this for every request, not only the page, and never starts Factory for one. Where something is left to the computer, the page shows the command to run there.
+The host checks this for every request, not only the page, and never starts Factory for one. An approved Python or npm package is for the rest of the run, as everywhere. For a run's apply, recovery, discarding and further agent work the page shows the command to run on the computer.
 
 **This limits Factory's view, not the phone.** Full Studio also has Chat and a terminal in the workspace, where your project is writable. While a window offers @code{/factory}, a program in that terminal can also use the window's channel to start runs, approve plans, answer and discard (not apply). Whoever holds an unlocked phone with Studio open can change your checkout. And a tunnel you set up by hand to a Studio started without @code{--ssh} gets no limits at all: the option chooses what Studio offers, it is not access control.
 

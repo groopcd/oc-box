@@ -975,8 +975,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     agent name, path, command or anything else from a run, and keep the counts
     a window polls (`orch_alerts`) to the four numbers.
   - None for the user's own acts: stop, discard, what an apply or recovery left
-    ready, a run `oc-box stop` ended (an unfinished apply still alerts), runs a
-    restarted coordinator read back, or a closing coordinator.
+    ready, a run `oc-box stop` ended, runs a restarted coordinator read back, or
+    a closing coordinator. An unfinished apply alerts also while it closes or
+    after a stop.
+  - `orch_alerts` carries the coordinator's generation: a window compares counts
+    only within one.
   - `notify-send` runs from its fixed path, root-owned and not writable by
     others, with fixed argv and only the Unix session bus, `XDG_RUNTIME_DIR` and
     locale in its environment; never start a bus. One attempt with a timeout, off
@@ -1033,8 +1036,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     (retry, fix, move, verify), and never start the coordinator. A new action is
     refused until it is listed.
   - A remote answer is checked against the question as the coordinator holds it:
-    `once` only for a permission or a Python or npm package, `deny` for anything,
-    never `run`.
+    `once` only for a permission or a Python or npm package (whose approval
+    covers the rest of the run, as everywhere), `deny` for anything, never `run`.
   - The profile limits this view, not full Studio, and a hand-made tunnel to a
     local launch is not limited: never document it as access control.
   - `--ssh --port N` without `--ssh-host`'s port hints binds N and N+1 or

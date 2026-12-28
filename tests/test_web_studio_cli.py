@@ -142,6 +142,26 @@ class DefaultWebStudioCliTests(unittest.TestCase):
             ):
                 box.main(["web", flag])
 
+    def test_ssh_with_a_port_checks_the_next_one_before_anything_changes(self):
+        checked = []
+
+        def preflight(port):
+            checked.append(port)
+            if port == 18081:
+                raise OSError("in use")
+
+        with patch.dict(os.environ), patch.object(
+            Path, "cwd", return_value=self.project
+        ), patch.object(box, "check_backend"), patch.object(
+            service, "preflight_port", preflight
+        ), patch.object(
+            box, "workspace_lock", side_effect=AssertionError("lock")
+        ), self.assertRaisesRegex(box.BoxError, "18081"):
+            os.environ.pop("OC_BOX_SSH_PORT_HINTS", None)
+            os.environ.pop("OC_BOX_CONTAINER", None)
+            box.main(["web", "--ssh", "--port", "18080"])
+        self.assertEqual(checked, [18080, 18081])
+
     def test_web_refuses_inside_container_and_validates_port_and_session(self):
         with patch.dict(os.environ, {"OC_BOX_CONTAINER": "1"}):
             with self.assertRaises(box.BoxError):

@@ -992,16 +992,16 @@ class Orchestrator:
 
     def _alert(self, run):
         before, run.alerted = run.alerted, _alert_key(run)
-        # A coordinator that is closing ends its runs itself.
-        if self._alerts is None or self.closing:
+        if self._alerts is None:
             return
         kinds = factory_alerts.events(before, run.alerted)
-        if (
-            kinds
-            and run.stop_baseline is not None
+        if kinds and (
+            self.closing
+            or run.stop_baseline is not None
             and not self._host.stop_unchanged(run.stop_baseline)
         ):
-            # ``oc-box stop`` is the user's own act; an unfinished apply is not.
+            # A closing coordinator ends its runs itself and ``oc-box stop`` is
+            # the user's own act; an unfinished apply is neither.
             kinds = [kind for kind in kinds if kind == factory_alerts.UNCERTAIN]
         self._alerts.note(kinds)
 
@@ -1042,8 +1042,8 @@ class Orchestrator:
             waiting = any(item.agent_id == agent.id for item in run.requests)
             agent.state = "asking" if waiting else "working"
 
-    def _end(self, run, state, reason=None):
-        """Finish a run and everything it still runs."""
+    def _end(self, run, state, reason=None, *, quiet=False):
+        """Finish a run and everything it still runs; ``quiet`` raises no alert."""
         if run.state in protocol.FINISHED_STATES:
             return
         # An apply reports its own outcome, and an unfinished one stays on record.
@@ -1077,6 +1077,8 @@ class Orchestrator:
         run.requests.clear()
         if not run.driving:  # a round's thread closes its engine after adopting
             self._close_link(run, keep=run.keeps_work)
+        if quiet:
+            run.alerted = _alert_key(run)
         self._touch(run)
 
     # ---- engine -----------------------------------------------------------------
@@ -3089,7 +3091,9 @@ class Orchestrator:
             }
 
     def _orch_alerts(self):
-        return {"counts": None if self._alerts is None else self._alerts.counts()}
+        # A later coordinator counts from nothing, which its generation tells.
+        counts = None if self._alerts is None else self._alerts.counts()
+        return {"generation": self.generation, "counts": counts}
 
     def _want(self, run):
         """Read this run's saved results next."""
@@ -3867,7 +3871,7 @@ class Orchestrator:
                     run.keeps_work, run.reason = False, "artifact"
                     self._touch(run)
                 else:
-                    self._end(run, "failed", "artifact")
+                    self._end(run, "failed", "artifact", quiet=run.restored)
                 return
             run.result, run.diff = result, protocol.visible(diff)
             self._touch(run)
