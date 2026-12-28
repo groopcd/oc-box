@@ -69,7 +69,6 @@ CORE_RUNTIME_FILES = (
     "web_named_stop_fence.py",
     "studio_registry.py",
     "web_tls.py",
-    "web_local_origins.py",
     "web_native_pair.py",
     "web_named_native_profile.py",
     "web_named_protocol.py",

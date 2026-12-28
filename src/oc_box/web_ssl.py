@@ -13,6 +13,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
+from hmac import compare_digest
 import os
 from pathlib import Path
 import re
@@ -28,12 +29,10 @@ if __package__:
     from . import dependencies as box_deps
     from . import paths as box_paths
     from . import secret_prompt
-    from . import web_local_origins
 else:
     import dependencies as box_deps
     import paths as box_paths
     import secret_prompt
-    import web_local_origins
 
 
 _HELPER_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -615,6 +614,17 @@ def _write_private_file(path, data):
         handle.write(data)
 
 
+def _isolate_sni(context, hostname):
+    # HTTP Host and Origin must still be checked separately. Reject absent or
+    # wrong SNI rather than allowing the peer to select another TLS context.
+    def admit(_stream, server_name, _context):
+        if type(server_name) is not str or not compare_digest(server_name, hostname):
+            return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+        return None
+
+    context.sni_callback = admit
+
+
 def _build_server_context(cert_path, key_path, hostname):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -633,7 +643,7 @@ def _build_server_context(cert_path, key_path, hostname):
         raise WebSSLError(
             "Could not load the Studio TLS certificate into Python ssl."
         ) from None
-    web_local_origins._isolate_sni(context, hostname)
+    _isolate_sni(context, hostname)
     return context
 
 

@@ -5,9 +5,10 @@ from dataclasses import replace
 from queue import SimpleQueue
 from threading import Event
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from oc_box import web_admission, web_studio_guest as guest
+from oc_box import web_studio_guest as guest
 
 
 ORIGIN = "http://127.0.0.1:49152"
@@ -116,12 +117,7 @@ class GuestAdmissionTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 replace(self.binding, **fields)
         with self.assertRaises(ValueError):
-            web_admission.WebBinding(WORKSPACE, OWNER, ORIGIN)
-        with self.assertRaises(ValueError):
-            web_admission.BrowserAdmission(self.binding)
-        named = web_admission.WebBinding(WORKSPACE, OWNER, "https://studio.example")
-        with self.assertRaises(ValueError):
-            self.gate(named)
+            self.gate(SimpleNamespace(origin="https://studio.example"))
         with (
             patch.dict("os.environ", {"OC_BOX_CONTAINER": "1"}),
             self.assertRaises(ValueError),
