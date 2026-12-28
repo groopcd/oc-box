@@ -3063,11 +3063,22 @@ computer yourself:
 
      restrict,port-forwarding,permitopen="127.0.0.1:18080",permitopen="127.0.0.1:18081",permitlisten="127.0.0.1:1",command="/bin/false" ssh-ed25519 AAAA... phone
 
-With OpenSSH 10.6 such a key gets no shell or sftp, no other TCP port,
-no forwarding to a Unix socket and no TCP listener.  It can still create
-new Unix sockets in your account (‘ssh -R /path:...’).  An administrator
-can stop that with ‘AllowStreamLocalForwarding no’ for your account in a
-‘Match User’ block of ‘sshd_config’.
+With OpenSSH 10.6 that line gives no shell and no sftp, and ‘ssh -L’
+reaches only those two ports: no other TCP port and no Unix socket.  It
+does not stop all listening on the computer.  ‘ssh -R’ may still ask for
+port 1 on ‘127.0.0.1’, which root can open, as can any account on a
+system that lets it use ports that low; and ‘ssh -R /path:...’ may
+create a new Unix socket wherever your account may write.  Only the
+server can refuse those.  An administrator adds this to ‘sshd_config’,
+where it applies to every login of that account:
+
+     Match User NAME
+         AllowTcpForwarding local
+         AllowStreamLocalForwarding no
+
+‘AllowTcpForwarding local’ refuses every TCP ‘-R’, and
+‘AllowStreamLocalForwarding no’ refuses Unix sockets in both directions.
+The phone's tunnel still works.
 
 4.26 factory — checks, reviews and apply
 ========================================
@@ -8607,20 +8618,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options285059
-Node: Lifecycle and persistence390156
-Node: Distribution images393595
-Node: Sessions and recovery399254
-Node: Devices and host permissions406342
-Node: Resource reports408699
-Node: Configuration and environment411061
-Node: Files432252
-Node: Exit status443250
-Node: Examples444658
-Node: Troubleshooting446826
-Node: Installation and manuals460328
-Node: Authors and license471119
-Node: See also471726
+Node: Options285541
+Node: Lifecycle and persistence390638
+Node: Distribution images394077
+Node: Sessions and recovery399736
+Node: Devices and host permissions406824
+Node: Resource reports409181
+Node: Configuration and environment411543
+Node: Files432734
+Node: Exit status443732
+Node: Examples445140
+Node: Troubleshooting447308
+Node: Installation and manuals460810
+Node: Authors and license471601
+Node: See also472208
 
 End Tag Table
 

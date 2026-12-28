@@ -2765,11 +2765,23 @@ gives a shell. To limit the phone's key, put this before it in the computer's
 restrict,port-forwarding,permitopen="127.0.0.1:18080",permitopen="127.0.0.1:18081",permitlisten="127.0.0.1:1",command="/bin/false" ssh-ed25519 AAAA... phone
 ```
 
-With OpenSSH 10.6 such a key gets no shell or sftp, no other TCP port, no
-forwarding to a Unix socket and no TCP listener. It can still create new Unix
-sockets in your account (`ssh -R /path:...`). An administrator can stop that with
-`AllowStreamLocalForwarding no` for your account in a `Match User` block of
-`sshd_config`.
+With OpenSSH 10.6 that line gives no shell and no sftp, and `ssh -L` reaches only
+those two ports: no other TCP port and no Unix socket. It does not stop all
+listening on the computer. `ssh -R` may still ask for port 1 on `127.0.0.1`,
+which root can open, as can any account on a system that lets it use ports that
+low; and `ssh -R /path:...` may create a new Unix socket wherever your account
+may write. Only the server can refuse those. An administrator adds this to
+`sshd_config`, where it applies to every login of that account:
+
+```text
+Match User NAME
+    AllowTcpForwarding local
+    AllowStreamLocalForwarding no
+```
+
+`AllowTcpForwarding local` refuses every TCP `-R`, and
+`AllowStreamLocalForwarding no` refuses Unix sockets in both directions. The
+phone's tunnel still works.
 
 ### factory — checks, reviews and apply
 

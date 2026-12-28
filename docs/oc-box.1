@@ -965,7 +965,17 @@ restrict,port\-forwarding,permitopen="127.0.0.1:18080",permitopen="127.0.0.1:180
 .fam T
 .fi
 .PP
-With OpenSSH 10.6 such a key gets no shell or sftp, no other TCP port, no forwarding to a Unix socket and no TCP listener. It can still create new Unix sockets in your account (\fBssh \-R /\:path:...\fR). An administrator can stop that with \fBAllowStreamLocalForwarding no\fR for your account in a \fBMatch User\fR block of \fBsshd_config\fR\&.
+With OpenSSH 10.6 that line gives no shell and no sftp, and \fBssh \-L\fR reaches only those two ports: no other TCP port and no Unix socket. It does not stop all listening on the computer. \fBssh \-R\fR may still ask for port 1 on \fB127.0.0.1\fR, which root can open, as can any account on a system that lets it use ports that low; and \fBssh \-R /\:path:...\fR may create a new Unix socket wherever your account may write. Only the server can refuse those. An administrator adds this to \fBsshd_config\fR, where it applies to every login of that account:
+.PP
+.nf
+.fam C
+Match User NAME
+    AllowTcpForwarding local
+    AllowStreamLocalForwarding no
+.fam T
+.fi
+.PP
+\fBAllowTcpForwarding local\fR refuses every TCP \fB\-R\fR, and \fBAllowStreamLocalForwarding no\fR refuses Unix sockets in both directions. The phone's tunnel still works.
 .SS factory — checks, reviews and apply
 .PP
 When the builders finish, their commits are merged in task order; work they left uncommitted is committed for them. Text conflicts go to a resolver agent. Binary conflicts fail the run. A resolver that fails or leaves a conflict waits for you to retry it or stop the run. The results list the files that collided and say whether they were resolved.
