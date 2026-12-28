@@ -683,7 +683,7 @@ An OpenCode 2.x workspace, opened with \fBoc\-box start\fR or \fBoc\-box web\fR\
 .IP "\(bu" 2
 A project folder that is the top folder of a Git repository with at least one commit.
 .IP "\(bu" 2
-On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled. The container uses the host kernel; check with \fBuname \-r\fR\&. Before Linux 7.1 agents cannot use Unix sockets; see \fBfactory — Linux 6.12 to 7.0\fR\&.
+On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled. The container uses the host kernel; check with \fBuname \-r\fR\&. Before Linux 7.1 agents cannot listen or connect on Unix sockets; see \fBfactory — Linux 6.12 to 7.0\fR\&.
 .IP "\(bu" 2
 A rootless Podman workspace container that allows its user to create unprivileged user namespaces, private mounts and networks, and a system call filter.
 .IP "\(bu" 2
@@ -692,7 +692,7 @@ A model agents can use; see \fBfactory — models, sign\-ins and spending\fR\&.
 There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or later, and no agent runs. \fBauto\fR permissions and starting right away change nothing about this. The orchestrator has been exercised with rootless Podman on openSUSE Tumbleweed only; other distributions may restrict user namespaces.
 .SS factory — Linux 6.12 to 7.0
 .PP
-Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a system folder, such as the socket of a database or another service. So on these kernels agents and checks cannot create Unix sockets at all: \fBsocket(AF_UNIX)\fR fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback and stream or sequenced\-packet socket pairs still work, which covers ordinary subprocesses.
+Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a system folder, such as the socket of a database or another service. So on these kernels agents and checks cannot create a Unix socket to listen or connect with: \fBsocket(AF_UNIX)\fR fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback and stream or sequenced\-packet socket pairs still work, which covers ordinary subprocesses.
 .PP
 These do not work there:
 .IP "\(bu" 2
@@ -1077,7 +1077,7 @@ Inside an agent's sandbox:
 .IP "\(bu" 2
 There are no new pseudo\-terminals, no \fB/\:dev/\:tty\fR and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
 .IP "\(bu" 2
-Before Linux 7.1 there are no new Unix sockets; see \fBfactory — Linux 6.12 to 7.0\fR\&.
+Before Linux 7.1 nothing can listen or connect on a Unix socket; see \fBfactory — Linux 6.12 to 7.0\fR\&.
 .IP "\(bu" 2
 System folders are read\-only, so an agent cannot install system packages itself; it can ask for them.
 .IP "\(bu" 2

@@ -2344,8 +2344,8 @@ The orchestrator needs:
      least one commit.
    • On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock
      enabled.  The container uses the host kernel; check with ‘uname
-     -r’.  Before Linux 7.1 agents cannot use Unix sockets; see ‘factory
-     — Linux 6.12 to 7.0’.
+     -r’.  Before Linux 7.1 agents cannot listen or connect on Unix
+     sockets; see ‘factory — Linux 6.12 to 7.0’.
    • A rootless Podman workspace container that allows its user to
      create unprivileged user namespaces, private mounts and networks,
      and a system call filter.
@@ -2364,10 +2364,11 @@ Tumbleweed only; other distributions may restrict user namespaces.
 
 Before Linux 7.1 the kernel cannot keep an agent away from a socket file
 in a system folder, such as the socket of a database or another service.
-So on these kernels agents and checks cannot create Unix sockets at all:
-‘socket(AF_UNIX)’ fails with "Operation not permitted".  Pipes, TCP on
-the sandbox's own loopback and stream or sequenced-packet socket pairs
-still work, which covers ordinary subprocesses.
+So on these kernels agents and checks cannot create a Unix socket to
+listen or connect with: ‘socket(AF_UNIX)’ fails with "Operation not
+permitted".  Pipes, TCP on the sandbox's own loopback and stream or
+sequenced-packet socket pairs still work, which covers ordinary
+subprocesses.
 
 These do not work there:
 
@@ -3345,8 +3346,8 @@ Inside an agent's sandbox:
    • There are no new pseudo-terminals, no ‘/dev/tty’ and no GPU, KVM or
      other special devices, and no mounting, new namespaces or
      containers.
-   • Before Linux 7.1 there are no new Unix sockets; see ‘factory —
-     Linux 6.12 to 7.0’.
+   • Before Linux 7.1 nothing can listen or connect on a Unix socket;
+     see ‘factory — Linux 6.12 to 7.0’.
    • System folders are read-only, so an agent cannot install system
      packages itself; it can ask for them.
    • Of your workspace home, agents see language toolchain folders such
@@ -8514,20 +8515,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options280803
-Node: Lifecycle and persistence385109
-Node: Distribution images388548
-Node: Sessions and recovery394207
-Node: Devices and host permissions401295
-Node: Resource reports403652
-Node: Configuration and environment406014
-Node: Files427205
-Node: Exit status438203
-Node: Examples439611
-Node: Troubleshooting441779
-Node: Installation and manuals455281
-Node: Authors and license466072
-Node: See also466679
+Node: Options280857
+Node: Lifecycle and persistence385163
+Node: Distribution images388602
+Node: Sessions and recovery394261
+Node: Devices and host permissions401349
+Node: Resource reports403706
+Node: Configuration and environment406068
+Node: Files427259
+Node: Exit status438257
+Node: Examples439665
+Node: Troubleshooting441833
+Node: Installation and manuals455335
+Node: Authors and license466126
+Node: See also466733
 
 End Tag Table
 

@@ -2115,7 +2115,8 @@ The orchestrator needs:
   commit.
 * On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled.
   The container uses the host kernel; check with `uname -r`. Before Linux 7.1
-  agents cannot use Unix sockets; see `factory — Linux 6.12 to 7.0`.
+  agents cannot listen or connect on Unix sockets; see
+  `factory — Linux 6.12 to 7.0`.
 * A rootless Podman workspace container that allows its user to create
   unprivileged user namespaces, private mounts and networks, and a system call
   filter.
@@ -2131,10 +2132,10 @@ openSUSE Tumbleweed only; other distributions may restrict user namespaces.
 
 Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a
 system folder, such as the socket of a database or another service. So on these
-kernels agents and checks cannot create Unix sockets at all: `socket(AF_UNIX)`
-fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback
-and stream or sequenced-packet socket pairs still work, which covers ordinary
-subprocesses.
+kernels agents and checks cannot create a Unix socket to listen or connect with:
+`socket(AF_UNIX)` fails with "Operation not permitted". Pipes, TCP on the
+sandbox's own loopback and stream or sequenced-packet socket pairs still work,
+which covers ordinary subprocesses.
 
 These do not work there:
 
@@ -3017,7 +3018,7 @@ Inside an agent's sandbox:
 * `ps`, `pkill` and libraries such as `psutil` fail, so tests that use them fail.
 * There are no new pseudo-terminals, no `/dev/tty` and no GPU, KVM or other
   special devices, and no mounting, new namespaces or containers.
-* Before Linux 7.1 there are no new Unix sockets; see
+* Before Linux 7.1 nothing can listen or connect on a Unix socket; see
   `factory — Linux 6.12 to 7.0`.
 * System folders are read-only, so an agent cannot install system packages
   itself; it can ask for them.
