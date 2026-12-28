@@ -6103,6 +6103,18 @@ refreshing credentials or taking the exclusive lock. Read-only list/status and
 explicit stop can run from a second terminal. A crash releases the lock when
 its process exits; an orphan still running can retain it.
 
+In a 2.x workspace, closing the terminal window of the `oc-box` command that
+started a session, or of `oc-box web`, is not the same as leaving it, on purpose:
+the container keeps running. A window is often opened only to maintain or test a
+workspace, so closing one does not decide whether the workspace runs. The
+OpenCode server that command started does exit with it, so a reply in progress
+does not continue, while
+[Factory runs keep working](#factory--closing-quitting-and-stopping). Stop the
+container with `oc-box stop`, which fails working runs. The exit steps are
+skipped, so the host copy of the
+history can be behind; run `sync` after stopping if it matters. Closing a further
+window attached to the same workspace leaves the first one working as before.
+
 ## Distribution images
 
 ### Host dependency installation

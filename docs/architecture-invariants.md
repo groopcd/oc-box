@@ -295,6 +295,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## OpenCode runtime, service, history sync, and recovery
 
+- **A closed window does not stop the container** (maintainer decision): the 2.x
+  `oc-box` command that owns a session, and `oc-box web`, leave `SIGHUP` at its
+  default. Closing their window ends the host process and the container keeps
+  running; the OpenCode server it started exits when its control pipe closes.
+  Terminal access is often for maintenance or testing and must not decide whether
+  the container runs. Do not treat the running container as a leak, and do not
+  add a hang-up handler that stops it. Leaving the owning command normally still
+  stops it.
 - **`opencode_compat.py` / `opencode_v2_io.py`**: Version-specific 1.x/2.x CLI,
   native transcripts, private V2 service leases, and credential refresh.
   Preserve V1 database/history; never save forwarded vault env in service config

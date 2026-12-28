@@ -208,6 +208,9 @@ holds a one-use token.
   included) are running makes `oc-box` ask whether to wait (Enter) or stop (`s`).
   Closing the terminal window skips that question and the history sync, and
   `oc-box stop` from another terminal stops at once without syncing.
+- After a closed window the container keeps running, on purpose, so it is not a
+  fault: `oc-box stop` ends it, and fails working Factory runs. Those runs keep
+  working until then; a reply that was being written does not.
 - `oc-box backup` needs the launcher exited and leaves the container stopped.
   Without `--host` it excludes the host vault and host settings. `restore` needs a
   destination folder that does not exist yet and creates a new workspace.
