@@ -50,6 +50,7 @@ from oc_box import (  # noqa: E402
     factory_orch_daemon,
     factory_orch_host,
     factory_orch_protocol as protocol,
+    factory_screenshot,
     factory_service,
     oc_box,
     sync_config,
@@ -58,6 +59,17 @@ from oc_box import (  # noqa: E402
 WORKSPACE = "7" * 32
 OPENCODE = "/opt/oc-box/runtime/bin/opencode"
 PASSWORD = "SYNTHETIC-SERVER-PASSWORD"
+PAGE = [
+    "oc-box-screenshot",
+    "http://127.0.0.1:8000/",
+    "--size=640x480",
+    "--wait=li",
+    "--",
+    "python3",
+    "-m",
+    "http.server",
+    "8000",
+]
 CHOSEN, ENV_KEY = "SYNTHETIC-CHOSEN-KEY", "SYNTHETIC-ENV-KEY"
 # Secrets of providers that no agent uses: they must appear nowhere.
 OTHERS = (
@@ -268,6 +280,9 @@ def _script(prompt, answered=False):
                 _write("docs/guide.md", "Guide.\n"),
             ]
         return steps
+    if "SCENARIO-SCREEN" in prompt:
+        name = "page.html" if task == "t1" else "other.txt"
+        return [_write(name, "<p>Hello</p>\n")]
     if "SCENARIO-REOPEN" in prompt:
         return [_write(f"{task}.txt", "hello\n")]
     if "SCENARIO-UPGRADE" in prompt:
@@ -309,6 +324,8 @@ def _plan(prompt):
             "checks": [{"name": "Table test", "argv": check}],
         }
     checks = [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}]
+    if "SCENARIO-SCREEN" in prompt:
+        checks = [{"name": "Page", "argv": PAGE}]
     if "REPLACED-CHECK" in prompt:
         checks.append({"name": "Greeting", "argv": UNFIT})
     return {
@@ -321,6 +338,8 @@ def _plan(prompt):
         ],
         "checks": [{"name": "Fixed", "argv": FIXED}]
         if "SCENARIO-FIX" in prompt
+        else checks
+        if "SCENARIO-SCREEN" in prompt
         else []
         if "SCENARIO" in prompt
         else checks,
@@ -1414,6 +1433,54 @@ def drive_planted(box, project, *, retried=False):
     git(project, "commit", "-qm", "no rules")
 
 
+def drive_screenshots(box, project):
+    """A screenshot check: tried, run, shown to the reviewers and saved."""
+    if factory_screenshot.find_browser() is None:
+        print("SKIP screenshot checks: no Chromium here")
+        return
+    first = len(Model.seen)
+    options = ("--approval", "start", "--permissions", "auto")
+    run_id = start_run(box, "SCENARIO-SCREEN: show the project.", *options)
+    run = wait_for(box, run_id, settled)
+    seen = Model.seen[first:]
+    checks = (run["result"] or {}).get("checks") or []
+    _, said = cli(box, "output", run_id, "Page")
+    check(
+        "a screenshot check runs and passes",
+        run["state"] == "ready" and [c["state"] for c in checks] == ["passed"],
+        (run["state"], checks, said),
+    )
+    check(
+        "the planner was offered screenshot checks",
+        any(
+            "oc-box-screenshot" in r["prompt"]
+            for r in seen
+            if "You are the planner" in r["prompt"]
+        ),
+    )
+    check(
+        "reviewers are told where the pictures are",
+        any(
+            "_factory_review/screenshots/" in r["prompt"]
+            for r in seen
+            if r["prompt"].startswith("Review the combined")
+        ),
+    )
+    folder = project.parent / "screenshots"
+    status, printed = cli(
+        box, "screenshots", run_id, "Page", "--output", str(folder)
+    )
+    saved = sorted(folder.glob("*.png")) if folder.is_dir() else []
+    check(
+        "the command saves the picture and says who made it",
+        status == 0
+        and [p.name for p in saved] == [f"{run_id}-1-640x480.png"]
+        and printed.startswith("Made by agent code"),
+        (status, printed, said),
+    )
+    cli(box, "discard", run_id)
+
+
 def drive_fix(box, project):
     """A failing check is fixed by a round the user starts, in a copy that the
     first pass's work cannot steer or run in."""
@@ -2269,6 +2336,7 @@ def main(argv=None):
             drive_conflict(box, config, project, reviewer)
             drive_planted(box, project)
             drive_planted(box, project, retried=True)
+            drive_screenshots(box, project)
             drive_fix(box, project)
             drive_move(box, project)
             drive_steer(box, config, project, reviewer)
