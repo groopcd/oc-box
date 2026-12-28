@@ -4,6 +4,10 @@
 const encoder = new TextEncoder();
 const RUN = /^F-[0-9a-f]{16}$/u;
 const GOAL_BYTES = 4000, MESSAGE_BYTES = 2000, ANSWER_BYTES = 1000;
+const COMMENT_BYTES = 500, PATH_BYTES = 200;  // of one comment on the diff, and of its file's path
+const COMMENTS = 12, PICKED = 10;  // per fix round
+const REQUEST_BYTES = 16000;  // a little below the 16 KiB a write may take
+const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u;
 const POLL_MS = 1000, BADGE_MS = 10000, CATALOG_RETRY_MS = 15000;
 const ENTRIES_SHOWN = 500;
 const ARM_MS = 800;  // as in the Textual view: before a card that changed can be allowed
@@ -32,6 +36,7 @@ const FLAGS = {
   build: "Build file", script: "Script", executable: "Executable file",
   "ignore-rules": "Changes ignore rules", "not-shown": "Content not shown in the diff",
   ignored: "Git ignores it: git status will not show it",
+  "required-check": "Protected by your required check",
 };
 const CHECK_STATES = { waiting: "Waiting", running: "Running", passed: "Passed", failed: "Failed", timeout: "Timed out" };
 const BASELINES = { passed: "Passes without these changes.", failed: "Fails without these changes." };
@@ -51,6 +56,7 @@ const REFUSALS = {
   "shutdown-ready": "A run's changes still wait for you. Apply, recover or discard it first.",
   "shutdown-kept": "A run whose checks failed still keeps its changes, which cannot be applied. Discard it first.",
   "results-loading": "The saved results are still loading. Trying again shortly.",
+  "answer-required": "Type your answer, or skip the question.",
 };
 
 const label = (table, key) => Object.hasOwn(table, key) ? table[key] : key;
@@ -69,6 +75,40 @@ export const commandText = argv => argv.map((arg, index) => {
   if (BARE_WORD.test(arg) && (index > 0 || !arg.includes("="))) return arg;
   return arg.includes("'") ? `"${arg.replace(ESCAPED, "\\$&")}"` : `'${arg}'`;
 }).join(" ");
+
+// Which file and line a whole diff line stands for, counted as the coordinator
+// counts them. A "diff --git" line stands for its whole file.
+function placeOf(at, text) {
+  if (at.oldLeft <= 0 && at.newLeft <= 0) {
+    if (text.startsWith("diff --git a/")) {
+      const both = text.slice("diff --git a/".length);
+      at.path = both.slice(0, Math.floor((both.length - 3) / 2));  // "<path> b/<path>"
+      return { path: at.path, side: "new", line: null };
+    }
+    const hunk = at.path === null ? null : HUNK.exec(text);
+    if (hunk) {
+      [at.old, at.new] = [Number(hunk[1]), Number(hunk[3])];
+      [at.oldLeft, at.newLeft] = [Number(hunk[2] ?? 1), Number(hunk[4] ?? 1)];
+    }
+    return null;
+  }
+  const mark = text.slice(0, 1);
+  const place = mark === "-" ? { path: at.path, side: "old", line: at.old } :
+    mark === "+" || mark === " " ? { path: at.path, side: "new", line: at.new } : null;
+  if (mark === "-" || mark === " ") [at.old, at.oldLeft] = [at.old + 1, at.oldLeft - 1];
+  if (mark === "+" || mark === " ") [at.new, at.newLeft] = [at.new + 1, at.newLeft - 1];
+  return place;
+}
+
+const spot = comment => JSON.stringify([comment.path, comment.side, comment.line]);
+// A comment's place, as the command line writes it.
+const commentPlace = ({ path, side, line }) => line === null ? path : `${path}:${side === "old" ? "old:" : ""}${line}`;
+// A finding named as "r1:2", numbered from 1 within its review.
+const findingText = (result, name) => {
+  const [agent, number] = name.split(":");
+  return result.reviews.find(review => review.agent_id === agent)?.findings[number - 1]?.text;
+};
+const mayFix = current => (current?.offers ?? []).some(offer => offer.action === "fix");
 
 export function mountOrchestrator({ document, panel, tab, runLive, alive, listenerOptions }) {
   const win = document.defaultView;
@@ -94,6 +134,77 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
   const goal = ui.goal.elements;
   const roleSelects = [goal.planner_model, goal.builder_model, goal.reviewer_model];
+
+  // Controls and places the page's markup does not have.
+  const choices = ui.goal.querySelector(".studio-orch-choices");
+  const secondChoice = element("label", "Second reviewer ");
+  const secondSelect = secondChoice.appendChild(element("select"));
+  secondSelect.name = "reviewer2_model";
+  secondSelect.append(new win.Option("Same as the first", ""));
+  const secondNote = element("p", "", "studio-orch-muted");
+  choices.querySelector("details").append(secondChoice, secondNote);
+  const webNote = element("p", "", "studio-orch-warning");
+  for (const [name, text] of [["reviewer_web", "Let reviewer 2 fetch web pages"], ["ask_first", "Ask me questions first"]]) {
+    const choice = element("label");
+    const box = element("input");
+    box.type = "checkbox";
+    box.name = name;
+    choice.append(box, ` ${text}`);
+    choices.append(choice);
+  }
+  choices.append(webNote);
+
+  const revise = element("div", undefined, "studio-orch-revise");
+  const reviseOpen = button("Ask for changes…");
+  const reviseForm = element("form");
+  const reviseText = element("textarea");
+  reviseText.rows = 3;
+  reviseText.maxLength = MESSAGE_BYTES;
+  reviseText.setAttribute("aria-label", "What should the planner change?");
+  reviseText.placeholder = "What should the planner change?";
+  const reviseSend = element("button", "Send to the planner");
+  reviseSend.type = "submit";
+  reviseForm.append(reviseText, reviseSend);
+  reviseForm.hidden = true;
+  revise.append(reviseOpen, reviseForm);
+  ui["plan-details"].append(revise);
+
+  const repliesBox = element("div");
+  const repliesTitle = element("h4");
+  const repliesList = repliesBox.appendChild(element("ul", undefined, "studio-orch-report"));
+  repliesList.setAttribute("data-orch-replies", "");
+  repliesBox.prepend(repliesTitle);
+  ui["flags-box"].parentElement.insertBefore(repliesBox, ui["flags-box"]);
+  ui["replies-box"] = repliesBox;
+  // Below the apply form, so that adding to it moves nothing that has to be read.
+  const marksBox = element("div", undefined, "studio-orch-marks");
+  marksBox.setAttribute("data-orch-marks", "");
+  const marksList = element("ul", undefined, "studio-orch-report");
+  marksBox.append(element("h4", "For the next fix round"), marksList,
+    element("p", "They are sent when you start it with “Fix…”.", "studio-orch-muted"));
+  marksBox.hidden = true;
+  ui.results.append(marksBox);
+
+  const commentHint = element("p", "Select a line to comment on it, or a file's “diff --git” line for the whole file.",
+    "studio-orch-muted");
+  const commentForm = element("form", undefined, "studio-orch-comment");
+  commentForm.setAttribute("data-orch-comment", "");
+  const commentAt = element("p", "", "studio-orch-muted");
+  const commentText = element("input");  // a comment is one line
+  commentText.type = "text";
+  commentText.name = "comment";
+  commentText.maxLength = COMMENT_BYTES;
+  commentText.setAttribute("aria-label", "Comment");
+  const commentAdd = element("button", "Add comment");
+  commentAdd.type = "submit";
+  const commentCancel = button("Cancel");
+  const commentButtons = element("div", undefined, "studio-orch-buttons");
+  commentButtons.append(commentAdd, commentCancel);
+  commentForm.append(commentAt, commentText, commentButtons);
+  commentHint.hidden = commentForm.hidden = true;
+  ui.viewer.insertBefore(commentHint, ui["viewer-body"]);
+  ui.viewer.insertBefore(commentForm, ui["viewer-more"]);
+
   const badge = tab.appendChild(element("span"));
   badge.className = "studio-orch-badge";
   badge.hidden = true;
@@ -121,6 +232,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   // Typed messages and replies, kept while their run cannot be shown.
   const drafts = new Map(), replies = new Map();
   const refusals = new Map();  // why an answer was not taken, shown on its question
+  const revisions = new Map();  // run -> what is typed for its planner
+  let reviseFor = "";
+  const marks = new Map();  // run -> what was marked on one result for its next fix round
+  const places = new WeakMap();  // diff line -> the file and line it stands for
+  let picking = null;  // the line being commented on: {place, span}
   const guards = new Map();  // card -> what of it has been on screen, and since when it is still
   let guardTimer = null, guardFrame = 0;
 
@@ -199,6 +315,76 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     id === "all" ? "All agents" : run()?.agents.find(agent => agent.id === id)?.name ?? label(NAMES, id);
   const modelName = model => catalog?.models.find(item => item.model === model)?.label || model;
   const atGoal = () => ui.goal.contains(document.activeElement);
+  const fits = (action, payload) => bytes(JSON.stringify(
+    { workspace_id: workspace, action, generation: snapshot()?.generation ?? "", payload })) <= REQUEST_BYTES;
+
+  // ---- what is marked for a fix round ------------------------------------------
+
+  // Dropped with the result it was marked on; a picked finding also once its text changed.
+  function marked(current) {
+    const head = current?.result?.head;
+    if (!head) return null;
+    let draft = marks.get(current.id);
+    if (draft?.head !== head) marks.set(current.id, draft = { head, comments: [], findings: new Map(), restored: "" });
+    for (const [name, text] of draft.findings) {
+      if (findingText(current.result, name) !== text) draft.findings.delete(name);
+    }
+    return draft;
+  }
+
+  // A round that was not adopted gives back what was marked for it.
+  function restoreMarks(current) {
+    const draft = marked(current), result = current.result;
+    const comments = result.unused_comments ?? [], picks = result.unused_findings ?? [];
+    const unused = JSON.stringify([comments, picks]);
+    if (stale || running(current) || draft.restored === unused) return;
+    draft.restored = unused;
+    if (draft.comments.length || draft.findings.size) return;
+    draft.comments = comments.map(comment => ({ ...comment }));
+    draft.findings = new Map(picks.map(pick => `${pick.agent_id}:${pick.number}`)
+      .map(name => [name, findingText(result, name)]).filter(([, text]) => text !== undefined));
+  }
+
+  function fixParts(current) {
+    const draft = marked(current), parts = {};
+    if (draft?.comments.length) parts.comments = draft.comments;
+    if (draft?.findings.size) {
+      parts.findings = [...draft.findings.keys()].sort().map(name => {
+        const [agent_id, number] = name.split(":");
+        return { agent_id, number: Number(number) };
+      });
+    }
+    return parts;
+  }
+
+  function fixSummary(current) {
+    const { comments = [], findings = [] } = fixParts(current);
+    const parts = [comments.length && plural(comments.length, "comment"),
+      findings.length && plural(findings.length, "picked finding")].filter(Boolean);
+    return parts.length ? `Sends ${parts.join(" and ")} with it.` : "";
+  }
+
+  const commentable = () => viewer?.kind === "orch_diff" && viewer.run_id === run()?.id &&
+    viewer.head === run()?.result?.head && mayFix(run());
+
+  function closeComment(restore = false) {
+    const span = picking?.span;
+    picking = null;
+    commentForm.reset();
+    commentForm.hidden = true;
+    if (restore && span?.isConnected) span.focus();
+  }
+
+  function pickLine(span) {
+    const place = places.get(span);
+    if (!place || !commentable()) return;
+    picking = { place, span };
+    commentText.value = marked(run()).comments.find(comment => spot(comment) === spot(place))?.text ?? "";
+    setText(commentAt, `Comment on ${place.path}, ${place.line === null ? "the whole file" :
+      `line ${place.line}${place.side === "old" ? " (removed)" : ""}`}`);
+    commentForm.hidden = false;
+    commentText.focus();
+  }
 
   // ---- transport ---------------------------------------------------------------
 
@@ -299,6 +485,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     viewer = null;
     ui["viewer-body"].replaceChildren();
     ui.viewer.hidden = true;
+    closeComment();
+    commentHint.hidden = true;
     if (restore && opener?.isConnected) opener.focus();
   }
 
@@ -309,7 +497,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     ui.message.reset();
     ui.message.hidden = true;
     ui.apply.reset();
-    messageKey = ackKey = planShown = "";
+    messageKey = ackKey = planShown = reviseFor = "";
+    reviseForm.reset();
     for (const box of [ui.requests, ui["agent-rows"], ui["note-list"]]) box.replaceChildren();
   }
 
@@ -361,6 +550,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       error: data.error ?? "",
       run: fresh ?? (kept && data.unchanged ? view.run : null),
       words: fresh ? data.words : kept ? view.words : null,
+      form: data.form,
     };
     status = "ready";
     stale = false;
@@ -426,6 +616,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const usable = new Set((catalog?.models ?? []).filter(item => item.supported).map(item => item.model));
     const [planner_model, builder_model, reviewer_model] = roleSelects.map(select => select.value || goal.model.value);
     const models = { planner_model, builder_model, reviewer_model };
+    const second = goal.reviewer2_model.value;
+    if (second && second !== reviewer_model) models.reviewer2_model = second;
     return Object.values(models).every(model => usable.has(model)) ? models : null;
   }
 
@@ -444,6 +636,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       request_key: `${snapshot().generation}.${nonce}`, base: "HEAD", goal: text,
       approval: goal.approval.value, permissions: goal.permissions.value,
       max_agents: Number(goal.max_agents.value), ...chosenModels(),
+      ...(goal.reviewer_web.checked ? { reviewer_web: true } : {}),
+      ...(goal.ask_first.checked ? { ask_first: true } : {}),
     });
     if (result.status === "ok") {
       if (goal.goal.value === submitted) goal.goal.value = "";
@@ -470,6 +664,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     viewer = { kind, opener, detail, run_id: current.id, head: current.result?.head ?? "",
       offset: kind === "orch_transcript" ? 1 : 0, loaded: false, busy: false };
     ui["viewer-body"].replaceChildren(kind === "orch_transcript" ? element("ol") : element("pre"));
+    if (kind === "orch_diff") viewer.at = { path: null, old: 0, new: 0, oldLeft: 0, newLeft: 0 };
+    closeComment();
+    renderViewer();
     setText(ui["viewer-title"], titles[kind]);
     setText(ui["viewer-status"], "Loading…");
     ui["viewer-more"].hidden = true;
@@ -522,14 +719,38 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         if (last) span.dataset.open = "true";
         else delete span.dataset.open;
         if (!open) box.append(span);
+        if (!last || data.next === null) noteLine(target, span);
         open = null;
       });
+      renderViewer();
     } else {
       box.append(data.text);
     }
     target.offset = data.next ?? target.offset;
     ui["viewer-more"].hidden = data.next === null;
     setText(ui["viewer-status"], box.textContent ? "" : "Nothing to show.");
+  }
+
+  // One line in the diff takes the Tab key; arrows move between the others.
+  function noteLine(target, span) {
+    const place = placeOf(target.at, span.textContent.replace(/\n$/u, ""));
+    if (!place || bytes(place.path) > PATH_BYTES) return;
+    places.set(span, place);
+    span.setAttribute("data-orch-line", "");
+    span.tabIndex = target.at.focusable ? -1 : 0;
+    target.at.focusable = true;
+  }
+
+  function renderViewer() {
+    const may = commentable();
+    ui["viewer-body"].dataset.comment = String(may);
+    commentHint.hidden = !may;
+    if (!may && !commentForm.hidden) closeComment();
+    if (viewer?.kind !== "orch_diff") return;
+    const taken = new Set(may ? marked(run()).comments.map(spot) : []);
+    for (const span of ui["viewer-body"].firstElementChild.children) {
+      span.classList.toggle("studio-orch-commented", places.has(span) && taken.has(spot(places.get(span))));
+    }
   }
 
   function appendEntries(target, data) {
@@ -602,9 +823,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const key = JSON.stringify(models);
     if (catalog?.state === "ready" && key !== catalogKey) {
       catalogKey = key;
-      for (const select of [goal.model, ...roleSelects]) {
+      for (const select of [goal.model, ...roleSelects, goal.reviewer2_model]) {
         const chosen = select.value;
-        select.replaceChildren(new win.Option(select === goal.model ? "Choose a model" : "Same as Model", ""),
+        const blank = select === goal.model ? "Choose a model" :
+          select === goal.reviewer2_model ? "Same as the first" : "Same as Model";
+        select.replaceChildren(new win.Option(blank, ""),
           ...models.map(item => {
             const option = new win.Option(`${item.label || item.model}${item.supported ? "" : " (not usable)"}`, item.model);
             option.disabled = !item.supported;
@@ -631,6 +854,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     else if (goal.approval.value === "ask") hint = "You approve the plan before agents start.";
     else hint = "Agents start as soon as the plan is made.";
     setText(ui["goal-status"], hint);
+    setText(secondNote, goal.reviewer2_model.value ? view?.form?.reviewer2 ?? "" : "");
+    setText(webNote, goal.reviewer_web.checked ? view?.form?.reviewer_web ?? "" : "");
   }
 
   function renderNotice() {
@@ -679,9 +904,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         if (!event.isTrusted) return;
         if (!message) return void act(item.action, item.payload, item.done);
         const text = tidy(message.value);
-        if (item.required && !text.trim()) return say("Say what to change first.");
+        const extra = item.extra?.() ?? {};
+        if (item.required && !text.trim() && !Object.keys(extra).length) return say("Say what to change first.");
         if (bytes(text) > MESSAGE_BYTES) return say("Shorten the message to 2,000 bytes or less.");
-        void act(item.action, { ...item.payload, message: text }, item.done);
+        const payload = { ...item.payload, ...extra, message: text };
+        if (!fits(item.action, payload)) return say("That is too much to send at once. Shorten or remove a comment.");
+        void act(item.action, payload, item.done).then(result => { if (result?.status === "ok") item.sent?.(); });
       }, listenerOptions);
       no.addEventListener("click", event => {
         if (!event.isTrusted) return;
@@ -689,9 +917,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         render();
         item.opener.focus();
       }, listenerOptions);
-      row.append(element("p", item.text), ...(message ? [message] : []), yes, no);
+      row.append(element("p", item.text), ...(item.summary ? [element("p", "", "studio-orch-muted")] : []),
+        ...(message ? [message] : []), yes, no);
       return row;
-    }, row => {
+    }, (row, item) => {
+      if (item.summary) setText(row.children[1], item.summary());
       for (const node of row.querySelectorAll("button")) node.disabled = !mayWrite();
     });
   }
@@ -808,10 +1038,16 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       if (task.paths.length) item.append(element("code", task.paths.join("  ")));
       return item;
     });
-    list(ui["plan-checks"], plan.checks.length ? plan.checks : [null], check => {
+    const dropped = (plan.dropped ?? []).map(check => ({ dropped: check }));
+    list(ui["plan-checks"], [...(plan.checks.length ? plan.checks : [null]), ...dropped], check => {
       const item = element("li");
+      if (check?.dropped) {
+        item.append(element("p", `${view.words.check_dropped}: ${check.dropped.name}`, "studio-orch-warning"),
+          element("code", commandText(check.dropped.argv)));
+        return item;
+      }
       if (!check) item.textContent = "No checks: the result will not be tested.";
-      else item.append(element("strong", check.name), element("code", commandText(check.argv)));
+      else item.append(element("strong", checkName(check)), element("code", commandText(check.argv)));
       const tried = PLANNED[check?.baseline];
       if (tried) {
         const tone = check.baseline === "passed" ? "ok" : "warn";
@@ -823,6 +1059,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         item.append(before);
       }
       if (check?.restored) item.append(element("p", view.words.check_restored, "studio-orch-warning"));
+      if (check?.required && check.baseline === "failed") {
+        item.append(element("p", view.words.required_fails, "studio-orch-warning"));
+      }
       return item;
     });
     list(ui["plan-prepare"], plan.prepare.map(commandText), command => {
@@ -838,7 +1077,19 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     });
     ui.approve.hidden = !waiting;
     ui.approve.disabled = !mayWrite();
+    revise.hidden = !waiting;
+    const typing = waiting ? current.id : "";
+    if (reviseFor !== typing) {
+      reviseFor = typing;
+      reviseText.value = revisions.get(typing) ?? "";
+      reviseForm.hidden = !reviseText.value;
+    }
+    reviseOpen.setAttribute("aria-expanded", String(!reviseForm.hidden));
+    reviseSend.disabled = !mayWrite();
   }
+
+  // The user's own checks are marked.
+  const checkName = check => check.required ? `${check.name} (${view.words.required})` : check.name;
 
   function renderAgents() {
     const current = run(), agents = current?.agents ?? [];
@@ -975,15 +1226,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       element("div", undefined, "studio-orch-patterns"), element("p", "", "studio-orch-warning"),
       element("p", "", "studio-orch-muted"), refusal, row, form,
       element("p", "Scroll through the whole request to allow it.", "studio-orch-read-hint"));
-    const answer = async (choice, message = "") => {
-      refusals.delete(draft);
-      const result = await act("orch_answer",
-        { run_id: current.id, request_id: request.id, answer: choice, message });
-      if (result && result.status !== "ok") {
-        refusals.set(draft, why(result));
-        render();
-      }
-    };
+    const answer = (choice, message) => answerRequest(current.id, request.id, choice, message);
     for (const [node, choice] of [[once, "once"], [all, "run"], [deny, "deny"]]) {
       node.addEventListener("click", event => { if (event.isTrusted) void answer(choice); }, listenerOptions);
     }
@@ -1004,12 +1247,75 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     return card;
   }
 
+  async function answerRequest(run_id, request_id, choice, message = "") {
+    const draft = `${run_id}/${request_id}`;
+    refusals.delete(draft);
+    const result = await act("orch_answer", { run_id, request_id, answer: choice, message });
+    if (result && result.status !== "ok") {
+      refusals.set(draft, why(result));
+      render();
+    }
+  }
+
+  // The planner's question, shown whole. Neither answer allows anything.
+  function questionCard(current, request) {
+    const draft = `${current.id}/${request.id}`;
+    const card = element("section", undefined, "studio-orch-card studio-orch-request");
+    card.dataset.kind = "question";
+    const id = `studio-orch-request-${request.id}`;
+    card.setAttribute("aria-labelledby", id);
+    const title = element("h3");
+    title.id = id;
+    title.tabIndex = -1;
+    const form = element("form");
+    const text = element("textarea");
+    text.rows = 3;
+    text.maxLength = ANSWER_BYTES;
+    text.setAttribute("aria-label", "Your answer");
+    text.value = replies.get(draft) ?? "";
+    text.addEventListener("input", () => replies.set(draft, text.value), listenerOptions);
+    const send = guardControl(element("button", "Answer", "studio-orch-primary"));
+    send.type = "submit";
+    const skip = guardControl(button("Skip"));
+    const row = element("div", undefined, "studio-orch-buttons");
+    row.append(send, skip);
+    form.append(text, row);
+    const refusal = element("p", "", "studio-orch-warning");
+    refusal.setAttribute("role", "alert");
+    card.append(element("p", "Needs you", "studio-orch-eyebrow"), title, element("p", "", "studio-orch-asked"),
+      refusal, form, element("p", "The planner waits until you answer or skip.", "studio-orch-muted"));
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (!event.isTrusted || send.getAttribute("aria-disabled") !== "false") return;
+      const message = tidy(text.value);
+      if (!message.trim()) say("Type your answer first, or skip the question.");
+      else if (bytes(message) > ANSWER_BYTES) say("Shorten the answer to 1,000 bytes or less.");
+      else void answerRequest(current.id, request.id, "once", message);
+    }, listenerOptions);
+    skip.addEventListener("click", event => {
+      if (event.isTrusted) void answerRequest(current.id, request.id, "deny");
+    }, listenerOptions);
+    return card;
+  }
+
+  function updateQuestion(card, request) {
+    const [, title, asked, refusal, form] = card.children;
+    setText(title, `${agentName(request.agent_id)} asks you a question`);
+    setText(asked, request.message);
+    setText(refusal, refusals.get(card.dataset.key) ?? "");
+    const [send, skip] = form.lastElementChild.children;
+    send.hidden = !view.words.answers?.[request.id]?.includes("once");
+    send.disabled = skip.disabled = !mayWrite();
+  }
+
   function renderRequests() {
     const current = run();
     const items = current?.requests ?? [];
     const focused = ui.requests.contains(document.activeElement);
     reconcile(ui.requests, items, request => `${current.id}/${request.id}`,
-      request => requestCard(current, request), (card, request) => {
+      request => request.kind === "question" ? questionCard(current, request) : requestCard(current, request),
+      (card, request) => {
+        if (request.kind === "question") return updateQuestion(card, request);
         const [, title, subjects, asked, patterns, warning, hold, refusal, buttons] = card.children;
         const network = request.kind === "network";
         // Only what the coordinator says can be allowed; unknown means deny.
@@ -1113,6 +1419,28 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     });
   }
 
+  function renderMarks(current) {
+    const draft = mayFix(current) ? marked(current) : null;
+    const items = draft ? [...draft.comments.map(comment => ({ comment })),
+      ...[...draft.findings.keys()].sort().map(finding => ({ finding }))] : [];
+    marksBox.hidden = !items.length;
+    list(marksList, items, ({ comment, finding }) => {
+      const item = element("li");
+      if (comment) item.append(element("code", commentPlace(comment)), element("p", comment.text));
+      else item.append(element("p", `Finding ${finding}`));
+      const remove = button("Remove");
+      remove.addEventListener("click", event => {
+        const now = marked(run());
+        if (!event.isTrusted || !now) return;
+        if (comment) now.comments = now.comments.filter(other => spot(other) !== spot(comment) || other.text !== comment.text);
+        else now.findings.delete(finding);
+        render();
+      }, listenerOptions);
+      item.append(remove);
+      return item;
+    });
+  }
+
   function renderResults() {
     const current = run(), result = current?.result;
     ui.results.hidden = !current;
@@ -1143,13 +1471,14 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
     setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
-    for (const name of ["moved", "asked-box", "unused-box", "untested", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
+    for (const name of ["moved", "replies-box", "asked-box", "unused-box", "untested", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
       "reviews-box", "details-lost"]) {
       ui[name].hidden = true;
     }
     ui.apply.hidden = !result;
     if (!result) {
       ackKey = "";
+      marksBox.hidden = true;
       return;
     }
     ui["files-box"].hidden = false;
@@ -1158,12 +1487,22 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     list(ui.files, [...result.files, ...(more > 0 ? [{ more }] : [])], fileItem);
     const changed = result.round_files ?? [];
     const asked = result.asked ?? [];
+    const unused = [result.unused_message, ...(result.unused_comments ?? []).map(comment => `${commentPlace(comment)}: ${comment.text}`),
+      ...(result.unused_findings ?? []).map(pick => `Finding ${pick.agent_id}:${pick.number}`)].filter(Boolean);
     ui["asked-box"].hidden = !asked.length;
     setText(ui["asked-title"], view.words.asked_title);
     list(ui.asked, asked, message => element("li", message));
-    ui["unused-box"].hidden = !result.unused_message;
+    ui["unused-box"].hidden = !unused.length;
     setText(ui["unused-title"], view.words.unused);
-    setText(ui.unused, result.unused_message ?? "");
+    setText(ui.unused, unused.join("\n"));
+    const said = result.replies ?? [];
+    ui["replies-box"].hidden = !said.length;
+    setText(repliesTitle, view.words.replies);
+    list(repliesList, said, reply => {
+      const item = element("li");
+      item.append(element("strong", reply.name), element("p", reply.text));
+      return item;
+    });
     ui.untested.hidden = result.checks.length > 0;
     setText(ui.untested, view.words.not_tested);
     ui.moved.hidden = !result.moved_from;
@@ -1210,6 +1549,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }, (item, check) => {
       if (!check) return;
       const [, state, argv, baseline, replaced, output] = item.children;
+      setText(item.firstElementChild, checkName(check));
       pill(state, label(CHECK_STATES, check.state),
         { passed: "ok", failed: "bad", timeout: "bad", running: "info" }[check.state] ?? "quiet");
       // A large view drops these; the plan holds the same commands.
@@ -1233,7 +1573,13 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       .map(review => ({ ...review, judged: entry.round ? "an earlier result" : "the first result" })));
     ui["earlier-box"].hidden = !objected.length;
     list(ui.earlier, objected, reviewItem);
-    list(ui.reviews, result.reviews, reviewItem);
+    // While a fix round is offered, the findings of this result can be picked for it.
+    const pickable = mayFix(current);
+    if (pickable) restoreMarks(current);
+    list(ui.reviews, pickable ? result.reviews.map(review => ({ ...review, pick: true })) : result.reviews, reviewItem);
+    const draft = marked(current);
+    for (const box of ui.reviews.querySelectorAll("input")) box.checked = draft.findings.has(box.dataset.pick);
+    renderMarks(current);
     function reviewItem(review) {
       const item = element("li");
       const state = element("span");
@@ -1242,11 +1588,19 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       const who = review.judged ? `${agentName(review.agent_id)} on ${review.judged}` : agentName(review.agent_id);
       item.append(element("strong", who), state);
       const findings = element("ul");
-      for (const finding of review.findings) {
+      for (const [index, finding] of review.findings.entries()) {
         const entry = element("li");
         const place = finding.path ? `${finding.path}${finding.line ? `:${finding.line}` : ""}` : "";
         if (place) entry.append(element("code", place));
         entry.append(element("p", finding.text));
+        if (review.pick) {
+          const choice = element("label");
+          const box = choice.appendChild(element("input"));
+          box.type = "checkbox";
+          box.dataset.pick = `${review.agent_id}:${index + 1}`;
+          choice.append(` Fix this one (${box.dataset.pick})`);
+          entry.append(choice);
+        }
         findings.append(entry);
       }
       if (review.findings.length) item.append(findings);
@@ -1308,6 +1662,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     renderResults();
     renderHost();
     if (!run()) closeViewer();
+    renderViewer();
     guard();
   }
 
@@ -1324,6 +1679,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       if (shownControls.length) cards.push({ text: "", ...card, id, controls: shownControls });
     };
     for (const card of ui.requests.children) {
+      if (card.dataset.kind === "question") {
+        // Neither answer allows anything, so neither waits for the question to be read.
+        add(card.dataset.key, [...card.querySelector(".studio-orch-buttons").children],
+          { text: `${card.children[1].textContent}\n${card.children[2].textContent}` });
+        continue;
+      }
       const row = card.querySelector(".studio-orch-buttons");
       const parts = Array.from(card.children);
       const text = parts.slice(0, parts.indexOf(row)).map(part => part.textContent).join("\n");
@@ -1521,13 +1882,103 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (!current?.result) return;
     const round = (current.round?.number ?? 0) + 1;
     const needed = (current.offers ?? []).some(offer => offer.action === "fix" && offer.needs_message === true);
+    // Comments or picked findings say what to change, so no message is needed with them.
+    const must = needed && !Object.keys(fixParts(current)).length;
     askConfirm({
       box: "run", action: "orch_fix", payload: { run_id: selectedRun, head: current.result.head, round },
       opener: actions.fix, text: view.words.fix, required: needed, initial: current.result.unused_message,
-      message: needed ? "What should the fixer change? (required)" : "A message for the fixer (optional)",
+      message: must ? "What should the fixer change? (required)" : "A message for the fixer (optional)",
+      summary: () => fixSummary(run()), extra: () => fixParts(run()),
+      sent: () => {
+        const draft = marks.get(current.id);
+        if (draft) Object.assign(draft, { comments: [], findings: new Map(), restored: "" });
+        render();
+      },
       yes: "Start fix round", no: "Not now", done: "Fix round requested.",
     });
   });
+  on(ui.reviews, "change", event => {
+    const box = event.target, current = run(), draft = marked(current);
+    if (!box.dataset.pick || !draft) return;
+    if (!box.checked) draft.findings.delete(box.dataset.pick);
+    else if (draft.findings.size >= PICKED) {
+      box.checked = false;
+      say(`A fix round takes at most ${PICKED} findings.`);
+    } else draft.findings.set(box.dataset.pick, findingText(current.result, box.dataset.pick));
+    render();
+  });
+  on(ui["viewer-body"], "click", event => {
+    const line = event.target.closest("[data-orch-line]");
+    if (line && !String(win.getSelection() ?? "")) pickLine(line);  // selecting text is not picking
+  });
+  on(ui["viewer-body"], "keydown", event => {
+    const line = event.target.closest("[data-orch-line]");
+    if (!line) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      pickLine(line);
+      return;
+    }
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    const lines = step ? Array.from(ui["viewer-body"].querySelectorAll("[data-orch-line]")) : [];
+    const next = lines[lines.indexOf(line) + step];
+    if (!next) return;
+    event.preventDefault();
+    line.tabIndex = -1;
+    next.tabIndex = 0;
+    next.focus();
+  });
+  on(commentCancel, "click", () => closeComment(true));
+  on(commentForm, "keydown", event => {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();  // the diff stays open
+    closeComment(true);
+  });
+  commentForm.addEventListener("submit", event => {
+    event.preventDefault();
+    if (!event.isTrusted || !picking || !commentable()) return;
+    const text = tidy(commentText.value).replace(/\n/gu, " ").trim();
+    if (!text) return say("Write the comment first.");
+    if (bytes(text) > COMMENT_BYTES) return say("Shorten the comment to 500 bytes or less.");
+    const draft = marked(run());
+    const comment = { ...picking.place, text };
+    const at = draft.comments.findIndex(other => spot(other) === spot(comment));
+    if (at < 0 && draft.comments.length >= COMMENTS) return say(`A fix round takes at most ${COMMENTS} comments.`);
+    draft.comments.splice(at < 0 ? draft.comments.length : at, 1, comment);
+    say("Comment added for the next fix round.");
+    closeComment(true);
+    render();
+  }, listenerOptions);
+  on(reviseOpen, "click", () => {
+    reviseForm.hidden = !reviseForm.hidden;
+    reviseOpen.setAttribute("aria-expanded", String(!reviseForm.hidden));
+    if (!reviseForm.hidden) reviseText.focus();
+  });
+  on(reviseForm, "input", () => revisions.set(reviseFor, reviseText.value));
+  on(reviseForm, "keydown", event => {
+    if (event.key !== "Escape") return;
+    reviseForm.hidden = true;
+    reviseOpen.setAttribute("aria-expanded", "false");
+    reviseOpen.focus();
+  });
+  reviseForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    const current = run();
+    if (!event.isTrusted || !mayWrite() || current?.state !== "awaiting_plan") return;
+    const typed = reviseText.value, comment = tidy(typed);
+    if (!comment.trim() || bytes(comment) > MESSAGE_BYTES) {
+      say(comment.trim() ? "Shorten the message to 2,000 bytes or less." : "Say what to change first.");
+      return;
+    }
+    const result = await act("orch_revise",
+      { run_id: current.id, plan_revision: current.plan.revision, comment }, "Changes requested.");
+    if (result?.status !== "ok" || revisions.get(current.id) !== typed) return;
+    revisions.delete(current.id);
+    if (reviseFor === current.id) {  // the revised plan may show before a state without this form does
+      reviseForm.reset();
+      reviseForm.hidden = true;
+    }
+  }, listenerOptions);
   on(actions.discard, "click", () => askConfirm({
     box: "run", action: "orch_discard", payload: { run_id: selectedRun }, opener: actions.discard,
     text: view.words.kept ? "Discard the kept changes, check output and reviews? They cannot be brought back." :

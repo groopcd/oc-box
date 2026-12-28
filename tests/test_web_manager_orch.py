@@ -1,3 +1,4 @@
+import copy
 import json
 import random
 import re
@@ -5,15 +6,16 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from oc_box import factory_client, factory_orch_daemon, factory_terminal_orch
-from oc_box import web_manager_orch
+from oc_box import web_manager_orch, web_manager_page
 from oc_box import factory_orch_protocol as protocol
 from oc_box import web_studio_attach as attach
-from fake_orchestrator import WORKSPACE, FakeOrchestrator
+from fake_orchestrator import DIFF, WORKSPACE, FakeOrchestrator
 
 
 START = {
@@ -87,6 +89,29 @@ class StudioCommandTextTests(unittest.TestCase):
             [part.split("\0")[:-1] for part in read.split("\1\0")[:-1]],
             commands + [["A=b", "c=d"]],
         )
+
+
+class _Tree(HTMLParser):
+    """The page's markup as ``[tag, attributes, children]``."""
+
+    def __init__(self, markup):
+        super().__init__()
+        self.root = ["div", {}, []]
+        self.open = [self.root]
+        self.feed(markup)
+
+    def handle_starttag(self, tag, attrs):
+        node = [tag, {name: value or "" for name, value in attrs}, []]
+        self.open[-1][2].append(node)
+        if tag != "input":  # the only tag there without an end
+            self.open.append(node)
+
+    def handle_endtag(self, tag):
+        self.open.pop()
+
+    def handle_data(self, data):
+        if data.strip():
+            self.open[-1][2].append(data)
 
 
 class _StudioCase(unittest.TestCase):
@@ -505,6 +530,182 @@ class StudioOrchestratorTests(_StudioCase):
             write(owner, apply, check=Mock())["orch"]["code"], "host-only"
         )
         self.assertEqual(fake.calls, [])
+
+    def test_a_run_view_asks_for_replies_and_words_the_new_options(self):
+        fake = self.fake("ready")
+        first = self.read(self.text("view"))
+        self.assertEqual(
+            first["form"],
+            {
+                "reviewer2": protocol.REVIEWER2_TEXT,
+                "reviewer_web": protocol.REVIEWER_WEB_TEXT,
+            },
+        )
+        payload = {"run_id": first["snapshot"]["runs"][0]["id"], "revision": -1}
+        view = self.read(self.text("view", payload, generation=fake.generation))
+        self.assertEqual(view["run"]["result"]["replies"], [])
+        self.assertEqual(view["words"]["replies"], protocol.REPLIES_TEXT)
+        run = view["run"]
+        run["models"]["reviewer2"] = "example-b/opus"
+        run["reviewer_web"] = True
+        words = web_manager_orch._words(run)
+        self.assertEqual(
+            words["warnings"][-2:],
+            [
+                f"Second reviewer: example-b/opus. {protocol.REVIEWER2_TEXT}",
+                protocol.REVIEWER_WEB_TEXT,
+            ],
+        )
+
+    def test_typed_comments_are_tidied_before_they_are_sent(self):
+        fake = self.fake("plan")
+        run_id = self.read(self.text("view"))["snapshot"]["runs"][0]["id"]
+        sent = {"run_id": run_id, "plan_revision": 1, "comment": "One\r\n\tTwo\x00"}
+        with patch.object(factory_orch_daemon, "ensure", Mock()):
+            reply = self.write(
+                self.text("orch_revise", sent, generation=fake.generation)
+            )
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual(fake.calls[0][1]["comment"], "One\n    Two")
+
+    def shown(self, scenario):
+        """What Studio is sent about the first run of a scenario."""
+        fake = self.fake(scenario)
+        row = self.read(self.text("view"))["snapshot"]["runs"][0]
+        payload = {"run_id": row["id"], "revision": -1}
+        view = self.read(self.text("view", payload, generation=fake.generation))
+        fake.close()
+        return view
+
+    def changed(self, view, change):
+        """A copy of ``view`` with its run changed and worded again."""
+        view = copy.deepcopy(view)
+        change(view["run"])
+        reply = {key: view["snapshot"][key] for key in ("workspace_id", "generation")}
+        self.assertTrue(protocol.valid_reply("orch_run", {**reply, "run": view["run"]}))
+        view["words"] = web_manager_orch._words(view["run"])
+        return view
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_the_panel_offers_what_the_coordinator_now_takes(self):
+        def plan(run):
+            check = run["plan"]["checks"][0]
+            check.update(required=True, baseline="failed")
+            run["plan"]["dropped"] = [{"name": "old", "argv": ["make", "old"]}]
+            run["models"]["reviewer2"] = "example-b/opus"
+            run["reviewer_web"] = True
+
+        def question(run):
+            run.update(state="planning", plan=None)
+            run["requests"] = [
+                {
+                    "id": "q1",
+                    "agent_id": "planner",
+                    "kind": "question",
+                    "action": "question",
+                    "resources": [],
+                    "patterns": [],
+                    "host": "",
+                    "message": "Which format?\nJSON or <text>?",
+                    "held": True,
+                    "created_at": 0,
+                }
+            ]
+
+        comment = {
+            "path": "src/example_cli.py",
+            "side": "new",
+            "line": 3,
+            "text": "Handle the error.",
+        }
+
+        def ready(run):
+            result = run["result"]
+            result["checks"][0]["required"] = True
+            result["flags"].insert(
+                0, {"path": "tests/test_cli.py", "category": "required-check"}
+            )
+            result["flags_total"] += 1
+            result["replies"] = [
+                {
+                    "agent_id": "t1",
+                    "name": "Command",
+                    "text": "<b>Done.</b>\nSee the tests.",
+                }
+            ]
+            result["asked"] = ["Keep it small.\nsrc/example_cli.py: Rename it."]
+            result["unused_message"] = "Keep it small."
+            result["unused_comments"] = [comment]
+            result["unused_findings"] = [{"agent_id": "r2", "number": 1}]
+            run["offers"] = [{"action": "fix", "needs_message": True}]
+            run["round"] = {
+                "number": 1,
+                "fixes": 1,
+                "kind": "fix",
+                "outcome": "unchanged",
+                "text": "Fix round 1 changed nothing.",
+            }
+
+        def replaced(run):
+            ready(run)
+            result = run["result"]
+            result["head"] = "f" * len(result["head"])
+            for key in ("unused_message", "unused_comments", "unused_findings"):
+                del result[key]
+
+        def large(run):
+            ready(run)
+            quotes = {**comment, "text": '"' * protocol.COMMENT_BYTES}
+            run["result"]["unused_comments"] = [quotes] * protocol.COMMENTS
+            run["result"]["unused_message"] = '"' * protocol.MESSAGE_BYTES
+
+        planned, result = self.shown("plan"), self.shown("ready")
+        views = {
+            "plan": self.changed(planned, plan),
+            "question": self.changed(planned, question),
+            "ready": self.changed(result, ready),
+            "replaced": self.changed(result, replaced),
+            "large": self.changed(result, large),
+        }
+        head = result["run"]["result"]["head"]
+        cut = DIFF.index("print(summary)") + 3
+        data = {
+            "page": _Tree(web_manager_page._FACTORY.decode()).root,
+            "views": views,
+            "words": views["ready"]["words"],
+            "models": {
+                "state": "ready",
+                "models": [
+                    {"model": "example-a/sol", "label": "Sol", "supported": True},
+                    {"model": "example-b/opus", "label": "Opus", "supported": True},
+                ],
+            },
+            "diff": [
+                {"head": head, "text": DIFF[:cut], "next": cut},
+                {"head": head, "text": DIFF[cut:], "next": None},
+            ],
+        }
+        path = self.state_root / "panel.json"
+        path.write_text(json.dumps(data))
+        script = Path(__file__).with_name("web_manager_orch_dom.mjs")
+        done = subprocess.run(
+            ["node", str(script), str(path)],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-4000:])
+        writes = json.loads(done.stdout)
+        self.assertEqual(
+            {action for action, _ in writes},
+            {"orch_start", "orch_revise", "orch_answer", "orch_fix"},
+        )
+        for action, payload in writes:
+            if action == "orch_start":
+                payload["source"] = "studio"  # the host's to set
+            with self.subTest(action=action):
+                self.assertTrue(protocol.valid_request(action, payload))
 
 # The rows of the design: what a launch over SSH may send, and what it may not.
 REMOTE = (

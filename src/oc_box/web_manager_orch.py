@@ -112,6 +112,10 @@ def _words(run, remote=False):
     kept = protocol.keeps_work(run)
     setup = (run.get("plan") or {}).get("setup")
     option = [protocol.SYSTEM_INSTALLS_TEXT] if run.get("system_installs") else []
+    if second := (run.get("models") or {}).get("reviewer2"):
+        option.append(f"Second reviewer: {second}. {protocol.REVIEWER2_TEXT}")
+    if run.get("reviewer_web"):
+        option.append(protocol.REVIEWER_WEB_TEXT)
     return {
         "reason": reason,
         # Set only for a failed run whose work stays until it is discarded.
@@ -131,6 +135,10 @@ def _words(run, remote=False):
         "check_replaced": protocol.CHECK_REPLACED_TEXT,
         "check_restored": protocol.CHECK_RESTORED_TEXT,
         "check_lost": protocol.CHECK_LOST_TEXT,
+        "check_dropped": protocol.CHECK_DROPPED_TEXT,
+        "required": protocol.REQUIRED_TEXT,
+        "required_fails": protocol.REQUIRED_FAILS_TEXT,
+        "replies": protocol.REPLIES_TEXT,
         "conflicts": (
             f"Conflicts, {protocol.conflict_outcome(run)}"
             if result.get("conflicts")
@@ -204,6 +212,11 @@ def _view(client, state_root, path, workspace_id, generation, payload, remote):
         "run": None,
         "unchanged": False,
         "words": None,
+        # Wording of the start form, which shows before any run.
+        "form": {
+            "reviewer2": protocol.REVIEWER2_TEXT,
+            "reviewer_web": protocol.REVIEWER_WEB_TEXT,
+        },
     }
     row = next((row for row in snapshot["runs"] if row["id"] == run_id), None)
     if row is None:
@@ -214,7 +227,7 @@ def _view(client, state_root, path, workspace_id, generation, payload, remote):
         run = client.orch(
             workspace_id,
             "orch_run",
-            {"run_id": run_id, "extras": True, "rounds": True},
+            {"run_id": run_id, "extras": True, "rounds": True, "replies": True},
             state_root=state_root,
             generation=snapshot["generation"],
         )["run"]

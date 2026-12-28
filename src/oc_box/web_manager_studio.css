@@ -2978,6 +2978,55 @@ details.studio-orch-card {
   white-space: pre-wrap;
 }
 
+/* What agents and the user wrote keeps its lines. */
+#studio-factory [data-orch-asked] li,
+#studio-factory [data-orch-unused],
+.studio-orch-marks p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#studio-factory [data-orch-replies] p {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.studio-orch-choices > p {
+  flex-basis: 100%;
+}
+
+.studio-orch-revise,
+.studio-orch-revise form,
+.studio-orch-comment {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+}
+
+#studio-factory .studio-orch input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 11px;
+  border: 1px solid var(--workspace-line-strong);
+  border-radius: 7px;
+  background: var(--workspace-bg);
+  color: var(--workspace-text);
+  font: inherit;
+}
+
+.studio-orch-viewer-body[data-comment="true"] [data-orch-line] {
+  cursor: pointer;
+}
+
+.studio-orch-viewer-body[data-comment="true"] [data-orch-line]:hover {
+  background: var(--workspace-select);
+}
+
+.studio-orch-viewer-body .studio-orch-commented {
+  background: #2a2318;
+}
+
 /* The commands a launch over SSH leaves to the computer, whole and selectable. */
 .studio-orch-host pre {
   margin: 0;
