@@ -12,10 +12,8 @@ Chat focus and a metadata-only browser manager), selected with
 record concerns named sign-in.
 
 The guest-only release does not expose host certificate preparation or
-diagnostic commands, and their unused prototypes were removed. The read-only
-certificate checker (`web_tls.py`) and its tests remain. It does not enable a
-TLS listener, enroll accounts or change native pairing. A successful local
-certificate check is not evidence of trust in a browser profile.
+diagnostic commands, and their unused prototypes were removed, as was the
+read-only certificate checker (`web_tls.py`) that only named sign-in used.
 
 ## Named sign-in is not enabled
 
