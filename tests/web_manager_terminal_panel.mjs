@@ -224,6 +224,7 @@ class Element {
   }
   click(trusted = true) { this.dispatch("click", trusted); }
   focus() {
+    for (let node = this; node; node = node.parentNode) if (node.hidden) return; // As in a browser.
     const prior = this.ownerDocument.activeElement;
     this.ownerDocument.activeElement = this;
     if (prior !== this) prior?.dispatch("blur");
@@ -258,6 +259,7 @@ function fixture(inputOptions = {}) {
   let openCount = 0;
   let nextPopup = null;
   let pump = null;
+  const soon = []; // The refocus callbacks, run only when a test asks.
   const origin = "http://manager.fixture.localhost:8124";
   const window = Object.assign(new EventTarget(), {
     Event: FixtureEvent, MouseEvent: FixtureEvent, KeyboardEvent: FixtureEvent, InputEvent: FixtureEvent, CompositionEvent: FixtureEvent, ClipboardEvent: FixtureEvent,
@@ -278,7 +280,10 @@ function fixture(inputOptions = {}) {
       assert.equal(pump, callback);
       pump = null;
     },
-    setTimeout: () => 1, // Deferred fits are not run by these tests.
+    setTimeout: (callback, delay) => { // Deferred fits are not run by these tests.
+      if (delay === 0 || delay === 150) soon.push(callback);
+      return 1;
+    },
     clearTimeout() {},
   });
   const document = {
@@ -394,6 +399,7 @@ function fixture(inputOptions = {}) {
       nextPopup = popup;
       return popup;
     },
+    soon() { for (const callback of soon.splice(0)) callback(); },
     screen() { return mount.tree.find(child => child.className === viewportClass); },
     output(sequence, revision, data) { calls[0].options.reportViewport(sequence, revision, data); },
     start() { view.show("terminals"); find("button", request).click(); },
@@ -728,6 +734,22 @@ test("redock admits fresh input without letting a retired adapter or pending fit
   assert.equal(f.calls[0].options.signal.aborted, false);
   assert.equal(f.draft.value, "unsent draft");
   await f.respond(true);
+});
+
+test("a terminal back from its own window takes typing again, unless the user is elsewhere", () => {
+  for (const [how, elsewhere] of [["return", false], ["close", false], ["return", true], ["close", true]]) {
+    const f = fixture();
+    f.open();
+    const popup = f.allowPopup();
+    f.document.activeElement = f.find("button", popout);
+    f.click(popout);
+    f.document.activeElement = elsewhere ? f.draft : null;
+    if (how === "return") popup.document.body.firstElementChild.firstElementChild.click();
+    else popup.dispatch("pagehide");
+    assert.equal(f.inputs.length, 3);
+    f.soon();
+    assert.strictEqual(f.document.activeElement, elsewhere ? f.draft : f.inputs[2].control, `${how} ${elsewhere}`);
+  }
 });
 
 test("single-lifetime mode keeps the same transport through pop-out and redock with no detach", async () => {

@@ -73,6 +73,7 @@ export function createManagerTerminalWindow(binding, {
   let stopped = false;
   let mayOpen = true;
   let state = "dock";
+  let refocus = false;
 
   function manager() {
     return !stopped && parent.document === document && parent.location.origin === binding.origin &&
@@ -173,6 +174,14 @@ export function createManagerTerminalWindow(binding, {
     return true;
   }
 
+  // Back from its own window, the terminal takes typing again, unless the user
+  // is already somewhere else on this page.
+  function refocusDock() {
+    const held = document.activeElement;
+    if (stopped || (held && held !== document.body && held !== openButton)) return;
+    probe(() => dockInput.querySelector?.("textarea")?.focus({ preventScroll: true }));
+  }
+
   function view() {
     const snapshot = flow.view();
     if (snapshot === null) {
@@ -200,6 +209,12 @@ export function createManagerTerminalWindow(binding, {
   function notify(issue, previousState) {
     const snapshot = view();
     if (state !== previousState) onChange(snapshot, issue);
+    // Focus only after this turn: onChange first shows the dock's input again.
+    // Firefox can ignore focus until the closing window is gone, so ask twice.
+    if (refocus && dockBinding !== null) {
+      refocus = false;
+      for (const delay of [0, 150]) parent.setTimeout(refocusDock, delay);
+    }
   }
 
   function watch(update, kind) {
@@ -358,6 +373,7 @@ export function createManagerTerminalWindow(binding, {
     }
     screen.style.maxBlockSize = "none";
     state = "window";
+    refocus = !singleLifetime;
     disconnectDock();
     if (stopped || child !== record) return;
     const signal = record.events.signal;
