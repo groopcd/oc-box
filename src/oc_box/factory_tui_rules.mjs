@@ -125,6 +125,7 @@ export const REFUSED_TEXT = {
   "agent-finished": "That agent has already finished.",
   "not-retryable": "That task cannot be retried now. Read the run again.",
   "not-offered": "That is not offered for this run now. Read the run again.",
+  "message-required": "No check failed and no reviewer asked for changes, so say what to change.",
   "rounds-used": "This run has had both of its fix rounds.",
   "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
   "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
@@ -527,6 +528,8 @@ export const SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages.
 export const KEPT_SUFFIX = "; changes kept" // ends the summary of a run keeping failed work
 export const KEPT_TEXT = "They cannot be applied. Discard them when you are done."
 export const UNVERIFIED_TEXT = "They cannot be applied until they are verified."
+export const NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
+export const ASKED_TEXT = "Instructions given to the fixer and reviewers"
 // How a plan's check did when it was tried before the plan was offered.
 export const BASELINE_TEXT = {
   passed: "passes on the unchanged code",
@@ -606,7 +609,10 @@ export function stateText(run) {
   if (run.recoverable) text = "An apply to your checkout did not finish cleanly. Recover it from the project folder on your computer:"
   else if (run.state === "awaiting_plan") text = "Read the plan (p), then approve it there. Agents have not started."
   else if (run.state === "ready" && !run.result) text = "The saved results are still loading."
-  else if (run.state === "ready") text = "Ready to review. Your checkout is unchanged until you apply."
+  else if (run.state === "ready") {
+    text = "Ready to review. Your checkout is unchanged until you apply."
+    if (!run.result.checks.length) text = `${NOT_TESTED_TEXT} ${text}` // at the top of the screen
+  }
   else if (run.state === "applying") text = "Applying to your checkout. Wait for the outcome."
   else if (run.state === "applied") text = "Applied to your checkout as uncommitted changes."
   else if (run.state === "discarded") text = "Discarded."
@@ -832,7 +838,7 @@ export function resultText(run) {
   }
   lines.push("", "Checks")
   if (result.details_lost) lines.push(`  ${DETAILS_LOST_TEXT}`)
-  if (!result.checks.length) lines.push("  Not tested: there are no checks.")
+  if (!result.checks.length) lines.push(`  ${NOT_TESTED_TEXT}`)
   for (const check of result.checks) {
     lines.push(`  ${name(check.name)}: ${name(check.state)}` +
       (check.baseline === "not-run" ? "" : ` · on the base commit: ${name(check.baseline)}`))
@@ -840,6 +846,7 @@ export function resultText(run) {
   }
   lines.push("", "Reviews")
   for (const review of result.reviews) lines.push(...reviewLines(review))
+  if (result.asked?.length) lines.push("", ASKED_TEXT, ...result.asked.map(quote))
   if (result.round_files?.length) {
     lines.push("", "Changed by the fix rounds' last result", ...result.round_files.map((path) => `  ${name(path)}`))
     if (result.round_files_total > result.round_files.length) {
@@ -927,6 +934,8 @@ export const retryAgent = (ask, run, agent, message, generation) => write(ask, "
   { run_id: run.id, agent_id: agent.id, attempt: agent.attempt + 1, message }, generation)
 export const offeredRound = (run, kind) => (run.offers ?? []).some((offer) => offer.action === kind)
 export const fixable = (run) => offeredRound(run, "fix")
+export const needsMessage = (run) =>
+  (run.offers ?? []).some((offer) => offer.action === "fix" && offer.needs_message === true)
 export const roundNumber = (run) => run.round?.number ?? 0
 export const fixRounds = (run) => run.round?.fixes ?? 0
 const roundRequest = (run) => ({ run_id: run.id, head: run.result.head, round: roundNumber(run) + 1 })

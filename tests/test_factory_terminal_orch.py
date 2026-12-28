@@ -103,6 +103,7 @@ class ConfirmationTests(unittest.TestCase):
 
         def ask(prompt, **options):
             if "APPLY " in prompt:
+                self.code_prompt = prompt
                 at_code()
                 return "APPLY " + prompt.split("APPLY ")[1][:6]
             return ""
@@ -151,6 +152,20 @@ class ConfirmationTests(unittest.TestCase):
             self.assertEqual(self.applied(fake)[0]["result_round"], 1)
             for text in (protocol.round_text("fix", 1, "adopted"), "On the first result:"):
                 self.assertIn(text, self.said())
+
+    def test_an_untested_result_and_what_was_asked_are_said_before_the_code(self):
+        with self.fake() as fake:
+            view = fake._runs[0].view
+            view["result"]["checks"] = []
+            fake._orch_fix(view["id"], view["result"]["head"], 1, "Greet by name.")
+            fake.end_round(view["id"])
+            prompts = []
+            self.assertIs(
+                self.confirm(fake, at_code=lambda: prompts.append(self.said())), True
+            )
+            for text in (protocol.NOT_TESTED_TEXT, protocol.ASKED_TEXT, "by name."):
+                self.assertIn(text, prompts[0])
+            self.assertIn(protocol.NOT_TESTED_TEXT, self.code_prompt)
 
     def test_the_code_applies_after_making_sure_the_coordinator_runs(self):
         with self.fake() as fake:

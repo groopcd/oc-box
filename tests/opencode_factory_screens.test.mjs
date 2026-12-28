@@ -12,7 +12,7 @@ import {
   approvable, ARM_MS, binding, builders, confirmationGone, refusedText,
   capable, checksWithOutput, clampTop, clearText, confirmOptions, cover, covered,
   counted, createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, DWELL_MS,
-  headerText, keepsWork, restored, offeredFor, retryAgent, stoppableAgents,
+  headerText, keepsWork, needsMessage, restored, offeredFor, retryAgent, stoppableAgents,
   ensureFactory, gate, HIDDEN_NOTICE, HIDDEN_PATTERNS_NOTICE, joinPages, modelList, normalize,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, removable, resultText, runLines,
   runRows, startRun, startText, stateText, stoppable, stopOptions, textProblem, track,
@@ -192,6 +192,8 @@ test("rule 3: a changed plan, result or request is told apart, and nothing may f
   }
   assert.ok(changed("notes", { run: { ...run, notes: [...run.notes, { seq: 4 }] } }))
   assert.ok(changed("result", { run: { ...run, round: { number: 1 } } })) // may add objections
+  const clean = { action: "fix", needs_message: true }
+  assert.ok(needsMessage({ offers: [clean] }) && !needsMessage({ offers: [{ action: "fix" }] }))
   const request = run.requests[0]
   assert.ok(changed("question", { run: { ...reply.run, requests: [] } }, "q1"))
   assert.ok(changed("question", { run: { ...reply.run, requests: [{ ...request, held: false }] } }, "q1"))

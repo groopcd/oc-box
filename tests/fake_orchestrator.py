@@ -523,6 +523,7 @@ class FakeOrchestrator:
             interrupted=False,  # an unfinished apply blocks this ready run
             aside=None,  # the result while a round runs
             fixes=0,
+            message="",  # of the running fix round
             moved=False,  # an apply was refused as HEAD has moved
         )
         self._runs.append(run)
@@ -588,8 +589,10 @@ class FakeOrchestrator:
             c["state"] in ("waiting", "running") for c in result["checks"]
         ) or any(r["decision"] in ("pending", "invalid") for r in result["reviews"])
         offers = []
-        if asked and run.fixes < protocol.ROUNDS:
-            offers.append({"action": "fix"})
+        if run.fixes < protocol.ROUNDS:
+            offers.append(
+                {"action": "fix"} if asked else {"action": "fix", "needs_message": True}
+            )
         if run.moved or protocol.keeps_work(view):
             offers.append({"action": "move"})
         if unverified:
@@ -621,6 +624,8 @@ class FakeOrchestrator:
                 earlier = [{"round": 0, "reviews": copy.deepcopy(objected)}]
                 result |= {"head": head, "earlier": earlier if objected else []}
                 result |= {"round_files": list(files), "round_files_total": len(files)}
+                if run.message:
+                    result["asked"] = [run.message]
             elif outcome == "adopted" and kind == "move":
                 result |= {"head": head, "moved_from": view["base"]}
                 view["base"], run.moved = "d" * 40, False
@@ -824,6 +829,7 @@ class FakeOrchestrator:
                 "round_files": [],
                 "round_files_total": 0,
                 "moved_from": None,
+                "asked": [],
             }
             for key, empty in added.items():
                 if rounds:
@@ -861,7 +867,13 @@ class FakeOrchestrator:
         return self._done(run)
 
     def _orch_fix(self, run_id, head, round, message):
-        return self._start_round("fix", run_id, head, round)
+        run = self._find(run_id)
+        offer = protocol.offered({"offers": self._round_offers(run)}, "fix")
+        if offer and offer.get("needs_message") and not message.strip():
+            raise FactoryError("message-required")
+        reply = self._start_round("fix", run_id, head, round)
+        run.message = message
+        return reply
 
     def _orch_move(self, run_id, head, round):
         return self._start_round("move", run_id, head, round)
@@ -873,7 +885,8 @@ class FakeOrchestrator:
         run = self._find(run_id)
         view = run.view
         started = (view.get("round") or {}).get("number", 0)
-        if {"action": kind} not in self._round_offers(run) or number != started + 1:
+        offers = {"offers": self._round_offers(run)}
+        if protocol.offered(offers, kind) is None or number != started + 1:
             raise FactoryError("not-offered")
         if head != view["result"]["head"]:
             raise FactoryError("head-mismatch")

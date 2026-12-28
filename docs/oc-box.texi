@@ -999,7 +999,7 @@ When the builders finish, their commits are merged in task order; work they left
 
 The resolver's copy holds the builders' work, so its OpenCode takes no configuration from it: no project @code{opencode.json}, plugins, skills or agents. It keeps your own setup without local MCP servers, formatters, language servers and relative skill folders, gets your committed @code{AGENTS.md}, and sees nested @code{AGENTS.md} files the builders changed as they were before the run. When a nested @code{AGENTS.md} collided, it settles it in @code{AGENTS.md.factory-collided} beside it, so that neither side's text instructs it, and the result goes back to @code{AGENTS.md}.
 
-The checks in the plan, at most four, run offline on a fresh copy: dependencies are installed at the base commit, then the combined changes are checked out. The results also say how each check did on the base commit, from the try before the plan. A plan without checks is reported as not tested. Checks run the combined code, including tests the agents changed, so a pass is only as good as those tests.
+The checks in the plan, at most four, run offline on a fresh copy: dependencies are installed at the base commit, then the combined changes are checked out. The results also say how each check did on the base commit, from the try before the plan. Checks run the combined code, including tests the agents changed, so a pass is only as good as those tests. A plan may have no check at all; the run list, the results and the apply confirmation then say @code{Not tested: no check ran on these changes.} and only the reviewers have read them.
 
 A failed check fails the run, which names it, and those changes can never be applied; a fix round can make new ones (see @code{factory — fix rounds}). The run keeps its work until you discard it: @code{diff} and @code{show} still give the diff, the changed and flagged files and the reviews, and @code{output RUN_ID CHECK} what the checks printed. As for changes waiting to be applied, review findings and check output last only while the coordinator runs. An earlier release shows such a run as waiting to be applied, with apply blocked by the failed check.
 
@@ -1034,14 +1034,15 @@ If an apply was interrupted, @code{show} offers @code{recover RUN_ID}. It puts y
 
 @section factory — fix rounds
 
-When a check failed or a reviewer asked for changes, you can have Factory try to fix the result: @code{f} in the dashboard and on the @code{/factory} screens, **Fix** in Studio, or:
+For any result not yet applied, you can have Factory try to fix it: @code{f} in the dashboard and on the @code{/factory} screens, **Fix** in Studio, or:
 
 @example
 oc-box factory fix RUN_ID            # says what a round does and costs
 oc-box factory fix RUN_ID --confirm
+printf '%s\n' 'Greet by name.' | oc-box factory fix RUN_ID -m --confirm
 @end example
 
-Add @code{-m} to also send the fixer a message read from stdin. A run can have two rounds, and each has an allowance of its own: 150 model requests and 4 million tokens. Only you start a round; nothing starts one by itself.
+@code{-m} sends a message read from stdin. It is optional when a check failed or a reviewer asked for changes. Otherwise it is required: reviewers can approve a result that is still wrong, and then only you can say what to change. The fixer gets your message, and so do the reviewers of this and later rounds, as your instruction, so that they do not object to what you asked for. Every result and apply screen lists those messages, since a program in the workspace can start rounds too. A run can have two fix rounds, and each has an allowance of its own: 150 model requests and 4 million tokens. Only you start a round; nothing starts one by itself.
 
 A fixer works on the combined changes in a fresh copy, given the failed checks with their output, the requested changes, the goal and the tasks. Like the resolver, its OpenCode takes no configuration from the copy. The checks, unchanged, and both reviewers then run again; the reviewers are told what the fix was meant to pass and to look for weakened tests. The new result replaces the previous one only if every check has a result, both reviews can be read and no check that passed before fails. Otherwise the previous result stays, @code{show} says why, and the fixer's transcript holds what the round's failed checks printed. A round counts even when it fails or you stop it, and stopping it keeps the previous result. What the fixer does outside its copy, such as posts through MCP tools or installed system packages, is not undone.
 

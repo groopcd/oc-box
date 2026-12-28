@@ -2973,9 +2973,11 @@ side's text instructs it, and the result goes back to ‘AGENTS.md’.
 The checks in the plan, at most four, run offline on a fresh copy:
 dependencies are installed at the base commit, then the combined changes
 are checked out.  The results also say how each check did on the base
-commit, from the try before the plan.  A plan without checks is reported
-as not tested.  Checks run the combined code, including tests the agents
-changed, so a pass is only as good as those tests.
+commit, from the try before the plan.  Checks run the combined code,
+including tests the agents changed, so a pass is only as good as those
+tests.  A plan may have no check at all; the run list, the results and
+the apply confirmation then say ‘Not tested: no check ran on these
+changes.’ and only the reviewers have read them.
 
 A failed check fails the run, which names it, and those changes can
 never be applied; a fix round can make new ones (see ‘factory — fix
@@ -3048,17 +3050,23 @@ apply and offers ‘recover’.
 4.25 factory — fix rounds
 =========================
 
-When a check failed or a reviewer asked for changes, you can have
-Factory try to fix the result: ‘f’ in the dashboard and on the
-‘/factory’ screens, **Fix** in Studio, or:
+For any result not yet applied, you can have Factory try to fix it: ‘f’
+in the dashboard and on the ‘/factory’ screens, **Fix** in Studio, or:
 
      oc-box factory fix RUN_ID            # says what a round does and costs
      oc-box factory fix RUN_ID --confirm
+     printf '%s\n' 'Greet by name.' | oc-box factory fix RUN_ID -m --confirm
 
-Add ‘-m’ to also send the fixer a message read from stdin.  A run can
-have two rounds, and each has an allowance of its own: 150 model
-requests and 4 million tokens.  Only you start a round; nothing starts
-one by itself.
+‘-m’ sends a message read from stdin.  It is optional when a check
+failed or a reviewer asked for changes.  Otherwise it is required:
+reviewers can approve a result that is still wrong, and then only you
+can say what to change.  The fixer gets your message, and so do the
+reviewers of this and later rounds, as your instruction, so that they do
+not object to what you asked for.  Every result and apply screen lists
+those messages, since a program in the workspace can start rounds too.
+A run can have two fix rounds, and each has an allowance of its own: 150
+model requests and 4 million tokens.  Only you start a round; nothing
+starts one by itself.
 
 A fixer works on the combined changes in a fresh copy, given the failed
 checks with their output, the requested changes, the goal and the tasks.
@@ -8452,20 +8460,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options276930
-Node: Lifecycle and persistence381236
-Node: Distribution images384675
-Node: Sessions and recovery390334
-Node: Devices and host permissions397422
-Node: Resource reports399779
-Node: Configuration and environment402141
-Node: Files423332
-Node: Exit status434330
-Node: Examples435738
-Node: Troubleshooting437906
-Node: Installation and manuals451408
-Node: Authors and license462199
-Node: See also462806
+Node: Options277543
+Node: Lifecycle and persistence381849
+Node: Distribution images385288
+Node: Sessions and recovery390947
+Node: Devices and host permissions398035
+Node: Resource reports400392
+Node: Configuration and environment402754
+Node: Files423945
+Node: Exit status434943
+Node: Examples436351
+Node: Troubleshooting438519
+Node: Installation and manuals452021
+Node: Authors and license462812
+Node: See also463419
 
 End Tag Table
 

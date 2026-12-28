@@ -11,7 +11,7 @@ except ImportError:
     from tests.tui_orch_support import AVAILABLE, WORKSPACE, OrchestratorViewCase, text
 
 if AVAILABLE:
-    from textual.widgets import Button, Checkbox, DataTable, Select, TextArea
+    from textual.widgets import Button, Checkbox, DataTable, Select, Static, TextArea
 
     from oc_box import tui_orch
 
@@ -261,6 +261,32 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             await self.click(app, pilot, "#orch-confirm")
             again = ("orch_verify", sent | {"head": "c" * 40, "round": 2})
             self.assertEqual(self.writes(fake)[1:], [again])
+
+    async def test_a_clean_result_needs_a_message_and_untested_is_said(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[0]
+            result = run.view["result"]
+            result["checks"] = []
+            result["reviews"] = [
+                {**review, "decision": "approve", "findings": []}
+                for review in result["reviews"]
+            ]
+            result["apply"]["needs"] = []
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertIn(protocol.NOT_TESTED_TEXT, text(app, "#orch-result"))
+            await self.press(app, pilot, "a")
+            warned = [str(s.content) for s in app.screen.query(Static)]
+            self.assertIn(protocol.NOT_TESTED_TEXT, warned)
+            await self.press(app, pilot, "escape")
+            await self.press(app, pilot, "f")
+            form = app.screen
+            self.assertIn("say what to change", text(app, ".orch-modal-body Static"))
+            self.assertTrue(form.query_one("#orch-send", Button).disabled)
+            form.query_one("#orch-text", TextArea).load_text("Greet by name.")
+            await pilot.pause()
+            await self.click(app, pilot, "#orch-send")
+            self.assertEqual(self.writes(fake)[-1][1]["message"], "Greet by name.")
 
     async def test_model_usage_is_shown_for_the_run_and_the_selected_agent(self):
         async with self.dashboard() as (app, pilot, fake, panel):

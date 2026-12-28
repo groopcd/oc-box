@@ -929,7 +929,7 @@ When the builders finish, their commits are merged in task order; work they left
 .PP
 The resolver's copy holds the builders' work, so its OpenCode takes no configuration from it: no project \fBopencode.json\fR, plugins, skills or agents. It keeps your own setup without local MCP servers, formatters, language servers and relative skill folders, gets your committed \fBAGENTS.md\fR, and sees nested \fBAGENTS.md\fR files the builders changed as they were before the run. When a nested \fBAGENTS.md\fR collided, it settles it in \fBAGENTS.md.factory\-collided\fR beside it, so that neither side's text instructs it, and the result goes back to \fBAGENTS.md\fR\&.
 .PP
-The checks in the plan, at most four, run offline on a fresh copy: dependencies are installed at the base commit, then the combined changes are checked out. The results also say how each check did on the base commit, from the try before the plan. A plan without checks is reported as not tested. Checks run the combined code, including tests the agents changed, so a pass is only as good as those tests.
+The checks in the plan, at most four, run offline on a fresh copy: dependencies are installed at the base commit, then the combined changes are checked out. The results also say how each check did on the base commit, from the try before the plan. Checks run the combined code, including tests the agents changed, so a pass is only as good as those tests. A plan may have no check at all; the run list, the results and the apply confirmation then say \fBNot tested: no check ran on these changes.\fR and only the reviewers have read them.
 .PP
 A failed check fails the run, which names it, and those changes can never be applied; a fix round can make new ones (see \fBfactory — fix rounds\fR). The run keeps its work until you discard it: \fBdiff\fR and \fBshow\fR still give the diff, the changed and flagged files and the reviews, and \fBoutput RUN_ID CHECK\fR what the checks printed. As for changes waiting to be applied, review findings and check output last only while the coordinator runs. An earlier release shows such a run as waiting to be applied, with apply blocked by the failed check.
 .PP
@@ -960,16 +960,17 @@ If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts y
 \fBv2.1.338.dev0\fR could discard such a run, which took away its \fBrecover\fR\&. Your original files are still in \fBoc\-box\-apply\fR inside the Git folder: take another run as far as \fBapply\fR, which then reports the unfinished apply and offers \fBrecover\fR\&.
 .SS factory — fix rounds
 .PP
-When a check failed or a reviewer asked for changes, you can have Factory try to fix the result: \fBf\fR in the dashboard and on the \fB/\:factory\fR screens, **Fix** in Studio, or:
+For any result not yet applied, you can have Factory try to fix it: \fBf\fR in the dashboard and on the \fB/\:factory\fR screens, **Fix** in Studio, or:
 .PP
 .nf
 .fam C
 oc\-box factory fix RUN_ID            # says what a round does and costs
 oc\-box factory fix RUN_ID \-\-confirm
+printf '%s\en' 'Greet by name.' | oc\-box factory fix RUN_ID \-m \-\-confirm
 .fam T
 .fi
 .PP
-Add \fB\-m\fR to also send the fixer a message read from stdin. A run can have two rounds, and each has an allowance of its own: 150 model requests and 4 million tokens. Only you start a round; nothing starts one by itself.
+\fB\-m\fR sends a message read from stdin. It is optional when a check failed or a reviewer asked for changes. Otherwise it is required: reviewers can approve a result that is still wrong, and then only you can say what to change. The fixer gets your message, and so do the reviewers of this and later rounds, as your instruction, so that they do not object to what you asked for. Every result and apply screen lists those messages, since a program in the workspace can start rounds too. A run can have two fix rounds, and each has an allowance of its own: 150 model requests and 4 million tokens. Only you start a round; nothing starts one by itself.
 .PP
 A fixer works on the combined changes in a fresh copy, given the failed checks with their output, the requested changes, the goal and the tasks. Like the resolver, its OpenCode takes no configuration from the copy. The checks, unchanged, and both reviewers then run again; the reviewers are told what the fix was meant to pass and to look for weakened tests. The new result replaces the previous one only if every check has a result, both reviews can be read and no check that passed before fails. Otherwise the previous result stays, \fBshow\fR says why, and the fixer's transcript holds what the round's failed checks printed. A round counts even when it fails or you stop it, and stopping it keeps the previous result. What the fixer does outside its copy, such as posts through MCP tools or installed system packages, is not undone.
 .PP

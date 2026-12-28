@@ -177,6 +177,8 @@ def state_text(run, recover):
         text = "The saved results are still loading."
     elif state == "ready":
         text = "Ready to review. Your checkout is unchanged until you apply."
+        if run["result"] and not run["result"]["checks"]:  # at the top of screens
+            text = f"{protocol.NOT_TESTED_TEXT} {text}"
     elif state == "applying":
         text = "Applying to your checkout. Wait for the outcome."
     elif state == "applied":
@@ -282,6 +284,9 @@ def earlier_lines(result):
 def round_lines(result):
     """What a result says about its rounds, besides what its reviews say."""
     lines = []
+    if asked := result.get("asked"):
+        lines.append(protocol.ASKED_TEXT)
+        lines.extend(_quote(message) for message in asked)
     if files := result.get("round_files"):
         lines.append("Changed by the fix rounds' last result")
         lines.extend(f"  {_one(path)}" for path in files)
@@ -329,7 +334,7 @@ def _result_text(run):
     if result["details_lost"]:
         lines.append(f"  {protocol.DETAILS_LOST_TEXT}")
     if not result["checks"]:
-        lines.append("  Not tested: there are no checks.")
+        lines.append(f"  {protocol.NOT_TESTED_TEXT}")
     for check in result["checks"]:
         line = f"  {_one(check['name'])}: {check['state']}"
         if check["baseline"] != "not-run":
@@ -610,9 +615,10 @@ class _Confirm:
                     return False
                 acknowledged[need] = True
         challenge = "APPLY " + secrets.token_hex(3)
+        untested = "" if result["checks"] else f"{protocol.NOT_TESTED_TEXT}\n"
         if (
             self.ask(
-                "\nThis changes your working tree; nothing is committed.\n"
+                f"\n{untested}This changes your working tree; nothing is committed.\n"
                 f"Type {challenge} to apply: "
             )
             != challenge

@@ -85,6 +85,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "conflicts-box", "conflicts-title", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
     "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files", "moved",
+    "asked-box", "asked-title", "asked", "untested",
     "earlier-box", "earlier",
   ].map(name => [name, find(name)]));
   const ROUNDS = ["fix", "move", "verify"];
@@ -669,6 +670,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         if (!event.isTrusted) return;
         if (!message) return void act(item.action, item.payload, item.done);
         const text = tidy(message.value);
+        if (item.required && !text.trim()) return say("Say what to change first.");
         if (bytes(text) > MESSAGE_BYTES) return say("Shorten the message to 2,000 bytes or less.");
         void act(item.action, { ...item.payload, message: text }, item.done);
       }, listenerOptions);
@@ -1101,7 +1103,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
     setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
-    for (const name of ["moved", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
+    for (const name of ["moved", "asked-box", "untested", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
       "reviews-box", "details-lost"]) {
       ui[name].hidden = true;
     }
@@ -1115,6 +1117,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const more = result.files_total - result.files.length;
     list(ui.files, [...result.files, ...(more > 0 ? [{ more }] : [])], fileItem);
     const changed = result.round_files ?? [];
+    const asked = result.asked ?? [];
+    ui["asked-box"].hidden = !asked.length;
+    setText(ui["asked-title"], view.words.asked);
+    list(ui.asked, asked, message => element("li", message));
+    ui.untested.hidden = result.checks.length > 0;
+    setText(ui.untested, view.words.not_tested);
     ui.moved.hidden = !result.moved_from;
     setText(ui.moved, result.moved_from ?
       `Moved from commit ${result.moved_from.slice(0, 12)} to ${current.base.slice(0, 12)}.` : "");
@@ -1146,7 +1154,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     reconcile(ui.checks, result.checks.length ? result.checks : [null], check => check ? check.name : "none", check => {
       const item = element("li");
       if (!check) {
-        item.textContent = "Not tested: the plan had no checks.";
+        item.textContent = view.words.not_tested;
         return item;
       }
       const output = button("Show output");
@@ -1448,9 +1456,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const current = run();
     if (!current?.result) return;
     const round = (current.round?.number ?? 0) + 1;
+    const needed = (current.offers ?? []).some(offer => offer.action === "fix" && offer.needs_message === true);
     askConfirm({
       box: "run", action: "orch_fix", payload: { run_id: selectedRun, head: current.result.head, round },
-      opener: actions.fix, text: view.words.fix, message: "A message for the fixer (optional)",
+      opener: actions.fix, text: view.words.fix, required: needed,
+      message: needed ? "What should the fixer change? (required)" : "A message for the fixer (optional)",
       yes: "Start fix round", no: "Not now", done: "Fix round requested.",
     });
   });

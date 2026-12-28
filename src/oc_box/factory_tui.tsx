@@ -10,7 +10,7 @@ import {
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
   errorText, failureText, gate, GOAL_BYTES, headerText, keepsWork, MESSAGE_BYTES, modelList, normalize, notesText,
   offeredFor, outputPages, RETRY_SHORT, retryAgent, stoppableAgents, fixable, fixRun, FIX_SHORT, roundNumber, ROUNDS,
-  fixRounds, offeredRound, running, startRound, VERIFY_SHORT,
+  fixRounds, needsMessage, offeredRound, running, startRound, VERIFY_SHORT,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
   unavailableText, variantsOf, visible, wrapRows, write,
@@ -578,9 +578,12 @@ async function fix(app, { run, generation }) {
   const sure = await choose(app, `Start fix round ${fixRounds(run) + 1} of ${ROUNDS}?`,
     confirmOptions("Not now", "Start round", FIX_SHORT))
   if (sure !== "act") return
-  const typed = await prompt(app, "A message for the fixer", "Optional · enter starts the round · esc cancels")
+  const needed = needsMessage(run)
+  const typed = await prompt(app, needed ? "What should the fixer change?" : "A message for the fixer",
+    `${needed ? "Required" : "Optional"} · enter starts the round · esc cancels`)
   if (typeof typed !== "string") return
   const text = normalize(typed).trim()
+  if (needed && !text) return app.say("Say what to change. Nothing was sent.", "warn")
   if (text && textProblem(text, MESSAGE_BYTES)) return app.say("The message is too long. Nothing was sent.", "warn")
   await change(app, run.id, (latest) => sameRound(latest, "fix", run),
     () => fixRun(app.ask, run, text, generation),

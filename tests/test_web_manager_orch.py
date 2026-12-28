@@ -384,6 +384,7 @@ class StudioOrchestratorTests(unittest.TestCase):
             (words["fix"], words["move"], words["verify"]),
             (protocol.FIX_TEXT, protocol.MOVE_TEXT, protocol.VERIFY_TEXT),
         )
+        self.assertEqual(words["not_tested"], protocol.NOT_TESTED_TEXT)
         sent = {"run_id": row["id"], "head": view["run"]["result"]["head"]}
         sent |= {"round": 1, "message": "Keep it small."}
         with patch.object(factory_orch_daemon, "ensure", Mock()):

@@ -159,7 +159,7 @@ class ScreenRuleTests(unittest.TestCase):
             "SERVERS_TITLE SERVERS_WARNING "
             "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE PROJECT_REMOTE_TEXT "
             "PROJECT_LOCAL_TEXT ATTEMPTS RETRY_WARNING DROPPED_TEXT ROUNDS FIX_SHORT "
-            "UNVERIFIED_TEXT VERIFY_SHORT"
+            "UNVERIFIED_TEXT VERIFY_SHORT NOT_TESTED_TEXT ASKED_TEXT"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("
@@ -210,13 +210,15 @@ class ScreenRuleTests(unittest.TestCase):
         objection |= {"findings": [finding], "notes": "Add one."}
         rounds = {"earlier": [{"round": 0, "reviews": [objection]}]}
         rounds |= {"round_files": ["a.py"], "round_files_total": 3}
-        rounds |= {"moved_from": "e" * 40}
+        rounds |= {"moved_from": "e" * 40, "asked": ["Greet by name."]}
+        rounds |= {"checks": []}
         latest = {"number": 1, "fixes": 1, "kind": "fix", "outcome": "adopted"}
         latest["text"] = protocol.round_text("fix", 1, "adopted")
         views.append({**done, "round": latest, "result": {**done["result"], **rounds}})
         fixed = factory_terminal_orch._result_text(views[-1])
         moved = protocol.moved_text("e" * 40, done["base"])
-        for text in (latest["text"], "On the first result:", "No test.", "2 more", moved):
+        said = (protocol.NOT_TESTED_TEXT, protocol.ASKED_TEXT, "Greet by name.")
+        for text in (latest["text"], "On the first result:", "No test.", "2 more", moved, *said):
             self.assertIn(text, fixed)
         screens = node(
             "console.log(JSON.stringify(input.map((run) => "

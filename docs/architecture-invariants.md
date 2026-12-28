@@ -803,10 +803,17 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     Round agents have folders of their own (`-r<n>`), since earlier folders can
     hold results, and share the round's allowance, not the run's budget.
   - A fix round is started only by the user (`orch_fix`, which names the result's
-    `head` and the round, so a repeated request starts no other), for a result
-    still in memory with a failed check or requested changes, `ROUNDS` times.
-    The fixer's result must descend from the previous head; only its tree is
-    committed on the base (`stage-fixed`). Checks and both reviewers run again.
+    `head` and the round, so a repeated request starts no other), for any result
+    still in memory and not applied, `ROUNDS` times. Without a failed check or
+    requested changes it needs a message (`needs_message`). The fixer's result
+    must descend from the previous head; only its tree is committed on the base
+    (`stage-fixed`). Checks and both reviewers run again.
+  - Reviewers of a fix round, and of every later round, are given the messages of
+    the adopted fix rounds as the user's instruction. Since any program in the
+    workspace can send one, every result and apply screen lists them
+    (`result.asked`).
+  - A result without a single check says so (`NOT_TESTED_TEXT`) in its summary,
+    its results and every apply confirmation.
   - An objection is never taken back: while any result of the run had one, the
     saved verdicts keep it and apply needs `ack_findings` (`_object`), whatever
     later reviewers say. `orch_apply` must name the rounds that were read

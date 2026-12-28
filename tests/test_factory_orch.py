@@ -45,7 +45,7 @@ def plan(tasks=2, checks=1):
     }
 
 
-def result(*, flags=(), findings=False, check="passed", replaced=False):
+def result(*, flags=(), findings=False, check="passed", replaced=False, checks=True):
     old = {"replaced": ["make", "test"]} if replaced else {}
     return {
         "head": HEAD,
@@ -63,7 +63,7 @@ def result(*, flags=(), findings=False, check="passed", replaced=False):
                 "exit": 0 if check == "passed" else 1,
                 **old,
             }
-        ],
+        ][: int(checks)],
         "reviews": [
             {"agent_id": "r1", "decision": "approve", "findings": [], "notes": ""},
             {
@@ -3760,13 +3760,40 @@ class FixRoundTests(RoundCase):
         self.in_state(run_id, "applied")
         self.assertEqual(self.applied, [(BASE, HEAD)])
 
-    def test_only_a_result_that_asks_for_it_can_be_fixed_and_once_per_request(self):
+    def test_a_message_can_fix_a_result_nothing_was_found_in(self):
         run_id = self.done()  # passed and approved
-        self.assertFalse(self.offered(run_id))
+        offer = protocol.offered(self.viewed(run_id), "fix")
+        self.assertEqual(offer, {"action": "fix", "needs_message": True})
+        request = {"run_id": run_id, "head": HEAD, "round": 1}
+        for message in ("", " \n "):
+            self.refused("message-required", "orch_fix", **request, message=message)
+        self.assertEqual(self.orchestrator.runs[run_id].rounds, 0)
+        run = self.fixed_run(run_id, message="Greet by name.")
+        self.assertEqual((run["state"], run["round"]["outcome"]), ("ready", "adopted"))
+        self.assertEqual(run["result"]["asked"], ["Greet by name."])
+        prompts = self.engines.prompts
+        fixer = prompts[run_id, "resolver"][-1]
+        self.assertIn("Do what the user's message asks", fixer)
+        told = 'The user instructed the agents as follows: ["Greet by name."]'
+        for reviewer in ("r1", "r2"):
+            self.assertIn(told, prompts[run_id, reviewer][-1])
+            self.assertNotIn("earlier_findings", prompts[run_id, reviewer][-1])
+        # Within the same limit; the earlier message still counts for both.
+        self.fixed_run(run_id, 2, message="Be brief.", head=HEAD2)
+        fixer = prompts[run_id, "resolver"][-1]
+        self.assertIn("The user asked before:\nGreet by name.\n", fixer)
+        told = '["Greet by name.", "Be brief."]'
+        self.assertIn(told, prompts[run_id, "r2"][-1])
         self.refused(
-            "not-offered", "orch_fix", run_id=run_id, head=HEAD, round=1, message=""
+            "rounds-used",
+            "orch_fix",
+            run_id=run_id,
+            head=HEAD2,
+            round=3,
+            message="More.",
         )
-        self.call("orch_discard", run_id=run_id)
+
+    def test_a_fix_is_started_once_per_request_by_the_owner(self):
         run_id = self.done(findings=True)
         self.refused(
             "head-mismatch",
@@ -3828,6 +3855,25 @@ class FixRoundTests(RoundCase):
         self.assertIn("The round used up its tokens.", view["round"]["text"])
         self.assertEqual(view["offers"], [{"action": "fix"}])
         self.assertFalse(run.spent)
+
+    def test_the_command_line_asks_for_a_message_and_says_what_was_not_tested(self):
+        run_id = self.done(checks=False)
+        self.assertEqual(
+            self.view(run_id)["summary"], "Changes ready to review; not tested"
+        )
+        cli = self.command_line(run_id)
+        shown = cli("show", json=False)
+        self.assertIn(protocol.NOT_TESTED_TEXT, shown)
+        self.assertIn(f"oc-box factory fix {run_id} -m", shown)
+        with self.assertRaisesRegex(RuntimeError, "say what to change"):
+            cli("fix", message=False, confirm=True)
+        typed = io.TextIOWrapper(io.BytesIO(b"Greet by name."), encoding="utf-8")
+        with patch.object(sys, "stdin", typed):
+            self.assertIn("started", cli("fix", message=True, confirm=True))
+        self.ran(run_id)
+        shown = cli("show", json=False)
+        self.assertIn(protocol.ASKED_TEXT, shown)
+        self.assertIn("| Greet by name.", shown)
 
     def test_the_command_line_confirms_a_fix_and_names_its_round_when_applying(self):
         run_id = self.done(findings=True)
@@ -3929,7 +3975,7 @@ class VerifyRoundTests(RoundCase):
         self.assertEqual({c["state"] for c in run["result"]["checks"]}, {"waiting"})
         self.assertEqual(self.decisions(run), ["pending", "pending"])
         self.assertEqual(run["result"]["apply"]["blockers"], ["review"])
-        self.assertEqual(self.offered(run_id), ["move", "verify"])
+        self.assertEqual(self.offered(run_id), ["fix", "move", "verify"])
         self.assertIn(("end", {"keep": True}), self.engines.ops)
         # Saved as an earlier release also refuses to apply it.
         saved = self.saved(run_id)
@@ -3944,7 +3990,7 @@ class VerifyRoundTests(RoundCase):
         self.assertEqual(
             run["round"]["text"], protocol.round_text("verify", 0, "adopted")
         )
-        self.assertEqual(run["offers"], [])
+        self.assertEqual(run["offers"], [{"action": "fix", "needs_message": True}])
         self.call(
             "orch_apply",
             run_id=run_id,
@@ -3982,7 +4028,7 @@ class VerifyRoundTests(RoundCase):
         self.engines.replies["r2"] = "I cannot decide."
         run_id = self.start()
         self.in_state(run_id, "ready")
-        self.assertEqual(self.offered(run_id), ["verify"])
+        self.assertEqual(self.offered(run_id), ["fix", "verify"])
         self.shut_down()
         self.start_coordinator()
         self.until(lambda: self.view(run_id)["result"] is not None)
@@ -4048,12 +4094,15 @@ class MoveRoundTests(RoundCase):
         run_id = self.done()
         self.assertNotIn("move", self.offered(run_id))
         self.refused_as_moved(run_id)
-        self.assertEqual(self.offered(run_id), ["move"])
+        self.assertEqual(self.offered(run_id), ["fix", "move"])
+        self.orchestrator.runs[run_id].fix_messages = ["Greet by name."]
         self.refused("not-offered", "orch_move", run_id=run_id, head=HEAD, round=2)
         run = self.move(run_id)
         self.assertEqual((run["state"], run["base"]), ("ready", NEW_BASE))
         self.assertEqual(run["result"]["head"], HEAD2)
         self.assertEqual(run["result"]["moved_from"], BASE)
+        judged = self.engines.prompts[run_id, "r1"][-1]
+        self.assertIn('as follows: ["Greet by name."]', judged)
         self.assertEqual(run["round"]["text"], "The move updated the result.")
         self.assertEqual(run["usage"]["max_requests"], 450)
         prepare = factory_orch.prepare_commands(["requirements.txt"])

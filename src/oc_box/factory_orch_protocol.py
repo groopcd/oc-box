@@ -314,6 +314,10 @@ SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages."
 KEPT_SUFFIX = "; changes kept"  # ends the summary of a run keeping failed work
 KEPT_TEXT = "They cannot be applied. Discard them when you are done."
 UNVERIFIED_TEXT = "They cannot be applied until they are verified."
+# Said wherever a result without a single check is shown or applied.
+NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
+# Over the messages of fix rounds, which the reviewers were given too.
+ASKED_TEXT = "Instructions given to the fixer and reviewers"
 # How a plan's check did when it was tried before the plan was offered.
 BASELINE_TEXT = {
     "passed": "passes on the unchanged code",
@@ -586,6 +590,11 @@ def round_text(kind, fixes, outcome, why=""):
         text = "did not finish, so the previous result is kept"
     text = f"{named} {text}."
     return f"{text} {why}" if why else text
+
+
+def offered(run, kind):
+    """The offer of a round of ``kind`` in a run view, or None."""
+    return next((o for o in run.get("offers", ()) if o["action"] == kind), None)
 
 
 def moved_text(old, new):
@@ -1033,11 +1042,14 @@ _RESULT = _object(_RESULT_FIELDS)
 
 
 def _offer(value):
-    # A round is of the whole result; the others are of one agent.
-    fields = {"action": _choice(ROUND_KINDS)}
-    if type(value) is dict and value.get("action") not in ROUND_KINDS:
+    # A round is of the whole result; the others are of one agent. A fix round of
+    # a result nothing was found in needs to be told what to change.
+    fields, optional = {"action": _choice(ROUND_KINDS)}, {}
+    if type(value) is dict and value.get("action") == "fix":
+        optional = {"needs_message": _yes}
+    elif type(value) is dict and value.get("action") not in ROUND_KINDS:
         fields = {"action": _choice(OFFERS), "agent_id": _choice(AGENT_IDS)}
-    return _object(fields)(value)
+    return _object(fields, optional=optional)(value)
 _VIEWED_RESULT = _object(
     _RESULT_FIELDS,
     optional={
@@ -1050,6 +1062,8 @@ _VIEWED_RESULT = _object(
         ),
         # The commit the agents started from, once the result was moved.
         "moved_from": _null_or(_match(OBJECT_ID)),
+        # What the fix rounds behind this result were asked, in order.
+        "asked": _list(_text(MESSAGE_BYTES, lines=True), ROUNDS),
         # What the last adopted fix round changed.
         "round_files": _list(_PATH, FILES),
         "round_files_total": _int(),

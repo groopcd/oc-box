@@ -239,6 +239,10 @@ _FACTORY = b"""\
         <ul class="studio-orch-rows" data-orch-results-rows></ul>
         <p class="studio-orch-muted" data-orch-apply-detail role="status"></p>
         <p class="studio-orch-muted" data-orch-moved hidden></p>
+        <div data-orch-asked-box hidden>
+          <h4 data-orch-asked-title></h4>
+          <ul class="studio-orch-tasks" data-orch-asked></ul>
+        </div>
         <div data-orch-files-box hidden>
           <div class="studio-orch-head"><h4>Changed files</h4><span class="studio-orch-pill" data-orch-files-count></span></div>
           <ul class="studio-orch-files" data-orch-files></ul>
@@ -279,6 +283,7 @@ _FACTORY = b"""\
           <label data-orch-ack-replaced><input type="checkbox" name="ack_replaced" data-orch-guard aria-disabled="true"> I compared the replaced checks</label>
           <label data-orch-ack-findings><input type="checkbox" name="ack_findings" data-orch-guard aria-disabled="true"> Apply despite the reviewers' objections</label>
           <ul class="studio-orch-warnings" data-orch-blockers></ul>
+          <p class="studio-orch-warning" data-orch-untested hidden></p>
           <div class="studio-orch-buttons">
             <button type="button" data-orch-diff>Review diff</button>
             <button type="submit" class="studio-orch-primary" data-orch-apply-button data-orch-guard aria-disabled="true">Apply to my checkout</button>

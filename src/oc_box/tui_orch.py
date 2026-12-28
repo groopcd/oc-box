@@ -197,7 +197,7 @@ def _round_offered(run, kind, head, number):
     """Whether round ``number`` of ``kind`` can still start on ``head``."""
     return (
         run is not None
-        and {"action": kind} in run.get("offers", ())
+        and protocol.offered(run, kind) is not None
         and run["result"] is not None
         and run["result"]["head"] == head
         and _round_number(run) + 1 == number
@@ -416,7 +416,7 @@ def result_content(run):
     if result["details_lost"]:
         parts.append((f"  {protocol.DETAILS_LOST_TEXT}\n", "$warning"))
     if not result["checks"]:
-        parts.append(("  Not tested: there are no checks.\n", "$warning"))
+        parts.append((f"  {protocol.NOT_TESTED_TEXT}\n", "$warning"))
     for check in result["checks"]:
         state = check["state"]
         colour = {"passed": "$success", "failed": "$error", "timeout": "$error"}
@@ -448,6 +448,10 @@ def result_content(run):
     head("Reviews")
     for review in result["reviews"]:
         reviewed(review)
+    if asked := result.get("asked"):
+        head(protocol.ASKED_TEXT)
+        for message in asked:
+            parts.append((_block(message, "  ") + "\n", "$text-muted"))
     if files := result.get("round_files"):
         head("Changed by the fix rounds' last result")
         for path in files:
@@ -945,6 +949,8 @@ class _ApplyReview(_OrchModal):
                 yield Static(result_content(self.run), markup=False)
                 if self.run["result"]["details_lost"]:  # next to what is confirmed
                     yield Static(Content.styled(protocol.DETAILS_LOST_TEXT, "$warning"))
+                if not self.run["result"]["checks"]:
+                    yield Static(Content.styled(protocol.NOT_TESTED_TEXT, "$warning"))
                 if "flags" in self.needs:
                     yield Checkbox("I checked the flagged files", id="orch-ack-flags")
                 if "replaced" in self.needs:
@@ -2495,7 +2501,7 @@ class OrchPanel(Vertical, can_focus=True):
             return agent is not None
         if action in ("fix", "move_onto", "verify"):
             kind = "move" if action == "move_onto" else action
-            return writer and {"action": kind} in run.get("offers", ())
+            return writer and protocol.offered(run, kind) is not None
         if action == "plan":
             return run["plan"] is not None
         if action == "diff":
@@ -2904,19 +2910,23 @@ class OrchPanel(Vertical, can_focus=True):
         def still(run):
             return _round_offered(run, "fix", head, number)
 
+        needed = protocol.offered(self._run, "fix").get("needs_message", False)
+        asked = "A message for the fixer is optional."
+        if needed:
+            asked = "Nothing was found to fix, so say what to change."
         self._push(
             _TextInput(
                 self._scope,
                 self.snapshot["generation"],
                 run_id,
                 title=f"Start fix round {fixes} of {protocol.ROUNDS}?",
-                context=f"{protocol.FIX_TEXT}\nA message for the fixer is optional.",
+                context=f"{protocol.FIX_TEXT}\n{asked}",
                 label="Start fix round",
                 limit=protocol.MESSAGE_BYTES,
                 build=build,
                 check=still,
                 gone=error_text("not-offered"),
-                optional=True,
+                optional=not needed,
             )
         )
 

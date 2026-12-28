@@ -752,6 +752,7 @@ class Run:
         self.moved = False  # an apply was refused as HEAD has moved
         self.moved_from = None  # the base before the result was moved
         self.objectors = set()  # reviewers who ever asked for changes
+        self.fix_messages = []  # of the adopted fix rounds, for later reviewers
         self.stash = None  # the previous result while a round runs (``_STASHED``)
         self.driving = False  # a round's thread has not ended yet
         self.outcome, self.why = None, ""  # of the last round
@@ -1816,6 +1817,7 @@ class Orchestrator:
             )
             run.result_round, run.outcome = run.rounds, "adopted"
             if run.kind == "fix":
+                run.fix_messages = ctx.fix_messages
                 run.round_files = ctx.changed
                 run.round_files_total = ctx.changed_total
             elif run.kind == "move":
@@ -2945,6 +2947,16 @@ class Orchestrator:
             if view["result"] is not None:
                 view["result"] |= {
                     "moved_from": run.moved_from,
+                    "asked": [
+                        protocol.clip(
+                            text,
+                            protocol.MESSAGE_BYTES,
+                            lines=True,
+                            prose=True,
+                            shown=True,
+                        )
+                        for text in run.fix_messages
+                    ],
                     "earlier": [
                         {**entry, "reviews": _shown_reviews(entry["reviews"])}
                         for entry in run.earlier
@@ -3333,14 +3345,20 @@ class Orchestrator:
 
     def _orch_fix(self, run_id, head, round, message):
         def prepare(run):
+            if not message.strip() and not _asks_for_fix(run.result):
+                raise FactoryError("message-required")
             previous = _fix_material(run, message)
             earlier = {
                 "failed_checks": [c["name"] for c in previous["failed_checks"]],
                 "requested_changes": previous["requested_changes"],
             }
+            told = list(run.fix_messages)
+            told += [message] if message.strip() else []
 
             def body(ctx):
-                ctx.earlier = earlier  # what its reviewers are told
+                # What its reviewers are told.
+                ctx.earlier = earlier if any(earlier.values()) else None
+                ctx.fix_messages = told
                 return factory_orch_stages.run_fix(ctx, previous)
 
             return body
@@ -3929,7 +3947,7 @@ class _Stages:
         self.round, self.allowance = run.rounds, None
         if run.stash is not None:
             self.allowance = protocol.ROUND_REQUESTS, protocol.ROUND_TOKENS
-        self.earlier = None
+        self.earlier, self.fix_messages = None, list(run.fix_messages)
         self.changed, self.changed_total = [], 0
 
     @property
@@ -4312,6 +4330,8 @@ def _summary(run, unloaded):
         return "Installing dependencies" if prepare else "Preparing"
     if _unloaded(run):
         return unloaded
+    if state == "ready" and run.checks_passed is None:
+        return "Changes ready to review; not tested"
     return {
         "planning": "Planning",
         "awaiting_plan": "Waiting for your approval",
@@ -4388,12 +4408,15 @@ def _round_refusal(run, kind):
         return "" if run.moved or run.keeps_work else "not-offered"
     if kind == "verify":
         return "" if factory_orch_stages.unverified(result) else "not-offered"
-    if not (
-        any(c["state"] in ("failed", "timeout") for c in result["checks"])
-        or any(r["decision"] == "changes-requested" for r in result["reviews"])
-    ):
-        return "not-offered"
     return "rounds-used" if run.fixes >= protocol.ROUNDS else ""
+
+
+def _asks_for_fix(result):
+    """Whether a check failed or a reviewer requested changes; otherwise only
+    the user can say what a fix round is for."""
+    return any(c["state"] in ("failed", "timeout") for c in result["checks"]) or any(
+        r["decision"] == "changes-requested" for r in result["reviews"]
+    )
 
 
 def _fix_material(run, message):
@@ -4428,6 +4451,7 @@ def _fix_material(run, message):
         ],
         "conflicts": list(result["conflicts"]),
         "message": message,
+        "asked": list(run.fix_messages),
     }
 
 
@@ -4450,6 +4474,9 @@ def _offers(run, rounds=False):
         for kind in protocol.ROUND_KINDS
         if rounds and not _round_refusal(run, kind)
     ]
+    for offer in offers:
+        if offer["action"] == "fix" and not _asks_for_fix(run.result):
+            offer["needs_message"] = True
     for agent in _held(run):
         if not _no_retry(run, agent):
             offers.append({"action": "retry", "agent_id": agent.id})

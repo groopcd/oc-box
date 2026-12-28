@@ -50,6 +50,8 @@ ERRORS = {
     "agent-finished": "That agent has already finished.",
     "not-retryable": "That task cannot be retried now. Read the run again.",
     "not-offered": "That is not offered for this run now. Read the run again.",
+    "message-required": "No check failed and no reviewer asked for changes, so say "
+    "what to change.",
     "rounds-used": "This run has had both of its fix rounds.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
     "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",

@@ -359,14 +359,17 @@ def _fix_prompt(ctx, previous):
     merged = {agent for agent, _ in ctx.results}
     if dropped := [task["id"] for task in ctx.tasks if task["id"] not in merged]:
         material["dropped_tasks"] = dropped
-    message = ""
+    message, task = "", "Make the failed checks pass"
+    if previous["asked"]:
+        message = "The user asked before:\n" + "\n".join(previous["asked"]) + "\n"
     if previous.get("message"):
-        message = f"Message from the user:\n{previous['message']}\n"
+        message += f"Message from the user:\n{previous['message']}\n"
+        task = "Do what the user's message asks, make any failed checks pass"
     return (
         "You are the fixer of a Factory run. Several agents' work was combined, "
-        "then checked and reviewed; this copy holds that work, committed. Make "
-        "the failed checks pass and settle the reviewers' requested changes with "
-        "the smallest change that does. Do not weaken, skip or delete tests or "
+        f"then checked and reviewed; this copy holds that work, committed. {task} "
+        "and settle the reviewers' requested changes with the smallest change that "
+        "does. Do not weaken, skip or delete tests or "
         "check configuration to get a pass: the check commands cannot be changed, "
         "and reviewers will look for it. Where a check or a finding is wrong, "
         "leave it and say so in your final answer. Commit your work with git "
@@ -642,6 +645,14 @@ def _review_prompt(ctx, result, diff):
             " These changes include a fix made to pass earlier_findings. Check "
             "that it did: look for weakened, skipped or removed tests and check "
             "configuration, and for checks passed by special cases."
+        )
+    if asked := getattr(ctx, "fix_messages", None):
+        added += (
+            " The user instructed the agents as follows: "
+            f"{json.dumps(asked, ensure_ascii=False)} That is part of the task, like "
+            "the goal: a change is no fault for doing what it asks. Check that the "
+            "changes do it, and look as strictly as ever for everything else, "
+            "weakened or removed tests included."
         )
     if any("replaced" in check for check in result["checks"]):
         added += (

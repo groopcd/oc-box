@@ -415,13 +415,16 @@ def _print_run(protocol, run):
         )
     if result := run["result"]:
         _print_result(protocol, run, result)
-    for offered, words in (
+    for kind, words in (
         ("fix", "Start a fix round"),
         ("move", "Move it onto your newer commit"),
         ("verify", "Verify it again"),
     ):
-        if {"action": offered} in run.get("offers", ()):
-            print(f"{words}: oc-box factory {offered} {run['id']}")
+        if offer := protocol.offered(run, kind):
+            said = ""
+            if offer.get("needs_message"):
+                words, said = "Ask for a change (read from stdin)", " -m"
+            print(f"{words}: oc-box factory {kind} {run['id']}{said}")
     if run["state"] == "awaiting_plan":
         print(f"Start the agents: oc-box factory approve-plan {run['id']}")
     if protocol.keeps_work(run):
@@ -492,7 +495,7 @@ def _print_result(protocol, run, result):
         for line in replaced_lines(check):
             print(line)
     if not result["checks"]:
-        print("  Checks: not tested")
+        print(f"  {protocol.NOT_TESTED_TEXT}")
     if result["details_lost"]:
         print("  " + protocol.DETAILS_LOST_TEXT)
     for review in result["reviews"]:
@@ -516,6 +519,8 @@ def _print_result(protocol, run, result):
             print("  " + protocol.NEEDS_TEXT[need])
         if latest := run.get("round"):
             flags = f" --round {latest['number']}{flags}"
+        if not result["checks"]:  # next to the command that confirms it
+            print(f"  {protocol.NOT_TESTED_TEXT}")
         print(
             f"  Apply: oc-box factory apply {run['id']} --head {result['head']}{flags}"
         )
@@ -741,7 +746,7 @@ def _orchestrate(box, client, path, data, args):
     elif action in ("fix", "move", "verify"):
         shown = ask("orch_run", {**run, "extras": True, "rounds": True})["run"]
         latest = shown.get("round") or {"number": 0, "fixes": 0}
-        if {"action": action} not in shown.get("offers", ()):
+        if not (offer := protocol.offered(shown, action)):
             used = action == "fix" and latest["fixes"] >= protocol.ROUNDS
             code = "rounds-used" if used else "not-offered"
             raise box.BoxError(client.ERRORS[code])
@@ -752,6 +757,10 @@ def _orchestrate(box, client, path, data, args):
                 "verify": protocol.VERIFY_TEXT,
             }[action]
             raise box.BoxError(f"{words} Add --confirm to start it.")
+        if offer.get("needs_message") and not (text or "").strip():
+            raise box.BoxError(
+                client.ERRORS["message-required"] + " Pass -m and type it on stdin."
+            )
         payload = {
             **run,
             "head": shown["result"]["head"],
