@@ -34,6 +34,7 @@ READ_ACTIONS = (
     "orch_diff",
     "orch_output",
     "orch_transcript",
+    "orch_alerts",
 )
 WRITE_ACTIONS = (
     "orch_start",
@@ -56,6 +57,7 @@ WRITE_ACTIONS = (
     "orch_shutdown",
 )
 ACTIONS = READ_ACTIONS + WRITE_ACTIONS
+ALERT_KINDS = ("waiting", "ready", "failed", "uncertain")  # see ``factory_alerts``
 LARGE_ACTIONS = ("orch_run", "orch_diff", "orch_output", "orch_transcript")
 
 # ---- counts -------------------------------------------------------------------
@@ -707,6 +709,7 @@ _AGENT_REQUEST = {**_RUN_REQUEST, "agent_id": _choice(AGENT_IDS)}
 _OFFSET = {"offset": _int()}
 _REQUESTS = {
     "orch_snapshot": {},
+    "orch_alerts": {},
     "orch_run": _RUN_REQUEST,
     "orch_models": {},
     "orch_diff": {**_RUN_REQUEST, **_OFFSET},
@@ -1204,6 +1207,14 @@ _REPLIES = {
         ),
     ),
     "orch_start": _object({"run_id": _match(RUN_ID)}),
+    # Counts of this coordinator, or null while alerts are off.
+    "orch_alerts": _object(
+        {
+            "counts": _null_or(
+                _object({kind: _int() for kind in ALERT_KINDS})
+            )
+        }
+    ),
     "orch_clear": _object(
         {"ok": lambda value: value is True, "removed": _int(0, KEPT_RUNS)}
     ),

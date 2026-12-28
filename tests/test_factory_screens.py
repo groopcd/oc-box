@@ -13,7 +13,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from oc_box import factory_cli, factory_client, factory_orch, factory_sandbox
+from oc_box import factory_alerts, factory_cli, factory_client, factory_orch
+from oc_box import factory_sandbox
 from oc_box import factory_terminal_orch, web_manager_orch
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_text, factory_ui_gateway, factory_ui_relay, installation
@@ -159,7 +160,8 @@ class ScreenRuleTests(unittest.TestCase):
             "SERVERS_TITLE SERVERS_WARNING "
             "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE PROJECT_REMOTE_TEXT "
             "PROJECT_LOCAL_TEXT ATTEMPTS RETRY_WARNING DROPPED_TEXT ROUNDS FIX_SHORT "
-            "UNVERIFIED_TEXT VERIFY_SHORT NOT_TESTED_TEXT ASKED_TEXT UNUSED_TEXT"
+            "UNVERIFIED_TEXT VERIFY_SHORT NOT_TESTED_TEXT ASKED_TEXT UNUSED_TEXT "
+            "ALERTS ALERT_TITLE"
         ).split()
         got = node(
             "console.log(JSON.stringify(Object.fromEntries("
@@ -179,6 +181,8 @@ class ScreenRuleTests(unittest.TestCase):
             GROUPS=GROUPS,
             DIRECTORY=factory_ui_relay.DIRECTORY,
             ACTIVE_STATES=factory_orch._ACTIVE,
+            ALERTS=factory_alerts.TEXT,
+            ALERT_TITLE=factory_alerts.TITLE,
         )
         self.assertEqual(set(expected), set(names))
         self.assertEqual(got, json.loads(json.dumps(expected)))

@@ -97,6 +97,70 @@ export const ERROR_TEXT = {
 
 export const errorText = (code) => ERROR_TEXT[code] ?? "Factory could not answer."
 
+// ---- alerts ---------------------------------------------------------------------
+
+export const ALERT_MS = 5000
+export const ALERT_TITLE = "oc-box Factory"
+export const ALERTS = { // as factory_alerts.py
+  waiting: "A run is waiting for you.",
+  ready: "A run is ready to apply.",
+  failed: "A run failed.",
+  uncertain: "An apply did not finish.",
+}
+
+// The sentences one reply of `orch_alerts` adds to what was `seen`, and what to
+// compare the next one with. The first answer is only the baseline, and a
+// coordinator started later counts from nothing.
+export function newAlerts(seen, reply) {
+  if (!reply.ok) {
+    // No coordinator yet: whatever one counts later is new.
+    return { seen: seen ?? (reply.error === "unavailable" ? { counts: {} } : undefined), texts: [] }
+  }
+  const { generation, counts } = reply.data ?? {}
+  if (!counts) return { seen: undefined, texts: [] } // alerts are off
+  const before = !seen ? counts : seen.generation === generation ? seen.counts : {}
+  const texts = Object.keys(ALERTS).filter((kind) => counts[kind] > (before[kind] ?? 0)).map((kind) => ALERTS[kind])
+  return { seen: { generation, counts }, texts }
+}
+
+// Poll for alerts while this window lives. `covering` says that a toast would
+// cover text that is being read; the terminal's own notification covers none.
+export function watchAlerts(context, ask, { covering = () => false, busy = () => false, every = ALERT_MS } = {}) {
+  let seen
+  let polling = false
+  const tick = async () => {
+    // While the host asks about an apply, the channel answers nothing else.
+    if (polling || busy()) return
+    polling = true
+    try {
+      const next = newAlerts(seen, await ask("orch_alerts"))
+      seen = next.seen
+      for (const message of next.texts) raise(context, message, covering())
+    } finally {
+      polling = false
+    }
+  }
+  void tick()
+  const timer = setInterval(() => void tick(), every)
+  timer.unref?.()
+  return { tick, stop: () => clearInterval(timer) }
+}
+
+function raise(context, message, covering) {
+  try {
+    if (!covering) context.ui.toast?.show({ title: ALERT_TITLE, message, variant: "info" })
+  } catch {
+    // Without toasts there is nowhere to say it.
+  }
+  try {
+    // OpenCode decides by the user's own settings, which have it off by default.
+    void context.attention?.notify({ title: ALERT_TITLE, message, notification: { when: "blurred" } })
+      ?.catch?.(() => {})
+  } catch {
+    // An older or different client has no attention API.
+  }
+}
+
 // ---- changes --------------------------------------------------------------------
 
 export const UNCONFIRMED_TEXT = "Not confirmed: check the run before trying again. Nothing was retried."

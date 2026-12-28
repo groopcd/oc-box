@@ -13,10 +13,10 @@ import {
   capable, checksWithOutput, clampTop, clearText, confirmOptions, cover, covered,
   counted, createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, DWELL_MS,
   headerText, keepsWork, needsMessage, restored, offeredFor, retryAgent, stoppableAgents,
-  ensureFactory, gate, HIDDEN_NOTICE, HIDDEN_PATTERNS_NOTICE, joinPages, modelList, normalize,
+  ALERTS, ensureFactory, gate, HIDDEN_NOTICE, HIDDEN_PATTERNS_NOTICE, joinPages, modelList, newAlerts, normalize,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, removable, resultText, runLines,
   runRows, startRun, startText, stateText, stoppable, stopOptions, textProblem, track,
-  UNCONFIRMED_TEXT, visible, wrapRows, write,
+  UNCONFIRMED_TEXT, visible, watchAlerts, wrapRows, write,
 } from "../src/oc_box/factory_tui_rules.mjs"
 
 const HIDDEN = "evil\u202egpj.sh\x1b[2J"
@@ -747,3 +747,91 @@ test("an OpenCode that cannot take the command says so once", { skip: !hooked },
   }
 })
 
+
+// ---- alerts ----------------------------------------------------------------------
+
+const counts = (generation, changes = {}) =>
+  ({ ok: true, data: { generation, counts: { waiting: 0, ready: 0, failed: 0, uncertain: 0, ...changes } } })
+const gone = { ok: false, error: "unavailable" }
+
+test("alerts: the first answer is the baseline, then one sentence per increase", () => {
+  let next = newAlerts(undefined, counts("g1", { ready: 3 }))
+  assert.deepEqual(next.texts, [])
+  next = newAlerts(next.seen, counts("g1", { ready: 3 }))
+  assert.deepEqual(next.texts, [])
+  next = newAlerts(next.seen, counts("g1", { ready: 5, waiting: 1 }))
+  assert.deepEqual(next.texts, [ALERTS.waiting, ALERTS.ready])
+  // A refusal, an older coordinator or a broken channel changes nothing.
+  for (const error of ["rate-limited", "invalid", "channel", "unavailable"]) {
+    const same = newAlerts(next.seen, { ok: false, error })
+    assert.deepEqual([same.seen, same.texts], [next.seen, []])
+  }
+  // A later coordinator counts from nothing.
+  assert.deepEqual(newAlerts(next.seen, counts("g2", { failed: 1 })).texts, [ALERTS.failed])
+})
+
+test("alerts: a coordinator started after the window counts from nothing", () => {
+  const none = newAlerts(undefined, gone)
+  assert.deepEqual(newAlerts(none.seen, counts("g1", { waiting: 1 })).texts, [ALERTS.waiting])
+  assert.deepEqual(newAlerts(newAlerts(undefined, { ok: false, error: "channel" }).seen,
+    counts("g1", { waiting: 1 })).texts, [])
+})
+
+test("alerts: off drops the baseline, so turning it on repeats nothing", () => {
+  let next = newAlerts(undefined, counts("g1"))
+  next = newAlerts(next.seen, { ok: true, data: { generation: "g1", counts: null } })
+  assert.deepEqual([next.seen, next.texts], [undefined, []])
+  assert.deepEqual(newAlerts(next.seen, counts("g1", { ready: 4 })).texts, [])
+})
+
+async function watching(replies, options = {}, attention = true) {
+  const toasts = []
+  const notices = []
+  const context = {
+    ui: { toast: { show: (toast) => toasts.push(toast) } },
+    ...(attention ? { attention: { notify: async (notice) => notices.push(notice) } } : {}),
+  }
+  const asked = []
+  const ask = async (action) => { asked.push(action); return replies.shift() ?? gone }
+  const watch = watchAlerts(context, ask, { ...options, every: 3600000 })
+  await new Promise((resolve) => setImmediate(resolve))
+  while (replies.length) await watch.tick()
+  watch.stop()
+  return { toasts, notices, asked }
+}
+
+test("alerts: a toast and the terminal's own notification, with fixed words", async () => {
+  const { toasts, notices, asked } = await watching([counts("g1"), counts("g1", { uncertain: 1 })])
+  assert.deepEqual(toasts, [{ title: "oc-box Factory", message: ALERTS.uncertain, variant: "info" }])
+  assert.deepEqual(notices,
+    [{ title: "oc-box Factory", message: ALERTS.uncertain, notification: { when: "blurred" } }])
+  assert.deepEqual(asked, ["orch_alerts", "orch_alerts"])
+})
+
+test("alerts: no toast over the Factory screens, and none needed without attention", async () => {
+  const covered = await watching([counts("g1"), counts("g1", { ready: 1 })], { covering: () => true })
+  assert.deepEqual([covered.toasts, covered.notices.length], [[], 1])
+  const bare = await watching([counts("g1"), counts("g1", { ready: 1 })], {}, false)
+  assert.deepEqual(bare.toasts.map((toast) => toast.message), [ALERTS.ready])
+})
+
+test("alerts: nothing is asked while the host's apply screen holds the channel", async () => {
+  const asked = []
+  const watch = watchAlerts({ ui: {} }, async (action) => asked.push(action), { busy: () => true, every: 3600000 })
+  await watch.tick()
+  watch.stop()
+  assert.deepEqual(asked, [])
+})
+
+test("alerts: a client that fails on either surface is left alone", async () => {
+  const context = {
+    ui: { toast: { show: () => { throw new Error("no toasts") } } },
+    attention: { notify: async () => { throw new Error("no terminal") } },
+  }
+  const replies = [counts("g1"), counts("g1", { failed: 1 })]
+  const watch = watchAlerts(context, async () => replies.shift() ?? gone, { every: 3600000 })
+  await new Promise((resolve) => setImmediate(resolve))
+  await watch.tick()
+  watch.stop()
+  assert.equal(replies.length, 0)
+})

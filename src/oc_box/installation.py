@@ -52,6 +52,7 @@ CORE_RUNTIME_FILES = (
     "factory_orch.py",
     "factory_orch_daemon.py",
     "factory_orch_host.py",
+    "factory_alerts.py",
     "factory_engine.py",
     "factory_needs.py",
     "factory_note.py",

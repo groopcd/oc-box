@@ -320,6 +320,9 @@ class OrchestratorCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.start_coordinator()
 
+    def alerts(self):
+        return None  # nothing here may reach a real desktop
+
     def combine(self, ctx):
         self.combined.append([agent for agent, _ in ctx.results])
         ctx.progress("combine", "Merging")
@@ -340,7 +343,12 @@ class OrchestratorCase(unittest.TestCase):
         context = factory_service._state_directory(self.registration, WORKSPACE)
         directory = context.__enter__()
         self.orchestrator = factory_orch.Orchestrator(
-            self.host, directory, WORKSPACE, uuid.uuid4().hex, interval=0.05
+            self.host,
+            directory,
+            WORKSPACE,
+            uuid.uuid4().hex,
+            interval=0.05,
+            alerts=self.alerts(),
         )
         endpoint = factory_client.address(
             WORKSPACE, state_root=self.root / "state", create=True

@@ -25,12 +25,14 @@ import typing
 import uuid
 
 if __package__:
-    from . import activity_log, factory_needs, factory_orch_host, factory_orch_stages
+    from . import activity_log, factory_alerts, factory_needs, factory_orch_host
+    from . import factory_orch_stages
     from . import factory_relay, factory_sandbox
     from . import factory_orch_protocol as protocol
     from .factory_client import FactoryError
 else:
     import activity_log
+    import factory_alerts
     import factory_needs
     import factory_orch_host
     import factory_orch_protocol as protocol
@@ -753,6 +755,7 @@ class Run:
         self.linked = ()  # see ``linked_configuration``
         self.details = {}
         self.revision = 0
+        self.alerted = ("planning", frozenset())  # see ``_alert_key``
         self.cancelled = self.approved = self.link_lost = False
         self.failure = self.failed_stage = None
         self.limit = ""  # whose budget ran out; names a task, so never saved
@@ -797,8 +800,11 @@ class Orchestrator:
     # asks the user before each new one and gives the planner no network.
     ask_websites = False
 
-    def __init__(self, host, directory, workspace_id, generation, *, interval=1.0):
+    def __init__(
+        self, host, directory, workspace_id, generation, *, interval=1.0, alerts=None
+    ):
         self._host, self._directory = host, directory
+        self._alerts = alerts  # a ``factory_alerts.Alerts``
         self.workspace_id, self.generation = workspace_id, generation
         self._interval = interval
         self.lock = threading.RLock()
@@ -893,6 +899,8 @@ class Orchestrator:
             link.close(wait=10)
         with self.lock:
             self._save()
+        if self._alerts is not None:
+            self._alerts.close()
 
     # ---- persistence ------------------------------------------------------------
     def _facts(self):
@@ -979,6 +987,23 @@ class Orchestrator:
         self.revision += 1
         self._save()
         self.changed.notify_all()
+        if run is not None:
+            self._alert(run)
+
+    def _alert(self, run):
+        before, run.alerted = run.alerted, _alert_key(run)
+        # A coordinator that is closing ends its runs itself.
+        if self._alerts is None or self.closing:
+            return
+        kinds = factory_alerts.events(before, run.alerted)
+        if (
+            kinds
+            and run.stop_baseline is not None
+            and not self._host.stop_unchanged(run.stop_baseline)
+        ):
+            # ``oc-box stop`` is the user's own act; an unfinished apply is not.
+            kinds = [kind for kind in kinds if kind == factory_alerts.UNCERTAIN]
+        self._alerts.note(kinds)
 
     def _find(self, run_id):
         run = self.runs.get(run_id)
@@ -1910,6 +1935,8 @@ class Orchestrator:
         run.why = protocol.clip(why, protocol.FAILURE_BYTES, prose=True, shown=True)
         if run.kind == "fix" and run.round_message:
             run.unused_message = run.round_message
+        if outcome == "stopped":  # the user's own act: nothing to alert
+            run.alerted = _alert_key(run)
         if outcome == "unmoved":  # the checkout fits again
             run.moved = run.checkout_blocked = False
             run.details.pop("apply", None)
@@ -3033,7 +3060,9 @@ class Orchestrator:
         if not protocol.valid_request(action, payload):
             raise FactoryError("invalid")
         with self.lock:
-            self._touched = time.monotonic()
+            # A window polls for alerts by itself, which must not keep this running.
+            if action != "orch_alerts":
+                self._touched = time.monotonic()
             if self.broken and action in protocol.WRITE_ACTIONS:
                 raise FactoryError("storage")
             if self.closing:
@@ -3058,6 +3087,9 @@ class Orchestrator:
                 "attention": sum(row["group"] == "needs_you" for row in rows),
                 "runs": rows,
             }
+
+    def _orch_alerts(self):
+        return {"counts": None if self._alerts is None else self._alerts.counts()}
 
     def _want(self, run):
         """Read this run's saved results next."""
@@ -4291,6 +4323,7 @@ def _restored(saved, order, replaced):
         run.failed_stage = _STAGE_OF_REASON.get(run.reason, 1)
     run.verify = _holds_results(run)
     run.restored = True
+    run.alerted = _alert_key(run)  # what was saved alerted before, if at all
     run.removed = saved.get("removed", False)
     run.leftover = run.state in _DISCARDABLE and not (run.removed or run.keeps_work)
     run.revision = 1
@@ -4454,6 +4487,13 @@ def _usage(used, max_requests=None, max_tokens=None):
         view |= {"max_requests": max_requests, "max_tokens": max_tokens}
     view["text"] = protocol.usage_text(*used, max_requests, max_tokens)
     return view
+
+
+def _alert_key(run):
+    """A change of this raises an alert: the state, and what waits for the user."""
+    waiting = {request.id for request in run.requests}
+    waiting.update((agent.id, agent.attempt) for agent in _held(run))
+    return run.state, frozenset(waiting)
 
 
 def _held(run):

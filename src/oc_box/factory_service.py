@@ -221,8 +221,9 @@ def serve(box, path, data, *, detached=False):
     starts: its orchestrator runs go on after the owner's window closes.
     """
     if __package__:
-        from . import factory_orch, factory_orch_host, native_preflight
+        from . import factory_alerts, factory_orch, factory_orch_host, native_preflight
     else:
+        import factory_alerts
         import factory_orch
         import factory_orch_host
         import native_preflight
@@ -245,11 +246,13 @@ def serve(box, path, data, *, detached=False):
         address = factory_client.address(
             workspace_id, state_root=box.state_root(), create=True
         )
+        host = factory_orch_host.WorkspaceHost(box, path, data)
         orchestrator = factory_orch.Orchestrator(
-            factory_orch_host.WorkspaceHost(box, path, data),
+            host,
             directory,
             workspace_id,
             uuid.uuid4().hex,
+            alerts=factory_alerts.Alerts(host.alerts_enabled),
         )
         with native_preflight._termination():
             _listen(address, orchestrator, owner_is_current, detached=detached)

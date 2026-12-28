@@ -33,6 +33,7 @@ READS = (
     "orch_diff",
     "orch_output",
     "orch_transcript",
+    "orch_alerts",  # four counts, which never keep or start a coordinator
 )
 # A list of its own, so that a new coordinator action is not offered by itself.
 # Left out: orch_apply (the host screen's), orch_recover (rewrites the checkout)

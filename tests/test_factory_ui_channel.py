@@ -53,6 +53,7 @@ PAYLOADS = {
     "orch_diff": {"run_id": RUN, "offset": 0},
     "orch_output": {"run_id": RUN, "check": "unit", "offset": 0},
     "orch_transcript": {"run_id": RUN, "agent_id": "planner", "offset": 0},
+    "orch_alerts": {},
     "orch_start": START,
     "orch_approve": {"run_id": RUN, "plan_revision": 1},
     "orch_answer": {
@@ -386,6 +387,16 @@ class LimitTests(_GatewayCase):
         self.refused(
             line("apply", {"run_id": RUN, "head": HEAD}, GENERATION), "unavailable"
         )
+        self.start.assert_not_called()
+
+    def test_polling_for_alerts_takes_nothing_and_starts_no_coordinator(self):
+        self.refused(line("orch_alerts", {"run_id": RUN}))
+
+        def gone(action):
+            raise factory_client.FactoryError("unavailable")
+
+        self.outcome = gone
+        self.assertEqual(self.ask(line("orch_alerts", {}))["error"], "unavailable")
         self.start.assert_not_called()
 
     def test_start_takes_nothing_and_starts_only_the_coordinator(self):

@@ -13,7 +13,7 @@ import {
   fixRounds, needsMessage, offeredRound, running, startRound, VERIFY_SHORT,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
-  unavailableText, variantsOf, visible, wrapRows, write,
+  unavailableText, variantsOf, visible, watchAlerts, wrapRows, write,
 } from "./factory_tui_rules.mjs"
 
 const ROUTE = "oc-box.factory"
@@ -48,6 +48,10 @@ export function install(context, { name }) {
     name: ROUTE,
     render: () => <Screens app={app} />,
   })
+  const alerts = watchAlerts(context, ask, {
+    covering: () => context.ui.router.current()?.name === ROUTE,
+    busy,
+  })
   return {
     // "" where the screens took the request, else why they cannot open.
     async open(sessionID) {
@@ -62,7 +66,7 @@ export function install(context, { name }) {
       context.ui.router.navigate({ type: "plugin", name: ROUTE })
       return ""
     },
-    close: unregister,
+    close: () => { alerts.stop(); unregister() },
   }
 }
 

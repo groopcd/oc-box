@@ -301,6 +301,18 @@ class WorkspaceHost:
     def project(self):
         return self.box.container_project(self.data)
 
+    def alerts_enabled(self):
+        """The workspace's saved choice, read for each alert."""
+        if __package__:
+            from . import workspace_preferences
+        else:
+            import workspace_preferences
+        try:
+            saved = workspace_preferences.read(self.path, self.data["id"])
+        except workspace_preferences.PreferenceError:
+            return False
+        return saved.get("factory_alerts", workspace_preferences.DEFAULT_FACTORY_ALERTS)
+
     def owner_ready(self):
         """Whether an owner answers on its private control socket."""
         try:

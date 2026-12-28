@@ -37,6 +37,7 @@ DEFAULT_LIVE_HISTORY_SYNC = True
 DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR = True
 DEFAULT_FEATURES_SIDEBAR = True
 DEFAULT_FACTORY = True
+DEFAULT_FACTORY_ALERTS = True
 DEFAULT_HOST_FILE_OPEN_PODMAN_ARGS = True
 DEFAULT_HOST_FILE_OPEN_STRICT = False
 DEFAULT_STARTUP_LOGO = "graphics"
@@ -74,6 +75,7 @@ INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
 )
 INVALID_FEATURES_SIDEBAR = "Features sidebar preference must be a boolean."
 INVALID_FACTORY = "Factory preference must be a boolean."
+INVALID_FACTORY_ALERTS = "Factory alerts preference must be a boolean."
 PODMAN_ARGS_OPEN_WARNING = (
     "Affects only workspaces created with --podman-arg. oc-box checks container "
     "mounts, but a deliberately hostile container can hide one unless the strict "
@@ -253,6 +255,14 @@ PREFERENCES = (
         invalid=INVALID_FACTORY,
         control_label="Factory (/factory in the terminal)",
         saved_label="/factory command",
+    ),
+    Preference(
+        "factory_alerts",
+        "Factory alerts",
+        DEFAULT_FACTORY_ALERTS,
+        help="save whether a Factory run that needs you raises a desktop and terminal alert (default: on)",
+        note="Factory alerts apply at once.",
+        invalid=INVALID_FACTORY_ALERTS,
     ),
     Preference(
         "startup_logo",
