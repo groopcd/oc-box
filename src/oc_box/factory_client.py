@@ -256,9 +256,13 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
         # An older coordinator calls every action it does not know invalid.
         if error.code == "invalid" and _lacks_orchestrator(workspace_id, state_root):
             raise FactoryError("orch-unsupported") from None
-        if error.code == "invalid" and (
-            action in NEWER_ACTIONS
-            or any(key in payload for key in NEWER_OPTIONS.get(action, ()))
+        if (
+            error.code == "invalid"
+            and _sent(payload)  # not one too large to send at all
+            and (
+                action in NEWER_ACTIONS
+                or any(key in payload for key in NEWER_OPTIONS.get(action, ()))
+            )
         ):
             raise FactoryError("orch-outdated") from None
         # It takes a newer action for a legacy one, refused without its window.
@@ -277,6 +281,12 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
     ):
         raise FactoryError("unverified")
     return data
+
+
+def _sent(payload):
+    """Whether a request with ``payload`` fits what is sent, its envelope included."""
+    size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+    return size < factory_orch_protocol.REQUEST_LIMIT - 512
 
 
 def _lacks_orchestrator(workspace_id, state_root):

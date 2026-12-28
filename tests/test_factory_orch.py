@@ -2567,6 +2567,18 @@ class SecondReviewerTests(ReviewedCase):
             run = self.in_state(run_id, "ready")
             self.assertEqual(run["models"].get("reviewer2"), sent)
 
+    def test_a_request_too_large_to_send_does_not_blame_the_release(self):
+        comment = {"path": "a", "side": "new", "line": 1, "text": '"' * 500}
+        self.refused(
+            "invalid",
+            "orch_fix",
+            run_id="F-" + "0" * 16,
+            head=HEAD,
+            round=1,
+            message='"' * 2000,
+            comments=[comment] * 12,
+        )
+
     def test_an_older_coordinator_is_named_as_such(self):
         real = factory_client._exchange
 
