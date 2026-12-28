@@ -822,9 +822,9 @@ the section lists the saved runs by ID. Press `g` to start it and open them, or
 | `n` | New goal |
 | `g` | Start a stopped Factory to open its saved runs |
 | `P` | Switch the permissions of new goals between `ask` and `auto` |
-| `p` | Read the plan, and approve it |
+| `p` | Read the plan, then approve it or ask for changes |
 | `y`, `Y`, `d` | Answer a question: once, for this run, or deny |
-| `r` | Deny with a reply to the agent |
+| `r` | Answer the planner's question, or deny with a reply to the agent |
 | `]` | Next question |
 | `m`, `x` | Message or stop the selected builder; `x` drops a failed one's task |
 | `e` | Retry the selected failed builder or resolver |
@@ -832,12 +832,18 @@ the section lists the saved runs by ID. Press `g` to start it and open them, or
 | `v`, `o` | Read the diff or a check's output |
 | `Space`, `X` | Pause or resume, or stop the run or a running round |
 | `a` | Review the results and apply them |
-| `f` | Start a fix round |
+| `f` | Start a fix round, with comments on the diff or picked findings |
 | `M` | Move the result onto your newer commit |
 | `V` | Verify again |
 | `R` | Recover an unfinished apply |
 | `D` | Discard the results |
 | `Escape` | Back to the run list on a narrow terminal |
+
+A new goal can give the second reviewer its own model and web access, and let
+the planner ask you questions before its plan. Checks you require of every run
+and saved run reports are set on the host; see
+[required checks](cli.md#factory--required-checks) and
+[saved run reports](cli.md#factory--saved-run-reports).
 
 These keys act inside the Factory section, and only those that fit the selected
 run are offered. A question that is not fully on screen opens in its own window.
@@ -853,8 +859,8 @@ offered where the run can take them; see
 
 A run whose checks failed cannot be applied but keeps its results until you
 discard it (`D`). A finished result keeps its findings and check output only
-while the coordinator runs, which a normal quit of the workspace ends. Read them
-before you quit; see
+while the coordinator runs, which a normal quit of the workspace ends, unless
+saved run reports are on. Without them, read those before you quit; see
 [closing, quitting and stopping](cli.md#factory--closing-quitting-and-stopping).
 
 ### Paths and passwords

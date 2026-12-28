@@ -3185,8 +3185,9 @@ rounds’).  The run keeps its work until you discard it: ‘diff’ and
 ‘show’ still give the diff, the changed and flagged files and the
 reviews, and ‘output RUN_ID CHECK’ what the checks printed.  As for
 changes waiting to be applied, review findings and check output last
-only while the coordinator runs.  An earlier release shows such a run as
-waiting to be applied, with apply blocked by the failed check.
+only while the coordinator runs, unless saved run reports are on.  An
+earlier release shows such a run as waiting to be applied, with apply
+blocked by the failed check.
 
 Two reviewer agents then read the project as it was before the changes,
 together with the diff.  They get no notes and do not load the project's
@@ -8837,20 +8838,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options297897
-Node: Lifecycle and persistence402994
-Node: Distribution images406433
-Node: Sessions and recovery412092
-Node: Devices and host permissions419180
-Node: Resource reports421537
-Node: Configuration and environment423899
-Node: Files445090
-Node: Exit status456088
-Node: Examples457496
-Node: Troubleshooting459664
-Node: Installation and manuals473166
-Node: Authors and license483957
-Node: See also484564
+Node: Options297930
+Node: Lifecycle and persistence403027
+Node: Distribution images406466
+Node: Sessions and recovery412125
+Node: Devices and host permissions419213
+Node: Resource reports421570
+Node: Configuration and environment423932
+Node: Files445123
+Node: Exit status456121
+Node: Examples457529
+Node: Troubleshooting459697
+Node: Installation and manuals473199
+Node: Authors and license483990
+Node: See also484597
 
 End Tag Table
 

@@ -185,6 +185,16 @@ CMD [ARG]...`, on the host: without a reported pass nothing is applied. Say that
 the workspace container reports the verdicts, so a hostile workspace could report
 a pass: references/commands/factory-required-checks.md.
 
+**Review or steer a Factory run differently.** `factory goal` takes `--reviewer2
+MODEL` (that provider receives the code too), `--reviewer-web` (that reviewer
+alone may fetch pages, and can send out what it reads) and `--ask-first`
+(questions before the plan, answered with `factory answer`). `revise-plan
+RUN_ID` changes a waiting plan; `fix` takes `--comments --head` for lines of the
+diff or `--finding` for single objections. The screens offer the same:
+references/commands/factory-starting-a-run.md,
+references/commands/factory-plan-approval-and-permissions.md and
+references/commands/factory-fix-rounds.md.
+
 **Keep Factory review notes and check output across a restart.** They end with
 the coordinator, which a stop or quit ends, unless `oc-box factory reports --on`
 was run on the host before the result became ready. Reports are saved

@@ -2873,7 +2873,8 @@ applied; a fix round can make new ones (see `factory — fix rounds`). The run
 keeps its work until you discard it: `diff` and `show` still
 give the diff, the changed and flagged files and the reviews, and
 `output RUN_ID CHECK` what the checks printed. As for changes waiting to be
-applied, review findings and check output last only while the coordinator runs.
+applied, review findings and check output last only while the coordinator runs,
+unless saved run reports are on.
 An earlier release shows such a run as waiting to be applied, with apply blocked
 by the failed check.
 

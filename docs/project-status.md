@@ -57,7 +57,8 @@ checked on which source.
 
 Known limits: providers and endpoint or key overrides that only a project's
 OpenCode configuration defines do not work in Factory, and a normal exit of the
-workspace ends the coordinator, with the plans, findings and check output it held.
+workspace ends the coordinator, with the plans, findings and check output it
+held; only saved run reports, where on, show findings and check output again.
 Fix rounds, moves and verifications of a result are offered only while the
 coordinator that holds it runs.
 

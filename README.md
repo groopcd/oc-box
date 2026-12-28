@@ -305,12 +305,13 @@ in stable `2.0`):** state a goal, and a planner and several sandboxed agents
 build it in private copies of your committed files. Nothing touches your project
 until you apply the combined changes. If a check fails or a reviewer objects,
 you can start up to two fix rounds, and a result can be moved onto a newer
-commit or verified again, six such rounds per run at most. It needs a Git
-repository and Linux 6.12 or later on x86_64 or arm64 (before 7.1, agents and
-checks cannot listen or connect on Unix sockets), and it spends model usage on
-every agent and every round or retry you start. Its commands are under
-`oc-box factory`; [read the requirements and limits](docs/cli.md#factory) before
-the first run.
+commit or verified again, six such rounds per run at most. You can require your
+own checks of every run, answer the planner's questions and comment on its plan
+and diff. It needs a Git repository and Linux 6.12 or later on x86_64 or arm64
+(before 7.1, agents and checks cannot listen or connect on Unix sockets), and it
+spends model usage on every agent and every round or retry you start. Its
+commands are under `oc-box factory`;
+[read the requirements and limits](docs/cli.md#factory) before the first run.
 A run that needs you raises a [desktop and terminal alert](docs/cli.md#factory--alerts),
 and Studio over SSH, also from a phone, can
 [follow and steer runs](docs/cli.md#factory--over-ssh-and-from-a-phone) while
