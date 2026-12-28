@@ -674,33 +674,132 @@ class SystemCallFilterTests(unittest.TestCase):
                     )
 
 
-# What the sandbox does first. A host rule, such as Ubuntu's AppArmor one, may
-# let the namespaces be made and then refuse their use.
+# What the sandbox does first, ending with 77 where the system refuses it. A host
+# rule, such as Ubuntu's AppArmor one, may let the namespaces be made and then
+# refuse their use.
 NAMESPACE_PROBE = r"""
-import ctypes, os, sys
+import ctypes, errno, os, sys
 
-libc, uid, gid = ctypes.CDLL(None), os.getuid(), os.getgid()
+libc = ctypes.CDLL(None, use_errno=True)
+uid, gid = os.getuid(), os.getgid()
+
+
+def failed(number, *also):
+    if number in (errno.EPERM, errno.EACCES, *also):
+        sys.exit(77)
+    raise OSError(number, os.strerror(number))
+
+
 if libc.unshare(0x10000000 | 0x40000000 | 0x20000):
-    sys.exit(1)
+    failed(ctypes.get_errno(), errno.ENOSPC, errno.EUSERS)  # none are allowed
 for name, text in (
     ("setgroups", "deny"),
     ("uid_map", f"0 {uid} 1"),
     ("gid_map", f"0 {gid} 1"),
 ):
-    with open("/proc/self/" + name, "w") as handle:
-        handle.write(text)
-sys.exit(libc.mount(None, b"/", None, 16384 | 1 << 18, None) != 0)  # private mounts
+    try:
+        with open("/proc/self/" + name, "w") as handle:
+            handle.write(text)
+    except OSError as error:
+        failed(error.errno)
+if libc.mount(None, b"/", None, 16384 | 1 << 18, None):  # private mounts
+    failed(ctypes.get_errno())
 """
 
 
-def namespaces_available():
-    """Independent of the code under test, so a broken launcher cannot skip."""
+def namespaces_available(probe=NAMESPACE_PROBE):
+    """Independent of the code under test, so a broken launcher cannot skip.
+
+    Only refused namespaces skip: a probe that fails in any other way fails the
+    tests, or it would quietly take their coverage with it.
+    """
     try:
         sandbox.check_host()
     except sandbox.Refused:
         return False
-    probe = [sys.executable, "-c", NAMESPACE_PROBE]
-    return subprocess.run(probe, capture_output=True).returncode == 0
+    command = [sys.executable, "-c", probe]
+    done = subprocess.run(command, capture_output=True, text=True)
+    if done.returncode not in (0, 77):
+        why = done.stderr[-2000:]
+        raise RuntimeError(f"namespace probe ended with {done.returncode}: {why}")
+    return done.returncode == 0
+
+
+# Stands in for the calls of the probe; STEP fails with NUMBER.
+FAKE_SYSTEM = r"""
+import builtins, ctypes, io
+
+
+def fail(step):
+    if step != STEP:
+        return 0
+    ctypes.set_errno(NUMBER)
+    return -1
+
+
+class Libc:
+    def __init__(self, *args, **options):
+        pass
+
+    def unshare(self, flags):
+        return fail("unshare")
+
+    def mount(self, *args):
+        return fail("mount")
+
+
+def opened(path, *args, **options):
+    if fail("maps"):
+        raise OSError(NUMBER, "refused")
+    return io.StringIO()
+
+
+ctypes.CDLL, builtins.open = Libc, opened
+"""
+
+
+class NamespaceProbeTests(unittest.TestCase):
+    def setUp(self):
+        patcher = unittest.mock.patch.object(sandbox, "check_host")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def probe(self, step, number):
+        fake = f"STEP, NUMBER = {step!r}, {number}\n" + FAKE_SYSTEM
+        return namespaces_available(fake + NAMESPACE_PROBE)
+
+    def test_only_a_refused_namespace_skips(self):
+        self.assertTrue(self.probe("nothing", 0))
+        for step, number in (
+            ("unshare", errno.EPERM),
+            ("unshare", errno.ENOSPC),
+            ("unshare", errno.EUSERS),
+            ("maps", errno.EACCES),
+            ("maps", errno.EPERM),
+            ("mount", errno.EPERM),
+            ("mount", errno.EACCES),
+        ):
+            with self.subTest(step=step, error=errno.errorcode[number]):
+                self.assertFalse(self.probe(step, number))
+
+    def test_any_other_end_of_the_probe_fails(self):
+        for step, number in (
+            ("unshare", errno.EINVAL),
+            ("maps", errno.ENOENT),
+            ("maps", errno.ENOSPC),
+            ("mount", errno.EINVAL),
+        ):
+            with self.subTest(step=step, error=errno.errorcode[number]):
+                with self.assertRaisesRegex(RuntimeError, "ended with 1"):
+                    self.probe(step, number)
+        for broken in (
+            "import no_such_module",
+            "raise SystemExit(2)",
+            "import os; os.kill(os.getpid(), 9)",
+        ):
+            with self.subTest(broken):
+                with self.assertRaisesRegex(RuntimeError, "ended with"):
+                    namespaces_available(broken)
 
 
 PROBE = r"""
