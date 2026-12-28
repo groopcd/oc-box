@@ -149,6 +149,10 @@ def approval(prompt, decision="approve", findings=(), change_set=None):
     return f"Looks fine.\n```json\n{json.dumps(reply)}\n```\n"
 
 
+# What a fixer is given of a result with nothing left to say.
+FIXED_NOTHING = {"failed_checks": [], "requested_changes": [], "asked": []}
+
+
 class Context:
     """The coordinator's side of the seam, with the 1 MiB line limit."""
 
@@ -500,7 +504,7 @@ class VerifyTests(SeamFixture):
     def assert_socket_limit_told(self, abi, limited):
         note = stages.SOCKETS_NOTE
         ctx = self.context(FIRST, checks=[["true"], ["false"]])
-        ctx.limits = note if limited else ""
+        ctx.limits, ctx.allowance = note if limited else "", None
         with patch.object(
             engine_stages.factory_sandbox, "landlock_abi", return_value=abi
         ):
@@ -513,6 +517,7 @@ class VerifyTests(SeamFixture):
             ctx.prompts["r1"],
             ctx.prompts["r2"],
             stages._resolver_prompt(ctx, ["app.py"]),
+            stages._fix_prompt(ctx, FIXED_NOTHING),
         ):
             self.assertEqual(note in prompt, limited)
 
@@ -652,9 +657,7 @@ class VerifyTests(SeamFixture):
                 for reviewer in ("r1", "r2"):
                     lines = ctx.prompts[reviewer].split("\n")
                     material = next(x for x in lines if x.startswith('{"goal"'))
-                    self.assertEqual(
-                        json.loads(material).get("dropped_tasks"), dropped
-                    )
+                    self.assertEqual(json.loads(material).get("dropped_tasks"), dropped)
 
     def test_a_reviewer_that_replaces_the_change_set_is_asked_once_more(self):
         # As seen with a real model: it looked the value up in its folder, which
@@ -1212,9 +1215,7 @@ class SlotTests(SeamFixture):
     def apply(self, head):
         engine = Engine(self.project, self.box.home, self.box.run_dir)
         args = {"base": self.base, "head": head}
-        self.assertEqual(
-            self.call(engine, "stage-apply", **args), {"state": "applied"}
-        )
+        self.assertEqual(self.call(engine, "stage-apply", **args), {"state": "applied"})
 
     def test_a_fix_is_the_fixers_tree_committed_on_the_base(self):
         clone = self.fixer({"two.txt": "two\n", "one.txt": None})
