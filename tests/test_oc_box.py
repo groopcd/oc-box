@@ -15,6 +15,28 @@ from oc_box import oc_box as box
 APP = Path(__file__).resolve().parents[1]
 
 
+class DurableStateTests(unittest.TestCase):
+    """A crash must not leave a workspace's record or checkpoint empty."""
+
+    def test_the_registry_and_sync_checkpoints_reach_the_disk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, expected in (
+                ("workspace.json", 2),
+                ("sessions-v2.json", 2),
+                ("sessions.json", 2),
+                ("resource-pressure.json", 0),
+            ):
+                path = Path(temporary) / name
+                with (
+                    self.subTest(name=name),
+                    patch.object(box.os, "fsync", wraps=os.fsync) as fsync,
+                ):
+                    box.atomic_json(path, {"saved": True})
+                    # The file before the rename, and its folder after it.
+                    self.assertEqual(fsync.call_count, expected)
+                    self.assertEqual(box.read_json(path), {"saved": True})
+
+
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         prerequisites = patch.object(box.dependencies, "require")

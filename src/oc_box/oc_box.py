@@ -1380,13 +1380,16 @@ def _atomic_json_file(
         tmp.unlink(missing_ok=True)
 
 
+# The workspace registry and the sync checkpoints cannot be rebuilt. An unsynced
+# file renamed over one can be left empty by a crash, and then every command for
+# the workspace fails, sync included.
+_DURABLE_STATE = ("workspace.json", "sessions-v2.json", "sessions.json")
+
+
 def atomic_json(path, value, *, durable=False, checksum=False, publish_gate=None):
     """Write the usual JSON bytes, optionally hashing and syncing the write."""
     path = Path(path)
-    if (
-        path.name == "workspace.json"
-        and runtime_safeguard.entrypoint_migration.durable_registry(value)
-    ):
+    if path.name in _DURABLE_STATE:
         durable = True
     digest = hashlib.sha256() if checksum else None
     with _atomic_json_file(
