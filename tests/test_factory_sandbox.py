@@ -620,6 +620,7 @@ class SystemCallFilterTests(unittest.TestCase):
         for label, call, expected in (
             ("unix socket", (198, 1, 1, 0), self.EPERM),
             ("datagram pair", (199, 1, 2, 0), self.EPERM),
+            ("io_uring_enter", (426, 3), self.ENOSYS),
             ("stream pair", (199, 1, 1, 0), self.ALLOW),
         ):
             with self.subTest(label, unix=False):
@@ -654,6 +655,9 @@ class SystemCallFilterTests(unittest.TestCase):
             ("flagged datagram pair", (53, 1, 2 | cloexec, 0), self.EPERM),
             ("raw pair", (53, 1, 3, 0), self.EPERM),
             ("tipc pair", (53, 30, 1, 0), self.EPERM),
+            ("io_uring_setup", (425,), self.ENOSYS),
+            ("io_uring_enter", (426, 3), self.ENOSYS),
+            ("io_uring_register", (427, 3), self.ENOSYS),
         ]
         for label, call, expected in cases:
             with self.subTest(label):
@@ -661,7 +665,8 @@ class SystemCallFilterTests(unittest.TestCase):
         # Nothing else differs from the filter of a newer kernel.
         for number in range(sandbox._LAST_SYSCALL + 2):
             for args in ((0, 0, 0), (2, 1, 6), (10, 2, 17), (16, 3, 0)):
-                if number not in (41, 53) or args[0] != 1:
+                unix = number in (41, 53) and args[0] == 1
+                if not unix and number not in sandbox._RING_USE:
                     self.assertEqual(
                         evaluate(program, number, *args),
                         evaluate(full, number, *args),
@@ -1448,7 +1453,7 @@ class KernelSandboxTests(SandboxCase):
 
 # What a command tries where it may not create Unix sockets.
 UNIX_PROBE = r"""
-import asyncio, json, multiprocessing, socket, subprocess, sys
+import asyncio, ctypes, json, multiprocessing, socket, subprocess, sys
 
 outside = sys.argv[1:]
 report = {}
@@ -1482,6 +1487,10 @@ attempt("asyncio", lambda: asyncio.run(child()))
 with multiprocessing.get_context("fork").Pool(2) as pool:
     report["pool"] = sum(pool.map(abs, [-1, -2]))
 attempt("manager", lambda: multiprocessing.get_context("fork").Manager().shutdown())
+libc = ctypes.CDLL(None, use_errno=True)
+for name, number in (("ring enter", 426), ("ring register", 427)):
+    libc.syscall(number, -1, 0, 0, 0, None, 0)
+    report[name] = ctypes.get_errno()
 print(json.dumps(report))
 """
 
@@ -1557,6 +1566,8 @@ class OlderKernelSandboxTests(SandboxCase):
             self.assertEqual(report[name], "allowed", name)
         self.assertEqual(report["pool"], 3)
         self.assertEqual(report["manager"], "ended")
+        self.assertEqual(report["ring enter"], errno.ENOSYS)
+        self.assertEqual(report["ring register"], errno.ENOSYS)
         # A pair is joined for good. A listener of its own type is the case that
         # could work; another type is already wrong by its type.
         self.assertEqual(report["connect STREAM 0"], errno.EISCONN)
@@ -1573,13 +1584,31 @@ class OlderKernelSandboxTests(SandboxCase):
         with self.assertRaises(BlockingIOError):
             listeners[1].recv(100)
 
-    def test_a_socket_handed_in_is_refused(self):
+    def test_only_a_pipe_a_file_or_null_is_taken_as_a_standard_stream(self):
         ours, theirs = socket.socketpair()
         self.addCleanup(ours.close)
-        self.addCleanup(theirs.close)
-        for stream in ("stdin", "stdout", "stderr"):
-            with self.subTest(stream):
-                self.refuse("setup", **{stream: theirs})
+        handed = {
+            "socket": theirs.detach(),
+            "folder": os.open(self.root, os.O_RDONLY),
+            "other device": os.open("/dev/zero", os.O_RDWR),
+            "anonymous, as a ring is": os.eventfd(0),
+        }
+        for label, descriptor in handed.items():
+            self.addCleanup(os.close, descriptor)
+            for stream in ("stdin", "stdout", "stderr"):
+                with self.subTest(label, stream=stream):
+                    self.refuse("setup", **{stream: descriptor})
+        with open(self.project / ".env", "rb") as plain:
+            self.launch(self.spec(["/bin/true"]), stdin=plain).communicate(timeout=30)
+
+    def test_an_io_uring_ring_handed_in_is_refused(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        # io_uring_setup, with an empty struct io_uring_params
+        ring = libc.syscall(425, 4, ctypes.create_string_buffer(120))
+        if ring < 0:
+            self.skipTest("io_uring is not available here")
+        self.addCleanup(os.close, ring)
+        self.refuse("setup", stdin=ring)
 
 
 if __name__ == "__main__":

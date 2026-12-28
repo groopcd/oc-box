@@ -432,11 +432,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   private system files are hidden, and only the agent's folder is writable.
   - Only Landlock ABI 9 (Linux 7.1) judges `connect()` to a socket file. Below
     it the command and the launch's first process create no Unix socket: no
-    `socket(AF_UNIX)`, only stream and seqpacket `socketpair`, and a socket as
-    standard stream is refused. Never give one back by another route (`io_uring`,
-    a descriptor handed in, a newer system call) without something that keeps it
-    inside. The forwarder alone keeps the full filter. A run on such a kernel
-    says so to the user and to its agents.
+    `socket(AF_UNIX)`, only stream and seqpacket `socketpair`, and no use of
+    `io_uring`. Standard streams must be pipes, files or `/dev/null`, as a
+    socket or a ring handed in would get around the filter. Never give a socket
+    back by another route (a ring, a descriptor handed in, a newer system call)
+    without something that keeps it inside. The forwarder alone keeps the full
+    filter. A run on such a kernel says so to the user and to its agents.
   - Another architecture needs its own system call numbers, checked against the
     kernel's headers and run on a real or emulated kernel.
   - Never grant a tree that holds `/etc`, `/opt` or `/usr/local`. A mask is
