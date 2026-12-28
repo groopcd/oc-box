@@ -395,8 +395,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   anything but `1`: an unrecognised value must turn it off. See
   [the design](plans/factory-native-ui.md).
   - Any process in the container can use it. By decision, that includes starting
-    runs, retrying a failed agent, starting a fix round, approving plans and
-    answering permission, package and service requests. Apply
+    runs, retrying a failed agent, starting a fix round, approving plans, asking
+    for changes to them and answering permission, package and service requests
+    and the planner's questions. Apply
     is the exception: only the host's own screen may send `orch_apply`. Never
     forward it, or accept `ack_flags`/`ack_findings`, from the channel.
   - The relay is not a security boundary. The gateway treats every byte as
@@ -566,7 +567,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     with the TLS server name checked. Preparation's registry route is closed
     before the agent first starts.
   - Open network access (`OpenProxy`) is for the planner, builders and the
-    resolver only, never reviewers, preparation or checks: `CONNECT` to any
+    resolver only, never preparation or checks. The one exception among
+    reviewers is the second one of a run started with `reviewer_web`, which gets
+    `webfetch` and open access, or the website gate, and none of the run's local
+    services (`local` false); it never gets project configuration, setup, MCP,
+    a shell or `websearch`, and the user's refusals of pages stay. Otherwise:
+    `CONNECT` to any
     port, and plain HTTP with one request per connection.
     - Look a name up once per connection, dial only a judged address and judge
       `getpeername()` again. Never dial a name.
@@ -751,7 +757,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     language server, which load executable project configuration unasked. Check
     this against stock OpenCode when the image moves to a new one.
   - A note's sender is the socket it arrived on. Reviewers and the planner get
-    no notes, and reviewers no network. The planner, builders and the resolver
+    no notes, and reviewers no network but the second one's `reviewer_web`,
+    whose review says so. The planner, builders and the resolver
     get open network access; with `ask_websites`, builders and the resolver
     instead get a gate that asks about each website, enforced outside the agent,
     and the planner none.
@@ -769,6 +776,20 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     deletes or clears it. Making room never drops it, and it holds no lease and
     counts against no unfinished-run limit. Its summary ends with
     `KEPT_SUFFIX`, which surfaces use to offer and word removal honestly.
+  - The user's required checks (`required-checks.json`) are changed only by the
+    host CLI, which nothing in the workspace can run: the container mounts no
+    oc-box state. A run reads them at start and an unreadable or invalid file
+    refuses it, never counting as none. The coordinator puts them first in every
+    plan and so in every check copy, so that no other check can rewrite what one
+    runs; the planner, its retry and a revision see only their own.
+    `--protect` globs go to `stage-describe` (every path where the file cannot be
+    read on reload) and flag `required-check`, listed first. Apply rereads the
+    file and refuses (`checks-changed`, or `orch-checks` when unreadable) unless
+    every check required now is one the result on this head passed
+    (`required-verified.json`); removing one blocks nothing. They fix which
+    command runs, not what project code does when it runs.
+    A coordinator that does not report `required-checks` would ignore the file:
+    `checks --add` refuses while one runs.
   - The planner's checks are tried on the unchanged code, in the same kind of
     copy as the base side of verification, before the plan is offered or any
     agent starts. The planner hears each failure, its output clipped and given
@@ -819,9 +840,17 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A fix round is started only by the user (`orch_fix`, which names the result's
     `head` and the round, so a repeated request starts no other), for any result
     still in memory and not applied, `ROUNDS` times. Without a failed check or
-    requested changes it needs a message (`needs_message`). The fixer's result
+    requested changes it needs a message (`needs_message`), comments or picked
+    findings. A comment must name a file and line of the result's own diff and a
+    finding one of its reviews; with either, the fixer gets only the picked
+    findings, and the quoted diff lines as data. The fixer's result
     must descend from the previous head; only its tree is committed on the base
     (`stage-fixed`). Checks and both reviewers run again.
+  - A waiting plan is revised only at the user's comment (`orch_revise`), which
+    leaves `awaiting_plan` at once so that the old revision cannot be approved.
+    Nothing there fails the run, except losing the engine; what cannot be done
+    keeps the plan. A revision may drop the planner's own checks, each listed in
+    `dropped`, never a required one, and keeps a replaced check's `replaced`.
   - Reviewers of a fix round, and of every later round, are given the messages of
     the adopted fix rounds as the user's instruction. Since any program in the
     workspace can send one, every result and apply screen lists them
@@ -895,10 +924,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     code is checked out: wheels only, no npm scripts, and outside the checkout
     (`{venv}`, `{box}`).
 - **Factory goals, plans and notes stay in memory:** Persist only run facts
-  (`factory/orch-v1.json`): never goals, titles, plans, task text, notes,
-  questions, requests, package names or reasons, commands, grants, transcripts,
-  findings, output or keys, there or in
-  logs, argv or project files. An agent's own database holds its prompts only in
+  (`factory/orch-v1.json`, which takes no new key: add a file instead): never
+  goals, titles, plans, task text, notes, questions, requests, package names or
+  reasons, commands, grants, transcripts, findings, output or keys, there or in
+  logs, argv or project files. The one exception is a saved run report
+  (`factory_reports.py`): only the host CLI turns reports on, per workspace. A
+  report holds goal, plan, the user's comments, check output and review results
+  in `factory/reports/`, and nothing else above. Never write these anywhere
+  else, never read a report back to decide anything, never send or log one; a
+  failed write never marks run storage broken. An agent's own database holds its prompts only in
   its sandbox folder, which goes when the agent finishes. The combined bundle and
   diff stay in the workspace home until apply or discard; after a restart `ready`
   and kept results are derived from them again, and what was only in memory is
