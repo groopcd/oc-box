@@ -275,6 +275,16 @@ with tempfile.TemporaryDirectory(
                     fake._touch(run)
                 elif op == "end_round":  # the running fix round is adopted
                     fake.end_round(fake._runs[0].view["id"])
+                elif op == "moved":  # HEAD moved, a review is unread, no check ran
+                    run = fake._runs[0]
+                    run.moved = True
+                    result = run.view["result"]
+                    result["checks"] = []
+                    for review in result["reviews"]:
+                        review.update(decision="approve", findings=[])
+                    result["reviews"][0]["decision"] = "invalid"
+                    result["apply"]["needs"] = []
+                    fake._touch(run)
                 elif op == "replaced":  # a check whose command the planner changed
                     run = fake._runs[-1]
                     result = run.view["result"]
@@ -1136,6 +1146,37 @@ class Flow:
         assert (sent["head"], sent["result_round"]) == ("c" * 40, 1), sent
         self.checked.append("fix_round_confirmed_and_applied")
 
+    def a_move_a_verification_and_a_message_are_confirmed(self):
+        expect = self.expect
+        self.scenario("ready")
+        self.studio("moved")
+        self.text("[data-orch-untested]", "Not tested")
+        confirm = self.at("[data-orch-run-confirm]")
+        for opener, action, yes, number in (
+            ("Move onto current commit\u2026", "orch_move", "Move", 1),
+            ("Verify again\u2026", "orch_verify", "Verify again", 2),
+        ):
+            expect(self.button(opener)).to_be_visible(timeout=10_000)
+            self.button(opener).click()
+            expect(confirm).to_contain_text("150 model requests")
+            before = self.count()
+            self.allow(confirm.get_by_role("button", name=yes, exact=True))
+            assert self.studio.last_call(action, before)["round"] == number
+            self.studio("end_round")
+        self.text("[data-orch-moved]", "Moved from commit")
+        self.button("Fix\u2026").click()
+        yes = confirm.get_by_role("button", name="Start fix round")
+        before = self.count()
+        self.allow(yes)  # nothing was found, so it needs a message
+        self.text("[data-orch-feedback]", "Say what to change first.")
+        self.nothing_sent(before)
+        confirm.get_by_role("textbox").fill("Greet by name.")
+        self.allow(yes)
+        assert self.studio.last_call("orch_fix", before)["message"] == "Greet by name."
+        self.studio("end_round")
+        self.text("[data-orch-asked]", "Greet by name.")
+        self.checked.append("move_verify_and_message_confirmed")
+
     def reads_in_order(self, locator, needle):
         """Whether the characters of ``needle`` are drawn left to right, as written."""
         self.expect(locator).to_contain_text(needle, timeout=10_000)
@@ -1875,6 +1916,7 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                     flow.whole_request_before_allowing,
                     flow.plan_apply_and_confirmations_are_armed,
                     flow.a_fix_round_is_confirmed_and_its_result_applied,
+                    flow.a_move_a_verification_and_a_message_are_confirmed,
                     flow.right_to_left_letters_stay_in_order,
                     flow.lost_details_and_closed_window,
                     flow.arguments_keep_their_boundaries,

@@ -191,6 +191,8 @@ def _script(prompt, answered=False):
     ``answered`` once a request of its has been."""
     again = "This is attempt 2 of 3." in prompt
     if "You are the fixer" in prompt:
+        if "SCENARIO-MOVE" in prompt:
+            return [_shell("printf 'bye\\n' > bye.txt")]
         read = ("read", {"path": "docs/guide.md"})
         return [read, _shell("printf 'ok\\n' > fixed.txt")]
     if "Git conflict markers" in prompt:
@@ -211,6 +213,10 @@ def _script(prompt, answered=False):
         handed = _shell("sleep 5 && printf 'from a subagent\\n' > sub.txt")
         return [_shell(REFUSED), handed]
     task = "t1" if "Your task (t1," in prompt else "t2"
+    if "SCENARIO-MOVE" in prompt:
+        if task == "t1":
+            return [_write("README.md", "A greeting project.\nFrom t1.\n")]
+        return [_write("moved.txt", "moved\n")]
     if "SCENARIO-FIX" in prompt:
         if task == "t1":
             return [_write("half.txt", "half\n")]
@@ -316,6 +322,7 @@ def _plan(prompt):
 
 class Model(BaseHTTPRequestHandler):
     seen = []
+    unreadable = False  # whether SCENARIO-MOVE's reviewers can be read
 
     def log_message(self, *args):
         pass
@@ -374,6 +381,8 @@ class Model(BaseHTTPRequestHandler):
                     finding = {"path": "half.txt", "line": 1, "text": "Only half."}
                     review.update(decision="changes-requested", findings=[finding])
                 doubt = ""
+                if "SCENARIO-MOVE" in prompt and Model.unreadable:
+                    review, doubt = {}, "I cannot tell.\n"
                 if first_run and "could not be read" not in latest:
                     review["change_set"] = "b" * 40
                     doubt = "The value in the template does not match the repository.\n"
@@ -1439,6 +1448,118 @@ def drive_fix(box, project):
     git(project, "commit", "-qm", "no rules after the fix")
 
 
+def drive_move(box, project):
+    """A result without checks whose reviews cannot be read is verified again,
+    changed by a message, moved onto a conflicting commit and applied."""
+    start = git(project, "rev-parse", "HEAD").strip()
+    Model.unreadable = True
+    run_id = start_run(box, "SCENARIO-MOVE: greet once.", "--approval", "start")
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    check(
+        "unreadable reviews block apply and offer a verification",
+        run["state"] == "ready"
+        and run["result"]["apply"]["blockers"] == ["review"]
+        and {"action": "verify"} in run["offers"],
+        run,
+    )
+    check("the run list says it was not tested", "not tested" in run["summary"])
+    Model.unreadable = False
+    status, output = cli(box, "verify", run_id, "--confirm")
+    check("the user starts a verification", status == 0, (status, output))
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    check(
+        "the reviews asked again approve",
+        run["round"]["outcome"] == "adopted"
+        and [r["decision"] for r in run["result"]["reviews"]] == ["approve"] * 2
+        and run["result"]["apply"]["allowed"],
+        run,
+    )
+    check(
+        "a clean result offers a fix only with a message",
+        {"action": "fix", "needs_message": True} in run["offers"],
+        run["offers"],
+    )
+    status, output = cli(box, "fix", run_id, "--confirm")
+    check("without a message no fix starts", status != 0, (status, output))
+    seen = len(Model.seen)
+    status, output = cli(box, "fix", run_id, "-m", "--confirm", stdin=b"Say bye too.")
+    check("a fix with a message starts", status == 0, (status, output))
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    judged = [
+        r["prompt"]
+        for r in Model.seen[seen:]
+        if "Review the combined changes" in r["prompt"]
+    ]
+    check(
+        "the reviewers are told what the user asked",
+        judged and all('as follows: ["Say bye too."]' in p for p in judged),
+        judged[-1:],
+    )
+    check(
+        "the result says what was asked",
+        run["result"]["asked"] == ["Say bye too."]
+        and "bye.txt" in [f["path"] for f in run["result"]["files"]],
+        run["result"],
+    )
+
+    (project / "README.md").write_text("A greeting project.\nThe user's line.\n")
+    git(project, "commit", "-qam", "the user's own change")
+    new = git(project, "rev-parse", "HEAD").strip()
+    head = run["result"]["head"]
+    status, output = cli(
+        box, "apply", run_id, "--head", head, "--round", "2", "--ack-findings"
+    )
+    check("apply is refused where HEAD moved", status != 0, (status, output))
+    run = show(box, run_id)
+    check("a move is offered", {"action": "move"} in run["offers"], run)
+    seen = len(Model.seen)
+    status, output = cli(box, "move", run_id, "--confirm")
+    check("the user starts a move", status == 0, (status, output))
+    asked = answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    _, printed = cli(box, "show", run_id)
+    print(printed)
+    result = run["result"] or {}
+    check(
+        "a resolver settled the conflict on the new commit",
+        run["round"]["outcome"] == "adopted"
+        and run["base"] == new
+        and result["moved_from"] == start
+        and result["conflicts"] == ["README.md"]
+        and any(r["agent_id"] == "resolver" for r in asked.values()),
+        run,
+    )
+    check(
+        "the moved result's reviewers know what was asked",
+        all(
+            '["Say bye too."]' in r["prompt"]
+            for r in Model.seen[seen:]
+            if "Review the combined changes" in r["prompt"]
+        ),
+    )
+    check(
+        "show says where it moved from and that nothing was tested",
+        protocol.moved_text(start, new) in printed
+        and protocol.NOT_TESTED_TEXT in printed,
+        printed,
+    )
+    check("three rounds, three allowances", run["usage"]["max_requests"] == 750, run)
+    apply = ("apply", run_id, "--head", result["head"], "--round", "3")
+    status, output = cli(box, *apply)
+    check(
+        "the moved result is applied on the new commit",
+        status == 0
+        and (project / "README.md").read_text() == "A greeting project.\nFrom t1 and t2.\n"
+        and (project / "bye.txt").read_text() == "bye\n",
+        (status, output),
+    )
+    git(project, "reset", "-q", "--hard", start)
+    git(project, "clean", "-qfdx")
+
+
 def drive_subagent(box, config, project):
     """A builder hands work to a subagent, which asks before its command."""
     run_id = start_run(
@@ -1929,6 +2050,7 @@ def main(argv=None):
         drive_planted(box, project)
         drive_planted(box, project, retried=True)
         drive_fix(box, project)
+        drive_move(box, project)
         drive_subagent(box, config, project)
         drive_package(box, config, project, open_network=False)
         drive_stop(box, config, project)

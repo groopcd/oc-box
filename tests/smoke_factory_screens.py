@@ -122,6 +122,7 @@ sys.exit(1)
 
 
 # Goals whose second reviewer asks for a change: (path, line, what).
+UNREADABLE = set()  # goals whose reviewers cannot be read for now
 OBJECTIONS = {
     READY: (
         "bin/publish.sh",
@@ -237,6 +238,8 @@ class Model(BaseHTTPRequestHandler):
         }
 
     def review(self, prompt, goal, model):
+        if goal in UNREADABLE:
+            return "I cannot tell."
         finding = OBJECTIONS.get(goal) if model != "m" else None  # second reviewer
         if "earlier_findings" in prompt:  # a fix round's reviewers are satisfied
             finding = None

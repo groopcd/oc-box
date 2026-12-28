@@ -58,12 +58,14 @@ QUICK = "Write one file from the screens."
 FLAKY = "Fail once, then write from the screens."
 RETRIED = threading.Event()  # set when the failed builder is to succeed
 FIXABLE = "Fail a check, then fix it from the screens."
+MOVABLE = "Verify and move a result from the screens."
 TITLES = {
     GREET: "Greet from the screens",
     WAIT: "Wait to be stopped",
     QUICK: "Write one file",
     FLAKY: "Retry a failed builder",
     FIXABLE: "Fix a failed check",
+    MOVABLE: "Move a result",
 }
 # Long enough that a plan cannot fit on either screen.
 STEPS = "".join(f"- step {n}\n" for n in range(1, 61))
@@ -73,12 +75,14 @@ TASKS = {
     QUICK: (("Writer", "Write a file."), ("Second", "Write another.")),
     FLAKY: (("Flaky", "Write a file."), ("Steady", "Write another.")),
     FIXABLE: (("Half", "Write a file."), ("Rest", "Write another.")),
+    MOVABLE: (("Mover", "Write a file."), ("Other", "Write another.")),
 }
 CHECKS = {
     GREET: [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}],
     WAIT: [],
     QUICK: [],
     FLAKY: [],
+    MOVABLE: [],
     # Passes only once a fixer has written the marker.
     FIXABLE: [
         {
@@ -117,7 +121,7 @@ def script(goal, task):
     if goal == FLAKY and task == "t1" and not RETRIED.is_set():
         blocked = {"to": "coordinator", "kind": "blocker", "text": "Not yet."}
         return [("factory_note", blocked)]
-    if goal in (QUICK, FLAKY, FIXABLE):
+    if goal in (QUICK, FLAKY, FIXABLE, MOVABLE):
         return [write(f"{task}.txt", "done\n")]
     if task == "t1":
         return [
@@ -1035,6 +1039,82 @@ def fix_failed(it, reviewer):
         (checkout / name).unlink(missing_ok=True)
 
 
+def move_result(it, reviewer):
+    """``v`` verifies what could not be read; after a commit of the user's, a
+    refused apply and ``m`` move the result onto it."""
+    term = it.term
+    checkout = Path(it.box.data()["project"])
+    start = real.git(checkout, "rev-parse", "HEAD").strip()
+    screens.UNREADABLE.add(MOVABLE)
+    before = it.runs()
+    it.new_goal(
+        (MOVABLE, "Nothing else."), reviewer, start_right_away=True, first=False
+    )
+    it.to_last_row()
+    it.wait_status("s start")
+    it.press("s", settle=0.5)
+    run_id = it.started(before)
+    real.wait_for(it.box, run_id, real.settled)
+    screens.UNREADABLE.discard(MOVABLE)
+    it.wait("v verify")
+    it.check(
+        "a run without checks says so",
+        factory_orch_protocol.NOT_TESTED_TEXT in " ".join(term.words().split()),
+    )
+    it.press("v", settle=1)
+    it.wait("Not now")
+    term.capture("30-verify-confirm")
+    it.press("down", "enter", settle=1)
+    it.wait("Verification requested.")
+    run = real.wait_for(
+        it.box, run_id, lambda r: (r["round"] or {}).get("outcome") is not None
+    )
+    it.check("the verification allows apply", run["result"]["apply"]["allowed"], run)
+
+    (checkout / "mine.txt").write_text("mine\n")
+    real.git(checkout, "add", "mine.txt")
+    real.git(checkout, "commit", "-qm", "the user's own")
+    it.wait("y apply")
+    it.ask_to_apply()
+    it.press("enter", settle=0.3)
+    code, _ = it.read_confirmation()
+    it.press(code, "enter", settle=2)
+    it.wait("m move", 60)
+    term.capture("31-moved-head")
+    it.press("m", settle=1)
+    it.wait("Not now")
+    it.press("down", "enter", settle=1)
+    it.wait("Move requested.")
+    run = real.wait_for(
+        it.box, run_id, lambda r: r["round"]["number"] == 2 and r["round"]["outcome"]
+    )
+    it.check(
+        "the result moved onto the new commit",
+        run["round"]["outcome"] == "adopted" and run["result"]["moved_from"] == start,
+        run,
+    )
+    it.wait("The move updated the result.")
+    term.capture("32-moved")
+    mark = len(term.raw)
+    it.ask_to_apply()
+    it.press("enter", settle=0.3)
+    code, _ = it.read_confirmation()
+    shown = bytes(term.raw[mark:])
+    it.check(
+        "the host says where it moved from and that nothing was tested",
+        b"Moved from commit" in shown and b"Not tested" in shown,
+    )
+    it.press(code, "enter", settle=2)
+    it.wait("Applied to your checkout as uncommitted changes.", 120)
+    it.check("the moved result is applied", (checkout / "t1.txt").exists())
+    screens.back_to_runs(term)
+    status, _ = cli(it.box, "delete-run", run_id, "--confirm")
+    it.check("the moved run is removed", status == 0, status)
+    for name in ("mine.txt", "t1.txt", "t2.txt"):
+        (checkout / name).unlink(missing_ok=True)
+    real.git(checkout, "reset", "-q", start)
+
+
 def outdated_approval(it):
     """A plan approved elsewhere while it is open sends nothing from here."""
     term = it.term
@@ -1137,6 +1217,7 @@ def main(argv=None):
                 stop_and_tidy(it, reviewer, applied)
                 retry_failed(it, reviewer)
                 fix_failed(it, reviewer)
+                move_result(it, reviewer)
                 outdated_approval(it)
             except AssertionError as error:
                 check(f"{label}: the run reached its end", False, error)
