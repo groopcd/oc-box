@@ -1,11 +1,14 @@
 """Host CLI for the explicitly launched Factory coordinator."""
 
 import argparse
+import base64
+import binascii
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 
 
@@ -28,6 +31,7 @@ _ORCH_ACTIONS = {
     "resume-run",
     "diff",
     "output",
+    "screenshots",
     "transcript",
     "apply",
     "recover",
@@ -242,6 +246,20 @@ def _orchestrator_commands(command, run_command):
     run_command("diff", "Print the combined changes.")
     output = run_command("output", "Print the output of one check.")
     output.add_argument("check", metavar="CHECK", help="check name shown by 'show'")
+    screenshots = run_command(
+        "screenshots",
+        "Save the pictures a screenshot check took as PNG files. Agent code made "
+        "them: they can show anything, including fake oc-box messages.",
+    )
+    screenshots.add_argument(
+        "check", metavar="CHECK", help="check name shown by 'show'"
+    )
+    screenshots.add_argument(
+        "--output",
+        type=Path,
+        metavar="FOLDER",
+        help="folder to save into (default: a new private temporary folder)",
+    )
     transcript = run_command("transcript", "Print one agent's activity.")
     transcript.add_argument("agent_id", metavar="AGENT_ID")
     apply = run_command(
@@ -857,6 +875,8 @@ def _orchestrate(box, client, path, data, args):
     elif action == "output":
         for chunk in pages("orch_output", {**run, "check": args.check}):
             sys.stdout.write(chunk)
+    elif action == "screenshots":
+        _save_screenshots(box, ask, {**run, "check": args.check}, args.output)
     elif action == "transcript":
         payload = {**run, "agent_id": args.agent_id}
         for entries in pages("orch_transcript", payload):
@@ -958,6 +978,49 @@ def _print_held(protocol, runs):
         "results and kept changes stay saved without their plan and review details."
     )
     print("Until it ends, 'oc-box factory serve' is unavailable.")
+
+
+def _save_screenshots(box, ask, selected, folder):
+    """Fetch a screenshot check's pictures and write them, checked once more, under
+    names chosen here. Nothing is printed to the terminal but the paths: agent
+    code drew the pictures."""
+    if __package__:
+        from .file_preview_png import normalize
+    else:
+        from file_preview_png import normalize
+
+    pictures, number, count = [], 0, 1
+    while number < count:
+        pages, offset = [], 0
+        while offset is not None:
+            reply = ask("orch_shot", {**selected, "number": number, "offset": offset})
+            pages.append(reply["data"])
+            offset, count, size = reply["next"], reply["count"], reply["size"]
+        try:
+            png, _ = normalize(base64.b64decode("".join(pages), validate=True))
+        except (ValueError, binascii.Error):
+            raise box.BoxError("A screenshot is not a safe PNG image.") from None
+        number += 1
+        pictures.append((f"{selected['run_id']}-{number}-{size}.png", png))
+    try:
+        if folder is None:
+            folder = Path(tempfile.mkdtemp(prefix="oc-box-screenshots-"))
+        else:
+            folder.mkdir(mode=0o700, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        for name, png in pictures:
+            with os.fdopen(os.open(folder / name, flags, 0o600), "wb") as handle:
+                handle.write(png)
+    except FileExistsError:
+        raise box.BoxError("A file of that name exists already; choose --output.") from None
+    except OSError as error:
+        raise box.BoxError(f"Could not save the screenshots: {error.strerror}.") from None
+    print(
+        "Made by agent code: a picture can show anything, including fake oc-box "
+        "messages."
+    )
+    for name, _ in pictures:
+        print(folder / name)
 
 
 def _show_status(client, workspace_id, state_root, *, as_json):
