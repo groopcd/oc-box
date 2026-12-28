@@ -27,6 +27,7 @@ from smoke_session_sync_v2 import (
 
 from oc_box import opencode_compat, opencode_v2_io
 from oc_box import web_guest_duplex_host, web_guest_duplex_worker
+from oc_box.web_named_native_profile import named_native_port
 from oc_box import web_guest_worker_drain, web_native_pair as pair
 
 
@@ -65,7 +66,7 @@ def _exchange(fixture, workers, authority, target, *, cookie=None, pairing=False
     if cookie is not None:
         fields.append("Cookie: " + cookie)
     request = ("\r\n".join(fields) + "\r\n\r\n").encode("ascii")
-    port = pair._port(fixture.endpoint["url"])
+    port = named_native_port(fixture.endpoint["url"])
     outcome = []
     finished = Event()
     cancelled = Event()
@@ -151,7 +152,7 @@ def _exchange(fixture, workers, authority, target, *, cookie=None, pairing=False
 
 def _exercise(fixture, workers, evidence):
     endpoint = fixture.endpoint["url"]
-    port = pair._port(endpoint)
+    port = named_native_port(endpoint)
     authority = "127.0.0.1:" + ("49153" if port == 49152 else "49152")
     expected = fixture("GET", "/api/info")
     pair.named_native_info(expected, "2.4.1", endpoint)

@@ -50,7 +50,6 @@ _KNOWN_MODULE_WEIGHTS = {
     "test_tui_logs_view": 66.0,
     "test_tui_pressure_fix": 62.0,
     "test_tui_backup_workflow": 60.0,
-    "test_web_accounts": 57.0,
     "test_tui_display_performance": 56.0,
     "test_web_manager_native_pair": 50.0,
     "test_tui_management": 48.0,

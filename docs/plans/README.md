@@ -47,16 +47,9 @@ updates are distinct; read its source and scope qualifications.
 
 ## Internal parts that are not activated
 
-- [Browser workspace runtime](web-runtime.md): record of named sign-in; its
-  launcher, enrollment and TLS setup were removed.
+- [Named sign-in](web-runtime.md): why it was removed, and the decision.
 - [Named owner and stop fence](web-named-stop-fence.md): durable stop intent for
   a named owner.
-- [Named Studio browser controller](web-named-studio-browser.md): selection,
-  transcript and Send from the page.
-- [Page selection registry](web-studio-selection.md): approved session per page.
-- [Conversation route backend](web-studio-read-route.md): one authenticated read.
-- [Shell composition](web-studio-shell-composition.md): first-party Chat inside
-  the earlier web shell.
 - [Guest admission](web-studio-guest.md): confirmation and page grants for a
   guest.
 - [Stock composer context](studio-manager-stock-composer.md): provider, model
