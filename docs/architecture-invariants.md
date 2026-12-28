@@ -831,6 +831,17 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A verification keeps every check result and reviewer verdict there is
     (`_carry`) and asks only for what is missing: neither a check nor a reviewer
     can be re-rolled.
+  - `orch_apply` releases the lock for the owner check, so it checks the run,
+    head, rounds, blockers and acknowledgements again under the lock that enters
+    `applying` (`_appliable`).
+  - A `_Stages` context belongs to one pass or round (`run.epoch`): once the run
+    moved on it is cancelled and writes nothing, since a stopped round's thread
+    can still be in it. `stage-keep` never removes a readable slot, which may be
+    the only copy of the saved head.
+  - No round is offered while a check sent to an engine is not known to be over
+    (`run.executing`): its reply, a `stage-checks-close` that answers `stopped`,
+    or an `end` that does, confirms it. A check copy is registered before it is
+    prepared, and kept until its cleanup succeeds.
   - A failing run that holds described, not fully verified work keeps it
     (`_keep_unverified`), marked before the engine link closes, since a run-mode
     engine removes the results of a run it was not told to keep. It is saved so

@@ -3122,7 +3122,10 @@ it again with ‘V’ in the dashboard, ‘v’ on the ‘/factory’ screens,
 
 Only the checks without a result and the reviewers without a readable
 verdict run again, so neither a check nor a reviewer can be asked for
-another answer.
+another answer.  No round is offered while a check might still be
+running: Factory has to confirm first that its process has ended.  Where
+the engine or container was lost before it could, the work stays
+readable, and ‘show’ says why nothing more is offered.
 
 Each move and each verification has an allowance of its own, 150 model
 requests and 4 million tokens, and you start each one yourself; they are
@@ -8460,20 +8463,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options277543
-Node: Lifecycle and persistence381849
-Node: Distribution images385288
-Node: Sessions and recovery390947
-Node: Devices and host permissions398035
-Node: Resource reports400392
-Node: Configuration and environment402754
-Node: Files423945
-Node: Exit status434943
-Node: Examples436351
-Node: Troubleshooting438519
-Node: Installation and manuals452021
-Node: Authors and license462812
-Node: See also463419
+Node: Options277790
+Node: Lifecycle and persistence382096
+Node: Distribution images385535
+Node: Sessions and recovery391194
+Node: Devices and host permissions398282
+Node: Resource reports400639
+Node: Configuration and environment403001
+Node: Files424192
+Node: Exit status435190
+Node: Examples436598
+Node: Troubleshooting438766
+Node: Installation and manuals452268
+Node: Authors and license463059
+Node: See also463666
 
 End Tag Table
 

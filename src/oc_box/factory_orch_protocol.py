@@ -314,6 +314,8 @@ SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages."
 KEPT_SUFFIX = "; changes kept"  # ends the summary of a run keeping failed work
 KEPT_TEXT = "They cannot be applied. Discard them when you are done."
 UNVERIFIED_TEXT = "They cannot be applied until they are verified."
+# A check whose end nothing confirmed; a round would run it again.
+UNSTOPPED_TEXT = "A check may still be running, so no round is offered."
 # Said wherever a result without a single check is shown or applied.
 NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
 # Over the messages of fix rounds, which the reviewers were given too.

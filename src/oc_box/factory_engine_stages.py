@@ -2310,10 +2310,20 @@ _CHECK_COPIES = {}
 
 
 def _checks_close(engine, args):
-    agent = _CHECK_COPIES.pop((engine.run_dir, args["side"]), None)
-    if agent is not None:
+    """End what runs in a check copy and remove it. ``stopped`` confirms that no
+    process of it survives, as a builder's discard does; without a copy to look
+    at, nothing is confirmed."""
+    key = engine.run_dir, args["side"]
+    agent = _CHECK_COPIES.get(key)
+    if agent is None:
+        return {"stopped": False}
+    try:
+        agent.cancel()  # nothing more may start in it
         agent.cleanup(keep_result=False)
-    return {}
+    except (factory_agent.AgentError, OSError):
+        return {"stopped": False}  # kept, so that it can be asked again
+    _CHECK_COPIES.pop(key, None)
+    return {"stopped": True}
 
 
 def _checks_open(engine, args):
@@ -2324,8 +2334,11 @@ def _checks_open(engine, args):
     side = args["side"]
     if side not in ("head", "base"):
         raise StageError("engine")
-    _checks_close(engine, args)
+    key = engine.run_dir, side
+    if key in _CHECK_COPIES and not _checks_close(engine, args)["stopped"]:
+        raise StageError("engine")
     agent = engine.new_agent(f"check-{side}-{secrets.token_hex(4)}")
+    _CHECK_COPIES[key] = agent  # already, so that close can end its preparation
     try:
         agent.create(args["base"])
         steps = []
@@ -2335,9 +2348,8 @@ def _checks_open(engine, args):
         if side == "head":
             _checkout(engine, agent, "head")
     except BaseException:
-        agent.cleanup(keep_result=False)
+        _checks_close(engine, args)
         raise
-    _CHECK_COPIES[engine.run_dir, side] = agent
     return {"prepared": all(step.returncode == 0 for step in steps)}
 
 
@@ -2428,6 +2440,17 @@ def _round_open(engine, args):
     return {}
 
 
+def _whole(folder, head):
+    """Whether ``folder`` holds a whole saved result of ``head``."""
+    try:
+        with open(os.path.join(folder, _STATE), "rb") as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    files = (os.path.join(folder, name) for name in (_COMBINED, _SHOWN))
+    return state.get("head") == head and all(map(os.path.isfile, files))
+
+
 def _slot_keep(engine, args):
     """Give the described candidate its slot, in one rename. The previous result
     stays where it is until ``stage-adopt``."""
@@ -2441,13 +2464,18 @@ def _slot_keep(engine, args):
     os.makedirs(slots, 0o700, exist_ok=True)
     slot = os.path.join(slots, head)
     if slot != engine.stage_dir:
-        factory_agent._remove_tree(slot)  # an equal result nobody adopted
-        os.rename(engine.stage_dir, slot)
-        descriptor = os.open(slots, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        if _whole(slot, head):
+            # It may be the only copy of the saved head, so it is never removed:
+            # the same commit holds the same changes.
+            factory_agent._remove_tree(engine.stage_dir)
+        else:
+            factory_agent._remove_tree(slot)  # one removed only in part
+            os.rename(engine.stage_dir, slot)
+            descriptor = os.open(slots, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
         engine.stage_dir = slot
     return {}
 

@@ -962,6 +962,7 @@ class Engine:
         self.members = {}
         self.opening = set()  # agent IDs whose ``open`` has not returned
         self.copies = []  # agents made for the stages
+        self.ended = False  # its agents are being stopped: no new copy
         self.results = {}
         self.writers = []
         self.notes = self.requests_made = 0
@@ -979,6 +980,8 @@ class Engine:
             public=self.host_networks.public,
         )
         with self.lock:
+            if self.ended:
+                raise Fault("engine", "ended")
             self.copies.append(agent)
         return agent
 
@@ -1782,8 +1785,9 @@ class Engine:
         """The coordinator is done with this engine."""
         # A round never removes the run folder: the previous result is there.
         self.keep = bool(args["keep"]) or self.round
-        self.close_agents()
-        return {} if self.keep else self.op_remove(args)
+        stopped = self.close_agents()
+        reply = {} if self.keep else self.op_remove(args)
+        return {**reply, "stopped": stopped}
 
     def op_remove(self, args):
         """Delete a finished run's stored results and say whether they are gone.
@@ -1799,6 +1803,10 @@ class Engine:
         return {"removed": gone}
 
     def close_agents(self):
+        """Stop every agent. True once every copy made for the stages, a check's
+        included, is confirmed to run nothing more."""
+        with self.lock:
+            self.ended = True
         for writer in list(self.writers):
             writer.join()
         with self.lock:
@@ -1812,9 +1820,13 @@ class Engine:
         for member in members:
             if member.agent.state != "removed":
                 self._discard(member)
+        stopped = True
         for agent in copies:
-            with contextlib.suppress(Exception):
+            try:
                 agent.cleanup(keep_result=False)
+            except Exception:
+                stopped = False
+        return stopped
 
     def op_prune(self, args):
         """Remove the program folders of earlier releases that nothing uses."""

@@ -755,6 +755,8 @@ class Run:
         self.fix_messages = []  # of the adopted fix rounds, for later reviewers
         self.stash = None  # the previous result while a round runs (``_STASHED``)
         self.driving = False  # a round's thread has not ended yet
+        self.epoch = 0  # moves on when a round starts or the run's work ends
+        self.executing = set()  # (link, side) of checks not known to be over
         self.outcome, self.why = None, ""  # of the last round
         self.result_round = 0  # that made the result, 0 for the first pass
         self.earlier = []  # reviews of results a round replaced or did not adopt
@@ -1015,6 +1017,7 @@ class Orchestrator:
             and not self._host.stop_unchanged(run.stop_baseline)
         ):
             reason = "container"
+        run.epoch += 1  # whatever still runs for it may write nothing more
         if run.stash is not None:  # a round: only the previous result stays
             if state == "stopped":
                 self._keep_previous(run, "stopped")
@@ -1126,12 +1129,22 @@ class Orchestrator:
 
         def close():
             with contextlib.suppress(protocol.EngineError):
-                self._removed(run, link.call("end", {"keep": keep}, 300))
+                reply = link.call("end", {"keep": keep}, 300)
+                self._removed(run, reply)
+                if reply.get("stopped") is True:  # all its check copies
+                    self._executed(run, lambda key: key[0] is link)
             self._discard_link(link)
 
         thread = threading.Thread(target=close, daemon=True)
         thread.start()
         self._closers.append(thread)
+
+    def _executed(self, run, over):
+        """Forget the checks an engine confirmed to be over: ``over(key)``."""
+        with self.lock:
+            if done := {key for key in run.executing if over(key)}:
+                run.executing -= done
+                self._touch(run)
 
     def _removed(self, run, reply):
         """Note an engine's confirmation, so a later start does not try again."""
@@ -1702,6 +1715,7 @@ class Orchestrator:
         """Put the result aside and let ``body(ctx)`` make a candidate in a new
         engine. Called with the lock held."""
         run.stash = {name: getattr(run, name) for name in _STASHED}
+        run.epoch += 1
         run.rounds += 1
         run.fixes += kind == "fix"
         run.kind = kind
@@ -1812,6 +1826,7 @@ class Orchestrator:
             self._check(run)
             before, base = run.stash["result"], run.stash["base"]
             run.stash = None
+            run.epoch += 1
             run.earlier = _with_reviews(
                 run.earlier, run.result_round, before, run.result
             )
@@ -1831,6 +1846,7 @@ class Orchestrator:
 
     def _keep_previous(self, run, outcome, why=""):
         """End a round without adopting what it made."""
+        run.epoch += 1
         candidate, outputs = run.result, run.outputs
         agent = run.agents.get("resolver")
         run.cancelled = True
@@ -2835,6 +2851,8 @@ class Orchestrator:
         if failed := _held(run):
             stage = "combine" if failed[0].id == "resolver" else "build"
             held[stage] = _held_text(run)
+        if run.executing and _holds_results(run):  # why no round is offered
+            held["verify"] = protocol.UNSTOPPED_TEXT
         stages = []
         for index, stage in enumerate(protocol.STAGES):
             detail = (
@@ -3371,7 +3389,7 @@ class Orchestrator:
 
         return self._user_round("move", run_id, head, round, prepare)
 
-    def _rebase(self, run, link, base):
+    def _rebase(self, run, link, base, epoch):
         """Make ``base``, the commit a move merged onto, the run's base: what it
         installs and asks about follows it, and no check is known there."""
         if not (isinstance(base, str) and protocol.OBJECT_ID.fullmatch(base)):
@@ -3381,6 +3399,8 @@ class Orchestrator:
         files = files if isinstance(files, list) else []
         with self.lock:
             self._check(run)
+            if epoch != run.epoch:
+                raise _Cancelled
             checks = [
                 {key: value for key, value in check.items() if key != "baseline"}
                 for check in run.plan["checks"]
@@ -3563,31 +3583,20 @@ class Orchestrator:
     def _orch_apply(
         self, run_id, head, ack_flags, ack_findings, ack_replaced=False, result_round=0
     ):
+        acknowledged = {
+            "flags": ack_flags,
+            "replaced": ack_replaced,
+            "findings": ack_findings,
+        }
+        confirmed = head, acknowledged, result_round
         with self.lock:
-            run = self._find(run_id)
-            if run.state != "ready":
-                raise FactoryError("not-appliable")
-            # A round can add objections to the same head, so it must be seen.
-            if run.head != head or result_round != run.rounds:
-                raise FactoryError("head-mismatch")
-            self._results(run)
-            if run.result is None:
-                raise FactoryError("not-appliable")
-            apply = run.result["apply"]
-            if any(b in ("checks", "review") for b in apply["blockers"]):
-                raise FactoryError("not-appliable")
-            acknowledged = {
-                "flags": ack_flags,
-                "replaced": ack_replaced,
-                "findings": ack_findings,
-            }
-            if not all(acknowledged[need] for need in apply["needs"]):
-                raise FactoryError("ack-required")
+            self._appliable(self._find(run_id), *confirmed)
         if not self._host.owner_ready():
             raise FactoryError("owner-required")
         with self.lock:
-            if run.state != "ready":
-                raise FactoryError("not-appliable")
+            # Anything may have happened meanwhile, a whole round included.
+            run = self._find(run_id)
+            self._appliable(run, *confirmed)
             run.state, run.checkout_blocked = "applying", False
             run.details.pop("apply", None)
             self._touch(run)
@@ -3596,6 +3605,22 @@ class Orchestrator:
                 raise FactoryError("storage")
         self._writer(self._apply, run)
         return {"ok": True}
+
+    def _appliable(self, run, head, acknowledged, result_round):
+        """Refuse unless what was confirmed is still what would be applied."""
+        if run.state != "ready":
+            raise FactoryError("not-appliable")
+        # A round can add objections to the same head, so it must be seen.
+        if run.head != head or result_round != run.rounds:
+            raise FactoryError("head-mismatch")
+        self._results(run)
+        if run.result is None:
+            raise FactoryError("not-appliable")
+        apply = run.result["apply"]
+        if any(b in ("checks", "review") for b in apply["blockers"]):
+            raise FactoryError("not-appliable")
+        if not all(acknowledged[need] for need in apply["needs"]):
+            raise FactoryError("ack-required")
 
     def _apply(self, run):
         outcome, link, context = None, None, None
@@ -3933,6 +3958,7 @@ class _Stages:
 
     def __init__(self, orchestrator, run, link, results=(), reports=None):
         self._orchestrator, self._run, self._link = orchestrator, run, link
+        self.epoch = run.epoch  # of the pass or round this is the context of
         self.run_id, self.base, self.head = run.id, run.base, run.head
         self.goal = run.goal
         plan = run.plan or {"tasks": [], "checks": [], "prepare": []}
@@ -3973,7 +3999,16 @@ class _Stages:
 
     def engine(self, operation, args, timeout):
         self.sent.add(operation)
+        key = self._link, args.get("side")
+        running = operation in ("stage-checks-open", "stage-check")
+        if running:  # until it answers, or its copy is confirmed stopped
+            with self._orchestrator.lock:
+                self._run.executing.add(key)
         reply = self._link.call(operation, args, timeout)
+        if (running and "error" not in reply) or (
+            operation == "stage-checks-close" and reply.get("stopped") is True
+        ):
+            self._orchestrator._executed(self._run, key.__eq__)
         if operation == "stage-apply" and reply.get("state") == "refused":
             self.refusal = reply.get("code")
         return reply
@@ -3981,30 +4016,47 @@ class _Stages:
     def run_agent(
         self, agent_id, role, prompt, *, source, access, again=None, accept=None
     ):
+        with self._orchestrator.lock:
+            if self.stale:  # an agent would open on another round's engine
+                raise _Cancelled
         return self._orchestrator._stage_agent(
             self._run, agent_id, role, prompt, source, access, again, accept
         )
 
+    @property
+    def stale(self):
+        """Whether the run moved on from what this context was made for."""
+        return self.epoch != self._run.epoch
+
     def rebase(self, base):
         """A move's newer commit is what everything from here works on."""
-        self._orchestrator._rebase(self._run, self._link, base)
+        self._orchestrator._rebase(self._run, self._link, base, self.epoch)
         self.base, self.checks = self._run.base, self._run.plan["checks"]
 
+    # Everything below writes to the run, so a context that is no longer its
+    # current one writes nothing: a stopped round's thread can still be here.
     def publish(self, result, diff):
-        self._orchestrator._publish(self._run, result, diff)
+        with self._orchestrator.lock:
+            if not self.cancelled():
+                self._orchestrator._publish(self._run, result, diff)
 
     def progress(self, stage, detail):
-        self._orchestrator._progress(self._run, stage, detail)
+        with self._orchestrator.lock:
+            if not self.stale:
+                self._orchestrator._progress(self._run, stage, detail)
 
     def cancelled(self):
-        return self._run.cancelled or self._orchestrator.closing
+        return self._run.cancelled or self._orchestrator.closing or self.stale
 
     def warn(self, code):
-        self._orchestrator._warn(self._run, code)
+        with self._orchestrator.lock:
+            if not self.cancelled():
+                self._orchestrator._warn(self._run, code)
 
     def check_output(self, name, text):
         with self._orchestrator.lock:
-            self._orchestrator._output(self._run, name, text)
+            if not self.cancelled():
+                self._orchestrator._output(self._run, name, text)
 
 
 def _stage_call(link, operation, args, timeout=600):
@@ -4396,6 +4448,8 @@ def _round_refusal(run, kind):
     """Why no round of ``kind`` can be started now, or ""."""
     if run.stash is not None or run.driving or run.restored or _recoverable(run):
         return "not-offered"
+    if run.executing:  # every round may run a check again
+        return "not-offered"
     result = run.result
     if (
         not _holds_results(run)
@@ -4464,7 +4518,12 @@ def _round_view(run):
         "fixes": run.fixes,
         "kind": run.kind,
         "outcome": outcome,
-        "text": protocol.round_text(run.kind, run.fixes, outcome, run.why),
+        "text": protocol.round_text(
+            run.kind,
+            run.fixes,
+            outcome,
+            protocol.UNSTOPPED_TEXT if run.executing and outcome else run.why,
+        ),
     }
 
 

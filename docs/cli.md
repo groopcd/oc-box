@@ -2815,7 +2815,10 @@ oc-box factory verify RUN_ID --confirm
 ```
 
 Only the checks without a result and the reviewers without a readable verdict run
-again, so neither a check nor a reviewer can be asked for another answer.
+again, so neither a check nor a reviewer can be asked for another answer. No
+round is offered while a check might still be running: Factory has to confirm
+first that its process has ended. Where the engine or container was lost before
+it could, the work stays readable, and `show` says why nothing more is offered.
 
 Each move and each verification has an allowance of its own, 150 model requests
 and 4 million tokens, and you start each one yourself; they are not limited in

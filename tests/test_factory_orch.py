@@ -3599,6 +3599,72 @@ class RoundFoundationTests(RoundCase):
         self.call("orch_stop", run_id=run_id)
 
 
+class RoundRaceTests(RoundCase):
+    """What happens between two steps of a request or a round."""
+
+    def round_while_asking_the_owner(self, run_id, body):
+        """Run a whole round while the next request checks the owner, without
+        the lock."""
+        ready, pending = self.host.owner_ready, [body]
+
+        def owner_ready():
+            if pending and threading.current_thread() is not self.orchestrator._ticker:
+                self.round(run_id, pending.pop())
+            return ready()
+
+        self.host.owner_ready = owner_ready
+
+    def test_an_apply_is_refused_when_a_round_finished_under_it(self):
+        for name, body in (
+            ("a new result", candidate()),
+            ("a new objection", candidate(findings=True, check="failed")),
+        ):
+            with self.subTest(name=name):
+                run_id = self.done()
+                apply = {"run_id": run_id, "head": HEAD}
+                apply |= {"ack_flags": False, "ack_findings": False}
+                self.round_while_asking_the_owner(run_id, body)
+                with self.assertRaises(factory_client.FactoryError):
+                    self.call("orch_apply", **apply)
+                time.sleep(0.2)
+                self.assertEqual(self.applied, [])
+                self.assertEqual(self.view(run_id)["state"], "ready")
+                self.call("orch_discard", run_id=run_id)
+
+    def test_what_a_stopped_round_sends_late_changes_nothing(self):
+        run_id = self.done(findings=True)
+        before = self.kept(run_id)
+        release, sent = threading.Event(), threading.Event()
+
+        def late(ctx):
+            release.wait(10)
+            try:
+                late_result = result()
+                late_result["head"] = HEAD2
+                late_result["apply"]["needs"] = []
+                ctx.publish(late_result, "late diff\n")
+                ctx.check_output("Unit", "late output\n")
+                ctx.progress("verify", "late progress")
+                ctx.warn("prepare")
+            finally:
+                sent.set()
+            return protocol.Outcome("unchanged")
+
+        self.round(run_id, late, wait=False)
+        self.until(lambda: self.view(run_id)["state"] == "building")
+        self.call("orch_stop", run_id=run_id)
+        stopped = self.view(run_id)
+        release.set()
+        self.assertTrue(sent.wait(10))
+        self.until(lambda: not self.orchestrator.runs[run_id].driving)
+        self.assertEqual(self.kept(run_id), before)
+        after = self.view(run_id)
+        self.assertEqual(
+            (after["warnings"], after["stages"]),
+            (stopped["warnings"], stopped["stages"]),
+        )
+
+
 class FixRoundTests(RoundCase):
     """Fix rounds through the real stage code, on the scripted engine."""
 
@@ -3927,6 +3993,7 @@ class VerifyRoundTests(RoundCase):
         self.addCleanup(patcher.stop)
         combined = {"head": HEAD, "conflicts": [], "settle": [], "resolvable": True}
         self.engines.override |= {
+            "stage-checks-close": lambda link, args: {"stopped": True},
             "stage-combine": lambda link, args: combined,
             "stage-describe": lambda link, args: {
                 "head": HEAD,
@@ -4023,6 +4090,74 @@ class VerifyRoundTests(RoundCase):
         self.refused(
             "not-offered", "orch_verify", run_id=run_id, head=HEAD, round=2
         )
+
+    def test_no_check_is_rerun_before_its_first_run_is_confirmed_over(self):
+        def lost(link, args):
+            if args["side"] == "head":  # not the try on the unchanged code
+                raise factory_orch_host.EngineFailure("engine", True)
+
+        self.engines.override["stage-check"] = lost
+        for name, closed, ended in (
+            ("unanswered", factory_orch_host.EngineFailure("engine", True), {}),
+            ("not stopped", {"stopped": False}, {"stopped": False}),
+            ("no word", {}, {}),
+        ):
+            with self.subTest(close=name):
+
+                def close(link, args, closed=closed):
+                    if isinstance(closed, Exception):
+                        raise closed
+                    return closed
+
+                self.engines.override["stage-checks-close"] = close
+                self.engines.override["end"] = lambda link, args, ended=ended: ended
+                run_id = self.start()
+                self.in_state(run_id, "failed")
+                time.sleep(0.2)
+                self.assertEqual(self.offered(run_id), [])
+                self.refused(
+                    "not-offered", "orch_verify", run_id=run_id, head=HEAD, round=1
+                )
+                self.assertIn("still be running", self.stage(run_id, "verify"))
+                self.call("orch_discard", run_id=run_id)
+
+    def test_an_engine_that_ends_stopped_confirms_what_it_ran(self):
+        def lost(link, args):
+            if args["side"] == "head":
+                raise factory_orch_host.EngineFailure("engine", True)
+
+        self.engines.override["stage-check"] = lost
+        self.engines.override["stage-checks-close"] = lambda link, args: {}
+        self.engines.override["end"] = lambda link, args: {"stopped": True}
+        run_id = self.start()
+        self.in_state(run_id, "failed")
+        self.until(lambda: "verify" in self.offered(run_id))
+
+    def test_a_round_whose_check_may_still_run_offers_no_other(self):
+        self.engines.replies["r2"] = "I cannot decide."
+        self.engines.base_fails = set()
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        self.assertIn("verify", self.offered(run_id))
+
+        def lost(link, args):
+            raise factory_orch_host.EngineFailure("engine", True)
+
+        self.engines.override["stage-check"] = lost
+        self.engines.override["stage-checks-close"] = lambda link, args: {}
+
+        def body(ctx):
+            ctx.engine("stage-check", {"side": "head", "argv": ["true"]}, 60)
+
+        run = self.orchestrator.runs[run_id]
+        with self.orchestrator.lock:
+            self.orchestrator._start_round(run, body, "verify")
+        self.until(lambda: not run.driving)
+        self.assertEqual(self.offered(run_id), [])
+
+    def stage(self, run_id, name):
+        stages = self.viewed(run_id)["stages"]
+        return next(s["detail"] for s in stages if s["id"] == name)
 
     def test_a_restart_keeps_unverified_work_blocked_and_offers_no_round(self):
         self.engines.replies["r2"] = "I cannot decide."

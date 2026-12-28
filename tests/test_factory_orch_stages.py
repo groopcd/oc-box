@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import json
 import os
@@ -7,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -16,6 +18,7 @@ from oc_box import factory_agent, factory_relay, factory_result, factory_termina
 from oc_box import factory_engine_stages as engine_stages
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_orch_stages as stages
+from test_factory_agent import processes_with
 from test_factory_sandbox import HOME, namespaces_available
 
 
@@ -97,6 +100,11 @@ class PlainAgent:
 
     def environment(self):
         return dict(GIT_ENV)
+
+    cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
 
     def collect(self, *, commit_leftovers=False):
         if commit_leftovers and git(self.clone, "status", "--porcelain"):
@@ -1257,6 +1265,21 @@ class SlotTests(SeamFixture):
         self.assertIn("line eighteen", changed)
         self.assertNotIn("line two", changed)
 
+    def test_keeping_the_same_head_again_never_loses_the_saved_one(self):
+        # A fixed result was saved but not yet mirrored: its slot is all there is.
+        self.call(self.round, "stage-round", head=self.first)
+        second = self.candidate()
+        self.call(self.round, "stage-describe", base=self.base)
+        self.call(self.round, "stage-keep", head=second)
+        # A verification of it ends as the same head, and dies while keeping it.
+        again = Engine(self.project, self.box.home, self.box.run_dir)
+        self.call(again, "stage-round", head=second)
+        self.call(again, "stage-describe", base=self.base, head=second)
+        with patch.object(engine_stages.os, "rename", side_effect=OSError("crash")):
+            with contextlib.suppress(OSError):
+                self.call(again, "stage-keep", head=second)
+        self.assertEqual(self.read(second), second)
+
     def test_an_abandoned_round_leaves_the_result_and_starts_over_cleanly(self):
         self.call(self.round, "stage-round", head=self.first)
         self.candidate()
@@ -1371,6 +1394,50 @@ class MoveTests(SeamFixture):
         self.assertEqual(moved["base"], new)
         self.apply(*self.adopt(moved))
         self.assertIn("line two", self.content())
+
+
+class CheckTeardownTests(SeamFixture):
+    """A check copy says it is over only once nothing of it runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(engine_stages._CHECK_COPIES.clear)
+
+    def call(self, operation, **args):
+        return engine_stages.HANDLERS[operation](self.box, args)
+
+    def open_base(self, prepare=()):
+        args = {"side": "base", "base": self.base, "prepare": list(prepare)}
+        return self.call("stage-checks-open", **args)
+
+    def test_close_confirms_only_what_it_stopped_and_removed(self):
+        self.open_base()
+        agent = self.box.agents[-1]
+        with patch.object(
+            agent, "cleanup", side_effect=factory_agent.AgentError("survivors")
+        ):
+            self.assertEqual(
+                self.call("stage-checks-close", side="base"), {"stopped": False}
+            )
+        self.assertEqual(
+            self.call("stage-checks-close", side="base"), {"stopped": True}
+        )
+        self.assertTrue(agent.cancelled)
+        self.assertEqual(
+            self.call("stage-checks-close", side="base"), {"stopped": False}
+        )
+
+    def test_a_copy_still_being_prepared_can_be_stopped(self):
+        closed = []
+
+        def preparing(agent, commands, **options):
+            closed.append(self.call("stage-checks-close", side="base"))
+            return []
+
+        with patch.object(PlainAgent, "prepare", preparing):
+            with contextlib.suppress(engine_stages.StageError):
+                self.open_base([["true"]])
+        self.assertEqual(closed, [{"stopped": True}])
 
 
 class StoredResultTests(unittest.TestCase):
@@ -1682,6 +1749,32 @@ class SandboxedStageTests(SeamFixture):
         os.makedirs(self.parent, exist_ok=True)
         super().setUp()
         self.box.home = HOME
+
+    def test_a_check_closed_while_it_runs_is_confirmed_over(self):
+        self.addCleanup(engine_stages._CHECK_COPIES.clear)
+
+        def call(operation, **args):
+            return engine_stages.HANDLERS[operation](self.box, args)
+
+        call("stage-checks-open", side="base", base=self.base, prepare=[])
+        nap = f"sleep 7{os.getpid()}"  # recognisable among all processes
+        argv = ["/bin/sh", "-c", f"touch started; {nap}"]
+        replies = []
+        thread = threading.Thread(
+            target=lambda: replies.append(call("stage-check", side="base", argv=argv)),
+            daemon=True,
+        )
+        thread.start()
+        marker = Path(self.box.agents[-1].clone, "started")
+        for _ in range(400):
+            if marker.exists() or not thread.is_alive():
+                break
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), replies)
+        self.assertEqual(call("stage-checks-close", side="base"), {"stopped": True})
+        self.assertEqual(processes_with(nap), [])
+        thread.join(20)
+        self.assertNotIn("state", replies[0])  # no verdict for what was cut off
 
     def test_combine_resolve_check_review_and_apply_in_the_real_sandbox(self):
         merged = LINES.replace("line 2\n", "both\n")
