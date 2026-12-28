@@ -25,7 +25,7 @@ else:
 CAPABILITY = "orchestrate"  # in the snapshot's capabilities
 # What else the snapshot's capabilities name, for options an older coordinator
 # would ignore rather than refuse.
-FEATURES = ("required-checks",)
+FEATURES = ("required-checks", "reviewer2")
 REQUEST_LIMIT = 16384
 REPLY_LIMIT = 64 * 1024
 LARGE_REPLY_LIMIT = 256 * 1024
@@ -322,6 +322,8 @@ REQUEST_WARNINGS = {
     "service": "Opens it to the whole run. A service that runs commands lets agents "
     "leave their sandbox.",
 }
+# What the form for a second reviewer model says.
+REVIEWER2_TEXT = "Its provider receives the changes and the project files it reads."
 # Shown where the run was started with it.
 SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages."
 KEPT_SUFFIX = "; changes kept"  # ends the summary of a run keeping failed work
@@ -820,6 +822,8 @@ def valid_request(action, payload):
     if type(payload) is dict:
         for name, key, check in (
             ("orch_start", "system_installs", _bool),
+            # Sent only for another model than the first reviewer's.
+            ("orch_start", "reviewer2_model", _match(MODEL)),
             ("orch_apply", "ack_replaced", _bool),
             # The rounds the result was read with, once the run has had any.
             ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
@@ -1150,7 +1154,11 @@ _RUN_FIELDS = {
     "approval": _choice(APPROVALS),
     "permissions": _choice(PERMISSIONS),
     "max_agents": _int(MIN_AGENTS, MAX_AGENTS),
-    "models": _object({role: _match(MODEL) for role in ROLES}),
+    # ``reviewer2`` only where the second reviewer has a model of its own.
+    "models": _object(
+        {role: _match(MODEL) for role in ROLES},
+        optional={"reviewer2": _match(MODEL)},
+    ),
     "warnings": _list(_choice(WARNINGS), len(WARNINGS), unique=True),
     "truncated": _bool,
     "stages": _list(

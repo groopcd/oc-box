@@ -23,6 +23,8 @@ REQUEST_LIMIT = 4096
 REPLY_LIMIT = 64 * 1024
 STATUS_REPLY_LIMIT = 96 * 1024
 VERSION = 1
+# Options of a request that a coordinator from before them calls invalid.
+NEWER_OPTIONS = {"orch_start": ("reviewer2_model",)}
 
 ERRORS = {
     "unavailable": "Factory is not available for this workspace.",
@@ -245,6 +247,10 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
         # An older coordinator calls every action it does not know invalid.
         if error.code == "invalid" and _lacks_orchestrator(workspace_id, state_root):
             raise FactoryError("orch-unsupported") from None
+        if error.code == "invalid" and any(
+            key in payload for key in NEWER_OPTIONS.get(action, ())
+        ):
+            raise FactoryError("orch-outdated") from None
         # It takes a newer action for a legacy one, refused without its window.
         if action in ("orch_delete", "orch_clear") and error.code in (
             "invalid",

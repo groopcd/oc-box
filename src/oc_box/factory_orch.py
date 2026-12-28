@@ -976,6 +976,9 @@ class Orchestrator:
         runs = []
         for run in map(_before, self.runs.values()):
             facts = {key: getattr(run, key) for key in _SAVED if key != "agents"}
+            # Without a second reviewer's: the agents list holds its model, and
+            # older releases take no further key.
+            facts["models"] = {role: run.models[role] for role in protocol.ROLES}
             facts["agents"] = [
                 {
                     "id": agent.id,
@@ -1381,7 +1384,10 @@ class Orchestrator:
     def _add_agent(self, run, ident, role, name, **fields):
         with self.lock:
             self._check(run)
-            agent = RunAgent(ident, role, name, run.models[role], **fields)
+            model = run.models[role]
+            if ident == "r2":  # without one, the same as the first
+                model = run.models.get("reviewer2", model)
+            agent = RunAgent(ident, role, name, model, **fields)
             run.agents[ident] = agent
             self._touch(run)
             return agent
@@ -1964,7 +1970,9 @@ class Orchestrator:
             if info.get("sandbox") is not None:
                 raise _Fail("sandbox")
             self._stage_call(run, link, "stage-round", {"head": head})
-            models = {run.models["builder"], run.models["reviewer"]}
+            models = {
+                model for role, model in run.models.items() if role != "planner"
+            }
             link.call("resolve", {"models": sorted(models)}, 120)
             with self.lock:
                 self._check(run)
@@ -3371,6 +3379,9 @@ class Orchestrator:
             if unfinished >= protocol.UNFINISHED_RUNS:
                 raise FactoryError("orch-limit")
             models = {role: payload[role + "_model"] for role in protocol.ROLES}
+            second = payload.get("reviewer2_model")
+            if second and second != models["reviewer"]:
+                models["reviewer2"] = second
             if self._catalog is not None:
                 refused = [ref for ref in models.values() if not self._usable(ref)]
                 if refused:

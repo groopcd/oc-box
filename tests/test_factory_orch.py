@@ -2201,6 +2201,92 @@ class RequiredCheckTests(OrchestratorCase):
         self.in_state(self.start(), "ready")
 
 
+class SecondReviewerTests(OrchestratorCase):
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(
+            factory_orch.factory_orch_stages,
+            "run_combine_and_verify",
+            self.reviewed,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def reviewed(self, ctx):
+        self.failed = []
+        for agent in ("r1", "r2"):
+            try:
+                ctx.run_agent(
+                    agent, "reviewer", "Review.", source="combined", access="read-only"
+                )
+            except Exception:
+                self.failed.append(agent)
+        return self.combine(ctx)
+
+    def opened(self):
+        return [self.engines.called("open", agent)[-1] for agent in ("r1", "r2")]
+
+    def test_the_second_reviewer_runs_the_chosen_model(self):
+        run_id = self.start(reviewer2_model="x/m#high")
+        run = self.in_state(run_id, "ready")
+        self.assertEqual([a["ref"] for a in self.opened()], ["x/m", "x/m#high"])
+        self.assertEqual(run["models"]["reviewer2"], "x/m#high")
+        self.assertIn("x/m#high", self.engines.called("resolve")[0]["models"])
+        # The saved run keeps the shape every release reads.
+        saved = self.registration.parent / "factory" / protocol.STATE_FILE
+        (facts,) = json.loads(saved.read_text())["runs"]
+        self.assertEqual(set(facts["models"]), set(protocol.ROLES))
+        self.assertEqual(
+            {a["id"]: a["model"] for a in facts["agents"]}["r2"], "x/m#high"
+        )
+        self.shut_down()
+        self.start_coordinator()
+        self.assertEqual(self.view(run_id)["state"], "ready")
+
+    def test_the_same_model_is_left_out_and_an_unusable_one_refused(self):
+        run_id = self.start(reviewer2_model="x/m")
+        run = self.in_state(run_id, "ready")
+        self.assertNotIn("reviewer2", run["models"])
+        self.assertEqual([a["ref"] for a in self.opened()], ["x/m", "x/m"])
+        self.call("orch_models")
+        self.until(lambda: self.call("orch_models")["state"] == "ready")
+        self.refused(
+            "orch-models", "orch_start", **self.start_arguments(reviewer2_model="x/o")
+        )
+
+    def test_the_command_line_names_it_and_leaves_out_the_same(self):
+        box = SimpleNamespace(state_root=lambda: self.root / "state", BoxError=ValueError)
+        for second, sent in (("x/m#high", "x/m#high"), ("x/m", None)):
+            args = factory_cli.parser().parse_args(
+                ["goal", "--model", "x/m", "--reviewer2", second, "--approval", "start"]
+            )
+            with (
+                patch.object(factory_cli, "_read_text", return_value="Do it."),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                factory_cli._orchestrate(
+                    box, factory_client, self.registration, {"id": WORKSPACE}, args
+                )
+            run_id = output.getvalue().split()[3]
+            run = self.in_state(run_id, "ready")
+            self.assertEqual(run["models"].get("reviewer2"), sent)
+
+    def test_an_older_coordinator_is_named_as_such(self):
+        real = factory_client._exchange
+
+        def older(workspace_id, action, payload, *args):
+            if "reviewer2_model" in (payload or ()):
+                raise factory_client.FactoryError("invalid")
+            return real(workspace_id, action, payload, *args)
+
+        with patch.object(factory_client, "_exchange", older):
+            self.refused(
+                "orch-outdated",
+                "orch_start",
+                **self.start_arguments(reviewer2_model="x/m#high"),
+            )
+
+
 class PlannedSetupTests(OrchestratorCase):
     """The plan says what builders get of the workspace's MCP servers."""
 

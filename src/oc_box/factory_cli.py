@@ -111,6 +111,12 @@ def _orchestrator_commands(command, run_command):
             help=f"{role} override as provider/model or provider/model#variant",
         )
     goal.add_argument(
+        "--reviewer2",
+        metavar="MODEL",
+        help="another model for the second reviewer; its provider receives the "
+        "changes and the project files it reads (default: the first one's)",
+    )
+    goal.add_argument(
         "--approval",
         choices=("ask", "start"),
         default="ask",
@@ -353,6 +359,8 @@ def _print_run(protocol, run):
         f"Base: {run['base']}  Plan: {run['approval']}  Permissions: "
         f"{run['permissions']}  Agents at once: {run['max_agents']}"
     )
+    if second := (run.get("models") or {}).get("reviewer2"):
+        print(f"Second reviewer: {second}. {protocol.REVIEWER2_TEXT}")
     if run.get("system_installs"):
         print(protocol.SYSTEM_INSTALLS_TEXT)
     if latest := run.get("round"):
@@ -657,6 +665,8 @@ def _orchestrate(box, client, path, data, args):
             role: getattr(args, role) or args.model
             for role in ("planner", "builder", "reviewer")
         }
+        if args.reviewer2 is not None:
+            models["reviewer2"] = args.reviewer2
         if not all(m and client.MODEL.fullmatch(m) for m in models.values()):
             raise box.BoxError(
                 "Choose a model with --model, or for each of --planner, --builder "
@@ -757,6 +767,8 @@ def _orchestrate(box, client, path, data, args):
         }
         if args.supervisor_installs:
             payload["system_installs"] = True
+        if payload.get("reviewer2_model") == payload["reviewer_model"]:
+            del payload["reviewer2_model"]
         run_id = write("orch_start", payload, view)["run_id"]
         print(f"Factory run started: {run_id}")
         print(f"Follow it with: oc-box factory show {run_id}")
