@@ -1022,8 +1022,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     (`_carry`) and asks only for what is missing: neither a check nor a reviewer
     can be re-rolled.
   - `orch_apply` releases the lock for the owner check, so it checks the run,
-    head, rounds, blockers and acknowledgements again under the lock that enters
-    `applying` (`_appliable`).
+    head, rounds, write set, blockers and acknowledgements again under the lock
+    that enters `applying` (`_appliable`).
   - A `_Stages` context belongs to one pass or round (`run.epoch`): once the run
     moved on it is cancelled and writes nothing, since a stopped round's thread
     can still be in it. `stage-keep` never removes a readable slot, which may be
@@ -1209,23 +1209,40 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   start short-lived engines itself to reread `ready` results after a restart and
   to remove leftovers. An engine ends on end of input or 60 seconds without a
   ping, after any apply in progress.
-- **Factory apply journal (`factory_engine_stages.py`):** `apply` and `recover`
-  are the only code that writes the user's checkout. They run in the container
-  outside the sandbox and only on the user's request. They write files
-  themselves, not with `git apply`; Git runs only to read, with hooks and
-  fsmonitor off, and user settings such as `core.filemode` are only looked up.
-  - Rederive the changes from the stored bundle in a fresh sandbox; they must
-    match the approved head and the digest recorded when the diff was shown.
-  - Persist `applying` before anything is sent, hold workspace admission, and
-    never exit while either writes. Any doubt is `uncertain`; never retry.
+- **Factory results are verified and written on the host**
+  (`factory_writeset.py`, `factory_checkout.py`, `factory_gitstate.py`,
+  `factory_orch_host.py`; see [the design](plans/factory-host-apply.md)).
+  Everything in the container is hostile, the engine and everything below the
+  project folder, `.git` included, while the host writes.
+  - The engine only exports a result (`stage-export`). The host hashes every Git
+    object itself and takes each old mode and object from a walk that starts at
+    the base commit ID it already holds. File list, flags, blockers and diff are
+    derived there; the engine's report may add the `ignored` and `git-hook`
+    flags, never remove one. Never show or apply anything else as the result.
+  - A confirmation names the digest of the write set it showed (`write_set`), a
+    head being only a name the workspace gave. The coordinator writes the object
+    it holds, rechecked under the lock that enters `applying`; it never fetches
+    the content again. A client without a digest must not apply.
+  - The host runs no Git on a project. `.git` must be a real folder there without
+    `commondir`; what is read from it goes through no link, with size limits,
+    and never widens what is written.
+  - Open every path one component at a time without following links, never
+    write into an existing inode, create with `O_EXCL`, refuse paths below the
+    container's mounts, and pin the root to the workspace's recorded filesystem
+    identity. Never write through links, into `.git`, or into submodules.
   - Refuse, changing nothing, when HEAD moved, a merge, rebase, cherry-pick or
     revert is in progress, a changed path is edited, staged or obstructed, or a
-    file cannot be replaced safely. Never write through links, into `.git`, or
-    into submodules.
-  - Lock and journal inside the Git folder, synced before the first change. Move
-    originals aside by rename and add new files by hard link, so nothing is
-    overwritten. Rollback is uninterruptible, works from the journal and the
-    disk, and never replaces or deletes a later edit by the user.
+    file cannot be replaced safely.
+  - After writing, read every written and removed path back and compare it with
+    the files made and the approved content; anything else fails the apply.
+  - Persist `applying` before anything is written, hold workspace admission, and
+    never exit while writing. Any doubt is `uncertain`; never retry.
+  - The journal is written to the host's Factory state before the first change
+    and recovery follows only that; the copy in the Git folder is for older
+    releases. A journal with no host copy is theirs: recover it with the engine
+    (`stage-recover`), never on the host. Move originals aside by rename and add
+    new files by hard link. Rollback is uninterruptible, never replaces or
+    deletes a later edit, and reports every path that does not hold what it held.
   - An unfinished journal refuses every later apply until the user runs
     recovery, which is safe to repeat.
   - Known, accepted limit: the host's confirmation names the result, but this

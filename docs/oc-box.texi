@@ -776,7 +776,7 @@ oc-box factory answer RUN_ID q1 once
 oc-box factory diff RUN_ID
 oc-box factory fix RUN_ID --confirm
 oc-box factory move RUN_ID --confirm    # after apply found HEAD moved
-oc-box factory apply RUN_ID --head HEAD_COMMIT
+oc-box factory apply RUN_ID --head HEAD_COMMIT --write-set DIGEST
 @end example
 
 Options of @code{goal}:
@@ -1020,7 +1020,7 @@ A plan or review that cannot be read is asked for once more, saying what was wro
 
 A plan or a question is approved or allowed only after all of it has been on screen, a second after the last row. Jumping to the end does not count, nor do rows under a dialog or a toast. Stop, discard and remove use a list that starts on keeping what there is. A finished run that keeps no results is only removed.
 
-**Apply** is confirmed on your computer, not inside the workspace: @code{y} pauses OpenCode, and the host's own screen shows the results, the changes to flagged files, the replaced checks and the reviewers' objections, then asks for a random code. Factory applies nothing without it. The code names the result, but Factory inside the workspace container writes the files, so a hostile program in the container could write something other than what was shown. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone, unless saved run reports are on (see @code{factory — saved run reports}); where they are gone, it says so and offers the whole diff there.
+**Apply** is confirmed on your computer, not inside the workspace: @code{y} pauses OpenCode, and the host's own screen shows the results, the changes to flagged files, the replaced checks and the reviewers' objections, then asks for a random code. Nothing is applied without it. That screen lists every file apply writes, as your computer checked it; type @code{d} instead of the code to read the whole diff first. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone, unless saved run reports are on (see @code{factory — saved run reports}); where they are gone, it says so and offers the whole diff there.
 
 An apply that did not finish is recovered on your computer. The run's screen shows the command, @code{oc-box factory recover RUN_ID}, to run in the project folder.
 
@@ -1130,11 +1130,17 @@ Each Git and helper process that reads what agents wrote, in their sandboxes or 
 
 Reading back and applying the largest results takes a few minutes and up to about 650 MiB of the workspace's memory.
 
-@code{apply RUN_ID --head HEAD_COMMIT}, with the head that @code{show} prints, writes the result into your working tree. Nothing is staged or committed; new files appear as untracked. The workspace must be open.
+Your computer writes the result, not the workspace. The workspace only hands over the changed files as data; your computer checks them against the commit the run started from, makes the file list, flags and diff itself, keeps that exact set and writes it when you confirm. What @code{diff}, the screens and Studio show is what is written. @code{apply} names that set as well as the commit, with the command @code{show} prints:
 
-This has a known, accepted limit. The head you give, or the code you type on your computer, names the result, but Factory inside the workspace container writes the files, so a hostile program in the container could write something other than what was shown. The refusals and the recovery below are that same Factory's work.
+@example
+oc-box factory apply RUN_ID --head HEAD_COMMIT --write-set DIGEST
+@end example
 
-Apply refuses and leaves your files unchanged when:
+A Factory still running from before an upgrade cannot do this, and apply says to stop the workspace and start it again.
+
+The check results and reviewers' verdicts are what the workspace reports: a program in the workspace could forge them, so judge the diff. The workspace can also still change your project folder and its @code{.git} before and after an apply, as it always could; review with @code{git diff} before you commit.
+
+Apply writes the reviewed changes into your working tree. Nothing is staged or committed; new files appear as untracked. The workspace must be open. Apply refuses and leaves your files unchanged when:
 
 @itemize @bullet
 @item
@@ -1148,12 +1154,14 @@ An untracked or ignored file is in the way.
 @item
 A file it would change is over 256 MiB in your checkout.
 @item
-A file cannot be replaced safely, for example because of its filesystem or access rules.
+A file cannot be replaced safely, for example because of its filesystem or access rules, or because the workspace has a volume mounted over it.
+@item
+@code{.git} is not a folder in the project, as in a linked worktree or a submodule, or the index is split (@code{git update-index --no-split-index} joins it).
 @end itemize
 
-Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label, or an IMA or EVM signature, on it is not kept. Apply refuses a file with any other @code{security.} attribute, such as Samba or Smack access rules or file capabilities, and also a file whose SELinux label does not let the workspace replace it.
+Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label, or an IMA or EVM signature, on it is not kept. Apply refuses a file with any other @code{security.} attribute, such as Samba or Smack access rules or file capabilities.
 
-If an apply was interrupted, @code{show} offers @code{recover RUN_ID}. It puts your original files back, or confirms that the apply had finished. Files you changed since are kept, and an original that cannot return to its place is saved in @code{oc-box-saved} inside the Git folder. Do not delete the @code{oc-box-apply} files there by hand. An apply whose outcome could not be confirmed leaves the run @code{uncertain}: check your checkout, then recover. @code{discard} removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
+If an apply was interrupted, @code{show} offers @code{recover RUN_ID}. It puts your original files back, or confirms that the apply had finished. Your computer keeps its own record of the apply, out of the workspace's reach, and follows only that. An apply left unfinished by an earlier release is recovered in the workspace, as it was made there. Files you changed since are kept, and an original that cannot return to its place is saved in @code{oc-box-saved} inside the Git folder. Do not delete the @code{oc-box-apply} files there by hand. An apply whose outcome could not be confirmed leaves the run @code{uncertain}: check your checkout, then recover. @code{discard} removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
 
 @code{v2.1.338.dev0} could discard such a run, which took away its @code{recover}. Your original files are still in @code{oc-box-apply} inside the Git folder: take another run as far as @code{apply}, which then reports the unfinished apply and offers @code{recover}.
 

@@ -1,0 +1,225 @@
+# Factory: the host checks and writes an apply
+
+Built on `feat/factory-host-apply`, from `feat/factory-phase4` (`1865cad1`).
+
+## Problem
+
+The user types a code on the host, but the engine inside the workspace container
+computes the digest, decides what the preconditions are and writes the files. A
+hostile container can write something other than what was shown.
+
+## Threat model
+
+Hostile: every process in the container (the engine included), the workspace
+home (stored bundles, state, the engine's own modules), and **everything under
+the project folder, `.git` included**, which the container can change at any
+moment, also while the host is writing.
+
+Trusted: the host kernel, Podman's isolation, the user's Python and oc-box on the
+host, the private workspace state folder on the host (registry, Factory state),
+and the host screens.
+
+The new risk: the writer now runs with the user's full rights on the host. A
+mistake there is worse than the bug being fixed, so the writer must never reach
+anything outside the project folder, whatever the container does.
+
+## Approach
+
+1. The engine **exports** the result as data: new contents, plus the Git objects
+   that prove what the base commit holds.
+2. The coordinator (host) **verifies** it and derives everything the user is
+   shown: file list, line counts, flags, blockers and the diff. It keeps the
+   verified write set in memory and computes its digest.
+3. The confirmation **names that digest**.
+4. The coordinator **writes** exactly the held bytes, then reads them back.
+
+The engine no longer writes the checkout for an apply (`stage-apply` and
+`stage-diff` are removed). No Git runs on the host.
+
+### Rejected
+
+- *Host Git on the project*: `.git/config`, hooks, filters and fsmonitor are
+  container-written, so this is a way to run code on the host; and it needs Git
+  on the host.
+- *Let the engine write, then check and revert*: unapproved content lands first
+  and reverting races the same processes.
+- *Pause the container while writing*: breaks "never start or stop a
+  container", needs cgroup support, and guarantees nothing once unpaused.
+
+## Reading and verifying the result
+
+`stage-export` pages one JSON document prepared by the preceding
+`stage-describe`:
+
+```json
+{"version": 1,
+ "objects": [["commit", "<base64>"], ["tree", "<base64>"], ["blob", "<base64>"]],
+ "entries": [["path", "100644", "<base64 new content>"], ["gone", null, null]],
+ "crlf": ["path"], "filemode": true}
+```
+
+- The host computes each object's ID itself (`<type> <size>\0<content>`, SHA-1
+  or SHA-256 as the base commit's length says) and never takes a label.
+- From the **base commit ID it already holds** it walks commit → root tree →
+  subtrees. The old mode and object ID of every path come from that walk, never
+  from the engine. A missing tree is an error. (A Merkle proof: without a hash
+  second preimage the container cannot claim other old content.)
+- Old blobs (up to 1 MiB each, 32 MiB in all) are only for the diff; one is used
+  only under the ID the walk proved.
+- Limits: 5000 entries, 32 MiB new content, 150 MiB export, path depth and
+  length as before. A no-change entry, duplicate path or file-below-file is
+  refused.
+- Blocked, as before and now on the host: unsafe paths (`.git` in any spelling,
+  control and format characters, `..`), submodules and `.gitmodules`, links that
+  leave the tree, folders Git would read as a repository, and `.oc-box-id` at
+  the top (the host's workspace marker; new).
+- Flags come from the host's own classification. The engine's "ignored" and
+  "git-hook" flags, which need Git configuration, are added on top: it can add a
+  warning, never remove one.
+- The diff is rendered on the host with `difflib`. Beyond a size limit, per file
+  and for the whole result, a changed stretch is shown as removed and added
+  whole, so crafted content cannot stall the coordinator or hide anything. Binary and large files are summed up and
+  flagged, as before.
+
+The export carries no claim the host relies on except "these are the new bytes",
+and those are exactly what is shown and written. `crlf` (paths Git checks out
+with CRLF, by attributes and configuration) and `filemode` are **hints** for the
+cleanliness check, outside the digest, so the host needs neither Git nor a
+configuration parser. A false `crlf` can only make the host accept a file that
+equals the committed text with every line ending in CRLF, and it then keeps
+those endings. A false `filemode` can only make it ignore an execute bit.
+
+## Binding the confirmation
+
+- Digest: the existing `oc-box-factory-apply-v1` hash over base, and per path the
+  proven old `(mode, ID)`, new mode and SHA-256 of the new content.
+- A run view asked with `writes` carries `result.write_set`.
+- `orch_apply` carries `write_set`. The coordinator refuses (`write-mismatch`)
+  unless it equals the digest of the write set it holds for that head, checked
+  again under the lock that enters `applying`. The held object is what is
+  written; nothing is fetched again.
+- Clients send the digest **of the view they showed**. The CLI takes
+  `--write-set`, printed by `factory show`, because `--head` alone names a label
+  the container chose.
+
+## Writing safely
+
+The writer is the existing journaled writer (originals renamed aside, new files
+hard-linked in), moved to `factory_checkout.py` and fed from host-read facts.
+The staging folder is inside the checkout, so the final check compares each
+written path with the file the host **created** (by inode, content and mode),
+not with whatever is in the staging folder by then.
+
+- **Root**: the registered project folder, opened without following links, and
+  matched against the recorded filesystem identity of the workspace through that
+  same descriptor.
+- **Paths**: every component opened relative to the previous descriptor with
+  `O_NOFOLLOW`; no `..`. A folder swapped for a link fails. A rename cannot take
+  an opened folder out of the project: rename does not cross mounts.
+- **Git folder**: `.git` must be a real folder in the project, without
+  `commondir`. A `.git` file (linked worktree, submodule) or link is refused:
+  following it would let the container choose where the host writes. Apply could
+  not work there before either (rename across mounts fails).
+- **Mounts**: paths below a mount the container has inside the project (added
+  volumes, read-only ones included) are refused; so is another device, as
+  before. The host must not write where the container sees something else.
+- **Modes**: only `100644`, `100755`, `120000`; no set-ID or other bits. An
+  existing file keeps its permissions and attributes, only execution changes.
+- **Hard links**: no existing inode is ever written into. Files the host makes
+  inside the project are created `O_EXCL`. A file another name also points to is
+  replaced, the other name keeps its content.
+- **Owners**: a file of another user is refused.
+- **Special files**: reads use `O_NONBLOCK` and require a regular file, with
+  size limits, so a FIFO or endless file cannot hang or exhaust the host.
+
+### What the host reads from `.git`
+
+All of it is container-written, so it only serves to avoid surprising an honest
+user; none of it can widen what is written or where.
+
+- `HEAD`, loose refs, `packed-refs`, and the reftable format (which leaves
+  `refs/heads/.invalid` in `HEAD`): must be at base.
+- The index (versions 2–4): affected paths must be staged as at base. A split
+  index is refused (it cannot be checked).
+- A merge, rebase, cherry-pick or revert in progress refuses.
+- CRLF: a file named in the `crlf` hint that equals the committed content with
+  every line ending in CRLF counts as clean and is written with CRLF.
+- `config` is not read.
+
+The data-loss guarantee does not rest on any of that: each file to be replaced
+must hold the **proven** base content.
+
+### Concurrent changes
+
+A file is renamed aside and then compared, so an edit made since the check is
+seen; new files are added with a link that fails if the name is taken. After
+writing, HEAD, the originals and now **every written and removed path** are read
+again; a difference rolls the apply back, keeps what someone else wrote, and
+reports "Files changed during apply were kept".
+
+This cannot stop a process in the running container from changing a file a
+moment later. No writer can while that process has write access to the folder.
+The promise is: apply writes exactly what was confirmed and nothing else, and
+says when the checkout did not hold it when it finished.
+
+## Recovery
+
+- Before moving anything the host writes the journal to **its own** Factory state
+  folder (`apply-journal.json`), and the same journal into `.git/oc-box-apply/`
+  as before, so that an older release can recover after a downgrade.
+- The host recovers only from its own journal; the copy in the project is never
+  followed. Originals in `.git/oc-box-apply/old` are restored as before; a
+  changed one is set aside. Afterwards every path is compared with the committed
+  content and whatever differs is named, so a deleted or altered backup is
+  reported, not taken as success. Git holds the originals in any case.
+- A journal with no host copy is from an older release (or planted): it is
+  recovered **inside the container** by the engine, as before. The host never
+  acts on instructions the container wrote.
+- An interrupted apply keeps the run `uncertain`/blocked and offers recovery, as
+  now. `close()` and SIGTERM wait for a running apply.
+
+## What the user sees
+
+The host confirmation screen:
+
+- the file list, flags and diff are the host's; every file is listed, also past
+  the 200 a view holds; `d` at the code prompt reads the whole diff;
+- one line saying the files were checked on this computer, and that checks and
+  reviews are what the workspace reported;
+- the same code; new refusals are worded (`write-mismatch`, `apply-outdated`).
+
+Textual, Studio and the Factory screens in OpenCode show the coordinator's data,
+so they show the host's list and diff with no change of their own. Apply stays
+impossible from the container.
+
+## Older runs and releases
+
+- Results stored by earlier releases are read through the new describe and export;
+  nothing is migrated. A ready run is verified when loaded.
+- An unfinished apply of an older release is recovered in the container.
+- A coordinator still running an older release cannot give a digest: new screens
+  refuse to apply and say to stop and start the workspace.
+- Screens of an older release send no digest: refused by the new coordinator.
+
+## What stays trusted, and what this does not fix
+
+- The container keeps write access to the project and `.git`. It can edit files
+  before or after an apply, and plant Git hooks or configuration that run when
+  the user runs Git **on the host**. That is how oc-box mounts projects and is
+  unchanged; review with `git diff` remains the user's job.
+- Check results and reviewer verdicts are reports from the workspace. A hostile
+  container can forge them. They are advice; the host-checked diff is the fact.
+- Which commit is the base is reported by the workspace when a run starts. It is
+  shown, the diff is exact against it, and files must hold it.
+- The OpenCode screens run in the container. Only the host screen is evidence.
+
+## Behaviour changes to know
+
+- `factory apply` needs `--write-set`.
+- A split index, a linked worktree or submodule checkout (`.git` as a file) and
+  paths under a container mount are refused.
+- While a coordinator from before an upgrade runs, apply is refused.
+- A checkout whose Git folder the host user cannot write is refused.
+
+No maintainer-only decision blocks this. Two further steps would need one:
+pausing the container while writing, and mounting `.git` read-only.
