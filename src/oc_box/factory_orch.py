@@ -13,6 +13,7 @@ where the host user turned them on, is the one exception; it is read back only t
 show a reopened result's review and check details.
 """
 
+import base64
 import collections
 import contextlib
 import copy
@@ -76,6 +77,7 @@ _STASHED = (
     "result",
     "diff",
     "outputs",
+    "shots",
     "checks_passed",
     "checks_replaced",
     "reviews",
@@ -189,6 +191,16 @@ Limits in bytes: title 80, summary 400, name 32 (each different), goal 1500 (com
 
 The goal:
 {goal}"""
+
+_SCREENSHOTS = (
+    " A check may also take screenshots of a web page the project serves. Its argv "
+    'is ["oc-box-screenshot", "http://127.0.0.1:PORT/PATH", "--size=1280x800", '
+    '"--size=390x844", "--wait=CSS-SELECTOR", "--", the server command]; --size and '
+    "--wait are optional. It starts the command, loads the page offline in a headless "
+    "Chromium and fails on an HTTP error, an uncaught script error or a missing "
+    "selector; nothing from the internet loads. The reviewers and the user see the "
+    "pictures. Use one when the task changes what a served page shows."
+)
 
 _PLAN_AGAIN = """Your plan could not be used: {problem} Reply again with only the whole JSON object in a ```json block, keeping within every limit (they are in bytes)."""
 _ASK_NOTE = """
@@ -752,6 +764,7 @@ class Run:
         self.requests = []
         self.notes, self.note_sequence = [], 0
         self.result, self.diff, self.outputs = None, "", {}
+        self.shots = {}  # check name: [(size, PNG)], beside its output
         self.checks_passed, self.reviews = None, []
         self.checks_replaced = False  # the planner changed a check's command
         self.checkout_blocked = False
@@ -1719,7 +1732,9 @@ class Orchestrator:
         prompt = _PLANNER.format(
             goal=run.goal,
             max_agents=run.max_agents,
-            copy=_copy_contents(files) + _planner_limits(run),
+            copy=_copy_contents(files)
+            + _planner_limits(run)
+            + (_SCREENSHOTS if info.get("screenshots") is True else ""),
             required=_required_note(run.required),
         )
         if run.ask_first:
@@ -2055,6 +2070,7 @@ class Orchestrator:
         run.driving = True
         run.state, run.reason, run.keeps_work = _ROUND_STATE[kind], None, False
         run.result, run.diff, run.outputs, run.reviews = None, "", {}, []
+        run.shots = {}
         run.checks_passed, run.checks_replaced = None, False
         run.details, run.warnings = {}, list(run.warnings)
         run.failed_stage = run.failure = None
@@ -2471,10 +2487,18 @@ class Orchestrator:
                     agent.latest = why or _REVIEW_WORDS[review["decision"]]
             self._touch(run)
 
-    def _output(self, run, name, text):
+    def _output(self, run, name, text, shots=()):
         data = protocol.visible(str(text)).encode()[-protocol.OUTPUT_TAIL :]
         name = protocol.clip(name, protocol.NAME_BYTES)  # as the view lists it
         run.outputs[name] = data.decode("utf-8", "ignore")
+        run.shots.pop(name, None)
+        kept = sum(len(png) for taken in run.shots.values() for _, png in taken)
+        fitting = []
+        for size, png in shots:
+            if (kept := kept + len(png)) <= protocol.RUN_SHOT_BYTES:
+                fitting.append((size, png))
+        if fitting:
+            run.shots[name] = fitting
 
     def _progress(self, run, stage, detail):
         with self.lock:
@@ -3425,6 +3449,27 @@ class Orchestrator:
             text, after = protocol.page(run.outputs[check], offset)
             return {"text": text, "next": after}
 
+    def _orch_shot(self, run_id, check, number, offset):
+        with self.lock:
+            run = self._find(run_id)
+            if run.restored and check not in run.outputs:
+                raise FactoryError("output-lost")  # never saved
+            self._results(run)
+            shots = run.shots.get(check, ())
+            if number >= len(shots):
+                raise FactoryError("not-found")
+            size, png = shots[number]
+        text = base64.b64encode(png).decode("ascii")
+        after = offset + protocol.SHOT_PAGE
+        if offset >= len(text):
+            raise FactoryError("not-found")
+        return {
+            "size": size,
+            "count": len(shots),
+            "data": text[offset:after],
+            "next": after if after < len(text) else None,
+        }
+
     def _orch_transcript(self, run_id, agent_id, offset):
         with self.lock:
             agent = self._agent(self._find(run_id), agent_id)
@@ -3838,10 +3883,11 @@ class Orchestrator:
     def _orch_verify(self, run_id, head, round):
         def prepare(run):
             previous, outputs = run.result, dict(run.outputs)
+            shots = dict(run.shots)
 
             def body(ctx):
                 for name, output in outputs.items():  # of checks not run again
-                    ctx.check_output(name, output)
+                    ctx.check_output(name, output, shots.get(name, ()))
                 return factory_orch_stages.run_verify(ctx, previous)
 
             return body
@@ -3885,6 +3931,7 @@ class Orchestrator:
             run = self._unstoppable(run_id)
             if run.stash is None:  # a round's stop keeps the previous result
                 run.result, run.diff, run.outputs = None, "", {}
+                run.shots = {}
             self._end(run, "stopped")
         return {"ok": True}
 
@@ -3914,6 +3961,7 @@ class Orchestrator:
             if run.removing or (run.removed and run.state in ("applied", "discarded")):
                 raise FactoryError("not-stoppable")
             run.result, run.diff, run.outputs = None, "", {}
+            run.shots = {}
             run.verify = run.keeps_work = False
             if run.state != "applied":
                 run.state, run.reason = "discarded", None
@@ -4095,7 +4143,7 @@ class Orchestrator:
                     run.details["apply"] = "The workspace was not ready; try again"
             if outcome.state == "applied":
                 run.state, run.reason = "applied", None
-                run.diff, run.outputs = "", {}
+                run.diff, run.outputs, run.shots = "", {}, {}
                 run.result = None
                 run.details.pop("apply", None)
             elif outcome.state == "ready" or (
@@ -4157,6 +4205,7 @@ class Orchestrator:
             elif outcome.state == "applied":  # only ever for this run's head
                 run.state, run.reason = "applied", None
                 run.result, run.diff, run.outputs = None, "", {}
+                run.shots = {}
             else:  # originals are back; applying again checks the files first
                 run.state, run.reason = "ready", None
                 run.interrupted, run.checkout_blocked = unfinished, False
@@ -4524,10 +4573,10 @@ class _Stages:
             if not self.cancelled():
                 self._orchestrator._warn(self._run, code)
 
-    def check_output(self, name, text):
+    def check_output(self, name, text, shots=()):
         with self._orchestrator.lock:
             if not self.cancelled():
-                self._orchestrator._output(self._run, name, text)
+                self._orchestrator._output(self._run, name, text, shots)
 
 
 def _before(run):

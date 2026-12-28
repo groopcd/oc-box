@@ -1,0 +1,498 @@
+"""Factory screenshot checks: load a page the project serves and take pictures.
+
+A check whose program is ``oc-box-screenshot`` is run by this file, which the
+engine passes to ``python3 -I -B -c`` inside the offline agent sandbox: it
+starts the server command, loads the page in headless Chromium over the DevTools
+pipe and prints one JSON report. Stdlib only.
+
+The served code is the agent's. It can tell that it is checked, draw anything
+and interfere with this process, so the report is untrusted evidence, not proof.
+
+Chromium runs with ``--no-sandbox``: its own sandbox needs user namespaces,
+which the agent sandbox denies. Use it only for these offline loopback pages.
+"""
+
+import base64
+import binascii
+import contextlib
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+NAME = "oc-box-screenshot"
+USAGE = (
+    f"{NAME} http://127.0.0.1:PORT/PATH [--size=WIDTHxHEIGHT]... [--wait=SELECTOR] "
+    "[--timeout=SECONDS] -- COMMAND [ARG]..."
+)
+NO_BROWSER = (
+    "No Chromium browser is installed in this workspace. Install your "
+    "distribution's Chromium package in the workspace to use screenshot checks."
+)
+# A headless shell first: it needs no Unix socket, so it also starts where the
+# kernel makes the sandbox deny them (before Linux 7.1). Full Chromium does not.
+_SHELLS = ("chrome-headless-shell", "chromium-headless-shell", "headless_shell")
+BROWSERS = (
+    *_SHELLS,
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+)
+_SEARCH = "/usr/local/bin:/usr/bin:/usr/lib64/chromium:/usr/lib/chromium"
+NEEDS_SOCKETS = (
+    "This computer's kernel denies checks new Unix sockets, and full Chromium cannot "
+    "start without one. Install a Chromium headless shell package in the workspace, "
+    "if your distribution has one, or use Linux 7.1 or later."
+)
+_SELECTOR_SECONDS = 10
+SIZES = 3  # of one check
+DEFAULT_SIZES = ((1280, 800), (390, 844))
+_SIDE = range(200, 4097)
+_PIXELS = 4_194_304  # what file_preview_png accepts
+TIMEOUT, MAX_TIMEOUT = 120, 600
+SHOT_BYTES = 4 * 1024 * 1024  # of one PNG, as file_preview_png accepts it
+REPORT_LIMIT = 24 * 1024 * 1024  # the whole report
+_LINES, _LINE = 60, 300
+_MESSAGE = 16 * 1024 * 1024  # one DevTools message, a screenshot included
+_SETTLE = 0.5
+_VERSION = "oc_box_screenshot"
+_URL = re.compile(r"http://(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})(?:/[!-~]*)?")
+_SIZE = re.compile(r"([1-9][0-9]{2,3})x([1-9][0-9]{2,3})")
+
+
+def is_screenshot(argv):
+    return bool(argv) and argv[0] == NAME
+
+
+def is_headless_shell(browser):
+    return os.path.basename(browser) in _SHELLS
+
+
+def parse(args):
+    """``(url, host, port, sizes, selector, timeout, command)`` of the arguments
+    after the program name, or ``ValueError`` with what is wrong."""
+    args = list(args)
+    if "--" not in args:
+        raise ValueError(f"Usage: {USAGE}")
+    split = args.index("--")
+    options, command = args[:split], args[split + 1 :]
+    if not options or not command or not command[0] or "=" in command[0]:
+        raise ValueError(f"Usage: {USAGE}")
+    url, sizes, selector, timeout = options[0], [], None, TIMEOUT
+    match = _URL.fullmatch(url)
+    if not match or int(match[2]) > 65535:
+        raise ValueError(
+            "The page must be on this check's own loopback address: "
+            "http://127.0.0.1:PORT/PATH."
+        )
+    for option in options[1:]:
+        key, _, value = option.partition("=")
+        if key == "--size":
+            size = _SIZE.fullmatch(value)
+            width, height = map(int, size.groups()) if size else (0, 0)
+            if width not in _SIDE or height not in _SIDE or width * height > _PIXELS:
+                raise ValueError("A size is WIDTHxHEIGHT, from 200 to 4096 pixels.")
+            if (width, height) not in sizes:
+                sizes.append((width, height))
+        elif key == "--wait" and value:
+            selector = value
+        elif key == "--timeout" and value.isascii() and value.isdigit():
+            timeout = int(value)
+            if not 5 <= timeout <= MAX_TIMEOUT:
+                raise ValueError(f"The time limit is 5 to {MAX_TIMEOUT} seconds.")
+        else:
+            raise ValueError(f"Usage: {USAGE}")
+    if len(sizes) > SIZES:
+        raise ValueError(f"A check takes at most {SIZES} sizes.")
+    sizes = tuple(sizes) or DEFAULT_SIZES
+    return url, match[1], int(match[2]), sizes, selector, timeout, command
+
+
+def find_browser(search=_SEARCH):
+    """A Chromium that runs, else None. A packaging stub that only says where to
+    get one (as on Ubuntu) fails ``--version`` and does not count."""
+    for name in BROWSERS:
+        path = shutil.which(name, path=search)
+        if not path:
+            continue
+        try:
+            done = subprocess.run(
+                [path, "--version"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode == 0:
+            return path
+    return None
+
+
+def read_report(output):
+    """``(passed, lines, [(size, png), ...])`` from the driver's output, or None.
+
+    The output is untrusted: only the last line counts, within fixed bounds. The
+    PNG bytes still have to go through ``file_preview_png.normalize``.
+    """
+    lines = bytes(output).rstrip(b"\n").rsplit(b"\n", 1)
+    try:
+        report = json.loads(lines[-1])
+        if set(report) != {_VERSION, "passed", "lines", "shots"}:
+            return None
+        passed, text, shots = report["passed"], report["lines"], report["shots"]
+        if (
+            type(passed) is not bool
+            or type(text) is not list
+            or len(text) > _LINES
+            or any(type(line) is not str or len(line) > _LINE for line in text)
+            or type(shots) is not list
+            or len(shots) > SIZES
+        ):
+            return None
+        pictures = []
+        for shot in shots:
+            size, data = shot["size"], shot["png"]
+            if not _SIZE.fullmatch(size):
+                return None
+            png = base64.b64decode(data, validate=True)
+            if len(png) > SHOT_BYTES:
+                return None
+            pictures.append((size, png))
+    except (ValueError, KeyError, TypeError, RecursionError, binascii.Error):
+        return None
+    return passed, text, pictures
+
+
+# ---- inside the sandbox -------------------------------------------------------------
+class _Failed(Exception):
+    pass
+
+
+class _Report:
+    def __init__(self):
+        self.passed = True
+        self.lines = []
+        self.shots = []
+
+    def note(self, line):
+        line = " ".join(str(line).split())[:_LINE]
+        if line not in self.lines and len(self.lines) < _LINES - 1:
+            self.lines.append(line)
+
+    def fail(self, line):
+        self.passed = False
+        self.note(line)
+
+    def printed(self):
+        return json.dumps(
+            {
+                _VERSION: 1,
+                "passed": self.passed,
+                "lines": self.lines,
+                "shots": self.shots,
+            },
+            ensure_ascii=True,
+        )
+
+
+def _tail(stream, kept):
+    for chunk in iter(lambda: stream.read1(65536), b""):
+        kept.extend(chunk)
+        del kept[:-4096]
+
+
+def _start_server(command, host, port, deadline, report, kept):
+    try:
+        server = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except OSError as error:
+        raise _Failed(f"The server command could not start: {error.strerror}.")
+    reader = threading.Thread(target=_tail, args=(server.stdout, kept), daemon=True)
+    reader.start()
+    while True:
+        with contextlib.suppress(OSError):
+            socket.create_connection((host, port), timeout=1).close()
+            return server
+        if server.poll() is not None:
+            reader.join(1)
+            raise _Failed(
+                f"The server command ended (status {server.returncode}) before "
+                "the page could load."
+            )
+        if time.monotonic() > deadline:
+            _end(server.pid)
+            raise _Failed(f"Nothing listened on port {port} within the time limit.")
+        time.sleep(0.1)
+
+
+def _end(group):
+    with contextlib.suppress(OSError):
+        os.killpg(group, signal.SIGKILL)
+
+
+class _Browser:
+    """Chromium, spoken to over ``--remote-debugging-pipe`` (descriptors 3 and 4)."""
+
+    def __init__(self, path, profile, deadline):
+        self.deadline = deadline
+        self.sequence = 0
+        self.buffer = bytearray()
+        self.handle = lambda method, params: None
+        theirs_in, ours_out = os.pipe()
+        ours_in, theirs_out = os.pipe()
+        # Above 3 and 4, so that neither dup2 below overwrites the other's source.
+        source_in = fcntl.fcntl(theirs_in, fcntl.F_DUPFD_CLOEXEC, 10)
+        source_out = fcntl.fcntl(theirs_out, fcntl.F_DUPFD_CLOEXEC, 10)
+        self.log = os.path.join(profile, "browser.log")
+        argv = [
+            path,
+            "--headless=new",
+            "--no-sandbox",
+            "--remote-debugging-pipe",
+            f"--user-data-dir={os.path.join(profile, 'profile')}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-gpu",
+            "--no-proxy-server",
+            "--hide-scrollbars",
+            "--mute-audio",
+            "about:blank",
+        ]
+        write = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        self.pid = os.posix_spawn(
+            path,
+            argv,
+            os.environ,
+            file_actions=[
+                (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+                (os.POSIX_SPAWN_OPEN, 1, self.log, write, 0o600),
+                (os.POSIX_SPAWN_DUP2, 1, 2),
+                (os.POSIX_SPAWN_DUP2, source_in, 3),
+                (os.POSIX_SPAWN_DUP2, source_out, 4),
+            ],
+            setsid=True,
+        )
+        for descriptor in (theirs_in, theirs_out, source_in, source_out):
+            os.close(descriptor)
+        self.reading, self.writing = ours_in, ours_out
+
+    def _receive(self, deadline):
+        """The next message, or None at ``deadline``."""
+        while (end := self.buffer.find(b"\0")) < 0:
+            left = min(deadline, self.deadline) - time.monotonic()
+            if left <= 0 or not select.select([self.reading], [], [], left)[0]:
+                return None
+            chunk = os.read(self.reading, 1 << 20)
+            if not chunk or len(self.buffer) > _MESSAGE:
+                raise _Failed("The browser stopped before the check finished.")
+            self.buffer.extend(chunk)
+        raw = bytes(self.buffer[:end])
+        del self.buffer[: end + 1]
+        return json.loads(raw)
+
+    def pump(self, until, deadline):
+        """Read events until ``until()`` or the deadline; whether it came true."""
+        while not until():
+            message = self._receive(deadline)
+            if message is None:
+                return until()
+            if "method" in message:
+                self.handle(message["method"], message.get("params", {}))
+        return True
+
+    def send(self, method, params=None, session=None):
+        self.sequence += 1
+        message = {"id": self.sequence, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        data = json.dumps(message).encode() + b"\0"
+        try:
+            while data:
+                data = data[os.write(self.writing, data) :]
+        except OSError:
+            raise _Failed("The browser stopped before the check finished.")
+        return self.sequence
+
+    def call(self, method, params=None, session=None):
+        number = self.send(method, params, session)
+        while True:
+            message = self._receive(self.deadline)
+            if message is None:
+                raise _Failed("The browser did not answer within the time limit.")
+            if message.get("id") == number:
+                if "error" in message:
+                    raise _Failed(f"The browser refused {method}.")
+                return message.get("result", {})
+            if "method" in message:
+                self.handle(message["method"], message.get("params", {}))
+
+
+def _unix_sockets():
+    try:
+        socket.socket(socket.AF_UNIX).close()
+    except PermissionError:
+        return False
+    return True
+
+
+def _capture(browser, url, width, height, selector, report):
+    """Load ``url`` in a new page of this size and return its screenshot."""
+    target = browser.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+    session = browser.call(
+        "Target.attachToTarget", {"targetId": target, "flatten": True}
+    )["sessionId"]
+    seen = {"requests": {}, "status": None, "loaded": False, "frame": None}
+    size = f"{width}x{height}"
+
+    def handle(method, params):
+        if method == "Network.requestWillBeSent":
+            seen["requests"][params["requestId"]] = params["request"]["url"]
+        elif method == "Network.responseReceived":
+            if params.get("type") == "Document":
+                if params.get("frameId") == seen["frame"]:
+                    seen["status"] = params["response"]["status"]
+        elif method == "Network.loadingFailed":
+            failed = seen["requests"].get(params["requestId"], "")
+            if failed and not params.get("canceled"):
+                if not failed.endswith("/favicon.ico"):
+                    report.note(f"Request failed: {failed} ({params['errorText']})")
+        elif method == "Page.loadEventFired":
+            seen["loaded"] = True
+        elif method == "Page.javascriptDialogOpening":
+            browser.send("Page.handleJavaScriptDialog", {"accept": False}, session)
+        elif method == "Runtime.exceptionThrown":
+            details = params["exceptionDetails"]
+            problem = details.get("exception", {}).get("description")
+            problem = (problem or details.get("text", "")).split("\n")[0]
+            report.fail(f"Uncaught error: {problem}")
+        elif method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+            said = " ".join(
+                str(item.get("value", item.get("description", "")))
+                for item in params.get("args", [])
+            )
+            report.note(f"Console error: {said}")
+
+    browser.handle = handle
+    for domain in ("Page", "Runtime", "Network"):
+        browser.call(f"{domain}.enable", session=session)
+    browser.call(
+        "Emulation.setDeviceMetricsOverride",
+        {
+            "width": width,
+            "height": height,
+            "deviceScaleFactor": 1,
+            "mobile": width < 600,
+        },
+        session,
+    )
+    # Known before the reply, which the response events can overtake.
+    seen["frame"] = target
+    started = browser.call("Page.navigate", {"url": url}, session)
+    seen["frame"] = started.get("frameId", target)
+    if started.get("errorText"):
+        report.fail(f"The page did not load: {started['errorText']}.")
+    elif not browser.pump(lambda: seen["loaded"], browser.deadline):
+        report.fail(f"The page did not finish loading within the time limit ({size}).")
+    if seen["status"] is not None:
+        line = f"{url} at {size}: HTTP {seen['status']}"
+        report.fail(line) if seen["status"] >= 400 else report.note(line)
+
+    def evaluate(expression):
+        reply = browser.call(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True},
+            session,
+        )
+        return reply.get("result", {}).get("value")
+
+    if selector:
+        query = f"!!document.querySelector({json.dumps(selector)})"
+        # Each size waits this long, and leaves the time a screenshot takes.
+        left = browser.deadline - time.monotonic()
+        give_up = time.monotonic() + min(_SELECTOR_SECONDS, left / 2)
+        while not (found := evaluate(query)) and time.monotonic() < give_up:
+            browser.pump(lambda: False, time.monotonic() + 0.2)
+        if not found:
+            report.fail(f"Nothing matched {selector} at {size}.")
+    browser.pump(lambda: False, time.monotonic() + _SETTLE)
+    wide = evaluate("document.documentElement.scrollWidth")
+    if type(wide) is int and wide > width:
+        report.note(f"The page is wider than the window at {size}: {wide} px.")
+    data = browser.call("Page.captureScreenshot", {"format": "png"}, session)["data"]
+    browser.handle = lambda method, params: None
+    browser.call("Target.closeTarget", {"targetId": target})
+    if len(data) * 3 // 4 > SHOT_BYTES:
+        report.note(f"The screenshot at {size} is too large to keep.")
+    else:
+        report.shots.append({"size": size, "png": data})
+
+
+def _check(path, args, report):
+    url, host, port, sizes, selector, timeout, command = parse(args)
+    deadline = time.monotonic() + timeout
+    kept, server, browser = bytearray(), None, None
+    profile = tempfile.mkdtemp(prefix="oc-box-screenshot-")
+    try:
+        server = _start_server(command, host, port, deadline, report, kept)
+        browser = _Browser(path, profile, deadline)
+        try:
+            browser.call("Browser.getVersion")
+        except _Failed:
+            with contextlib.suppress(OSError):
+                with open(browser.log, "rb") as handle:
+                    for line in handle.read()[-2000:].splitlines()[-5:]:
+                        report.note(line.decode("utf-8", "replace"))
+            if not is_headless_shell(path) and not _unix_sockets():
+                report.lines.clear()  # its crash output says nothing more
+                raise _Failed(NEEDS_SOCKETS)
+            raise _Failed("The browser did not start.")
+        for width, height in sizes:
+            _capture(browser, url, width, height, selector, report)
+    except _Failed as failure:
+        report.fail(str(failure))
+    finally:
+        if browser is not None:
+            _end(browser.pid)
+        if server is not None:
+            _end(server.pid)
+        if not report.passed:
+            for line in kept.decode("utf-8", "replace").splitlines()[-8:]:
+                report.note(f"server: {line}")
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+def main(argv):
+    report = _Report()
+    try:
+        _check(argv[0], argv[1:], report)
+    except ValueError as problem:
+        report.fail(str(problem))
+    except Exception as error:  # never lose what was found
+        report.fail(f"The screenshot check failed ({type(error).__name__}).")
+    print("\n" + report.printed(), flush=True)
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -33,6 +33,7 @@ if __package__:
         factory_needs,
         factory_relay,
         factory_sandbox,
+        factory_screenshot,
         factory_setup,
     )
 else:
@@ -41,6 +42,7 @@ else:
     import factory_needs
     import factory_relay
     import factory_sandbox
+    import factory_screenshot
     import factory_setup
 
 
@@ -977,6 +979,7 @@ class Engine:
         self.copies = []  # agents made for the stages
         self.ended = False  # its agents are being stopped: no new copy or write
         self.results = {}
+        self.shots = {}  # (result, check argv): [(size, PNG)], see the stages
         self.writers, self.result_writers = [], []
         self.notes = self.requests_made = 0
         self.installing, self.installs = threading.Lock(), []
@@ -1058,7 +1061,13 @@ class Engine:
             )
         except factory_sandbox.Refused as refused:
             sandbox = refused.code
-        return {"home": self.home, "sandbox": sandbox, "unix_sockets": sockets}
+        info = {"home": self.home, "sandbox": sandbox, "unix_sockets": sockets}
+        if self.mode == "run":  # for the planner: whether to offer screenshot checks
+            browser = factory_screenshot.find_browser()
+            info["screenshots"] = bool(browser) and (
+                sockets or factory_screenshot.is_headless_shell(browser)
+            )
+        return info
 
     def _catalog(self, wanted=()):
         if self.workspace is None:

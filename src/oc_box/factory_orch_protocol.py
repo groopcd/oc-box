@@ -46,6 +46,7 @@ READ_ACTIONS = (
     "orch_output",
     "orch_transcript",
     "orch_alerts",
+    "orch_shot",
 )
 WRITE_ACTIONS = (
     "orch_start",
@@ -164,6 +165,10 @@ STATE_LIMIT = 64 * 1024
 INLINE_DIFF_LIMIT = 128 * 1024
 OUTPUT_TAIL = 64 * 1024
 TRANSCRIPT_LIMIT = 256 * 1024  # per agent, in coordinator memory
+SHOTS = 3  # screenshots of one check
+SHOT_BYTES = 1024 * 1024  # of one, normalized PNG
+RUN_SHOT_BYTES = 4 * 1024 * 1024  # per run, in coordinator memory
+SHOT_PAGE = 48 * 1024  # base64 characters of one reply
 ROLE_SECONDS = {"planner": 15 * 60, "builder": 45 * 60, "reviewer": 15 * 60}
 STEP_SECONDS = 15 * 60  # each prepare or check command
 SUPERVISE_SECONDS = 5 * 60  # each decision of the run's supervisor
@@ -520,6 +525,7 @@ MODEL = re.compile(
 )
 OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 PENDING_ID = re.compile(r"q[1-9][0-9]{0,8}")
+SHOT_SIZE = re.compile(r"[1-9][0-9]{2,3}x[1-9][0-9]{2,3}")
 
 
 # ---- the seam between the coordinator and the combine and apply stages --------
@@ -806,6 +812,12 @@ _REQUESTS = {
         **_OFFSET,
     },
     "orch_transcript": {**_AGENT_REQUEST, **_OFFSET},
+    "orch_shot": {
+        **_RUN_REQUEST,
+        "check": _text(NAME_BYTES, empty=False),
+        "number": _int(0, SHOTS - 1),
+        **_OFFSET,
+    },
     "orch_start": {
         "request_key": _match(REQUEST_KEY),
         "base": _base,
@@ -1341,6 +1353,14 @@ _REPLIES = {
         {"head": _match(OBJECT_ID), "text": _TEXT_PAGE, "next": _NEXT}
     ),
     "orch_output": _object({"text": _TEXT_PAGE, "next": _NEXT}),
+    "orch_shot": _object(
+        {
+            "size": _match(SHOT_SIZE),
+            "count": _int(1, SHOTS),
+            "data": _text(SHOT_PAGE, empty=False),
+            "next": _NEXT,
+        }
+    ),
     "orch_transcript": _object(
         {
             "entries": _list(

@@ -42,12 +42,15 @@ import unicodedata
 from dataclasses import dataclass
 
 if __package__:
-    from . import factory_agent, factory_result, factory_sandbox
+    from . import factory_agent, factory_result, factory_sandbox, factory_screenshot
+    from . import file_preview_png
     from .factory_text import visible
 else:
     import factory_agent
     import factory_result
     import factory_sandbox
+    import factory_screenshot
+    import file_preview_png
     from factory_text import visible
 
 
@@ -1195,6 +1198,10 @@ _COMBINED, _SHOWN, _STATE = "combined.bundle", "combined.diff", "combined.json"
 # Below the run folder: the candidate a round builds, and a folder per adopted
 # round's result, named by its commit. A slot is complete once it has its name.
 _ROUND, _SLOTS = "round", "results"
+# Screenshots stay in memory: they can show secrets and are only evidence.
+_SHOT_BYTES = 1024 * 1024  # of one, normalized
+_SHOT_PAGE = 512 * 1024  # base64 characters of one reply
+_SHOWN_SHOTS, _SHOWN_SHOT_BYTES = 6, 3 * 1024 * 1024  # that reviewers get
 
 
 def _settled_in(path):
@@ -2300,6 +2307,51 @@ def _checkout(engine, agent, mode, listed=None):
     )
 
 
+# Writes the frames of standard input, "name\0data" each in base64, into a folder.
+_PICTURES_SCRIPT = r"""
+import base64, os, sys
+folder = os.path.join(sys.argv[1], "_factory_review", "screenshots")
+os.makedirs(folder)
+for line in sys.stdin.buffer:
+    name, data = map(base64.b64decode, line.split())
+    with open(os.path.join(folder, os.fsdecode(name)), "xb") as handle:
+        handle.write(data)
+"""
+
+
+def _show_reviewer(engine, agent):
+    """Put the result's screenshots beside the changes a reviewer reads."""
+    head = _state(engine).get("head")
+    taken = [
+        (argv, size, png)
+        for (made_for, argv), shots in list(engine.shots.items())
+        if made_for == head
+        for size, png in shots
+    ]
+    files, index, total = [], [], 0
+    for argv, size, png in taken[:_SHOWN_SHOTS]:
+        total += len(png)
+        if total > _SHOWN_SHOT_BYTES:
+            break
+        name = f"{len(files) + 1}-{size}.png"
+        files.append((name, png))
+        index.append(json.dumps([name, list(argv)]))
+    if not files:
+        return
+    files.append(("index.txt", ("\n".join(index) + "\n").encode()))
+    frames = b"".join(
+        base64.b64encode(name.encode()) + b" " + base64.b64encode(data) + b"\n"
+        for name, data in files
+    )
+    written = agent.run_step(
+        ["/usr/bin/python3", "-I", "-B", "-c", _PICTURES_SCRIPT, agent.clone],
+        stdin=frames,
+        system=True,
+    )
+    if written.returncode != 0:
+        raise StageError("engine")
+
+
 def load_bundle(engine, agent, name):
     """Give a freshly created agent copy the combined result.
 
@@ -2325,6 +2377,8 @@ def load_bundle(engine, agent, name):
         raise StageError("engine")
     listed = {path: _settled_in(path) for path in state.get("conflicts") or []}
     _checkout(engine, agent, "head" if unresolved else "review", listed)
+    if not unresolved:
+        _show_reviewer(engine, agent)
 
 
 _CHECK_COPIES = {}
@@ -2381,10 +2435,80 @@ _NO_SOCKETS = (
 )
 
 
+def _screenshot_check(engine, agent, args):
+    """Run a screenshot check. Its pictures are kept for the combined result
+    only, normalized, and never written to disk."""
+    argv = list(args["argv"])
+    head = _state(engine).get("head") if args["side"] == "head" else None
+    browser = factory_screenshot.find_browser()
+    if browser is None:
+        return {"state": "failed", "exit": None, "output": factory_screenshot.NO_BROWSER}
+    with open(factory_screenshot.__file__, encoding="utf-8") as handle:
+        driver = handle.read()
+    try:
+        status, output, _ = agent.run_step(
+            ["/usr/bin/python3", "-I", "-B", "-c", driver, browser, *argv[1:]],
+            timeout=_WORK_TIMEOUT,
+            limit=factory_screenshot.REPORT_LIMIT,
+        )
+    except factory_agent.AgentError as error:
+        if error.code != "step":
+            raise
+        return {"state": "failed", "exit": None, "output": str(error)}
+    report = factory_screenshot.read_report(output)
+    if status is None or report is None:
+        state = "timeout" if status is None else "failed"
+        said = "The screenshot check gave no report."
+        return {"state": state, "exit": status, "output": said}
+    passed, lines, pictures = report
+    lines = [visible(line, raw=True) for line in lines]
+    shots = []
+    for size, data in pictures:
+        try:
+            clean, _ = file_preview_png.normalize(data)
+        except file_preview_png.InvalidPNG:
+            clean = None
+        if clean is None or len(clean) > _SHOT_BYTES:
+            lines.append(f"The screenshot at {size} could not be kept.")
+        else:
+            shots.append((size, clean))
+    if shots and head:
+        engine.shots[head, tuple(argv)] = shots
+        lines.append(
+            f"Screenshots: {', '.join(size for size, _ in shots)}. Agent code made "
+            "them: they can show anything, including fake oc-box messages."
+        )
+    return {
+        "state": "passed" if passed and status == 0 else "failed",
+        "exit": status,
+        "output": "\n".join(lines),
+        "shots": len(shots) if head else 0,
+    }
+
+
+def _shot(engine, args):
+    """One page of a screenshot of the result: base64 of a normalized PNG."""
+    head = _state(engine).get("head")
+    shots = engine.shots.get((head, tuple(args["argv"])), [])
+    number, offset = args["number"], args["offset"]
+    if not 0 <= number < len(shots):
+        raise StageError("artifact")
+    size, png = shots[number]
+    text = base64.b64encode(png).decode("ascii")
+    after = offset + _SHOT_PAGE
+    return {
+        "size": size,
+        "data": text[offset:after],
+        "next": after if after < len(text) else None,
+    }
+
+
 def _check(engine, args):
     agent = _CHECK_COPIES.get((engine.run_dir, args["side"]))
     if agent is None:
         raise StageError("engine")
+    if factory_screenshot.is_screenshot(args["argv"]):
+        return _screenshot_check(engine, agent, args)
     try:
         status, output, _ = agent.run_step(
             args["argv"], timeout=_WORK_TIMEOUT, limit=_TAIL, tail=True
@@ -2556,6 +2680,7 @@ HANDLERS = {
     "stage-checks-open": _handler(_checks_open),
     "stage-check": _handler(_check),
     "stage-checks-close": _handler(_checks_close),
+    "stage-shot": _handler(_shot),
     "stage-apply": _handler(_apply_stored),
     "stage-recover": _handler(_recover_apply),
     "stage-round": _handler(_round_open),

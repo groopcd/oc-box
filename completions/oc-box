@@ -167,7 +167,7 @@ _oc_box()
         factory)
             options=$help
             case $action in
-                '') options+=' serve status goal tool-keys agent-models runs show approve-plan answer message stop-run stop-agent retry pause-run resume-run diff output transcript apply recover discard delete-run clear-finished shutdown' ;;
+                '') options+=' serve status goal tool-keys agent-models runs show approve-plan answer message stop-run stop-agent retry pause-run resume-run diff output screenshots transcript apply recover discard delete-run clear-finished shutdown' ;;
                 status|agent-models|runs|show) options+=" $selectors --json" ;;
                 serve) options+=" $selectors --detached" ;;
                 goal) options+=" $selectors --base --model --planner --builder --reviewer --approval --permissions --agents" ;;
@@ -175,6 +175,7 @@ _oc_box()
                 answer)
                     options+=" $selectors --reply"
                     (( positional == 2 )) && options+=' once run deny' ;;
+                screenshots) options+=" $selectors --output" ;;
                 apply) options+=" $selectors --head --ack-flags --ack-replaced --ack-findings" ;;
                 tool-keys) options+=" $selectors --allow --remove" ;;
                 delete-run|clear-finished) options+=" $selectors --confirm" ;;

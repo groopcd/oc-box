@@ -44,6 +44,7 @@ CORE_RUNTIME_FILES = (
     "factory_cli.py",
     "factory_terminal.py",
     "factory_sandbox.py",
+    "factory_screenshot.py",
     "factory_relay.py",
     "factory_agent.py",
     "factory_result.py",
