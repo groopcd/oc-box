@@ -5234,5 +5234,55 @@ class LeftoverCopyTests(unittest.TestCase):
         self.assertFalse((self.tmp / "created-through-link").exists())
 
 
+class UnverifiedCleanupTests(unittest.TestCase):
+    """A fixed refusal must not hide that a local command was not cleaned up."""
+
+    def failure(self):
+        cause = OSError("private")
+        cause.history_local_cleanup_failed = True
+        error = BoxError("private-sentinel")
+        error.__cause__ = cause
+        return error
+
+    def assert_kept(self, raised, category):
+        self.assertEqual(raised.exception.history_reader_category, category)
+        self.assertTrue(raised.exception.history_local_cleanup_failed)
+        self.assertNotIn("private-sentinel", str(raised.exception))
+
+    def test_host_probe(self):
+        box = fake_box()
+        box.run.side_effect = self.failure()
+        with self.assertRaises(BoxError) as raised:
+            reader.assert_host_safe(box, None, DATA, {}, lambda: 5)
+        self.assert_kept(raised, "host-database-probe")
+
+    def test_idle_query(self):
+        box = fake_box()
+        box.run.side_effect = self.failure()
+        read, write = os.pipe()
+        self.addCleanup(os.close, write)
+        with os.fdopen(read, "rb") as stdout:
+            lease = SimpleNamespace(
+                box=box,
+                connection={"url": "http://127.0.0.1:1"},
+                child=SimpleNamespace(poll=lambda: None, stdout=stdout),
+                command=lambda arguments: arguments,
+                remaining=lambda: 5,
+            )
+            with self.assertRaises(BoxError) as raised:
+                reader.Reader.assert_idle(lease)
+        self.assert_kept(raised, "active-query")
+
+    def test_lease_start(self):
+        box = fake_box()
+        box.PACKAGE = Mock()
+        box.PACKAGE.__truediv__ = Mock(side_effect=self.failure())
+        data = {**DATA, "container": "a" * 64, "home": "/home/tester"}
+        lease = reader.Reader(box, data, remaining=lambda: 5)
+        with self.assertRaises(BoxError) as raised:
+            lease.__enter__()
+        self.assert_kept(raised, "startup-failed")
+
+
 if __name__ == "__main__":
     unittest.main()

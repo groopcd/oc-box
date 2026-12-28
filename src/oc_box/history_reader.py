@@ -177,6 +177,19 @@ def _boxed(box, category):
     return error
 
 
+def _boxed_after(box, category, error):
+    """A refusal that keeps "local cleanup is unverified" from its cause."""
+    if __package__:
+        from . import history_recovery
+    else:
+        import history_recovery
+
+    failure = _boxed(box, category)
+    if history_recovery.local_cleanup_unverified(error):
+        failure.history_local_cleanup_failed = True
+    return failure
+
+
 def current():
     return CURRENT.get()
 
@@ -2323,10 +2336,7 @@ def assert_host_safe(
     except Refusal as error:
         raise _boxed(box, error.category) from None
     except (OSError, ValueError, subprocess.SubprocessError, box.BoxError) as error:
-        failure = _boxed(box, "host-database-probe")
-        if getattr(error, "history_local_cleanup_failed", False) is True:
-            failure.history_local_cleanup_failed = True
-        raise failure from None
+        raise _boxed_after(box, "host-database-probe", error) from None
 
 
 # Held by the helper that owns a copy, so that no other helper removes it.
@@ -3483,7 +3493,7 @@ class Reader:
             category = (
                 error.category if isinstance(error, Refusal) else "startup-failed"
             )
-            raise _boxed(self.box, category) from None
+            raise _boxed_after(self.box, category, error) from None
 
     def assert_idle(self):
         """Explicit authenticated foreground query; never inspect historical jobs."""
@@ -3518,8 +3528,13 @@ class Reader:
                 raise Refusal("foreground-active")
         except Refusal as error:
             raise _boxed(self.box, error.category) from None
-        except (OSError, ValueError, subprocess.SubprocessError, self.box.BoxError):
-            raise _boxed(self.box, "active-query") from None
+        except (
+            OSError,
+            ValueError,
+            subprocess.SubprocessError,
+            self.box.BoxError,
+        ) as error:
+            raise _boxed_after(self.box, "active-query", error) from None
 
     def shutdown(self):
         # Cleanup has its own finite allowance even after the caller's deadline.
