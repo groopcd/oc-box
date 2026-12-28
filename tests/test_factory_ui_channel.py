@@ -211,7 +211,8 @@ class FramingTests(_GatewayCase):
 
 class ActionTests(_GatewayCase):
     def test_every_coordinator_action_is_offered_or_left_out_on_purpose(self):
-        left_out = {"orch_apply", "orch_recover", "orch_shutdown"}
+        # Pictures are saved by the host's CLI; the screens show none.
+        left_out = {"orch_apply", "orch_recover", "orch_shutdown", "orch_shot"}
         offered = set(gateway_module.READS) | set(gateway_module.WRITES)
         # Fails when the protocol grows: decide whether the container may use it.
         self.assertEqual(set(protocol.ACTIONS), offered | left_out)
