@@ -816,8 +816,13 @@ class FakeOrchestrator:
             "runs": [{key: view[key] for key in _ROW} for view in views],
         }
 
-    def _orch_run(self, run_id, extras=False, rounds=False):
+    def _orch_run(self, run_id, extras=False, rounds=False, replies=False):
         view = copy.deepcopy(self._find(run_id).view)
+        if view["result"] is not None:
+            if replies:
+                view["result"].setdefault("replies", [])
+            else:
+                view["result"].pop("replies", None)
         for agent in view["agents"]:
             if extras:
                 agent.setdefault("usage", None)

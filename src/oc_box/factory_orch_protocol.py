@@ -71,6 +71,7 @@ ATTEMPTS = 3  # of a builder's or the resolver's task, the first included
 ROUNDS = 2  # fix rounds a run may have
 RUN_ROUNDS = 6  # rounds of every kind, fix rounds included
 EARLIER = 6  # earlier results whose objections are kept to be read
+REPLIES = 10  # final answers of a result's builders, resolver and fixers
 ROUND_REQUESTS, ROUND_TOKENS = 150, 4_000_000  # each round's own allowance
 KEPT_RUNS = 12
 RUN_AGENTS = 10
@@ -115,6 +116,7 @@ LATEST_BYTES = 120
 DETAIL_BYTES = 80
 FINDING_BYTES = 400
 REVIEW_NOTES_BYTES = 1000
+REPLY_SHOWN_BYTES = 2000  # of an agent's final answer in a result
 LABEL_BYTES = 80
 FAILURE_BYTES = 200  # why an agent failed, or cannot be retried
 USAGE_BYTES = 100  # what an agent or a run used, in words
@@ -344,6 +346,8 @@ UNWRITTEN_TEXT = (
 )
 # Said wherever a result without a single check is shown or applied.
 NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
+# Over what the agents that wrote the changes said when they finished.
+REPLIES_TEXT = "Final replies of the agents: their own claims, not checked"
 # Over the messages of fix rounds, which the reviewers were given too.
 ASKED_TEXT = "Instructions given to the fixer and reviewers"
 # Over the message of a fix round that was not adopted, to be sent again.
@@ -838,6 +842,7 @@ def valid_request(action, payload):
             # Ask for newer keys of a run view, which an older client would refuse.
             ("orch_run", "extras", _yes),
             ("orch_run", "rounds", _yes),
+            ("orch_run", "replies", _yes),
         ):
             if action == name and key in payload:
                 fields = {**fields, key: check}
@@ -1147,6 +1152,16 @@ _VIEWED_RESULT = _object(
         # What the last adopted fix round changed.
         "round_files": _list(_PATH, FILES),
         "round_files_total": _int(),
+        "replies": _list(
+            _object(
+                {
+                    "agent_id": _choice(AGENT_IDS),
+                    "name": _text(NAME_BYTES, empty=False),
+                    "text": _text(REPLY_SHOWN_BYTES, lines=True, empty=False),
+                }
+            ),
+            REPLIES,
+        ),
         "dropped": _list(
             _object({"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}),
             TASKS,
@@ -1639,6 +1654,8 @@ def fit_run(run):
     for check in result.get("checks", []):
         replace(check, "argv", [])  # the plan holds the same commands
     trim(result.get("round_files", []))
+    for reply in result.get("replies", []):
+        replace(reply, "text", clip(reply["text"], 200, lines=True, shown=True))
     for entry in result.get("earlier", []):
         for review in entry["reviews"]:
             trim(review["findings"])

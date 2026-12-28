@@ -234,7 +234,9 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
     except FactoryError as error:
         # One from before these keys calls the request invalid; reading again
         # without the newest of them changes nothing.
-        newer = next((key for key in ("rounds", "extras") if key in payload), None)
+        newer = next(
+            (key for key in ("replies", "rounds", "extras") if key in payload), None
+        )
         if error.code == "invalid" and action == "orch_run" and newer:
             fewer = {key: value for key, value in payload.items() if key != newer}
             return orch(

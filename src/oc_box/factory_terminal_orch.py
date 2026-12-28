@@ -282,6 +282,17 @@ def earlier_lines(result):
     return lines
 
 
+def reply_lines(result):
+    """What the agents that wrote the changes said when they finished."""
+    lines = []
+    if replies := result.get("replies"):
+        lines.append(protocol.REPLIES_TEXT)
+        for reply in replies:
+            lines.append(f"  {reply['agent_id']} {_one(reply['name'])}")
+            lines.append(_quote(reply["text"]))
+    return lines
+
+
 def round_lines(result):
     """What a result says about its rounds, besides what its reviews say."""
     lines = []
@@ -349,6 +360,7 @@ def _result_text(run):
     for review in result["reviews"]:
         lines.extend(_review_lines(review))
     lines.extend(round_lines(result))
+    lines.extend(reply_lines(result))
     if run["state"] == "ready":
         lines.extend(text for _, text in blocker_notes(run))
     return "\n".join(lines) + "\n"
@@ -649,7 +661,7 @@ class _Confirm:
     def confirm(self, run_id, head, generation):
         """True once applied; a refusal code where the request no longer holds or
         the change was refused; None where the user did not go through with it."""
-        read = {"run_id": run_id, "extras": True, "rounds": True}
+        read = {"run_id": run_id, "extras": True, "rounds": True, "replies": True}
         reply = self.read("orch_run", read)
         if problem := apply_problem(reply, head, generation):
             return problem

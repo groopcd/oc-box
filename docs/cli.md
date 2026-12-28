@@ -2872,6 +2872,10 @@ reviewer stays without network, and any reviewer's requested changes need your
 confirmation, so the second one cannot lift the first one's objection. The run
 says that reviewer 2 has web access, and its notes start `Had web access.`
 
+Results also show the final replies of the builders, the resolver and fixers,
+where bugs they found and did not fix are said first. They are the agents' own
+claims, not checked, and are kept only while the coordinator runs.
+
 When a review requests changes, applying needs `--ack-findings`.
 When the planner replaced a check, applying needs `--ack-replaced`.
 A missing or unreadable review blocks apply.

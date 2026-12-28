@@ -2229,6 +2229,60 @@ class ReviewedCase(OrchestratorCase):
         return [self.engines.called("open", agent)[-1] for agent in ("r1", "r2")]
 
 
+class ReplyTests(OrchestratorCase):
+    """What builders and the resolver said when they finished, bugs they left
+    among it, is part of the result."""
+
+    def replies(self, run_id):
+        run = self.call("orch_run", run_id=run_id, replies=True)["run"]
+        return [(r["agent_id"], r["name"], r["text"]) for r in run["result"]["replies"]]
+
+    def test_their_final_replies_are_in_the_result(self):
+        def combine(ctx):
+            ctx.run_agent(
+                "resolver", "builder", "Resolve.", source="combined", access="build"
+            )
+            return self.combine(ctx)
+
+        patcher = patch.object(
+            factory_orch.factory_orch_stages, "run_combine_and_verify", combine
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.engines.replies = {
+            "t1": "Bug: app.py divides by zero.\nDone.",
+            "t2": "  ",
+            "resolver": "Settled \u202e" + "x" * 3000,
+        }
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        first, resolver = self.replies(run_id)
+        self.assertEqual(first, ("t1", "Task 1", "Bug: app.py divides by zero.\nDone."))
+        self.assertEqual(resolver[:2], ("resolver", "Resolver"))
+        self.assertTrue(resolver[2].startswith("Settled \u27e6U+202E\u27e7xxx"))
+        self.assertLessEqual(len(resolver[2].encode()), protocol.REPLY_SHOWN_BYTES)
+        # A client from before them is not sent them.
+        self.assertNotIn("replies", self.view(run_id)["result"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            run = self.call("orch_run", run_id=run_id, replies=True)["run"]
+            factory_cli._print_run(protocol, run)
+        shown = output.getvalue()
+        self.assertIn(protocol.REPLIES_TEXT, shown)
+        self.assertIn("  t1 Task 1\n  | Bug: app.py divides by zero.\n", shown)
+
+    def test_the_builders_replies_are_never_crowded_out(self):
+        replies = [(f"t{n}", "Task", "a") for n in range(1, 7)]
+        for number in range(8):
+            replies = factory_orch._with_reply(
+                replies, ("resolver", "Fixer", str(number))
+            )
+        self.assertEqual(len(replies), protocol.REPLIES)
+        self.assertEqual([r[0] for r in replies[:6]], list(protocol.TASK_IDS))
+        self.assertEqual(replies[-1][2], "7")
+        self.assertEqual(replies[6][2], "4")
+
+
 class SecondReviewerTests(ReviewedCase):
     def test_the_second_reviewer_runs_the_chosen_model(self):
         run_id = self.start(reviewer2_model="x/m#high")

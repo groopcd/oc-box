@@ -513,9 +513,9 @@ def _print_offers(protocol, run):
 
 def _print_result(protocol, run, result):
     if __package__:
-        from .factory_terminal_orch import replaced_lines, round_lines
+        from .factory_terminal_orch import replaced_lines, reply_lines, round_lines
     else:
-        from factory_terminal_orch import replaced_lines, round_lines
+        from factory_terminal_orch import replaced_lines, reply_lines, round_lines
 
     print(f"Result head: {result['head']} ({result['files_total']} files)")
     if old := result.get("moved_from"):
@@ -562,7 +562,7 @@ def _print_result(protocol, run, result):
                 f"    {finding['path']}:{finding['line'] or ''} "
                 f"{_indent(finding['text'])}"
             )
-    for line in round_lines(result):  # worded as the screens do
+    for line in (*round_lines(result), *reply_lines(result)):  # as the screens do
         print(line)
     apply = result["apply"]
     for blocker in apply["blockers"]:
@@ -798,7 +798,7 @@ def _orchestrate(box, client, path, data, args):
             print(f"{item['model']}  {item['label']}{note}")
     elif action == "show":
         deadline = time.monotonic() + _LOAD_WAIT
-        run = {**run, "extras": True, "rounds": True}
+        run = {**run, "extras": True, "rounds": True, "replies": True}
         shown = ask("orch_run", run)
         while (  # a ready run without its result is still being read
             view["owner"]
