@@ -570,8 +570,9 @@ class Agent:
     can be extended while the agent runs. ``prepare`` and ``run_step`` never get
     this.
 
-    Of the local MCP servers a server reads in the checkout's configuration, only
-    those named in ``local_servers`` or given in ``config_extra`` ever start.
+    A ``guarded`` server's block removes the local MCP servers not named in
+    ``local_servers`` or given in ``config_extra``; what it does not stop is in
+    the architecture invariants.
     With ``mcp=False`` no MCP server is used at all. ``denied`` names servers
     that a user-level policy refuses, which needs no plugin. ``user_policies``,
     the user's own, go into that user-level configuration too, where they outrank
@@ -683,6 +684,13 @@ class Agent:
             raise AgentError("state")
 
     # ---- launching ------------------------------------------------------------
+    @property
+    def guarded(self):
+        """Whether Factory's block on unlisted local servers is loaded: in every
+        agent that reads the checkout's configuration or has a setup, whose
+        plugins can add servers too."""
+        return self.project_config or self.keep_setup
+
     def environment(self, box=None):
         box = box or self.box
         tools = factory_sandbox.toolchain_dirs(self.home, self.project)
@@ -1083,7 +1091,7 @@ class Agent:
         # With open network access a project could have its sessions published.
         share = {"share": "disabled"} if self.network else {}
         guard = {}
-        if self.project_config:
+        if self.guarded:
             plugins = self._config_extra.get("plugins", [])
             guard = {"plugins": [*plugins, os.path.join(self.box, "guard")]}
         return {
@@ -1161,7 +1169,7 @@ class Agent:
                 self._discard_output(self._server.stdout)
             query = urlencode({"location[directory]": self.clone})
             self._json("GET", "/api/location?" + query)
-            if self.project_config:
+            if self.guarded:
                 self._check_guard(query, time.monotonic() + timeout)
         except BaseException as error:
             stopped = self._cancelled or stops != self._stops
@@ -1217,11 +1225,11 @@ class Agent:
 
     def _write_user_config(self):
         """The user-level configuration, whose policies outrank the project's:
-        the user's, then Factory's, the later of which wins. A server that reads
-        the project's configuration also gets the guard, leave to load it and a
-        refusal of the ``denied`` servers, which does not depend on it."""
+        the user's, then Factory's, the later of which wins. A ``guarded`` server
+        also gets the guard, leave to load it and a refusal of the ``denied``
+        servers, which does not depend on it."""
         policies = list(self._user_policies)
-        if self.project_config:
+        if self.guarded:
             guard = os.path.join(self.box, "guard")
             _remove_tree(guard)
             source = _GUARD % (json.dumps(self._guard), json.dumps(self._local_servers))

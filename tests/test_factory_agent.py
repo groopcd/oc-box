@@ -392,14 +392,12 @@ class ServerSetupTests(AgentFixture):
                     None if loads else "1",
                 )
                 if name != "reviewer":  # these keep what was prepared for them
-                    # Only a server that reads the project's configuration gets
-                    # the launcher's user-level one.
-                    launcher = ["config/opencode/opencode.json"] if loads else []
+                    # And the launcher's user-level configuration, with the block.
                     self.assertEqual(
                         left,
                         [
                             "config/opencode/AGENTS.md",
-                            *launcher,
+                            "config/opencode/opencode.json",
                             "home/.bashrc",
                             "venv/bin/git",
                         ],
@@ -425,7 +423,8 @@ class ServerSetupTests(AgentFixture):
         for name, options, listed, denied in (
             ("builder", builder | users, ["factory", "listed"], ["more", "theirs"]),
             ("planner", planner | users, [], ["*"]),
-            ("resolver", resolver | users, None, []),
+            # It gets no listed server: one would start in the builders' work.
+            ("resolver", resolver | users, ["factory"], []),
             ("reviewer", {"project_config": False}, None, []),
         ):
             with self.subTest(name):

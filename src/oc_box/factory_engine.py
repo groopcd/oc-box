@@ -1269,7 +1269,8 @@ class Engine:
             variant=variant,
             variant_entry=variant_entry,
             read=setup.folders if setup else (),
-            local_servers=keyed,
+            # No listed one on agents' work: it would start in that copy.
+            local_servers=() if written else keyed,
             mcp=mcp,
             denied=denied,
             user_policies=setup.policies if setup else (),
