@@ -5,8 +5,8 @@
 import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show } from "solid-js"
 import {
   AGENT_OPTIONS, agentWord, allows, ANSWER_BYTES, answers, answersFor, appliable, applyRun,
-  APPROVAL_OPTIONS, approvable, asked, ARM_MS, binding, builders, capable, checksWithOutput, clampTop, clearText,
-  confirmationGone, confirmOptions, counted, covered,
+  APPROVAL_OPTIONS, approvable, asked, ARM_MS, binding, builders, capable, checkName, checksWithOutput, clampTop,
+  clearText, COMMENT_FORMAT, commentLine, commentOptions, COMMENTS, confirmationGone, confirmOptions, counted, covered,
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
   errorText, failureText, gate, GOAL_BYTES, headerText, keepsWork, MESSAGE_BYTES, modelList, normalize, notesText,
   offeredFor, outputPages, RETRY_SHORT, retryAgent, stoppableAgents, fixable, fixRun, FIX_SHORT, roundNumber, ROUNDS,
@@ -14,12 +14,16 @@ import {
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
   unavailableText, variantsOf, visible, watchAlerts, wrapRows, write,
+  findingOptions, numberedFindings, parseComments, PICKED, pickKey, REPORTS_KEPT_TEXT, requestSummary, runOptions,
+  startOptions, unusedRequest,
 } from "./factory_tui_rules.mjs"
 
 const ROUTE = "oc-box.factory"
 const POLL_MS = 1000
 const TICK_MS = 50
 const NOTE_MS = 6000
+// Everything this screen reads of a run; an older coordinator's client leaves out what it lacks.
+const readRun = (app, runID) => app.ask("orch_run", { run_id: runID, extras: true, rounds: true, replies: true })
 
 // Resolves to `undefined` where the plugin API cannot carry these screens.
 export function install(context, { name }) {
@@ -357,7 +361,7 @@ function Goal(props) {
 
 function Run(props) {
   const { app, color, runID } = props
-  const [reply, error] = live(app, "orch_run", { run_id: runID, extras: true, rounds: true })
+  const [reply, error] = live(app, "orch_run", { run_id: runID, extras: true, rounds: true, replies: true })
   const run = () => reply()?.run
   const body = measured()
   const [top, setTop] = createSignal(0)
@@ -470,7 +474,7 @@ async function perform(app, send, done, then) {
 
 // A change chosen in a dialog: the run is read again, as it may have moved on.
 async function change(app, runID, offered, send, done, moved, then) {
-  const reply = await app.ask("orch_run", { run_id: runID, extras: true, rounds: true })
+  const reply = await readRun(app, runID)
   if (!reply.ok) return app.say(`${errorText(reply.error)} Nothing was changed.`, "error")
   if (!offered(reply.data.run)) return app.say(moved, "warn")
   await perform(app, send, done, then)
@@ -494,7 +498,8 @@ async function choose(app, title, options, { current, search = false } = {}) {
   return picked
 }
 
-const prompt = (app, title, placeholder) => app.context.ui.dialog.prompt({ title, placeholder })
+const prompt = (app, title, placeholder, value) =>
+  app.context.ui.dialog.prompt({ title, placeholder, ...(value ? { value } : {}) })
 
 // The host draws its confirmation over the screens: they count as covered.
 async function apply(app, { run, generation }) {
@@ -578,26 +583,92 @@ async function retry(app, { run, generation }) {
 
 async function fix(app, { run, generation }) {
   if (!fixable(run) || app.busy()) return
-  const number = roundNumber(run) + 1
   const sure = await choose(app, `Start fix round ${fixRounds(run) + 1} of ${ROUNDS}?`,
     confirmOptions("Not now", "Start round", FIX_SHORT))
   if (sure !== "act") return
-  const needed = needsMessage(run)
-  const unused = run.result.unused_message
-  const again = unused ? await choose(app, "Send the last fix message again?", [
-    { title: "Send it again", value: "again", description: visible(unused) },
-    { title: "Write another", value: "other" },
-  ]) : "other"
-  if (again === undefined) return
-  const typed = again === "again" ? unused : await prompt(app, needed ? "What should the fixer change?" : "A message for the fixer",
-    `${needed ? "Required" : "Optional"} · enter starts the round · esc cancels`)
+  const request = await fixRequest(app, run)
+  if (!request) return
+  await change(app, run.id, (latest) => sameRound(latest, "fix", run), async () => {
+    const outcome = await fixRun(app.ask, run, request, generation)
+    // It may have started: what was typed is not offered again.
+    if (outcome.ok || outcome.uncertain) app.draft.fix = undefined
+    return outcome
+  }, `Fix round ${fixRounds(run) + 1} requested.`, "A fix round cannot be started now. Nothing was sent.")
+}
+
+// What a fix round is asked, or `undefined` when left. Ticks and typed text are
+// kept for this result until they were sent.
+async function fixRequest(app, run) {
+  const unused = unusedRequest(run.result)
+  if (unused) {
+    const again = await choose(app, "Send the last fix request again?", [
+      { title: "Send it again", value: "again", description: requestSummary(unused) },
+      { title: "Write another", value: "other" },
+    ])
+    if (again === undefined) return
+    if (again === "again") {
+      const message = normalize(unused.message).trim()
+      if (message && textProblem(message, MESSAGE_BYTES)) {
+        return app.say("The message is too long. Nothing was sent.", "warn")
+      }
+      return { ...unused, message }
+    }
+  }
+  const key = `${run.id} ${run.result.head}`
+  if (app.draft.fix?.key !== key) app.draft.fix = { key, picked: new Set(), comments: [], message: "" }
+  const draft = app.draft.fix
+  if (!await pickFindings(app, run.result, draft.picked) || !await writeComments(app, draft.comments)) return
+  const findings = numberedFindings(run.result).map((item) => item.pick)
+    .filter((pick) => draft.picked.has(pickKey(pick)))
+  const needed = needsMessage(run) && !findings.length && !draft.comments.length
+  const typed = await prompt(app, needed ? "What should the fixer change?" : "A message for the fixer",
+    `${needed ? "Required" : "Optional"} · enter starts the round · esc cancels`, draft.message)
   if (typeof typed !== "string") return
-  const text = normalize(typed).trim()
-  if (needed && !text) return app.say("Say what to change. Nothing was sent.", "warn")
-  if (text && textProblem(text, MESSAGE_BYTES)) return app.say("The message is too long. Nothing was sent.", "warn")
-  await change(app, run.id, (latest) => sameRound(latest, "fix", run),
-    () => fixRun(app.ask, run, text, generation),
-    `Fix round ${fixRounds(run) + 1} requested.`, "A fix round cannot be started now. Nothing was sent.")
+  const message = normalize(typed).trim()
+  if (needed && !message) return app.say("Say what to change. Nothing was sent.", "warn")
+  if (message && textProblem(message, MESSAGE_BYTES)) {
+    return app.say("The message is too long. Nothing was sent.", "warn")
+  }
+  draft.message = message
+  return { message, comments: draft.comments, findings }
+}
+
+// Ticks in `picked` the findings to settle; false when left.
+async function pickFindings(app, result, picked) {
+  if (!numberedFindings(result).length) return true
+  let current = ""
+  for (;;) {
+    const key = await choose(app, "Settle only which findings?", findingOptions(result, picked), { current })
+    if (key === undefined) return false
+    if (!key) return true
+    if (picked.has(key)) picked.delete(key)
+    else if (picked.size < PICKED) picked.add(key)
+    else app.say(`Pick at most ${PICKED} findings.`, "warn")
+    current = key
+  }
+}
+
+// Adds, edits and removes the diff comments in `comments`; false when left.
+async function writeComments(app, comments) {
+  for (;;) {
+    const at = await choose(app, "Comments on the diff", commentOptions(comments))
+    if (at === undefined) return false
+    if (at < 0) return true
+    const old = comments[at]
+    let title = old ? "Edit the comment (empty removes it)" : "Add a comment"
+    let value = old && commentLine(old)
+    for (;;) {
+      const typed = await prompt(app, title, COMMENT_FORMAT, value)
+      if (typeof typed !== "string") break
+      value = normalize(typed).trim()
+      const [added, problem] = value ? parseComments(value) : [[], ""]
+      if (!problem && comments.length - (old ? 1 : 0) + added.length <= COMMENTS) {
+        comments.splice(at, old ? 1 : 0, ...added)
+        break
+      }
+      title = problem || `Give at most ${COMMENTS} comments.`
+    }
+  }
 }
 
 // Whether the round read on screen can still be started as it was read.
@@ -635,9 +706,10 @@ async function discard(app, { run, generation }) {
 
 async function remove(app, { run, generation }) {
   if (!removable(run) || app.busy()) return
-  const lost = keepsWork(run) ? "Its record and kept changes are removed for good"
-    : "Its record is removed for good"
-  const choice = await choose(app, `Remove ${runTitle(run)} from the list?`, confirmOptions("Keep it", "Remove", lost))
+  // A dialog cuts a longer line.
+  const lost = keepsWork(run) ? "Record and kept changes go for good" : "Its record goes for good"
+  const choice = await choose(app, `Remove ${runTitle(run)} from the list?`,
+    confirmOptions("Keep it", "Remove", `${lost}. ${REPORTS_KEPT_TEXT}`))
   if (choice !== "act") return
   await change(app, run.id, removable, () => write(app.ask, "orch_delete", { run_id: run.id }, generation),
     "Removed from the list.", "The run changed. Nothing was removed.", (outcome) => {
@@ -710,10 +782,13 @@ async function variantsFor(app, item) {
   return own.ok ? variantsOf(own.data.models, item.id) : item.variants
 }
 
-// A model and then its variant; `undefined` when left without choosing.
-async function pickModel(app, title, models, current = "") {
+// A model and then its variant; `undefined` when left without choosing. `same`
+// names a first entry that chooses none, "".
+async function pickModel(app, title, models, current = "", same) {
   const [base, variant = ""] = current.split("#")
-  const id = await choose(app, title, modelOptions(models), { current: base || undefined, search: true })
+  const options = [...(same ? [{ title: same, value: "" }] : []), ...modelOptions(models)]
+  const id = await choose(app, title, options, { current: base || undefined, search: true })
+  if (same && id === "") return id
   const item = models.find((entry) => entry.id === id)
   if (!item) return
   const variants = await variantsFor(app, item)
@@ -726,6 +801,21 @@ async function pickModel(app, title, models, current = "") {
 }
 
 const ROLES = [["planner", "planner"], ["builder", "builders"], ["reviewer", "reviewers"]]
+
+// What a run may have besides: each entry changes one of `chosen`.
+async function pickOptions(app, models, chosen) {
+  let current = ""
+  for (;;) {
+    const choice = await choose(app, "More options", runOptions(chosen), { current })
+    if (choice === undefined) return
+    if (!choice) return chosen
+    if (choice === "reviewer2") {
+      const model = await pickModel(app, "Second reviewer model", models, chosen.reviewer2, "Same as the first")
+      if (model !== undefined) chosen.reviewer2 = model
+    } else chosen[choice] = !chosen[choice]
+    current = choice
+  }
+}
 
 async function chooseRun(app, goal, moved) {
   const models = (await readModels(app, moved))?.filter((item) => item.supported)
@@ -744,10 +834,15 @@ async function chooseRun(app, goal, moved) {
   if (approval === undefined || moved()) return
   const permissions = await choose(app, "Agent permissions", PERMISSION_OPTIONS)
   if (permissions === undefined || moved()) return
-  app.draft.models = picked
+  const kept = app.draft.models.reviewer2 ?? ""
+  const reviewer2 = models.some((item) => item.id === kept.split("#")[0]) ? kept : ""
+  const options = await pickOptions(app, models, { reviewer2, web: false, askFirst: false })
+  if (!options || moved()) return
+  app.draft.models = { ...picked, reviewer2: options.reviewer2 }
   const inputs = {
     goal, approval, permissions, max_agents: agents,
     planner_model: picked.planner, builder_model: picked.builder, reviewer_model: picked.reviewer,
+    ...startOptions(picked.reviewer, options),
   }
   app.go({
     name: "read",
@@ -781,6 +876,23 @@ function answerActions(app, { run, generation }, request) {
   const send = (answer, text, done) => perform(app,
     () => write(app.ask, "orch_answer", { run_id: run.id, request_id: request.id, answer, message: text }, generation),
     done, () => app.go({ name: "run", runID: run.id }))
+  if (request.kind === "question") {
+    const answer = async () => {
+      const typed = await prompt(app, "Answer the planner", "Enter sends it · esc cancels")
+      if (typeof typed !== "string") return
+      const text = normalize(typed).trim()
+      const problem = textProblem(text, ANSWER_BYTES)
+      if (problem) {
+        return app.say(problem === "empty" ? "Type an answer, or skip the question. Nothing was sent."
+          : "The answer is too long. Nothing was sent.", "warn")
+      }
+      await send("once", text, "Answered.")
+    }
+    return [
+      { key: "a", label: "answer", run: answer },
+      { key: "d", label: "skip", anytime: true, run: () => send("deny", "", "Skipped.") },
+    ]
+  }
   const deny = async () => {
     const typed = await prompt(app, "Deny", "Optional reply · Enter denies · esc cancels")
     if (typeof typed !== "string") return
@@ -810,6 +922,28 @@ function approveAction(app, { run, generation }) {
   }
 }
 
+// Asking the planner to change a waiting plan approves nothing, so it needs no
+// reading.
+function reviseAction(app, { run, generation }) {
+  return {
+    key: "c",
+    label: "ask for changes",
+    anytime: true,
+    run: async () => {
+      const typed = await prompt(app, "Ask for changes to the plan", "Enter sends it · esc cancels")
+      if (typeof typed !== "string") return
+      const comment = normalize(typed).trim()
+      const problem = textProblem(comment, MESSAGE_BYTES)
+      if (problem) {
+        return app.say(problem === "long" ? "The comment is too long. Nothing was sent." : "Nothing was sent.", "warn")
+      }
+      await perform(app, () => write(app.ask, "orch_revise",
+        { run_id: run.id, plan_revision: run.plan.revision, comment }, generation),
+      "Changes asked for. The planner revises the plan.", () => app.go({ name: "run", runID: run.id }))
+    },
+  }
+}
+
 // One text about the run of an `orch_run` reply, in the pager, with what may be
 // done once it was read. Nothing opens where the run has no such text.
 function readDocument(app, kind, reply, id) {
@@ -818,7 +952,7 @@ function readDocument(app, kind, reply, id) {
   const document = {
     plan: () => run.plan && {
       title: title("Plan"), load: still(planText(run.plan, run.system_installs)),
-      actions: approvable(run) ? [approveAction(app, reply)] : [],
+      actions: approvable(run) ? [approveAction(app, reply), reviseAction(app, reply)] : [],
     },
     result: () => run.result && { title: title("Results"), load: still(resultText(run)) },
     diff: () => run.result?.files.length &&
@@ -917,7 +1051,7 @@ function Reader(props) {
   onCleanup(() => clearInterval(timer))
   if (doc.runID) {
     poll(async () => {
-      const reply = await app.ask("orch_run", { run_id: doc.runID, extras: true, rounds: true })
+      const reply = await readRun(app, doc.runID)
       if (reply.ok) setLatest(reply.data)
     })
   }
@@ -932,7 +1066,7 @@ function Reader(props) {
     try {
       if (doc.kind) {
         // Polled once a second: asked again, so an older text answers nothing.
-        const reply = await app.ask("orch_run", { run_id: doc.runID, extras: true, rounds: true })
+        const reply = await readRun(app, doc.runID)
         if (!reply.ok) return app.say(`${errorText(reply.error)} Nothing was sent.`, "error")
         setLatest(reply.data)
         if (doc.changed(reply.data)) return
@@ -1038,7 +1172,7 @@ async function pickOutput(app, reply) {
   const checks = checksWithOutput(reply.run)
   if (!checks.length) return
   const check = await choose(app, "Output of which check?", checks.map((item) => ({
-    title: visible(item.name), value: item.name, description: visible(item.state),
+    title: checkName(item), value: item.name, description: visible(item.state),
   })))
   if (check !== undefined) readDocument(app, "output", reply, check)
 }

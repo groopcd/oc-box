@@ -14,6 +14,10 @@ export const APPLY_TIMEOUT = 4 * 60 * 60 * 1000 // the user reads and types on t
 export const GOAL_BYTES = 4000
 export const ANSWER_BYTES = 1000
 export const MESSAGE_BYTES = 2000
+export const PATH_BYTES = 200
+export const COMMENTS = 12 // on diff lines and files, in one fix round
+export const COMMENT_BYTES = 500
+export const PICKED = 10 // reviewer findings a fix round may be limited to
 export const TRANSCRIPT_SHOWN = 512 * 1024 // characters kept of one agent's entries
 
 // ---- the channel ----------------------------------------------------------------
@@ -183,6 +187,8 @@ export const REFUSED_TEXT = {
   "not-found": "No matching Factory run was found in this workspace.",
   "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
   "request-gone": "That question no longer waits for an answer.",
+  "answer-required": "Type your answer, or deny to skip the question.",
+  "revisions-used": "This plan has had all 5 revisions. Approve it or stop the run.",
   "request-hidden": "'run' is not offered for this request, so nothing was allowed. Answer once, or deny.",
   "request-unreadable": "Not all of this request can be shown, so nothing was allowed. It can only be denied.",
   "request-later": "That question is not shown yet. Answer the ones shown first.",
@@ -191,12 +197,15 @@ export const REFUSED_TEXT = {
   "not-offered": "That is not offered for this run now. Read the run again.",
   "message-required": "No check failed and no reviewer asked for changes, so say what to change.",
   "rounds-used": "This run has had both of its fix rounds.",
+  "bad-comment": "A comment names a file or line that is not in this result's diff, or a finding that is not in its reviews. Read the result again.",
   "no-rounds-left": "This run has had all 6 rounds, so no more can be started.",
   "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
   "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
   "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
   "results-loading": "The run's saved results are still loading. Try again in a moment.",
   storage: "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
+  "orch-checks": "The workspace's required checks cannot be read, so nothing was started or applied. See 'oc-box factory checks' on the host.",
+  "checks-changed": "The required checks changed since this run verified its changes, so they cannot be applied. Start a new run, or restore the checks.",
 }
 
 // Why the host's confirmation did not apply. RUN_ID is filled in by the screen.
@@ -558,6 +567,7 @@ export const FLAG_WORDS = {
   "ignore-rules": "changes ignore rules",
   "not-shown": "not shown in the diff",
   ignored: "hidden by your ignore rules",
+  "required-check": "protected by your required check",
 }
 export const DECISIONS = {
   pending: "pending",
@@ -599,6 +609,16 @@ export const UNVERIFIED_TEXT = "They cannot be applied until they are verified."
 export const NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
 export const ASKED_TEXT = "Instructions given to the fixer and reviewers"
 export const UNUSED_TEXT = "Asked of a fix round that was not adopted, so not in these changes"
+export const REPLIES_TEXT = "Final replies of the agents: their own claims, not checked"
+export const REVIEWER2_TEXT = "Its provider receives the changes and the project files it reads."
+export const REVIEWER_WEB_TEXT = "Reviewer 2 can fetch web pages. A page can mislead it, and it can send out " +
+  "what it reads."
+export const REPORTS_KEPT_TEXT = "Saved run reports are kept."
+export const REQUIRED_TEXT = "yours" // marks a check the user requires of every run
+export const REQUIRED_FAILS_TEXT = "The result can only be applied if the agents make your check pass, so the " +
+  "run waits for your approval."
+export const CHECK_DROPPED_TEXT = "Removed by a revision"
+export const COMMENT_FORMAT = "path:12: text, path:old:12: text (a removed line) or path: text"
 // How a plan's check did when it was tried before the plan was offered.
 export const BASELINE_TEXT = {
   passed: "passes on the unchanged code",
@@ -660,6 +680,7 @@ export function commandText(argv) {
 }
 
 export const runTitle = (run) => one(run.title) || name(run.id)
+export const checkName = (check) => name(check.name) + (check.required ? ` (${REQUIRED_TEXT})` : "")
 
 // The runs in the list's order, each with the group heading it starts.
 export function runRows(snapshot) {
@@ -676,7 +697,9 @@ export function runRows(snapshot) {
 export function stateText(run) {
   let text
   if (run.recoverable) text = "An apply to your checkout did not finish cleanly. Recover it from the project folder on your computer:"
-  else if (run.state === "awaiting_plan") text = "Read the plan (p), then approve it there. Agents have not started."
+  else if (run.state === "awaiting_plan") {
+    text = "Read the plan (p), then approve it or ask for changes there. Agents have not started."
+  }
   else if (run.state === "ready" && !run.result) text = "The saved results are still loading."
   else if (run.state === "ready") {
     text = "Ready to review. Your checkout is unchanged until you apply."
@@ -711,6 +734,7 @@ const asks = (run, request) => {
   const label = agent ? name(agent.name) : name(request.agent_id)
   const who = agent?.role === "builder" ? `${label} agent` : label
   if (request.kind === "network") return [`${who} asks to reach`, exact(request.host)]
+  if (request.kind === "question") return [`${who} asks`, words(request.message)]
   const action = name(request.action)
   if (asked(request)) {
     return [`${who} ${word(REQUEST_WORDS, action)}`, request.resources.map(exact).join("\n")]
@@ -734,6 +758,7 @@ const preview = (text) => {
 }
 const wantedShort = (request, wanted) => {
   if (request.kind === "network") return wanted
+  if (request.kind === "question") return one(request.message)
   const more = request.resources.length - 1
   return `${preview(request.resources[0] ?? "")}${more > 0 ? ` (and ${more} more)` : ""}`
 }
@@ -784,7 +809,7 @@ export function runLines(run) {
   if (result) {
     add("")
     add(`Changes · ${counted(result.files_total, "file")} · ${result.flags_total} flagged · ` +
-      (result.checks.map((check) => `${name(check.name)} ${name(check.state)}`).join(", ") || "no checks"))
+      (result.checks.map((check) => `${checkName(check)} ${name(check.state)}`).join(", ") || "no checks"))
     for (const review of result.reviews) add(`Reviewer ${name(review.agent_id).slice(1)}: ${word(DECISIONS, review.decision)}`)
     if (earlierLines(result).length) add("Earlier objections still need acknowledging (r reads them)", "warn")
     if (run.state === "ready") {
@@ -793,6 +818,8 @@ export function runLines(run) {
   }
   add("")
   if (run.system_installs) add(SYSTEM_INSTALLS_TEXT, "warn")
+  if (run.models?.reviewer2) add(`Second reviewer: ${name(run.models.reviewer2)}. ${REVIEWER2_TEXT}`, "muted")
+  if (run.reviewer_web) add(REVIEWER_WEB_TEXT, "warn")
   add(`Permissions: ${word(PERMISSIONS, run.permissions)} · up to ${counted(run.max_agents, "agent")}` +
     (run.truncated ? " · some details are left out" : ""), "muted")
   return lines
@@ -828,12 +855,16 @@ export function planText(plan, systemInstalls = false) {
   lines.push(...plan.checks.flatMap((check) => {
     const tried = BASELINE_TEXT[check.baseline]
     return [
-      `  ${name(check.name)}${tried ? ` (${tried})` : ""}: ${commandText(check.argv)}`,
+      `  ${checkName(check)}${tried ? ` (${tried})` : ""}: ${commandText(check.argv)}`,
+      ...(check.required && check.baseline === "failed" ? [`    ${REQUIRED_FAILS_TEXT}`] : []),
       ...(check.replaced ? [`    ${CHECK_REPLACED_TEXT}: ${commandText(check.replaced)}`] : []),
       ...(check.restored ? [`    ${CHECK_RESTORED_TEXT}`] : []),
     ]
   }))
   if (!plan.checks.length) lines.push("  None: the result will not be tested.")
+  for (const check of plan.dropped ?? []) {
+    lines.push(`  ${CHECK_DROPPED_TEXT}: ${name(check.name)}: ${commandText(check.argv)}`)
+  }
   if (plan.prepare.length) {
     lines.push("", "Prepare, reaching package registries only")
     lines.push(...plan.prepare.map((argv) => `  ${commandText(argv)}`))
@@ -909,14 +940,19 @@ export function resultText(run) {
   if (result.details_lost) lines.push(`  ${DETAILS_LOST_TEXT}`)
   if (!result.checks.length) lines.push(`  ${NOT_TESTED_TEXT}`)
   for (const check of result.checks) {
-    lines.push(`  ${name(check.name)}: ${name(check.state)}` +
+    lines.push(`  ${checkName(check)}: ${name(check.state)}` +
       (check.baseline === "not-run" ? "" : ` · on the base commit: ${name(check.baseline)}`))
     lines.push(...replacedLines(check))
   }
   lines.push("", "Reviews")
   for (const review of result.reviews) lines.push(...reviewLines(review))
   if (result.asked?.length) lines.push("", ASKED_TEXT, ...result.asked.map(quote))
-  if (result.unused_message) lines.push("", UNUSED_TEXT, quote(result.unused_message))
+  const unused = [
+    result.unused_message,
+    ...(result.unused_comments ?? []).map((comment) => commentLine({ ...comment, path: name(comment.path) })),
+    ...(result.unused_findings ?? []).map((pick) => `Finding ${name(pickKey(pick))}`),
+  ].filter(Boolean)
+  if (unused.length) lines.push("", UNUSED_TEXT, ...unused.map(quote))
   if (result.round_files?.length) {
     lines.push("", "Changed by the fix rounds' last result", ...result.round_files.map((path) => `  ${name(path)}`))
     if (result.round_files_total > result.round_files.length) {
@@ -925,13 +961,17 @@ export function resultText(run) {
   }
   const objected = earlierLines(result)
   if (objected.length) lines.push("", "Earlier objections · they still need acknowledging", ...objected)
+  if (result.replies?.length) {
+    lines.push("", REPLIES_TEXT)
+    for (const reply of result.replies) lines.push(`  ${name(reply.agent_id)} ${one(reply.name)}`, quote(reply.text))
+  }
   if (run.state === "ready") lines.push("", ...blockerNotes(run).map(([, text]) => text))
   return lines.join("\n")
 }
 
 // The answers a request can take, as factory_orch_protocol.request_answers.
 export function answersFor(request) {
-  if (asked(request)) return ["once", "deny"]
+  if (asked(request) || request.kind === "question") return ["once", "deny"]
   const message = request.kind === "permission" ? request.message : ""
   if (message === HIDDEN_NOTICE) return ["deny"]
   return [HIDDEN_PATTERNS_NOTICE, LONG_NOTICE].includes(message) ? ["once", "deny"] : ["once", "run", "deny"]
@@ -944,6 +984,9 @@ export function questionTitle(run, request) {
 
 export function questionText(run, request) {
   const [heading, wanted] = asks(run, request)
+  if (request.kind === "question") {
+    return [`${heading}:`, quote(request.message), "Answer it with text, or skip it."].join("\n")
+  }
   const allowed = answersFor(request)
   const limited = !asked(request) && allowed.length < 3
   const network = request.kind === "network"
@@ -971,6 +1014,9 @@ export function startText(inputs) {
     `Planner: ${name(inputs.planner_model)}`,
     `Builders: ${name(inputs.builder_model)}`,
     `Reviewers: ${name(inputs.reviewer_model)}`,
+    ...(inputs.reviewer2_model ? [`Second reviewer: ${name(inputs.reviewer2_model)}. ${REVIEWER2_TEXT}`] : []),
+    ...(inputs.reviewer_web ? [REVIEWER_WEB_TEXT] : []),
+    ...(inputs.ask_first ? ["The planner may ask you questions before its plan."] : []),
     `Up to ${counted(inputs.max_agents, "agent")} · permissions: ${word(PERMISSIONS, inputs.permissions)} · ` +
       (inputs.approval === "start"
         ? "agents start without asking you to approve the plan"
@@ -984,9 +1030,87 @@ export function clearText(runs) {
     ...runs.map((run) =>
       `  ${runTitle(run)} · ${name(run.state)}${keepsWork(run) ? " · its kept changes go too" : ""}`),
     "They are removed from the list for good, with old Factory program folders nothing uses. " +
-      "Your checkout is not changed.",
+      `Your checkout is not changed. ${REPORTS_KEPT_TEXT}`,
   ].join("\n")
 }
+
+// ---- the start options and the fix form ----------------------------------------
+
+// Beyond the roles' models: each is sent only where it changes something.
+export const startOptions = (reviewer, { reviewer2, web, askFirst }) => ({
+  ...(reviewer2 && reviewer2 !== reviewer ? { reviewer2_model: reviewer2 } : {}),
+  ...(web ? { reviewer_web: true } : {}),
+  ...(askFirst ? { ask_first: true } : {}),
+})
+
+export const runOptions = ({ reviewer2, web, askFirst }) => [
+  { title: "Continue", value: "" },
+  { title: `Second reviewer model: ${reviewer2 ? name(reviewer2) : "same as the first"}`, value: "reviewer2" },
+  { title: `Reviewer web access: ${web ? "on" : "off"}`, value: "web" },
+  { title: `Ask me questions first: ${askFirst ? "on" : "off"}`, value: "askFirst" },
+]
+
+const LINE_COMMENT = /^(.+?):(old:)?([1-9][0-9]{0,8}): (.*\S.*)$/u
+const FILE_COMMENT = /^([^:]+): (.*\S.*)$/u
+
+// As factory_orch_protocol.parse_comments: `[comments, ""]` or `[null, problem]`.
+export function parseComments(text) {
+  const comments = []
+  for (const line of text.split("\n").filter((item) => item.trim())) {
+    const at = LINE_COMMENT.exec(line)
+    const file = !at && FILE_COMMENT.exec(line)
+    if (at) comments.push({ path: at[1], side: at[2] ? "old" : "new", line: Number(at[3]), text: at[4].trim() })
+    else if (file) comments.push({ path: file[1], side: "new", line: null, text: file[2].trim() })
+    else return [null, `Write each comment as ${COMMENT_FORMAT}.`]
+  }
+  const fits = comments.length > 0 && comments.length <= COMMENTS && comments.every((comment) =>
+    !textProblem(comment.path, PATH_BYTES) && !textProblem(comment.text, COMMENT_BYTES))
+  if (fits) return [comments, ""]
+  return [null, `Give 1 to ${COMMENTS} comments, each of at most ${COMMENT_BYTES} bytes ` +
+    `on a path of at most ${PATH_BYTES}.`]
+}
+
+export const commentLine = ({ path, side, line, text }) =>
+  `${path}${line === null ? "" : `:${side === "old" ? "old:" : ""}${line}`}: ${text}`
+
+export const pickKey = (pick) => `${pick.agent_id}:${pick.number}`
+
+// The reviewers' findings as the coordinator numbers them: from 1 in each review.
+export const numberedFindings = (result) => result.reviews.flatMap((review) =>
+  review.findings.map((finding, index) => ({ pick: { agent_id: review.agent_id, number: index + 1 }, finding })))
+
+export const findingOptions = (result, picked) => [
+  { title: picked.size ? `Continue with ${counted(picked.size, "finding")}` : "Continue without picking", value: "" },
+  ...numberedFindings(result).map(({ pick, finding }) => ({
+    title: `${picked.has(pickKey(pick)) ? "[x]" : "[ ]"} ${name(pickKey(pick))} ` +
+      `${name(finding.path)}${finding.line ? `:${finding.line}` : ""}`,
+    value: pickKey(pick),
+    description: one(finding.text),
+  })),
+]
+
+// An entry's value is its place in the list; adding is the place after the last.
+export const commentOptions = (comments) => [
+  { title: comments.length ? `Continue with ${counted(comments.length, "comment")}` : "Continue without comments",
+    value: -1 },
+  { title: "Add a comment", value: comments.length, description: "On a line or a file of the diff" },
+  ...comments.map((comment, index) =>
+    ({ title: name(commentLine(comment)), value: index, description: "Edit or remove" })),
+]
+
+// What the last fix round was asked and was not adopted, or `undefined`.
+export function unusedRequest(result) {
+  const message = result.unused_message ?? ""
+  const comments = result.unused_comments ?? []
+  const findings = result.unused_findings ?? []
+  return message || comments.length || findings.length ? { message, comments, findings } : undefined
+}
+
+export const requestSummary = ({ message, comments, findings }) => [
+  comments.length && counted(comments.length, "comment"),
+  findings.length && `findings ${name(findings.map(pickKey).join(", "))}`,
+  one(message),
+].filter(Boolean).join(" · ")
 
 // ---- what is offered, as the coordinator decides it -----------------------------
 
@@ -1009,8 +1133,10 @@ export const needsMessage = (run) =>
 export const roundNumber = (run) => run.round?.number ?? 0
 export const fixRounds = (run) => run.round?.fixes ?? 0
 const roundRequest = (run) => ({ run_id: run.id, head: run.result.head, round: roundNumber(run) + 1 })
-export const fixRun = (ask, run, message, generation) =>
-  write(ask, "orch_fix", { ...roundRequest(run), message }, generation)
+export const fixRun = (ask, run, { message, comments = [], findings = [] }, generation) =>
+  write(ask, "orch_fix", {
+    ...roundRequest(run), message, ...(comments.length ? { comments } : {}), ...(findings.length ? { findings } : {}),
+  }, generation)
 // A move or a verification, as ``kind`` says.
 export const startRound = (ask, kind, run, generation) =>
   write(ask, { move: "orch_move", verify: "orch_verify" }[kind], roundRequest(run), generation)
