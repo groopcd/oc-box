@@ -50,6 +50,7 @@ class ProtocolTests(unittest.TestCase):
         agent = {**run, "agent_id": "t1"}
         good = {
             "orch_snapshot": {},
+            "orch_alerts": {},
             "orch_run": run,
             "orch_models": {},
             "orch_diff": {**run, "offset": 0},
