@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oc_box import activity_log
+from oc_box import factory_cli
 from oc_box import oc_box as box
 
 _COMMANDS = (
@@ -400,6 +401,13 @@ class CliHelpTests(unittest.TestCase):
 
 
 class LauncherParserCompatibilityTests(unittest.TestCase):
+    def test_the_round_named_on_apply_counts_every_round(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            factory_cli.parser().parse_args(["apply", "--help"])
+        said = " ".join(out.getvalue().split())
+        self.assertIn("--round N the rounds the run had when you read it", said)
+
     def test_implicit_start_preserves_abbreviations_and_types(self):
         parser = box.parser()
         self.assertEqual(parser.parse_args([]).command, "start")

@@ -4455,6 +4455,26 @@ class MoveRoundTests(RoundCase):
                 self.orchestrator._start_round(run, lambda ctx: None, "verify")
         self.assertEqual((run.rounds, run.fixes, run.stash), (6, 2, None))
 
+    def test_the_stage_line_counts_fix_rounds_and_no_others(self):
+        run_id = self.done(check="failed")
+        self.moved = {"unmoved": True}
+        self.engines.override["stage-fixed"] = lambda link, args: {"unchanged": True}
+        self.call("orch_move", run_id=run_id, head=HEAD, round=1)
+        self.ran(run_id)
+        self.engines.hold.add("resolver")  # the fixer, to read the line meanwhile
+        for fix in (1, 2):
+            request = {"run_id": run_id, "head": HEAD, "round": fix + 1}
+            self.call("orch_fix", **request, message="")
+            self.until(lambda: len(self.engines.called("prompt", "resolver")) == fix)
+            [line] = [
+                stage["detail"]
+                for stage in self.viewed(run_id)["stages"]
+                if stage["id"] == "build"
+            ]
+            self.assertEqual(line, f"Fix round {fix} of 2: fixing")
+            self.engines.idle("resolver", run=run_id)
+            self.ran(run_id)
+
     def test_the_command_line_confirms_a_move(self):
         run_id = self.done()
         self.refused_as_moved(run_id)

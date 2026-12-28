@@ -4027,7 +4027,7 @@ class _Stages:
         self.refusal = None  # why the engine refused the apply
         # In a round: its number and allowance, what the previous result was
         # asked, and what the fix changed.
-        self.round, self.allowance = run.rounds, None
+        self.fixes, self.allowance = run.fixes, None  # which fix round this is
         if run.stash is not None:
             self.allowance = protocol.ROUND_REQUESTS, protocol.ROUND_TOKENS
         self.earlier, self.fix_messages = None, list(run.fix_messages)

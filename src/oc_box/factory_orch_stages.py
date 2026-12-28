@@ -321,7 +321,7 @@ def run_fix(ctx, previous):
 
 
 def _fix(ctx, previous):
-    ctx.progress("build", f"Fix round {ctx.round} of {protocol.ROUNDS}: fixing")
+    ctx.progress("build", f"Fix round {ctx.fixes} of {protocol.ROUNDS}: fixing")
     _stop_if_cancelled(ctx)
     try:
         ctx.run_agent(

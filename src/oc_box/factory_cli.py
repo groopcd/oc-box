@@ -266,7 +266,7 @@ def _orchestrator_commands(command, run_command):
         "--round",
         type=int,
         metavar="N",
-        help="the fix rounds the run had when you read it, as 'show' says",
+        help="the rounds the run had when you read it, as 'show' says",
     )
     run_command(
         "recover",

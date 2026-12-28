@@ -304,6 +304,23 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             box = app.screen.query_one("#orch-text", TextArea)
             self.assertEqual(box.text, "Greet by name.")
 
+    async def test_a_move_does_not_count_in_the_number_of_a_fix_round(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[0]
+            run.moved = True
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "M")
+            await self.click(app, pilot, "#orch-confirm")
+            fake.end_round(run.view["id"])
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "f")
+            app.screen.query_one("#orch-text", TextArea).load_text("Greet by name.")
+            await pilot.pause()
+            await self.click(app, pilot, "#orch-send")
+            self.assertEqual(self.writes(fake)[-1][1]["round"], 2)
+            self.assertEqual(text(app, "#notice"), "Fix round 1 requested.")
+
     async def test_model_usage_is_shown_for_the_run_and_the_selected_agent(self):
         async with self.dashboard() as (app, pilot, fake, panel):
             app.query_one("#orch-agents", DataTable).move_cursor(row=1)

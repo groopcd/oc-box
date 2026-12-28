@@ -2908,7 +2908,7 @@ class OrchPanel(Vertical, can_focus=True):
             return (
                 "orch_fix",
                 {"run_id": run_id, "head": head, "round": number, "message": text},
-                f"Fix round {number} requested.",
+                f"Fix round {fixes} requested.",
             )
 
         def still(run):
