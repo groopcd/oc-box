@@ -3433,7 +3433,71 @@ Check output is then its last 16 KiB. A file on your computer is all a
 report is, so treat what it shows as you treat the rest of an agent's
 text.
 
-4.30 factory — fix rounds
+4.30 factory — screenshot checks
+================================
+
+A check can load a web page your project serves in a headless browser
+and take pictures of it.  It is one of the plan's checks, so you approve
+it with the plan and see the exact command:
+
+     oc-box-screenshot http://127.0.0.1:8000/ --size=390x844 --wait=#app -- python3 -m http.server 8000
+
+‘oc-box-screenshot’ is a name Factory understands in a check, not a
+program you can run.  What follows ‘--’ serves the page.  Only the
+check's own loopback address can be loaded: ‘http://127.0.0.1:PORT/...’
+or ‘http://localhost:PORT/...’.
+
+   • ‘--size=WIDTHxHEIGHT’, up to three, each side from 200 to 4096
+     pixels and at most 4,194,304 pixels in all.  Without one, 1280x800
+     and 390x844.
+   • ‘--wait=SELECTOR’: a CSS selector that must appear on the page.
+   • ‘--timeout=SECONDS’ for the whole check, from 5 to 600; 120 by
+     default.
+
+The planner is told it may propose such a check when the workspace has a
+browser that can run it.  The check runs like any other: offline, on a
+fresh copy, and tried on the unchanged code first.  It fails when
+nothing listens on the port, the page does not load or answers with
+status 400 or higher, a script throws an uncaught error, or the selector
+never appears, and a failed check blocks apply.  Console errors, failed
+requests (nothing from the internet loads) and a page wider than the
+window are listed in its output and do not fail it.
+
+A pass is evidence, not proof, and no security check: code the agents
+wrote serves the page, can tell that it is checked and can draw
+anything.  Reviewers get the pictures to look at; only a model that
+reads images sees them.  Save them with:
+
+     oc-box factory screenshots RUN_ID CHECK
+     oc-box factory screenshots RUN_ID CHECK --output FOLDER
+
+The command writes PNG files that only you can read into ‘FOLDER’, or
+into a new temporary folder, prints their paths and never replaces a
+file.  Open them with your image viewer.  Agent code drew them: a
+picture can show anything, including fake oc-box messages, and whatever
+your pages show, secrets too.  The coordinator holds them in memory
+only, at most 1 MiB each and 4 MiB per run.  Like check output, they are
+gone when it restarts and once the run is applied or discarded.  Studio,
+the dashboard and the ‘/factory’ screens show the check and its output,
+not the pictures.
+
+The browser is Chromium from a package of the workspace's distribution,
+installed in the workspace like any system package; ‘oc-box reset’
+removes it.  A browser in your home folder, such as one Playwright
+downloaded, is hidden from checks, and a package that only points to a
+snap does not count.  Without a browser the planner is not offered
+screenshot checks, and one in a plan fails saying so.  Before Linux 7.1
+the full Chromium cannot start in the agent sandbox; a headless shell
+build works, where your distribution has a package for it.
+
+Chromium runs here with its own sandbox off (‘--no-sandbox’), as the
+agent sandbox denies what that sandbox needs.  The agent sandbox is
+unchanged and holds the browser like any other agent command, but
+nothing then separates a page from the check's own code.  oc-box uses
+the browser this way for these offline checks only, never to open
+websites.
+
+4.31 factory — fix rounds
 =========================
 
 For any result not yet applied, you can have Factory try to fix it: ‘f’
@@ -3505,7 +3569,7 @@ what you read.  Rounds are offered only while the run's results are in
 memory, so not after Factory restarts, and not while an apply is
 unfinished.
 
-4.31 factory — moving and verifying again
+4.32 factory — moving and verifying again
 =========================================
 
 When an apply was refused because ‘HEAD’ moved, or for work a run keeps,
@@ -3550,7 +3614,7 @@ toward the run's six rounds (see ‘factory — fix rounds’).  Like fix
 rounds, they are offered only while the run's results are in memory, so
 not after Factory restarts.
 
-4.32 factory — closing, quitting and stopping
+4.33 factory — closing, quitting and stopping
 =============================================
 
 A background coordinator on the host drives the runs, not the window you
@@ -3652,7 +3716,7 @@ The screens list saved runs while Factory is stopped, and start it only
 when you ask: ‘g’ or a new goal in the dashboard, ‘n’ or ‘s’ on the
 ‘/factory’ screens, or **Start Factory** in Studio.
 
-4.33 factory — models, sign-ins and spending
+4.34 factory — models, sign-ins and spending
 ============================================
 
 ‘agent-models’ lists the workspace's chat models and marks those agents
@@ -3714,7 +3778,7 @@ money limit: there is no daily or per-workspace cap, several runs can be
 unfinished at once, and your provider bills or counts every request.
 Watch your provider's usage page.
 
-4.34 factory — sandbox limits and what is not protected
+4.35 factory — sandbox limits and what is not protected
 =======================================================
 
 Inside an agent's sandbox:
@@ -3794,7 +3858,7 @@ Not protected:
      and the flagged files; checks and reviewers can miss problems or be
      misled.
 
-4.35 factory — removed workflows
+4.36 factory — removed workflows
 ================================
 
 Development builds of 2.1 also had a two-reviewer review of a committed
@@ -3813,7 +3877,7 @@ private records until you purge the workspace.  oc-box no longer reads
 or changes them, so a build you roll back to finds them as it left them.
 Review replies stay in the workspace's OpenCode sessions.
 
-4.36 terminal
+4.37 terminal
 =============
 
 On V2, the default uses an eligible open workspace session.  If
@@ -3901,7 +3965,7 @@ For example, after mapping an NPU in an earlier reset:
      xrt-smi examine
      exit
 
-4.37 reset
+4.38 reset
 ==========
 
 Use ‘reset --plan’ with the intended options to see which action is
@@ -3988,7 +4052,7 @@ run.  Live changes do not change the saved workspace baseline.  Podman
 may retain a live change across a stop/start of the same container;
 recreation uses the saved limits.
 
-4.38 repair
+4.39 repair
 ===========
 
 Explicitly accept the current directory identity for an existing
@@ -4044,7 +4108,7 @@ identity or an unfinished transition cannot be repaired this way.  When
 already recorded, a matching persistent identity allows ordinary device
 renumbering without another repair.
 
-4.39 purge
+4.40 purge
 ==========
 
 Remove this workspace's labeled containers, owned volumes, owned
@@ -4242,7 +4306,7 @@ apply only to purge.
      oc-box purge --project ~/devel/disposable --all
      oc-box purge --workspace WORKSPACE_ID --all --yes
 
-4.40 list
+4.41 list
 =========
 
 List all registered workspaces with aligned headers: WORKSPACE ID,
@@ -4282,7 +4346,7 @@ machine-readable output.
 
      oc-box list
 
-4.41 distros
+4.42 distros
 ============
 
 List supported distro names, image references, and the detected host
@@ -4293,7 +4357,7 @@ workspace.
      oc-box distros
      oc-box --project ~/devel/demo --distro fedora
 
-4.42 status
+4.43 status
 ===========
 
 Alias of ‘--status’.  Report all registered environments unless
@@ -4312,7 +4376,7 @@ See Resource reports for metric interpretation.
      oc-box --status --json
      oc-box status --project ~/devel/demo --table
 
-4.43 logs
+4.44 logs
 =========
 
 Read the [oc-box activity
@@ -4410,7 +4474,7 @@ journal](#dashboard-state-and-activity-journal).
      oc-box logs --journald --level warn --follow --json
      oc-box logs --table --level warn --follow
 
-4.44 upgrade
+4.45 upgrade
 ============
 
 Update the installed launcher/modules and prebuilt manuals from a
@@ -4578,7 +4642,7 @@ for a reviewed alternate deployment.  Updates inside a container are
 refused because its private HOME is not the host installation.  Git is
 required for public updates; build tools are not.
 
-4.45 uninstall
+4.46 uninstall
 ==============
 
 Run ‘oc-box --uninstall’ as the regular host user from the verified
@@ -4621,7 +4685,7 @@ ownership checks and typed confirmation still apply.  For a
 Python-package installation, use the package manager that owns it
 instead.  Neither option completes Podman cleanup.
 
-4.46 secrets
+4.47 secrets
 ============
 
 Manage an optional encrypted credential vault on the host.  This command
@@ -4797,7 +4861,7 @@ This is not a general redaction filter for OpenCode, provider logs, tool
 output, or session archives: an agent can still print, save, or transmit
 a credential it has received.
 
-4.47 credentials
+4.48 credentials
 ================
 
 View or change **names-only** forwarding policy for an existing
@@ -4901,7 +4965,7 @@ container data.  Selection is reduced forwarding, not an isolation
 boundary from secrets already inside the container.  Delivered keys
 remain readable by the agent/tools with normal container permissions.
 
-4.48 backup
+4.49 backup
 ===========
 
 Create one encrypted ‘.ocbox’ file for an existing workspace (available
@@ -4984,7 +5048,7 @@ file may remain: inspect it with ‘backup-info’ before retrying.  The
 source remains stopped, not reset/deleted.  The temporary capture image
 is removed by its unique tag; shared base images remain.
 
-4.49 Include host settings for migration
+4.50 Include host settings for migration
 ========================================
 
 On supporting stable and development releases, ‘backup --host --output
@@ -5023,7 +5087,7 @@ Treat this archive and its age identity/passphrase as sensitive.  The
 vault remains separately encrypted with its original passphrase.  This
 is neither a whole-machine backup nor a credential revocation mechanism.
 
-4.50 backup-info
+4.51 backup-info
 ================
 
 Decrypt/verify a backup's manifest and ciphertext checksums without
@@ -5059,7 +5123,7 @@ through its final authentication chunk.  Wrong keys, corruption,
 missing/extra components, unsupported versions, or unsafe outer envelope
 paths are rejected before restore activation.
 
-4.51 restore
+4.52 restore
 ============
 
 Streaming failures identify the producer/consumer exit code and a fixed
@@ -5211,7 +5275,7 @@ Orphan staging directories may need manual host removal after
 inspection; the launcher never deletes a caller-supplied tree on marker
 alone.
 
-4.52 Restore host settings on a new machine
+4.53 Restore host settings on a new machine
 ===========================================
 
 Install oc-box, age and the required OpenCode version on the destination
@@ -8935,20 +8999,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options302971
-Node: Lifecycle and persistence408169
-Node: Distribution images411672
-Node: Sessions and recovery417331
-Node: Devices and host permissions424968
-Node: Resource reports427325
-Node: Configuration and environment430305
-Node: Files451496
-Node: Exit status462494
-Node: Examples463902
-Node: Troubleshooting466070
-Node: Installation and manuals479572
-Node: Authors and license490363
-Node: See also490970
+Node: Options306307
+Node: Lifecycle and persistence411505
+Node: Distribution images415008
+Node: Sessions and recovery420667
+Node: Devices and host permissions428304
+Node: Resource reports430661
+Node: Configuration and environment433641
+Node: Files454832
+Node: Exit status465830
+Node: Examples467238
+Node: Troubleshooting469406
+Node: Installation and manuals482908
+Node: Authors and license493699
+Node: See also494306
 
 End Tag Table
 

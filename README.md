@@ -304,7 +304,9 @@ validation scopes. Older `1.x` releases do not necessarily include all of them.
 **Factory orchestrator (development `2.1` pre-releases, from `2.1.338.dev0`; not
 in stable `2.0`):** state a goal, and a planner and several sandboxed agents
 build it in private copies of your committed files. Nothing touches your project
-until you apply the combined changes. If a check fails or a reviewer objects,
+until you apply the combined changes. With a Chromium installed in the
+workspace, a check can also take screenshots of a page your project serves. If
+a check fails or a reviewer objects,
 you can start up to two fix rounds, and a result can be moved onto a newer
 commit or verified again, six such rounds per run at most. You can require your
 own checks of every run, answer the planner's questions and comment on its plan
