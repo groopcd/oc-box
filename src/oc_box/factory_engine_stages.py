@@ -1197,7 +1197,8 @@ _COMBINED, _SHOWN, _STATE = "combined.bundle", "combined.diff", "combined.json"
 # Below the run folder: the candidate a round builds, and a folder per adopted
 # round's result, named by its commit. A slot is complete once it has its name.
 _ROUND, _SLOTS = "round", "results"
-# Screenshots stay in memory: they can show secrets and are only evidence.
+# Screenshots are kept in memory, as they can show secrets; only a reviewer's own
+# copy gets them, and they go with it.
 _SHOT_BYTES = 1024 * 1024  # of one, normalized
 _SHOT_PAGE = 512 * 1024  # base64 characters of one reply
 _SHOWN_SHOTS, _SHOWN_SHOT_BYTES = 6, 3 * 1024 * 1024  # that reviewers get

@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oc_box import factory_agent, factory_relay, factory_result, factory_terminal_orch
+from oc_box import factory_screenshot, file_preview_png
 from oc_box import factory_engine_stages as engine_stages
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_orch_stages as stages
@@ -1814,6 +1815,49 @@ class SandboxedStageTests(SeamFixture):
         self.assertEqual(processes_with(nap), [])
         thread.join(20)
         self.assertNotIn("state", replies[0])  # no verdict for what was cut off
+
+    @unittest.skipUnless(factory_screenshot.find_browser(), "needs a Chromium")
+    def test_screenshot_checks_keep_pictures_for_the_result_and_reviewers(self):
+        def argv(page):
+            url = f"http://127.0.0.1:8000/{page}"
+            server = ["python3", "-m", "http.server", "8000", "--bind", "127.0.0.1"]
+            options = ["--size=640x480", "--wait=#app"]
+            return ["oc-box-screenshot", url, *options, "--", *server]
+
+        seen = []
+
+        def reviewer(agent, prompt):
+            folder = Path(agent.clone, "_factory_review", "screenshots")
+            seen.append(sorted(os.listdir(folder)))
+            self.assertIn("_factory_review/screenshots/", prompt)
+            return approval(prompt)
+
+        ctx = self.context(
+            {"index.html": "<!doctype html><p id=app>Hello</p>"},
+            checks=[argv("index.html"), argv("missing.html")],
+            agents={"r1": reviewer, "r2": reviewer},
+        )
+        kept = {}
+
+        def check_output(name, text, shots=()):
+            kept[name] = text, shots
+
+        ctx.check_output = check_output
+        outcome = self.run_stages(ctx)
+        self.assertEqual((outcome.state, outcome.reason), ("failed", "checks"))
+        states = [check["state"] for check in ctx.result["checks"]]
+        self.assertEqual(states, ["passed", "failed"], kept)
+        self.assertIn("HTTP 404", kept["check 1"][0])
+        self.assertIn("Screenshots: 640x480.", kept["check 0"][0])
+        for name in ("check 0", "check 1"):
+            (size, png), = kept[name][1]
+            self.assertEqual(size, "640x480")
+            file_preview_png.validate_canonical(png)
+        self.assertEqual(seen, [["1-640x480.png", "2-640x480.png", "index.txt"]] * 2)
+        # Only reviewers' own copies, which go with them, ever hold a picture.
+        stored = Path(self.box.run_dir).rglob("*.png")
+        self.assertEqual({path.parent.parent.name for path in stored}, {"_factory_review"})
+        self.assert_checkout_untouched()
 
     def test_combine_resolve_check_review_and_apply_in_the_real_sandbox(self):
         merged = LINES.replace("line 2\n", "both\n")
