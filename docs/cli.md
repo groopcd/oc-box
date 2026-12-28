@@ -2136,6 +2136,7 @@ oc-box factory approve-plan RUN_ID
 oc-box factory answer RUN_ID q1 once
 oc-box factory diff RUN_ID
 oc-box factory fix RUN_ID --confirm
+oc-box factory move RUN_ID --confirm    # after HEAD moved
 oc-box factory apply RUN_ID --head HEAD_COMMIT
 ```
 
@@ -2572,11 +2573,14 @@ such as posts through MCP tools, installed system packages or calls to services,
 is not undone. The resolver waits in the same way when it fails or leaves a
 conflict, and can be retried but not dropped. A failing planner, a lost
 workspace container or engine, and `oc-box stop` still end the run, and so does a
-restart of Factory while it waits.
+restart of Factory while it waits. Where the combined changes were already
+described, the run keeps them to be verified again (see
+`factory — moving and verifying again`).
 
 `delete-run RUN_ID --confirm` removes an applied, discarded, failed or stopped run
 from the list, and `clear-finished --confirm` removes all of those at once. A run
-whose checks failed loses the work it keeps. Without `--confirm` they only say
+whose checks failed or whose verification did not finish loses the work it keeps.
+Without `--confirm` they only say
 what would go. A run that is unfinished, waits
 to be applied or still needs recovery is never removed: discard a waiting one
 first. Neither command changes your checkout. `clear-finished` also removes the
@@ -2590,7 +2594,7 @@ an objection back: if the first reply asked for changes or listed findings, the
 review requests changes, and a second reply can approve only if the first one
 already plainly did. A reviewer whose reply still cannot be read, or that fails or
 reaches a limit, counts as a missing review, which blocks apply; a review is not
-repeated otherwise. Time limits count
+repeated unless you verify again. Time limits count
 while an agent works, not while it waits for your answer: 15 minutes for the
 planner and each reviewer, 45 for a builder or the resolver, and 15 for each
 installation or check command.
@@ -2604,7 +2608,7 @@ of the running OpenCode terminal. `esc` goes back.
 | --- | --- |
 | Runs, grouped by what they need | arrows and `enter` open a run; `n` new goal; `o` models; `c` clear finished runs; `s` start Factory when it is not running |
 | New goal, several lines of text | `ctrl+s`, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions |
-| One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `e` retry a failed agent; `s` stop an agent, the run or a fix round, or drop a failed task; `f` start a fix round; `y` apply; `x` discard; `X` remove |
+| One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `e` retry a failed agent; `s` stop an agent, the run or a round, or drop a failed task; `f` start a fix round; `m` move onto your newer commit; `v` verify again; `y` apply; `x` discard; `X` remove |
 | A question | `o` allow once (approve a package or service), `R` allow for this run, `d` deny, with an optional reply |
 
 A plan or a question is approved or allowed only after all of it has been on
@@ -2634,7 +2638,8 @@ offers `/factory` is open, any program in the workspace, outside the agents'
 sandboxes, can use what these screens use. It can start Factory and paid runs on
 your host, read runs, **approve plans and answer permission questions and
 package and service requests, those for system packages included**, message,
-stop, retry, start fix rounds, discard and remove finished runs.
+stop, retry, start fix rounds, moves and verifications, discard and remove
+finished runs.
 Its runs keep the
 workspace running until they end; one that waits for you or is paused does not
 end by itself, and `oc-box stop` ends it. It can also draw a look-alike over your
@@ -2708,7 +2713,8 @@ what was shown. The refusals and the recovery below are that same Factory's work
 
 Apply refuses and leaves your files unchanged when:
 
-* `HEAD` is no longer the commit the run started from.
+* `HEAD` is no longer the commit the run started from; move the result first
+  (see `factory — moving and verifying again`).
 * A merge, rebase, cherry-pick or revert is in progress.
 * A file it would change has staged or unstaged edits.
 * An untracked or ignored file is in the way.
@@ -2768,6 +2774,45 @@ earlier objections, and after a round its apply command carries `--round N`: an
 apply naming another number of rounds is refused, so what you apply is what you
 read. Rounds are offered only while the run's results are in memory, so not
 after Factory restarts, and not while an apply is unfinished.
+
+### factory — moving and verifying again
+
+When an apply was refused because `HEAD` moved, or for work a run keeps, you can
+move the result onto your newer commit: `M` in the dashboard, `m` on the
+`/factory` screens, **Move onto current commit** in Studio, or:
+
+```sh
+oc-box factory move RUN_ID --confirm
+```
+
+The result is merged onto `HEAD` with the commit the agents started from as the
+common ancestor, so amended or rebased history works too while that commit still
+exists. A resolver settles text conflicts, as after the builders. Dependencies are
+installed as the new commit asks, and all checks and both reviewers run again.
+The moved result replaces the previous one once every check has a result and both
+reviews can be read, even if a check now fails; a fix round can follow. Otherwise
+the previous result stays and `show` says why: conflicts it could not settle, a
+commit that already holds these changes, or a base that is gone. Applying a moved
+result needs your confirmation again, with the new head that `show` prints. If
+`HEAD` moves again, move again. Uncommitted changes to the same files still stop
+apply; commit or stash them.
+
+A result whose review cannot be read, or whose verification did not finish
+(a lost engine or container, a limit), is not thrown away: verify it again with
+`V` in the dashboard, `v` on the `/factory` screens, **Verify again** in Studio,
+or:
+
+```sh
+oc-box factory verify RUN_ID --confirm
+```
+
+Only the checks without a result and the reviewers without a readable verdict run
+again, so neither a check nor a reviewer can be asked for another answer.
+
+Each move and each verification has an allowance of its own, 150 model requests
+and 4 million tokens, and you start each one yourself; they are not limited in
+number. Like fix rounds, they are offered only while the run's results are in
+memory, so not after Factory restarts.
 
 ### factory — closing, quitting and stopping
 
@@ -2903,8 +2948,8 @@ the run. The run's numbers include every attempt. Tokens are "about", because a
 request whose size the provider did not report counts as what was reserved for
 it. They are not prices. They are kept only while the coordinator runs; after a
 restart nothing is shown. Builders, the resolver and
-reviewers are told these numbers. Each fix round you start adds its own 150
-requests and 4 million tokens to the run's limit. The limits are fixed and are
+reviewers are told these numbers. Each fix round, move or verification you
+start adds its own 150 requests and 4 million tokens to the run's limit. The limits are fixed and are
 not a money limit: there is no daily or per-workspace cap, several runs can be
 unfinished at once, and your provider bills or counts every request. Watch your
 provider's usage page.

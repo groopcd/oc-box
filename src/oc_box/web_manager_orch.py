@@ -59,13 +59,15 @@ def _words(run):
     return {
         "reason": reason,
         # Set only for a failed run whose work stays until it is discarded.
-        "kept": protocol.KEPT_TEXT if kept else "",
+        "kept": protocol.kept_text(run) if kept else "",
         "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]] + option,
         "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
         "network": protocol.NETWORK_WARNING,
         "attempts": protocol.ATTEMPTS,
         "retry_warning": protocol.RETRY_WARNING,
         "fix": protocol.FIX_TEXT,
+        "move": protocol.MOVE_TEXT,
+        "verify": protocol.VERIFY_TEXT,
         "dropped": protocol.DROPPED_TEXT,
         "check_replaced": protocol.CHECK_REPLACED_TEXT,
         "check_restored": protocol.CHECK_RESTORED_TEXT,

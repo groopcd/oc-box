@@ -812,6 +812,22 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     later reviewers say. `orch_apply` must name the rounds that were read
     (`result_round`), and every apply screen shows the round's changed files and
     earlier objections.
+  - Moves and verifications are rounds too, without a limit of their own:
+    `round` counts every round, `fixes` the fix rounds.
+  - A move (`stage-move`) merges the result onto the checkout's `HEAD` with the
+    result's base as merge base, so rewritten history works while that commit
+    exists, and a resolver settles conflicts in a copy at `HEAD`. The new base
+    takes preparation and linked configuration from its own files and drops the
+    checks' baselines (`_rebase`); both are stashed. Adopt a complete moved
+    result even if checks fail, since it is the one that matches `HEAD`, and
+    require a new confirmation.
+  - A verification keeps every check result and reviewer verdict there is
+    (`_carry`) and asks only for what is missing: neither a check nor a reviewer
+    can be re-rolled.
+  - A failing run that holds described, not fully verified work keeps it
+    (`_keep_unverified`), marked before the engine link closes, since a run-mode
+    engine removes the results of a run it was not told to keep. It is saved so
+    that every release refuses to apply it.
 - **Factory requests for packages and services (`factory_needs.py`,
   `factory_orch.py`, `factory_engine.py`, `factory_note.py`):** Only builders and
   the resolver get `factory_request`. The coordinator decides; the engine only

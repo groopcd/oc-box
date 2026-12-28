@@ -214,7 +214,7 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             await self.click(app, pilot, "#orch-send")  # the message is optional
             sent = {"run_id": run_id, "head": "b" * 40, "round": 1, "message": ""}
             self.assertEqual(self.writes(fake), [("orch_fix", sent)])
-            running = protocol.round_text(1, None)
+            running = protocol.round_text("fix", 1, None)
             self.assertIn(running, text(app, "#orch-head"))
             self.assertFalse(fix.display)
             await self.press(app, pilot, "X")
@@ -235,6 +235,32 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             action, payload = self.writes(fake)[-1]
             self.assertEqual(action, "orch_apply")
             self.assertEqual((payload["head"], payload["result_round"]), ("c" * 40, 1))
+
+    async def test_a_result_is_moved_and_verified_again_after_confirmation(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[0]
+            run_id = run.view["id"]
+            self.assertFalse(app.query_one("#orch-do-move_onto").display)
+            run.moved = True
+            run.view["result"]["reviews"][0]["decision"] = "invalid"
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            sent = {"run_id": run_id, "head": "b" * 40, "round": 1}
+            await self.press(app, pilot, "M")
+            self.assertIn("150 model requests", text(app, ".orch-modal-body Static"))
+            self.assertEqual(self.writes(fake), [])
+            await self.click(app, pilot, "#orch-confirm")
+            self.assertEqual(self.writes(fake), [("orch_move", sent)])
+            self.assertIn(
+                protocol.round_text("move", 0, None), text(app, "#orch-head")
+            )
+            fake.end_round(run_id)
+            await self.refresh(app, pilot, panel)
+            self.assertIn("Moved from commit", text(app, "#orch-result"))
+            await self.press(app, pilot, "V")
+            await self.click(app, pilot, "#orch-confirm")
+            again = ("orch_verify", sent | {"head": "c" * 40, "round": 2})
+            self.assertEqual(self.writes(fake)[1:], [again])
 
     async def test_model_usage_is_shown_for_the_run_and_the_selected_agent(self):
         async with self.dashboard() as (app, pilot, fake, panel):

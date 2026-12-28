@@ -496,7 +496,8 @@ export const DECISIONS = {
   "changes-requested": "requests changes",
   invalid: "unreadable review",
 }
-export const DETAILS_LOST_TEXT = "Review and check details were not kept after a restart; read the diff."
+export const DETAILS_LOST_TEXT = "Review and check details were not kept after a restart, and nothing can be " +
+  "fixed, moved or verified again; read the diff."
 export const ATTEMPTS = 3 // of a builder's or the resolver's task
 export const RETRY_WARNING = "It starts over in a fresh copy. What the last attempt did outside its copy, " +
   "such as posts through tools or installed packages, is not undone."
@@ -504,6 +505,7 @@ export const DROPPED_TEXT = "Dropped tasks, not in these changes"
 export const RETRY_SHORT = "Posts and installs are not undone" // a dialog cuts a longer line
 export const ROUNDS = 2
 export const FIX_SHORT = "150 requests, 4M tokens; posts are not undone"
+export const VERIFY_SHORT = "150 requests, 4M tokens of its own"
 export const NETWORK_WARNING = "The agent can send data to this site."
 // What an agent asks for and what approving it does, by the request's action.
 export const REQUEST_WORDS = {
@@ -524,6 +526,7 @@ export const REQUEST_WARNINGS = {
 export const SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages."
 export const KEPT_SUFFIX = "; changes kept" // ends the summary of a run keeping failed work
 export const KEPT_TEXT = "They cannot be applied. Discard them when you are done."
+export const UNVERIFIED_TEXT = "They cannot be applied until they are verified."
 // How a plan's check did when it was tried before the plan was offered.
 export const BASELINE_TEXT = {
   passed: "passes on the unchanged code",
@@ -607,20 +610,21 @@ export function stateText(run) {
   else if (run.state === "applying") text = "Applying to your checkout. Wait for the outcome."
   else if (run.state === "applied") text = "Applied to your checkout as uncommitted changes."
   else if (run.state === "discarded") text = "Discarded."
-  else if (run.reason === "budget") text = one(run.summary) // names whose limit it was
-  else if (run.reason === "checks") { // the summary names the failed checks
-    text = keepsWork(run) ? `${one(run.summary)}. ${KEPT_TEXT}` : one(run.summary)
-  }
+  else if (keepsWork(run)) text = `${one(run.summary)}. ${run.reason === "checks" ? KEPT_TEXT : UNVERIFIED_TEXT}`
+  // The summary names whose limit it was, or the failed checks.
+  else if (run.reason === "budget" || run.reason === "checks") text = one(run.summary)
   else if (FINISHED_STATES.includes(run.state)) text = REASON_TEXT[run.reason] ?? `${capital(name(run.state))}.`
   else text = "Your checkout is unchanged until you apply."
   return run.paused ? `${text} Paused: nothing new starts; running turns finish.` : text
 }
 
+export const running = (run) => Boolean(run.round) && run.round.outcome === null
+
 export function stageDetail(run) {
   const stage = run.stages.find((item) => item.state === "active" || item.state === "failed") ?? run.stages.at(-1)
   const counts = stage?.state === "active" && (stage.id === "plan" || stage.id === "build")
-  // A held builder is said, and what a fix round is at.
-  if (!stage?.detail || (counts && !run.offers?.length && !run.round?.kind)) return ""
+  // A held builder is said, and what a running round is at.
+  if (!stage?.detail || (counts && !run.offers?.length && !running(run))) return ""
   return `${word(STAGE_NAMES, stage.id)}: ${one(stage.detail)}`
 }
 
@@ -794,11 +798,13 @@ function reviewLines(review) {
 }
 
 // The objections reviewers had to results that fix rounds replaced or did not adopt.
+export const movedText = (old, now) => `Moved from commit ${old.slice(0, 12)} to ${now.slice(0, 12)}.`
+
 export function earlierLines(result) {
   return (result.earlier ?? []).flatMap((entry) => entry.reviews
     .filter((review) => review.decision === "changes-requested")
     .flatMap((review) => [
-      `  On ${entry.round ? `the result of fix round ${entry.round}` : "the first result"}:`,
+      `  On ${entry.round ? "an earlier result" : "the first result"}:`,
       ...reviewLines(review),
     ]))
 }
@@ -807,6 +813,7 @@ export function resultText(run) {
   const result = run.result
   const lines = run.round ? [one(run.round.text), ""] : []
   lines.push(`Changes · ${counted(result.files_total, "file")}`)
+  if (result.moved_from) lines.push(movedText(result.moved_from, run.base))
   for (const file of result.files) {
     const delta = file.added === null || file.removed === null ? "binary" : `+${file.added} -${file.removed}`
     lines.push(`  ${name(file.status)} ${name(file.path)}  ${delta}`)
@@ -918,16 +925,21 @@ export const builders = (run) => (ACTIVE_STATES.includes(run.state)
 export const stoppableAgents = (run) => [...builders(run), ...offeredFor(run, "drop")]
 export const retryAgent = (ask, run, agent, message, generation) => write(ask, "orch_retry_agent",
   { run_id: run.id, agent_id: agent.id, attempt: agent.attempt + 1, message }, generation)
-export const fixable = (run) => (run.offers ?? []).some((offer) => offer.action === "fix")
+export const offeredRound = (run, kind) => (run.offers ?? []).some((offer) => offer.action === kind)
+export const fixable = (run) => offeredRound(run, "fix")
 export const roundNumber = (run) => run.round?.number ?? 0
-export const fixRun = (ask, run, message, generation) => write(ask, "orch_fix",
-  { run_id: run.id, head: run.result.head, round: roundNumber(run) + 1, message }, generation)
+export const fixRounds = (run) => run.round?.fixes ?? 0
+const roundRequest = (run) => ({ run_id: run.id, head: run.result.head, round: roundNumber(run) + 1 })
+export const fixRun = (ask, run, message, generation) =>
+  write(ask, "orch_fix", { ...roundRequest(run), message }, generation)
+// A move or a verification, as ``kind`` says.
+export const startRound = (ask, kind, run, generation) =>
+  write(ask, { move: "orch_move", verify: "orch_verify" }[kind], roundRequest(run), generation)
 export const approvable = (run) => run.state === "awaiting_plan" && Boolean(run.plan)
 export const appliable = (run) =>
   run.state === "ready" && Boolean(run.result?.apply.allowed) && !run.recoverable
 // A failed run whose work stays until discarded, as the host's keeps_work.
-export const keepsWork = (run) =>
-  run.state === "failed" && run.reason === "checks" && Boolean(run.summary?.endsWith(KEPT_SUFFIX))
+export const keepsWork = (run) => run.state === "failed" && Boolean(run.summary?.endsWith(KEPT_SUFFIX))
 // A finished run that keeps no results is only removed: discarding would do less.
 export const discardable = (run) =>
   ["ready", "failed", "stopped", "uncertain"].includes(run.state) && !run.recoverable &&

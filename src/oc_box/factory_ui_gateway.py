@@ -45,6 +45,8 @@ WRITES = (
     "orch_stop_agent",
     "orch_retry_agent",
     "orch_fix",
+    "orch_move",
+    "orch_verify",
     "orch_stop",
     "orch_pause",
     "orch_resume",

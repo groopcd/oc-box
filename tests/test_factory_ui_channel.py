@@ -70,6 +70,8 @@ PAYLOADS = {
         "message": "",
     },
     "orch_fix": {"run_id": RUN, "head": "a" * 40, "round": 1, "message": ""},
+    "orch_move": {"run_id": RUN, "head": "a" * 40, "round": 1},
+    "orch_verify": {"run_id": RUN, "head": "a" * 40, "round": 1},
     "orch_stop": {"run_id": RUN},
     "orch_pause": {"run_id": RUN},
     "orch_resume": {"run_id": RUN},

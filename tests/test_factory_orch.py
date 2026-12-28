@@ -789,7 +789,10 @@ class RunTests(OrchestratorCase):
         self.engines.replies = {"t1": "Removed the old flag.", "t2": ""}
 
         def reviewing(ctx):
-            stages._run_reviews(ctx, result(), DIFF)
+            unread = result()
+            for review in unread["reviews"]:
+                review["decision"] = "pending"
+            stages._run_reviews(ctx, unread, DIFF)
             return self.combine(ctx)
 
         with patch.object(stages, "run_combine_and_verify", reviewing):
@@ -3362,6 +3365,10 @@ class SafetyTests(OrchestratorCase):
 
 
 HEAD2 = "c" * 40
+# The first pass's own stage code, which OrchestratorCase replaces.
+REAL_VERIFY = factory_orch.factory_orch_stages.run_combine_and_verify
+REAL_APPLY = factory_orch.factory_orch_stages.run_apply
+NEW_BASE = "d" * 40
 
 
 def candidate(*, check="passed", findings=False, agent=False, verdict="approve"):
@@ -3395,12 +3402,38 @@ class RoundCase(OrchestratorCase):
         self.in_state(run_id, "ready", "failed")
         return run_id
 
+    def viewed(self, run_id):
+        return self.call("orch_run", run_id=run_id, extras=True, rounds=True)["run"]
+
+    def offered(self, run_id):
+        return [offer["action"] for offer in self.viewed(run_id)["offers"]]
+
+    def ran(self, run_id):
+        self.until(lambda: not self.orchestrator.runs[run_id].driving)
+        return self.viewed(run_id)
+
     def round(self, run_id, body, *, wait=True):
         run = self.orchestrator.runs[run_id]
         with self.orchestrator.lock:
             self.orchestrator._start_round(run, body)
         if wait:
             self.until(lambda: not run.driving)
+
+    def command_line(self, run_id):
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+
+        def cli(action, **options):
+            args = argparse.Namespace(action=action, run_id=run_id, **options)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                factory_cli._orchestrate(
+                    box, factory_client, self.registration, {"id": WORKSPACE}, args
+                )
+            return output.getvalue()
+
+        return cli
 
     def saved(self, run_id):
         path = self.registration.parent / "factory" / protocol.STATE_FILE
@@ -3596,12 +3629,6 @@ class FixRoundTests(RoundCase):
         for reviewer in ("r1", "r2"):
             self.engines.replies[reviewer] = f"```json\n{json.dumps(reply)}\n```"
 
-    def viewed(self, run_id):
-        return self.call("orch_run", run_id=run_id, extras=True, rounds=True)["run"]
-
-    def offered(self, run_id):
-        return {"action": "fix"} in self.viewed(run_id)["offers"]
-
     def fix(self, run_id, number=1, message="", head=HEAD):
         return self.call(
             "orch_fix",
@@ -3619,7 +3646,7 @@ class FixRoundTests(RoundCase):
 
     def test_a_failing_check_becomes_appliable_after_one_fix_the_user_starts(self):
         run_id = self.done(check="failed")
-        self.assertTrue(self.offered(run_id))
+        self.assertIn("fix", self.offered(run_id))
         opened = len(self.engines.called("open"))
         time.sleep(0.3)
         self.assertEqual(len(self.engines.called("open")), opened)  # by itself
@@ -3630,8 +3657,8 @@ class FixRoundTests(RoundCase):
             run["round"],
             {
                 "number": 1,
-                "limit": 2,
-                "kind": None,
+                "fixes": 1,
+                "kind": "fix",
                 "outcome": "adopted",
                 "text": "Fix round 1 of 2 updated the result.",
             },
@@ -3679,7 +3706,7 @@ class FixRoundTests(RoundCase):
         self.assertIn("findings", result_["apply"]["needs"])
         self.assertEqual(result_["earlier"][0]["round"], 0)
         self.assertEqual(
-            result_["earlier"][0]["reviews"][1]["decision"], "changes-requested"
+            result_["earlier"][0]["reviews"][0]["decision"], "changes-requested"
         )
         self.assertEqual(self.saved(run_id)["reviews"][1]["decision"],
                          "changes-requested")
@@ -3767,7 +3794,7 @@ class FixRoundTests(RoundCase):
         )
         run = self.viewed(run_id)
         self.assertEqual(run["round"]["kind"], "fix")
-        self.assertEqual(run["round"]["text"], protocol.round_text(1, None))
+        self.assertEqual(run["round"]["text"], protocol.round_text("fix", 1, None))
         self.assertNotIn("round", self.extras(run_id))
         self.assertNotIn({"action": "fix"}, self.extras(run_id)["offers"])
         self.call("orch_stop", run_id=run_id)
@@ -3804,19 +3831,7 @@ class FixRoundTests(RoundCase):
 
     def test_the_command_line_confirms_a_fix_and_names_its_round_when_applying(self):
         run_id = self.done(findings=True)
-        box = SimpleNamespace(
-            state_root=lambda: self.root / "state", BoxError=RuntimeError
-        )
-
-        def cli(action, **options):
-            args = argparse.Namespace(action=action, run_id=run_id, **options)
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                factory_cli._orchestrate(
-                    box, factory_client, self.registration, {"id": WORKSPACE}, args
-                )
-            return output.getvalue()
-
+        cli = self.command_line(run_id)
         shown = cli("show", json=False)
         self.assertIn(f"oc-box factory fix {run_id}", shown)
         self.assertNotIn("The run waits for you", shown)
@@ -3828,7 +3843,7 @@ class FixRoundTests(RoundCase):
         self.until(lambda: not self.orchestrator.runs[run_id].driving)
         shown = cli("show", json=False)
         for text in (
-            protocol.round_text(1, "adopted"),
+            protocol.round_text("fix", 1, "adopted"),
             "Changed by the fix rounds' last result",
             "On the first result:",
             f"--head {HEAD2} --round 1 --ack-findings",
@@ -3852,6 +3867,281 @@ class FixRoundTests(RoundCase):
             run = self.viewed(run_id)
         self.assertNotIn("round", run)
         self.assertIn("offers", run)
+
+
+class VerifyRoundTests(RoundCase):
+    """A first pass and verification rounds through the real stage code."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(
+            factory_orch.factory_orch_stages, "run_combine_and_verify", REAL_VERIFY
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        combined = {"head": HEAD, "conflicts": [], "settle": [], "resolvable": True}
+        self.engines.override |= {
+            "stage-combine": lambda link, args: combined,
+            "stage-describe": lambda link, args: {
+                "head": HEAD,
+                "files": [{"path": "a", "status": "M", "added": 1, "removed": 0}],
+                "files_total": 1,
+                "flags": [],
+                "flags_total": 0,
+                "blocked": [],
+            },
+            "stage-diff": lambda link, args: {"text": DIFF, "next": None},
+        }
+        for reviewer in ("r1", "r2"):
+            self.review(reviewer, "approve")
+
+    def review(self, reviewer, decision):
+        reply = {
+            "change_set": factory_orch.factory_orch_stages._change_set(HEAD),
+            "decision": decision,
+            "findings": [],
+            "notes": "",
+        }
+        self.engines.replies[reviewer] = f"```json\n{json.dumps(reply)}\n```"
+
+    def verify(self, run_id, number=1):
+        self.call("orch_verify", run_id=run_id, head=HEAD, round=number)
+        return self.ran(run_id)
+
+    def opened(self, agent):
+        return len(self.engines.called("open", agent))
+
+    def decisions(self, run):
+        return [review["decision"] for review in run["result"]["reviews"]]
+
+    def test_a_verification_that_stops_keeps_the_work_to_verify_again(self):
+        def fails(link, args):
+            if args["side"] == "head":  # not the try on the unchanged code
+                raise factory_orch_host.EngineFailure("engine", True)
+
+        self.engines.override["stage-check"] = fails
+        run_id = self.start()
+        self.in_state(run_id, "failed")
+        run = self.viewed(run_id)
+        self.assertEqual(run["reason"], "engine")
+        self.assertTrue(protocol.keeps_work(run))
+        self.assertEqual(run["result"]["head"], HEAD)
+        self.assertEqual({c["state"] for c in run["result"]["checks"]}, {"waiting"})
+        self.assertEqual(self.decisions(run), ["pending", "pending"])
+        self.assertEqual(run["result"]["apply"]["blockers"], ["review"])
+        self.assertEqual(self.offered(run_id), ["move", "verify"])
+        self.assertIn(("end", {"keep": True}), self.engines.ops)
+        # Saved as an earlier release also refuses to apply it.
+        saved = self.saved(run_id)
+        self.assertEqual((saved["state"], saved["checks_passed"]), ("ready", None))
+        self.assertEqual({r["decision"] for r in saved["reviews"]}, {"pending"})
+
+        del self.engines.override["stage-check"]
+        run = self.verify(run_id)
+        self.assertEqual((run["state"], run["reason"]), ("ready", None))
+        self.assertEqual({c["state"] for c in run["result"]["checks"]}, {"passed"})
+        self.assertEqual(self.decisions(run), ["approve", "approve"])
+        self.assertEqual(
+            run["round"]["text"], protocol.round_text("verify", 0, "adopted")
+        )
+        self.assertEqual(run["offers"], [])
+        self.call(
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            ack_flags=False,
+            ack_findings=False,
+            result_round=1,
+        )
+        self.in_state(run_id, "applied")
+
+    def test_only_what_has_no_verdict_is_asked_again(self):
+        self.engines.base_fails = {("true",)}
+        self.engines.replies["r2"] = "I cannot decide."
+        run_id = self.start()
+        self.in_state(run_id, "failed")
+        self.assertEqual(self.offered(run_id), ["fix", "move", "verify"])
+        opened = self.opened("r1"), self.opened("r2")
+        checks = len(self.engines.called("stage-check"))
+        self.engines.base_fails = set()  # it would pass now: it is not asked
+        self.review("r2", "approve")
+        run = self.verify(run_id)
+        self.assertEqual((run["state"], run["reason"]), ("failed", "checks"))
+        self.assertEqual({c["state"] for c in run["result"]["checks"]}, {"failed"})
+        self.assertEqual(self.decisions(run), ["approve", "approve"])
+        self.assertEqual(
+            (self.opened("r1"), self.opened("r2")), (opened[0], opened[1] + 1)
+        )
+        self.assertEqual(len(self.engines.called("stage-check")), checks)
+        self.assertNotIn("verify", self.offered(run_id))
+        self.refused(
+            "not-offered", "orch_verify", run_id=run_id, head=HEAD, round=2
+        )
+
+    def test_a_restart_keeps_unverified_work_blocked_and_offers_no_round(self):
+        self.engines.replies["r2"] = "I cannot decide."
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        self.assertEqual(self.offered(run_id), ["verify"])
+        self.shut_down()
+        self.start_coordinator()
+        self.until(lambda: self.view(run_id)["result"] is not None)
+        run = self.viewed(run_id)
+        self.assertEqual(run["result"]["apply"]["blockers"], ["review"])
+        self.assertEqual(run["offers"], [])
+
+
+class MoveRoundTests(RoundCase):
+    """Moves through the real stage code, after a refused apply."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(
+            factory_orch.factory_orch_stages, "run_apply", REAL_APPLY
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.moved = {"base": NEW_BASE, "head": HEAD2, "conflicts": []}
+        self.moved |= {"settle": [], "resolvable": True}
+        self.engines.override |= {
+            "stage-apply": self.write_back,
+            "stage-move": lambda link, args: self.moved,
+            "base": lambda link, args: {
+                "files": ["requirements.txt" if args["base"] == NEW_BASE else "a"],
+                "links": [],
+            },
+            "stage-describe": lambda link, args: {
+                "head": HEAD2,
+                "files": [{"path": "a", "status": "M", "added": 2, "removed": 0}],
+                "files_total": 1,
+                "flags": [],
+                "flags_total": 0,
+                "blocked": [],
+            },
+            "stage-diff": lambda link, args: {"text": "moved diff\n", "next": None},
+            "stage-resolved": lambda link, args: {"head": HEAD2},
+        }
+        reply = {
+            "change_set": factory_orch.factory_orch_stages._change_set(HEAD2),
+            "decision": "approve",
+            "findings": [],
+            "notes": "",
+        }
+        for reviewer in ("r1", "r2"):
+            self.engines.replies[reviewer] = f"```json\n{json.dumps(reply)}\n```"
+
+    def write_back(self, link, args):
+        if args["base"] == BASE:  # HEAD has moved since
+            return {"state": "refused", "code": "moved"}
+        return {"state": "applied"}
+
+    def refused_as_moved(self, run_id):
+        apply = {"run_id": run_id, "head": HEAD}
+        self.call("orch_apply", **apply, ack_flags=False, ack_findings=False)
+        self.until(lambda: self.view(run_id)["state"] == "ready")
+
+    def move(self, run_id, number=1):
+        self.call("orch_move", run_id=run_id, head=HEAD, round=number)
+        return self.ran(run_id)
+
+    def test_a_refused_result_is_moved_checked_again_and_confirmed_again(self):
+        run_id = self.done()
+        self.assertNotIn("move", self.offered(run_id))
+        self.refused_as_moved(run_id)
+        self.assertEqual(self.offered(run_id), ["move"])
+        self.refused("not-offered", "orch_move", run_id=run_id, head=HEAD, round=2)
+        run = self.move(run_id)
+        self.assertEqual((run["state"], run["base"]), ("ready", NEW_BASE))
+        self.assertEqual(run["result"]["head"], HEAD2)
+        self.assertEqual(run["result"]["moved_from"], BASE)
+        self.assertEqual(run["round"]["text"], "The move updated the result.")
+        self.assertEqual(run["usage"]["max_requests"], 450)
+        prepare = factory_orch.prepare_commands(["requirements.txt"])
+        self.assertEqual(run["plan"]["prepare"], prepare)
+        opened = self.engines.called("stage-checks-open")[-1]
+        self.assertEqual((opened["base"], opened["prepare"]), (NEW_BASE, prepare))
+        self.assertEqual(self.saved(run_id)["base"], NEW_BASE)
+        apply = {"run_id": run_id, "ack_flags": False, "ack_findings": False}
+        self.refused("head-mismatch", "orch_apply", **apply, head=HEAD)
+        self.refused("head-mismatch", "orch_apply", **apply, head=HEAD2)
+        self.call("orch_apply", **apply, head=HEAD2, result_round=1)
+        self.in_state(run_id, "applied")
+        self.assertEqual(
+            self.engines.called("stage-apply")[-1], {"base": NEW_BASE, "head": HEAD2}
+        )
+
+    def test_a_move_with_nothing_to_adopt_keeps_the_previous_result(self):
+        for reply, outcome in (
+            ({"unmoved": True}, "unmoved"),
+            ({"held": True}, "held"),
+            ({"gone": True}, "gone"),
+            (self.moved | {"conflicts": [["a", ["binary"]]]}, "conflicts"),
+        ):
+            with self.subTest(outcome=outcome):
+                self.moved = reply
+                if outcome == "conflicts":
+                    self.moved["resolvable"] = False
+                run_id = self.done()
+                self.refused_as_moved(run_id)
+                before = self.kept(run_id)[0]["diff"]
+                run = self.move(run_id)
+                self.assertEqual(run["round"]["outcome"], outcome)
+                self.assertEqual((run["state"], run["base"]), ("ready", BASE))
+                self.assertEqual(run["result"]["head"], HEAD)
+                self.assertEqual(self.kept(run_id)[0]["diff"], before)
+                blocked = "checkout" in run["result"]["apply"]["blockers"]
+                self.assertEqual(blocked, outcome != "unmoved")
+                self.call("orch_discard", run_id=run_id)
+
+    def test_the_command_line_confirms_a_move(self):
+        run_id = self.done()
+        self.refused_as_moved(run_id)
+        cli = self.command_line(run_id)
+        self.assertIn(f"oc-box factory move {run_id}", cli("show", json=False))
+        with self.assertRaisesRegex(RuntimeError, "150 model requests.*--confirm"):
+            cli("move", confirm=False)
+        with self.assertRaisesRegex(RuntimeError, "not offered"):
+            cli("verify", confirm=True)
+        self.assertIn("The move started", cli("move", confirm=True))
+        self.ran(run_id)
+        shown = cli("show", json=False)
+        self.assertIn(protocol.moved_text(BASE, NEW_BASE), shown)
+        self.assertIn("The move updated the result.", shown)
+
+    def test_a_resolver_settles_a_moved_conflict(self):
+        self.moved |= {"conflicts": [["a", ["contents"]]], "settle": ["a"]}
+        run_id = self.done()
+        self.refused_as_moved(run_id)
+        run = self.move(run_id)
+        self.assertEqual(run["round"]["outcome"], "adopted")
+        self.assertEqual(run["result"]["conflicts"], ["a"])
+        opened = self.engines.called("open", "resolver")[-1]
+        self.assertEqual(
+            (opened["source"], opened["base"], opened["round"]),
+            ("combined", NEW_BASE, 1),
+        )
+        prompt = self.engines.prompts[run_id, "resolver"][-1]
+        self.assertIn("gained commits since several agents started", prompt)
+        self.assertIn("150 requests", prompt)
+
+    def test_a_move_is_adopted_when_its_checks_fail_and_a_fix_can_follow(self):
+        run_id = self.done()
+        self.refused_as_moved(run_id)
+        self.engines.base_fails.add(("true",))
+        run = self.move(run_id)
+        self.assertEqual((run["state"], run["reason"]), ("failed", "checks"))
+        self.assertEqual(run["result"]["moved_from"], BASE)
+        self.assertEqual(self.offered(run_id), ["fix", "move"])
+
+    def test_kept_work_can_be_moved_without_a_refusal_and_moves_are_not_limited(self):
+        run_id = self.done(check="failed")
+        self.moved = {"unmoved": True}
+        for number in (1, 2, 3):
+            self.assertIn("move", self.offered(run_id))
+            run = self.move(run_id, number)
+            self.assertEqual(run["round"]["number"], number)
+        self.assertEqual(run["round"]["fixes"], 0)
+        self.assertIn("fix", self.offered(run_id))
 
 
 class StoredResultsCase(OrchestratorCase):

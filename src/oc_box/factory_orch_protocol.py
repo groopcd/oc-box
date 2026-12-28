@@ -43,6 +43,8 @@ WRITE_ACTIONS = (
     "orch_stop_agent",
     "orch_retry_agent",
     "orch_fix",
+    "orch_move",
+    "orch_verify",
     "orch_stop",
     "orch_pause",
     "orch_resume",
@@ -61,7 +63,9 @@ SLOTS = 4  # agents at once in one workspace, all roles
 MIN_AGENTS, DEFAULT_AGENTS, MAX_AGENTS = 1, 3, 4
 UNFINISHED_RUNS = 4
 ATTEMPTS = 3  # of a builder's or the resolver's task, the first included
-ROUNDS = 2  # fix rounds a run may have
+ROUNDS = 2  # fix rounds a run may have; moves and verifications are not limited
+MAX_ROUND = 999  # rounds of every kind
+EARLIER = 6  # earlier results whose objections are kept to be read
 ROUND_REQUESTS, ROUND_TOKENS = 150, 4_000_000  # each round's own allowance
 KEPT_RUNS = 12
 RUN_AGENTS = 10
@@ -309,6 +313,7 @@ REQUEST_WARNINGS = {
 SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages."
 KEPT_SUFFIX = "; changes kept"  # ends the summary of a run keeping failed work
 KEPT_TEXT = "They cannot be applied. Discard them when you are done."
+UNVERIFIED_TEXT = "They cannot be applied until they are verified."
 # How a plan's check did when it was tried before the plan was offered.
 BASELINE_TEXT = {
     "passed": "passes on the unchanged code",
@@ -332,7 +337,8 @@ PROJECT_LOCAL_TEXT = ", from the project's config"
 LEFT_OUT_TITLE = "Not given to agents (a change needs a new run)"
 # For a result with ``details_lost``, reopened after a restart.
 DETAILS_LOST_TEXT = (
-    "Review and check details were not kept after a restart; read the diff."
+    "Review and check details were not kept after a restart, and nothing can be "
+    "fixed, moved or verified again; read the diff."
 )
 # A builder or resolver that failed with one of these waits for the user; any
 # other reason ends the run.
@@ -347,18 +353,37 @@ RETRYABLE = (
     "engine",
     "conflicts",
 )
+# A round works on a finished result: fixing it, moving it onto a newer
+# commit, or running what of its verification is missing.
+ROUND_KINDS = ("fix", "move", "verify")
 # How a round ended. Only "adopted" replaced the previous result.
-ROUND_OUTCOMES = ("adopted", "unchanged", "incomplete", "worse", "stopped")
+ROUND_OUTCOMES = (
+    "adopted",
+    "unchanged",
+    "incomplete",
+    "worse",
+    "conflicts",
+    "unmoved",
+    "held",
+    "gone",
+    "stopped",
+)
 # What a run view's ``offers`` may name. A surface shows exactly these.
-OFFERS = ("retry", "drop", "fix")
+OFFERS = ("retry", "drop", *ROUND_KINDS)
 # Followed by why, where that is known.
 ROUND_TEXT = {
     "adopted": "updated the result",
     "unchanged": "changed nothing, so the previous result is kept",
     "incomplete": "could not be verified, so the previous result is kept",
     "worse": "broke a check that passed, so the previous result is kept",
+    "conflicts": "met conflicts it could not settle, so the previous result is kept",
+    "unmoved": "found HEAD where the agents started, so nothing changed",
+    "held": "found your commit already holds these changes; discard the result",
+    "gone": "could not find the commit the agents started from, so the previous "
+    "result is kept",
     "stopped": "was stopped, so the previous result is kept",
 }
+_ROUND_NAMES = {"move": "The move", "verify": "The new verification"}
 # What a fix round's confirmation says; the short one is for a narrow dialog.
 FIX_TEXT = (
     "A fix round runs a fixer and both reviewers on an allowance of its own: "
@@ -369,6 +394,21 @@ FIX_TEXT = (
 )
 FIX_SHORT = (  # for a dialog, which cuts a longer line
     f"{ROUND_REQUESTS} requests, {ROUND_TOKENS // 1_000_000}M tokens; posts are not undone"
+)
+MOVE_TEXT = (
+    "Moving merges these changes onto your newer HEAD, then runs the checks and "
+    "both reviewers again, and a resolver if they collide, on an allowance of its "
+    f"own: {ROUND_REQUESTS} model requests and {ROUND_TOKENS // 1_000_000}M tokens. "
+    "What the resolver does outside its copy, such as posts through tools or "
+    "installed packages, is not undone. Applying needs your confirmation again."
+)
+VERIFY_TEXT = (
+    "Verifying again runs the checks without a result and the reviewers without a "
+    f"readable verdict, on an allowance of its own: {ROUND_REQUESTS} model requests "
+    f"and {ROUND_TOKENS // 1_000_000}M tokens. Verdicts already given are kept."
+)
+VERIFY_SHORT = (
+    f"{ROUND_REQUESTS} requests, {ROUND_TOKENS // 1_000_000}M tokens of its own"
 )
 NO_RETRY_TEXT = {
     "stopping": "Retry is offered once the old attempt is confirmed stopped.",
@@ -494,9 +534,15 @@ def removable(run):
 
 
 def keeps_work(run):
-    """Whether a view or row shows a failed run whose work stays until discarded."""
-    failed = (run.get("state"), run.get("reason")) == ("failed", "checks")
-    return failed and str(run.get("summary", "")).endswith(KEPT_SUFFIX)
+    """Whether a view or row shows a failed run whose work stays until discarded:
+    its checks failed, or its verification did not finish."""
+    kept = str(run.get("summary", "")).endswith(KEPT_SUFFIX)
+    return run.get("state") == "failed" and kept
+
+
+def kept_text(run):
+    """What can be done with work a failed run keeps."""
+    return KEPT_TEXT if run.get("reason") == "checks" else UNVERIFIED_TEXT
 
 
 def own_title(run):
@@ -529,13 +575,22 @@ def _about(tokens):
     return f"{tokens / 1_000_000:.1f}".removesuffix(".0") + "M"
 
 
-def round_text(number, outcome, why=""):
-    """One line about the latest round; ``outcome`` is None while it runs."""
-    named = f"Fix round {number} of {ROUNDS}"
+def round_text(kind, fixes, outcome, why=""):
+    """One line about the latest round, of which ``fixes`` were fix rounds;
+    ``outcome`` is None while it runs."""
+    named = f"Fix round {fixes} of {ROUNDS}" if kind == "fix" else _ROUND_NAMES[kind]
     if outcome is None:
         return f"{named} is running. Stopping it keeps the previous result."
-    text = f"{named} {ROUND_TEXT[outcome]}."
+    text = ROUND_TEXT[outcome]
+    if kind == "verify" and outcome == "incomplete":
+        text = "did not finish, so the previous result is kept"
+    text = f"{named} {text}."
     return f"{text} {why}" if why else text
+
+
+def moved_text(old, new):
+    """What a moved result says under its changes."""
+    return f"Moved from commit {old[:12]} to {new[:12]}."
 
 
 def usage_text(requests, tokens, max_requests=None, max_tokens=None):
@@ -667,8 +722,18 @@ _REQUESTS = {
     "orch_fix": {
         **_RUN_REQUEST,
         "head": _match(OBJECT_ID),
-        "round": _int(1, ROUNDS),
+        "round": _int(1, MAX_ROUND),
         "message": _text(MESSAGE_BYTES, lines=True),
+    },
+    "orch_move": {
+        **_RUN_REQUEST,
+        "head": _match(OBJECT_ID),
+        "round": _int(1, MAX_ROUND),
+    },
+    "orch_verify": {
+        **_RUN_REQUEST,
+        "head": _match(OBJECT_ID),
+        "round": _int(1, MAX_ROUND),
     },
     "orch_stop": _RUN_REQUEST,
     "orch_pause": _RUN_REQUEST,
@@ -700,7 +765,7 @@ def valid_request(action, payload):
             ("orch_start", "system_installs", _bool),
             ("orch_apply", "ack_replaced", _bool),
             # The rounds the result was read with, once the run has had any.
-            ("orch_apply", "result_round", _int(0, ROUNDS)),
+            ("orch_apply", "result_round", _int(0, MAX_ROUND)),
             # Ask for newer keys of a run view, which an older client would refuse.
             ("orch_run", "extras", _yes),
             ("orch_run", "rounds", _yes),
@@ -968,9 +1033,9 @@ _RESULT = _object(_RESULT_FIELDS)
 
 
 def _offer(value):
-    # A fix is of the whole result; the others are of one agent.
-    fields = {"action": _choice(("fix",))}
-    if type(value) is dict and value.get("action") != "fix":
+    # A round is of the whole result; the others are of one agent.
+    fields = {"action": _choice(ROUND_KINDS)}
+    if type(value) is dict and value.get("action") not in ROUND_KINDS:
         fields = {"action": _choice(OFFERS), "agent_id": _choice(AGENT_IDS)}
     return _object(fields)(value)
 _VIEWED_RESULT = _object(
@@ -979,11 +1044,13 @@ _VIEWED_RESULT = _object(
         # Reviews of results a round replaced, and of rounds not adopted.
         "earlier": _list(
             _object(
-                {"round": _int(0, ROUNDS), "reviews": _RESULT_FIELDS["reviews"]}
+                {"round": _int(0, MAX_ROUND), "reviews": _RESULT_FIELDS["reviews"]}
             ),
-            ROUNDS,
+            EARLIER,
         ),
-        # What the last adopted round changed.
+        # The commit the agents started from, once the result was moved.
+        "moved_from": _null_or(_match(OBJECT_ID)),
+        # What the last adopted fix round changed.
         "round_files": _list(_PATH, FILES),
         "round_files_total": _int(),
         "dropped": _list(
@@ -1037,10 +1104,10 @@ _viewed_run = _object(
         "round": _null_or(
             _object(
                 {
-                    "number": _int(1, ROUNDS),
-                    "limit": _int(1),
-                    "kind": _null_or(_choice(("fix",))),  # None once it ended
-                    "outcome": _null_or(_choice(ROUND_OUTCOMES)),
+                    "number": _int(1, MAX_ROUND),  # rounds started
+                    "fixes": _int(0, ROUNDS),
+                    "kind": _choice(ROUND_KINDS),
+                    "outcome": _null_or(_choice(ROUND_OUTCOMES)),  # None: running
                     "text": _text(FAILURE_BYTES * 2, empty=False),
                 }
             )

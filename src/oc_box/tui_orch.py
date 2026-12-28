@@ -193,6 +193,17 @@ def _round_number(run):
     return (run.get("round") or {}).get("number", 0)
 
 
+def _round_offered(run, kind, head, number):
+    """Whether round ``number`` of ``kind`` can still start on ``head``."""
+    return (
+        run is not None
+        and {"action": kind} in run.get("offers", ())
+        and run["result"] is not None
+        and run["result"]["head"] == head
+        and _round_number(run) + 1 == number
+    )
+
+
 def _offer(run, action, agent_id):
     """Whether the coordinator offers it; an older one offers nothing."""
     offer = {"action": action, "agent_id": agent_id}
@@ -374,6 +385,8 @@ def result_content(run):
             parts.append((f"  … {total - shown} more not shown\n", "$text-muted"))
 
     head(f"Changes · {_count(result['files_total'], 'file')}")
+    if old := result.get("moved_from"):
+        parts.append((f"  {protocol.moved_text(old, run['base'])}\n", "$text-muted"))
     for item in result["files"]:
         parts.append(f"  {item['status']} {_line(item['path'])}")
         parts.extend(_delta(item))
@@ -448,7 +461,7 @@ def result_content(run):
     ]:
         head("Earlier objections · they still need acknowledging")
         for number, review in objected:
-            judged = f"fix round {number}" if number else "the first result"
+            judged = "an earlier result" if number else "the first result"
             parts.append((f"  On {judged}:\n", "$text-muted"))
             reviewed(review)
     apply = result["apply"]
@@ -1575,6 +1588,8 @@ class OrchPanel(Vertical, can_focus=True):
         Binding("o", "output", "Check output", show=False),
         Binding("a", "apply", "Apply", show=False),
         Binding("f", "fix", "Fix", show=False),
+        Binding("M", "move_onto", "Move", show=False),
+        Binding("V", "verify", "Verify again", show=False),
         Binding("R", "recover", "Recover apply", show=False),
         Binding("D", "discard", "Discard", show=False),
         Binding("escape", "back", "Runs", show=False),
@@ -1655,6 +1670,8 @@ class OrchPanel(Vertical, can_focus=True):
                 ("recover", "R", "Recover apply"),
                 ("apply", "a", "Apply"),
                 ("fix", "f", "Fix"),
+                ("move_onto", "M", "Move"),
+                ("verify", "V", "Verify again"),
                 ("plan", "p", "Plan"),
                 ("transcript", "t", "Transcript"),
                 ("message", "m", "Message"),
@@ -2445,6 +2462,8 @@ class OrchPanel(Vertical, can_focus=True):
             "retry",
             "transcript",
             "fix",
+            "move_onto",
+            "verify",
         ):
             return False
         run = self._run
@@ -2474,8 +2493,9 @@ class OrchPanel(Vertical, can_focus=True):
             )
         if action == "transcript":
             return agent is not None
-        if action == "fix":
-            return writer and {"action": "fix"} in run.get("offers", ())
+        if action in ("fix", "move_onto", "verify"):
+            kind = "move" if action == "move_onto" else action
+            return writer and {"action": kind} in run.get("offers", ())
         if action == "plan":
             return run["plan"] is not None
         if action == "diff":
@@ -2518,6 +2538,8 @@ class OrchPanel(Vertical, can_focus=True):
             "output",
             "apply",
             "fix",
+            "move_onto",
+            "verify",
             "recover",
             "discard",
             "back",
@@ -2836,11 +2858,41 @@ class OrchPanel(Vertical, can_focus=True):
             ),
         )
 
+    def action_move_onto(self):
+        self._confirm_round(
+            "move",
+            title="Move onto your newer commit?",
+            text=protocol.MOVE_TEXT,
+            label="Move",
+        )
+
+    def action_verify(self):
+        self._confirm_round(
+            "verify",
+            title="Verify this result again?",
+            text=protocol.VERIFY_TEXT,
+            label="Verify again",
+        )
+
+    def _confirm_round(self, kind, **words):
+        if self._writing():
+            return
+        run_id, head = self._run["id"], self._run["result"]["head"]
+        number = _round_number(self._run) + 1
+        self._confirm(
+            action=f"orch_{kind}",
+            payload={"run_id": run_id, "head": head, "round": number},
+            keep="Not now",
+            check=lambda run: _round_offered(run, kind, head, number),
+            **words,
+        )
+
     def action_fix(self):
         if self._writing():
             return
         run_id, head = self._run["id"], self._run["result"]["head"]
         number = _round_number(self._run) + 1
+        fixes = (self._run.get("round") or {}).get("fixes", 0) + 1
 
         def build(text):
             return (
@@ -2850,20 +2902,14 @@ class OrchPanel(Vertical, can_focus=True):
             )
 
         def still(run):
-            return (
-                run is not None
-                and {"action": "fix"} in run.get("offers", ())
-                and run["result"] is not None
-                and run["result"]["head"] == head
-                and _round_number(run) + 1 == number
-            )
+            return _round_offered(run, "fix", head, number)
 
         self._push(
             _TextInput(
                 self._scope,
                 self.snapshot["generation"],
                 run_id,
-                title=f"Start fix round {number} of {protocol.ROUNDS}?",
+                title=f"Start fix round {fixes} of {protocol.ROUNDS}?",
                 context=f"{protocol.FIX_TEXT}\nA message for the fixer is optional.",
                 label="Start fix round",
                 limit=protocol.MESSAGE_BYTES,
@@ -2877,11 +2923,12 @@ class OrchPanel(Vertical, can_focus=True):
     def action_stop_run(self):
         if self._writing():
             return
-        if (self._run.get("round") or {}).get("kind"):
+        latest = self._run.get("round")
+        if latest and latest["outcome"] is None:
+            counts = " The fix round still counts." * (latest["kind"] == "fix")
             self._confirm(
-                title="Stop this fix round?",
-                text="Its agents end, and the previous result is kept. "
-                "The round still counts.",
+                title="Stop this round?",
+                text=f"Its agents end, and the previous result is kept.{counts}",
                 label="Stop round",
                 action="orch_stop",
                 payload={"run_id": self._run["id"]},

@@ -62,6 +62,8 @@ class ProtocolTests(unittest.TestCase):
             "orch_stop_agent": agent,
             "orch_retry_agent": {**agent, "attempt": 2, "message": ""},
             "orch_fix": {**run, "head": HEAD, "round": 1, "message": ""},
+            "orch_move": {**run, "head": HEAD, "round": 1},
+            "orch_verify": {**run, "head": HEAD, "round": 1},
             "orch_stop": run,
             "orch_pause": run,
             "orch_resume": run,
@@ -98,10 +100,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(protocol.valid_request("orch_run", {**run, "extras": False}))
         self.assertTrue(protocol.valid_request("orch_run", {**run, "rounds": True}))
         self.assertFalse(protocol.valid_request("orch_run", {**run, "rounds": 1}))
-        for number in (0, protocol.ROUNDS + 1, True):
+        for number in (0, protocol.MAX_ROUND + 1, True):
             fix = {**good["orch_fix"], "round": number}
             self.assertFalse(protocol.valid_request("orch_fix", fix))
-        for number, valid in ((0, True), (2, True), (3, False), (None, False)):
+        for number, valid in ((0, True), (999, True), (1000, False), (None, False)):
             apply = {**good["orch_apply"], "result_round": number}
             self.assertEqual(protocol.valid_request("orch_apply", apply), valid)
         for attempt in (1, protocol.ATTEMPTS + 1, True):

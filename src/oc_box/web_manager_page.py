@@ -152,6 +152,8 @@ _FACTORY = b"""\
             <button type="button" data-orch-act="resume">Resume</button>
             <button type="button" class="studio-orch-danger" data-orch-act="stop">Stop run</button>
             <button type="button" class="studio-orch-primary" data-orch-act="fix" hidden>Fix\xe2\x80\xa6</button>
+            <button type="button" class="studio-orch-primary" data-orch-act="move" hidden>Move onto current commit\xe2\x80\xa6</button>
+            <button type="button" class="studio-orch-primary" data-orch-act="verify" hidden>Verify again\xe2\x80\xa6</button>
             <button type="button" class="studio-orch-primary" data-orch-act="recover" hidden>Recover unfinished apply</button>
             <button type="button" class="studio-orch-danger" data-orch-act="discard">Discard results</button>
           </div>
@@ -236,6 +238,7 @@ _FACTORY = b"""\
         <h3 id="studio-orch-results-title" tabindex="-1">Results</h3>
         <ul class="studio-orch-rows" data-orch-results-rows></ul>
         <p class="studio-orch-muted" data-orch-apply-detail role="status"></p>
+        <p class="studio-orch-muted" data-orch-moved hidden></p>
         <div data-orch-files-box hidden>
           <div class="studio-orch-head"><h4>Changed files</h4><span class="studio-orch-pill" data-orch-files-count></span></div>
           <ul class="studio-orch-files" data-orch-files></ul>

@@ -10,6 +10,7 @@ import {
   createChannel, createDocument, createTranscript, createWrapper, diffPages, discardable, ensureFactory,
   errorText, failureText, gate, GOAL_BYTES, headerText, keepsWork, MESSAGE_BYTES, modelList, normalize, notesText,
   offeredFor, outputPages, RETRY_SHORT, retryAgent, stoppableAgents, fixable, fixRun, FIX_SHORT, roundNumber, ROUNDS,
+  fixRounds, offeredRound, running, startRound, VERIFY_SHORT,
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, refusedText, removable, restored, resultText,
   runLines, runRows, runTitle, startRun, startText, stoppable, stopOptions, textProblem, track,
   unavailableText, variantsOf, visible, wrapRows, write,
@@ -379,6 +380,8 @@ function Run(props) {
     g: (now) => void message(app, now),
     e: (now) => void retry(app, now),
     f: (now) => void fix(app, now),
+    m: (now) => void move(app, now),
+    v: (now) => void verify(app, now),
     s: (now) => void stop(app, now),
     x: (now) => void discard(app, now),
     "shift+x": (now) => void remove(app, now),
@@ -410,9 +413,11 @@ function Run(props) {
     stoppable(run()) && (run().paused ? "z resume" : "z pause"),
     builders(run()).length && "g message",
     offeredFor(run(), "retry").length && "e retry",
-    stoppable(run()) && (run().round?.kind ? "s stop round"
+    stoppable(run()) && (running(run()) ? "s stop round"
       : offeredFor(run(), "drop").length ? "s stop or drop" : "s stop"),
     fixable(run()) && "f fix",
+    offeredRound(run(), "move") && "m move",
+    offeredRound(run(), "verify") && "v verify",
     appliable(run()) && "y apply",
     discardable(run()) && "x discard",
     removable(run()) && "X remove",
@@ -528,8 +533,8 @@ async function message(app, { run, generation }) {
 
 async function stop(app, { run, generation }) {
   if (!stoppable(run) || app.busy()) return
-  if (run.round?.kind) {
-    const sure = await choose(app, "Stop this fix round?",
+  if (running(run)) {
+    const sure = await choose(app, "Stop this round?",
       confirmOptions("Keep it running", "Stop round", "The previous result is kept"))
     if (sure !== "act") return
     return change(app, run.id, stoppable, () => write(app.ask, "orch_stop", { run_id: run.id }, generation),
@@ -570,17 +575,39 @@ async function retry(app, { run, generation }) {
 async function fix(app, { run, generation }) {
   if (!fixable(run) || app.busy()) return
   const number = roundNumber(run) + 1
-  const sure = await choose(app, `Start fix round ${number} of ${ROUNDS}?`,
+  const sure = await choose(app, `Start fix round ${fixRounds(run) + 1} of ${ROUNDS}?`,
     confirmOptions("Not now", "Start round", FIX_SHORT))
   if (sure !== "act") return
   const typed = await prompt(app, "A message for the fixer", "Optional · enter starts the round · esc cancels")
   if (typeof typed !== "string") return
   const text = normalize(typed).trim()
   if (text && textProblem(text, MESSAGE_BYTES)) return app.say("The message is too long. Nothing was sent.", "warn")
-  await change(app, run.id,
-    (latest) => fixable(latest) && latest.result?.head === run.result.head && roundNumber(latest) === number - 1,
+  await change(app, run.id, (latest) => sameRound(latest, "fix", run),
     () => fixRun(app.ask, run, text, generation),
-    `Fix round ${number} requested.`, "A fix round cannot be started now. Nothing was sent.")
+    `Fix round ${fixRounds(run) + 1} requested.`, "A fix round cannot be started now. Nothing was sent.")
+}
+
+// Whether the round read on screen can still be started as it was read.
+const sameRound = (latest, kind, run) => offeredRound(latest, kind) &&
+  latest.result?.head === run.result.head && roundNumber(latest) === roundNumber(run)
+
+async function move(app, { run, generation }) {
+  if (!offeredRound(run, "move") || app.busy()) return
+  const sure = await choose(app, "Move onto your newer commit?", confirmOptions("Not now", "Move", FIX_SHORT))
+  if (sure !== "act") return
+  await change(app, run.id, (latest) => sameRound(latest, "move", run),
+    () => startRound(app.ask, "move", run, generation),
+    "Move requested.", "The result cannot be moved now. Nothing was sent.")
+}
+
+async function verify(app, { run, generation }) {
+  if (!offeredRound(run, "verify") || app.busy()) return
+  const sure = await choose(app, "Verify this result again?",
+    confirmOptions("Not now", "Verify again", VERIFY_SHORT))
+  if (sure !== "act") return
+  await change(app, run.id, (latest) => sameRound(latest, "verify", run),
+    () => startRound(app.ask, "verify", run, generation),
+    "Verification requested.", "The result cannot be verified now. Nothing was sent.")
 }
 
 async function discard(app, { run, generation }) {

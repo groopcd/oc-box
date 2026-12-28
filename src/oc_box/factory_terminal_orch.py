@@ -183,12 +183,10 @@ def state_text(run, recover):
         text = "Applied to your checkout as uncommitted changes."
     elif state == "discarded":
         text = "Discarded."
-    elif run["reason"] == "budget":
-        text = run["summary"]  # names whose limit it was
-    elif run["reason"] == "checks":
-        text = run["summary"]  # names the failed checks
-        if protocol.keeps_work(run):
-            text += f". {protocol.KEPT_TEXT}"
+    elif protocol.keeps_work(run):
+        text = f"{run['summary']}. {protocol.kept_text(run)}"
+    elif run["reason"] in ("budget", "checks"):
+        text = run["summary"]  # names whose limit it was, or the failed checks
     elif state in protocol.FINISHED_STATES:
         text = protocol.REASON_TEXT.get(run["reason"]) or state.capitalize() + "."
     else:
@@ -207,8 +205,9 @@ def stage_detail(run):
     # The plan's approval and the builders' counts are already on screen, but
     # not what a held builder waits for.
     counts = stage["state"] == "active" and stage["id"] in ("plan", "build")
-    fixing = (run.get("round") or {}).get("kind")  # says what the round is at
-    if not stage["detail"] or counts and not (run.get("offers") or fixing):
+    latest = run.get("round")  # a running one says what it is at
+    running = bool(latest) and latest["outcome"] is None
+    if not stage["detail"] or counts and not (run.get("offers") or running):
         return ""
     return f"{STAGE_NAMES[stage['id']]}: {_one(stage['detail'])}"
 
@@ -272,9 +271,7 @@ def earlier_lines(result):
     not adopt. Applying still needs them acknowledged."""
     lines = []
     for entry in result.get("earlier", []):
-        judged = "the first result"
-        if entry["round"]:
-            judged = f"the result of fix round {entry['round']}"
+        judged = "an earlier result" if entry["round"] else "the first result"
         for review in entry["reviews"]:
             if review["decision"] == "changes-requested":
                 lines.append(f"  On {judged}:")
@@ -283,7 +280,7 @@ def earlier_lines(result):
 
 
 def round_lines(result):
-    """What a result says about its fix rounds, besides what its reviews say."""
+    """What a result says about its rounds, besides what its reviews say."""
     lines = []
     if files := result.get("round_files"):
         lines.append("Changed by the fix rounds' last result")
@@ -302,6 +299,8 @@ def _result_text(run):
     lines = [f"\nChanges · {result['files_total']} file{plural}"]
     if latest := run.get("round"):
         lines.insert(0, f"\n{latest['text']}")
+    if old := result.get("moved_from"):
+        lines.append(protocol.moved_text(old, run["base"]))
     for item in result["files"]:
         delta = (
             "binary"

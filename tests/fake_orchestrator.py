@@ -521,7 +521,9 @@ class FakeOrchestrator:
             outputs=dict(outputs or {}),
             transcripts={},
             interrupted=False,  # an unfinished apply blocks this ready run
-            aside=None,  # the result while a fix round runs
+            aside=None,  # the result while a round runs
+            fixes=0,
+            moved=False,  # an apply was refused as HEAD has moved
         )
         self._runs.append(run)
         self._touch(run)
@@ -571,39 +573,65 @@ class FakeOrchestrator:
                 offers.append({"action": "drop", "agent_id": agent["id"]})
         return offers
 
-    def _fix_offers(self, view):
-        result = view["result"]
-        number = (view.get("round") or {}).get("number", 0)
-        asked = result is not None and (
-            any(c["state"] in ("failed", "timeout") for c in result["checks"])
-            or any(r["decision"] == "changes-requested" for r in result["reviews"])
-        )
-        if asked and view["state"] in ("ready", "failed") and not view["recoverable"]:
-            return [{"action": "fix"}] if number < protocol.ROUNDS else []
-        return []
+    def _round_offers(self, run):
+        view, result = run.view, run.view["result"]
+        if (
+            result is None
+            or view["state"] not in ("ready", "failed")
+            or view["recoverable"]
+        ):
+            return []
+        asked = any(
+            c["state"] in ("failed", "timeout") for c in result["checks"]
+        ) or any(r["decision"] == "changes-requested" for r in result["reviews"])
+        unverified = any(
+            c["state"] in ("waiting", "running") for c in result["checks"]
+        ) or any(r["decision"] in ("pending", "invalid") for r in result["reviews"])
+        offers = []
+        if asked and run.fixes < protocol.ROUNDS:
+            offers.append({"action": "fix"})
+        if run.moved or protocol.keeps_work(view):
+            offers.append({"action": "move"})
+        if unverified:
+            offers.append({"action": "verify"})
+        return offers
 
-    def _set_round(self, view, number, outcome):
-        view["round"] = {
+    def _set_round(self, run, kind, number, outcome):
+        run.view["round"] = {
             "number": number,
-            "limit": protocol.ROUNDS,
-            "kind": "fix" if outcome is None else None,
+            "fixes": run.fixes,
+            "kind": kind,
             "outcome": outcome,
-            "text": protocol.round_text(number, outcome),
+            "text": protocol.round_text(kind, run.fixes, outcome),
         }
 
     def end_round(self, run_id, outcome="adopted", head="c" * 40, files=("app.py",)):
-        """Finish the fix round a run is in; an adopted one has a new head."""
+        """Finish the round a run is in; an adopted one has a new head, except a
+        verification."""
         with self._lock:
             run = self._find(run_id)
             view = run.view
             state, result = run.aside
             run.aside = None
-            if outcome == "adopted":
-                before = {"round": 0, "reviews": copy.deepcopy(result["reviews"])}
-                result |= {"head": head, "earlier": [before]}
+            kind = view["round"]["kind"]
+            if outcome == "adopted" and kind == "fix":
+                objected = [
+                    r for r in result["reviews"] if r["decision"] == "changes-requested"
+                ]
+                earlier = [{"round": 0, "reviews": copy.deepcopy(objected)}]
+                result |= {"head": head, "earlier": earlier if objected else []}
                 result |= {"round_files": list(files), "round_files_total": len(files)}
+            elif outcome == "adopted" and kind == "move":
+                result |= {"head": head, "moved_from": view["base"]}
+                view["base"], run.moved = "d" * 40, False
+                result["apply"]["blockers"] = []
+            elif outcome == "adopted":
+                for review in result["reviews"]:
+                    if review["decision"] in ("pending", "invalid"):
+                        review["decision"] = "approve"
+                result["apply"] = {"allowed": True, "needs": [], "blockers": []}
             view.update(state=state, result=result)
-            self._set_round(view, view["round"]["number"], outcome)
+            self._set_round(run, kind, view["round"]["number"], outcome)
             self._touch(run)
 
     def _touch(self, run):
@@ -791,7 +819,12 @@ class FakeOrchestrator:
                 agent.pop("attempt", None)
                 agent.pop("failure", None)
         if view["result"] is not None:
-            added = {"earlier": [], "round_files": [], "round_files_total": 0}
+            added = {
+                "earlier": [],
+                "round_files": [],
+                "round_files_total": 0,
+                "moved_from": None,
+            }
             for key, empty in added.items():
                 if rounds:
                     view["result"].setdefault(key, empty)
@@ -805,7 +838,7 @@ class FakeOrchestrator:
             view.setdefault("usage", None)
             view["offers"] = self._offers(view)
             if rounds:
-                view["offers"] += self._fix_offers(view)
+                view["offers"] += self._round_offers(self._find(run_id))
             if view["result"] is not None:
                 view["result"]["dropped"] = [
                     {"id": agent["id"], "name": agent["name"]}
@@ -828,16 +861,27 @@ class FakeOrchestrator:
         return self._done(run)
 
     def _orch_fix(self, run_id, head, round, message):
+        return self._start_round("fix", run_id, head, round)
+
+    def _orch_move(self, run_id, head, round):
+        return self._start_round("move", run_id, head, round)
+
+    def _orch_verify(self, run_id, head, round):
+        return self._start_round("verify", run_id, head, round)
+
+    def _start_round(self, kind, run_id, head, number):
         run = self._find(run_id)
         view = run.view
-        number = (view.get("round") or {}).get("number", 0)
-        if not self._fix_offers(view) or round != number + 1:
+        started = (view.get("round") or {}).get("number", 0)
+        if {"action": kind} not in self._round_offers(run) or number != started + 1:
             raise FactoryError("not-offered")
         if head != view["result"]["head"]:
             raise FactoryError("head-mismatch")
         run.aside = view["state"], view["result"]
-        view.update(state="building", reason=None, result=None)
-        self._set_round(view, round, None)
+        run.fixes += kind == "fix"
+        state = {"fix": "building", "move": "combining", "verify": "verifying"}[kind]
+        view.update(state=state, reason=None, result=None)
+        self._set_round(run, kind, number, None)
         return self._done(run)
 
     def _orch_models(self, model=None):

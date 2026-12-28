@@ -84,10 +84,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts-title", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
-    "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files",
+    "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files", "moved",
     "earlier-box", "earlier",
   ].map(name => [name, find(name)]));
-  const actions = Object.fromEntries(["pause", "resume", "stop", "fix", "recover", "discard"].map(
+  const ROUNDS = ["fix", "move", "verify"];
+  const actions = Object.fromEntries(["pause", "resume", "stop", ...ROUNDS, "recover", "discard"].map(
     name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
   const goal = ui.goal.elements;
   const roleSelects = [goal.planner_model, goal.builder_model, goal.reviewer_model];
@@ -653,7 +654,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     reconcile(box, [wanted], item => `${item.action}:${item.payload.agent_id ?? ""}`, item => {
       const row = element("div");
       const yes = guardControl(
-        button(item.yes, ["orch_recover", "orch_retry_agent", "orch_fix"].includes(item.action) ?
+        button(item.yes, ["orch_recover", "orch_retry_agent", "orch_fix", "orch_move", "orch_verify"].includes(item.action) ?
           "studio-orch-primary" : "studio-orch-danger"));
       const no = button(item.no);
       let message = null;
@@ -690,6 +691,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     (value.box === "run" ? ui["run-confirm"] : ui["agent-confirm"]).querySelector("button:last-child")?.focus();
   }
 
+  const running = current => Boolean(current.round) && current.round.outcome === null;
+
   function renderRun() {
     const current = run();
     ui.run.hidden = !current;
@@ -716,8 +719,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     actions.pause.hidden = !active || current.paused;
     actions.resume.hidden = !active || !current.paused;
     actions.stop.hidden = !active;
-    setText(actions.stop, current.round?.kind ? "Stop round" : "Stop run");
-    actions.fix.hidden = !(current.offers ?? []).some(offer => offer.action === "fix");
+    setText(actions.stop, running(current) ? "Stop round" : "Stop run");
+    for (const kind of ROUNDS) actions[kind].hidden = !(current.offers ?? []).some(offer => offer.action === kind);
     actions.recover.hidden = current.recoverable !== true;
     actions.discard.hidden = current.recoverable === true ||
       !(current.state === "ready" || (finished && (current.result || words.kept) &&
@@ -725,8 +728,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     for (const node of Object.values(actions)) node.disabled = !mayWrite();
     actions.recover.disabled ||= !snapshot().owner;  // it writes into the checkout
     if (confirm?.box === "run" && confirm.opener.hidden) confirm = null;
-    // A fix confirmation names the result and the round it was shown for.
-    if (confirm?.action === "orch_fix" && (confirm.payload.head !== current.result?.head ||
+    // A round's confirmation names the result and the round it was shown for.
+    if (ROUNDS.some(kind => confirm?.action === `orch_${kind}`) && (confirm.payload.head !== current.result?.head ||
         confirm.payload.round !== (current.round?.number ?? 0) + 1)) confirm = null;
     renderConfirm(ui["run-confirm"], "run");
     list(ui.warnings, [...words.warnings,
@@ -861,7 +864,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     setText(ui["agent-failure"], failure ?
       `Failed (attempt ${agent.attempt} of ${view.words.attempts}): ${failure.text} ${failure.no_retry}`.trim() : "");
     ui["agent-message"].hidden = !builder;
-    ui["agent-stop"].hidden = !builder || Boolean(failure) && !drop || Boolean(current.round?.kind);
+    ui["agent-stop"].hidden = !builder || Boolean(failure) && !drop || running(current);
     setText(ui["agent-stop"], drop ? "Drop task" : "Stop");
     ui["agent-retry"].hidden = !retry;
     ui["agent-retry"].disabled = !mayWrite();
@@ -1098,7 +1101,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
     setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
-    for (const name of ["files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
+    for (const name of ["moved", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
       "reviews-box", "details-lost"]) {
       ui[name].hidden = true;
     }
@@ -1112,6 +1115,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const more = result.files_total - result.files.length;
     list(ui.files, [...result.files, ...(more > 0 ? [{ more }] : [])], fileItem);
     const changed = result.round_files ?? [];
+    ui.moved.hidden = !result.moved_from;
+    setText(ui.moved, result.moved_from ?
+      `Moved from commit ${result.moved_from.slice(0, 12)} to ${current.base.slice(0, 12)}.` : "");
     ui["round-box"].hidden = !changed.length;
     const unlisted = (result.round_files_total ?? 0) - changed.length;
     list(ui["round-files"], [...changed, ...(unlisted > 0 ? [`and ${plural(unlisted, "more file")}`] : [])],
@@ -1173,7 +1179,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     ui["reviews-box"].hidden = !result.reviews.length;
     const objected = (result.earlier ?? []).flatMap(entry => entry.reviews
       .filter(review => review.decision === "changes-requested")
-      .map(review => ({ ...review, judged: entry.round ? `fix round ${entry.round}` : "the first result" })));
+      .map(review => ({ ...review, judged: entry.round ? "an earlier result" : "the first result" })));
     ui["earlier-box"].hidden = !objected.length;
     list(ui.earlier, objected, reviewItem);
     list(ui.reviews, result.reviews, reviewItem);
@@ -1417,14 +1423,27 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   on(actions.pause, "click", () => act("orch_pause", { run_id: selectedRun }, "Paused. Running turns finish."));
   on(actions.resume, "click", () => act("orch_resume", { run_id: selectedRun }, "Resumed."));
   on(actions.stop, "click", () => {
-    const round = run()?.round?.kind;
+    const current = run(), round = current && running(current);
+    const counts = current?.round?.kind === "fix" ? " The fix round still counts." : "";
     askConfirm({
       box: "run", action: "orch_stop", payload: { run_id: selectedRun }, opener: actions.stop,
-      text: round ? "Stop this fix round? Its agents end and the previous result is kept. The round still counts." :
+      text: round ? `Stop this round? Its agents end and the previous result is kept.${counts}` :
         "Stop this run? Every agent ends and its results are removed.",
       yes: round ? "Stop round" : "Stop run", no: "Keep running", done: "Stopped.",
     });
   });
+  for (const [kind, yes, done] of [["move", "Move", "Move requested."],
+    ["verify", "Verify again", "Verification requested."]]) {
+    on(actions[kind], "click", () => {
+      const current = run();
+      if (!current?.result) return;
+      const round = (current.round?.number ?? 0) + 1;
+      askConfirm({
+        box: "run", action: `orch_${kind}`, payload: { run_id: selectedRun, head: current.result.head, round },
+        opener: actions[kind], text: view.words[kind], yes, no: "Not now", done,
+      });
+    });
+  }
   on(actions.fix, "click", () => {
     const current = run();
     if (!current?.result) return;

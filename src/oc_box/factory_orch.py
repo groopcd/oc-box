@@ -78,7 +78,11 @@ _STASHED = (
     "checkout_blocked",
     "paused",
     "limit",
+    "plan",
+    "linked",
 )
+# The state a round starts in, by what it does first.
+_ROUND_STATE = {"fix": "building", "move": "combining", "verify": "verifying"}
 _STAGE_OF_REASON = {
     "plan": 0,
     "model": 0,
@@ -742,7 +746,12 @@ class Run:
         self.spent = False  # the run's own budget is used up
         self.used = None  # (model requests, tokens) of all its attempts
         # Rounds are kept in memory only: a restart offers none.
-        self.rounds = 0  # started
+        self.rounds = 0  # started, of every kind
+        self.fixes = 0  # of those, fix rounds
+        self.kind = None  # of the last round
+        self.moved = False  # an apply was refused as HEAD has moved
+        self.moved_from = None  # the base before the result was moved
+        self.objectors = set()  # reviewers who ever asked for changes
         self.stash = None  # the previous result while a round runs (``_STASHED``)
         self.driving = False  # a round's thread has not ended yet
         self.outcome, self.why = None, ""  # of the last round
@@ -892,6 +901,10 @@ class Orchestrator:
                 # Ready with failed checks, which apply refuses: no release saved
                 # that before, and an earlier one keeps such a run too.
                 facts["state"], facts["reason"] = "ready", None
+                if run.reason != "checks" and not any(
+                    r["decision"] in ("pending", "invalid") for r in run.reviews
+                ):  # nothing unverified may be applied, by this or an earlier one
+                    facts["checks_passed"] = False
             runs.append(facts)
         return {"version": 1, "runs": runs}
 
@@ -1009,6 +1022,8 @@ class Orchestrator:
                 self._keep_previous(run, "incomplete", why)
             return
         run.failed_stage = _STAGE_OF.get(run.state, run.failed_stage)
+        if state == "failed" and _unfinished_verification(run, reason):
+            self._keep_unverified(run)
         run.state, run.reason = state, reason
         run.cancelled = True
         for agent in run.agents.values():
@@ -1410,6 +1425,19 @@ class Orchestrator:
                 run.details[stage] = protocol.clip(text, protocol.DETAIL_BYTES)
         return text or ""
 
+    def _keep_unverified(self, run):
+        """Keep combined work whose verification did not finish, to be verified
+        again; it cannot be applied until then."""
+        checks = [
+            {**check, "state": "waiting"} if check["state"] == "running" else check
+            for check in run.result["checks"]
+        ]
+        result = {**run.result, "checks": checks}
+        factory_orch_stages.judge(result)
+        run.result, run.head = result, result["head"]
+        self._record(run)
+        run.keeps_work = True
+
     def _fail(self, run, reason, limit=""):
         with self.lock:
             if not (run.cancelled or self.closing):
@@ -1634,16 +1662,7 @@ class Orchestrator:
     def _conclude(self, run, outcome):
         result = run.result
         if result is not None:
-            checks = result["checks"]
-            run.checks_passed = (
-                all(check["state"] == "passed" for check in checks) if checks else None
-            )
-            run.checks_replaced = any("replaced" in check for check in checks)
-            run.reviews = [
-                {"agent_id": r["agent_id"], "decision": r["decision"]}
-                for r in result["reviews"]
-            ]
-            _object(run)
+            self._record(run)
         if outcome.head and protocol.OBJECT_ID.fullmatch(outcome.head):
             run.head = outcome.head
         if outcome.state == "ready" and result is not None and run.head:
@@ -1660,14 +1679,33 @@ class Orchestrator:
             )
         self._end(run, "failed", reason)
 
+    def _record(self, run):
+        """Keep the verdicts of the run's result as its saved facts."""
+        checks = run.result["checks"]
+        states = [check["state"] for check in checks]
+        run.checks_passed = None
+        if any(state in ("failed", "timeout") for state in states):
+            run.checks_passed = False
+        elif states and all(state == "passed" for state in states):
+            run.checks_passed = True
+        run.checks_replaced = any("replaced" in check for check in checks)
+        run.reviews = [
+            {"agent_id": r["agent_id"], "decision": r["decision"]}
+            for r in run.result["reviews"]
+        ]
+        run.objectors |= _objecting(run.result)
+        _object(run)
+
     # ---- rounds -----------------------------------------------------------------
-    def _start_round(self, run, body):
+    def _start_round(self, run, body, kind="fix"):
         """Put the result aside and let ``body(ctx)`` make a candidate in a new
         engine. Called with the lock held."""
         run.stash = {name: getattr(run, name) for name in _STASHED}
         run.rounds += 1
+        run.fixes += kind == "fix"
+        run.kind = kind
         run.driving = True
-        run.state, run.reason, run.keeps_work = "building", None, False
+        run.state, run.reason, run.keeps_work = _ROUND_STATE[kind], None, False
         run.result, run.diff, run.outputs, run.reviews = None, "", {}, []
         run.checks_passed, run.checks_replaced = None, False
         run.details, run.warnings = {}, list(run.warnings)
@@ -1682,6 +1720,7 @@ class Orchestrator:
             vars(run).update(run.stash)
             run.stash, run.driving = None, False
             run.rounds -= 1
+            run.fixes -= kind == "fix"
             raise FactoryError("storage")
         thread = threading.Thread(target=self._round, args=(run, body), daemon=True)
         thread.start()
@@ -1756,7 +1795,7 @@ class Orchestrator:
         with self.lock:
             self._check(run)
             verdict = factory_orch_stages.round_verdict(
-                run.stash["result"], run.result, outcome
+                run.kind, run.stash["result"], run.result, outcome
             )
             if verdict != "adopted":
                 why = run.limit
@@ -1770,12 +1809,17 @@ class Orchestrator:
         _stage_call(link, "stage-keep", {"head": head})
         with self.lock:
             self._check(run)
-            before = run.stash["result"]
+            before, base = run.stash["result"], run.stash["base"]
             run.stash = None
-            run.earlier = _with_reviews(run.earlier, run.result_round, before)
+            run.earlier = _with_reviews(
+                run.earlier, run.result_round, before, run.result
+            )
             run.result_round, run.outcome = run.rounds, "adopted"
-            run.round_files = ctx.changed
-            run.round_files_total = ctx.changed_total
+            if run.kind == "fix":
+                run.round_files = ctx.changed
+                run.round_files_total = ctx.changed_total
+            elif run.kind == "move":
+                run.moved_from, run.moved = base, False
             run.interrupted = False
             self._conclude(run, outcome)
             saved = not self.broken
@@ -1797,8 +1841,14 @@ class Orchestrator:
         run.stash = None
         run.outcome = outcome
         run.why = protocol.clip(why, protocol.FAILURE_BYTES, prose=True, shown=True)
+        if outcome == "unmoved":  # the checkout fits again
+            run.moved = run.checkout_blocked = False
+            run.details.pop("apply", None)
         if candidate is not None:
-            run.earlier = _with_reviews(run.earlier, run.rounds, candidate)
+            run.earlier = _with_reviews(
+                run.earlier, run.rounds, candidate, run.result
+            )
+            run.objectors |= _objecting(candidate)
             _object(run)
             # What its checks printed is otherwise gone with the candidate.
             for check in candidate["checks"]:
@@ -2894,6 +2944,7 @@ class Orchestrator:
             view["round"] = _round_view(run)
             if view["result"] is not None:
                 view["result"] |= {
+                    "moved_from": run.moved_from,
                     "earlier": [
                         {**entry, "reviews": _shown_reviews(entry["reviews"])}
                         for entry in run.earlier
@@ -3281,18 +3332,7 @@ class Orchestrator:
         return {"ok": True}
 
     def _orch_fix(self, run_id, head, round, message):
-        with self.lock:
-            self._fix_offered(self._find(run_id), head, round)
-        if not self._host.owner_ready():
-            raise FactoryError("owner-required")
-        with self.lock:
-            run = self._find(run_id)
-            self._fix_offered(run, head, round)
-            unfinished = sum(
-                r.state not in protocol.FINISHED_STATES for r in self.runs.values()
-            )
-            if run.keeps_work and unfinished >= protocol.UNFINISHED_RUNS:
-                raise FactoryError("orch-limit")
+        def prepare(run):
             previous = _fix_material(run, message)
             earlier = {
                 "failed_checks": [c["name"] for c in previous["failed_checks"]],
@@ -3303,11 +3343,69 @@ class Orchestrator:
                 ctx.earlier = earlier  # what its reviewers are told
                 return factory_orch_stages.run_fix(ctx, previous)
 
-            self._start_round(run, body)
+            return body
+
+        return self._user_round("fix", run_id, head, round, prepare)
+
+    def _orch_move(self, run_id, head, round):
+        def prepare(run):
+            return factory_orch_stages.run_move
+
+        return self._user_round("move", run_id, head, round, prepare)
+
+    def _rebase(self, run, link, base):
+        """Make ``base``, the commit a move merged onto, the run's base: what it
+        installs and asks about follows it, and no check is known there."""
+        if not (isinstance(base, str) and protocol.OBJECT_ID.fullmatch(base)):
+            raise _Fail("engine")
+        reply = link.call("base", {"base": base}, 120)
+        files = reply.get("files")
+        files = files if isinstance(files, list) else []
+        with self.lock:
+            self._check(run)
+            checks = [
+                {key: value for key, value in check.items() if key != "baseline"}
+                for check in run.plan["checks"]
+            ]
+            run.base = base
+            run.linked = linked_configuration(reply.get("links"))
+            prepare = prepare_commands(files)
+            run.plan = {**run.plan, "prepare": prepare, "checks": checks}
+            self._touch(run)
+
+    def _orch_verify(self, run_id, head, round):
+        def prepare(run):
+            previous, outputs = run.result, dict(run.outputs)
+
+            def body(ctx):
+                for name, output in outputs.items():  # of checks not run again
+                    ctx.check_output(name, output)
+                return factory_orch_stages.run_verify(ctx, previous)
+
+            return body
+
+        return self._user_round("verify", run_id, head, round, prepare)
+
+    def _user_round(self, kind, run_id, head, number, prepare):
+        """Start the round the user asked for; ``prepare(run)`` takes what it
+        needs of the result and returns its body."""
+        with self.lock:
+            self._round_offered(self._find(run_id), kind, head, number)
+        if not self._host.owner_ready():
+            raise FactoryError("owner-required")
+        with self.lock:
+            run = self._find(run_id)
+            self._round_offered(run, kind, head, number)
+            unfinished = sum(
+                r.state not in protocol.FINISHED_STATES for r in self.runs.values()
+            )
+            if run.keeps_work and unfinished >= protocol.UNFINISHED_RUNS:
+                raise FactoryError("orch-limit")
+            self._start_round(run, prepare(run), kind)
         return {"ok": True}
 
-    def _fix_offered(self, run, head, number):
-        if why := _fixable(run):
+    def _round_offered(self, run, kind, head, number):
+        if why := _round_refusal(run, kind):
             raise FactoryError(why)
         if head != run.head:
             raise FactoryError("head-mismatch")
@@ -3517,6 +3615,7 @@ class Orchestrator:
             ):
                 run.state, run.reason = "ready", None
                 run.checkout_blocked = outcome.reason == "checkout"
+                run.moved = bool(context) and context.refusal == "moved"
                 # Only a recovery clears this: a refusal need not have looked.
                 run.interrupted |= bool(context) and context.refusal == "interrupted"
             elif outcome.state == "failed":
@@ -3868,6 +3967,11 @@ class _Stages:
             self._run, agent_id, role, prompt, source, access, again, accept
         )
 
+    def rebase(self, base):
+        """A move's newer commit is what everything from here works on."""
+        self._orchestrator._rebase(self._run, self._link, base)
+        self.base, self.checks = self._run.base, self._run.plan["checks"]
+
     def publish(self, result, diff):
         self._orchestrator._publish(self._run, result, diff)
 
@@ -3902,23 +4006,33 @@ def _before(run):
     return earlier
 
 
-def _with_reviews(earlier, number, result):
-    """``earlier`` with the reviews of the result of round ``number``."""
-    reviews = result["reviews"]
-    if not any(r["decision"] in ("approve", "changes-requested") for r in reviews):
+def _with_reviews(earlier, number, result, current):
+    """``earlier`` with the objections of the result of round ``number`` that
+    neither it nor the ``current`` result shows already."""
+    shown = [review for entry in earlier for review in entry["reviews"]]
+    shown += current["reviews"]
+    objections = [
+        review
+        for review in result["reviews"]
+        if review["decision"] == "changes-requested" and review not in shown
+    ]
+    if not objections:
         return earlier
-    return [*earlier, {"round": number, "reviews": reviews}]
+    return [*earlier, {"round": number, "reviews": objections}][-protocol.EARLIER :]
+
+
+def _objecting(result):
+    return {
+        review["agent_id"]
+        for review in result["reviews"]
+        if review["decision"] == "changes-requested"
+    }
 
 
 def _object(run):
     """A reviewer who once asked for changes still needs acknowledging, whatever
     a later round's reviewers say."""
-    objecting = {
-        review["agent_id"]
-        for entry in run.earlier
-        for review in entry["reviews"]
-        if review["decision"] == "changes-requested"
-    }
+    objecting = run.objectors
     if not objecting:
         return
     run.reviews = [
@@ -4172,8 +4286,12 @@ def _summary(run, unloaded):
     if state == "building":
         count = sum(a.state == "working" for a in run.agents.values())
         return f"{count} agent{'s' * (count != 1)} working"
-    if state == "failed" and run.reason == "checks":
-        named = _check_failure(run) or protocol.REASON_TEXT["checks"]
+    if state == "failed" and (run.reason == "checks" or run.keeps_work):
+        if run.reason == "checks":
+            named = _check_failure(run) or protocol.REASON_TEXT["checks"]
+        else:
+            limit = run.reason == "budget" and run.limit
+            named = limit or protocol.REASON_TEXT[run.reason]
         if not run.keeps_work:
             return named
         suffix = protocol.KEPT_SUFFIX
@@ -4242,19 +4360,40 @@ def _no_retry(run, agent):
     return "" if agent.confirmed else "unconfirmed"
 
 
-def _fixable(run):
-    """Why no fix round can be started now, or ""."""
+def _unfinished_verification(run, reason):
+    """Whether a failing run holds combined work that was not all verified."""
+    result = run.result
+    return (
+        not run.keeps_work
+        and reason != "artifact"
+        and result is not None
+        and result["files_total"] > 0  # described: not the collided state
+        and factory_orch_stages.unverified(result)
+    )
+
+
+def _round_refusal(run, kind):
+    """Why no round of ``kind`` can be started now, or ""."""
     if run.stash is not None or run.driving or run.restored or _recoverable(run):
         return "not-offered"
     result = run.result
-    if not _holds_results(run) or result is None or result["details_lost"]:
+    if (
+        not _holds_results(run)
+        or result is None
+        or result["details_lost"]
+        or run.rounds >= protocol.MAX_ROUND
+    ):
         return "not-offered"
+    if kind == "move":  # a kept run cannot learn from an apply that HEAD moved
+        return "" if run.moved or run.keeps_work else "not-offered"
+    if kind == "verify":
+        return "" if factory_orch_stages.unverified(result) else "not-offered"
     if not (
         any(c["state"] in ("failed", "timeout") for c in result["checks"])
         or any(r["decision"] == "changes-requested" for r in result["reviews"])
     ):
         return "not-offered"
-    return "rounds-used" if run.rounds >= protocol.ROUNDS else ""
+    return "rounds-used" if run.fixes >= protocol.ROUNDS else ""
 
 
 def _fix_material(run, message):
@@ -4295,19 +4434,22 @@ def _fix_material(run, message):
 def _round_view(run):
     if not run.rounds:
         return None
-    running = run.stash is not None
-    outcome = None if running else run.outcome
+    outcome = None if run.stash is not None else run.outcome
     return {
         "number": run.rounds,
-        "limit": protocol.ROUNDS,
-        "kind": "fix" if running else None,
+        "fixes": run.fixes,
+        "kind": run.kind,
         "outcome": outcome,
-        "text": protocol.round_text(run.rounds, outcome, run.why),
+        "text": protocol.round_text(run.kind, run.fixes, outcome, run.why),
     }
 
 
 def _offers(run, rounds=False):
-    offers = [{"action": "fix"}] if rounds and not _fixable(run) else []
+    offers = [
+        {"action": kind}
+        for kind in protocol.ROUND_KINDS
+        if rounds and not _round_refusal(run, kind)
+    ]
     for agent in _held(run):
         if not _no_retry(run, agent):
             offers.append({"action": "retry", "agent_id": agent.id})

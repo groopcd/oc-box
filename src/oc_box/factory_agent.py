@@ -858,14 +858,16 @@ class Agent:
             raise factory_sandbox.Refused("setup")
 
     # ---- the private copy ------------------------------------------------------
-    def create(self, revision="HEAD"):
-        """Refuse, or make the agent's private copy of one committed state."""
+    def create(self, revision="HEAD", *, also=()):
+        """Refuse, or make the agent's private copy of one committed state, with
+        the commits ``also`` names and their history."""
         self._require("new")
         stops = self._stops
         factory_sandbox.check_host()
         factory_sandbox.check_layout(self.box, self.project, self.home)
         self._check_opencode()
         self._original = _inspect(self.project, revision)
+        self._also = tuple(also)
         os.makedirs(os.path.dirname(self.directory), 0o700, exist_ok=True)
         try:
             os.mkdir(self.directory, 0o700)
@@ -894,7 +896,8 @@ class Agent:
         if original.shallow:
             with open(os.path.join(setup, "shallow"), "x") as handle:
                 handle.write(original.shallow)
-        wanted = [original.commit, *(oid for oid, _ in original.tags)]
+        tags = [oid for oid, _ in original.tags]
+        wanted = [original.commit, *self._also, *tags]
         with _original_pack(self.project, wanted) as pack:
             status, _, _ = self._run(
                 [

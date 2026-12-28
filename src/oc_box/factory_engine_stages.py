@@ -1283,6 +1283,8 @@ _MERGE_SCRIPT = (
     _PRELUDE
     + r"""
 base = args[0]
+# The commit the work goes onto; a move's is newer than the work's own base.
+onto = args[1] if len(args) > 1 else base
 # No attributes at all: a committed "merge=union" must not hide a collision.
 env["GIT_ATTR_SOURCE"] = text("hash-object", "-t", "tree", "-w", "/dev/null")
 heads = []
@@ -1291,7 +1293,7 @@ for number, data in enumerate(frames()):
     if not descends(base, head):
         done({"error": "artifact"})
     heads.append(head)
-current, found, labels = tree(base), {}, []
+current, found, labels = tree(onto), {}, []
 for head in heads:
     # Commits with the base as only parent make it the merge base.
     theirs = commit_on(base, tree(head), "theirs")
@@ -1330,10 +1332,10 @@ def marked(path):
     return any(line.startswith(b"<<<<<<< " + label) for line in lines for label in labels)
 
 
-if not found and current == tree(base):
+if not found and current == tree(onto):
     done({"empty": True})
 resolvable = all(kinds == {"contents"} and marked(path) for path, kinds in found.items())
-commit = commit_on(base, current)
+commit = commit_on(onto, current)
 git("update-ref", "HEAD", commit)
 done({
     "head": commit,
@@ -1618,11 +1620,11 @@ class StageError(Exception):
 
 
 @contextlib.contextmanager
-def _copy(engine, purpose, base):
+def _copy(engine, purpose, base, also=()):
     """A fresh private copy at ``base``, removed afterwards."""
     agent = engine.new_agent(f"{purpose}-{secrets.token_hex(4)}")
     try:
-        agent.create(base)
+        agent.create(base, also=also)
         yield agent
     finally:
         agent.cleanup(keep_result=False)
@@ -2095,6 +2097,41 @@ def _combine(engine, args):
     }
 
 
+def _move(engine, args):
+    """A round's result merged onto the checkout's present commit, with the
+    result's own base as the merge base, so that rewritten history works too."""
+    if not engine.round:
+        raise StageError("engine")
+    old = _state(engine)["base"]
+    try:
+        new = factory_agent._inspect(engine.project, "HEAD").commit
+    except factory_agent.AgentError:
+        raise StageError("engine") from None
+    if new == old:
+        return {"unmoved": True}
+    try:
+        factory_agent._inspect(engine.project, old)
+    except factory_agent.AgentError:
+        return {"gone": True}
+    blobs = [_load(engine, _COMBINED)]
+    with _copy(engine, "move", new, also=(old,)) as agent:
+        report = _scripted(engine, agent, _MERGE_SCRIPT, [old, new], blobs)
+        if report.get("empty"):
+            return {"held": True}
+        _keep(engine, agent, report["head"])
+    conflicts = report["conflicts"]
+    state = {"base": new, "head": report["head"]}
+    state["conflicts"] = [path for path, _ in conflicts]
+    _save(engine, _STATE, json.dumps(state).encode())
+    return {
+        "base": new,
+        "head": report["head"],
+        "conflicts": conflicts[:200],
+        "settle": [_settled_in(path) for path, _ in conflicts[:200]],
+        "resolvable": report["resolvable"],
+    }
+
+
 def _resolved(engine, args):
     state = _state(engine)
     base = state["base"]
@@ -2456,6 +2493,7 @@ HANDLERS = {
     "stage-combine": _handler(_combine),
     "stage-resolved": _handler(_resolved),
     "stage-fixed": _handler(_fixed),
+    "stage-move": _handler(_move),
     "stage-describe": _handler(_describe),
     "stage-diff": _handler(_diff_page),
     "stage-checks-open": _handler(_checks_open),

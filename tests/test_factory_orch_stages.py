@@ -52,10 +52,12 @@ class PlainAgent:
         self.directory = Path(engine.run_dir, name)
         self.clone = str(self.directory / "clone")
 
-    def create(self, base):
+    def create(self, base, *, also=()):
         self.base = base
         self.directory.mkdir()
         git(self.directory, "init", "-q", "-b", "factory", "clone")
+        for commit in also:
+            git(self.clone, "fetch", "-q", self.project, commit)
         git(self.clone, "fetch", "-q", self.project, base)
         git(self.clone, "reset", "-q", "--hard", base)
         git(self.clone, "config", "user.name", "Agent")
@@ -1271,6 +1273,104 @@ class SlotTests(SeamFixture):
         )
         kept = self.call(self.box, "stage-keep", head=self.first)
         self.assertEqual(kept, {"error": "engine"})
+
+
+class MoveTests(SeamFixture):
+    """A result moved onto commits the user made since, on real Git."""
+
+    def setUp(self):
+        super().setUp()
+        ctx = self.context(FIRST)
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        self.first = ctx.head
+        self.round = Engine(self.project, self.box.home, self.box.run_dir)
+
+    def commit(self, name, content, *options):
+        (self.project / name).write_text(content)
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "the user's", *options)
+        return git(self.project, "rev-parse", "HEAD")
+
+    def call(self, engine, operation, **args):
+        return engine_stages.HANDLERS[operation](engine, args)
+
+    def move(self, head=None):
+        head = head or self.first
+        self.assertEqual(self.call(self.round, "stage-round", head=head), {})
+        return self.call(self.round, "stage-move")
+
+    def adopt(self, moved):
+        base = moved["base"]
+        head = self.call(self.round, "stage-describe", base=base)["head"]
+        self.call(self.round, "stage-keep", head=head)
+        self.call(self.round, "stage-adopt", head=head)
+        return base, head
+
+    def apply(self, base, head):
+        engine = Engine(self.project, self.box.home, self.box.run_dir)
+        args = {"base": base, "head": head}
+        self.assertEqual(self.call(engine, "stage-apply", **args), {"state": "applied"})
+
+    def content(self, name="app.py"):
+        return (self.project / name).read_text()
+
+    def test_a_result_moves_onto_a_newer_commit_and_applies_there(self):
+        new = self.commit("app.py", LINES.replace("line 18\n", "line eighteen\n"))
+        moved = self.move()
+        self.assertEqual((moved["base"], moved["conflicts"]), (new, []))
+        self.apply(*self.adopt(moved))
+        self.assertIn("line two", self.content())
+        self.assertIn("line eighteen", self.content())
+        self.assertEqual(self.content("one.txt"), "one\n")
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), new)
+
+    def test_a_conflict_is_resolved_in_a_copy_at_the_new_commit(self):
+        new = self.commit("app.py", LINES.replace("line 2\n", "line deux\n"))
+        moved = self.move()
+        self.assertEqual([path for path, _ in moved["conflicts"]], ["app.py"])
+        self.assertTrue(moved["resolvable"])
+        agent = self.round.new_agent("resolver-r1")
+        agent.create(new)
+        engine_stages.load_bundle(self.round, agent, "combined")
+        self.assertIn("<<<<<<<", Path(agent.clone, "app.py").read_text())
+        self.write(agent, {"app.py": LINES.replace("line 2\n", "line two deux\n")})
+        self.round.results["resolver"] = agent.collect(commit_leftovers=True)
+        self.call(self.round, "stage-resolved", resolver="resolver")
+        self.apply(*self.adopt(moved))
+        self.assertIn("line two deux", self.content())
+
+    def test_nothing_moves_where_there_is_nothing_to_move(self):
+        self.assertEqual(self.move(), {"unmoved": True})
+        self.commit("app.py", LINES.replace("line 2\n", "line two\n"))
+        (self.project / "one.txt").write_text("one\n")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "the same work")
+        self.assertEqual(self.move(), {"held": True})
+
+    def test_rewritten_history_moves_while_the_old_commit_exists(self):
+        new = self.commit("other.txt", "amended\n", "--amend")
+        self.assertNotEqual(new, self.base)
+        moved = self.move()
+        self.assertEqual((moved["base"], moved["conflicts"]), (new, []))
+        self.apply(*self.adopt(moved))
+        self.assertEqual(self.content("other.txt"), "amended\n")
+        self.assertEqual(self.content("one.txt"), "one\n")
+
+    def test_a_base_that_is_gone_is_said_so(self):
+        self.commit("other.txt", "amended\n", "--amend")
+        git(self.project, "reflog", "expire", "--expire=now", "--all")
+        git(self.project, "gc", "-q", "--prune=now")
+        self.assertEqual(self.move(), {"gone": True})
+
+    def test_a_moved_result_moves_again(self):
+        self.commit("other.txt", "first\n")
+        base, head = self.adopt(self.move())
+        new = self.commit("more.txt", "second\n")
+        self.round = Engine(self.project, self.box.home, self.box.run_dir)
+        moved = self.move(head)
+        self.assertEqual(moved["base"], new)
+        self.apply(*self.adopt(moved))
+        self.assertIn("line two", self.content())
 
 
 class StoredResultTests(unittest.TestCase):

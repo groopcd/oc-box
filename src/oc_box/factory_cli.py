@@ -22,6 +22,8 @@ _ORCH_ACTIONS = {
     "stop-agent",
     "retry",
     "fix",
+    "move",
+    "verify",
     "pause-run",
     "resume-run",
     "diff",
@@ -211,6 +213,21 @@ def _orchestrator_commands(command, run_command):
         help="also send a message read from stdin",
     )
     fix.add_argument("--confirm", action="store_true", help="start the round")
+    for name, description in (
+        (
+            "move",
+            "Move a result onto your newer HEAD: merge it, with a resolver where it "
+            "collides, then check and review it again. It has a model allowance of "
+            "its own and needs your confirmation again before apply.",
+        ),
+        (
+            "verify",
+            "Run again the checks without a result and the reviewers without a "
+            "readable verdict, with a model allowance of its own.",
+        ),
+    ):
+        sub = run_command(name, description)
+        sub.add_argument("--confirm", action="store_true", help="start the round")
     run_command("pause-run", "Start nothing new in a run; running turns finish.")
     run_command("resume-run", "Continue a paused run.")
     run_command("diff", "Print the combined changes.")
@@ -398,12 +415,17 @@ def _print_run(protocol, run):
         )
     if result := run["result"]:
         _print_result(protocol, run, result)
-    if {"action": "fix"} in run.get("offers", ()):
-        print(f"Start a fix round: oc-box factory fix {run['id']}")
+    for offered, words in (
+        ("fix", "Start a fix round"),
+        ("move", "Move it onto your newer commit"),
+        ("verify", "Verify it again"),
+    ):
+        if {"action": offered} in run.get("offers", ()):
+            print(f"{words}: oc-box factory {offered} {run['id']}")
     if run["state"] == "awaiting_plan":
         print(f"Start the agents: oc-box factory approve-plan {run['id']}")
     if protocol.keeps_work(run):
-        print(protocol.KEPT_TEXT)
+        print(protocol.kept_text(run))
         print(f"Discard them: oc-box factory discard {run['id']}")
     if run["recoverable"]:
         print(f"Recover the unfinished apply: oc-box factory recover {run['id']}")
@@ -412,8 +434,10 @@ def _print_run(protocol, run):
 
 def _print_offers(protocol, run):
     """What the user can do about failed agents; the run waits for one of these."""
-    # A fix round is offered for a finished result, which waits for nothing.
-    offers = [o for o in run.get("offers", ()) if o["action"] != "fix"]
+    # A round is offered for a finished result, which waits for nothing.
+    offers = [
+        o for o in run.get("offers", ()) if o["action"] not in protocol.ROUND_KINDS
+    ]
     if not offers:
         return
     print("The run waits for you:")
@@ -438,6 +462,8 @@ def _print_result(protocol, run, result):
         from factory_terminal_orch import replaced_lines, round_lines
 
     print(f"Result head: {result['head']} ({result['files_total']} files)")
+    if old := result.get("moved_from"):
+        print(f"  {protocol.moved_text(old, run['base'])}")
     for file in result["files"]:
         counts = (
             "binary"
@@ -712,25 +738,34 @@ def _orchestrate(box, client, path, data, args):
         }
         write("orch_retry_agent", payload, view)
         print(f"Attempt {attempt} of {protocol.ATTEMPTS} started; 'show' follows it.")
-    elif action == "fix":
+    elif action in ("fix", "move", "verify"):
         shown = ask("orch_run", {**run, "extras": True, "rounds": True})["run"]
-        number = (shown.get("round") or {}).get("number", 0)
-        if {"action": "fix"} not in shown.get("offers", ()):
-            used = number >= protocol.ROUNDS
+        latest = shown.get("round") or {"number": 0, "fixes": 0}
+        if {"action": action} not in shown.get("offers", ()):
+            used = action == "fix" and latest["fixes"] >= protocol.ROUNDS
             code = "rounds-used" if used else "not-offered"
             raise box.BoxError(client.ERRORS[code])
         if not args.confirm:
-            raise box.BoxError(f"{protocol.FIX_TEXT} Add --confirm to start it.")
+            words = {
+                "fix": protocol.FIX_TEXT,
+                "move": protocol.MOVE_TEXT,
+                "verify": protocol.VERIFY_TEXT,
+            }[action]
+            raise box.BoxError(f"{words} Add --confirm to start it.")
         payload = {
             **run,
             "head": shown["result"]["head"],
-            "round": number + 1,
-            "message": text,
+            "round": latest["number"] + 1,
         }
-        write("orch_fix", payload, view)
-        print(
-            f"Fix round {number + 1} of {protocol.ROUNDS} started; 'show' follows it."
-        )
+        if action == "fix":
+            payload["message"] = text
+        write("orch_" + action, payload, view)
+        started = {
+            "fix": f"Fix round {latest['fixes'] + 1} of {protocol.ROUNDS}",
+            "move": "The move",
+            "verify": "The new verification",
+        }[action]
+        print(f"{started} started; 'show' follows it.")
     elif action in ("stop-run", "pause-run", "resume-run", "discard"):
         # Also asked here: a coordinator of an older release would discard it.
         if action == "discard" and any(

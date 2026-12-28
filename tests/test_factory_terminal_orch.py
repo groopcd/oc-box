@@ -149,7 +149,7 @@ class ConfirmationTests(unittest.TestCase):
             fake.end_round(view["id"])
             self.assertIs(self.confirm(fake), True)
             self.assertEqual(self.applied(fake)[0]["result_round"], 1)
-            for text in (protocol.round_text(1, "adopted"), "On the first result:"):
+            for text in (protocol.round_text("fix", 1, "adopted"), "On the first result:"):
                 self.assertIn(text, self.said())
 
     def test_the_code_applies_after_making_sure_the_coordinator_runs(self):

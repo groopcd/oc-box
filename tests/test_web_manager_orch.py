@@ -379,7 +379,11 @@ class StudioOrchestratorTests(unittest.TestCase):
         payload = {"run_id": row["id"], "revision": -1}
         view = self.read(self.text("view", payload, generation=fake.generation))
         self.assertIn({"action": "fix"}, view["run"]["offers"])
-        self.assertEqual(view["words"]["fix"], protocol.FIX_TEXT)
+        words = view["words"]
+        self.assertEqual(
+            (words["fix"], words["move"], words["verify"]),
+            (protocol.FIX_TEXT, protocol.MOVE_TEXT, protocol.VERIFY_TEXT),
+        )
         sent = {"run_id": row["id"], "head": view["run"]["result"]["head"]}
         sent |= {"round": 1, "message": "Keep it small."}
         with patch.object(factory_orch_daemon, "ensure", Mock()):
