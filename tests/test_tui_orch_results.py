@@ -12,12 +12,12 @@ from oc_box import factory_orch_protocol as protocol
 try:
     from tui_orch_support import AVAILABLE, WORKSPACE, OrchestratorViewCase, text
     import tui_factory_support as fixtures
-    from fake_orchestrator import FakeOrchestrator
+    from fake_orchestrator import FakeOrchestrator, write_set
     from saved_runs_support import FAILED, READY, save_runs
 except ImportError:
     from tests.tui_orch_support import AVAILABLE, WORKSPACE, OrchestratorViewCase, text
     from tests import tui_factory_support as fixtures
-    from tests.fake_orchestrator import FakeOrchestrator
+    from tests.fake_orchestrator import FakeOrchestrator, write_set
     from tests.saved_runs_support import FAILED, READY, save_runs
 
 if AVAILABLE:
@@ -285,6 +285,7 @@ class OrchestratorResultTests(OrchestratorViewCase):
                         {
                             "run_id": fake.run_ids[0],
                             "head": "b" * 40,
+                            "write_set": write_set("b" * 40),
                             "ack_flags": True,
                             "ack_findings": True,
                         },

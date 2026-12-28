@@ -1245,5 +1245,134 @@ class HardeningTests(CheckoutFixture):
                         self.assertEqual(found and found[1], expected)
 
 
+class HostileWorkspaceTests(CheckoutFixture):
+    """What a program in the workspace can do while the host writes."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = self.root / "outside"
+        (self.outside / "old").mkdir(parents=True)
+        (self.outside / "old/name.txt").write_bytes(b"moved\n")
+
+    def before_link(self, name, act):
+        """Run ``act`` just before the new file ``name`` is linked in."""
+        real = os.link
+
+        def link(source, target, **kwargs):
+            if target == name:
+                act()
+            return real(source, target, **kwargs)
+
+        return unittest.mock.patch.object(os, "link", link)
+
+    def test_nothing_is_written_under_what_the_workspace_has_mounted(self):
+        payload = self.payload(("old/new.txt", b"x\n"))
+        for mounts in ({"old"}, {"old/new.txt"}):
+            with self.subTest(mounts=mounts):
+                self.assert_refused(
+                    "filesystem", payload, ["old/new.txt"], mounts=mounts
+                )
+        self.assertEqual(self.apply(payload, mounts={"older"})["state"], "applied")
+
+    def test_a_folder_swapped_for_a_link_leads_nowhere(self):
+        payload = self.payload(("old/name.txt", b"changed\n"), ("app.py", b"two\n"))
+        outside = snapshot(self.outside)
+
+        def swap():
+            (self.project / "old").rename(self.project / "aside")
+            os.symlink(self.outside / "old", self.project / "old")
+
+        with self.before_link("name.txt", swap):
+            with self.assertRaises(checkout.ApplyError):
+                self.apply(payload)
+        self.assertEqual(snapshot(self.outside), outside)
+
+    def test_a_staged_file_that_was_swapped_is_not_reported_as_applied(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        staged = self.project / ".git/oc-box-apply/new"
+
+        def swap():
+            (self.project / ".git/oc-box-apply").joinpath("mine").write_bytes(b"no\n")
+            os.replace(self.project / ".git/oc-box-apply/mine", staged / "0")
+
+        with self.before_link("app.py", swap):
+            with self.assertRaises(checkout.ApplyError) as raised:
+                self.apply(payload)
+        self.assertEqual(
+            (raised.exception.code, raised.exception.paths), ("kept", ["app.py"])
+        )
+        self.assertEqual((self.project / "keep.txt").read_bytes(), b"keep\n")
+
+    def test_a_written_file_changed_before_the_end_fails_the_apply(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+
+        def replace():
+            (self.project / "app.py").unlink()
+            self.write("app.py", b"not what was shown\n")
+
+        with self.before_link("keep.txt", replace):
+            with self.assertRaises(checkout.ApplyError) as raised:
+                self.apply(payload)
+        self.assertEqual(raised.exception.code, "kept")
+        self.assertIn("app.py", raised.exception.paths)
+        self.assertEqual((self.project / "keep.txt").read_bytes(), b"keep\n")
+
+    def test_a_journal_only_the_checkout_holds_is_not_followed_by_the_host(self):
+        stage = self.project / ".git/oc-box-apply"
+        stage.mkdir()
+        (stage / "journal").write_text(
+            json.dumps(
+                {
+                    "state": "applying",
+                    "head": None,
+                    "filemode": True,
+                    "ops": [],
+                    "make": [],
+                    "remove": ["old"],
+                }
+            )
+        )
+        before = snapshot(self.project)
+        self.assert_refused("interrupted", self.payload(("app.py", b"two\n")))
+        self.assertIsNone(self.recover())
+        self.assertEqual(snapshot(self.project), before)
+        self.assertTrue((stage / "journal").exists())
+
+    def test_originals_removed_after_a_crash_are_reported_not_assumed_back(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        done = self.process(payload, "SIGKILL", 2)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        shutil.rmtree(self.project / ".git/oc-box-apply")
+        reply = self.recover()
+        self.assertEqual(reply["state"], "restored")
+        self.assertEqual(reply["kept"], ["app.py", "keep.txt"])
+        self.assertEqual(self.recover()["state"], "clean")
+
+    def test_endless_and_special_files_cannot_hold_the_host(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        (self.project / "app.py").unlink()
+        os.mkfifo(self.project / "app.py")
+        with self.assertRaises(checkout.ApplyError) as raised:
+            self.apply(payload)
+        self.assertEqual(raised.exception.code, "dirty")
+        (self.project / "app.py").unlink()
+        with (self.project / "app.py").open("wb") as handle:
+            handle.truncate(checkout._FILE_LIMIT + 1)  # sparse
+        with self.assertRaises(checkout.ApplyError) as raised:
+            self.apply(payload)
+        self.assertEqual(raised.exception.code, "dirty")
+
+    def test_a_reftable_checkout_is_applied_and_a_split_index_refused(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        git(self.project, "update-index", "--split-index")
+        self.assert_refused("index", payload)
+        git(self.project, "update-index", "--no-split-index")
+        try:
+            git(self.project, "refs", "migrate", "--ref-format=reftable")
+        except subprocess.CalledProcessError:
+            self.skipTest("this Git cannot make a reftable checkout")
+        self.assertEqual(self.apply(payload)["state"], "applied")
+
+
 if __name__ == "__main__":
     unittest.main()

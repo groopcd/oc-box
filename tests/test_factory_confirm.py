@@ -26,9 +26,9 @@ from oc_box import factory_terminal, factory_terminal_orch, terminal_ui
 from oc_box import factory_orch_protocol as protocol
 
 try:
-    from fake_orchestrator import FakeOrchestrator, WORKSPACE
+    from fake_orchestrator import FakeOrchestrator, WORKSPACE, write_set
 except ImportError:
-    from tests.fake_orchestrator import FakeOrchestrator, WORKSPACE
+    from tests.fake_orchestrator import FakeOrchestrator, WORKSPACE, write_set
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
@@ -628,6 +628,7 @@ class ConfirmationTests(unittest.TestCase):
                 {
                     "run_id": window.run["run_id"],
                     "head": window.run["head"],
+                    "write_set": write_set(window.run["head"]),
                     "ack_flags": True,
                     "ack_findings": True,
                 }

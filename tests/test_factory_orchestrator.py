@@ -13,6 +13,7 @@ from fake_orchestrator import (
     SCENARIOS,
     WORKSPACE,
     FakeOrchestrator,
+    write_set,
 )
 
 
@@ -101,6 +102,10 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(protocol.valid_request(action, {}))
         self.assertTrue(protocol.valid_request("orch_run", {**run, "extras": True}))
         self.assertFalse(protocol.valid_request("orch_run", {**run, "extras": False}))
+        self.assertTrue(protocol.valid_request("orch_run", {**run, "writes": True}))
+        for digest, valid in (("0" * 64, True), ("0" * 40, False), (None, False)):
+            apply = {**good["orch_apply"], "write_set": digest}
+            self.assertEqual(protocol.valid_request("orch_apply", apply), valid)
         self.assertTrue(protocol.valid_request("orch_run", {**run, "rounds": True}))
         self.assertFalse(protocol.valid_request("orch_run", {**run, "rounds": 1}))
         for number in (0, protocol.RUN_ROUNDS + 2, True):
@@ -576,6 +581,7 @@ class FakeOrchestratorTests(FakeCase):
         return {
             "run_id": run_id,
             "head": HEAD,
+            "write_set": write_set(HEAD),
             "ack_flags": False,
             "ack_findings": False,
             **changes,
@@ -669,6 +675,7 @@ class FakeOrchestratorTests(FakeCase):
         result = self.view(run_id)["result"]
         self.assertEqual(result["apply"]["needs"], ["flags", "findings"])
         args = {"run_id": run_id, "head": result["head"]}
+        args["write_set"] = write_set(result["head"])
         for flags, findings in ((False, False), (True, False), (False, True)):
             self.refused(
                 "ack-required",

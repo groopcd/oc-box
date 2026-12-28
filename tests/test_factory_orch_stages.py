@@ -13,6 +13,7 @@ import time
 import tracemalloc
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from oc_box import factory_agent, factory_relay, factory_result, factory_terminal_orch
@@ -2010,6 +2011,27 @@ class ApplyOutcomeTests(SeamFixture):
                 )
                 self.assertIn(detail, self.ctx.details[-1][1])
                 self.ctx.write.assert_called_once_with()
+
+
+class HostSideTests(unittest.TestCase):
+    def host(self, mounts=(), tmpfs=None):
+        data = {"project": "/srv/app"}
+        host = factory_orch_host.WorkspaceHost(
+            SimpleNamespace(container_project=lambda data: data["project"]), None, data
+        )
+        host._inspected = lambda: {
+            "Mounts": [{"Destination": path} for path in mounts],
+            "HostConfig": {"Tmpfs": tmpfs},
+        }
+        return host
+
+    def test_what_the_container_mounted_inside_the_project_is_named(self):
+        host = self.host(
+            ["/srv/app", "/srv/app/node_modules/", "/srv/apps/x", "/home/u"],
+            {"/srv/app/tmp/cache": "rw"},
+        )
+        self.assertEqual(host.mounted(), {"node_modules", "tmp/cache"})
+        self.assertEqual(self.host().mounted(), set())
 
 
 class SandboxAgent(factory_agent.Agent):

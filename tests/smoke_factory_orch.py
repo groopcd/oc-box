@@ -43,15 +43,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from oc_box import (  # noqa: E402
+    factory_checkout,
     factory_cli,
     factory_client,
-    factory_engine_stages,
     factory_orch,
     factory_orch_daemon,
     factory_orch_host,
     factory_orch_protocol as protocol,
     factory_sandbox,
     factory_service,
+    factory_writeset,
     oc_box,
     sync_config,
 )
@@ -541,6 +542,7 @@ class Host:
     def __init__(self, config):
         self.config = config
         self.data = {"container": "oc-box-smoke", "home": config["engine_home"]}
+        self.data["project"] = config["project"]
 
     def project(self):
         return self.config["project"]
@@ -594,6 +596,17 @@ class Host:
 
     def admission(self, timeout):
         return contextlib.nullcontext()
+
+    # The host's own reading and writing of the checkout, which needs no Podman.
+    verify = factory_orch_host.WorkspaceHost.verify
+    apply = factory_orch_host.WorkspaceHost.apply
+    recover = factory_orch_host.WorkspaceHost.recover
+
+    def mounted(self):
+        return frozenset()
+
+    def _registered(self, descriptor):
+        return True
 
 
 def serve(config):
@@ -818,6 +831,11 @@ def show(box, run_id):
     return json.loads(output)["run"]
 
 
+def written(box, run_id):
+    """The ``--write-set`` a user copies from what ``show`` prints."""
+    return "--write-set", show(box, run_id)["result"]["write_set"]
+
+
 def start_run(box, goal, *options):
     return start_run_as(box, "fake/m", goal, *options)
 
@@ -906,14 +924,13 @@ def stop_coordinator(config):
         kill_coordinator(config)
 
 
-def interrupt_an_apply(project):
+def interrupt_an_apply(config, project):
     """Leave a real apply unfinished: it wrote, then died before committing."""
     base = git(project, "rev-parse", "HEAD").strip()
     old = git(project, "rev-parse", "HEAD:README.md").strip()
-    content = base64.b64encode(b"half written\n").decode()
-    entry = {"path": "README.md", "old": ["100644", old], "new": ["100644", content]}
-    payload = {"version": 1, "base": base, "entries": [entry]}
-    write = factory_engine_stages._write
+    entry = ("100644", old), "100644", b"half written\n"
+    writeset = factory_writeset.WriteSet(base, {"README.md": entry})
+    write = factory_checkout._write
 
     def die(*args):
         write(*args)
@@ -922,14 +939,20 @@ def interrupt_an_apply(project):
     def no_rollback(*args):
         raise KeyboardInterrupt
 
-    with (
-        patch.object(factory_engine_stages, "_write", die),
-        patch.object(factory_engine_stages, "_undo", no_rollback),
-        contextlib.suppress(KeyboardInterrupt),
-    ):
-        factory_engine_stages.apply(
-            str(project), payload, factory_engine_stages.digest(payload)
-        )
+    # The coordinator's own folder, so its journal is what recovery follows.
+    state = os.open(
+        Path(config["registration"]).parent / "factory", os.O_RDONLY | os.O_DIRECTORY
+    )
+    try:
+        with (
+            patch.object(factory_checkout, "_write", die),
+            patch.object(factory_checkout, "_undo", no_rollback),
+            contextlib.suppress(KeyboardInterrupt),
+        ):
+            journal = factory_checkout.Journal(state)
+            factory_checkout.apply(str(project), writeset, journal=journal)
+    finally:
+        os.close(state)
 
 
 def run_folder(config, run_id):
@@ -1232,16 +1255,18 @@ def drive(box, config, project, reviewer):
         config["engine_home"], (CHOSEN, ENV_KEY, *OTHERS, PASSWORD)
     )
     check("no key in the engine's files while ready", not leaked, leaked)
-    status, output = cli(box, "apply", run_id, "--head", "0" * len(result["head"]))
+    other = "0" * len(result["head"])
+    status, output = cli(box, "apply", run_id, "--head", other, *written(box, run_id))
     check("apply refuses another head", status != 0, (status, output))
-    status, output = cli(box, "apply", run_id, "--head", result["head"])
+    named = ("--head", result["head"], *written(box, run_id))
+    status, output = cli(box, "apply", run_id, *named)
     check(
         "apply refuses replaced checks that were not confirmed",
         status != 0 and "replaced checks" in str(status),
         (status, output),
     )
     (project / "greet.py").write_text("mine\n")
-    acknowledged = ("--head", result["head"], "--ack-replaced")
+    acknowledged = (*named, "--ack-replaced")
     status, output = cli(box, "apply", run_id, *acknowledged)
     check(
         "apply refuses an overlapping local file",
@@ -1332,12 +1357,14 @@ def drive_conflict(box, config, project, reviewer):
     check("titles are not saved", run["title"] == run_id, run["title"])
 
     original = (project / "README.md").read_text()
-    interrupt_an_apply(project)
+    interrupt_an_apply(config, project)
     check(
         "an apply was left unfinished",
         (project / "README.md").read_text() == "half written\n",
     )
-    status, output = cli(box, "apply", run_id, "--head", result["head"])
+    status, output = cli(
+        box, "apply", run_id, "--head", result["head"], *written(box, run_id)
+    )
     check(
         "apply asks for recovery first",
         status != 0 and "recover" in str(status),
@@ -1353,7 +1380,9 @@ def drive_conflict(box, config, project, reviewer):
         (status, output),
     )
     check("nothing is left to recover", not show(box, run_id)["recoverable"])
-    status, output = cli(box, "apply", run_id, "--head", result["head"])
+    status, output = cli(
+        box, "apply", run_id, "--head", result["head"], *written(box, run_id)
+    )
     check("apply after a restart", status == 0, (status, output))
     check(
         "the merged line is in the checkout",
@@ -1589,7 +1618,8 @@ def drive_fix(box, project):
         "findings" in result["apply"]["needs"] and result["earlier"],
         result,
     )
-    apply = ("apply", run_id, "--head", result["head"], "--ack-flags")
+    apply = ("apply", run_id, "--head", result["head"], *written(box, run_id))
+    apply += ("--ack-flags",)
     status, output = cli(box, *apply, "--round", "1")
     check("apply refuses without that acknowledgement", status != 0, (status, output))
     status, output = cli(box, *apply, "--ack-findings")
@@ -1836,8 +1866,9 @@ def drive_move(box, project):
     git(project, "commit", "-qam", "the user's own change")
     new = git(project, "rev-parse", "HEAD").strip()
     head = run["result"]["head"]
+    named = ("--head", head, *written(box, run_id))
     status, output = cli(
-        box, "apply", run_id, "--head", head, "--round", "2", "--ack-findings"
+        box, "apply", run_id, *named, "--round", "2", "--ack-findings"
     )
     check("apply is refused where HEAD moved", status != 0, (status, output))
     run = show(box, run_id)
@@ -1874,7 +1905,8 @@ def drive_move(box, project):
         printed,
     )
     check("three rounds, three allowances", run["usage"]["max_requests"] == 750, run)
-    apply = ("apply", run_id, "--head", result["head"], "--round", "3")
+    apply = ("apply", run_id, "--head", result["head"], *written(box, run_id))
+    apply += ("--round", "3")
     status, output = cli(box, *apply)
     check(
         "the moved result is applied on the new commit",
@@ -2195,8 +2227,11 @@ def drive_reopen(box, config, project):
         protocol.DETAILS_LOST_TEXT in output,
         output,
     )
+    shown = re.search(r"--write-set ([0-9a-f]{64})", output)
     kill_coordinator(config)
-    status, output = cli(box, "apply", run_id, "--head", head)
+    status, output = cli(
+        box, "apply", run_id, "--head", head, "--write-set", shown[1] if shown else ""
+    )
     check(
         "the first apply does too",
         status == 0 and (project / "t2.txt").read_text() == "hello\n",
@@ -2303,7 +2338,8 @@ def drive_upgrade(box, config, project):
             copied == ["combined.bundle", "combined.diff", "combined.json"],
             copied,
         )
-        status, output = cli(box, "apply", run_id, "--head", head)
+        named = ("--head", head, *written(box, run_id))
+        status, output = cli(box, "apply", run_id, *named)
         check(
             "the run from before the upgrade applies",
             status == 0 and (project / "old-t2.txt").read_text() == "hello\n",
