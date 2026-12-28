@@ -1916,6 +1916,19 @@ def workspace_paths():
     return sorted((state_root() / "workspaces").glob("*/workspace.json"))
 
 
+def write_new_marker(marker, ident):
+    """Create a project marker on disk, leaving none behind if that fails."""
+    with marker.open("x") as stream:
+        try:
+            stream.write(ident + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        except OSError:
+            # Ours to remove: opening with "x" means it was not there before.
+            marker.unlink(missing_ok=True)
+            raise
+
+
 def readable_workspaces():
     """The (path, record) of each readable workspace, and the other record paths.
 
@@ -2228,10 +2241,7 @@ def create_workspace(project, distro, *, extra=None):
     path = folder / "workspace.json"
     atomic_json(path, data)
     try:
-        with (project / MARKER).open("x") as stream:
-            stream.write(ident + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+        write_new_marker(project / MARKER, ident)
     except OSError:
         path.unlink()
         raise
@@ -2276,10 +2286,7 @@ def repair_workspace(path, data):
             f"'oc-box stop --workspace {data['id']}' before repairing."
         )
     if missing:
-        with marker.open("x") as stream:
-            stream.write(data["id"] + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+        write_new_marker(marker, data["id"])
     workspace_identity.record(data, identity, stable)
     atomic_json(path, data)
     print(

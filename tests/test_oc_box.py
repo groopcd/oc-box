@@ -139,6 +139,33 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertNotIn("ses_host_archive", output.getvalue())
                 podman.assert_not_called()
 
+    def test_a_failed_creation_leaves_no_marker_behind(self):
+        fresh = self.root / "new project"
+        fresh.mkdir()
+        real = os.fsync
+
+        def full_disk(descriptor):
+            if os.readlink(f"/proc/self/fd/{descriptor}").endswith(box.MARKER):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(descriptor)
+
+        with (
+            patch.object(box.os, "fsync", side_effect=full_disk),
+            self.assertRaises(OSError),
+        ):
+            box.create_workspace(fresh, "ubuntu")
+        self.assertFalse((fresh / box.MARKER).exists())
+        self.assertEqual(box.registered_projects(fresh), [])
+        box.create_workspace(fresh, "ubuntu")
+
+    def test_a_failed_creation_keeps_a_marker_it_did_not_write(self):
+        fresh = self.root / "new project"
+        fresh.mkdir()
+        (fresh / box.MARKER).write_text("somebody else's\n")
+        with self.assertRaises(FileExistsError):
+            box.create_workspace(fresh, "ubuntu")
+        self.assertEqual((fresh / box.MARKER).read_text(), "somebody else's\n")
+
     def damaged_workspace(self):
         """A second workspace whose record a crash left empty."""
         other = self.root / "damaged project"
