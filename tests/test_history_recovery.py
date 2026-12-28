@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from oc_box import (
     activity_log,
     history_recovery as recovery,
+    history_sync_reporting,
     history_write_intent,
     lifecycle_output,
     oc_box as box,
@@ -1445,6 +1446,20 @@ for line in sys.stdin.buffer:
         self.assertEqual(report.reason, "session-size")
         self.assertIn("size limit were not copied", self.output.getvalue())
         self.assertNotIn("private-sentinel", self.output.getvalue())
+
+    def test_automatic_pending_message_names_the_command_that_copies(self):
+        report = recovery.Report(manual=False)
+        report.reason, report.pending_sessions = "pending", 1
+        with (
+            patch.object(lifecycle_output, "concise", return_value=True),
+            contextlib.redirect_stderr(self.output),
+        ):
+            history_sync_reporting._report_history_result(
+                box, report, recovered=False, error=None
+            )
+        self.assertIn(
+            "To copy what has finished, run 'oc-box sync'.", self.output.getvalue()
+        )
 
     def test_reader_exit_failure_cannot_be_reported_as_saved(self):
         self.reader.__exit__.side_effect = box.BoxError("private-sentinel")

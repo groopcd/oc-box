@@ -252,8 +252,11 @@ def _report_history_result(box, report, *, recovered, error):
                 f"Container data and prior archives retained.{cleared_note} {pending_guidance}"
             )
         elif reason == "pending":
+            # An exit sync holds back the whole conversation; one the user runs
+            # copies what finished, so name it.
             pending_guidance = (
-                "Sync does not settle unfinished work; resolve it in OpenCode."
+                "Sync does not settle unfinished work; resolve it in OpenCode. "
+                "To copy what has finished, run 'oc-box sync'."
             )
             if report.review_interrupted:
                 if report.orphaned_jobs_checked:
