@@ -1097,6 +1097,26 @@ class VerifyTests(SeamFixture):
         )
         self.assertEqual(ctx.result["flags_total"], 110)
 
+    def test_changes_to_protected_paths_are_flagged_first(self):
+        def rename_and_delete(clone):
+            return "git mv app.py moved.py && git rm -q data.bin && echo x > other.txt"
+
+        files = {f".agents/{n:03}.md": "#\n" for n in range(110)}
+        files["tests/test_a.py"] = "x\n"
+        ctx = self.context(rename_and_delete, files)
+        ctx.protect = ["app.py", "data.*", "tests/*", "moved.py"]
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        protected = [
+            flag["path"]
+            for flag in ctx.result["flags"]
+            if flag["category"] == "required-check"
+        ]
+        self.assertEqual(
+            protected, ["app.py", "data.bin", "moved.py", "tests/test_a.py"]
+        )
+        self.assertEqual([f["path"] for f in ctx.result["flags"][:4]], protected)
+        self.assertIn("flags", ctx.result["apply"]["needs"])
+
     def test_a_hidden_repository_layout_fails_the_run(self):
         ctx = self.context(
             {

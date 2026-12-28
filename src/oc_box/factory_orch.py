@@ -819,6 +819,7 @@ class Run:
         self.general = None  # the workspace's subagent rules, never saved
         self.keyed = []  # MCP servers whose keys its agents get
         self.required = []  # the user's required checks, as read at the start
+        self.verified = None  # the commit on which its result passed which of them
         self.linked = ()  # see ``linked_configuration``
         self.details = {}
         self.revision = 0
@@ -900,6 +901,7 @@ class Orchestrator:
         self._payload = None
         self._saved = None
         self._saved_replaced = {"passed": [], "failed": []}
+        self._saved_verified = {}
         self._touched = time.monotonic()
         self._closed = threading.Event()
         self._ticker = None
@@ -1017,6 +1019,11 @@ class Orchestrator:
             return
         data = json.dumps(self._facts(), separators=(",", ":")).encode()
         replaced = self._replaced()
+        verified = {
+            run.id: run.verified
+            for run in map(_before, self.runs.values())
+            if run.verified
+        }
         try:
             # First: without it a run saved as failed here stays one.
             if replaced != self._saved_replaced:
@@ -1026,6 +1033,14 @@ class Orchestrator:
                     json.dumps({"version": 1, **replaced}).encode(),
                 )
                 self._saved_replaced = replaced
+            # Before the state, so that no saved result lacks what it passed.
+            if verified != self._saved_verified:
+                _write_private(
+                    self._directory,
+                    protocol.VERIFIED_FILE,
+                    json.dumps({"version": 1, "runs": verified}).encode(),
+                )
+                self._saved_verified = verified
             if data != self._saved:
                 _write_private(self._directory, protocol.STATE_FILE, data)
                 self._saved = data
@@ -1042,9 +1057,15 @@ class Orchestrator:
         if saved is None:
             return
         self._saved_replaced = replaced
+        try:  # without it, required checks only block more
+            self._saved_verified = _read_verified(self._directory)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            self._saved_verified = {}
         for facts in saved:
             self._order += 1
-            self.runs[facts["id"]] = _restored(facts, self._order, replaced)
+            run = _restored(facts, self._order, replaced)
+            run.verified = self._saved_verified.get(run.id)
+            self.runs[run.id] = run
         self._save()
 
     # ---- bookkeeping -------------------------------------------------------------
@@ -1864,6 +1885,19 @@ class Orchestrator:
         elif states and all(state == "passed" for state in states):
             run.checks_passed = True
         run.checks_replaced = any("replaced" in check for check in checks)
+        passed = {
+            (check["name"], tuple(check["argv"]))
+            for check in checks
+            if check.get("required") and check["state"] == "passed"
+        }
+        passed = [
+            _digest(check)
+            for check in run.required
+            if (check["name"], tuple(check["argv"])) in passed
+        ]
+        run.verified = (
+            {"head": run.result["head"], "checks": passed} if passed else None
+        )
         run.reviews = [
             {"agent_id": r["agent_id"], "decision": r["decision"]}
             for r in run.result["reviews"]
@@ -3778,13 +3812,16 @@ class Orchestrator:
         }
         confirmed = head, acknowledged, result_round
         with self.lock:
-            self._appliable(self._find(run_id), *confirmed)
+            run = self._find(run_id)
+            self._appliable(run, *confirmed)
+            self._required_still_passed(run)
         if not self._host.owner_ready():
             raise FactoryError("owner-required")
         with self.lock:
             # Anything may have happened meanwhile, a whole round included.
             run = self._find(run_id)
             self._appliable(run, *confirmed)
+            self._required_still_passed(run)
             run.state, run.checkout_blocked = "applying", False
             run.details.pop("apply", None)
             self._touch(run)
@@ -3793,6 +3830,21 @@ class Orchestrator:
                 raise FactoryError("storage")
         self._writer(self._apply, run)
         return {"ok": True}
+
+    def _required_still_passed(self, run):
+        """Refuse unless every check the user requires now is one the result
+        being applied passed, with the same command and protected paths."""
+        try:
+            required = read_required(self._directory)
+        except (OSError, ValueError, RecursionError):
+            raise FactoryError("orch-checks") from None
+        verified = run.verified or {}
+        passed = verified.get("checks", ()) if verified.get("head") == run.head else ()
+        if changed := [c["name"] for c in required if _digest(c) not in passed]:
+            detail = f"Required checks changed: {', '.join(changed)}"
+            run.details["apply"] = protocol.clip(detail, protocol.DETAIL_BYTES)
+            self._touch(run)
+            raise FactoryError("checks-changed")
 
     def _appliable(self, run, head, acknowledged, result_round):
         """Refuse unless what was confirmed is still what would be applied."""
@@ -3931,6 +3983,11 @@ class Orchestrator:
         try:
             link, _ = self._engine(run.id, "tool")
             read = {"base": run.base, "head": run.head}  # the slot holding it
+            try:
+                protect = _protected(read_required(self._directory))
+            except (OSError, ValueError, RecursionError):
+                protect = ["*"]  # which paths are unknown: every one needs a look
+            read |= factory_orch_stages._protecting(protect)
             described = self._stage_op(run, link, "stage-describe", read, 1800)
             summary = _stored(described)
             if summary["head"] != run.head:
@@ -4152,6 +4209,7 @@ class _Stages:
         self.epoch = run.epoch  # of the pass or round this is the context of
         self.run_id, self.base, self.head = run.id, run.base, run.head
         self.goal = run.goal
+        self.protect = _protected(run.required)
         plan = run.plan or {"tasks": [], "checks": [], "prepare": []}
         self.tasks, self.checks = plan["tasks"], plan["checks"]
         self._prepare = None
@@ -4379,6 +4437,33 @@ def _read_replaced(directory):
     return value
 
 
+def _read_verified(directory):
+    """``{run: {head, checks}}``: the required checks each run's result passed."""
+    value = _read_private(directory, protocol.VERIFIED_FILE)
+    if value is None:
+        return {}
+    runs = value.get("runs") if isinstance(value, dict) else None
+    if (
+        set(value) != {"version", "runs"}
+        or value["version"] != 1
+        or not isinstance(runs, dict)
+        or len(runs) > protocol.KEPT_RUNS
+        or not all(
+            protocol.RUN_ID.fullmatch(run_id)
+            and isinstance(item, dict)
+            and set(item) == {"head", "checks"}
+            and isinstance(item["head"], str)
+            and protocol.OBJECT_ID.fullmatch(item["head"])
+            and isinstance(item["checks"], list)
+            and len(item["checks"]) <= protocol.CHECKS
+            and all(isinstance(d, str) for d in item["checks"])
+            for run_id, item in runs.items()
+        )
+    ):
+        raise ValueError
+    return runs
+
+
 def _restored(saved, order, replaced):
     """A run as a new coordinator sees it."""
     run = Run(
@@ -4508,6 +4593,16 @@ def save_required(directory, checks):
         checks,
         order=list,
     )
+
+
+def _digest(check):
+    """One required check, as apply compares it."""
+    words = [check["name"], check["argv"], sorted(check["protect"])]
+    return hashlib.sha256(json.dumps(words).encode()).hexdigest()
+
+
+def _protected(required):
+    return sorted({glob for check in required for glob in check["protect"]})
 
 
 def _service_name(value):

@@ -219,7 +219,8 @@ def _verify(ctx):
 def _checked(ctx, result, carried=None):
     """Describe, check and review the combined work. ``carried`` is an earlier
     result of the same changes, whose verdicts are kept."""
-    summary = _call(ctx, "stage-describe", {"base": ctx.base})
+    protect = getattr(ctx, "protect", [])
+    summary = _call(ctx, "stage-describe", {"base": ctx.base, **_protecting(protect)})
     head = summary["head"]
     pages, offset = [], 0
     while offset is not None:
@@ -259,6 +260,11 @@ def _checked(ctx, result, carried=None):
     if any(check["state"] != "passed" for check in result["checks"]):
         return Outcome("failed", "checks", head)
     return Outcome("ready", None, head)
+
+
+def _protecting(globs):
+    """The argument of ``stage-describe`` for the paths required checks protect."""
+    return {"protect": list(globs)} if globs else {}
 
 
 def _carry(result, earlier):

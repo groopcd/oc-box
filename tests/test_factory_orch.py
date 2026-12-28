@@ -4702,6 +4702,90 @@ class StoredResultsCase(OrchestratorCase):
         return run_id
 
 
+class RequiredGateTests(StoredResultsCase):
+    """Apply takes only results that passed the checks required now."""
+
+    def combine(self, ctx):
+        self.protected = ctx.protect
+        view = result()
+        view["checks"] = [
+            {
+                "name": check["name"],
+                "argv": check["argv"],
+                "state": "passed",
+                "baseline": "passed",
+                "exit": 0,
+                **({"required": True} if check.get("required") else {}),
+            }
+            for check in ctx.checks
+        ]
+        ctx.publish(view, DIFF)
+        return protocol.Outcome("ready", None, HEAD)
+
+    def require(self, name="mine", argv=("make", "mine"), protect=()):
+        check = {"name": name, "argv": list(argv), "protect": list(protect)}
+        factory_orch_daemon.required_checks(self.registration, add=check)
+
+    def remove(self, name):
+        factory_orch_daemon.required_checks(self.registration, remove=name)
+
+    def apply_it(self, run_id):
+        self.call(
+            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+        )
+
+    def blocked(self, run_id, code="checks-changed"):
+        with self.assertRaises(factory_client.FactoryError) as raised:
+            self.apply_it(run_id)
+        self.assertEqual(raised.exception.code, code)
+        self.assertEqual(self.applied, [])
+
+    def test_a_changed_list_blocks_apply_also_after_a_restart(self):
+        self.require(protect=["b/*", "a/*"])
+        run_id = self.ready()
+        self.assertEqual(self.protected, ["a/*", "b/*"])
+        for name, change in (
+            ("mine", lambda: self.require(argv=("true",), protect=["b/*", "a/*"])),
+            ("mine", lambda: self.require(protect=["a/*"])),
+            ("new", lambda: self.require("new")),
+        ):
+            change()
+            self.blocked(run_id)
+            detail = self.view(run_id)["stages"][-1]["detail"]
+            self.assertEqual(detail, f"Required checks changed: {name}")
+            self.remove("new")
+            self.require(protect=["a/*", "b/*"])  # the same, in another order
+
+        self.require("new")
+        self.shut_down()
+        self.start_coordinator()
+        self.until(lambda: self.view(run_id)["result"])
+        read = self.engines.called("stage-describe")[-1]
+        self.assertEqual(read["protect"], ["a/*", "b/*"])
+        self.blocked(run_id)
+        self.remove("new")
+        self.remove("mine")  # removing never blocks
+        self.apply_it(run_id)
+        self.in_state(run_id, "applied")
+
+    def test_a_run_that_never_passed_them_and_an_unreadable_list_block(self):
+        run_id = self.ready()  # before any check was required
+        self.require()
+        self.blocked(run_id)
+        saved = self.registration.parent / "factory" / protocol.REQUIRED_FILE
+        saved.write_text("[]")
+        self.blocked(run_id, "orch-checks")
+        # Its reload cannot tell which paths are protected: all of them.
+        self.shut_down()
+        self.start_coordinator()
+        self.until(lambda: self.view(run_id)["result"])
+        read = self.engines.called("stage-describe")[-1]
+        self.assertEqual(read["protect"], ["*"])
+        saved.unlink()
+        self.apply_it(run_id)
+        self.in_state(run_id, "applied")
+
+
 class KeptWorkTests(StoredResultsCase):
     """A failed check blocks apply; the finished work stays until discarded."""
 

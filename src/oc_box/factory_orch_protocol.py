@@ -138,6 +138,8 @@ REPLACED_FILE = "replaced-v1.json"
 SERVICES = 32
 # Checks the user requires of every run; only the CLI changes it.
 REQUIRED_FILE = "required-checks.json"
+# Which of them each run's result passed, on which commit.
+VERIFIED_FILE = "required-verified.json"
 PROTECT = 8  # path globs of one required check
 STATE_LIMIT = 64 * 1024
 INLINE_DIFF_LIMIT = 128 * 1024
@@ -251,6 +253,7 @@ FLAG_CATEGORIES = (
     "ignore-rules",
     "not-shown",
     "ignored",
+    "required-check",
 )
 CHECK_STATES = ("waiting", "running", "passed", "failed", "timeout")
 BASELINES = ("not-run", "passed", "failed")

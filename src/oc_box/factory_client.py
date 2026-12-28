@@ -72,6 +72,7 @@ ERRORS = {
     "ack-required": "Confirm the flagged files, replaced checks and review objections before applying.",
     "orch-checks": "The workspace's required checks cannot be read, so nothing was started or applied. See 'oc-box factory checks' on the host.",
     "required-limit": "A workspace requires at most 4 checks. Remove one first.",
+    "checks-changed": "The required checks changed since this run verified its changes, so they cannot be applied. Start a new run, or restore the checks.",
 }
 
 

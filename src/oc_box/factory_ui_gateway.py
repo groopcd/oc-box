@@ -81,6 +81,8 @@ APPLY_REFUSALS = (
     "storage",
     "not-found",
     "ack-required",
+    "checks-changed",
+    "orch-checks",
     "orch-restarted",
     "unverified",
 )

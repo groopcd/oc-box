@@ -49,6 +49,7 @@ FLAG_WORDS = {
     "ignore-rules": "changes ignore rules",
     "not-shown": "not shown in the diff",
     "ignored": "hidden by your ignore rules",
+    "required-check": "protected by your required check",
 }
 # A read refused while saved results load is asked again this often, half a second
 # apart.
