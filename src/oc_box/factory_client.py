@@ -70,6 +70,8 @@ ERRORS = {
     "workspace-stopped": "The workspace container is not running.",
     "owner-required": "Open the workspace with 'oc-box start' first.",
     "ack-required": "Confirm the flagged files, replaced checks and review objections before applying.",
+    "orch-checks": "The workspace's required checks cannot be read, so nothing was started or applied. See 'oc-box factory checks' on the host.",
+    "required-limit": "A workspace requires at most 4 checks. Remove one first.",
 }
 
 

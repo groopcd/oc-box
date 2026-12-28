@@ -98,6 +98,59 @@ def services(path, *, allow=(), remove=()):
     return _private_list(path, "services", allow, remove)
 
 
+def required_checks(path, *, add=None, remove=None):
+    """The checks required of the workspace's runs, after any change. Only
+    private host state is touched, as for ``tool_servers``. ``add`` replaces the
+    check of its name. Returns them, and whether ``remove`` named one."""
+    if __package__:
+        from . import factory_orch
+    else:
+        import factory_orch
+    folder = path.parent / "factory"
+    try:
+        if add is not None:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(folder, 0o700)
+        try:
+            directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return [], False
+        try:
+            checks = factory_orch.read_required(directory)
+            names = [check["name"] for check in checks]
+            found = remove in names
+            changed = [c for c in checks if c["name"] != remove]
+            if add is not None:
+                if add["name"] in names:
+                    changed[names.index(add["name"])] = add
+                elif len(changed) >= protocol.CHECKS:
+                    raise FactoryError("required-limit")
+                else:
+                    changed.append(add)
+            if changed != checks:
+                factory_orch.save_required(directory, changed)
+            return changed, found
+        finally:
+            os.close(directory)
+    except FactoryError:
+        raise
+    except (OSError, ValueError, RecursionError):
+        raise FactoryError("orch-checks") from None
+
+
+def lacks(workspace_id, feature, *, state_root=None):
+    """Whether a coordinator runs that does not say it has ``feature``: it would
+    ignore what only its files say."""
+    try:
+        factory_client.orch(workspace_id, "orch_snapshot", state_root=state_root)
+    except FactoryError as error:
+        if error.code == "unavailable":
+            return False  # none runs
+        return True
+    view = factory_client.snapshot(workspace_id, state_root=state_root)
+    return view is None or feature not in view["capabilities"]
+
+
 def _private_list(path, kind, allow, remove):
     if __package__:
         from . import factory_orch

@@ -74,7 +74,7 @@ def _snapshot(orchestrator):
         "generation": orchestrator.generation,
         "ready": True,
         "paused": False,
-        "capabilities": [orch_protocol.CAPABILITY],
+        "capabilities": [orch_protocol.CAPABILITY, *orch_protocol.FEATURES],
         "workflows": [],
         "runs": [],
     }

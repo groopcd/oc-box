@@ -37,6 +37,7 @@ _ORCH_ACTIONS = {
     "shutdown",
     "tool-keys",
     "services",
+    "checks",
 }
 _APPLY_WAIT = 600
 _LOAD_WAIT = 60  # for saved results after the coordinator starts
@@ -161,6 +162,30 @@ def _orchestrator_commands(command, run_command):
         default=[],
         metavar="HOST:PORT",
         help="remove it from the list",
+    )
+    checks = command(
+        "checks",
+        "List or change the checks you require of every run: your own commands, "
+        "which run first in each check copy, and without whose pass nothing can be "
+        "applied. 'checks --add NAME [--protect GLOB]... -- CMD [ARG]...' adds or "
+        "replaces one. This fixes which command runs, not what project code does "
+        "when it runs: a Makefile, conftest.py or module the agents wrote can make "
+        "it pass, which --protect and the reviewers help to catch. An older oc-box "
+        "release ignores these checks.",
+    )
+    change = checks.add_mutually_exclusive_group()
+    change.add_argument("--add", metavar="NAME", help="require the command after --")
+    change.add_argument("--remove", metavar="NAME", help="stop requiring it")
+    checks.add_argument(
+        "--protect",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="with --add: a change to a matching path needs your confirmation; "
+        "* also matches /",
+    )
+    checks.add_argument(
+        "argv", nargs="*", metavar="CMD", help="with --add, after --: the command"
     )
     models = command("agent-models", "List the models Factory agents can use.")
     models.add_argument("--json", action="store_true", help="emit the model list")
@@ -465,9 +490,7 @@ def _print_offers(protocol, run):
             command, note = "stop-agent", "  (drops its task)"
         agent = offer["agent_id"]
         print(f"  oc-box factory {command} {run['id']} {agent}{note}")
-    print(
-        f"  oc-box factory stop-run {run['id']}  (finished tasks' work is lost too)"
-    )
+    print(f"  oc-box factory stop-run {run['id']}  (finished tasks' work is lost too)")
 
 
 def _print_result(protocol, run, result):
@@ -538,6 +561,47 @@ def _print_result(protocol, run, result):
         )
 
 
+def _checks(box, protocol, daemon, client, path, data, args):
+    """List or change the required checks. Only private host state is touched."""
+    if __package__:
+        from .factory_terminal_orch import command_text
+    else:
+        from factory_terminal_orch import command_text
+
+    add = None
+    if args.add is not None:
+        add = {"name": args.add, "argv": args.argv, "protect": args.protect}
+        if not protocol.required_check(add):
+            raise box.BoxError(
+                f"A check needs a name of up to {protocol.NAME_BYTES} bytes, a command "
+                f"after -- of up to {protocol.ARGS} arguments of {protocol.ARG_BYTES} "
+                f"bytes each, and at most {protocol.PROTECT} different --protect "
+                "globs, all of printable text shown as written."
+            )
+        if daemon.lacks(data["id"], "required-checks", state_root=box.state_root()):
+            raise box.BoxError(
+                "The running Factory coordinator cannot say that it enforces required "
+                "checks. Run 'oc-box factory shutdown', or 'oc-box stop' to interrupt "
+                "its runs, then add the check."
+            )
+    elif args.argv or args.protect:
+        raise box.BoxError("A command and --protect go with --add NAME.")
+    checks, found = daemon.required_checks(path, add=add, remove=args.remove)
+    if args.remove is not None and not found:
+        raise box.BoxError(f"No required check is named {args.remove!a}.")
+    if not checks:
+        print("No required checks.")
+    else:
+        print("Required of every run, and run first in its check copies:")
+    for check in checks:
+        print(f"  {check['name']}: {command_text(check['argv'])}")
+        for glob in check["protect"]:
+            print(f"    protects: {glob}")
+    if add is not None:
+        print("Runs started from now on run it. A run that has not passed it")
+        print("cannot be applied.")
+
+
 def _orchestrate(box, client, path, data, args):
     """The orchestrator's host commands."""
     if __package__:
@@ -549,6 +613,10 @@ def _orchestrate(box, client, path, data, args):
 
     action, workspace_id = args.action, data["id"]
     state_root = box.state_root()
+
+    if action == "checks":
+        _checks(box, protocol, factory_orch_daemon, client, path, data, args)
+        return
 
     def ask(name, payload=None, generation=None):
         deadline = time.monotonic() + _LOAD_WAIT
@@ -1008,7 +1076,14 @@ def _show_status(client, workspace_id, state_root, *, as_json):
 
 
 def cli(box, arguments):
+    command = []
+    # What follows -- is a check's command, which argparse must not read.
+    if arguments[:1] == ["checks"] and "--" in arguments:
+        cut = arguments.index("--")
+        arguments, command = arguments[:cut], arguments[cut + 1 :]
     args = parser().parse_args(arguments)
+    if command:
+        args.argv += command
     action = args.action
     if os.environ.get("OC_BOX_CONTAINER") == "1":
         raise box.BoxError("Run 'oc-box factory' from a host terminal.")

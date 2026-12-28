@@ -1955,9 +1955,7 @@ class Orchestrator:
             run.moved = run.checkout_blocked = False
             run.details.pop("apply", None)
         if candidate is not None:
-            run.earlier = _with_reviews(
-                run.earlier, run.rounds, candidate, run.result
-            )
+            run.earlier = _with_reviews(run.earlier, run.rounds, candidate, run.result)
             run.objectors |= _objecting(candidate)
             _object(run)
             # What its checks printed is otherwise gone with the candidate.
@@ -4396,6 +4394,35 @@ def save_services(directory, names):
     )
 
 
+def read_required(directory):
+    """The checks the user requires of every run; unlike the other lists, an
+    unreadable one must never pass for an empty one."""
+    checks = _read_list(
+        directory,
+        protocol.REQUIRED_FILE,
+        "checks",
+        protocol.CHECKS,
+        protocol.required_check,
+    )
+    if len({check["name"] for check in checks}) != len(checks):
+        raise ValueError
+    return checks
+
+
+def save_required(directory, checks):
+    if len({check["name"] for check in checks}) != len(checks):
+        raise ValueError
+    _save_list(
+        directory,
+        protocol.REQUIRED_FILE,
+        "checks",
+        protocol.CHECKS,
+        protocol.required_check,
+        checks,
+        order=list,
+    )
+
+
 def _service_name(value):
     """Whether ``value`` is a service in its one spelling."""
     found = factory_needs.service(value)
@@ -4418,10 +4445,10 @@ def _read_list(directory, name, key, limit, valid):
     return value[key]
 
 
-def _save_list(directory, file, key, limit, valid, names):
+def _save_list(directory, file, key, limit, valid, names, order=sorted):
     if len(names) > limit or not all(map(valid, names)):
         raise ValueError
-    data = json.dumps({"version": 1, key: sorted(names)}).encode()
+    data = json.dumps({"version": 1, key: order(names)}).encode()
     _write_private(directory, file, data)
 
 

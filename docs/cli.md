@@ -2904,6 +2904,47 @@ cannot be discarded until it is recovered.
 original files are still in `oc-box-apply` inside the Git folder: take another run
 as far as `apply`, which then reports the unfinished apply and offers `recover`.
 
+### factory — required checks
+
+You can require your own checks of every run of a workspace. Only this host
+command changes them; nothing in the workspace, the screens or a run can.
+
+```sh
+oc-box factory checks
+oc-box factory checks --add unit --protect 'tests/*' -- python -m unittest
+oc-box factory checks --remove unit
+```
+
+`--add NAME` requires the command after `--`, run without a shell, and replaces a
+check of that name. A workspace requires at most four checks, and they share the
+limit of four with the checks the planner proposes: the planner is told yours and
+how many it may add, and it cannot change or drop them. Screens and results mark
+them `yours`. They run first in every check copy, so that a check the planner
+wrote cannot rewrite what yours runs.
+
+Required checks are also tried on the unchanged code. Where one fails there, the
+plan says so and the result can only be applied if the agents make it pass; a run
+started with `--approval start` then waits for your approval instead. Builders are
+given the commands, and reviewers are told to look for changes that make such a
+check pass without doing the work.
+
+This fixes which command runs, not what the project's code does when it runs: a
+`Makefile`, `conftest.py` or a module the agents wrote, which shadows the tool,
+can make a check pass. `--protect GLOB` helps: a change to a matching path, added,
+changed, deleted or renamed, is flagged `required-check`, listed first and needs
+`--ack-flags` before apply. `*` also matches `/`, and each check takes at most
+eight globs. The reviewers and the other flags help too.
+
+Applying reads your checks again. Every check required now, with the command and
+globs it has now, must be among those the run passed on the result being applied,
+or apply refuses with a message naming the change. Removing a check does not
+block. A list that cannot be read refuses to start and to apply.
+
+`--add` refuses while a coordinator of an earlier release runs, which would not
+enforce it; run `oc-box factory shutdown` or `oc-box stop` first. An earlier
+oc-box release ignores the required checks, so they do not protect a workspace
+after a downgrade. A restored workspace keeps them.
+
 ### factory — fix rounds
 
 For any result not yet applied, you can have Factory try to fix it: `f` in the

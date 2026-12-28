@@ -23,6 +23,9 @@ else:
 
 # ---- transport ----------------------------------------------------------------
 CAPABILITY = "orchestrate"  # in the snapshot's capabilities
+# What else the snapshot's capabilities name, for options an older coordinator
+# would ignore rather than refuse.
+FEATURES = ("required-checks",)
 REQUEST_LIMIT = 16384
 REPLY_LIMIT = 64 * 1024
 LARGE_REPLY_LIMIT = 256 * 1024
@@ -133,6 +136,9 @@ SERVICES_FILE = "services.json"
 # The runs whose checks the planner replaced, which ``STATE_FILE`` cannot say.
 REPLACED_FILE = "replaced-v1.json"
 SERVICES = 32
+# Checks the user requires of every run; only the CLI changes it.
+REQUIRED_FILE = "required-checks.json"
+PROTECT = 8  # path globs of one required check
 STATE_LIMIT = 64 * 1024
 INLINE_DIFF_LIMIT = 128 * 1024
 OUTPUT_TAIL = 64 * 1024
@@ -880,6 +886,20 @@ def _has_command(check):
 _PLAN_CHECKS = _list(_object(_CHECK_FIELDS, _has_command), CHECKS, unique=("name",))
 
 
+_REQUIRED = _object(
+    {**_CHECK_FIELDS, "protect": _list(_PATH, PROTECT, unique=True)}, _has_command
+)
+
+
+def required_check(value):
+    """Whether ``value`` is a check the user requires, as saved. It is shown as
+    written: nothing in it may need an escape."""
+    return _REQUIRED(value) and all(
+        visible(text, raw=True) == text
+        for text in (value["name"], *value["argv"], *value["protect"])
+    )
+
+
 def _viewed_check(value):
     # ``baseline`` says how it did on the unchanged code; an older coordinator
     # sends none. ``replaced`` is the command the planner changed, and
@@ -1009,61 +1029,59 @@ def _result_check(value):
     return _object(fields)(value)
 
 
-_RESULT_FIELDS = (
-    {
-        "head": _match(OBJECT_ID),
-        "files": _list(
-            _object(
-                {
-                    "path": _PATH,
-                    "status": _choice(FILE_STATUSES),
-                    "added": _COUNT,
-                    "removed": _COUNT,
-                }
-            ),
-            FILES,
-        ),
-        "files_total": _int(),
-        "flags": _list(
-            _object({"path": _PATH, "category": _choice(FLAG_CATEGORIES)}), FLAGS
-        ),
-        "flags_total": _int(),
-        "conflicts": _list(_PATH, CONFLICTS),
-        "checks": _list(_result_check, CHECKS, unique=("name",)),
-        "reviews": _list(
-            _object(
-                {
-                    "agent_id": _choice(REVIEWER_IDS),
-                    "decision": _choice(DECISIONS),
-                    "findings": _list(
-                        _object(
-                            {
-                                "path": _text(PATH_BYTES),
-                                "line": _null_or(_int()),  # None or 0: no line
-                                "text": _text(FINDING_BYTES, lines=True),
-                            }
-                        ),
-                        FINDINGS,
-                    ),
-                    "notes": _text(REVIEW_NOTES_BYTES, lines=True),
-                }
-            ),
-            len(REVIEWER_IDS),
-            unique=("agent_id",),
-        ),
-        # Findings, notes and what the checks ran and printed are only in memory.
-        "details_lost": _bool,
-        "apply": _object(
+_RESULT_FIELDS = {
+    "head": _match(OBJECT_ID),
+    "files": _list(
+        _object(
             {
-                "allowed": _bool,
-                "needs": _list(_choice(APPLY_NEEDS), len(APPLY_NEEDS), unique=True),
-                "blockers": _list(
-                    _choice(APPLY_BLOCKERS), len(APPLY_BLOCKERS), unique=True
-                ),
+                "path": _PATH,
+                "status": _choice(FILE_STATUSES),
+                "added": _COUNT,
+                "removed": _COUNT,
             }
         ),
-    }
-)
+        FILES,
+    ),
+    "files_total": _int(),
+    "flags": _list(
+        _object({"path": _PATH, "category": _choice(FLAG_CATEGORIES)}), FLAGS
+    ),
+    "flags_total": _int(),
+    "conflicts": _list(_PATH, CONFLICTS),
+    "checks": _list(_result_check, CHECKS, unique=("name",)),
+    "reviews": _list(
+        _object(
+            {
+                "agent_id": _choice(REVIEWER_IDS),
+                "decision": _choice(DECISIONS),
+                "findings": _list(
+                    _object(
+                        {
+                            "path": _text(PATH_BYTES),
+                            "line": _null_or(_int()),  # None or 0: no line
+                            "text": _text(FINDING_BYTES, lines=True),
+                        }
+                    ),
+                    FINDINGS,
+                ),
+                "notes": _text(REVIEW_NOTES_BYTES, lines=True),
+            }
+        ),
+        len(REVIEWER_IDS),
+        unique=("agent_id",),
+    ),
+    # Findings, notes and what the checks ran and printed are only in memory.
+    "details_lost": _bool,
+    "apply": _object(
+        {
+            "allowed": _bool,
+            "needs": _list(_choice(APPLY_NEEDS), len(APPLY_NEEDS), unique=True),
+            "blockers": _list(
+                _choice(APPLY_BLOCKERS), len(APPLY_BLOCKERS), unique=True
+            ),
+        }
+    ),
+}
 _RESULT = _object(_RESULT_FIELDS)
 
 
@@ -1076,6 +1094,8 @@ def _offer(value):
     elif type(value) is dict and value.get("action") not in ROUND_KINDS:
         fields = {"action": _choice(OFFERS), "agent_id": _choice(AGENT_IDS)}
     return _object(fields, optional=optional)(value)
+
+
 _VIEWED_RESULT = _object(
     _RESULT_FIELDS,
     optional={
@@ -1096,9 +1116,7 @@ _VIEWED_RESULT = _object(
         "round_files": _list(_PATH, FILES),
         "round_files_total": _int(),
         "dropped": _list(
-            _object(
-                {"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}
-            ),
+            _object({"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}),
             TASKS,
             unique=("id",),
         ),
