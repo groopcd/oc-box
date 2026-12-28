@@ -298,7 +298,10 @@ class _Browser:
         self.reading, self.writing = ours_in, ours_out
 
     def _receive(self, deadline):
-        """The next message, or None at ``deadline``."""
+        """The next message, or None at ``deadline``, which a page that keeps the
+        browser talking must not move."""
+        if time.monotonic() >= min(deadline, self.deadline):
+            return None
         while (end := self.buffer.find(b"\0")) < 0:
             left = min(deadline, self.deadline) - time.monotonic()
             if left <= 0 or not select.select([self.reading], [], [], left)[0]:
