@@ -3286,6 +3286,16 @@ replacement: legacy records may lack a stable baseline. A marker mismatch
 means another workspace is selected for that path. Recovery/cleanup hints go to
 stderr and never delete or repair records automatically.
 
+A workspace whose record cannot be read, for example one left empty by a crash,
+is listed as `damaged record`, and stderr names the record's path. Other
+workspaces keep working and new ones can be created; `status` without a selector
+leaves it out. Commands for the damaged workspace itself fail, because `oc-box`
+cannot rebuild a record; its container and volumes are not touched. Opening files
+on the host and installing the web certificate authority are also refused until
+that workspace's folder under `~/.local/state/oc-box/workspaces/` is moved
+elsewhere, since they cannot tell which folders it uses. Keep the moved folder
+and the volume if you want the history.
+
 SESSION ID is the original container session used for resume, or `none`.
 Local metadata is refreshed at startup/sync; a new conversation in a running
 client may not be reflected until the next sync or launch. With no workspaces,

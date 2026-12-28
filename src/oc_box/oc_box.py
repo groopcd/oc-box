@@ -1904,13 +1904,37 @@ def workspace_paths():
     return sorted((state_root() / "workspaces").glob("*/workspace.json"))
 
 
+def readable_workspaces():
+    """The (path, record) of each readable workspace, and the other record paths.
+
+    A crash can leave one record empty. That must not stop the other
+    workspaces, so callers that only show or compare records skip it.
+    """
+    records, damaged = [], []
+    for path in workspace_paths():
+        try:
+            data = _read_workspace_selection(path, require_project=True)
+        except BoxError:
+            damaged.append(path)
+        else:
+            records.append((path, data))
+    return records, damaged
+
+
+def report_damaged(paths):
+    for path in paths:
+        print(
+            f"oc-box: Skipped workspace {path.parent.name}: its record {path} cannot "
+            "be read. Its container and volumes are not touched.",
+            file=sys.stderr,
+        )
+
+
 def registered_projects(project):
     project = str(Path(project).resolve())
-    return [
-        (path, data)
-        for path in workspace_paths()
-        if (data := read_json(path)).get("project") == project
-    ]
+    records, damaged = readable_workspaces()
+    report_damaged(damaged)
+    return [(path, data) for path, data in records if data["project"] == project]
 
 
 def missing_marker_error(project, matches):
@@ -9018,7 +9042,8 @@ def report_status(args):
             )
         workspaces = [(path, data)]
     else:
-        workspaces = [(path, read_json(path)) for path in workspace_paths()]
+        workspaces, damaged = readable_workspaces()
+        report_damaged(damaged)
 
     def metrics_podman(*command, **kwargs):
         try:
@@ -10658,8 +10683,8 @@ def _main_command(args, argv):
         headers = ("WORKSPACE ID", "DISTRO", "PROJECT", "STATUS", "SESSION ID")
         rows = []
         raw_conditions = []
-        for path in workspace_paths():
-            data = read_json(path)
+        records, damaged = readable_workspaces()
+        for path, data in records:
             exists, _ = project_condition(data)
             status_label = f"{exists} (standalone)" if is_standalone(data) else exists
             latest = session_state(path).get("last") or "none"
@@ -10667,6 +10692,7 @@ def _main_command(args, argv):
                 (data["id"], data["distro"], data["project"], status_label, latest)
             )
             raw_conditions.append((data["id"], data["project"], exists))
+        rows += [(path.parent.name, "-", "-", "damaged record", "-") for path in damaged]
         widths = [
             max(len(row[column]) for row in [headers, *rows])
             for column in range(len(headers))
@@ -10677,6 +10703,7 @@ def _main_command(args, argv):
                     value.ljust(width) for value, width in zip(row, widths)
                 ).rstrip()
             )
+        report_damaged(damaged)
         for ident, project, condition in raw_conditions:
             if condition in ("identity changed", "marker missing"):
                 print(

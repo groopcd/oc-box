@@ -236,7 +236,9 @@ holds a one-use token.
 - `oc-box repair` accepts a changed directory identity at the same path; it cannot
   move a workspace. Never edit or delete `.oc-box-id`.
 - In `oc-box list`, STATUS describes the project directory, not whether the
-  container is running.
+  container is running. `damaged record` means oc-box cannot read that
+  workspace's own record: the others work, and its container and volumes still
+  hold its data, so never suggest deleting them (references/commands/list.md).
 
 ## Checks you can run here
 
