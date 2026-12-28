@@ -769,7 +769,7 @@ Nothing is allowed that cannot be shown to you in full. A long command is shown 
 .PP
 A long request, with more than 8 commands or a command over 1000 bytes, offers only \fBonce\fR and \fBdeny\fR\&. An earlier \fBrun\fR answer never covers a request that would offer only \fBdeny\fR, nor long commands: a request with more than 16 commands, or a command over 1000 characters, is asked each time, even when it matches. \fBrun\fR also needs what it would allow to fit, at most 8 patterns of 1000 bytes each; otherwise the request offers \fBonce\fR and \fBdeny\fR\&. Up to four questions are shown at once, fewer when they are long; others wait their turn.
 .PP
-In Studio, the dashboard and the \fB/\:factory\fR screens you allow, approve and apply what has been shown to you. Allowing and approving a plan need the whole request or plan to have been on screen. Applying needs the flagged files, replaced checks and reviewers' objections on screen, and in the dashboard the whole results window. Buttons in Studio and the dashboard also stay inactive for 0.8 seconds after they appear or change, so a repeated key or a double click cannot act on unread text.
+In Studio, the dashboard and the \fB/\:factory\fR screens you allow, approve and apply only what has first been shown to you; what apply then writes has a limit, under \fBfactory — checks, reviews and apply\fR\&. Allowing and approving a plan need the whole request or plan to have been on screen. Applying needs the flagged files, replaced checks and reviewers' objections on screen, and in the dashboard the whole results window. Buttons in Studio and the dashboard also stay inactive for 0.8 seconds after they appear or change, so a repeated key or a double click cannot act on unread text.
 .PP
 These prompts are not a security boundary: an agent with a shell could change its own permission rules. The sandbox is the boundary, and neither \fBauto\fR nor \fBstart\fR widens it. Plan approvals and answers given in the \fB/\:factory\fR screens can also be forged by other programs in the workspace; see \fBfactory — the /\:factory screens\fR\&.
 .SS factory — network and notes
@@ -791,9 +791,9 @@ Installing runs the packages' own code, so a builder's copy is then made anew fr
 Builders can send short notes through the coordinator: a finding, a changed interface, a blocker or a question, to one task, all builders or the coordinator. An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A received note is labelled as information from another agent, not from you. The planner and reviewers get none. \fBmessage RUN_ID AGENT_ID\fR sends a builder your own message. \fBshow\fR lists notes and whether they were delivered.
 .SS factory — MCP servers and their keys
 .PP
-Builders get the MCP servers of the workspace's OpenCode configuration and of your project's committed configuration. The conflict resolver gets only your remote ones. The planner and reviewers use none; the planner is also refused every MCP and plugin tool. What happens to a server depends on what it is:
+Builders get the MCP servers of the workspace's OpenCode configuration and of your project's committed configuration. The conflict resolver gets only your remote ones. The planner and reviewers are given none; the planner is also refused every MCP and plugin tool. What happens to a server depends on what it is:
 .IP "\(bu" 2
-A local server, from either configuration or added by a plugin, starts only when you list its name with \fBtool\-keys\fR: it runs the program it names, and its environment and command line can hold keys. One you have not listed never starts in an agent. If OpenCode cannot load Factory's block on such servers, no agent runs.
+A local server needs its name listed with \fBtool\-keys\fR: it runs the program it names, and its environment and command line can hold keys. One you have not listed is not copied from your workspace's configuration into an agent, and a policy refuses one that your project's configuration declares. Factory also loads a block into the planner, builders and resolver that removes unlisted local servers added while plugins are set up, by a configuration change or through OpenCode's API. The resolver is given no local server, listed or not.
 .IP "\(bu" 2
 A remote server of the workspace's configuration is used through a relay. Its address and headers, which can hold keys anywhere, stay outside the sandbox.
 .IP "\(bu" 2
@@ -803,9 +803,17 @@ A remote server of the project's configuration is connected to from the agent's 
 .PP
 The plan you approve lists each server those two configurations define: each one builders get, for a local one with its program and the names of its environment variables, never their values or its arguments, and each one left out with its reason. That list is fixed for the run. It does not apply \fBpolicies\fR: a server one refuses is listed, and agents do not get it. An agent's timeline names each server of your workspace's configuration that it lacks, also one that did not start.
 .PP
-A server that a plugin adds is in neither list, and no timeline names it: it appears only once an agent's OpenCode runs the plugin. A local one still starts only when you listed its name, and a remote one is connected to from the agent's sandbox, as the plugin sets it up.
+A server that a plugin adds is in neither list, and no timeline names it: it appears only once an agent's OpenCode runs the plugin. A local one meets the block above, with its limits; a remote one is connected to from the agent's sandbox, as the plugin sets it up.
 .PP
-Their tools run without asking wherever your rules allow them, in \fBask\fR too, including tools that post, change or delete things elsewhere. A \fBdeny\fR rule blocks them. Plugins are code: yours and your project's run inside agents and can start programs themselves, whatever \fBtool\-keys\fR lists.
+Their tools run without asking wherever your rules allow them, in \fBask\fR too, including tools that post, change or delete things elsewhere. A \fBdeny\fR rule blocks them.
+.PP
+\fBtool\-keys\fR decides which of your servers and keys agents are given. It is not a boundary inside an agent's sandbox:
+.IP "\(bu" 2
+The block acts in the order OpenCode loads plugins. A plugin that adds a server after its own setup, from a timer or an event, gets it started, listed or not, whether it is yours, your project's or one an agent writes.
+.IP "\(bu" 2
+Plugins and agents' commands can start programs themselves, and the block and its policy are files in the agent's own folder.
+.IP "\(bu" 2
+If OpenCode cannot load the block, the agent is stopped, but only after its OpenCode started, so a server that a plugin adds may have run.
 .PP
 Through the relay, the agent gets only a loopback address and a token of its own. The relay, inside the workspace and outside the sandbox, adds your headers (and \fBAuthorization: Basic\fR for a user name and password in the address) and connects to the address you configured:
 .IP "\(bu" 2
@@ -894,11 +902,11 @@ A builder that fails, reaches a limit, or reports a blocker without changing any
 .PP
 A plan or a question is approved or allowed only after all of it has been on screen, a second after the last row. Jumping to the end does not count, nor do rows under a dialog or a toast. Stop, discard and remove use a list that starts on keeping what there is. A finished run that keeps no results is only removed.
 .PP
-**Apply** is confirmed on your computer, not inside the workspace: \fBy\fR pauses OpenCode, and the host's own screen shows the results, the changes to flagged files, the replaced checks and the reviewers' objections, then asks for a random code. Nothing is applied without it. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone; it says so and offers the whole diff there.
+**Apply** is confirmed on your computer, not inside the workspace: \fBy\fR pauses OpenCode, and the host's own screen shows the results, the changes to flagged files, the replaced checks and the reviewers' objections, then asks for a random code. Factory applies nothing without it. The code names the result, but Factory inside the workspace container writes the files, so a hostile program in the container could write something other than what was shown. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone; it says so and offers the whole diff there.
 .PP
 An apply that did not finish is recovered on your computer. The run's screen shows the command, \fBoc\-box factory recover RUN_ID\fR, to run in the project folder.
 .PP
-**This is on by default, even if you never use Factory.** While a window that offers \fB/\:factory\fR is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission questions and package and service requests**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and \fBoc\-box stop\fR ends it. It can also draw a look\-alike over your terminal. It cannot apply changes.
+**This is on by default, even if you never use Factory.** While a window that offers \fB/\:factory\fR is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission questions and package and service requests, those for system packages included**, message, stop, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and \fBoc\-box stop\fR ends it. It can also draw a look\-alike over your terminal. It cannot confirm an apply, or start a run with \fB\-\-supervisor\-installs\fR\&.
 .PP
 To turn this off, save \fBoc\-box preferences \-\-factory off\fR for the workspace, or start once with \fB\-\-no\-factory\fR; there is then no \fB/\:factory\fR\&. To turn off only the channel, set \fBOC_BOX_FACTORY_CHANNEL\fR to any value but \fB1\fR, such as \fB0\fR, before \fBoc\-box start\fR; \fB/\:factory\fR then says that its screens are off, and you use the dashboard or the host commands.
 .PP
@@ -917,7 +925,11 @@ Two reviewer agents then read the project as it was before the changes, together
 .PP
 Files that could run or instruct later are flagged: for example OpenCode settings and plugins, Git hooks, CI, build files, scripts, executables, symbolic links, ignore rules, files your ignore rules hide, and content that is binary or too large to show. Read them; applying then needs \fB\-\-ack\-flags\fR\&. At most 100 flagged entries are listed, most pressing first, with folders of many files summed up. You can still apply when there are more, and the diff shows every changed file, binary and very large ones by size and hash. A submodule change, an unsafe path, a link leaving the project or a diff over 8 MiB fails the run.
 .PP
-\fBapply RUN_ID \-\-head HEAD_COMMIT\fR, with the head that \fBshow\fR prints, writes the reviewed changes into your working tree. Nothing is staged or committed; new files appear as untracked. The workspace must be open. Apply refuses and leaves your files unchanged when:
+\fBapply RUN_ID \-\-head HEAD_COMMIT\fR, with the head that \fBshow\fR prints, writes the result into your working tree. Nothing is staged or committed; new files appear as untracked. The workspace must be open.
+.PP
+This has a known, accepted limit. The head you give, or the code you type on your computer, names the result, but Factory inside the workspace container writes the files, so a hostile program in the container could write something other than what was shown. The refusals and the recovery below are that same Factory's work.
+.PP
+Apply refuses and leaves your files unchanged when:
 .IP "\(bu" 2
 \fBHEAD\fR is no longer the commit the run started from.
 .IP "\(bu" 2
@@ -1015,6 +1027,10 @@ Not protected:
 Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. The planner, builders and the conflict resolver can also send it to any public server.
 .IP "\(bu" 2
 \fBask\fR does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
+.IP "\(bu" 2
+A plugin, or an agent that writes one, can start a local MCP server you have not listed; see \fBfactory — MCP servers and their keys\fR\&.
+.IP "\(bu" 2
+Apply writes your files from inside the workspace container, so a hostile program there could write something other than what was shown.
 .IP "\(bu" 2
 Your own plugins run inside agents and can answer their permission questions.
 .IP "\(bu" 2

@@ -2265,7 +2265,8 @@ and `deny`. Up to four questions are shown at once, fewer when they are long;
 others wait their turn.
 
 In Studio, the dashboard and the `/factory` screens you allow, approve and apply
-what has been shown to you. Allowing and approving a plan need the whole request
+only what has first been shown to you; what apply then writes has a limit, under
+`factory — checks, reviews and apply`. Allowing and approving a plan need the whole request
 or plan to have been on screen. Applying needs the flagged files, replaced checks
 and reviewers' objections on screen, and in the dashboard the whole results
 window. Buttons in
@@ -2339,14 +2340,16 @@ own message. `show` lists notes and whether they were delivered.
 
 Builders get the MCP servers of the workspace's OpenCode configuration and of
 your project's committed configuration. The conflict resolver gets only your
-remote ones. The planner and reviewers use none; the planner is also refused
-every MCP and plugin tool. What happens to a server depends on what it is:
+remote ones. The planner and reviewers are given none; the planner is also
+refused every MCP and plugin tool. What happens to a server depends on what it is:
 
-* A local server, from either configuration or added by a plugin, starts only
-  when you list its name with `tool-keys`: it runs the program it names, and its
-  environment and command line can hold keys. One you have not listed never
-  starts in an agent. If OpenCode cannot load Factory's block on such servers,
-  no agent runs.
+* A local server needs its name listed with `tool-keys`: it runs the program it
+  names, and its environment and command line can hold keys. One you have not
+  listed is not copied from your workspace's configuration into an agent, and a
+  policy refuses one that your project's configuration declares. Factory also
+  loads a block into the planner, builders and resolver that removes unlisted
+  local servers added while plugins are set up, by a configuration change or
+  through OpenCode's API. The resolver is given no local server, listed or not.
 * A remote server of the workspace's configuration is used through a relay. Its
   address and headers, which can hold keys anywhere, stay outside the sandbox.
 * A remote server of the workspace with a stored sign-in (OAuth) or an `identity`
@@ -2362,14 +2365,24 @@ refuses is listed, and agents do not get it. An agent's timeline names each serv
 of your workspace's configuration that it lacks, also one that did not start.
 
 A server that a plugin adds is in neither list, and no timeline names it: it
-appears only once an agent's OpenCode runs the plugin. A local one still starts
-only when you listed its name, and a remote one is connected to from the agent's
+appears only once an agent's OpenCode runs the plugin. A local one meets the
+block above, with its limits; a remote one is connected to from the agent's
 sandbox, as the plugin sets it up.
 
 Their tools run without asking wherever your rules allow them, in `ask` too,
 including tools that post, change or delete things elsewhere. A `deny` rule
-blocks them. Plugins are code: yours and your project's run inside agents and can
-start programs themselves, whatever `tool-keys` lists.
+blocks them.
+
+`tool-keys` decides which of your servers and keys agents are given. It is not a
+boundary inside an agent's sandbox:
+
+* The block acts in the order OpenCode loads plugins. A plugin that adds a server
+  after its own setup, from a timer or an event, gets it started, listed or not,
+  whether it is yours, your project's or one an agent writes.
+* Plugins and agents' commands can start programs themselves, and the block and
+  its policy are files in the agent's own folder.
+* If OpenCode cannot load the block, the agent is stopped, but only after its
+  OpenCode started, so a server that a plugin adds may have run.
 
 Through the relay, the agent gets only a loopback address and a token of its own.
 The relay, inside the workspace and outside the sandbox, adds your headers (and
@@ -2575,8 +2588,10 @@ on keeping what there is. A finished run that keeps no results is only removed.
 **Apply** is confirmed on your computer, not inside the workspace: `y` pauses
 OpenCode, and the host's own screen shows the results, the changes to flagged
 files, the replaced checks and the reviewers' objections, then asks for a random
-code. Nothing is
-applied without it. That screen appears only shortly after a key or click in that
+code. Factory applies
+nothing without it. The code names the result, but Factory inside the workspace
+container writes the files, so a hostile program in the container could write
+something other than what was shown. That screen appears only shortly after a key or click in that
 terminal, not for 30 seconds after you leave it without applying, and not at all
 in that window after three times. It closes after ten minutes without input, or
 when the workspace or OpenCode is stopping, and then says why and waits for an
@@ -2596,7 +2611,8 @@ stop, discard and remove finished runs.
 Its runs keep the
 workspace running until they end; one that waits for you or is paused does not
 end by itself, and `oc-box stop` ends it. It can also draw a look-alike over your
-terminal. It cannot apply changes, or start a run with `--supervisor-installs`.
+terminal. It cannot confirm an apply, or start a run with
+`--supervisor-installs`.
 
 To turn this off, save `oc-box preferences --factory off` for the workspace, or
 start once with `--no-factory`; there is then no `/factory`. To turn off only the
@@ -2653,9 +2669,15 @@ binary and very large ones by size and hash. A submodule change,
 an unsafe path, a link leaving the project or a diff over 8 MiB fails the run.
 
 `apply RUN_ID --head HEAD_COMMIT`, with the head that `show` prints, writes the
-reviewed changes into your working tree. Nothing is staged or committed; new
-files appear as untracked. The workspace must be open. Apply refuses and leaves
-your files unchanged when:
+result into your working tree. Nothing is staged or committed; new files appear
+as untracked. The workspace must be open.
+
+This has a known, accepted limit. The head you give, or the code you type on your
+computer, names the result, but Factory inside the workspace container writes the
+files, so a hostile program in the container could write something other than
+what was shown. The refusals and the recovery below are that same Factory's work.
+
+Apply refuses and leaves your files unchanged when:
 
 * `HEAD` is no longer the commit the run started from.
 * A merge, rebase, cherry-pick or revert is in progress.
@@ -2850,6 +2872,10 @@ Not protected:
 * `ask` does not ask about every change. Writes by MCP or plugin tools your
   rules allow, and edits of scripts that the project's existing configuration
   runs, need no approval.
+* A plugin, or an agent that writes one, can start a local MCP server you have
+  not listed; see `factory — MCP servers and their keys`.
+* Apply writes your files from inside the workspace container, so a hostile
+  program there could write something other than what was shown.
 * Your own plugins run inside agents and can answer their permission questions.
 * In `auto`, an agent that edits configuration can get around your `deny` rules.
 * A Code Mode script can send requests to the agent's own OpenCode server without
