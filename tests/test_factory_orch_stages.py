@@ -497,6 +497,31 @@ class VerifyTests(SeamFixture):
         for agent in ("resolver", "r1", "r2"):
             self.assertIn(note, ctx.prompts[agent])
 
+    def assert_socket_limit_told(self, abi, limited):
+        note = stages.SOCKETS_NOTE
+        ctx = self.context(FIRST, checks=[["true"], ["false"]])
+        ctx.limits = note if limited else ""
+        with patch.object(
+            engine_stages.factory_sandbox, "landlock_abi", return_value=abi
+        ):
+            self.run_stages(ctx)
+        self.assertNotIn(engine_stages._NO_SOCKETS, ctx.outputs["check 0"])
+        self.assertEqual(
+            ctx.outputs["check 1"].endswith(engine_stages._NO_SOCKETS), limited
+        )
+        for prompt in (
+            ctx.prompts["r1"],
+            ctx.prompts["r2"],
+            stages._resolver_prompt(ctx, ["app.py"]),
+        ):
+            self.assertEqual(note in prompt, limited)
+
+    def test_without_unix_sockets_agents_and_a_failed_check_say_so(self):
+        self.assert_socket_limit_told(8, True)
+
+    def test_with_unix_sockets_nothing_is_added(self):
+        self.assert_socket_limit_told(9, False)
+
     def test_the_base_side_is_not_run_again_once_it_is_known(self):
         ctx = self.context(FIRST, checks=[["false"], ["test", "-e", "one.txt"]])
         reports = stages.run_base_checks(ctx, ctx.checks)

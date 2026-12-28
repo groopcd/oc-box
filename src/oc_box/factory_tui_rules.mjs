@@ -467,6 +467,8 @@ export const WARNING_TEXT = {
   prepare: "Installing dependencies failed; packages may be missing.",
   skipped: "A task was skipped because its agent was stopped.",
   tools: "Agents lack some of your tools; their timelines say which.",
+  sockets: "Linux here is older than 7.1: agents and checks cannot create Unix " +
+    "sockets, so what needs one fails, even if the code is right.",
 }
 export const BLOCKER_TEXT = {
   checks: "A check failed.",

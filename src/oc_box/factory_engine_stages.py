@@ -2359,6 +2359,13 @@ def _checks_open(engine, args):
     return {"prepared": all(step.returncode == 0 for step in steps)}
 
 
+# Ends the output of a check that did not pass where agents have no Unix sockets.
+_NO_SOCKETS = (
+    "[oc-box] This computer's kernel denies checks new Unix sockets. If this check "
+    "needs one, that is why it did not pass."
+)
+
+
 def _check(engine, args):
     agent = _CHECK_COPIES.get((engine.run_dir, args["side"]))
     if agent is None:
@@ -2371,12 +2378,13 @@ def _check(engine, args):
         if error.code != "step":
             raise
         return {"state": "failed", "exit": None, "output": str(error)}
+    state = "timeout" if status is None else "failed" if status else "passed"
     tail = output.decode("utf-8", "replace")
-    return {
-        "state": "timeout" if status is None else "failed" if status else "passed",
-        "exit": status,
-        "output": "\n".join(visible(line, raw=True) for line in tail.split("\n")),
-    }
+    lines = [visible(line, raw=True) for line in tail.split("\n")]
+    abi = factory_sandbox.landlock_abi()
+    if state != "passed" and not factory_sandbox.unix_sockets(abi):
+        lines.append(_NO_SOCKETS)
+    return {"state": state, "exit": status, "output": "\n".join(lines)}
 
 
 def _apply_stored(engine, args):
