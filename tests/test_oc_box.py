@@ -214,9 +214,16 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_the_damaged_workspace_itself_is_still_refused(self):
         other, path, _ = self.damaged_workspace()
-        with self.assertRaisesRegex(box.BoxError, "Cannot read"):
+        with self.assertRaisesRegex(box.BoxError, "Cannot read") as raised:
             box.find_workspace(other)
+        self.assertIn("record is damaged", str(raised.exception))
         self.assertEqual(path.read_text(), "")
+
+    def test_a_killed_command_says_so(self):
+        with self.assertRaisesRegex(box.BoxError, r"exit 137: the process was killed"):
+            box.run(["sh", "-c", "exit 137"])
+        with self.assertRaisesRegex(box.BoxError, r"failed \(exit 1\)$"):
+            box.run(["sh", "-c", "exit 1"])
 
     def test_list_aligns_columns_for_different_path_lengths_and_missing_directories(
         self,

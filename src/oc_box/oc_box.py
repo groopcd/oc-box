@@ -1799,8 +1799,14 @@ def run(
             else ""
         )
         detail = credentials.redact(detail)
+        killed = (
+            ": the process was killed, for example because the container stopped "
+            "or ran out of memory"
+            if result.returncode == 137
+            else ""
+        )
         raise BoxError(
-            f"{argv[0]} failed (exit {result.returncode})"
+            f"{argv[0]} failed (exit {result.returncode}{killed})"
             + (f": {detail}" if detail else "")
         )
     return result
@@ -2143,7 +2149,15 @@ class _InvalidWorkspaceRegistration(BoxError):
 
 
 def _read_workspace_selection(path, *, require_project=False):
-    data = read_json(path)
+    try:
+        data = read_json(path)
+    except BoxError as exc:
+        if not isinstance(exc.__cause__, ValueError):
+            raise
+        raise BoxError(
+            f"{exc}\nThis workspace's record is damaged, for example by a crash. Its "
+            "container and volumes are not touched; keep them if you want its history."
+        ) from exc
     if type(data) is not dict or (
         require_project and type(data.get("project")) is not str
     ):

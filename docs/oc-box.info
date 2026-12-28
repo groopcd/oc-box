@@ -3663,12 +3663,13 @@ A workspace whose record cannot be read, for example one left empty by a
 crash, is listed as ‘damaged record’, and stderr names the record's
 path.  Other workspaces keep working and new ones can be created;
 ‘status’ without a selector leaves it out.  Commands for the damaged
-workspace itself fail, because ‘oc-box’ cannot rebuild a record; its
-container and volumes are not touched.  Opening files on the host and
-installing the web certificate authority are also refused until that
-workspace's folder under ‘~/.local/state/oc-box/workspaces/’ is moved
-elsewhere, since they cannot tell which folders it uses.  Keep the moved
-folder and the volume if you want the history.
+workspace itself fail and say that its record is damaged, because
+‘oc-box’ cannot rebuild one; its container and volumes are not touched.
+Opening files on the host and installing the web certificate authority
+are also refused until that workspace's folder under
+‘~/.local/state/oc-box/workspaces/’ is moved elsewhere, since they
+cannot tell which folders it uses.  Keep the moved folder and the volume
+if you want the history.
 
 SESSION ID is the original container session used for resume, or ‘none’.
 Local metadata is refreshed at startup/sync; a new conversation in a
@@ -6914,7 +6915,9 @@ export; the archive annotation records the omitted count and ‘sync’
 prints a notice with the number of affected sessions, never their
 titles, IDs or content.  Other failures show a fixed explanation when
 the private history bridge can name one, otherwise only ‘podman failed
-(exit N)’; native error text and private data are never printed.
+(exit N)’, which for exit 137 adds that the process was killed, for
+example because the container stopped or ran out of memory.  Native
+error text and private data are never printed.
 
 For ‘--import-session’, quit the source client first.  Its project must
 match the selected directory.  A private source export is saved in
@@ -8277,20 +8280,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options268138
-Node: Lifecycle and persistence372444
-Node: Distribution images375883
-Node: Sessions and recovery381542
-Node: Devices and host permissions388512
-Node: Resource reports390869
-Node: Configuration and environment393231
-Node: Files414422
-Node: Exit status425420
-Node: Examples426828
-Node: Troubleshooting428996
-Node: Installation and manuals441751
-Node: Authors and license452542
-Node: See also453149
+Node: Options268167
+Node: Lifecycle and persistence372473
+Node: Distribution images375912
+Node: Sessions and recovery381571
+Node: Devices and host permissions388659
+Node: Resource reports391016
+Node: Configuration and environment393378
+Node: Files414569
+Node: Exit status425567
+Node: Examples426975
+Node: Troubleshooting429143
+Node: Installation and manuals441898
+Node: Authors and license452689
+Node: See also453296
 
 End Tag Table
 
