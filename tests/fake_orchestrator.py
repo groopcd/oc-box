@@ -705,7 +705,7 @@ class FakeOrchestrator:
             if (number := sum(a["state"] == name for a in builders))
         )
         details = {
-            "plan": "Your approval" if state == "awaiting_plan" else "",
+            "plan": protocol.PLAN_WAITS_TEXT if state == "awaiting_plan" else "",
             "build": counts,
             "combine": "",
             "verify": "Checks and 2 reviews",

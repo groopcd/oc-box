@@ -3249,7 +3249,7 @@ class Orchestrator:
             if (number := sum(a.state == name for a in builders))
         )
         defaults = {
-            "plan": "Your approval" if state == "awaiting_plan" else "",
+            "plan": protocol.PLAN_WAITS_TEXT if state == "awaiting_plan" else "",
             "build": counts,
             "apply": "Your decision" if state == "ready" else "",
         }

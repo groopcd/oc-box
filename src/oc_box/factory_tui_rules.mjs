@@ -614,6 +614,7 @@ export const REVIEWER2_TEXT = "Its provider receives the changes and the project
 export const REVIEWER_WEB_TEXT = "Reviewer 2 can fetch web pages. A page can mislead it, and it can send out " +
   "what it reads."
 export const REPORTS_KEPT_TEXT = "Saved run reports are kept."
+export const PLAN_WAITS_TEXT = "Your approval" // the plan stage's detail while nothing else is said
 export const REQUIRED_TEXT = "yours" // marks a check the user requires of every run
 export const REQUIRED_FAILS_TEXT = "The result can only be applied if the agents make your check pass, so the " +
   "run waits for your approval."
@@ -720,7 +721,9 @@ export const running = (run) => Boolean(run.round) && run.round.outcome === null
 
 export function stageDetail(run) {
   const stage = run.stages.find((item) => item.state === "active" || item.state === "failed") ?? run.stages.at(-1)
-  const counts = stage?.state === "active" && (stage.id === "plan" || stage.id === "build")
+  let counts = stage?.state === "active" && (stage.id === "plan" || stage.id === "build")
+  // A revision that could not be made says why only here.
+  if (stage?.id === "plan" && run.state === "awaiting_plan") counts = stage.detail === PLAN_WAITS_TEXT
   // A held builder is said, and what a running round is at.
   if (!stage?.detail || (counts && !run.offers?.length && !running(run))) return ""
   return `${word(STAGE_NAMES, stage.id)}: ${one(stage.detail)}`

@@ -53,6 +53,7 @@ if __package__:
         stage_detail,
         state_text,
     )
+    from .tui_settings import RoundedSwitch
 else:
     import factory_orch_protocol as protocol
     from factory_text import visible
@@ -69,6 +70,7 @@ else:
         stage_detail,
         state_text,
     )
+    from tui_settings import RoundedSwitch
 
 
 def _client():
@@ -149,12 +151,21 @@ def _asked(request):
     return request["kind"] in protocol.ASKED_KINDS
 
 
+def _question(request):
+    """Whether the planner asked it, to be answered in words or skipped."""
+    return request["kind"] == "question"
+
+
 def _limited(request):
     """Whether its message says why some answers are missing."""
-    return not _asked(request) and protocol.request_answers(request) != protocol.ANSWERS
+    if _asked(request) or _question(request):
+        return False
+    return protocol.request_answers(request) != protocol.ANSWERS
 
 
 def _answered(request, answer):
+    if _question(request):
+        return "Question skipped." if answer == "deny" else "Answer sent."
     return "Approved." if _asked(request) and answer == "once" else _ANSWERED[answer]
 
 
@@ -249,6 +260,8 @@ def request_parts(request, agent):
     """Heading, wanted target and what an "allow for this run" would cover."""
     name = _line(agent["name"]) if agent else request["agent_id"]
     who = f"{name} agent" if agent is None or agent["role"] == "builder" else name
+    if _question(request):
+        return f"{who} asks:", request["message"], ""
     if request["kind"] == "network":
         host = _line(request["host"])
         grant = (
@@ -289,6 +302,8 @@ def question_content(request, agent):
 
 
 def request_details(request):
+    if _question(request):
+        return [("Answer it, or skip it. The plan follows.\n", "$text-muted")]
     lines = []
     if _asked(request):
         lines.append((f"Reason: {_line(request['message'])}\n", "$text-muted"))
@@ -326,11 +341,13 @@ def plan_content(run):
     parts.append(("\nChecks, run offline on the combined changes\n", "bold"))
     for check in plan["checks"]:
         tried = check.get("baseline")
-        name = _line(check["name"])
+        name = _line(protocol.check_name(check))
         if note := protocol.BASELINE_TEXT.get(tried):
             name += f" ({note})"
         row = f"  {name}: {_line(command_text(check['argv']))}\n"
         parts.append((row, "$warning") if tried == "failed" else row)
+        if check.get("required") and tried == "failed":
+            parts.append((f"    {protocol.REQUIRED_FAILS_TEXT}\n", "$warning"))
         if "replaced" in check:
             before = _line(command_text(check["replaced"]))
             row = f"    {protocol.CHECK_REPLACED_TEXT}: {before}\n"
@@ -339,6 +356,9 @@ def plan_content(run):
             parts.append((f"    {protocol.CHECK_RESTORED_TEXT}\n", "$warning"))
     if not plan["checks"]:
         parts.append(("  None: the result will not be tested.\n", "$warning"))
+    for check in plan.get("dropped", ()):
+        removed = f"{_line(check['name'])}: {_line(command_text(check['argv']))}"
+        parts.append((f"  {protocol.CHECK_DROPPED_TEXT}: {removed}\n", "$warning"))
     if plan["prepare"]:
         parts.append(("\nPrepare, reaching package registries only\n", "bold"))
         for argv in plan["prepare"]:
@@ -352,12 +372,17 @@ def plan_content(run):
     models = run["models"]
     if run.get("system_installs"):
         parts.append((f"\n{protocol.SYSTEM_INSTALLS_TEXT}", "$warning"))
+    if run.get("reviewer_web"):
+        parts.append((f"\n{protocol.REVIEWER_WEB_TEXT}", "$warning"))
+    reviewers = f"reviewers {models['reviewer']}"
+    if second := models.get("reviewer2"):
+        reviewers = f"reviewer 1 {models['reviewer']} · reviewer 2 {second}"
     parts.append(
         (
             f"\nUp to {_count(run['max_agents'], 'agent')} · permissions: "
             f"{_PERMISSION_WORDS[run['permissions']]}\n"
             f"Planner {models['planner']} · builders {models['builder']} · "
-            f"reviewers {models['reviewer']}",
+            f"{reviewers}",
             "$text-muted",
         )
     )
@@ -373,7 +398,8 @@ def _delta(record):
     ]
 
 
-def result_content(run):
+def result_content(run, width=40):
+    """The results; ``width`` is what an agent's reply is wrapped to."""
     result = run["result"]
     parts = []
 
@@ -420,7 +446,7 @@ def result_content(run):
     for check in result["checks"]:
         state = check["state"]
         colour = {"passed": "$success", "failed": "$error", "timeout": "$error"}
-        text = f"  {_line(check['name'])}: {state}"
+        text = f"  {_line(protocol.check_name(check))}: {state}"
         if check["exit"] not in (None, 0):
             text += f" (exit {check['exit']})"
         if check["baseline"] != "not-run":
@@ -432,6 +458,7 @@ def result_content(run):
         elif check["argv"]:
             command = _line(command_text(check["argv"]))
             parts.append((f"    {command}\n", "$text-muted"))
+
     def reviewed(review):
         word, colour = _DECISIONS[review["decision"]]
         parts.append(f"  Reviewer {review['agent_id'][1:]}: ")
@@ -452,9 +479,16 @@ def result_content(run):
         head(protocol.ASKED_TEXT)
         for message in asked:
             parts.append((_block(message, "  ") + "\n", "$text-muted"))
-    if unused := result.get("unused_message"):
+    unused = [result.get("unused_message", "")]
+    unused += map(protocol.comment_line, result.get("unused_comments", ()))
+    unused += (
+        f"Finding {pick['agent_id']}:{pick['number']}"
+        for pick in result.get("unused_findings", ())
+    )
+    if said := [text for text in unused if text]:
         head(protocol.UNUSED_TEXT)
-        parts.append((_block(unused, "  ") + "\n", "$warning"))
+        for text in said:
+            parts.append((_block(text, "  ") + "\n", "$warning"))
     if files := result.get("round_files"):
         head("Changed by the fix rounds' last result")
         for path in files:
@@ -471,6 +505,11 @@ def result_content(run):
             judged = "an earlier result" if number else "the first result"
             parts.append((f"  On {judged}:\n", "$text-muted"))
             reviewed(review)
+    if replies := result.get("replies"):
+        head(protocol.REPLIES_TEXT)
+        for reply in replies:
+            parts.append(f"  {reply['agent_id']} {_line(reply['name'])}\n")
+            parts.append((_quoted(reply["text"], width) + "\n", "$text-muted"))
     apply = result["apply"]
     if run["state"] == "ready":
         head("Apply")
@@ -896,14 +935,25 @@ class _PlanReview(_OrchModal):
             with _ReadScroll(classes="orch-modal-body", id="orch-plan-scroll"):
                 yield Static(plan_content(self.run), markup=False)
             yield Static("", classes="orch-modal-status", markup=False)
-            with Horizontal(classes="orch-modal-buttons"):
+            with _WrapRow(classes="orch-modal-buttons"):
                 if self.run["state"] == "awaiting_plan":
                     yield Button(
                         "Approve and start agents",
                         id="orch-approve",
                         variant="primary",
                     )
+                    yield Button("Ask for changes", id="orch-revise")
                 yield Button("Close", id="orch-cancel")
+
+    def refresh_submit(self):
+        super().refresh_submit()
+        # It approves nothing, so it needs no reading first.
+        for button in self.query("#orch-revise"):
+            button.disabled = bool(self.problem) or self.busy
+
+    def on_button_pressed(self, event):
+        if event.button.id == "orch-revise" and not event.button.disabled:
+            self.panel.revise_plan(self)
 
     def sync(self, panel):
         if not self.query("#orch-approve"):
@@ -940,6 +990,15 @@ class _ApplyReview(_OrchModal):
         self.head = run["result"]["head"]
         self.needs = run["result"]["apply"]["needs"]
 
+    def _results(self):
+        # Narrower than the window's text, so the screen never wraps a reply.
+        width = min(100, self.app.size.width * 96 // 100) - 12
+        return result_content(self.run, max(16, width))
+
+    def on_resize(self):
+        for widget in self.query("#orch-apply-result"):
+            widget.update(self._results())
+
     def compose(self):
         with Vertical():
             yield Static(
@@ -949,7 +1008,7 @@ class _ApplyReview(_OrchModal):
             # The confirmations follow the results, so the flagged files and
             # objections are passed on the way to them.
             with _ReadScroll(classes="orch-modal-body", id="orch-apply-scroll"):
-                yield Static(result_content(self.run), markup=False)
+                yield Static(self._results(), markup=False, id="orch-apply-result")
                 if self.run["result"]["details_lost"]:  # next to what is confirmed
                     yield Static(Content.styled(protocol.DETAILS_LOST_TEXT, "$warning"))
                 if not self.run["result"]["checks"]:
@@ -1169,9 +1228,13 @@ class _TextInput(_OrchModal):
             self._text(), self.limit, lines=True, empty=self.optional
         )
 
-    def on_text_area_changed(self):
+    def _fault(self):
+        """Why what was typed cannot be sent, where that needs saying."""
         over = len(self._text().encode("utf-8", "replace")) > self.limit
-        self.status(f"Too long: {self.limit} bytes at most." if over else self.problem)
+        return f"Too long: {self.limit} bytes at most." if over else ""
+
+    def on_text_area_changed(self):
+        self.status(self._fault())
         self.refresh_submit()
 
     def sync(self, panel):
@@ -1185,6 +1248,206 @@ class _TextInput(_OrchModal):
     def submit(self):
         action, payload, success = self.build(self._text())
         self.write(action, payload, success)
+
+
+class _QuestionAnswer(_TextInput):
+    """The planner's question, shown whole: answer it in words, or skip it."""
+
+    DEFAULT_CSS = """
+    _QuestionAnswer .orch-modal-body { max-height: 10; }
+    _QuestionAnswer TextArea { height: 4; }
+    """
+    read_id = "#orch-question-scroll"
+
+    def __init__(self, scope, generation, run_id, request, content):
+        self.request_id = request["id"]
+        super().__init__(
+            scope,
+            generation,
+            run_id,
+            title="Answer the planner",
+            context=content,
+            label="Send answer",
+            limit=protocol.ANSWER_BYTES,
+            build=lambda text: (
+                "orch_answer",
+                self._reply("once", text),
+                "Answer sent.",
+            ),
+            check=lambda run: (
+                run is not None
+                and any(item["id"] == self.request_id for item in run["requests"])
+            ),
+            gone=error_text("request-gone"),
+        )
+
+    def _reply(self, answer, message):
+        return {
+            "run_id": self.run_id,
+            "request_id": self.request_id,
+            "answer": answer,
+            "message": message,
+        }
+
+    def compose(self):
+        with Vertical():
+            yield Static(Content(self.title_text), classes="orch-modal-title")
+            with _ReadScroll(classes="orch-modal-body", id="orch-question-scroll"):
+                yield Static(self.context, markup=False)
+            yield TextArea(id="orch-text")
+            yield Static("", classes="orch-modal-status", markup=False)
+            with _WrapRow(classes="orch-modal-buttons"):
+                yield Button(self.label, id="orch-send", variant="primary")
+                yield Button("Skip question", id="orch-skip")
+                yield Button("Cancel", id="orch-cancel")
+
+    def refresh_submit(self):
+        super().refresh_submit()
+        # Skipping allows nothing, so only a repeated key must not do it.
+        for button in self.query("#orch-skip"):
+            button.disabled = bool(self.problem) or self.busy or not self.armed()
+
+    def on_button_pressed(self, event):
+        if event.button.id == "orch-skip" and not event.button.disabled:
+            self.write("orch_answer", self._reply("deny", ""), "Question skipped.")
+
+
+class _FixForm(_TextInput):
+    """A fix round: a message, comments on the diff and picked findings."""
+
+    DEFAULT_CSS = """
+    _FixForm > Vertical { height: 90%; }
+    _FixForm .orch-modal-body { height: 1fr; max-height: 100%; }
+    _FixForm TextArea { height: 4; }
+    _FixForm Label { margin-top: 1; }
+    _FixForm Checkbox { width: 1fr; height: auto; }
+    """
+
+    def __init__(self, scope, generation, run):
+        result = run["result"]
+        self.head, self.number = result["head"], _round_number(run) + 1
+        self.fix = (run.get("round") or {}).get("fixes", 0) + 1  # of fix rounds
+        self.needed = protocol.offered(run, "fix").get("needs_message", False)
+        self.reviews = result["reviews"]
+        # Of the last fix round, where it was not adopted.
+        self.unused = result.get("unused_comments", [])
+        self.restored = "\n".join(map(protocol.comment_line, self.unused))
+        self.picked = {
+            (pick["agent_id"], pick["number"])
+            for pick in result.get("unused_findings", ())
+        }
+        message = result.get("unused_message", "")
+        asked = "A message for the fixer is optional."
+        if self.needed:
+            asked = (
+                "Nothing was found to fix, so say what to change: in a message, a "
+                "comment or by ticking a finding."
+            )
+        if message or self.unused or self.picked:
+            asked = (
+                "What the last fix round was asked, which was not adopted, is "
+                "filled in below."
+            )
+        super().__init__(
+            scope,
+            generation,
+            run["id"],
+            title=f"Start fix round {self.fix} of {protocol.ROUNDS}?",
+            context=f"{protocol.FIX_TEXT}\n{asked}",
+            label="Start fix round",
+            limit=protocol.MESSAGE_BYTES,
+            build=None,
+            check=lambda run: _round_offered(run, "fix", self.head, self.number),
+            gone=error_text("not-offered"),
+            initial=message,
+        )
+
+    def compose(self):
+        with Vertical():
+            yield Static(Content(self.title_text), classes="orch-modal-title")
+            with VerticalScroll(classes="orch-modal-body"):
+                yield Static(Content(self.context), markup=False)
+                if any(review["findings"] for review in self.reviews):
+                    yield Label("Reviewer findings to settle (optional)")
+                    yield Static(
+                        "With comments or ticked findings, the fixer gets only the "
+                        "ticked findings, not every requested change.",
+                        markup=False,
+                    )
+                for review in self.reviews:
+                    agent = review["agent_id"]
+                    for number, finding in enumerate(review["findings"], 1):
+                        yield Checkbox(
+                            f"Reviewer {agent[1:]} · finding {number}",
+                            (agent, number) in self.picked,
+                            id=f"orch-pick-{agent}-{number}",
+                        )
+                        where = _line(finding["path"])
+                        if finding["line"]:
+                            where += f":{finding['line']}"
+                        said = f"  {where}\n{_block(finding['text'], '    ')}"
+                        yield Static(Content(said), markup=False)
+                yield Label("Comments on the diff (optional), one per line")
+                yield Static(Content(protocol.COMMENT_FORMAT), markup=False)
+                lines = map(protocol.comment_line, self.unused)
+                yield TextArea("\n".join(map(_line, lines)), id="orch-comments")
+            yield Label("Message")
+            yield TextArea(self.initial, id="orch-text")
+            yield Static("", classes="orch-modal-status", markup=False)
+            with _WrapRow(classes="orch-modal-buttons"):
+                yield Button(self.label, id="orch-send", variant="primary")
+                yield Button("Cancel", id="orch-cancel")
+
+    def _comments(self):
+        """``(comments, "")`` as typed, or ``([], problem)``."""
+        text = protocol.normalize(self.query_one("#orch-comments", TextArea).text)
+        if not text.strip():
+            return [], ""
+        if text == self.restored:  # a ":" in a path would not be read back
+            return self.unused, ""
+        comments, problem = protocol.parse_comments(text)
+        return comments or [], problem
+
+    def _picks(self):
+        return [
+            {"agent_id": review["agent_id"], "number": number}
+            for review in self.reviews
+            for number in range(1, len(review["findings"]) + 1)
+            if self.query_one(
+                f"#orch-pick-{review['agent_id']}-{number}", Checkbox
+            ).value
+        ]
+
+    def _fault(self):
+        problem = self._comments()[1]
+        if len(self._picks()) > protocol.PICKED:
+            problem = f"Tick at most {protocol.PICKED} findings."
+        return super()._fault() or problem
+
+    def ready(self):
+        if not self.query("#orch-text") or self._fault():
+            return False
+        said = self._text().strip() or self._comments()[0] or self._picks()
+        return bool(said) or not self.needed
+
+    def on_mount(self):
+        self.status(self._fault())
+
+    def on_checkbox_changed(self):
+        self.on_text_area_changed()
+
+    def submit(self):
+        payload = {
+            "run_id": self.run_id,
+            "head": self.head,
+            "round": self.number,
+            "message": self._text(),
+        }
+        if comments := self._comments()[0]:
+            payload["comments"] = comments
+        if picks := self._picks():
+            payload["findings"] = picks
+        self.write("orch_fix", payload, f"Fix round {self.fix} requested.")
 
 
 class _PagedText(_OrchModal):
@@ -1330,6 +1593,8 @@ class _GoalForm(_OrchModal):
     _GoalForm .orch-modal-body TextArea { height: 5; }
     _GoalForm Label { margin-top: 1; }
     _GoalForm #orch-overrides { height: auto; }
+    _GoalForm .orch-switch { height: auto; margin-top: 1; }
+    _GoalForm .orch-switch Label { width: 1fr; margin: 1 0 0 1; }
     """
     AUTO_FOCUS = "#orch-goal"
     submit_id = "orch-start"
@@ -1370,6 +1635,18 @@ class _GoalForm(_OrchModal):
                             prompt="Same as Model",
                             id=f"orch-model-{role}",
                         )
+                    yield Label("Second reviewer model (optional)")
+                    yield Select(
+                        (),
+                        disabled=True,
+                        prompt="Same as the first",
+                        id="orch-model-reviewer2",
+                    )
+                    yield Static(protocol.REVIEWER2_TEXT, markup=False)
+                with Horizontal(classes="orch-switch"):
+                    yield RoundedSwitch(id="orch-reviewer-web")
+                    yield Label("Reviewer 2 web access")
+                yield Static(protocol.REVIEWER_WEB_TEXT, markup=False)
                 yield Label("Agents at once")
                 yield Select(
                     [(f"Up to {number}", number) for number in range(1, 5)],
@@ -1387,6 +1664,9 @@ class _GoalForm(_OrchModal):
                     allow_blank=False,
                     id="orch-approval",
                 )
+                with Horizontal(classes="orch-switch"):
+                    yield RoundedSwitch(id="orch-ask-first")
+                    yield Label("Ask me questions first")
                 yield Label("Permissions")
                 yield Select(
                     [("Ask before commands", "ask"), ("Auto", "auto")],
@@ -1447,7 +1727,8 @@ class _GoalForm(_OrchModal):
             for label, ref in rows
         ]
         selects = [self.query_one("#orch-model", Select)] + [
-            self.query_one(f"#orch-model-{role}", Select) for role, _ in self.ROLES
+            self.query_one(f"#orch-model-{role}", Select)
+            for role in (*(role for role, _ in self.ROLES), "reviewer2")
         ]
         for select in selects:
             select.set_options(options)
@@ -1480,6 +1761,15 @@ class _GoalForm(_OrchModal):
         if not self.models.issuperset(models.values()):
             self.status("Choose a model.")
             return None
+        # Sent only when asked for, as an older coordinator takes no such key.
+        options = {}
+        second = self.query_one("#orch-model-reviewer2", Select).value
+        if second is not Select.NULL and second != models["reviewer_model"]:
+            options["reviewer2_model"] = second
+        if self.query_one("#orch-reviewer-web", RoundedSwitch).value:
+            options["reviewer_web"] = True
+        if self.query_one("#orch-ask-first", RoundedSwitch).value:
+            options["ask_first"] = True
         return {
             "base": base,
             "goal": goal,
@@ -1488,6 +1778,7 @@ class _GoalForm(_OrchModal):
             "max_agents": self.query_one("#orch-agents-limit", Select).value,
             "source": "textual",
             **models,
+            **options,
         }
 
     def ready(self):
@@ -1920,7 +2211,12 @@ class OrchPanel(Vertical, can_focus=True):
                     run = client.orch(
                         scope[0],
                         "orch_run",
-                        {"run_id": target, "extras": True, "rounds": True},
+                        {
+                            "run_id": target,
+                            "extras": True,
+                            "rounds": True,
+                            "replies": True,
+                        },
                         **options,
                     )["run"]
                 except client.FactoryError as error:
@@ -2149,6 +2445,11 @@ class OrchPanel(Vertical, can_focus=True):
         ]
         if run.get("system_installs"):
             parts.append(Content.styled(protocol.SYSTEM_INSTALLS_TEXT, "$warning"))
+        if second := run["models"].get("reviewer2"):
+            words = f"Second reviewer: {second}. {protocol.REVIEWER2_TEXT}"
+            parts.append(Content.styled(words, "$text-muted"))
+        if run.get("reviewer_web"):
+            parts.append(Content.styled(protocol.REVIEWER_WEB_TEXT, "$warning"))
         if usage := run.get("usage"):
             parts.append(Content.styled(f"Used: {usage['text']}", "$text-muted"))
         if latest := run.get("round"):
@@ -2173,7 +2474,9 @@ class OrchPanel(Vertical, can_focus=True):
         result = self.query_one("#orch-result", Static)
         result.display = run["result"] is not None
         if result.display:
-            result.update(result_content(run))
+            # Room for the bar before a reply.
+            wrap = max(16, width - 4) if width > 0 else 40
+            result.update(result_content(run, wrap))
         self._render_notes()
 
     def _saved_content(self, row):
@@ -2301,9 +2604,7 @@ class OrchPanel(Vertical, can_focus=True):
         agent = self._agent_record()
         failure = agent and agent.get("failure")
         usage = agent and agent.get("usage")
-        if agent is None or not (
-            agent["task"] or agent["changes"] or failure or usage
-        ):
+        if agent is None or not (agent["task"] or agent["changes"] or failure or usage):
             widget.display = False
             return
         widget.display = True
@@ -2342,7 +2643,10 @@ class OrchPanel(Vertical, can_focus=True):
         if request is None:
             self._request = None
             return
-        self._answers = protocol.request_answers(request)
+        # A planner's question is answered in its own window, so only "d" is here.
+        self._answers = (
+            ("deny",) if _question(request) else protocol.request_answers(request)
+        )
         shown = (self._run["id"], request["id"])
         if shown != self._request:
             self._request = shown
@@ -2405,10 +2709,21 @@ class OrchPanel(Vertical, can_focus=True):
             "Approve plan" if run and run["state"] == "awaiting_plan" else "Apply",
         )
         short = self.has_class("-short") or self.has_class("-medium")
-        asked = run is not None and any(
-            _asked(item) and (run["id"], item["id"]) == self._request
-            for item in run["requests"]
+        shown = next(
+            (
+                item
+                for item in (run["requests"] if run else ())
+                if (run["id"], item["id"]) == self._request
+            ),
+            None,
         )
+        asked = shown is not None and _asked(shown)
+        question = shown is not None and _question(shown)
+        for name, key, label in (
+            ("answer-deny", "d", "Skip" if question else "Deny"),
+            ("reply", "r", "Answer" if question else "Reply"),
+        ):
+            self.query_one(f"#orch-do-{name}", _Action).label = _key_label(key, label)
         for name, key, label, brief in (
             ("once", "y", "Approve", "Approve")
             if asked
@@ -2672,6 +2987,9 @@ class OrchPanel(Vertical, can_focus=True):
             return
         run_id, request_id = self._request
         request = self._shown_request()
+        if not seen and _question(request):
+            self._answer_question(request)
+            return
         if not seen:
             self._push(
                 _AnswerReview(
@@ -2711,6 +3029,9 @@ class OrchPanel(Vertical, can_focus=True):
             return
         run_id, request_id = self._request
         request = self._shown_request()
+        if _question(request):
+            self._answer_question(request)
+            return
         heading, wanted, _ = request_parts(
             request, self._agent_record(request["agent_id"])
         )
@@ -2742,6 +3063,57 @@ class OrchPanel(Vertical, can_focus=True):
                     and any(item["id"] == request_id for item in run["requests"])
                 ),
                 gone=error_text("request-gone"),
+            )
+        )
+
+    def _answer_question(self, request):
+        if self._logged():
+            return
+        self._push(
+            _QuestionAnswer(
+                self._scope,
+                self.snapshot["generation"],
+                self._run["id"],
+                request,
+                question_content(request, self._agent_record(request["agent_id"])),
+            )
+        )
+
+    def revise_plan(self, review):
+        """Replace the plan window with one for what to change in that plan."""
+        if self._writing() or self._logged():
+            return
+        review.close()
+        run_id, revision = review.run_id, review.revision
+
+        def build(text):
+            return (
+                "orch_revise",
+                {"run_id": run_id, "plan_revision": revision, "comment": text},
+                "Asked the planner to revise the plan.",
+            )
+
+        def still(run):
+            return (
+                run is not None
+                and run["state"] == "awaiting_plan"
+                and run["plan"]["revision"] == revision
+            )
+
+        self._push(
+            _TextInput(
+                review.scope,
+                review.generation,
+                run_id,
+                title="Ask for changes to the plan",
+                context="The planner revises the plan from your comment, and you read "
+                "and approve it again. A plan can be revised "
+                f"{protocol.REVISIONS} times.",
+                label="Ask for changes",
+                limit=protocol.MESSAGE_BYTES,
+                build=build,
+                check=still,
+                gone=error_text("plan-changed"),
             )
         )
 
@@ -2898,45 +3270,9 @@ class OrchPanel(Vertical, can_focus=True):
         )
 
     def action_fix(self):
-        if self._writing():
+        if self._writing() or self._logged():
             return
-        run_id, head = self._run["id"], self._run["result"]["head"]
-        number = _round_number(self._run) + 1
-        fixes = (self._run.get("round") or {}).get("fixes", 0) + 1
-
-        def build(text):
-            return (
-                "orch_fix",
-                {"run_id": run_id, "head": head, "round": number, "message": text},
-                f"Fix round {fixes} requested.",
-            )
-
-        def still(run):
-            return _round_offered(run, "fix", head, number)
-
-        needed = protocol.offered(self._run, "fix").get("needs_message", False)
-        unused = self._run["result"].get("unused_message", "")
-        asked = "A message for the fixer is optional."
-        if needed:
-            asked = "Nothing was found to fix, so say what to change."
-        if unused:
-            asked = "The message of the last fix, which was not adopted, is below."
-        self._push(
-            _TextInput(
-                self._scope,
-                self.snapshot["generation"],
-                run_id,
-                title=f"Start fix round {fixes} of {protocol.ROUNDS}?",
-                context=f"{protocol.FIX_TEXT}\n{asked}",
-                label="Start fix round",
-                limit=protocol.MESSAGE_BYTES,
-                build=build,
-                check=still,
-                gone=error_text("not-offered"),
-                optional=not needed,
-                initial=unused,
-            )
-        )
+        self._push(_FixForm(self._scope, self.snapshot["generation"], self._run))
 
     def action_stop_run(self):
         if self._writing():
@@ -3053,11 +3389,12 @@ class OrchPanel(Vertical, can_focus=True):
         index = (index + step) % len(checks) if run_id == self._run["id"] else 0
         self._output = (self._run["id"], index)
         check = checks[index]
-        title = f"Check output · {_line(check['name'])}: {check['state']}"
+        name = _line(protocol.check_name(check))
+        title = f"Check output · {name}: {check['state']}"
         following = None
         if len(checks) > 1:
             title += f" ({index + 1} of {len(checks)})"
-            following = _line(checks[(index + 1) % len(checks)]["name"])
+            following = _line(protocol.check_name(checks[(index + 1) % len(checks)]))
         self._pages(
             title=title,
             action="orch_output",

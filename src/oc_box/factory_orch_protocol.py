@@ -347,6 +347,8 @@ REVIEWER_WEB_TEXT = (
     "Reviewer 2 can fetch web pages. A page can mislead it, and it can send out "
     "what it reads."
 )
+# The plan stage's detail while there is nothing else to say about the plan.
+PLAN_WAITS_TEXT = "Your approval"
 # Said where runs are removed from the list.
 REPORTS_KEPT_TEXT = "Saved run reports are kept."
 # How the notes of a review that had it start.

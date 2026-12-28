@@ -210,6 +210,9 @@ def stage_detail(run):
     # The plan's approval and the builders' counts are already on screen, but
     # not what a held builder waits for.
     counts = stage["state"] == "active" and stage["id"] in ("plan", "build")
+    if stage["id"] == "plan" and run["state"] == "awaiting_plan":
+        # A revision that could not be made says why only here.
+        counts = stage["detail"] == protocol.PLAN_WAITS_TEXT
     latest = run.get("round")  # a running one says what it is at
     running = bool(latest) and latest["outcome"] is None
     if not stage["detail"] or counts and not (run.get("offers") or running):
