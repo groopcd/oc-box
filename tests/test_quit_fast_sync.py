@@ -4629,13 +4629,22 @@ class StockOpenCodeQuitFastSyncTests(unittest.TestCase):
                                     box, "state_root", return_value=state_root
                                 ),
                             ):
-                                box._sync_sessions(
-                                    ws_path,
-                                    data,
-                                    time.monotonic(),
-                                    "private-endpoint",
-                                    counts,
-                                )
+                                try:
+                                    box._sync_sessions(
+                                        ws_path,
+                                        data,
+                                        time.monotonic(),
+                                        "private-endpoint",
+                                        counts,
+                                    )
+                                except box.BoxError as error:
+                                    # The message is generic on purpose; a load failure needs the category.
+                                    category = getattr(
+                                        error.__context__, "category", None
+                                    )
+                                    self.fail(
+                                        f"{error} (direct write category: {category})"
+                                    )
                         finally:
                             box._QUIT_FORCE_FULL_SESSIONS.reset(t_force)
                             box._QUIT_EXPORT_CONNECTION.reset(t_quit)

@@ -1384,6 +1384,13 @@ fixtures. Demo, headless
 behavior, real native APIs and operator-observed Podman/terminal behavior
 provide different evidence; none may be substituted for the next layer.
 
+**Textual suites on a loaded machine.** Textual's `pause()` calls the app idle
+when the process used little CPU time, which is also true of a starved process.
+A new Pilot module imports `tests/tui_test_support.py`, whose pause also handles
+what is still queued, being built or waiting for a redraw, and which turns
+animations off so a widget cannot move under a click. To reproduce a
+load-only failure, replace `textual.pilot.wait_for_idle` with a plain 20 ms sleep.
+
 **Stdlib unit/contract layer.** Keep normal non-TUI imports and commands usable
 without Textual/pyte. Cover CLI selectors, optional-dependency diagnostics,
 host/regular-user/TTY guards, read-only action refusals and synthetic-only demo

@@ -12,6 +12,11 @@ from urllib.parse import urlparse
 from oc_box.tui import DemoBackend
 from oc_box.tui_backend import SessionConnection
 
+try:
+    import tui_test_support  # noqa: F401  (a pause() that holds on a loaded machine)
+except ImportError:
+    from tests import tui_test_support  # noqa: F401
+
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
 if AVAILABLE:
     from oc_box.tui_app import DashboardApp
