@@ -3592,8 +3592,10 @@ Not protected:
   and writes through links made after an agent started need no approval.
 * A plugin, or an agent that writes one, can start a local MCP server you have
   not listed; see `factory — MCP servers and their keys`.
-* Apply writes your files from inside the workspace container, so a hostile
-  program there could write something other than what was shown.
+* Apply writes exactly the confirmed files from your computer, but the workspace
+  can change your project folder and its `.git` before and after, as it always
+  could, and check results and reviews are what it reports. Review with
+  `git diff` before you commit.
 * Your own plugins run inside agents and can answer their permission questions.
 * In `auto`, an agent that edits configuration can get around your `deny` rules.
 * A Code Mode script can send requests to the agent's own OpenCode server without

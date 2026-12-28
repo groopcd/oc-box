@@ -1253,10 +1253,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     not hold what it held.
   - An unfinished journal refuses every later apply until the user runs
     recovery, which is safe to repeat.
-  - Known, accepted limit: the host's confirmation names the result, but this
-    code writes the files inside the workspace container, so a hostile program
-    there could write something other than what was shown. Claim no more until
-    checking and writing move to the host.
+  - Claim no more than this: the workspace keeps write access to the project and
+    `.git` before and after an apply, and check results and reviews are its own
+    reports.
 - **Studio Factory requests (signed kinds 24 and 25):** Kind 24 reads (the view,
   and pages of models, diff, check output and transcript); kind 25 is one write,
   or `connect`, which only starts the coordinator. Both exist only in full Studio

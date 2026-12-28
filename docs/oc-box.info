@@ -3965,9 +3965,10 @@ Not protected:
      agent started need no approval.
    • A plugin, or an agent that writes one, can start a local MCP server
      you have not listed; see ‘factory — MCP servers and their keys’.
-   • Apply writes your files from inside the workspace container, so a
-     hostile program there could write something other than what was
-     shown.
+   • Apply writes exactly the confirmed files from your computer, but
+     the workspace can change your project folder and its ‘.git’ before
+     and after, as it always could, and check results and reviews are
+     what it reports.  Review with ‘git diff’ before you commit.
    • Your own plugins run inside agents and can answer their permission
      questions.
    • In ‘auto’, an agent that edits configuration can get around your
@@ -9308,20 +9309,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options317595
-Node: Lifecycle and persistence427752
-Node: Distribution images431433
-Node: Sessions and recovery437092
-Node: Devices and host permissions444762
-Node: Resource reports447119
-Node: Configuration and environment450099
-Node: Files471290
-Node: Exit status482288
-Node: Examples483696
-Node: Troubleshooting485864
-Node: Installation and manuals501527
-Node: Authors and license512318
-Node: See also512925
+Node: Options317728
+Node: Lifecycle and persistence427885
+Node: Distribution images431566
+Node: Sessions and recovery437225
+Node: Devices and host permissions444895
+Node: Resource reports447252
+Node: Configuration and environment450232
+Node: Files471423
+Node: Exit status482421
+Node: Examples483829
+Node: Troubleshooting485997
+Node: Installation and manuals501660
+Node: Authors and license512451
+Node: See also513058
 
 End Tag Table
 

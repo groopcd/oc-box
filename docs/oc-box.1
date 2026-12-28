@@ -1311,7 +1311,7 @@ Anything an agent can read can reach its model provider: your committed files an
 .IP "\(bu" 2
 A plugin, or an agent that writes one, can start a local MCP server you have not listed; see \fBfactory — MCP servers and their keys\fR\&.
 .IP "\(bu" 2
-Apply writes your files from inside the workspace container, so a hostile program there could write something other than what was shown.
+Apply writes exactly the confirmed files from your computer, but the workspace can change your project folder and its \fB\&.git\fR before and after, as it always could, and check results and reviews are what it reports. Review with \fBgit diff\fR before you commit.
 .IP "\(bu" 2
 Your own plugins run inside agents and can answer their permission questions.
 .IP "\(bu" 2
