@@ -2528,7 +2528,6 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
             owner.ready = True
             owner.closing = True
             owner.clients = 0
-            owner._named_stop_token = None
             owner._guest_stop_token = None
             owner._stop_token = None
             owner.child = None
@@ -2666,7 +2665,6 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
             owner.ready = True
             owner.closing = True
             owner.clients = 0
-            owner._named_stop_token = None
             owner._guest_stop_token = None
             owner._stop_token = None
             owner.child = None
@@ -4091,7 +4089,6 @@ class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
             owner.ready = True
             owner.closing = True
             owner.clients = 0
-            owner._named_stop_token = None
             owner._guest_stop_token = None
             owner._stop_token = None
             owner.child = None
@@ -4952,7 +4949,6 @@ class Phase1SyncHardeningTests(unittest.TestCase):
             owner.clients = 0
             owner.child = SimpleNamespace(poll=lambda: None, returncode=0)
             owner._history_source = object()
-            owner._named_stop_token = None
             owner._guest_stop_token = None
             owner._stop_token = None
             owner.wait_clients = lambda: None

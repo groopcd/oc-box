@@ -34,7 +34,6 @@ if __package__:
         named_native_json,
         named_native_port,
         is_studio_version,
-        named_native_supports,
     )
 elif globals().get("__spec__") is not None:
     # A real flat import has a module spec. The offline safeguard probe
@@ -45,7 +44,6 @@ elif globals().get("__spec__") is not None:
         named_native_json,
         named_native_port,
         is_studio_version,
-        named_native_supports,
     )
 
 
@@ -2396,10 +2394,7 @@ def _guest_owner_record(request, deadline, version=GUEST_OWNER_VERSION):
 def main(argv):
     action, binary, *identity = argv
     owner_port = 0
-    if action == "named-lease":
-        if len(identity) != 1 or not named_native_supports(identity[0]):
-            raise FixedError(READINESS)
-    elif action == "guest-proof-lease":
+    if action == "guest-proof-lease":
         if len(identity) != 1 or not is_studio_version(identity[0]):
             raise FixedError(READINESS)
     elif action == "lease" and identity:
@@ -2469,7 +2464,7 @@ def main(argv):
         probe := globals().get("_interrupted_repair_main")
     ):
         probe()
-    elif action in ("lease", "named-lease", "guest-proof-lease"):
+    elif action in ("lease", "guest-proof-lease"):
         descriptor = require_control_pipe()
         # Leave time for the owner-side control wait and service teardown.
         deadline = time.monotonic() + 165
@@ -2483,8 +2478,6 @@ def main(argv):
             **({"exit_info": exit_info, "strict_reap": True} if guest else {}),
         ) as request:
             ready_plugins(request, os.getcwd(), startup_deadline=deadline)
-            if action == "named-lease":
-                _verify_named_owner(request, deadline, identity[0])
             record = (
                 _guest_owner_record(request, deadline, identity[0])
                 if guest

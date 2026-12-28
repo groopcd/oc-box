@@ -19,13 +19,13 @@ from oc_box import web_studio_guest_owner as guest
 from oc_box import workspace_control, workspace_service as service
 
 from guest_owner_fixture import (
+    _CONTAINER,
     _ENDPOINT,
     _PID,
     GuestOwnerFixture,
     frame,
     wire,
 )
-from smoke_web_named_native import _CONTAINER
 
 
 class GuestWorkerTests(unittest.TestCase):

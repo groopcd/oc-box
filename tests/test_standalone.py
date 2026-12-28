@@ -468,7 +468,6 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
             owner.ready = True
             owner.closing = True
             owner.clients = 0
-            owner._named_stop_token = None
             owner._guest_stop_token = None
             owner._stop_token = None
             owner.child = None

@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
@@ -12,11 +13,48 @@ from oc_box import opencode_v2_io as worker
 from oc_box import web_studio_guest_owner as guest
 from oc_box import workspace_control, workspace_service as service
 
-from smoke_web_named_native import _CONTAINER, fixture_inspect
+from smoke_session_sync_v2 import require
 
 
+_CONTAINER = "e" * 64
 _ENDPOINT = "http://127.0.0.1:22001"
 _PID = 341
+
+
+def fixture_inspect(data):
+    info = {
+        "Id": _CONTAINER,
+        "State": {
+            "Status": "running",
+            "Running": True,
+            "Paused": False,
+            "Restarting": False,
+            "StartedAt": "2026-02-01T04:05:06.123456789Z",
+        },
+        "Config": {"Labels": {box.LABEL: data["id"]}},
+        "HostConfig": {"NetworkMode": "pasta", "PortBindings": {}},
+        "Mounts": [
+            {"Type": "bind", "Source": data["project"], "Destination": data["project"]},
+            {
+                "Type": "volume",
+                "Name": data["home_volume"],
+                "Destination": data["home"],
+            },
+        ],
+    }
+
+    def inspect(*args, **options):
+        require(
+            args[:2] == ("container", "inspect")
+            and args[-1] in (data["container"], _CONTAINER)
+            and options["private"]
+            and options["stderr"] == subprocess.DEVNULL,
+            "Unsafe native fixture inspection.",
+        )
+        options["stdout"].write(json.dumps([info]).encode())
+        return subprocess.CompletedProcess(args, 0)
+
+    return inspect
 
 
 def frame():

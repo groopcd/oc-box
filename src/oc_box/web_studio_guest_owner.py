@@ -140,7 +140,6 @@ class GuestOwnerProof:
             or owner.ready
             or owner.bound
             or owner.listener is not None
-            or owner._named_stop_token is not None
             or type(held) is not tuple
             or len(held) != 2
             or held[0] != owner.path

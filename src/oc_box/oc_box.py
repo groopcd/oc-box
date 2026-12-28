@@ -7859,7 +7859,6 @@ def launch_client(path, data, args, version, exported, owner=None):
         and effective_live_history_sync(args)
         and owner.ready is True
         and workspace_service.live_worker_eligible(owner.connection)
-        and owner._named_stop_token is None
         and owner._guest_stop_token is None
         and runtime_safeguard.current() is None
         and history_recovery.FENCE.get() is None
@@ -8128,7 +8127,6 @@ def launch_client(path, data, args, version, exported, owner=None):
                 if (
                     type(owner) is workspace_service.Owner
                     and args.command in ("start", "reset", "web")
-                    and owner._named_stop_token is None
                     and owner._guest_stop_token is None
                 ):
                     _offer_to_wait(path, data, owner)
@@ -8184,7 +8182,6 @@ def launch_client(path, data, args, version, exported, owner=None):
                 and owner.ready is True
                 and owner.closing is True
                 and owner.clients == 0
-                and owner._named_stop_token is None
                 and owner._guest_stop_token is None
                 and runtime_safeguard.current() is None
                 else None

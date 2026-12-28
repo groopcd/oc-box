@@ -100,11 +100,6 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
                 with box.workspace_service.attach(box, self.path, data):
                     self.fail("An affected native service accepted a client lease.")
-            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
-                with box.workspace_service._attach_control(
-                    box, self.path, data, named=object()
-                ):
-                    self.fail("An affected native service accepted a named lease.")
             preflight.assert_not_called()
             socket.assert_not_called()
 

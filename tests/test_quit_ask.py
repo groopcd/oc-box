@@ -172,7 +172,7 @@ class QuitOrderTests(unittest.TestCase):
     def test_the_question_precedes_every_stop_step(self):
         for label, stop_token, expected in (
             ("owner", None, ["wait_clients", "ask", "cancel", "settle", "sync"]),
-            ("studio stop", "named", ["wait_clients", "cancel", "settle", "sync"]),
+            ("studio stop", "guest", ["wait_clients", "cancel", "settle", "sync"]),
         ):
             with self.subTest(label):
                 events = []
@@ -187,8 +187,7 @@ class QuitOrderTests(unittest.TestCase):
                     closing=True,
                     ready=True,
                     child=None,
-                    _named_stop_token=stop_token,
-                    _guest_stop_token=None,
+                    _guest_stop_token=stop_token,
                 )
                 data = {
                     "home": "/home/example",

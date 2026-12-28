@@ -2670,7 +2670,6 @@ class Owner:
         *,
         image_preview=False,
         ui_bridge=False,
-        named_stop_token=None,
         guest_stop_token=None,
     ):
         if type(image_preview) is not bool:
@@ -2688,8 +2687,6 @@ class Owner:
         self.child = None
         self.listener = None
         self.bound = False
-        self._named_stop_token = named_stop_token
-        self._named_control = None
         self._guest_stop_token = guest_stop_token
         self._guest_proof = None
         self._engine_env = None
@@ -2700,7 +2697,6 @@ class Owner:
         _require_runtime_release(self.data.get("opencode_version"))
         # The caller owns the lifecycle lock. A refused connection is stale;
         # a live controller must never be replaced by a new server.
-        named = self._named_stop_token is not None
         guest = self._guest_stop_token is not None
         safeguard = getattr(box, "runtime_safeguard", None)
         guarded = safeguard.current() if safeguard else None
@@ -2708,13 +2704,7 @@ class Owner:
         # Request threads do not inherit Admission. Keep only the verified
         # Podman environment, never in a reply.
         self._engine_env = pinned.copy() if pinned is not None else None
-        if named and guarded:
-            # These startup envelopes were verified separately. Do not waive
-            # either exact readiness check to let one masquerade as the other.
-            raise box.BoxError(
-                "Named HTTPS cannot use the guarded workspace owner contract yet."
-            )
-        if guest and (named or guarded or self._guest_proof is not None):
+        if guest and (guarded or self._guest_proof is not None):
             raise box.BoxError("This workspace owner cannot supply Studio guest proof.")
         live = live_connection()
         if guest and (
@@ -2725,10 +2715,10 @@ class Owner:
             raise box.BoxError(
                 "Studio guest proof cannot replace a workspace controller."
             )
-        if (named and (self.address.exists() or self.address.is_symlink())) or (
+        if (
             live is not None
             and live.get("workspace") == self.data["id"]
-            and (named or live.get("web_mode") == _NAMED_ONLY)
+            and live.get("web_mode") == _NAMED_ONLY
         ):
             raise box.BoxError(
                 "Named workspace mode cannot replace an existing controller."
@@ -2750,9 +2740,8 @@ class Owner:
                         "A private workspace service already owns this workspace."
                     )
         script = (box.PACKAGE / "opencode_v2_io.py").read_text()
-        execution_data = self.data
         worker = [*_SYSTEM_PYTHON_HELPER, "-c", script, "lease", box.CONTAINER_OPENCODE]
-        if not (named or guest):
+        if not guest:
             if __package__:
                 from . import native_tabs
             else:
@@ -2762,33 +2751,6 @@ class Owner:
             )
             if port:
                 worker.append(str(port))
-        if named:
-            if __package__:
-                from . import web_named_protocol
-            else:
-                import web_named_protocol
-            try:
-                if self.bound or self._named_control is not None:
-                    raise web_named_protocol.OwnerLeaseError()
-                self._named_control = web_named_protocol.NamedControl(
-                    self, self._named_stop_token
-                )
-                execution_data = self._named_control.pinned_data()
-                worker = self._named_control.worker_arguments(
-                    script, box.CONTAINER_OPENCODE
-                )
-            except (
-                box.BoxError,
-                OSError,
-                ValueError,
-                KeyError,
-                TypeError,
-                AttributeError,
-                RecursionError,
-            ):
-                raise box.BoxError(
-                    "Named workspace owner could not be verified."
-                ) from None
         if guest:
             if __package__:
                 from . import web_studio_guest_owner, workspace_control
@@ -2814,7 +2776,7 @@ class Owner:
                     "Studio guest original workspace owner could not be verified."
                 ) from None
         else:
-            command = box.exec_command(execution_data, worker)
+            command = box.exec_command(self.data, worker)
         self.errors = box.captured_output(private=True)
         self.error_file = self.errors.__enter__()
         try:
@@ -2854,27 +2816,7 @@ class Owner:
                     raise box.BoxError(
                         "Invalid private workspace service readiness response."
                     )
-            if named:
-                try:
-                    if not output.endswith(b"\n") or output.count(b"\n") != 1:
-                        raise web_named_protocol.OwnerLeaseError()
-                    self.connection = validate_endpoint(
-                        json.loads(output, object_pairs_hook=web_named_protocol._unique)
-                    )
-                    self._named_control.seal(self.connection)
-                except (
-                    OSError,
-                    ValueError,
-                    KeyError,
-                    TypeError,
-                    AttributeError,
-                    RecursionError,
-                ):
-                    raise box.BoxError(
-                        "Named workspace owner could not be verified."
-                    ) from None
-                self.connection["web_mode"] = _NAMED_ONLY
-            elif guest:
+            if guest:
                 try:
                     if time.monotonic() >= deadline:
                         raise web_studio_guest_owner.GuestOwnerError()
@@ -2948,12 +2890,7 @@ class Owner:
                 else {"available": False}
             )
             self.token = CONNECTION.set(self.connection)
-            if (
-                not named
-                and not guest
-                and not guarded
-                and isinstance(self.child, subprocess.Popen)
-            ):
+            if not guest and not guarded and isinstance(self.child, subprocess.Popen):
                 self._live_worker_token = _LIVE_WORKER_CONNECTION.set(self.connection)
             self.listener = socket.socket(socket.AF_UNIX)
             self.listener.bind(str(self.address))
@@ -3012,7 +2949,6 @@ class Owner:
             return (
                 self.ready
                 and not self.closing
-                and self._named_stop_token is None
                 and self._guest_stop_token is None
                 and self.bound
                 and self.listener is not None
@@ -3150,11 +3086,6 @@ class Owner:
                 )
                 if uid != os.getuid():
                     return
-                if self._named_control is not None:
-                    # Indistinguishable legacy attach/info clients cannot
-                    # receive the private credential from a named-only owner.
-                    self._named_control.serve(stream)
-                    return
                 stream.settimeout(5)
                 request = read_control(stream)
                 with self.condition:
@@ -3234,8 +3165,6 @@ class Owner:
                 and self._guest_proof is proof
                 and self._guest_stop_token is not None
                 and self._guest_stop_token == proof.stop_token
-                and self._named_stop_token is None
-                and self._named_control is None
                 and self.listener is None
                 and not self.bound
                 and not hasattr(self, "token")
@@ -3339,7 +3268,7 @@ class AttachedControl:
 
 
 @contextlib.contextmanager
-def _attach_control(box, path, data, *, named=None, create_runtime=True, holder=None):
+def _attach_control(box, path, data, *, create_runtime=True, holder=None):
     """Hold the original connected stream, never acquire a second lease.
 
     Borrowers must not close it, read additional replies, or treat a same-user
@@ -3348,65 +3277,54 @@ def _attach_control(box, path, data, *, named=None, create_runtime=True, holder=
     _require_runtime_release(data.get("opencode_version"))
     safeguard = getattr(box, "runtime_safeguard", None)
     engine_env = None
-    inspected = None
-    if named is None:
-        if safeguard and data.get("devices"):
-            engine_env = safeguard.client_engine(box, path, data)
-        inspected = validate_workspace(
-            box,
-            path,
-            data,
-            **({"engine_env": engine_env} if engine_env is not None else {}),
-        )
+    if safeguard and data.get("devices"):
+        engine_env = safeguard.client_engine(box, path, data)
+    inspected = validate_workspace(
+        box,
+        path,
+        data,
+        **({"engine_env": engine_env} if engine_env is not None else {}),
+    )
     stream = socket.socket(socket.AF_UNIX)
     try:
         stream.settimeout(_ATTACH_REPLY_TIMEOUT)
         stream.connect(
-            str(
-                socket_path(box, data, **({} if create_runtime else {"create": False}))
-                if named is None
-                else named.owner.address
-            )
+            str(socket_path(box, data, **({} if create_runtime else {"create": False})))
         )
         peer_pid, uid, _ = struct.unpack(
             "3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         )
         if uid != os.getuid():
             raise box.BoxError("Private workspace controller belongs to another user.")
-        if named is not None:
-            connection = named.exchange(stream, peer_pid)
-        else:
-            connection = _legacy_attachment(box, data, stream, holder)
-            if safeguard:
-                engine_env = safeguard.bind_client(
-                    box,
-                    path,
-                    data,
-                    connection,
-                    **({"engine_env": engine_env} if engine_env is not None else {}),
+        connection = _legacy_attachment(box, data, stream, holder)
+        if safeguard:
+            engine_env = safeguard.bind_client(
+                box,
+                path,
+                data,
+                connection,
+                **({"engine_env": engine_env} if engine_env is not None else {}),
+            )
+        if (
+            not connection.get("_runtime_digest")
+            and getattr(box, "is_standalone", lambda _d: False)(data)
+            and data.get("verify_runtime") is True
+        ):
+            standalone_digest = _standalone_verified_digest(box, data)
+            if not standalone_digest:
+                raise box.BoxError(
+                    "Standalone workspace with --verify-runtime has no verified SHA-256 digest; refusing to attach."
                 )
+            connection["_runtime_digest"] = standalone_digest
+            connection["_runtime_layout"] = "npm-global"
             if (
-                not connection.get("_runtime_digest")
-                and getattr(box, "is_standalone", lambda _d: False)(data)
-                and data.get("verify_runtime") is True
+                isinstance(inspected, dict)
+                and isinstance(inspected.get("Id"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", inspected["Id"])
             ):
-                standalone_digest = _standalone_verified_digest(box, data)
-                if not standalone_digest:
-                    raise box.BoxError(
-                        "Standalone workspace with --verify-runtime has no verified SHA-256 digest; refusing to attach."
-                    )
-                connection["_runtime_digest"] = standalone_digest
-                connection["_runtime_layout"] = "npm-global"
-                if (
-                    isinstance(inspected, dict)
-                    and isinstance(inspected.get("Id"), str)
-                    and re.fullmatch(r"[0-9a-f]{64}", inspected["Id"])
-                ):
-                    connection["_runtime_container"] = inspected["Id"]
+                connection["_runtime_container"] = inspected["Id"]
     except (OSError, ValueError) as exc:
         stream.close()
-        if named is not None:
-            raise
         raise box.BoxError(
             "No ready live OpenCode 2.x workspace service. Start oc-box or 'oc-box web' first; no credentials were refreshed."
         ) from exc
