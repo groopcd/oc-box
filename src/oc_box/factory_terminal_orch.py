@@ -245,9 +245,7 @@ def _named(run):
 
 
 def _review_lines(review):
-    lines = [
-        f"  Reviewer {review['agent_id'][1:]}: {_DECISIONS[review['decision']]}"
-    ]
+    lines = [f"  Reviewer {review['agent_id'][1:]}: {_DECISIONS[review['decision']]}"]
     if review["notes"]:
         lines.append(_quote(review["notes"]))
     for finding in review["findings"]:
@@ -341,7 +339,7 @@ def _result_text(run):
     if not result["checks"]:
         lines.append(f"  {protocol.NOT_TESTED_TEXT}")
     for check in result["checks"]:
-        line = f"  {_one(check['name'])}: {check['state']}"
+        line = f"  {_one(protocol.check_name(check))}: {check['state']}"
         if check["baseline"] != "not-run":
             line += f" · on the base commit: {check['baseline']}"
         lines.append(line)

@@ -381,8 +381,10 @@ def _print_run(protocol, run):
             print(f"  {task['id']} {task['name']}: {_indent(task['goal'])}{paths}")
         for check in plan["checks"]:
             tried = protocol.BASELINE_TEXT.get(check.get("baseline"))
-            name = check["name"] + (f" ({tried})" if tried else "")
+            name = protocol.check_name(check) + (f" ({tried})" if tried else "")
             print(f"  Check {name}: {command_text(check['argv'])}")
+            if check.get("required") and check.get("baseline") == "failed":
+                print("    " + protocol.REQUIRED_FAILS_TEXT)
             if "replaced" in check:
                 before = command_text(check["replaced"])
                 print(f"    {protocol.CHECK_REPLACED_TEXT}: {before}")
@@ -525,7 +527,9 @@ def _print_result(protocol, run, result):
             "" if check["baseline"] == "not-run" else f", on base {check['baseline']}"
         )
         # What is left of the checks after a restart is one line, not a check.
-        label = check["name"] if result["details_lost"] else f"Check {check['name']}"
+        label = check["name"]
+        if not result["details_lost"]:
+            label = f"Check {protocol.check_name(check)}"
         print(f"  {label}: {check['state']}{base}")
         for line in replaced_lines(check):
             print(line)

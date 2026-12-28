@@ -346,6 +346,13 @@ CHECK_REPLACED_TEXT = "The planner replaced"
 CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
 # For a result's replaced check whose commands a restart lost.
 CHECK_LOST_TEXT = "The planner replaced a check; its commands were not kept."
+# Marks a check the user requires of every run.
+REQUIRED_TEXT = "yours"
+# Under one of those in a plan that fails on the unchanged code.
+REQUIRED_FAILS_TEXT = (
+    "The result can only be applied if the agents make your check pass, so the "
+    "run waits for your approval."
+)
 # A plan's list of the MCP servers builders get (``setup``).
 SERVERS_TITLE = "MCP servers for builders"
 SERVERS_WARNING = (
@@ -610,6 +617,12 @@ def round_text(kind, fixes, outcome, why=""):
         text = "did not finish, so the previous result is kept"
     text = f"{named} {text}."
     return f"{text} {why}" if why else text
+
+
+def check_name(check):
+    """A check's name as screens show it, marking the user's own."""
+    mark = f" ({REQUIRED_TEXT})" if check.get("required") else ""
+    return check["name"] + mark
 
 
 def offered(run, kind):
@@ -902,12 +915,14 @@ def required_check(value):
 
 def _viewed_check(value):
     # ``baseline`` says how it did on the unchanged code; an older coordinator
-    # sends none. ``replaced`` is the command the planner changed, and
-    # ``restored`` marks one it left out of its revision.
+    # sends none. ``replaced`` is the command the planner changed,
+    # ``restored`` marks one it left out of its revision and ``required`` one of
+    # the user's own.
     optional = {
         "baseline": _choice(BASELINES),
         "replaced": _ARGV,
         "restored": _bool,
+        "required": _yes,
     }
     fields = _CHECK_FIELDS
     if type(value) is dict:
@@ -1016,7 +1031,8 @@ _NOTE = _object(
 
 
 def _result_check(value):
-    # ``replaced`` is the command the planner changed; empty once a restart lost it.
+    # ``replaced`` is the command the planner changed; empty once a restart lost
+    # it. ``required`` marks one of the user's own.
     fields = {
         "name": _text(NAME_BYTES, empty=False),
         "argv": _list(_text(ARG_BYTES), ARGS),
@@ -1024,8 +1040,9 @@ def _result_check(value):
         "baseline": _choice(BASELINES),
         "exit": _null_or(_int(-255, 255)),
     }
-    if type(value) is dict and "replaced" in value:
-        fields = {**fields, "replaced": _list(_text(ARG_BYTES), ARGS)}
+    if type(value) is dict:
+        optional = {"replaced": _list(_text(ARG_BYTES), ARGS), "required": _yes}
+        fields |= {key: optional[key] for key in optional if key in value}
     return _object(fields)(value)
 
 

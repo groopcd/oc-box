@@ -236,6 +236,7 @@ def _checked(ctx, result, carried=None):
             "baseline": check.get("baseline", "not-run"),
             "exit": None,
             **({"replaced": list(check["replaced"])} if "replaced" in check else {}),
+            **({"required": True} if check.get("required") else {}),
         }
         for check in ctx.checks
     ]
@@ -637,6 +638,8 @@ def _reviewed_check(check):
     told = {key: check[key] for key in ("name", "state", "baseline")}
     if "replaced" in check:
         told |= {"command": check["argv"], "replaced_command": check["replaced"]}
+    if check.get("required"):
+        told |= {"command": check["argv"], "required": True}
     return told
 
 
@@ -676,6 +679,12 @@ def _review_prompt(ctx, result, diff):
             "check's state says nothing about what only replaced_command ran. "
             "Compare the two, and report it as a finding where command leaves out "
             "tests or steps that matter."
+        )
+    if any(check.get("required") for check in result["checks"]):
+        added += (
+            " Checks with required true are the user's own and their commands are "
+            "fixed: look for changes that make such a check pass without doing the "
+            "work, such as edits to the files or tools it runs."
         )
     merged = {agent for agent, _ in ctx.results}
     if dropped := [task["id"] for task in ctx.tasks if task["id"] not in merged]:

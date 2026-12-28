@@ -618,6 +618,27 @@ class VerifyTests(SeamFixture):
             )
             self.assertNotIn("command", kept)
 
+    def test_required_checks_run_first_and_reviewers_are_told_they_are_fixed(self):
+        # The second check finds what the first one left: required ones come
+        # first, so no other check can prepare the copy for them.
+        ctx = self.context(
+            FIRST, checks=[["test", "!", "-e", "marker"], ["touch", "marker"]]
+        )
+        ctx.checks[0]["required"] = True
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        first, second = ctx.result["checks"]
+        self.assertEqual((first["required"], first["state"]), (True, "passed"))
+        self.assertNotIn("required", second)
+        for reviewer in ("r1", "r2"):
+            prompt = ctx.prompts[reviewer]
+            self.assertIn("the user's own and their commands are fixed", prompt)
+            material = next(x for x in prompt.split("\n") if x.startswith('{"goal"'))
+            told, _ = json.loads(material)["checks"]
+            self.assertEqual(
+                (told["required"], told["command"]),
+                (True, ["test", "!", "-e", "marker"]),
+            )
+
     def test_a_replaced_check_that_fails_still_blocks_apply(self):
         ctx = self.context(FIRST, checks=[["false"]])
         ctx.checks[0]["replaced"] = ["true"]

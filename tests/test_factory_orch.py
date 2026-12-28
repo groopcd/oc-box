@@ -101,6 +101,7 @@ class Engines:
         self.override = {}
         self.replies = {}  # agent: its final answer, if not "done"
         self.plan = plan()
+        self.plans = []  # the planner's replies before ``plan``, one a prompt
         self.base_fails = set()  # commands that do not pass on the unchanged code
         self.revised = None  # what a planner replies when its checks did not pass
         self.prompts = {}  # (run, agent): what it was asked
@@ -191,7 +192,8 @@ class Engines:
             sent = self.agents[key][2]
         reply = self.replies.get(agent, "done")
         if agent == "planner":
-            reply = f"```json\n{json.dumps(self.plan)}\n```"
+            planned = self.plans.pop(0) if self.plans else self.plan
+            reply = f"```json\n{json.dumps(planned)}\n```"
             asked = self.prompts.get(key, [""])[-1]
             if self.revised is not None and "revise the checks" in asked:
                 reply = self.revised
@@ -2087,6 +2089,118 @@ class PlannedCheckTests(OrchestratorCase):
         self.assertEqual(self.engines.called("open", "t1"), [])
 
 
+class RequiredCheckTests(OrchestratorCase):
+    """The user's own checks, which no agent can change."""
+
+    UNIT = {"name": "Unit", "argv": ["true"]}
+
+    def require(self, name="mine", *argv, protect=()):
+        check = {"name": name, "argv": list(argv or ("make", "mine"))}
+        check["protect"] = list(protect)
+        factory_orch_daemon.required_checks(self.registration, add=check)
+
+    def planned(self, *checks, **changes):
+        self.engines.plan = {**plan(), "checks": list(checks)}
+        run_id = self.start(approval="ask", **changes)
+        return run_id, self.in_state(run_id, "awaiting_plan")
+
+    def prompted(self, run_id, agent):
+        return self.engines.prompts[run_id, agent]
+
+    def shown(self, run):
+        return [
+            (c["name"], c["argv"], c.get("required", False), c["baseline"])
+            for c in run["plan"]["checks"]
+        ]
+
+    def test_they_run_first_and_are_marked_for_every_surface(self):
+        self.require()
+        run_id, run = self.planned(self.UNIT)
+        self.assertEqual(
+            self.shown(run),
+            [
+                ("mine", ["make", "mine"], True, "passed"),
+                ("Unit", ["true"], False, "passed"),
+            ],
+        )
+        tried = [args["argv"] for args in self.engines.called("stage-check")]
+        self.assertEqual(tried, [["make", "mine"], ["true"]])
+        asked = self.prompted(run_id, "planner")[0]
+        self.assertIn('"mine": ["make", "mine"]', asked)
+        self.assertIn("at most 3 more", asked)
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.in_state(run_id, "ready")
+        built = self.prompted(run_id, "t1")[0]
+        self.assertIn('"mine": ["make", "mine"] (passes on the unchanged code)', built)
+
+    def test_the_planner_cannot_drop_rename_or_crowd_them_out(self):
+        self.require()
+        # The same command under another name is a duplicate, and dropped.
+        run_id, run = self.planned({"name": "Same", "argv": ["make", "mine"]})
+        self.assertEqual([c["name"] for c in run["plan"]["checks"]], ["mine"])
+        self.assertEqual(len(self.prompted(run_id, "planner")), 1)
+        self.call("orch_stop", run_id=run_id)
+
+        taken = {**plan(), "checks": [{"name": "mine", "argv": ["true"]}]}
+        self.engines.plans = [taken]
+        run_id, run = self.planned(self.UNIT)
+        self.assertEqual([c["name"] for c in run["plan"]["checks"]], ["mine", "Unit"])
+        self.assertIn("is named mine", self.prompted(run_id, "planner")[1])
+        self.call("orch_stop", run_id=run_id)
+
+        for name in ("b", "c"):
+            self.require(name, "make", name)
+        three = [self.UNIT, {"name": "Two", "argv": ["false"]}]
+        self.engines.plan = {**plan(), "checks": three}
+        run_id = self.start(approval="ask")
+        self.assertEqual(self.in_state(run_id, "failed")["reason"], "plan")
+        self.assertIn("at most 1", self.prompted(run_id, "planner")[1])
+
+    def test_a_revision_cannot_touch_them(self):
+        self.require()
+        self.engines.base_fails = {("make", "nope")}
+        self.engines.revised = [
+            {"name": "mine", "argv": ["true"]},
+            {"name": "Other", "argv": ["make", "mine"]},
+            {"name": "Unit", "argv": ["true"]},
+        ]
+        run_id, run = self.planned({"name": "Unit", "argv": ["make", "nope"]})
+        self.assertEqual(
+            self.shown(run),
+            [
+                ("mine", ["make", "mine"], True, "passed"),
+                ("Unit", ["true"], False, "passed"),
+            ],
+        )
+        again = self.prompted(run_id, "planner")[1]
+        self.assertNotIn('"name": "mine"', again)
+        self.assertIn("at most 3 checks", again)
+
+    def test_one_that_fails_already_holds_a_run_that_would_start_at_once(self):
+        self.require()
+        self.engines.base_fails = {("make", "mine")}
+        self.engines.plan = plan(checks=0)
+        run_id = self.start(approval="start")
+        run = self.in_state(run_id, "awaiting_plan")
+        self.assertEqual(run["plan"]["checks"][0]["baseline"], "failed")
+        # The planner is asked about its own checks only.
+        self.assertEqual(len(self.prompted(run_id, "planner")), 1)
+        self.assertEqual(self.engines.called("open", "t1"), [])
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.in_state(run_id, "ready")
+
+    def test_a_damaged_list_refuses_the_start(self):
+        self.require()
+        saved = self.registration.parent / "factory" / protocol.REQUIRED_FILE
+        saved.write_text("{}")
+        self.refused("orch-checks", "orch_start", **self.start_arguments())
+        saved.chmod(0o644)
+        self.refused("orch-checks", "orch_start", **self.start_arguments())
+        self.assertEqual(self.call("orch_snapshot")["runs"], [])
+        saved.unlink()
+        self.in_state(self.start(), "ready")
+
+
 class PlannedSetupTests(OrchestratorCase):
     """The plan says what builders get of the workspace's MCP servers."""
 
@@ -3511,9 +3625,7 @@ class RoundFoundationTests(RoundCase):
         ops = self.engines.ops[before:]
         init = next(args for op, args in ops if op == "init")
         self.assertEqual(init["mode"], "tool")
-        self.assertEqual(
-            init["budget"], {"requests": 150, "tokens": 4_000_000}
-        )
+        self.assertEqual(init["budget"], {"requests": 150, "tokens": 4_000_000})
         self.assertIn(("stage-round", {"head": HEAD}), ops)
         self.until(lambda: ("end", {"keep": True}) in self.engines.ops[before:])
 
@@ -3581,8 +3693,10 @@ class RoundFoundationTests(RoundCase):
                 self.round(run_id, body, wait=not held)
                 if held:
                     self.until(
-                        lambda: self.engines.agents.get((run_id, "r1"), [0, 0, 0])[2]
-                        and self.view(run_id)["state"] == "building"
+                        lambda: (
+                            self.engines.agents.get((run_id, "r1"), [0, 0, 0])[2]
+                            and self.view(run_id)["state"] == "building"
+                        )
                     )
                     link = self.engines.agents[run_id, "r1"][0]
                     if name == "stop":
@@ -3626,9 +3740,7 @@ class RoundFoundationTests(RoundCase):
         self.engines.hold.add("r1")
         self.round(run_id, candidate(agent=True), wait=False)
         self.until(lambda: self.engines.agents.get((run_id, "r1"), [0, 0, 0])[2])
-        self.refused(
-            "not-stoppable", "orch_stop_agent", run_id=run_id, agent_id="t1"
-        )
+        self.refused("not-stoppable", "orch_stop_agent", run_id=run_id, agent_id="t1")
         self.refused("not-stoppable", "orch_discard", run_id=run_id)
         self.refused("shutdown-active", "orch_shutdown")
         self.call("orch_stop", run_id=run_id)
@@ -3909,8 +4021,9 @@ class FixRoundTests(RoundCase):
         self.assertEqual(
             result_["earlier"][0]["reviews"][0]["decision"], "changes-requested"
         )
-        self.assertEqual(self.saved(run_id)["reviews"][1]["decision"],
-                         "changes-requested")
+        self.assertEqual(
+            self.saved(run_id)["reviews"][1]["decision"], "changes-requested"
+        )
         apply = {"run_id": run_id, "head": HEAD2, "result_round": 1}
         apply |= {"ack_flags": False, "ack_findings": False}
         self.refused("ack-required", "orch_apply", **apply)
@@ -3933,7 +4046,9 @@ class FixRoundTests(RoundCase):
         run = self.fixed_run(run_id)
         self.assertEqual(run["round"]["outcome"], "empty")
         self.assertIn("removed every change", run["round"]["text"])
-        self.assertEqual(self.kept(run_id)[0]["result"]["head"], before[0]["result"]["head"])
+        self.assertEqual(
+            self.kept(run_id)[0]["result"]["head"], before[0]["result"]["head"]
+        )
 
     def test_the_message_of_a_round_not_adopted_stays_to_be_sent_again(self):
         run_id = self.done(findings=True)
@@ -3946,9 +4061,7 @@ class FixRoundTests(RoundCase):
         self.assertIn(protocol.UNUSED_TEXT, shown)
         self.assertIn(f"oc-box factory fix {run_id} --again", shown)
         self.fixed = {"head": HEAD2, "changed": ["a"], "changed_total": 1}
-        self.assertIn(
-            "started", cli("fix", message=False, again=True, confirm=True)
-        )
+        self.assertIn("started", cli("fix", message=False, again=True, confirm=True))
         run = self.ran(run_id)
         self.assertEqual(run["result"]["asked"], ["Greet by name."])
         self.assertEqual(run["result"]["unused_message"], "")
@@ -4080,9 +4193,7 @@ class FixRoundTests(RoundCase):
         self.engines.hold.add("resolver")
         self.fix(run_id)
         self.until(lambda: self.engines.agents.get((run_id, "resolver"), [0, 0, 0])[2])
-        self.engines.idle(
-            "resolver", run=run_id, outcome="failed", spent="run-tokens"
-        )
+        self.engines.idle("resolver", run=run_id, outcome="failed", spent="run-tokens")
         run = self.orchestrator.runs[run_id]
         self.until(lambda: not run.driving)
         view = self.viewed(run_id)
@@ -4256,9 +4367,7 @@ class VerifyRoundTests(RoundCase):
         )
         self.assertEqual(len(self.engines.called("stage-check")), checks)
         self.assertNotIn("verify", self.offered(run_id))
-        self.refused(
-            "not-offered", "orch_verify", run_id=run_id, head=HEAD, round=2
-        )
+        self.refused("not-offered", "orch_verify", run_id=run_id, head=HEAD, round=2)
 
     def test_no_check_is_rerun_before_its_first_run_is_confirmed_over(self):
         def lost(link, args):
