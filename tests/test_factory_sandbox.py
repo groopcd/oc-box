@@ -1197,7 +1197,7 @@ class KernelSandboxTests(SandboxCase):
         script = (
             "import socket, threading\n"
             "server = socket.create_server(('127.0.0.1', 4001))\n"
-            "threading.stack_size(65536)\n"
+            "threading.stack_size(131072)\n"  # the least arm64 takes
             "release = threading.Event()\n"
             "try:\n"
             "    while True:\n"
