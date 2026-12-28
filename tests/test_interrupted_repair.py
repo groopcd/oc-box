@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
 import json
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -781,6 +782,38 @@ class GuidedRepairTest(unittest.TestCase):
             self.assertRaisesRegex(repair.Unverified, "^specific$"),
         ):
             owner.worker("interrupted_repair_observer.py", {})
+
+    def test_discovery_looks_messages_up_per_session_not_by_scanning_them(self):
+        # The native indexes; with them SQLite otherwise starts from the messages.
+        indexes = (
+            "session_message (session_id, seq)",
+            "session_message (session_id, type, seq)",
+            "session_message (session_id, time_created, id)",
+            "session_message (time_created)",
+            "session_v2 (parent_id, time_updated)",
+            "job (session_id)",
+            "job (child_session_id)",
+            "job (id)",
+        )
+        jobs = repair.interrupted_repair_jobs
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            _create_schema(db, _SCHEMA_242)
+            for number, columns in enumerate(indexes):
+                db.execute(f"CREATE INDEX index_{number} ON {columns}")
+            capabilities = observer._probe_schema(db)
+            schema = jobs._probe_job_schema(db)
+            statements = []
+            db.set_trace_callback(statements.append)
+            db.execute(observer._discovery_sql(capabilities), ("/demo", 65))
+            jobs._count_jobless_unfinished_subagents(db, schema, "/demo", limit=5)
+            db.set_trace_callback(None)
+            queries = [text for text in statements if "session_message AS m" in text]
+            self.assertEqual(len(queries), 2)
+            for query in queries:
+                plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + query)]
+                self.assertFalse(
+                    [s for s in plan if re.match(r"SCAN (TABLE \w+ AS )?m\b", s)], plan
+                )
 
     def test_bad_flag_is_refused_before_journal_or_dispatch(self):
         for command in ("purge", "credentials", "tui"):
