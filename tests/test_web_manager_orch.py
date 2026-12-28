@@ -337,7 +337,7 @@ class StudioOrchestratorTests(_StudioCase):
             "orch-unsupported",
         )
         self.fake("unavailable")
-        self.assertIn("Linux 7.1", self.read(self.text("view"))["sandbox"])
+        self.assertIn("Linux 6.12", self.read(self.text("view"))["sandbox"])
 
     def test_a_stopped_factory_lists_its_saved_runs_and_starts_nothing(self):
         rows = [{"id": "F-" + "1" * 16, "title": "F-" + "1" * 16}]

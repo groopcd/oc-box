@@ -31,10 +31,12 @@ import threading
 import time
 
 
-MIN_KERNEL = (7, 1)
-# Shipped by Linux 7.1. ABI 9 adds the Unix socket path rule; with an older ABI an
-# agent could reach a socket that sits in a visible system folder.
-MIN_LANDLOCK_ABI = 9
+MIN_KERNEL = (6, 12)
+# ABI 6 (Linux 6.12) keeps signals and abstract sockets inside. ABI 9 (Linux 7.1)
+# adds the path rule for Unix sockets. Below that nothing keeps a command from a
+# socket that sits in a visible system folder, so it may not create one at all.
+MIN_LANDLOCK_ABI = 6
+UNIX_RULE_ABI = 9
 REFUSED_EXIT = 78
 SANDBOX_UID = 1000
 # Processes and threads of one launch, well below the container's own limit.
@@ -46,8 +48,8 @@ COMMAND_LIMITS = "/run/oc-box-command-limits"
 
 REASONS = {
     "platform": "The agent sandbox needs Linux on x86_64.",
-    "kernel": "The agent sandbox needs Linux 7.1 or later.",
-    "landlock": "The agent sandbox needs Landlock ABI 9 or later to be enabled.",
+    "kernel": "The agent sandbox needs Linux 6.12 or later.",
+    "landlock": "The agent sandbox needs Landlock ABI 6 or later to be enabled.",
     "userns": "The agent sandbox needs unprivileged user namespaces in this container.",
     "mounts": "The agent sandbox could not set up its private mounts.",
     "network": "The agent sandbox could not set up its private network.",
@@ -274,18 +276,26 @@ def landlock_abi():
         return 0
 
 
+def unix_sockets(abi):
+    """Whether a command may create Unix sockets: only where Landlock keeps them
+    from a socket outside the sandbox."""
+    return abi >= UNIX_RULE_ABI
+
+
 def check_host(*, platform=None, machine=None, release=None, abi=None):
-    """Refuse hosts that cannot enforce the whole sandbox."""
+    """Refuse hosts that cannot enforce the whole sandbox; return the Landlock ABI."""
     if (platform or sys.platform) != "linux" or (
         machine or os.uname().machine
     ) != "x86_64":
         raise Refused("platform")
     if not kernel_supported(os.uname().release if release is None else release):
         raise Refused("kernel")
-    if (landlock_abi() if abi is None else abi) < MIN_LANDLOCK_ABI:
+    abi = landlock_abi() if abi is None else abi
+    if abi < MIN_LANDLOCK_ABI:
         raise Refused("landlock")
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise Refused("kernel")
+    return abi
 
 
 # ---- policy -----------------------------------------------------------------
@@ -522,8 +532,12 @@ _SELF_ONLY = {
 }
 
 
-def seccomp_program():
-    """Classic BPF as (code, jump-true, jump-false, value) tuples."""
+def seccomp_program(*, unix):
+    """Classic BPF as (code, jump-true, jump-false, value) tuples.
+
+    Without ``unix`` no new Unix socket can be had: none from ``socket``, and only
+    pairs that stay joined to each other.
+    """
     source = []
 
     def argument(index):
@@ -578,20 +592,25 @@ def seccomp_program():
         (_RET, _EPERM),
     )
     # socketpair: Unix only (other families can offer it too).
-    rule(
-        53,
-        argument(0),
-        (_JEQ, 1, None, "pair-deny"),
-        (_RET, _ALLOW),
-        "pair-deny",
-        (_RET, _EPERM),
-    )
+    pair = [argument(0), (_JEQ, 1, None, "pair-deny")]
+    if not unix:
+        # A datagram pair, which SOCK_RAW makes too, can be connected again, to
+        # any path. Stream and seqpacket pairs keep their peer.
+        pair += [
+            argument(1),
+            (_AND, 0xF),
+            (_JEQ, 1, "pair-allow", None),
+            (_JEQ, 5, "pair-allow", None),
+            (_RET, _EPERM),
+            "pair-allow",
+        ]
+    rule(53, *pair, (_RET, _ALLOW), "pair-deny", (_RET, _EPERM))
     # socket: Unix, route netlink, and plain TCP or UDP. This rules out MPTCP,
     # which Landlock network rules do not see, and vsock or packet sockets.
     rule(
         41,
         argument(0),
-        (_JEQ, 1, "sock-allow", None),
+        *([(_JEQ, 1, "sock-allow", None)] if unix else []),
         (_JEQ, 16, "netlink", None),
         (_JEQ, 2, "inet", None),
         (_JEQ, 10, "inet", None),
@@ -890,7 +909,9 @@ def _drop_capabilities():
     _prctl(38, 1)  # PR_SET_NO_NEW_PRIVS
 
 
-def _apply_landlock(rules):
+def _apply_landlock(rules, abi):
+    handled = ALL_RIGHTS if unix_sockets(abi) else ALL_RIGHTS & ~RESOLVE_UNIX
+
     class Ruleset(ctypes.Structure):
         _fields_ = [
             ("handled_access_fs", ctypes.c_uint64),
@@ -902,7 +923,7 @@ def _apply_landlock(rules):
         _pack_ = 1
         _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
 
-    attributes = Ruleset(ALL_RIGHTS, 0, _SCOPES)
+    attributes = Ruleset(handled, 0, _SCOPES)
     ruleset = _syscall(
         _SYS_LANDLOCK_CREATE,
         ctypes.byref(attributes),
@@ -921,7 +942,9 @@ def _apply_landlock(rules):
             try:
                 if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
                     rights &= _FILE_RIGHTS
-                rule = PathRule(rights, descriptor)
+                if not rights & handled:  # the kernel refuses an empty rule
+                    continue
+                rule = PathRule(rights & handled, descriptor)
                 _syscall(_SYS_LANDLOCK_ADD, ruleset, 1, ctypes.byref(rule), 0)
             finally:
                 os.close(descriptor)
@@ -1024,7 +1047,7 @@ def _discard_standard_streams():
     os.close(null)
 
 
-def _start_forwarder(forwards, api_fd, server_port, unrelated, limits, resolver):
+def _start_forwarder(forwards, api_fd, server_port, unrelated, limits, resolver, abi):
     """Fork a byte forwarder that may only reach the given coordinator sockets.
 
     It stays outside the command's Landlock domain, so the command can neither
@@ -1072,10 +1095,11 @@ def _start_forwarder(forwards, api_fd, server_port, unrelated, limits, resolver)
         _drop_capabilities()
         step = "landlock"
         _apply_landlock(
-            [(descriptor, RESOLVE_UNIX) for descriptor in forwards.values()]
+            [(descriptor, RESOLVE_UNIX) for descriptor in forwards.values()], abi
         )
         step = "seccomp"
-        install_seccomp(seccomp_program())
+        # It connects to the coordinator's sockets, pinned before the launch.
+        install_seccomp(seccomp_program(unix=True))
         step = "network"
         for listener, family, address, limit in jobs:
             slots = threading.BoundedSemaphore(limit)
@@ -1138,7 +1162,7 @@ def _supervise(first, owner, unrelated):
     os._exit(code)
 
 
-def _run_first_process(spec, forwards, limits, api_fd, owner, launcher, report_fd):
+def _run_first_process(spec, forwards, limits, api_fd, owner, launcher, report_fd, abi):
     """Process 1 of the launch. Returns only in the process that runs the command."""
     try:
         # Process 1 ignores signals from inside that it has no handler for.
@@ -1156,6 +1180,7 @@ def _run_first_process(spec, forwards, limits, api_fd, owner, launcher, report_f
                 [report_fd, owner, launcher],
                 limits,
                 bool(spec.get("resolver")),
+                abi,
             )
         with _step("setup", "init"):
             go_read, go_write = os.pipe()
@@ -1184,9 +1209,9 @@ def _run_first_process(spec, forwards, limits, api_fd, owner, launcher, report_f
             _discard_standard_streams()
             _drop_capabilities()
         with _step("landlock"):
-            _apply_landlock([])  # no files, and no signals out of its own domain
+            _apply_landlock([], abi)  # no files, no signals out of its own domain
         with _step("seccomp"):
-            install_seccomp(seccomp_program())
+            install_seccomp(seccomp_program(unix=unix_sockets(abi)))
         with _step("setup", "init"):
             os.write(go_write, b"g")
             os.close(go_write)
@@ -1225,7 +1250,7 @@ def enter(spec, report_fd):
     Returns only in that process, fully confined. The calling launcher and the
     launch's first process never return.
     """
-    check_host()
+    abi = check_host()
     agent_dir, project, home = spec["agent_dir"], spec["project"], spec["home"]
     with _step("layout"):
         check_layout(agent_dir, project, home)
@@ -1233,6 +1258,11 @@ def enter(spec, report_fd):
         api_fd, owner = spec.get("api_fd"), spec["owner_fd"]
         _close_other_descriptors({0, 1, 2, report_fd, api_fd, owner})
         if any(os.isatty(descriptor) for descriptor in (0, 1, 2)):
+            raise Refused("setup", "descriptors")
+        # A socket handed in would be one the command did not have to create.
+        if not unix_sockets(abi) and any(
+            stat.S_ISSOCK(os.fstat(descriptor).st_mode) for descriptor in (0, 1, 2)
+        ):
             raise Refused("setup", "descriptors")
         if os.getsid(0) != os.getpid():
             os.setsid()
@@ -1313,7 +1343,7 @@ def enter(spec, report_fd):
                 *([] if api_fd is None else [api_fd]),
             ],
         )
-    _run_first_process(spec, forwards, limits, api_fd, owner, launcher, report_fd)
+    _run_first_process(spec, forwards, limits, api_fd, owner, launcher, report_fd, abi)
     with _step("setup", "command"):
         resource.setrlimit(resource.RLIMIT_NPROC, (command_limit, command_limit))
         os.setsid()  # its own process group, apart from the launcher's
@@ -1326,10 +1356,11 @@ def enter(spec, report_fd):
                 [(COMMAND_LIMITS, READ_FILE)] if processes else [],
                 [(RESOLV_CONF, READ_FILE)] if resolver else [],
                 system_file_rules((RUNTIME_DIR, project, home)),
-            )
+            ),
+            abi,
         )
     with _step("seccomp"):
-        install_seccomp(seccomp_program())
+        install_seccomp(seccomp_program(unix=unix_sockets(abi)))
     with _step("setup", "command"):
         os.chdir(spec["cwd"])
 
