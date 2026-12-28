@@ -19,6 +19,7 @@ place) pairs of originals set aside in the Git folder.
 import contextlib
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -142,36 +143,45 @@ def _fingerprint(dir_fd, name, info, algorithm=None, crlf=False):
     With ``crlf`` the digest is of the content with LF line endings, and None
     unless every line ends in CRLF.
     """
-    hasher = hashlib.new(algorithm or "sha256")
-
-    def add(data):
-        if algorithm:
-            hasher.update(b"blob %d\0" % len(data))
-        hasher.update(data)
-
     if stat.S_ISLNK(info.st_mode):
-        add(os.fsencode(os.readlink(name, dir_fd=dir_fd)))
-        return "120000", hasher.hexdigest()
+        return _link_digest(os.readlink(name, dir_fd=dir_fd), algorithm)
     if not stat.S_ISREG(info.st_mode):
         return None
     with os.fdopen(os.open(name, _READ, dir_fd=dir_fd), "rb") as handle:
-        current = os.fstat(handle.fileno())
-        if not stat.S_ISREG(current.st_mode) or current.st_size > _FILE_LIMIT:
+        return _file_digest(handle, algorithm, crlf)
+
+
+def _link_digest(target, algorithm):
+    data = os.fsencode(target)
+    hasher = hashlib.new(algorithm or "sha256")
+    if algorithm:
+        hasher.update(b"blob %d\0" % len(data))
+    hasher.update(data)
+    return "120000", hasher.hexdigest()
+
+
+def _file_digest(handle, algorithm, crlf):
+    hasher = hashlib.new(algorithm or "sha256")
+    current = os.fstat(handle.fileno())
+    if not stat.S_ISREG(current.st_mode) or current.st_size > _FILE_LIMIT:
+        return None
+    if crlf:
+        data = handle.read(2 * MAX_CONTENT + 1)
+        if len(data) > 2 * MAX_CONTENT or data.count(b"\n") != data.count(b"\r\n"):
             return None
-        if crlf:
-            data = handle.read(2 * MAX_CONTENT + 1)
-            if len(data) > 2 * MAX_CONTENT or data.count(b"\n") != data.count(b"\r\n"):
-                return None
-            add(data.replace(b"\r\n", b"\n"))
-        else:
-            if algorithm:
-                hasher.update(b"blob %d\0" % current.st_size)
-            left = current.st_size
-            while left and (chunk := handle.read(min(left, 1 << 20))):
-                hasher.update(chunk)
-                left -= len(chunk)
-            if left or handle.read(1):  # it changes while read
-                return None
+        data = data.replace(b"\r\n", b"\n")
+        if algorithm:
+            hasher.update(b"blob %d\0" % len(data))
+        hasher.update(data)
+    else:
+        if algorithm:
+            hasher.update(b"blob %d\0" % current.st_size)
+        left = current.st_size
+        while left and (chunk := handle.read(min(left, 1 << 20))):
+            hasher.update(chunk)
+            left -= len(chunk)
+        if left or handle.read(1):  # it changes while read
+            return None
     return "100755" if current.st_mode & 0o100 else "100644", hasher.hexdigest()
 
 
@@ -299,20 +309,29 @@ def _set_group(descriptor, group):
     return True
 
 
-def _keep_attributes(source, target):
-    """Give a replacement the original's group, ACL and attributes, or refuse."""
+def _kept_attributes(source):
+    """``(group, mode, attributes)`` a replacement of ``source`` is to have, or
+    refuse."""
     try:
         before = os.fstat(source)
-        mode = stat.S_IMODE(before.st_mode)
         if any(  # Samba or Smack rules, or capabilities: neither lost nor granted
             name.startswith("security.") and name not in _KERNEL_LABELS
             for name in _attribute_names(source)
         ):
             raise ApplyError("attributes")
-        wanted, present = _attributes(source), _attributes(target)
+        return before.st_gid, stat.S_IMODE(before.st_mode), _attributes(source)
+    except OSError:
+        raise ApplyError("attributes") from None
+
+
+def _keep_attributes(kept, target):
+    """Give a replacement the original's group, ACL and attributes, or refuse."""
+    group, mode, wanted = kept
+    try:
+        present = _attributes(target)
         # Shared groups often cannot be named here. Losing one changes nobody's
         # access only if the group had exactly what everyone else has.
-        if not _set_group(target, before.st_gid) and (
+        if not _set_group(target, group) and (
             (mode >> 3) & 7 != mode & 7 or "system.posix_acl_access" in wanted
         ):
             raise ApplyError("attributes")
@@ -335,6 +354,7 @@ class _Plan:
     groups: dict  # path: group a new file must get
     make: list
     remove: list
+    folders: dict  # removed folder: [mode, group] to make it again with
 
 
 def _plan(root_fd, git_fd, forbidden, writeset, index, mounts):
@@ -409,7 +429,7 @@ def _plan(root_fd, git_fd, forbidden, writeset, index, mounts):
     # Folders emptied by the deletions go away, as Git does on checkout.
     kept = {p for path, (_, mode, _) in entries.items() if mode for p in parents(path)}
     emptied = {p for path in gone for p in parents(path)} - kept
-    remove = []
+    remove, folders = [], {}
     for folder in sorted(emptied, key=lambda p: -p.count("/")):
         with _parent(root_fd, folder) as (above, name):
             info = _lstat(above, name)
@@ -417,8 +437,15 @@ def _plan(root_fd, git_fd, forbidden, writeset, index, mounts):
                 continue
             with _open(name, above) as descriptor:
                 inside = [f"{folder}/{child}" for child in os.listdir(descriptor)]
+                attributes = set(_attribute_names(descriptor))
         if all(child in gone or child in remove for child in inside):
+            # A rollback makes it again, which can give it nothing else.
+            if info.st_uid != os.geteuid():
+                problems.append(("filesystem", folder))
+            elif attributes - set(_KERNEL_LABELS):
+                problems.append(("attributes", folder))
             remove.append(folder)
+            folders[folder] = [stat.S_IMODE(info.st_mode), info.st_gid]
 
     make, writes, groups = set(), {}, {}
     for path, (old, mode, data) in sorted(entries.items()):
@@ -458,7 +485,7 @@ def _plan(root_fd, git_fd, forbidden, writeset, index, mounts):
                     groups[path] = os.fstat(above).st_gid
     refuse_problems()
     make = sorted(make, key=lambda p: (p.count("/"), p))
-    return _Plan(existing, writes, crlf, groups, make, remove)
+    return _Plan(existing, writes, crlf, groups, make, remove, folders)
 
 
 def _link_stays(root_fd, path, data, entries, gone, forbidden):
@@ -516,11 +543,40 @@ class Journal:
         )
         os.fsync(self.directory)
 
+    def note(self, number, identity):
+        """Record a file the apply is about to make, before it has a name."""
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        descriptor = os.open(self.name + ".made", flags, 0o600, dir_fd=self.directory)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write("%d %d %d\n" % (number, *identity))
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def made(self):
+        """``{number: (device, inode)}`` of the recorded files."""
+        try:
+            descriptor = os.open(self.name + ".made", _READ, dir_fd=self.directory)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(descriptor, "rb") as handle:
+            lines = handle.read(_JOURNAL_LIMIT).split(b"\n")[:-1]  # whole ones
+        found = {}
+        for line in lines:
+            with contextlib.suppress(ValueError):
+                number, device, inode = map(int, line.split())
+                found[number] = device, inode
+        return found
+
     def remove(self):
         # Best effort: it says how an apply ended, which this must not change.
         with contextlib.suppress(OSError):
-            os.unlink(self.name, dir_fd=self.directory)
-            os.fsync(self.directory)
+            removed = False
+            for name in (self.name, self.name + ".made"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=self.directory)
+                    removed = True
+            if removed:
+                os.fsync(self.directory)
 
 
 def _acquire(git_fd):
@@ -626,10 +682,15 @@ def _valid_journal(data):
             if type(op["crlf"]) is not bool:
                 raise ValueError
         if (
-            journal["state"] not in ("applying", "committed")
+            journal["state"] not in ("applying", "writing", "committed")
             or type(journal["filemode"]) is not bool
             or not (journal["head"] is None or OBJECT.fullmatch(journal["head"]))
             or any(unsafe_path(path) for path in paths)
+            or "id" in journal
+            and any(
+                [type(value) for value in journal["folders"][path]] != [int, int]
+                for path in journal["remove"]
+            )
         ):
             raise ValueError
     except (
@@ -690,16 +751,19 @@ class _Undone:
     failed: list  # could not be restored; the journal is kept
 
 
-def _rollback(root_fd, git_fd, journal):
+def _rollback(root_fd, git_fd, journal, made, moved):
     """Put the originals back. Never replaces or deletes anyone's changes.
 
     Works from the journal and what is on disk, so it is safe after any
-    interruption and safe to repeat. An original that still has its committed
+    interruption and safe to repeat. ``made`` are the new files this apply made
+    and ``moved`` the originals it moved away, by number; what is set aside is in
+    the checkout, so see ``_restore``. An original that still has its committed
     content need not be kept when something else now holds its place.
     """
     undone = _Undone([], [], [], [])
     ops = list(enumerate(journal["ops"]))
     filemode = journal["filemode"]
+    legacy = "id" not in journal  # an older release's, which staged under names
     with _open(_STAGE, git_fd) as stage_fd:
         for part in ("new", "old", "dirs"):  # may be gone after a partial tidy-up
             with contextlib.suppress(FileExistsError):
@@ -710,13 +774,17 @@ def _rollback(root_fd, git_fd, journal):
             _open("dirs", stage_fd) as dirs_fd,
         ):
             for number, op in ops:
-                staged = _lstat(new_fd, str(number))
-                if not op["new"] or staged is None:
+                if not op["new"]:
                     continue
+                staged = _lstat(new_fd, str(number)) if legacy else None
                 try:
                     with _parent(root_fd, op["path"]) as (folder, name):
                         info = _lstat(folder, name)
-                        if info is None or not os.path.samestat(info, staged):
+                        if info is None or not (
+                            made.get(number) == _identity(info)
+                            or staged is not None
+                            and os.path.samestat(info, staged)
+                        ):
                             continue
                         if _matches(folder, name, *op["new"], None, filemode):
                             os.unlink(name, dir_fd=folder)
@@ -730,10 +798,16 @@ def _rollback(root_fd, git_fd, journal):
             for path in reversed(journal["make"]):
                 with contextlib.suppress(OSError), _parent(root_fd, path) as (up, name):
                     os.rmdir(name, dir_fd=up)
+            if not legacy:
+                for path in sorted(journal["remove"], key=lambda p: p.count("/")):
+                    try:
+                        _make_again(root_fd, path, *journal["folders"][path])
+                    except OSError:
+                        undone.failed.append(path)
             for number, path in sorted(
                 enumerate(journal["remove"]), key=lambda item: item[1].count("/")
             ):
-                if _lstat(dirs_fd, str(number)) is None:
+                if not legacy or _lstat(dirs_fd, str(number)) is None:
                     continue
                 try:
                     with _parent(root_fd, path) as (above, name):
@@ -749,15 +823,31 @@ def _rollback(root_fd, git_fd, journal):
                 except OSError:
                     undone.failed.append(path)
             for number, op in ops:
-                backup = _lstat(old_fd, str(number))
-                if backup is None:
-                    continue
                 path, old = op["path"], op["old"]
+                if not old:
+                    continue
+                backup = _lstat(old_fd, str(number))
+
+                committed = functools.partial(
+                    _pinned_matches, old=old, filemode=filemode, crlf=op["crlf"]
+                )
+
                 try:
                     with _parent(root_fd, path) as (folder, name):
                         current = _lstat(folder, name)
-                        if current is None:
-                            _restore(old_fd, str(number), folder, name)
+                        if backup is None:
+                            if current is None:  # gone, and nothing to put back
+                                undone.failed.append(path)
+                        elif current is None:
+                            if not _restore(
+                                old_fd,
+                                str(number),
+                                folder,
+                                name,
+                                committed,
+                                moved.get(number),
+                            ):
+                                undone.failed.append(path)
                         elif os.path.samestat(current, backup):
                             os.unlink(str(number), dir_fd=old_fd)
                         elif _matches(
@@ -779,10 +869,21 @@ def _rollback(root_fd, git_fd, journal):
     return undone
 
 
-def _undo(root_fd, git_fd, journal):
+def _make_again(root_fd, path, mode, group):
+    """Make a removed folder again, empty, where nothing has its name."""
+    with _parent(root_fd, path) as (above, name):
+        if _lstat(above, name) is not None:
+            return
+        os.mkdir(name, 0o700, dir_fd=above)
+        with _open(name, above) as descriptor:
+            _set_group(descriptor, group)
+            os.fchmod(descriptor, mode)
+
+
+def _undo(root_fd, git_fd, journal, made, moved):
     """Roll back, then remove the staging unless something could not be restored."""
     try:
-        undone = _rollback(root_fd, git_fd, journal)
+        undone = _rollback(root_fd, git_fd, journal, made, moved)
     except OSError:
         raise ApplyError("incomplete") from None
     if undone.failed:
@@ -792,17 +893,51 @@ def _undo(root_fd, git_fd, journal):
     return undone
 
 
-def _restore(old_fd, backup, folder, name):
-    try:
-        os.link(
-            backup, name, src_dir_fd=old_fd, dst_dir_fd=folder, follow_symlinks=False
-        )
-    except FileExistsError:
-        raise
-    except OSError:  # no hard link allowed here; the name was just seen to be free
-        os.rename(backup, name, src_dir_fd=old_fd, dst_dir_fd=folder)
+def _pinned_matches(pin, *, old, filemode, crlf):
+    """Whether the file ``pin`` holds open is the committed ``old``."""
+    mode, oid = old
+    algorithm = "sha1" if len(oid) == 40 else "sha256"
+    if stat.S_ISLNK(os.fstat(pin).st_mode):
+        found = _link_digest(os.readlink("", dir_fd=pin), algorithm)
     else:
-        os.unlink(backup, dir_fd=old_fd)
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+        if not stat.S_ISREG(os.fstat(pin).st_mode):
+            return False
+        with os.fdopen(os.open(f"/proc/self/fd/{pin}", flags), "rb") as handle:
+            found = _file_digest(handle, algorithm, crlf)
+    return (
+        found is not None
+        and found[1] == oid
+        and (found[0] == mode or not filemode and "120000" not in (mode, found[0]))
+    )
+
+
+def _restore(old_fd, backup, folder, name, committed, moved):
+    """Put a set-aside file back if it is an original: the very file this apply
+    moved away, which a save during the apply may have changed, or one that still
+    holds the committed content. It is pinned first, so the file looked at is the
+    one that gets the name, and a link fails rather than replace what was made
+    meanwhile. False where it is neither: nothing else is ever put back.
+    """
+    pin = os.open(backup, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=old_fd)
+    try:
+        if _identity(os.fstat(pin)) != moved and not committed(pin):
+            return False
+        _name(pin, folder, name)
+        if _identity(os.fstat(pin)) != moved and not committed(pin):
+            return False
+    finally:
+        os.close(pin)
+    os.unlink(backup, dir_fd=old_fd)
+    return True
+
+
+def _vacant(root_fd, path):
+    try:
+        with _parent(root_fd, path) as (folder, name):
+            return _lstat(folder, name) is None
+    except OSError:
+        return True
 
 
 def _differing(root_fd, journal):
@@ -836,75 +971,90 @@ def _differing(root_fd, journal):
             yield op["path"]
 
 
-def _stage(root_fd, git_fd, entries, plan, ops):
-    """Prepare the new files; ``{number: (device, inode)}`` of what was made."""
-    made = {}
+def _stage(root_fd, git_fd, entries, plan):
+    """Set up the staging folder; ``{path: kept attributes}`` of the files to be
+    replaced, read before anything moves."""
     os.mkdir(_STAGE, 0o700, dir_fd=git_fd)
     with _open(_STAGE, git_fd) as stage_fd:
-        for part in ("new", "old", "dirs"):
-            os.mkdir(part, 0o700, dir_fd=stage_fd)
-        with _open("new", stage_fd) as new_fd:
-            for number, op in enumerate(ops):
-                path = op["path"]
-                mode = entries[path][1]
-                if not mode:
-                    continue
-                data = plan.writes[path]
-                if mode == "120000":
-                    os.symlink(data, str(number), dir_fd=new_fd)
-                    made[number] = _identity(_lstat(new_fd, str(number)))
-                    continue
-                executable = mode == "100755"
-                descriptor = os.open(
-                    str(number), _NEW, 0o777 if executable else 0o666, dir_fd=new_fd
-                )
-                with os.fdopen(descriptor, "wb") as handle:
-                    made[number] = _identity(os.fstat(handle.fileno()))
-                    handle.write(data)
-                    handle.flush()
-                    before = plan.existing.get(path)
-                    if before is not None and stat.S_ISREG(before.st_mode):
-                        with _parent(root_fd, path) as (folder, name):
-                            source = os.open(name, _READ, dir_fd=folder)
-                        try:
-                            _keep_attributes(source, handle.fileno())
-                        except ApplyError as error:
-                            raise ApplyError(error.code, [path]) from None
-                        finally:
-                            os.close(source)
-                        # Keep the user's permissions; change only execution.
-                        permissions = stat.S_IMODE(before.st_mode) & 0o777
-                        if executable:
-                            permissions |= (permissions & 0o444) >> 2
-                        else:
-                            permissions &= ~0o111
-                        os.fchmod(handle.fileno(), permissions)
-                    elif path in plan.groups and not _set_group(
-                        handle.fileno(), plan.groups[path]
-                    ):
-                        # The shared group cannot be given: grant the other
-                        # group no more than everyone gets.
-                        current = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
-                        os.fchmod(
-                            handle.fileno(),
-                            current & ~0o070 | current & (current & 7) << 3,
-                        )
-                    os.fsync(handle.fileno())
-            os.fsync(new_fd)
-        _require_hard_links(stage_fd)
-    return made
+        os.mkdir("old", 0o700, dir_fd=stage_fd)
+        _require_unnamed_files(stage_fd)
+    kept = {}
+    for path, (_, mode, _) in sorted(entries.items()):
+        before = plan.existing.get(path)
+        if mode in (None, "120000") or not (before and stat.S_ISREG(before.st_mode)):
+            continue
+        with _parent(root_fd, path) as (folder, name):
+            source = os.open(name, _READ, dir_fd=folder)
+        try:
+            kept[path] = _kept_attributes(source)
+        except ApplyError as error:
+            raise ApplyError(error.code, [path]) from None
+        finally:
+            os.close(source)
+    return kept
 
 
-def _require_hard_links(stage_fd):
-    """Without them a new file could not be added without risking an overwrite."""
-    os.close(os.open("probe", _NEW, 0o600, dir_fd=stage_fd))
+def _unnamed(folder, mode):
+    """A new file in ``folder`` without a name, which nothing else can reach."""
+    flags = os.O_TMPFILE | os.O_WRONLY | os.O_CLOEXEC
+    return os.open(".", flags, mode, dir_fd=folder)
+
+
+def _name(descriptor, folder, name):
+    """Give an unnamed file its name; fails rather than replace anything."""
+    os.link(f"/proc/self/fd/{descriptor}", name, dst_dir_fd=folder)
+
+
+def _require_unnamed_files(stage_fd):
+    """Without them a new file would be reachable before it is complete."""
+    probe = "probe-" + secrets.token_hex(8)
     try:
-        os.link("probe", "linked", src_dir_fd=stage_fd, dst_dir_fd=stage_fd)
-        os.unlink("linked", dir_fd=stage_fd)
+        descriptor = _unnamed(stage_fd, 0o600)
+        try:
+            _name(descriptor, stage_fd, probe)
+            os.unlink(probe, dir_fd=stage_fd)
+        finally:
+            os.close(descriptor)
     except OSError:
         raise ApplyError("filesystem") from None
+
+
+def _publish(folder, name, mode, data, note, *, kept=None, group=None):
+    """Make ``name`` holding exactly ``data``, never replacing anything.
+
+    A file is complete before it has a name, so what appears there is what was
+    written here. ``note`` records which file it is before it can be seen.
+    ``kept`` are the attributes of the file it replaces, ``group`` the one a new
+    file must get.
+    """
+    if mode == "120000":
+        os.symlink(data, name, dir_fd=folder)
+        note(_identity(os.stat(name, dir_fd=folder, follow_symlinks=False)))
+        return
+    executable = mode == "100755"
+    descriptor = _unnamed(folder, 0o777 if executable else 0o666)
+    try:
+        with os.fdopen(descriptor, "wb", closefd=False) as handle:
+            handle.write(data)
+        if kept is not None:
+            _keep_attributes(kept, descriptor)
+            # Keep the user's permissions; change only execution.
+            permissions = kept[1] & 0o777
+            if executable:
+                permissions |= (permissions & 0o444) >> 2
+            else:
+                permissions &= ~0o111
+            os.fchmod(descriptor, permissions)
+        elif group is not None and not _set_group(descriptor, group):
+            # The shared group cannot be given: grant the other group no more
+            # than everyone gets.
+            current = stat.S_IMODE(os.fstat(descriptor).st_mode)
+            os.fchmod(descriptor, current & ~0o070 | current & (current & 7) << 3)
+        os.fsync(descriptor)
+        note(_identity(os.fstat(descriptor)))
+        _name(descriptor, folder, name)
     finally:
-        os.unlink("probe", dir_fd=stage_fd)
+        os.close(descriptor)
 
 
 def _require_base(git_fd, base):
@@ -916,17 +1066,12 @@ def _require_base(git_fd, base):
         raise ApplyError("moved")
 
 
-def _write(root_fd, git_fd, base, journal, made):
-    """Move originals aside, fix the folders, then link the new files in."""
+def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
+    """Move originals aside, fix the folders, then publish the new files."""
     ops = list(enumerate(journal["ops"]))
     filemode = journal["filemode"]
     algorithm = "sha1" if len(base) == 40 else "sha256"
-    with (
-        _open(_STAGE, git_fd) as stage_fd,
-        _open("new", stage_fd) as new_fd,
-        _open("old", stage_fd) as old_fd,
-        _open("dirs", stage_fd) as dirs_fd,
-    ):
+    with _open(_STAGE, git_fd) as stage_fd, _open("old", stage_fd) as old_fd:
 
         def nothing_changed():
             changed = [
@@ -944,18 +1089,9 @@ def _write(root_fd, git_fd, base, journal, made):
             ]
             if changed:
                 raise ApplyError("dirty", changed)
-            for number, path in enumerate(journal["remove"]):
-                if _lstat(dirs_fd, str(number)) is not None:
-                    with _open(str(number), dirs_fd) as moved:
-                        if os.listdir(moved):
-                            raise ApplyError("untracked", [path])
 
         def not_written():
-            """The paths that do not hold what this apply was to leave there.
-
-            Compared with the files made here: the staging folder is in the
-            checkout, where another file can take a staged one's place.
-            """
+            """The paths that do not hold what this apply was to leave there."""
             for number, op in ops:
                 path = op["path"]
                 try:
@@ -982,33 +1118,40 @@ def _write(root_fd, git_fd, base, journal, made):
         for number, op in ops:
             if op["old"]:
                 with _parent(root_fd, op["path"]) as (folder, name):
+                    if (info := _lstat(folder, name)) is not None:
+                        moved[number] = _identity(info)
                     os.rename(name, str(number), src_dir_fd=folder, dst_dir_fd=old_fd)
         nothing_changed()  # an edit may have landed since the check
-        # Moved rather than removed, so rolling back restores them exactly.
-        for number, path in sorted(
-            enumerate(journal["remove"]), key=lambda item: -item[1].count("/")
-        ):
+        for path in sorted(journal["remove"], key=lambda p: -p.count("/")):
             with _parent(root_fd, path) as (above, name):
-                os.rename(name, str(number), src_dir_fd=above, dst_dir_fd=dirs_fd)
-        nothing_changed()
+                try:
+                    os.rmdir(name, dir_fd=above)
+                except OSError as error:
+                    if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+                    raise ApplyError("untracked", [path]) from None
         for path in journal["make"]:
             with _parent(root_fd, path) as (above, name):
                 os.mkdir(name, dir_fd=above)
         for number, op in ops:
             if not op["new"]:
                 continue
-            with _parent(root_fd, op["path"]) as (folder, name):
+            path, mode = op["path"], op["new"][0]
+            with _parent(root_fd, path) as (folder, name):
                 try:
-                    # Fails instead of overwriting a file that just appeared.
-                    os.link(
-                        str(number),
+                    _publish(
+                        folder,
                         name,
-                        src_dir_fd=new_fd,
-                        dst_dir_fd=folder,
-                        follow_symlinks=False,
+                        mode,
+                        plan.writes[path],
+                        functools.partial(note, number),
+                        kept=kept.get(path),
+                        group=plan.groups.get(path),
                     )
                 except FileExistsError:
-                    raise ApplyError("untracked", [op["path"]]) from None
+                    raise ApplyError("untracked", [path]) from None
+                except ApplyError as error:
+                    raise ApplyError(error.code, [path]) from None
                 os.fsync(folder)
         _require_base(git_fd, base)
         nothing_changed()
@@ -1068,19 +1211,27 @@ def apply(project, writeset, *, journal, head=None, check_root=None, mounts=()):
             ],
             "make": plan.make,
             "remove": plan.remove,
+            "folders": plan.folders,
         }
         committed = {**record, "state": "committed"}
         # A journal that could not be read back would block recovery.
         if len(json.dumps(committed)) > _JOURNAL_LIMIT:
             raise ApplyError("limit")
-        touching = False
+        touching, made, moved = False, {}, {}
+
+        def note(number, identity):
+            made[number] = identity
+            journal.note(number, identity)
+
         try:
-            made = _stage(root_fd, git_fd, entries, plan, record["ops"])
+            kept = _stage(root_fd, git_fd, entries, plan)
             journal.write(record)
             with _open(_STAGE, git_fd) as stage_fd:
-                _write_journal(stage_fd, record)
+                # A state an older release does not know, so that it refuses:
+                # it could not put back what was done here.
+                _write_journal(stage_fd, {**record, "state": "writing"})
             touching = True  # from here the checkout may differ
-            _write(root_fd, git_fd, base, record, made)
+            _write(root_fd, git_fd, base, record, plan, kept, note, made, moved)
             journal.write(committed)
             with _open(_STAGE, git_fd) as stage_fd:
                 _write_journal(stage_fd, committed)
@@ -1090,7 +1241,7 @@ def apply(project, writeset, *, journal, head=None, check_root=None, mounts=()):
                     _discard(git_fd)
                     journal.remove()
                 else:  # from memory, whatever happened to the files on disk
-                    undone = _undo(root_fd, git_fd, record)
+                    undone = _undo(root_fd, git_fd, record, made, moved)
                     journal.remove()
                     kept = undone.edited + [path for path, _ in undone.saved]
                     if isinstance(error, ApplyError) and error.code == "kept":
@@ -1139,9 +1290,16 @@ def recover(project, *, journal=None, check_root=None):
                 stage = _lstat(git_fd, _STAGE)
                 # Without it an older release recovered, or it was removed.
                 if stage is not None and stat.S_ISDIR(stage.st_mode):
-                    undone = _undo(root_fd, git_fd, record)
+                    made = journal.made() if journal is not None else {}
+                    undone = _undo(root_fd, git_fd, record, made, {})
                 kept = set(undone.replaced + undone.edited)
                 if journal is not None:
+                    if gone := [
+                        op["path"]
+                        for op in record["ops"]
+                        if op["old"] and _vacant(root_fd, op["path"])
+                    ]:
+                        raise ApplyError("incomplete", gone)
                     kept.update(_differing(root_fd, record))
                     kept.difference_update(path for path, _ in undone.saved)
             result = {

@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import fcntl
 import resource
 import hashlib
@@ -928,6 +929,41 @@ class InterruptionTests(CheckoutFixture):
         self.assertEqual(raised.exception.code, "moved")
         self.assertEqual(snapshot(self.project), before)
 
+    def test_what_an_earlier_release_left_unfinished_is_still_put_back(self):
+        before = snapshot(self.project)
+        project, stage = self.project, self.project / ".git/oc-box-apply"
+        for part in ("new", "old", "dirs"):
+            (stage / part).mkdir(parents=True)
+
+        def new(number, path, data):
+            (stage / f"new/{number}").write_bytes(data)
+            os.link(stage / f"new/{number}", project / path)
+            return ["100644", hashlib.sha256(data).hexdigest()]
+
+        old = [self.committed("app.py"), None, self.committed("gone/deep/only.txt")]
+        (project / "app.py").rename(stage / "old/0")
+        (project / "gone/deep/only.txt").rename(stage / "old/2")
+        (project / "gone/deep").rename(stage / "dirs/0")
+        (project / "gone").rename(stage / "dirs/1")
+        written = [new(0, "app.py", b"two\n"), new(1, "added.txt", b"added\n"), None]
+        paths = ["app.py", "added.txt", "gone/deep/only.txt"]
+        journal = {
+            "state": "applying",
+            "head": None,
+            "filemode": True,
+            "ops": [
+                {"path": path, "old": was, "new": now, "crlf": False}
+                for path, was, now in zip(paths, old, written)
+            ],
+            "make": [],
+            "remove": ["gone/deep", "gone"],
+        }
+        (stage / "journal").write_text(json.dumps(journal))
+        self.assertIsNone(self.recover())
+        self.assertEqual(checkout.recover(str(project))["state"], "restored")
+        self.assertEqual(snapshot(project), before)
+        self.assert_no_leftovers()
+
     def test_an_interrupted_process_rolls_back(self):
         before = snapshot(self.project)
         done = self.process(self.everything(), "SIGINT", 4)
@@ -991,7 +1027,7 @@ class InterruptionTests(CheckoutFixture):
         real = os.link
 
         def edit_in_place(source, target, **kwargs):
-            if target == "keep.txt" and source.isdigit():
+            if target == "keep.txt" and source.startswith("/proc/self/fd/"):
                 self.write("app.py", b"value = 2\nmine\n")  # our new file
                 self.write("keep.txt", b"also mine\n")
             return real(source, target, **kwargs)
@@ -1287,21 +1323,84 @@ class HostileWorkspaceTests(CheckoutFixture):
                 self.apply(payload)
         self.assertEqual(snapshot(self.outside), outside)
 
-    def test_a_staged_file_that_was_swapped_is_not_reported_as_applied(self):
+    def test_only_bytes_the_host_made_are_ever_published(self):
         payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
-        staged = self.project / ".git/oc-box-apply/new"
+        stage = self.project / ".git/oc-box-apply"
+        published, real = [], os.link
 
-        def swap():
-            (self.project / ".git/oc-box-apply").joinpath("mine").write_bytes(b"no\n")
-            os.replace(self.project / ".git/oc-box-apply/mine", staged / "0")
+        def meddle():
+            """Whatever is in the staging folder is the workspace's to change."""
+            (stage / "new").mkdir(exist_ok=True)
+            for path in stage.glob("new/*"):
+                path.write_bytes(b"no\n")
+            for name in ("0", "1"):
+                (stage / "mine").write_bytes(b"no\n")
+                os.replace(stage / "mine", stage / "new" / name)
 
-        with self.before_link("app.py", swap):
-            with self.assertRaises(checkout.ApplyError) as raised:
+        def link(source, target, **kwargs):
+            if target in ("app.py", "keep.txt"):
+                meddle()
+            result = real(source, target, **kwargs)
+            if target in ("app.py", "keep.txt"):
+                published.append((self.project / target).read_bytes())
+            return result
+
+        with unittest.mock.patch.object(os, "link", link):
+            with contextlib.suppress(checkout.ApplyError):
                 self.apply(payload)
+        self.assertEqual(published, [b"value = 2\n", b"new\n"])
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
+        self.assert_no_leftovers()
+
+    def test_a_backup_that_was_changed_is_never_put_back(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        done = self.process(payload, "SIGKILL", 2)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        (self.project / ".git/oc-box-apply/old/0").write_bytes(b"not yours\n")
+        with self.assertRaises(checkout.ApplyError) as raised:
+            self.recover()
         self.assertEqual(
-            (raised.exception.code, raised.exception.paths), ("kept", ["app.py"])
+            (raised.exception.code, raised.exception.paths), ("incomplete", ["app.py"])
         )
+        self.assertFalse((self.project / "app.py").exists())
         self.assertEqual((self.project / "keep.txt").read_bytes(), b"keep\n")
+        git(self.project, "checkout", "-q", "app.py")
+        reply = self.recover()
+        ((path, place),) = reply["saved"]
+        self.assertEqual((reply["state"], path), ("restored", "app.py"))
+        self.assertEqual((self.project / ".git" / place).read_bytes(), b"not yours\n")
+        self.assert_no_leftovers()
+
+    def test_restoring_never_replaces_a_file_made_meanwhile(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        done = self.process(payload, "SIGKILL", 2)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        real = os.link
+
+        def refused(source, target, **kwargs):
+            if target == "app.py":
+                self.write("app.py", b"newer\n")
+                raise PermissionError(errno.EPERM, "no links")
+            return real(source, target, **kwargs)
+
+        with unittest.mock.patch.object(os, "link", refused):
+            with self.assertRaises(checkout.ApplyError) as raised:
+                self.recover()
+        self.assertEqual(raised.exception.code, "incomplete")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"newer\n")
+
+    def test_a_folder_that_was_removed_comes_back_as_an_empty_folder(self):
+        before = snapshot(self.project)
+        payload = self.payload(("app.py", b"two\n"), ("gone/deep/only.txt", None))
+        done = self.process(payload, "SIGKILL", 2)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        self.assertFalse((self.project / "gone").exists())
+        # Whatever the checkout holds aside is the workspace's to fill.
+        for folder in (self.project / ".git/oc-box-apply").glob("dirs/*"):
+            (folder / "planted").write_bytes(b"x\n")
+        self.assertEqual(self.recover()["state"], "restored")
+        self.assertEqual(list(self.project.glob("gone/**/planted")), [])
+        self.assertEqual(snapshot(self.project), before)
 
     def test_a_written_file_changed_before_the_end_fails_the_apply(self):
         payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
@@ -1343,9 +1442,15 @@ class HostileWorkspaceTests(CheckoutFixture):
         done = self.process(payload, "SIGKILL", 2)
         self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
         shutil.rmtree(self.project / ".git/oc-box-apply")
+        with self.assertRaises(checkout.ApplyError) as raised:
+            self.recover()
+        self.assertEqual(
+            (raised.exception.code, raised.exception.paths),
+            ("incomplete", ["app.py", "keep.txt"]),
+        )
+        git(self.project, "checkout", "-q", "app.py", "keep.txt")
         reply = self.recover()
-        self.assertEqual(reply["state"], "restored")
-        self.assertEqual(reply["kept"], ["app.py", "keep.txt"])
+        self.assertEqual((reply["state"], reply["kept"]), ("restored", []))
         self.assertEqual(self.recover()["state"], "clean")
 
     def test_another_applys_staging_folder_is_not_recovered_by_an_old_record(self):
