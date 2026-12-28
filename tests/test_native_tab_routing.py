@@ -212,7 +212,7 @@ class NativeTabRoutingTests(unittest.TestCase):
                 owner.publish(current)
                 observed, results, errors = [], [], []
 
-                def inspect(_box, _data, *, connection):
+                def inspect(_box, _data, *, connection, timeout):
                     self.assertIs(connection, self.connection)
                     self.assertEqual(
                         service.live_connection()["workspace"],
@@ -221,7 +221,7 @@ class NativeTabRoutingTests(unittest.TestCase):
                     observed.append("inspect")
                     return snapshot
 
-                def catalog(_box, _data, connection, members):
+                def catalog(_box, _data, connection, members, *, timeout):
                     self.assertIs(connection, self.connection)
                     self.assertEqual(
                         service.live_connection()["workspace"],
@@ -387,7 +387,7 @@ class NativeTabRoutingTests(unittest.TestCase):
                         worker.join(timeout=4)
                         self.assertFalse(worker.is_alive())
                     read.assert_called_once_with(
-                        box, data, self.connection, timeout=2, owner_tabs=True
+                        box, data, self.connection, timeout=8, owner_tabs=True
                     )
                     self.assertEqual(saved.call_count, 0 if live else 1)
                     self.assertEqual(owner.session, "ses_c")
@@ -444,12 +444,12 @@ class NativeTabRoutingTests(unittest.TestCase):
                     owner.publish(published)
                     routes = []
 
-                    def inspect(_box, _data, *, connection):
+                    def inspect(_box, _data, *, connection, timeout):
                         self.assertIs(connection, self.connection)
                         self.assertEqual(owner.clients, 1)
                         return snapshot
 
-                    def catalog(_box, _data, connection, members):
+                    def catalog(_box, _data, connection, members, *, timeout):
                         self.assertIs(connection, self.connection)
                         self.assertEqual(owner.clients, 1)
                         self.assertEqual(members, (published,))
