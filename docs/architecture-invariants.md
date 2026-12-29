@@ -1600,7 +1600,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   stable V2 releases, attached clients may select an open root from a fresh
   report with tabs enabled from the exact owner TUI, verified through the same
   private service. That report does not replace the owner's saved binding.
-  The separately qualified 2.6.7 attachment fallback can replace an ineligible
+  The separately qualified 2.6.7 and 2.7.0 attachment fallback can replace an ineligible
   published default with the first saved-tab root verified by the same service.
   It cannot replace native Home, supersede a usable live report, or update the
   owner's published binding.

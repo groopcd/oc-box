@@ -31,7 +31,7 @@ AUTO_RESUME_RELEASES = LEGACY_AUTO_RESUME_RELEASES | {
     "2.6.6",
 }
 # Qualified for replacing an existing binding at attachment, not cold startup.
-ATTACH_SAVED_TAB_RELEASES = frozenset(("2.6.7",))
+ATTACH_SAVED_TAB_RELEASES = frozenset(("2.6.7", "2.7.0"))
 MAX_PREFERENCES = 256 * 1024
 MAX_STATE = 1024 * 1024
 MAX_TABS = 4096
