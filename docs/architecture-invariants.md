@@ -296,7 +296,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   keeps that conversation only. A refused create (409, or CLI "Session already
   exists") changed nothing and records no ownership. The result
   reporter prints fixed text and drops the error, so held conversations are
-  recorded on the sync report (before any re-raise) and named there by ID. Background sync leaves
+  recorded on the sync report (before any re-raise) and named there by ID. A 1.x import never refuses:
+  onto an existing conversation it keeps the old title and text, adds new
+  messages and reports success. So 1.x looks the host copy up before the first
+  unrecorded write (a missing one is named in `Session not found: ID`) and
+  replaces a permitted one whole. 1.x writes are not read back, so records made
+  by releases without this lookup are still trusted. Background sync leaves
   unverified copies to the exit sync, and `purge --delete-sessions` deletes only
   verified ones.
   Container exports are untrusted: before any archive or host import, require

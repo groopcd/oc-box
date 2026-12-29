@@ -163,6 +163,13 @@ def session_missing(result):
         return False
 
 
+def legacy_session_missing(result, ident):
+    """1.x has no session lookup: its export names the conversation it lacks."""
+    return bool(result.returncode) and f"Session not found: {ident}" in (
+        result.stderr or ""
+    )
+
+
 def directory(export):
     info = export.get("info", {})
     return (

@@ -1397,9 +1397,9 @@ class SessionSyncTests(unittest.TestCase):
 
     def test_unchecked_host_copy_is_kept_and_does_not_block_other_sessions(self):
         infos = [self.session("ses_claimed"), self.session("ses_other")]
-        claimed = box.archive_session(
-            {"info": infos[0], "messages": []}, self.data
-        )["info"]["id"]
+        claimed = box.archive_session({"info": infos[0], "messages": []}, self.data)[
+            "info"
+        ]["id"]
         state = box.session_state(self.path)
         state["host_sessions"] = {"ses_claimed": claimed}
         box.atomic_json(box.session_file(self.path), state)
@@ -1449,9 +1449,9 @@ class SessionSyncTests(unittest.TestCase):
             "budget": expired,
         }
         infos = [self.session("ses_claimed"), self.session("ses_other")]
-        claimed = box.archive_session(
-            {"info": infos[0], "messages": []}, self.data
-        )["info"]["id"]
+        claimed = box.archive_session({"info": infos[0], "messages": []}, self.data)[
+            "info"
+        ]["id"]
         state = box.session_state(self.path)
         state["host_sessions"] = {"ses_claimed": claimed}
         box.atomic_json(box.session_file(self.path), state)
@@ -1676,6 +1676,196 @@ class SessionSyncTests(unittest.TestCase):
         finally:
             box.history_recovery.REPORT.reset(token)
         self.assertEqual(report.kept_host_copies + report.unchecked_host_copies, ())
+
+    def v1_host(self):
+        """A host that behaves like OpenCode 1.3.4 to 1.19.6 did when probed."""
+        self.data["opencode_version"] = "1.19.5"
+        box.atomic_json(self.path, self.data)
+        copies, sources, calls = {}, {}, []
+
+        def message(number, text, session):
+            return {
+                "info": {"id": f"msg_{number}", "sessionID": session},
+                "parts": [
+                    {
+                        "id": f"prt_{number}",
+                        "messageID": f"msg_{number}",
+                        "sessionID": session,
+                        "type": "text",
+                        "text": text,
+                    }
+                ],
+            }
+
+        def workspace(ident, title, *texts):
+            sources[ident] = {
+                "info": {
+                    "id": ident,
+                    "directory": str(self.project),
+                    "title": title,
+                    "time": {"created": 1, "updated": len(texts)},
+                },
+                "messages": [
+                    message(f"{ident}_{number}", text, ident)
+                    for number, text in enumerate(texts)
+                ],
+            }
+
+        def host_run(argv, **_kwargs):
+            words = argv[argv.index("--pure") + 1 :]
+            action = words[1] if words[0] == "session" else words[0]
+            if action == "import":
+                incoming = box.read_json(Path(words[1]))
+                ident = incoming["info"]["id"]
+                calls.append(("import", ident))
+                if ident not in copies:
+                    copies[ident] = incoming
+                else:  # Existing text and title are kept, new messages added.
+                    have = {m["info"]["id"] for m in copies[ident]["messages"]}
+                    copies[ident]["messages"].extend(
+                        m for m in incoming["messages"] if m["info"]["id"] not in have
+                    )
+                return self.result(None)
+            ident = words[-1]
+            calls.append((action, ident))
+            if ident not in copies:
+                return subprocess.CompletedProcess(
+                    argv, 1, "", f"Error: Session not found: {ident}\n"
+                )
+            if action == "delete":
+                del copies[ident]
+                return self.result(None)
+            return self.result(copies[ident])
+
+        def sync(call=None):
+            with (
+                patch.object(
+                    box,
+                    "list_container_sessions",
+                    side_effect=lambda _data: [
+                        copy.deepcopy(value["info"]) for value in sources.values()
+                    ],
+                ),
+                patch.object(
+                    box,
+                    "export_container_session",
+                    side_effect=lambda _data, ident: copy.deepcopy(sources[ident]),
+                ),
+                patch.object(box, "host_command", lambda _data, *a: ["oc", *a]),
+                patch.object(box, "private_host_env", return_value={}),
+                patch.object(box, "run", side_effect=host_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                if call is None:
+                    box.sync_sessions(self.path, self.data)
+                else:
+                    call()
+
+        def lose_record(ident):
+            state = box.session_state(self.path)
+            del state["synced"][ident], state["host_sessions"][ident]
+            box.atomic_json(box.session_file(self.path), state)
+
+        return SimpleNamespace(
+            copies=copies,
+            calls=calls,
+            workspace=workspace,
+            sync=sync,
+            lose_record=lose_record,
+            message=message,
+        )
+
+    def test_v1_new_conversation_is_looked_up_once_then_imported(self):
+        host = self.v1_host()
+        host.workspace("ses_new", "New", "first")
+        host.sync()
+        self.assertEqual([action for action, _ in host.calls], ["export", "import"])
+        self.assertIn("ses_new", box.session_state(self.path)["synced"])
+
+    def test_v1_host_copy_continued_after_a_lost_record_is_never_replaced(self):
+        host = self.v1_host()
+        host.workspace("ses_root", "Root", "first")
+        host.sync()
+        ((ident, copied),) = host.copies.items()
+        copied["messages"].append(host.message("host", "typed on the host", ident))
+        host.lose_record("ses_root")
+        for texts in (("first",), ("first", "second")):
+            host.workspace("ses_root", "Root", *texts)
+            host.calls.clear()
+            with self.assertRaisesRegex(box.BoxError, "`opencode export ID > ID.json`"):
+                host.sync()
+            self.assertEqual(host.calls, [("export", ident)])
+            self.assertNotIn("ses_root", box.session_state(self.path).get("synced", {}))
+        self.assertEqual(len(host.copies[ident]["messages"]), 2)
+
+    def test_v1_held_back_host_copy_is_named_on_screen_with_1x_commands(self):
+        host = self.v1_host()
+        host.workspace("ses_root", "Root", "first")
+        host.sync()
+        ((ident, copied),) = host.copies.items()
+        copied["messages"].append(host.message("host", "private-host-text", ident))
+        host.lose_record("ses_root")
+        args = SimpleNamespace(
+            command="sync", import_session=None, _opencode_release="1.19.5"
+        )
+
+        def command_line():
+            with (
+                lifecycle_output.invocation("sync", self.root / "state"),
+                patch.object(
+                    box, "loading_stage", return_value=contextlib.nullcontext()
+                ),
+                patch.object(box, "check_private_output"),
+                patch.object(box, "start_container"),
+                patch.object(box, "stop_container"),
+                patch.object(box, "prepare_runtime"),
+                self.assertRaises(box.BoxError),
+            ):
+                box.launch_environment(self.path, self.data, args)
+
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            host.sync(command_line)
+        (named,) = [line for line in stderr.getvalue().splitlines() if ident in line]
+        self.assertIn("'opencode export ID'", named)
+        self.assertNotIn("session export", stderr.getvalue())
+        self.assertNotIn("private-", stderr.getvalue())
+
+    def test_v1_stale_unrecorded_copy_is_replaced_whole(self):
+        host = self.v1_host()
+        host.workspace("ses_root", "Before", "first")
+        host.sync()
+        host.lose_record("ses_root")
+        host.workspace("ses_root", "After", "first, edited", "second")
+        host.calls.clear()
+        host.sync()
+        self.assertEqual(
+            [action for action, _ in host.calls], ["export", "delete", "import"]
+        )
+        (copied,) = host.copies.values()
+        self.assertTrue(copied["info"]["title"].endswith("] After"))
+        self.assertEqual(
+            [m["parts"][0]["text"] for m in copied["messages"]],
+            ["first, edited", "second"],
+        )
+
+    def test_v1_host_copy_that_cannot_be_looked_up_is_left_alone(self):
+        host = self.v1_host()
+        host.workspace("ses_root", "Root", "first")
+
+        def broken(_box, _path, _data, *arguments, **_options):
+            self.assertIn("export", arguments)
+            return subprocess.CompletedProcess([], 1, "", "database is locked")
+
+        with (
+            patch.object(
+                box,
+                "_run_host_archive",
+                side_effect=lambda *a, **k: broken(box, *a, **k),
+            ),
+            self.assertRaisesRegex(box.BoxError, "could not be checked"),
+        ):
+            host.sync()
+        self.assertEqual(box.session_state(self.path).get("synced", {}), {})
 
     def test_kept_host_copy_drops_the_claim_that_named_it(self):
         info = self.session("ses_claimed")
@@ -2620,7 +2810,12 @@ class SessionSyncTests(unittest.TestCase):
                     elif "delete" in argv:
                         deletes.append(argv[argv.index("delete") + 1])
                     elif "export" in argv:
-                        return self.result(host[argv[argv.index("export") + 1]])
+                        wanted = argv[argv.index("export") + 1]
+                        if not v2_source and wanted not in host:
+                            return subprocess.CompletedProcess(
+                                argv, 1, "", f"Error: Session not found: {wanted}"
+                            )
+                        return self.result(host[wanted])
                     elif "api" in argv:
                         return self.result({"data": [], "cursor": {}})
                     return self.result(None)

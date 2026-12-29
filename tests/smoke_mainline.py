@@ -5,6 +5,7 @@ path used inside Podman, with temporary config/data and local fixture services.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import contextlib
 import fnmatch
 import importlib.util
 import io
@@ -485,6 +486,137 @@ def archive_import_regression(root, env, project, exported):
     )
 
 
+def host_copy_protection_regression(root, env, project):
+    """A real 1.x host keeps messages that only it holds after a lost record."""
+    # The sync engine looks its launcher module up by name.
+    box = importlib.import_module("oc_box.oc_box")
+    host = {**env, "XDG_DATA_HOME": str(root / "protect-host-data")}
+    host.pop("OPENCODE_CONFIG_CONTENT", None)
+    executable = shutil.which("opencode")
+    version = bounded([executable, "--version"], env=host, cwd=project)[0].strip()
+    sessions = {}
+
+    def session(ident, title, *texts):
+        sessions[ident] = {
+            "info": {
+                "id": ident,
+                "slug": "synthetic",
+                "projectID": "global",
+                "directory": str(project),
+                "title": title,
+                "version": version,
+                "time": {"created": 1, "updated": 1 + len(texts)},
+            },
+            "messages": [
+                message(ident, number, text) for number, text in enumerate(texts)
+            ],
+        }
+
+    def message(ident, number, text):
+        mid = f"msg_{ident[4:]}{number:04d}"
+        return {
+            "info": {
+                "id": mid,
+                "sessionID": ident,
+                "role": "user",
+                "time": {"created": 1000 + number},
+                "agent": "build",
+                "model": {"providerID": "fixture", "modelID": "fixture"},
+            },
+            "parts": [
+                {
+                    "id": "prt_" + mid[4:],
+                    "sessionID": ident,
+                    "messageID": mid,
+                    "type": "text",
+                    "text": text,
+                }
+            ],
+        }
+
+    with (
+        patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(root / "protect-registry")}),
+        patch.object(box, "host_command", lambda _data, *a: [executable, *a]),
+        patch.object(box, "private_host_env", lambda _path, _data: dict(host)),
+        patch.object(
+            box,
+            "list_container_sessions",
+            lambda _data: [json.loads(json.dumps(v["info"])) for v in sessions.values()],
+        ),
+        patch.object(
+            box,
+            "export_container_session",
+            lambda _data, ident: json.loads(json.dumps(sessions[ident])),
+        ),
+    ):
+        path, data = box.create_workspace(project, "tumbleweed")
+        (project / box.MARKER).unlink()
+        data["opencode_version"] = version
+        box.atomic_json(path, data)
+
+        def sync():
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                box.sync_sessions(path, data)
+
+        def refused():
+            try:
+                sync()
+            except box.BoxError as error:
+                return "content the workspace copy lacks" in str(error)
+            return False
+
+        def host_copy(ident):
+            copy = box.archive_session(sessions[ident], data)["info"]["id"]
+            raw, _ = bounded(
+                [executable, "--pure", "export", copy],
+                env=host,
+                cwd=path.parent / "controller",
+            )
+            value = json.loads(raw)
+            texts = [p["text"] for m in value["messages"] for p in m["parts"]]
+            return value["info"]["title"], texts
+
+        def lose_record(ident):
+            state = box.session_state(path)
+            del state["synced"][ident], state["host_sessions"][ident]
+            box.atomic_json(box.session_file(path), state)
+
+        kept, stale = "ses_" + "k" * 22, "ses_" + "s" * 22
+        session(kept, "Kept", "first", "second")
+        sync()
+        continued = box.archive_session(sessions[kept], data)
+        extra = continued["info"]["id"]
+        continued["messages"].append(message(extra, 9, "typed on the host"))
+        saved = root / "continued.json"
+        box.atomic_json(saved, continued)
+        bounded(
+            [executable, "--pure", "import", str(saved)],
+            env=host,
+            cwd=path.parent / "controller",
+        )
+        lose_record(kept)
+        assert refused(), "A continued host conversation was not reported"
+        session(kept, "Kept", "first", "second", "third")
+        assert refused(), "The kept host conversation was not reported again"
+        assert "typed on the host" in host_copy(kept)[1], "Host message was lost"
+        assert kept not in box.session_state(path).get("synced", {})
+
+        # The kept conversation is named each time; the others still synchronize.
+        session(stale, "Before", "first")
+        assert refused()
+        lose_record(stale)
+        session(stale, "After", "first, edited", "second")
+        assert refused()
+        title, texts = host_copy(stale)
+        assert title.endswith("] After"), "Stale title was recorded as synced"
+        assert texts == ["first, edited", "second"], "Stale text was recorded"
+    print(
+        "PASS: a real 1.x host keeps a continued conversation and fully replaces "
+        "a stale unrecorded copy."
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="oc-box-native-") as directory:
         root = Path(directory)
@@ -754,6 +886,7 @@ def main():
             session_import_regression(root, env, project, ident)
             archive_import_regression(root, env, project, json.loads(exported))
             warm_start_regression(root, env, project)
+            host_copy_protection_regression(root, env, project)
             print(
                 "All app data was temporary. Live Podman isolation remains a separate host-terminal check."
             )

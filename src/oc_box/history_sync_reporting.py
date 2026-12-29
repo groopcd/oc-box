@@ -143,11 +143,14 @@ _HISTORY_SOURCE_INSPECT_FIRST = (
 
 def _name_held_host_copies(box, report):
     """Name held back conversations: fixed text and session IDs only."""
+    export = (
+        "opencode export" if report.legacy_host_copies else "opencode session export"
+    )
     for held, problem, remedy in (
         (
             report.kept_host_copies,
             "holds content the workspace copy lacks",
-            "To replace it, save it first with 'opencode session export ID' if "
+            f"To replace it, save it first with '{export} ID' if "
             "you need it, delete it with 'opencode session delete ID', then run "
             "'oc-box sync' again.",
         ),
