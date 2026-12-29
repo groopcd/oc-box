@@ -304,7 +304,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   way too, so it never deletes on that answer: it imports, reads the copy back
   and records it only if the same check passes (the import may then have added
   messages to a copy that is held back). Recorded writes are not read back, so
-  records made by releases without this lookup are still trusted. Background sync leaves
+  records made by releases without this lookup count as records.
+  A record does not permit discarding what was written on the host: archive
+  message IDs carry the workspace namespace, so a copy holding any other ID
+  (switch markers aside) is kept, named and its record dropped. Every delete
+  before a re-import looks first: the direct writer in its own server, both
+  command-line paths, and background sync, which leaves a kept copy to exit sync.
+  Messages removed in the workspace keep their namespace and are still removed. Background sync leaves
   unverified copies to the exit sync, and `purge --delete-sessions` deletes only
   verified ones.
   Container exports are untrusted: before any archive or host import, require

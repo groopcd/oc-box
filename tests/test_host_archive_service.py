@@ -326,7 +326,8 @@ def _sample_payload(archive_id, cwd, title="Unit Test Session", messages=None):
             if messages is not None
             else [
                 {
-                    "id": "msg_test_001",
+                    # Archive message IDs carry their conversation's namespace.
+                    "id": "msg_" + archive_id.split("_")[1] + "_test_001",
                     "type": "user",
                     "text": SECRET_TEXT,
                     "time": {"created": 1700000000100},
@@ -591,6 +592,45 @@ class DirectArchiveServiceTests(unittest.TestCase):
                 replace=True,
             )
         self.assertEqual(ctx.exception.category, "request")
+
+    def test_replace_never_deletes_a_copy_holding_a_host_message(self):
+        aid = "ses_direct_host_001"
+        archive = _sample_payload(aid, self.cwd, title="Mine")
+
+        def write(payload, **options):
+            return has.archive_session_direct(
+                self.server_bin,
+                self.env,
+                self.cwd,
+                aid,
+                json.dumps(payload).encode("utf-8"),
+                **options,
+            )
+
+        def added(kind, ident):
+            extra = {"id": ident, "type": kind, "time": {"created": 1700000000200}}
+            copied = json.loads(json.dumps(archive))
+            copied["messages"].append(extra)
+            return copied
+
+        write(added("user", "msg_typed_on_the_host"))
+        before = len(self._trace())
+        with self.assertRaises(has.DirectArchiveError) as refused:
+            write(archive, replace=True)
+        self.assertEqual(
+            (refused.exception.category, refused.exception.mutated),
+            ("host-content", False),
+        )
+        self.assertFalse(
+            [e for e in self._trace()[before:] if e.get("method") in ("DELETE", "POST")]
+        )
+        # A switch marker holds nothing anyone typed.
+        store = self.data_home / "db.json"
+        db = json.loads(store.read_text())
+        db["sessions"][aid]["messages"][-1]["type"] = "model-switched"
+        store.write_text(json.dumps(db))
+        result = write(archive, replace=True)
+        self.assertEqual(result["messages"], archive["messages"])
 
     def test_http_409_conflict_refusal_never_silent_success(self):
         aid = "ses_direct_conflict_001"
@@ -961,13 +1001,13 @@ class DirectArchiveServiceTests(unittest.TestCase):
                     title='línea \\ "quoted"\n🧪 日本語',
                     messages=[
                         {
-                            "id": "msg_1",
+                            "id": "msg_archive_1",
                             "type": "user",
                             "text": "café ☕ — line 1\nline 2",
                             "parts": [{"kind": "text", "value": "αβγ"}],
                         },
                         {
-                            "id": "msg_2",
+                            "id": "msg_archive_2",
                             "type": "assistant",
                             "text": "reply 🚀",
                             "meta": {"ok": True, "count": 0, "empty": None},
@@ -1240,13 +1280,13 @@ class DirectArchiveServiceTests(unittest.TestCase):
             title="Dict First 🧪",
             messages=[
                 {
-                    "id": "msg_d1",
+                    "id": "msg_direct_d1",
                     "type": "user",
                     "text": SECRET_TEXT + " — café",
                     "time": {"created": 1700000000100},
                 },
                 {
-                    "id": "msg_d2",
+                    "id": "msg_direct_d2",
                     "type": "assistant",
                     "text": "response ok",
                     "time": {"created": 1700000000200},

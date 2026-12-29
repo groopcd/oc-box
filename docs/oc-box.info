@@ -1116,8 +1116,18 @@ ID > ID.json’), then delete it with ‘opencode session delete ID’ and
 sync again.  A conversation that cannot be checked is left the same way:
 sync again, and if it keeps failing, look at it on the host and delete
 it there if you do not need it.  Background sync never replaces such a
-copy; the sync at exit decides.  On OpenCode 1.x, records written by
-earlier ‘oc-box’ releases are trusted as they are.
+copy; the sync at exit decides.
+
+A conversation ‘oc-box’ did record is left alone too once its host copy
+holds a message written on the host, for example because you continued
+it there.  Sync and background sync keep the copy, sync names it, and it
+stops following the workspace until you save it if you need it, delete
+it and sync again.  Until then ‘purge’ without ‘--delete-sessions’ or
+‘--all’ refuses, since it would discard what the workspace added.
+Messages you remove in the workspace are still removed from the copy.
+Other changes made on the host, such as a new title, are overwritten,
+and ‘purge --delete-sessions’ deletes a continued copy that no sync has
+looked at since.
 
 Treat generated host conversations as archive mirrors, not bidirectional
 working copies.  Do not edit them or create native children while sync
@@ -7153,20 +7163,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options211721
-Node: Lifecycle and persistence311391
-Node: Distribution images313874
-Node: Sessions and recovery319530
-Node: Devices and host permissions326883
-Node: Resource reports329240
-Node: Configuration and environment331580
-Node: Files350687
-Node: Exit status361597
-Node: Examples363005
-Node: Troubleshooting365173
-Node: Installation and manuals378671
-Node: Authors and license389255
-Node: See also389862
+Node: Options212302
+Node: Lifecycle and persistence311972
+Node: Distribution images314455
+Node: Sessions and recovery320111
+Node: Devices and host permissions327464
+Node: Resource reports329821
+Node: Configuration and environment332161
+Node: Files351268
+Node: Exit status362178
+Node: Examples363586
+Node: Troubleshooting365754
+Node: Installation and manuals379252
+Node: Authors and license389836
+Node: See also390443
 
 End Tag Table
 
