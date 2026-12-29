@@ -54,6 +54,13 @@ class OrchestratorViewCase(FastAsyncioTestCase):
                         panel = app.query_one(tui_orch.OrchPanel)
                         panel.arm_seconds = panel._armed_at = 0
                         fake.ensure = ensure
+                        # The client gives a reply 3 s. A starved test server can
+                        # miss that, and the app's timer to ask again is paused.
+                        for _ in range(10):
+                            failed = panel._run_error
+                            if not (failed and failed[1] == "unverified"):
+                                break
+                            await self.refresh(app, pilot, panel)
                         yield app, pilot, fake, panel
             finally:
                 fake.close()
