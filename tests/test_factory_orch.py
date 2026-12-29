@@ -376,7 +376,9 @@ class OrchestratorCase(unittest.TestCase):
         self.addCleanup(shut_down)
 
     def call(self, action, **payload):
-        generation = self.orchestrator.generation if action in protocol.WRITE_ACTIONS else None
+        generation = (
+            self.orchestrator.generation if action in protocol.WRITE_ACTIONS else None
+        )
         return factory_client.orch(
             WORKSPACE,
             action,
@@ -432,7 +434,9 @@ class OrchestratorCase(unittest.TestCase):
 
     def start_arguments(self, **changes):
         payload = {
-            "request_key": factory_client.new_review_request_key(self.orchestrator.generation),
+            "request_key": factory_client.new_review_request_key(
+                self.orchestrator.generation
+            ),
             "base": "HEAD",
             "goal": "Add the thing.\nSECRET-GOAL-WORDS",
             "approval": "start",
@@ -1639,16 +1643,19 @@ class RetryTests(OrchestratorCase):
                 run_id = self.failed()
                 if how == "stop":
                     self.call("orch_stop", run_id=run_id)
-                    run = self.in_state(run_id, "stopped")
-                else:
-                    if how == "container":
-                        self.host.stop_token = "stopping"
-                    else:
-                        link = self.engines.agents[run_id, "t1"][0]
-                        link.on_exit(link)
+                    self.in_state(run_id, "stopped")
+                elif how == "engine":
+                    link = self.engines.agents[run_id, "t1"][0]
+                    link.on_exit(link)
                     run = self.in_state(run_id, "failed")
                     self.assertEqual(run["reason"], reason)
-                if how == "container":
+                else:
+                    held = self.orchestrator.runs[run_id]
+                    self.host.stop_token = "stopping"
+                    # The coordinator exits once it has failed its runs, so a
+                    # request can arrive too late; read the run directly.
+                    self.until(lambda: held.state == "failed")
+                    self.assertEqual(held.reason, reason)
                     return  # the service ends, so nothing more can be asked
                 self.assertEqual(self.extras(run_id)["offers"], [])
                 self.refused(
@@ -2903,9 +2910,7 @@ class SafetyTests(OrchestratorCase):
         run_id = self.building()
 
         def timeline():
-            page = self.call(
-                "orch_transcript", run_id=run_id, agent_id="t1", offset=0
-            )
+            page = self.call("orch_transcript", run_id=run_id, agent_id="t1", offset=0)
             return [e["text"] for e in page["entries"] if "Asked:" in e["text"]]
 
         self.ask("per_1", ["cd build", "ls", "rm -rf ."])
@@ -3485,9 +3490,7 @@ class RoundFoundationTests(RoundCase):
         ops = self.engines.ops[before:]
         init = next(args for op, args in ops if op == "init")
         self.assertEqual(init["mode"], "tool")
-        self.assertEqual(
-            init["budget"], {"requests": 150, "tokens": 4_000_000}
-        )
+        self.assertEqual(init["budget"], {"requests": 150, "tokens": 4_000_000})
         self.assertIn(("stage-round", {"head": HEAD}), ops)
         self.until(lambda: ("end", {"keep": True}) in self.engines.ops[before:])
 
@@ -3555,8 +3558,10 @@ class RoundFoundationTests(RoundCase):
                 self.round(run_id, body, wait=not held)
                 if held:
                     self.until(
-                        lambda: self.engines.agents.get((run_id, "r1"), [0, 0, 0])[2]
-                        and self.view(run_id)["state"] == "building"
+                        lambda: (
+                            self.engines.agents.get((run_id, "r1"), [0, 0, 0])[2]
+                            and self.view(run_id)["state"] == "building"
+                        )
                     )
                     link = self.engines.agents[run_id, "r1"][0]
                     if name == "stop":
@@ -3600,9 +3605,7 @@ class RoundFoundationTests(RoundCase):
         self.engines.hold.add("r1")
         self.round(run_id, candidate(agent=True), wait=False)
         self.until(lambda: self.engines.agents.get((run_id, "r1"), [0, 0, 0])[2])
-        self.refused(
-            "not-stoppable", "orch_stop_agent", run_id=run_id, agent_id="t1"
-        )
+        self.refused("not-stoppable", "orch_stop_agent", run_id=run_id, agent_id="t1")
         self.refused("not-stoppable", "orch_discard", run_id=run_id)
         self.refused("shutdown-active", "orch_shutdown")
         self.call("orch_stop", run_id=run_id)
@@ -3883,8 +3886,9 @@ class FixRoundTests(RoundCase):
         self.assertEqual(
             result_["earlier"][0]["reviews"][0]["decision"], "changes-requested"
         )
-        self.assertEqual(self.saved(run_id)["reviews"][1]["decision"],
-                         "changes-requested")
+        self.assertEqual(
+            self.saved(run_id)["reviews"][1]["decision"], "changes-requested"
+        )
         apply = {"run_id": run_id, "head": HEAD2, "result_round": 1}
         apply |= {"ack_flags": False, "ack_findings": False}
         self.refused("ack-required", "orch_apply", **apply)
@@ -3907,7 +3911,9 @@ class FixRoundTests(RoundCase):
         run = self.fixed_run(run_id)
         self.assertEqual(run["round"]["outcome"], "empty")
         self.assertIn("removed every change", run["round"]["text"])
-        self.assertEqual(self.kept(run_id)[0]["result"]["head"], before[0]["result"]["head"])
+        self.assertEqual(
+            self.kept(run_id)[0]["result"]["head"], before[0]["result"]["head"]
+        )
 
     def test_the_message_of_a_round_not_adopted_stays_to_be_sent_again(self):
         run_id = self.done(findings=True)
@@ -3920,9 +3926,7 @@ class FixRoundTests(RoundCase):
         self.assertIn(protocol.UNUSED_TEXT, shown)
         self.assertIn(f"oc-box factory fix {run_id} --again", shown)
         self.fixed = {"head": HEAD2, "changed": ["a"], "changed_total": 1}
-        self.assertIn(
-            "started", cli("fix", message=False, again=True, confirm=True)
-        )
+        self.assertIn("started", cli("fix", message=False, again=True, confirm=True))
         run = self.ran(run_id)
         self.assertEqual(run["result"]["asked"], ["Greet by name."])
         self.assertEqual(run["result"]["unused_message"], "")
@@ -4054,9 +4058,7 @@ class FixRoundTests(RoundCase):
         self.engines.hold.add("resolver")
         self.fix(run_id)
         self.until(lambda: self.engines.agents.get((run_id, "resolver"), [0, 0, 0])[2])
-        self.engines.idle(
-            "resolver", run=run_id, outcome="failed", spent="run-tokens"
-        )
+        self.engines.idle("resolver", run=run_id, outcome="failed", spent="run-tokens")
         run = self.orchestrator.runs[run_id]
         self.until(lambda: not run.driving)
         view = self.viewed(run_id)
@@ -4230,9 +4232,7 @@ class VerifyRoundTests(RoundCase):
         )
         self.assertEqual(len(self.engines.called("stage-check")), checks)
         self.assertNotIn("verify", self.offered(run_id))
-        self.refused(
-            "not-offered", "orch_verify", run_id=run_id, head=HEAD, round=2
-        )
+        self.refused("not-offered", "orch_verify", run_id=run_id, head=HEAD, round=2)
 
     def test_no_check_is_rerun_before_its_first_run_is_confirmed_over(self):
         def lost(link, args):
@@ -4893,9 +4893,7 @@ class ReopenTests(StoredResultsCase):
         return output.getvalue()
 
     def test_only_listed_servers_give_agents_their_keys(self):
-        self.assertIn(
-            "no local MCP server", self.cli("tool-keys", allow=[], remove=[])
-        )
+        self.assertIn("no local MCP server", self.cli("tool-keys", allow=[], remove=[]))
         shown = self.cli("tool-keys", allow=["search", "files"], remove=[])
         self.assertIn("Agents get these local MCP servers: files, search", shown)
         self.assertIn("could send them", shown)
