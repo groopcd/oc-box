@@ -127,6 +127,9 @@ class Report:
     updated_sessions: int = 0
     unchanged_sessions: int = 0
     phase: str | None = None
+    # Conversations held back to protect their host copy, named to the user.
+    kept_host_copies: tuple[str, ...] = ()
+    unchecked_host_copies: tuple[str, ...] = ()
 
 
 def announce_saved():

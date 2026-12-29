@@ -44,7 +44,7 @@ import time
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _child_script(opencode_bin: str, *, read_only: bool) -> str:
+def _child_script(opencode_bin: str, *, read_only: bool, send_only: bool) -> str:
     return f"""
 import http.server, json, os, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timezone
@@ -390,7 +390,8 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                  patch.object(duplex_exec, "_command", side_effect=local_duplex_command):
                 attach.run_live_studio(
                     box, ws_path, ws_data, conn, owning=False, no_open=True,
-                    read_only={read_only!r}, requested_session=s1 if {read_only!r} else None,
+                    read_only={read_only!r}, send_only={send_only!r},
+                    requested_session=s1 if {read_only or send_only!r} else None,
                 )
     finally:
         srv.terminate()
@@ -428,11 +429,13 @@ def _measure_terminal(page) -> dict:
 
 
 def run_browser_smoke(
-    opencode_bin: Path, browser_name: str, executable: Path | None, *, read_only=False
+    opencode_bin: Path, browser_name: str, executable: Path | None, *,
+    read_only=False, send_only=False,
 ) -> dict:
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import expect, sync_playwright
 
+    restricted = read_only or send_only
     master, slave = pty.openpty()
 
     def preexec():
@@ -450,7 +453,7 @@ def run_browser_smoke(
             sys.executable,
             "-B",
             "-c",
-            _child_script(str(opencode_bin), read_only=read_only),
+            _child_script(str(opencode_bin), read_only=read_only, send_only=send_only),
         ],
         stdin=slave,
         stdout=slave,
@@ -483,14 +486,14 @@ def run_browser_smoke(
             buf = (buf + txt)[-2000:]
             if (
                 "Type APPROVE and press Enter" in buf
-                if read_only
+                if restricted
                 else "[y/N]" in buf or "Approve" in buf
             ):
                 if approved[0] == 0:
                     approved[0] += 1
                     time.sleep(0.15)
                     try:
-                        os.write(master, b"APPROVE\n" if read_only else b"y\n")
+                        os.write(master, b"APPROVE\n" if restricted else b"y\n")
                     except OSError:
                         pass
                     buf = ""
@@ -549,15 +552,22 @@ def run_browser_smoke(
                 context = browser.new_context(viewport={"width": 1600, "height": 900})
                 page = context.new_page()
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
-                if read_only:
+                if restricted:
                     page.goto(studio_url, wait_until="domcontentloaded", timeout=30_000)
                     approval = page.locator("#studio-approval-check")
                     expect(approval).to_be_visible(timeout=15_000)
                     expect(page.locator("#studio-chat")).to_be_hidden()
-                    page.wait_for_function(
-                        "() => !document.getElementById('studio-approval-check').disabled"
-                    )
-                    approval.click()
+                    # The terminal approval can land after the first check.
+                    chat = page.locator("#studio-chat")
+                    deadline = time.monotonic() + 30
+                    while not chat.is_visible():
+                        assert time.monotonic() < deadline, "The read approval never arrived"
+                        if approval.is_visible() and approval.is_enabled():
+                            try:
+                                approval.click(timeout=1_000)
+                            except PlaywrightTimeoutError:
+                                pass
+                        page.wait_for_timeout(500)
                     transcript = page.locator("#workspace-studio-transcript")
                     expect(
                         transcript.get_by_text(
@@ -572,7 +582,20 @@ def run_browser_smoke(
                     ).to_be_visible()
                     expect(transcript.locator("time, a, script")).to_have_count(0)
                     expect(page.locator("#studio-factory")).to_have_count(0)
-                    expect(page.locator("#workspace-studio-composer")).to_have_count(0)
+                    if send_only:
+                        page.locator("#workspace-studio-composer textarea").fill("BUTTON_SEND_PROBE")
+                        page.locator("#workspace-studio-composer button.send").click()
+                        # The page reads once after a Send; a slower reply needs Refresh.
+                        reply = transcript.get_by_text("BUTTON_SEND_ACK_OK")
+                        refresh = page.locator("#studio-refresh-chat")
+                        deadline = time.monotonic() + 30
+                        while not reply.is_visible() and time.monotonic() < deadline:
+                            page.wait_for_timeout(1_000)
+                            if not reply.is_visible() and refresh.is_enabled():
+                                refresh.click()
+                        expect(reply).to_be_visible()
+                    else:
+                        expect(page.locator("#workspace-studio-composer")).to_have_count(0)
                     assert not page_errors, page_errors
                     return {
                         "browser": browser_name,
@@ -1740,11 +1763,19 @@ def main() -> int:
         action="store_true",
         help="Check the scoped read-only transcript.",
     )
+    parser.add_argument(
+        "--send-only",
+        action="store_true",
+        help="Check the scoped transcript and one Send.",
+    )
     args = parser.parse_args()
+    if args.read_only and args.send_only:
+        parser.error("--read-only and --send-only cannot be combined")
     opencode_bin = args.opencode.resolve(strict=True)
     executable = args.executable.resolve(strict=True) if args.executable else None
     summary = run_browser_smoke(
-        opencode_bin, args.browser, executable, read_only=args.read_only
+        opencode_bin, args.browser, executable,
+        read_only=args.read_only, send_only=args.send_only,
     )
     print("PASS:", json.dumps(summary, sort_keys=True))
     return 0
