@@ -1342,6 +1342,11 @@ workspace it serves stops, its local web server stops, a `--read-only` or
 `--send-only` read review is not approved, Studio has been open for 12 hours, or
 it hits an error.
 
+On a slow or busy computer, setting up the link can take too long, or a browser
+can fail to connect before the link expires. `oc-box web` says that Podman or
+the workspace answered too slowly, or may be doing so; run it again when the
+computer is less busy.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on `127.0.0.1` (`manager` and

@@ -15,6 +15,7 @@ _EXPIRED = (
     "\noc-box: Studio closed because no browser finished connecting before the "
     "one-use link expired.\n"
     "Run the command again for a new link, and open it right away.\n"
+    "If you did open it, Podman or the workspace may be answering too slowly.\n"
 )
 
 

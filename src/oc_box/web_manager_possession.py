@@ -2402,6 +2402,7 @@ def bind_possession(
         ),
         **({"_tls": _tls} if _tls is not None else {}),
     )
+    deadline = None
     try:
         if _retain_coordinator is not None:
             _retain_coordinator(coordinator)
@@ -2446,7 +2447,10 @@ def bind_possession(
         )
         return state
     except BaseException as error:
+        too_slow = deadline is not None and monotonic() >= deadline
         allocation.close()
         if isinstance(error, Exception):
+            if too_slow:
+                raise ingress.SetupTimeoutError() from None
             raise ingress.IngressError() from None
         raise

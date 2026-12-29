@@ -8,7 +8,7 @@ from dataclasses import replace
 from hashlib import sha256
 import socket
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -379,6 +379,38 @@ class PossessionTests(GuestOwnerFixture, unittest.TestCase):
             self.assertTrue(allocation.close().confirmed)
             self.assertEqual(pair.native._socket.fileno(), -1)
             self.assertEqual(pair.manager._socket.fileno(), -1)
+
+    def refusal(self, reserve, message):
+        with ExitStack() as stack:
+            owner = self.seal(stack)
+            allocation = ports.DualReservations()
+            stack.callback(allocation.close)
+            pair = allocation.take()
+            with self.assertRaisesRegex(ingress.IngressError, message):
+                possession.bind_possession(
+                    owner,
+                    allocation,
+                    pair,
+                    reserve=reserve,
+                    manager=lambda *a, **k: None,
+                    frame=lambda *a, **k: None,
+                    redeem=lambda *a, **k: None,
+                )
+            self.assertEqual(pair.manager._socket.fileno(), -1)
+
+    def test_a_reservation_that_outlasts_the_window_says_it_was_slow(self):
+        def slow(listening, *, deadline):
+            sleep(max(0, deadline - monotonic()) + 0.05)
+            return possession.ReservedNative(listening, _CODE, monotonic() + 30)
+
+        with patch.object(possession, "_RESERVE_SECONDS", 0.5):
+            self.refusal(slow, "answered too slowly")
+
+    def test_a_prompt_refusal_is_not_blamed_on_slowness(self):
+        def refused(listening, *, deadline):
+            raise OSError("synthetic")
+
+        self.refusal(refused, "was not admitted")
 
     def test_complete_local_write_does_not_authorize_consumption_after_stop(self):
         with ExitStack() as stack:

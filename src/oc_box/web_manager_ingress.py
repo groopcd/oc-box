@@ -403,6 +403,17 @@ class IngressError(ValueError):
         super().__init__("The browser bootstrap request was not admitted.")
 
 
+class SetupTimeoutError(IngressError):
+    """The set-up window ran out, so say that rather than report a refusal."""
+
+    def __init__(self):
+        ValueError.__init__(
+            self,
+            "Podman or the workspace answered too slowly to set up the browser link. "
+            "Run the command again when the computer is less busy.",
+        )
+
+
 # Fixed method, role, target, phase and form schema. No manager application traffic.
 _RULES = (
     (
