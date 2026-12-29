@@ -1167,21 +1167,20 @@ other sessions still synchronize, and the command reports how many were
 not updated.  Successful V2 imports are re-exported to verify transcript
 and metadata before marking them synchronized.
 
-On OpenCode 2.x, a host conversation that ‘oc-box’ has no verified
-record of, because the record was lost or a write was cut off, is
-replaced only if nothing in it would be lost: its title starts with
-‘[oc-box ’ and every message in it is also in the workspace copy.
-Otherwise, for example when it was continued on the host, it is left as
-it is, the other sessions still synchronize and the command names it.
-While ‘oc-box’ is recovering from an interruption or a disconnect, the
-first such copy stops that pass instead.  Save its messages on the host
-with ‘opencode session export ID’ if you need them, delete it with
-‘opencode session delete ID’, then sync again.  A conversation that
-cannot be checked is left the same way: sync again, and if it keeps
-failing, look at it on the host and delete it there if you do not need
-it.  Background sync never replaces such a copy; the sync at exit
-decides.  OpenCode 1.x copies are not checked this way: after a lost
-record, messages added to a copy on the host can be replaced.
+A host conversation that ‘oc-box’ has no verified record of, because the
+record was lost or a write was cut off, is replaced only if nothing in
+it would be lost: its title starts with ‘[oc-box ’ and every message in
+it is also in the workspace copy.  Otherwise, for example when it was
+continued on the host, it is left as it is, the other sessions still
+synchronize and the command names it.  While ‘oc-box’ is recovering from
+an interruption or a disconnect, the first such copy stops that pass
+instead.  To keep its messages, first save them on the host with
+‘opencode session export ID > ID.json’ (OpenCode 1.x: ‘opencode export
+ID > ID.json’), then delete it with ‘opencode session delete ID’ and
+sync again.  A conversation that cannot be checked is left the same way:
+sync again, and if it keeps failing, look at it on the host and delete
+it there if you do not need it.  Background sync never replaces such a
+copy; the sync at exit decides.
 
 Treat generated host conversations as archive mirrors, not bidirectional
 working copies.  Do not edit them or create native children while sync
@@ -8883,20 +8882,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options300884
-Node: Lifecycle and persistence406082
-Node: Distribution images409585
-Node: Sessions and recovery415244
-Node: Devices and host permissions422332
-Node: Resource reports424689
-Node: Configuration and environment427051
-Node: Files448242
-Node: Exit status459240
-Node: Examples460648
-Node: Troubleshooting462816
-Node: Installation and manuals476318
-Node: Authors and license487109
-Node: See also487716
+Node: Options300814
+Node: Lifecycle and persistence406012
+Node: Distribution images409515
+Node: Sessions and recovery415174
+Node: Devices and host permissions422262
+Node: Resource reports424619
+Node: Configuration and environment426981
+Node: Files448172
+Node: Exit status459170
+Node: Examples460578
+Node: Troubleshooting462746
+Node: Installation and manuals476248
+Node: Authors and license487039
+Node: See also487646
 
 End Tag Table
 
