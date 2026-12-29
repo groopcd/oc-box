@@ -153,6 +153,16 @@ def legacy_credentials(content):
     return result
 
 
+def session_missing(result):
+    """Whether a session lookup positively reports that there is no such session."""
+    if not result.returncode:
+        return False
+    try:
+        return json.loads(result.stdout).get("_tag") == "SessionNotFoundError"
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        return False
+
+
 def directory(export):
     info = export.get("info", {})
     return (

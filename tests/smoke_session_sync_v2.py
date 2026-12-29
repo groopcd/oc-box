@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from oc_box import oc_box as box
 from oc_box import opencode_compat as compat
 from oc_box import opencode_v2_io as bridge
+from oc_box import host_archive_service, live_history_sync, workspace_control
 from oc_box import workspace_service
 
 
@@ -1188,7 +1189,184 @@ def exercise(binary, root):
             "PASS: native V2 fixed pending reasons, same-pass progress around a running shell, archive preservation and completed-history retry.",
             flush=True,
         )
+
+        def background(witness):
+            """Run live sync until the witness is copied, then stop it."""
+
+            def worker(abort_event):
+                return live_history_sync.LiveExportWorker(
+                    source.endpoint,
+                    str(project),
+                    local=True,
+                    worker_timeout=None,
+                    abort_event=abort_event,
+                    version=release,
+                )
+
+            live = live_history_sync.LiveBackgroundSync(
+                box,
+                path,
+                data,
+                source.endpoint,
+                stop_token=workspace_control.capture(path),
+                poll_interval=0.1,
+                cooldown_polls=2,
+                max_sessions_per_cycle=20,
+                executable=binary,
+                host_env=host_env,
+                state_root=root / "registry",
+                worker_factory=worker,
+                expected_version=release,
+            )
+            live.start()
+            try:
+                deadline = time.monotonic() + 120
+                while witness not in box.session_state(path).get("synced", {}):
+                    require(time.monotonic() < deadline, "Live sync made no progress.")
+                    time.sleep(0.2)
+                time.sleep(3)
+            finally:
+                status = live.stop(timeout=60)
+            return status
+
+        unrecorded_host_copies(source, host, data, path, sync, archive_id, background)
     background_jobs(binary, root / "background-jobs")
+
+
+def unrecorded_host_copies(source, host, data, path, sync, archive_id, background):
+    """Without a verified record, a host copy is replaced only if nothing is lost."""
+    project = Path(data["project"])
+    controller = path.parent / "controller"
+
+    def forget(ident, *, claimed=False):
+        state = box.session_state(path)
+        for key in ("synced", "host_sessions", "export_digests", "db_hashes"):
+            state.get(key, {}).pop(ident, None)
+        state.pop("db_snapshot_stamp", None)
+        if claimed:
+            # The record a refused or cut-off write leaves behind.
+            state.setdefault("host_sessions", {})[ident] = archive_id(ident)
+        box.atomic_json(box.session_file(path), state)
+
+    def copy_of(ident):
+        return exported(host, archive_id(ident))
+
+    def unchanged(ident, before):
+        require(copy_of(ident) == before, "A host copy with its own content changed.")
+        require(
+            ident not in box.session_state(path).get("synced", {}),
+            "A kept host copy was recorded as synchronized.",
+        )
+
+    def current(ident):
+        original, copy = exported(source, ident), copy_of(ident)
+        require(
+            [message["text"] for message in copy["messages"]]
+            == [message["text"] for message in original["messages"]]
+            and copy["info"]["title"].endswith(original["info"]["title"]),
+            "Host copy does not mirror the workspace conversation.",
+        )
+
+    def foreign(ident):
+        seed(host, archive_id(ident), controller, title="Not made by oc-box")
+        return copy_of(ident)
+
+    def continue_on_host(ident):
+        copy = copy_of(ident)
+        host("DELETE", "/api/session/" + archive_id(ident))
+        extra = {
+            "id": "msg_hostonly_" + ident.split("_", 1)[-1],
+            "type": "user",
+            "text": "WRITTEN_ON_THE_HOST",
+            "time": {"created": 5},
+        }
+        host(
+            "POST",
+            "/api/experimental/session/import",
+            {
+                "info": copy["info"],
+                "messages": [*copy["messages"], extra],
+                "location": {"directory": str(controller)},
+            },
+        )
+        return copy_of(ident)
+
+    for route, limit in (("direct", None), ("command-line", 8192)):
+        tag = route.split("-")[0]
+        with (
+            contextlib.nullcontext()
+            if limit is None
+            else patch.object(
+                host_archive_service, "direct_archive_limit", return_value=limit
+            )
+        ):
+            strange = seed(source, f"ses_{tag}_strange", project)
+            witness = seed(source, f"ses_{tag}_witness", project)
+            before = foreign(strange)
+            for _ in range(2):
+                expect_refusal(sync, "A foreign host conversation was accepted.")
+                unchanged(strange, before)
+            current(witness)
+            forget(strange, claimed=True)
+            expect_refusal(sync, "A claimed foreign host copy was replaced.")
+            unchanged(strange, before)
+            host("DELETE", "/api/session/" + archive_id(strange))
+            sync()
+            current(strange)
+
+            leftover = seed(source, f"ses_{tag}_leftover", project)
+            sync()
+            for claimed in (False, True):
+                forget(leftover, claimed=claimed)
+                rename(source, leftover, f"renamed {claimed}")
+                sync()
+                current(leftover)
+
+            continued = seed(source, f"ses_{tag}_continued", project)
+            sync()
+            forget(continued)
+            before = continue_on_host(continued)
+            rename(source, continued, "renamed after the host continued")
+            for _ in range(2):
+                expect_refusal(sync, "A host continuation was discarded.")
+                unchanged(continued, before)
+            host("DELETE", "/api/session/" + archive_id(continued))
+            sync()
+            current(continued)
+
+            for claimed in (False, True):
+                later = seed(source, f"ses_{tag}_background{int(claimed)}", project)
+                other = seed(source, f"ses_{tag}_other{int(claimed)}", project)
+                before = foreign(later)
+                if claimed:
+                    forget(later, claimed=True)
+                status = background(other)
+                unchanged(later, before)
+                require(
+                    not claimed
+                    or (
+                        path.parent / "history" / (archive_id(later) + ".json")
+                    ).is_file(),
+                    "Background sync stopped saving the private copy.",
+                )
+                require(
+                    status["write_clean"] is True,
+                    "A kept host copy made background sync look unreliable.",
+                )
+                require(
+                    later in status["touched_sessions"],
+                    "Background sync did not leave the kept copy for Quit.",
+                )
+                for _ in range(2):
+                    expect_refusal(sync, "Quit replaced a copy background sync kept.")
+                    unchanged(later, before)
+                host("DELETE", "/api/session/" + archive_id(later))
+                sync()
+                current(later)
+        print(
+            f"PASS: native V2 {route} writes keep host content that has no verified record.",
+            flush=True,
+        )
 
 
 def main(binary):

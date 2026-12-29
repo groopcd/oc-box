@@ -312,6 +312,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
   native imports; CLI conflict success is not proof of synchronization.
+  Never delete or replace a host conversation without a verified `synced`
+  checkpoint unless `_check_host_copy` shows nothing would be lost: an oc-box
+  title, and every host message ID in the new copy. Message IDs are
+  workspace-namespaced, so that shows oc-box wrote them. A check that cannot run
+  keeps that conversation only. A refused create (409, or CLI "Session already
+  exists") changed nothing and records no ownership. Background sync leaves
+  unverified copies to the exit sync, and `purge --delete-sessions` deletes only
+  verified ones.
   Container exports are untrusted: before any archive or host import, require
   unique message/part IDs and parts that belong to their message and session,
   and refuse a 2.x-shaped export from a 1.x workspace. A 1.x host imports

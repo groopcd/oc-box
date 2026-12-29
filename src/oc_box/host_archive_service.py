@@ -980,6 +980,8 @@ def _run_write(
                         "unsupported", mutated=False, operation=operation
                     )
                 if code == 409:
+                    # A refused create left the host conversation as it was.
+                    mutated = mutated and replace
                     raise DirectArchiveError(
                         "conflict", mutated=mutated, operation=operation
                     )

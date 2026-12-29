@@ -1,6 +1,7 @@
 """Workspace history export, destination verification, and sync pass orchestration."""
 
 import contextlib
+import functools
 import json
 import re
 import sys
@@ -216,6 +217,7 @@ def _archive_host_session_direct(
                 error = box.BoxError(
                     "Host archive verification failed; history sync remains pending."
                 )
+                error.history_host_exists = not exc.mutated
             else:
                 error = box.BoxError(
                     "Host archive synchronization failed; history sync remains pending."
@@ -478,9 +480,11 @@ def _verify_host_projection(box, path, archived, imported, *, guarded_purge=Fals
         or any(key in actual for key in ("parentID", "permissions", "fork", "revert"))
         or not matches()
     ):
-        raise box.BoxError(
+        error = box.BoxError(
             "Host archive verification failed; history sync remains pending."
         )
+        error.history_host_mismatch = True
+        raise error
 
 
 def _overlap_journal_profile(data):
@@ -935,6 +939,80 @@ def _call_db_hashes(
         return raw_snapshot
 
 
+def _check_host_copy(box, path, data, archived, target):
+    """Refuse to replace a host conversation holding anything the new copy lacks.
+
+    For a host copy without a verified record. Message IDs are unique to this
+    workspace, so a copy whose messages are all in the new one lost nothing that
+    oc-box did not write. Returns False when the host has no such conversation.
+    """
+    ident = archived["info"]["id"]
+    try:
+        found = box._run_host_archive(
+            path,
+            data,
+            "api",
+            "get",
+            "/api/session/" + ident,
+            private=True,
+            missing_ok=True,
+        )
+        if found.returncode:
+            if opencode_compat.session_missing(found):
+                return False
+            raise box.BoxError("lookup failed")
+        options = {"private": True}
+        with contextlib.suppress(OSError):
+            size = target.stat().st_size
+            if size > 16 * 1024 * 1024:
+                if __package__:
+                    from . import host_archive_service
+                else:
+                    import host_archive_service
+
+                options["timeout"] = host_archive_service.scaled_archive_timeout(size)
+        result = box._run_host_archive(
+            path, data, "--pure", "export", ident, **options
+        )
+        copy = json.loads(result.stdout)
+        box.validate_session_export(copy, ident)
+        written = {message["id"] for message in archived["messages"]}
+        replaceable = copy["info"].get("title", "").startswith("[oc-box ") and all(
+            message["id"] in written for message in copy["messages"]
+        )
+    # Not plain ValueError: recovery, ownership and writer refusals are subclasses
+    # of it and must stop the whole sync.
+    except (
+        box.BoxError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        json.JSONDecodeError,
+        UnicodeError,
+        RecursionError,
+    ) as exc:
+        if (
+            history_recovery.local_cleanup_unverified(exc)
+            or getattr(exc, "history_destination_cleanup_failed", False)
+            or getattr(exc, "history_budget_expired", False)
+        ):
+            raise
+        error = box.BoxError(
+            f"Could not check the conversation {ident} on the host; it was left as it "
+            "is and history sync remains pending."
+        )
+        error.history_host_unchecked = True
+        raise error from None
+    if not replaceable:
+        error = box.BoxError(
+            f"Host conversation {ident} has content the workspace copy lacks; "
+            "it was left as it is."
+        )
+        error.history_host_kept = True
+        raise error
+    return True
+
+
 def _archive_to_host(
     box,
     path,
@@ -952,6 +1030,10 @@ def _archive_to_host(
 ):
     if report is not None:
         report.phase = "host archive replacement"
+    # Guarded purge has its own, stricter proof of the copy it replaces.
+    check = opencode_compat.native(archived) and guarded_purge is None
+    if check and replace and ident not in (state or {}).get("synced", {}):
+        _check_host_copy(box, path, data, archived, target)
     direct_handled = False
     if (
         opencode_compat.native(archived)
@@ -959,16 +1041,31 @@ def _archive_to_host(
         and not audited
         and box._direct_host_archive_eligible(data)
     ):
-        direct_handled = box._archive_host_session_direct(
+        write = functools.partial(
+            box._archive_host_session_direct,
             path,
             data,
             archived,
-            replace=replace,
             state=state,
             ident=ident,
             report=report,
             target=target,
         )
+        try:
+            direct_handled = write(replace=replace)
+        except box.BoxError as exc:
+            # A refused create changed nothing: look at what is there, once.
+            if (
+                replace
+                or not check
+                or not getattr(exc, "history_host_exists", False)
+                or getattr(exc, "history_destination_cleanup_failed", False)
+                or history_recovery.local_cleanup_unverified(exc)
+                or not _check_host_copy(box, path, data, archived, target)
+            ):
+                raise
+            replace = True
+            direct_handled = write(replace=True)
     if not direct_handled:
         fallback_timeout = 60
         if not audited and guarded_purge is None:
@@ -1011,41 +1108,59 @@ def _archive_to_host(
             else contextlib.nullcontext()
         )
         with fallback_lock:
-            if replace:
-                if guarded_purge is not None:
-                    guarded_purge.attest_delete(ident, archived["info"]["id"])
-                elif opencode_compat.native(archived):
-                    box.guard_host_archive_children(path, data, archived["info"]["id"])
-                # Mainline import appends new messages but does not update existing
-                # parts or metadata. Replace only this namespaced archive copy.
+            def write(replace):
+                if replace:
+                    if guarded_purge is not None:
+                        guarded_purge.attest_delete(ident, archived["info"]["id"])
+                    elif opencode_compat.native(archived):
+                        box.guard_host_archive_children(
+                            path, data, archived["info"]["id"]
+                        )
+                    # Mainline import appends new messages but does not update
+                    # existing parts or metadata. Replace only this namespaced copy.
+                    box._run_host_archive(
+                        path,
+                        data,
+                        "--pure",
+                        "session",
+                        "delete",
+                        archived["info"]["id"],
+                        check=False,
+                        **({"private": True} if guarded_purge is not None else {}),
+                    )
                 box._run_host_archive(
                     path,
                     data,
                     "--pure",
-                    "session",
-                    "delete",
-                    archived["info"]["id"],
-                    check=False,
+                    "import",
+                    str(target),
                     **({"private": True} if guarded_purge is not None else {}),
+                    **(
+                        {"timeout": fallback_timeout} if fallback_timeout != 60 else {}
+                    ),
                 )
-            box._run_host_archive(
-                path,
-                data,
-                "--pure",
-                "import",
-                str(target),
-                **({"private": True} if guarded_purge is not None else {}),
-                **({"timeout": fallback_timeout} if fallback_timeout != 60 else {}),
-            )
-            if opencode_compat.native(archived):
-                if report is not None:
-                    report.phase = "host archive verification"
-                if fallback_timeout != 60:
-                    box.verify_host_archive(
-                        path, data, archived, timeout=fallback_timeout
-                    )
-                else:
-                    box.verify_host_archive(path, data, archived)
+                if opencode_compat.native(archived):
+                    if report is not None:
+                        report.phase = "host archive verification"
+                    if fallback_timeout != 60:
+                        box.verify_host_archive(
+                            path, data, archived, timeout=fallback_timeout
+                        )
+                    else:
+                        box.verify_host_archive(path, data, archived)
+
+            try:
+                write(replace)
+            except box.BoxError as exc:
+                # CLI import leaves an existing conversation as it is.
+                if (
+                    replace
+                    or not check
+                    or not getattr(exc, "history_host_mismatch", False)
+                    or not _check_host_copy(box, path, data, archived, target)
+                ):
+                    raise
+                write(True)
 
 
 def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=None):
@@ -1130,6 +1245,8 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
         archives.mkdir(exist_ok=True, mode=0o700)
         pending = []
         kept_hosts = []
+        foreign_hosts = []
+        unchecked_hosts = []
         oversized = []
 
         @contextlib.contextmanager
@@ -1656,11 +1773,17 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                     recovery_fenced=recovery_fenced,
                 )
             except box.BoxError as exc:
-                # This refusal comes before anything on the host changes, so it
+                # These refusals come before anything on the host changes, so they
                 # need not stop the other sessions. A purge needs every one, and
                 # unverified cleanup must stop the whole sync.
+                foreign = getattr(exc, "history_host_kept", False)
+                unchecked = getattr(exc, "history_host_unchecked", False)
                 if (
-                    not getattr(exc, "history_host_children", False)
+                    not (
+                        foreign
+                        or unchecked
+                        or getattr(exc, "history_host_children", False)
+                    )
                     or getattr(exc, "history_destination_cleanup_failed", False)
                     or history_recovery.local_cleanup_unverified(exc)
                     or audited
@@ -1670,7 +1793,15 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 if isinstance(state.get("db_hashes"), dict):
                     state["db_hashes"].pop(ident, None)
                     digests_seeded = True
-                kept_hosts.append(ident)
+                if foreign:
+                    # Not ours after all: forget any record that claimed it.
+                    state.get("host_sessions", {}).pop(ident, None)
+                    digests_seeded = True
+                    foreign_hosts.append(archived["info"]["id"])
+                elif unchecked:
+                    unchecked_hosts.append(archived["info"]["id"])
+                else:
+                    kept_hosts.append(ident)
                 continue
             if report is not None:
                 report.phase = "verified checkpoint write"
@@ -1735,6 +1866,8 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
             and guarded_purge is None
             and not pending
             and not kept_hosts
+            and not foreign_hosts
+            and not unchecked_hosts
             and not oversized
             and db_snapshot is not None
             and box._valid_sha256(db_snapshot.get("disk_state_sha256"))
@@ -1827,10 +1960,36 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 "mirror that export and record the omitted count.",
                 flush=True,
             )
-        kept = (
-            f"{len(kept_hosts)} session(s) not updated: the host archive has linked "
-            "child sessions, and replacing it would delete them. Other sessions were "
-            "synchronized. Remove those child sessions on the host, then sync again."
+        foreign = ", ".join(foreign_hosts[:5]) + (
+            ", ..." if len(foreign_hosts) > 5 else ""
+        )
+        kept = " ".join(
+            text
+            for affected, text in (
+                (
+                    kept_hosts,
+                    f"{len(kept_hosts)} session(s) not updated: the host archive has "
+                    "linked child sessions, and replacing it would delete them. Other "
+                    "sessions were synchronized. Remove those child sessions on the "
+                    "host, then sync again.",
+                ),
+                (
+                    foreign_hosts,
+                    f"{len(foreign_hosts)} session(s) not updated: the host "
+                    "conversation has content the workspace copy lacks, so it was left "
+                    f"as it is ({foreign}). Delete it on the host, then sync again. "
+                    "Other sessions were synchronized.",
+                ),
+                (
+                    unchecked_hosts,
+                    f"{len(unchecked_hosts)} session(s) not updated: the host "
+                    "conversation could not be checked, so it was left as it is "
+                    f"({', '.join(unchecked_hosts[:5])}). Other sessions were "
+                    "synchronized. Sync again. If this repeats, look at it on the "
+                    "host and delete it there if you do not need it.",
+                ),
+            )
+            if affected
         )
         skipped = (
             f"{len(oversized)} session(s) not updated: larger than oc-box's size limit. "
@@ -1843,14 +2002,14 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 f"{len(pending)} session(s) not settled yet: "
                 + "; ".join(dict.fromkeys(pending))
                 + " Their last archives are retained and other sessions were synchronized."
-                + (" " + kept if kept_hosts else "")
+                + (" " + kept if kept else "")
                 + (" " + skipped if oversized else "")
             )
         if oversized:
-            error = box.BoxError(skipped + (" " + kept if kept_hosts else ""))
+            error = box.BoxError(skipped + (" " + kept if kept else ""))
             error.history_session_oversized = True
             raise error
-        if kept_hosts:
+        if kept:
             raise box.BoxError(kept)
         return bool(state.get("sessions"))
     finally:
