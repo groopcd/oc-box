@@ -13,10 +13,8 @@ from time import monotonic
 
 if __package__:
     from .web_admission import BrowserSession
-    from .web_studio_guest import GuestGrant
 else:
     from web_admission import BrowserSession
-    from web_studio_guest import GuestGrant
 
 
 _NATIVE_ORIGIN = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})")
@@ -29,6 +27,13 @@ _REFUSAL = "Browser manager access is not available."
 class ManagerAccessError(ValueError):
     def __init__(self):
         super().__init__(_REFUSAL)
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class GuestGrant:
+    """Exact server-side grant identity, not a named grant or a native cookie."""
+
+    expires_at: float
 
 
 class Capability(Enum):

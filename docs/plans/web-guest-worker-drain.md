@@ -76,7 +76,7 @@ the browser admission before actual closure.
 
 An empty, fenced tracker proves only that *its own* registration set drained.
 It does not account for a pending kernel `accept()` result, an untracked
-legacy worker, the listener, `GuestAdmission` or the owner. Before allowing
+legacy worker, the listener or the owner. Before allowing
 normal history sync, owner shutdown or lease release, a later foreground
 adapter must positively verify all of those separately. Keep the original
 scopes on unconfirmed drain; raising into ordinary lifecycle unwind is not
@@ -86,7 +86,7 @@ a safe retention policy.
 
 Do not use the finite named HTTP metadata reader as a transparent relay.
 Ordinary native `101` must remain duplex, and request/response backpressure,
-framing, pairing redirects and cookies remain the pump's responsibility. A
+framing, pairing redirects and cookies remain the transport's responsibility. A
 real integration must show that each admitted relay/helper can produce a
 positive retirement receipt even when an open or backpressured stream is
 cancelled. Local shutdown can manufacture apparent EOF; forcing the host

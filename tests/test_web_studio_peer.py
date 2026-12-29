@@ -94,8 +94,20 @@ class PeerTests(unittest.TestCase):
 
     def test_unusable_cookie_or_header_is_refused_before_any_traffic(self):
         for options in (
-            {"cookie": "name=value\r\nHost: elsewhere"},
+            {"cookie": None},
+            {"cookie": b"name=value"},
+            {"cookie": ""},
             {"cookie": "   "},
+            {"cookie": " \t"},
+            {"cookie": "name=value\r\nHost: elsewhere"},
+            {"cookie": "c=1\r\nAuthorization: Basic pretend"},
+            {"cookie": "name=value\x7f"},
+            {"cookie": "name=v\u00e4lue"},
+            {"cookie": "x" * 4097},
+            {
+                "cookie": "no\r\nInjected: value",
+                "auth_header": ("Authorization", "Basic synthetic"),
+            },
             {"auth_header": ("Proxy-Authorization", "synthetic")},
             {"auth_header": ("Authorization", "")},
         ):
@@ -104,6 +116,17 @@ class PeerTests(unittest.TestCase):
                 with self.assertRaises(web_studio_send.SendError):
                     _peer(tunnel, **options)
                 tunnel.send.assert_not_called()
+
+    def test_the_longest_usable_cookie_is_sent_unchanged(self):
+        cookie = "n=" + "x" * 4094
+        tunnel = _tunnel(_reply(b"keep-alive"))
+
+        _peer(tunnel, cookie=cookie).query("/api/session")
+
+        self.assertIn(
+            b"Cookie: " + cookie.encode("ascii") + b"\r\n",
+            tunnel.send.call_args.args[0],
+        )
 
     def test_open_polls_until_ready_while_the_caller_stays_current(self):
         tunnel = _tunnel(ready=False)

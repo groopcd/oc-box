@@ -13,7 +13,7 @@ from oc_box import tui_backend, tui_terminal, web_manager_access as manager
 from oc_box import web_manager_terminal as terminal
 from oc_box import web_manager_terminal_frames as frames
 from oc_box import web_manager_terminal_view as view
-from oc_box.web_studio_guest import GuestGrant
+from oc_box.web_manager_access import GuestGrant
 from fixture_context import ContextTestCase
 
 

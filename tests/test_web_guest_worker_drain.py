@@ -336,6 +336,34 @@ class AcceptedWorkerTests(unittest.TestCase):
         self.assertEqual(results.get(timeout=3), (None, True))
         self.assertTrue(workers.close(timeout=3))
 
+    def test_only_the_registered_handle_on_its_own_thread_is_current(self):
+        workers = drain.AcceptedWorkers()
+        stream, _ = self.pair()
+        release = Event()
+        inside = Queue()
+
+        def run(use):
+            lookalike = drain.AcceptedWorker(use.stream)
+            inside.put(
+                (
+                    use,
+                    workers.current(lookalike),
+                    workers.admit(lookalike, wake=Mock()),
+                    workers.current(use),
+                )
+            )
+            release.wait(3)
+
+        self.assertTrue(workers.dispatch(stream, run))
+        try:
+            use, *verdicts = inside.get(timeout=3)
+            self.assertEqual(verdicts, [False, None, True])
+            self.assertFalse(workers.current(use))
+            self.assertIsNone(workers.admit(use, wake=Mock()))
+        finally:
+            release.set()
+        self.assertTrue(workers.close(timeout=3))
+
     def test_replaced_descriptor_is_neither_woken_nor_closed_and_never_revives(self):
         workers = drain.AcceptedWorkers()
         stream, _ = self.pair()

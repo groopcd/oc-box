@@ -19,7 +19,7 @@ from oc_box import web_manager_terminal_browser as browser
 from oc_box import web_manager_terminal_frames as frames
 from oc_box import web_manager_terminal_stream as stream
 from oc_box import web_studio_attach as attach
-from oc_box.web_studio_guest import GuestGrant
+from oc_box.web_manager_access import GuestGrant
 from oc_box.web_studio_guest_owner import GuestOwnerIdentity
 from fixture_context import ContextTestCase
 from test_web_manager_terminal_commands import detach, resize, typed_input

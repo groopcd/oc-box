@@ -257,7 +257,6 @@ STUDIO_RUNTIME_FILES = (
     "web_guest_duplex_host.py",
     "web_guest_duplex_worker.py",
     "web_guest_worker_drain.py",
-    "web_studio_guest.py",
     "web_studio_guest_send.py",
     "web_history.py",
 )

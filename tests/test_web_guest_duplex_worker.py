@@ -45,8 +45,7 @@ def _ack(serial):
 
 class DuplexWorkerTests(unittest.TestCase):
     @contextlib.contextmanager
-    def _process(self, port, *, native_pid=None):
-        extra = [] if native_pid is None else [str(native_pid)]
+    def _process(self, port, *extra):
         with subprocess.Popen(
             [sys.executable, "-I", "-S", "-B", str(_SCRIPT), str(port), *extra],
             stdin=subprocess.PIPE,
@@ -68,18 +67,14 @@ class DuplexWorkerTests(unittest.TestCase):
                         proc.wait(timeout=2)
 
     @contextlib.contextmanager
-    def _listener(self, *, backpressure=False, defer_accept=False, native_pid=None):
+    def _listener(self, *, backpressure=False):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             if backpressure:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-            if defer_accept:
-                listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 3)
             listener.settimeout(3)
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
-            with self._process(
-                listener.getsockname()[1], native_pid=native_pid
-            ) as proc:
+            with self._process(listener.getsockname()[1]) as proc:
                 yield listener, proc
 
     def _write(self, proc, data):
@@ -215,60 +210,6 @@ class DuplexWorkerTests(unittest.TestCase):
                 with peer:
                     peer.settimeout(3)
                     self.assertEqual(peer.recv(1), b"")
-
-    @unittest.skipUnless(hasattr(socket, "TCP_DEFER_ACCEPT"), "needs TCP_DEFER_ACCEPT")
-    def test_deferred_peer_receives_only_one_byte_before_verified_ready(self):
-        for route in (b"/api/info", b"/other"):
-            with (
-                self.subTest(route=route),
-                self._listener(defer_accept=True, native_pid=os.getpid()) as (
-                    listener,
-                    proc,
-                ),
-            ):
-                self._write(proc, _wire(worker.Op.OPEN, _TAG))
-                peer, _ = listener.accept()
-                with peer:
-                    peer.settimeout(2)
-                    self.assertEqual(self._frame(proc), (worker.Op.READY, _TAG))
-                    self.assertEqual(peer.recv(1), b"G")
-                    self.assertFalse(select.select([peer], [], [], 0)[0])
-                    request = b"GET " + route + b" HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                    self._write(proc, _data(1, request))
-                    if route == b"/api/info":
-                        self.assertEqual(
-                            b"G" + self._peer_read(peer, len(request) - 1), request
-                        )
-                        self.assertEqual(
-                            self._frame(proc),
-                            (worker.Op.ACK, _SERIAL.pack(1) + _CREDIT),
-                        )
-                        onward = b"POST /synthetic HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                        self._write(proc, _data(2, onward))
-                        self.assertEqual(self._peer_read(peer, len(onward)), onward)
-                        self.assertEqual(
-                            self._frame(proc),
-                            (worker.Op.ACK, _SERIAL.pack(2) + _CREDIT),
-                        )
-                        self._cancel(proc)
-                        self._retired(proc)
-                    else:
-                        self._failed(proc)
-                    self.assertEqual(peer.recv(1), b"")
-
-    def test_native_pid_without_the_listener_refuses_before_sending_a_byte(self):
-        with (
-            self._listener() as (_, other),
-            self._listener(native_pid=other.pid) as (listener, proc),
-        ):
-            self._write(proc, _wire(worker.Op.OPEN, _TAG))
-            peer, _ = listener.accept()
-            with peer:
-                peer.settimeout(2)
-                self._failed(proc)
-                self.assertEqual(peer.recv(1), b"")
-            self._cancel(other)
-            self._retired(other, worker.Closure.NEVER_OPENED)
 
     def test_ready_then_duplex_keeps_credits_independent_and_bytes_opaque(self):
         with self._open(fragment=True) as (proc, peer):
@@ -441,6 +382,11 @@ class DuplexWorkerTests(unittest.TestCase):
             with self.subTest(port=port), self._process(port) as proc:
                 proc.stdin.close()
                 self._failed(proc)
+
+    def test_the_port_is_the_only_argument(self):
+        with self._process("80", "341") as proc:
+            proc.stdin.close()
+            self._failed(proc)
 
 
 if __name__ == "__main__":
