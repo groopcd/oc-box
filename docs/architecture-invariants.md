@@ -568,9 +568,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     image escape sequences. The host chooses file names and writes them private
     without replacing, only on the user's command, with a warning that agent code
     drew them. It opens the folder through no symbolic link and creates them
-    relative to that descriptor. The one exception is a link root made, in a
-    folder only root writes, on the way down to the home folder: neither agents
-    nor the project can make one. Never follow a link below the home folder.
+    relative to that descriptor. The one exception is a link on the way down to
+    the home folder that is root's, below folders that are all, up to `/`,
+    root's and writable by no one else: neither agents nor the project can make
+    or swap one. Check and read it through the descriptors of those folders,
+    never by path again. Never follow a link below the home folder.
     Nothing opens the pictures on its own.
   - Only the host's command reads a picture. Neither Studio view, local or over
     SSH, nor the screens inside OpenCode offer that read. After a restart there

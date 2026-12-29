@@ -339,10 +339,25 @@ class SystemLinkTests(unittest.TestCase):
         return real
 
     @contextlib.contextmanager
-    def machine(self, home, root_made):
+    def machine(self, home, *, writable=(), users=()):
+        """Everything is root's and writable by root alone, as on an installed
+        system, apart from the ``writable`` folders and the ``users``' links."""
+
+        def identity(info):
+            return info.st_dev, info.st_ino
+
+        loose = {identity(os.lstat(path)) for path in writable}
+        theirs = {identity(os.lstat(path)) for path in users}
         with (
             patch.dict(os.environ, {"HOME": str(home)}),
-            patch.object(factory_cli, "_only_root_made", root_made),
+            patch.object(
+                factory_cli,
+                "_only_root_writes",
+                lambda info: identity(info) not in loose,
+            ),
+            patch.object(
+                factory_cli, "_is_roots", lambda info: identity(info) not in theirs
+            ),
         ):
             yield
 
@@ -353,7 +368,7 @@ class SystemLinkTests(unittest.TestCase):
         for number, (home, folder) in enumerate(
             (home, folder) for home in (linked, real) for folder in (linked, real)
         ):
-            with self.subTest(number), self.machine(home, lambda link: True):
+            with self.subTest(number), self.machine(home):
                 self.save(folder / f"shots{number}")
                 saved = list((real / f"shots{number}").iterdir())
                 self.assertEqual(len(saved), 2)
@@ -364,7 +379,7 @@ class SystemLinkTests(unittest.TestCase):
         named = self.root / "home" / "u"
         named.parent.mkdir()
         named.symlink_to(real)
-        with self.machine(named, lambda link: True):
+        with self.machine(named):
             self.save(named / "shots")
         self.assertEqual(len(list((real / "shots").iterdir())), 2)
 
@@ -374,43 +389,86 @@ class SystemLinkTests(unittest.TestCase):
         (real / "project" / "out").symlink_to(self.elsewhere)
         (self.root / "alias").symlink_to(self.elsewhere)
         linked = self.root / "home" / "u"
-        for name, folder, root_made in (
+        theirs = [self.root / "home"]
+        for name, folder, options in (
             # Above the home, but not the system's.
-            ("the user's own", linked / "shots", lambda link: False),
+            ("the user's own", linked / "shots", {"users": theirs}),
             # Below the home nothing is followed, whoever made it.
-            ("below the home", linked / "project" / "out", lambda link: True),
-            ("on the way below", linked / "project" / "out" / "new", lambda link: True),
+            ("below the home", linked / "project" / "out", {}),
+            ("on the way below", linked / "project" / "out" / "new", {}),
             # Not on the way to the home.
-            ("beside the way", self.root / "alias" / "shots", lambda link: True),
+            ("beside the way", self.root / "alias" / "shots", {}),
         ):
-            with self.subTest(name), self.machine(linked, root_made):
+            with self.subTest(name), self.machine(linked, **options):
                 with self.assertRaisesRegex(ValueError, "symbolic link"):
                     self.save(folder)
         self.assertEqual(list(self.elsewhere.iterdir()), [])
         self.assertFalse((real / "shots").exists())
 
-    def test_only_roots_link_in_a_folder_only_root_writes_is_the_systems(self):
-        link = Path("/home")
-        for made, holder, mode, system in (
-            (0, 0, 0o755, True),
-            (0, 0, 0o555, True),
-            (1000, 0, 0o755, False),
-            (0, 1000, 0o755, False),
-            (0, 0, 0o775, False),
-            (0, 0, 0o1777, False),
+    def test_a_folder_others_can_write_anywhere_above_a_link_refuses_it(self):
+        real = self.home()
+        # loose/sys/home -> loose/sys/alias -> var/home
+        nested = self.root / "loose" / "sys"
+        nested.mkdir(parents=True)
+        (nested / "home").symlink_to("../../var/home")
+        (self.root / "loose" / "alias").symlink_to("../var/home")
+        (self.root / "chained").symlink_to("loose/alias")
+        for name, link, writable in (
+            ("its own folder", nested / "home", nested),
+            ("a folder further up", nested / "home", self.root / "loose"),
+            ("the top one", self.root / "home", self.root),
+            ("a link it leads through", self.root / "chained", self.root / "loose"),
         ):
-            with (
-                self.subTest(made=made, holder=holder, mode=oct(mode)),
-                patch.object(
-                    factory_cli.os, "lstat", lambda path: SimpleNamespace(st_uid=made)
-                ),
-                patch.object(
-                    factory_cli.os,
-                    "stat",
-                    lambda path: SimpleNamespace(st_uid=holder, st_mode=0o040000 | mode),
-                ),
-            ):
-                self.assertIs(factory_cli._only_root_made(link), system)
+            named = link / "u"
+            with self.subTest(name), self.machine(named, writable=[writable]):
+                with self.assertRaisesRegex(ValueError, "symbolic link"):
+                    self.save(named / "shots")
+        self.assertFalse((real / "shots").exists())
+        # The same links are followed where no one else can write above them.
+        for link in (nested / "home", self.root / "chained"):
+            with self.subTest(link=link.name), self.machine(link / "u"):
+                self.assertEqual(
+                    factory_cli._system_link_target(link), self.root / "var" / "home"
+                )
+
+    def test_the_link_read_is_the_one_that_was_checked(self):
+        self.home()
+        folder = self.root / "sys"
+        folder.mkdir()
+        (folder / "home").symlink_to("../var/home")
+        read = os.readlink
+
+        def swapping(path, **options):
+            folder.rename(self.root / "moved")
+            folder.mkdir()
+            (folder / "home").symlink_to(self.elsewhere)
+            return read(path, **options)
+
+        with (
+            self.machine(self.root),
+            patch.object(factory_cli.os, "readlink", swapping),
+        ):
+            found = factory_cli._system_link_target(folder / "home")
+        self.assertEqual(found, self.root / "var" / "home")
+
+    def test_on_this_system_a_link_below_an_open_folder_is_refused(self):
+        self.home()
+        self.root.chmod(0o777)  # as any user could leave it, or as /tmp is
+        self.assertIsNone(factory_cli._system_link_target(self.root / "home"))
+
+    def test_only_what_root_alone_can_change_counts(self):
+        for owner, mode, links, folders in (
+            (0, 0o755, True, True),
+            (0, 0o555, True, True),
+            (1000, 0o755, False, False),
+            (0, 0o775, True, False),
+            (0, 0o757, True, False),
+            (0, 0o1777, True, False),
+        ):
+            info = SimpleNamespace(st_uid=owner, st_mode=0o040000 | mode)
+            with self.subTest(owner=owner, mode=oct(mode)):
+                self.assertIs(factory_cli._is_roots(info), links)
+                self.assertIs(factory_cli._only_root_writes(info), folders)
 
 
 class Page:
