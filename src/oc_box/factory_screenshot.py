@@ -15,9 +15,10 @@ and interfere with this process, so the report is untrusted evidence, not proof.
 Chromium runs with ``--no-sandbox``: its own sandbox needs user namespaces,
 which the agent sandbox denies. Use it only for these offline loopback pages.
 
-A browser that crashes is reported on the user's computer, so none is started
-where it is known to: without Unix sockets (``usable``), and ``_Browser`` gives
-it folders of its own to write.
+A browser that crashes is reported on the user's computer, so none is run where
+it is known to, not even for its version: full Chromium without Unix sockets
+(``usable``). Each run has home, config and cache folders of its own
+(``_private``).
 """
 
 import base64
@@ -145,17 +146,31 @@ def installed(search=_SEARCH):
     return any(shutil.which(name, path=search) for name in BROWSERS)
 
 
-def find_browser(search=_SEARCH):
-    """A Chromium that runs, else None. A packaging stub that only says where to
-    get one (as on Ubuntu) fails ``--version`` and does not count. It runs the
-    program: call it only inside the sandbox."""
+def _private(folder):
+    """A browser's environment: home, config and cache in ``folder``. It reads none
+    of the user's, and Chromium crashes where it cannot write its crash folder."""
+    own = {
+        name: os.path.join(folder, name)
+        for name in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+    }
+    for path in own.values():
+        os.makedirs(path, exist_ok=True)
+    return {**os.environ, **own}
+
+
+def find_browser(folder, sockets, search=_SEARCH):
+    """A Chromium that runs here, else None. A packaging stub that only says where
+    to get one (as on Ubuntu) fails ``--version`` and does not count. This runs
+    the program, so call it only inside the sandbox, with ``folder`` for it to
+    write in. One that would crash (``usable``) is not run."""
     for name in BROWSERS:
         path = shutil.which(name, path=search)
-        if not path:
+        if not path or not usable(path, sockets):
             continue
         try:
             done = subprocess.run(
                 [path, "--version"],
+                env=_private(folder),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -308,15 +323,10 @@ class _Browser:
             "about:blank",
         ]
         write = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-        # Chromium crashes where it cannot write its crash folder, as with no home.
-        own = {
-            name: os.path.join(profile, name)
-            for name in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME")
-        }
         self.pid = os.posix_spawn(
             path,
             argv,
-            {**os.environ, **own},
+            _private(profile),
             file_actions=[
                 (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
                 (os.POSIX_SPAWN_OPEN, 1, self.log, write, 0o600),
@@ -522,17 +532,15 @@ def _log_tail(path, limit=2000):
 
 def _check(args, report):
     url, host, port, sizes, selector, timeout, command = parse(args)
-    path = find_browser()
-    if path is None:
-        report.fail(NO_BROWSER)
-        return
-    if not usable(path, _unix_sockets()):  # it would crash
-        report.fail(NEEDS_SOCKETS)
-        return
-    deadline = time.monotonic() + timeout
     kept, server, browser = bytearray(), None, None
     profile = tempfile.mkdtemp(prefix="oc-box-screenshot-")
     try:
+        sockets = _unix_sockets()
+        path = find_browser(profile, sockets)
+        if path is None:
+            # One that would crash here was not run, so only its name is known.
+            raise _Failed(NEEDS_SOCKETS if not sockets and installed() else NO_BROWSER)
+        deadline = time.monotonic() + timeout
         browser = _Browser(path, profile, deadline)
         try:
             browser.call("Browser.getVersion")
@@ -560,12 +568,12 @@ def _check(args, report):
 
 def _probe():
     """Whether a browser here starts in this sandbox and draws text."""
-    path = find_browser()
-    if not usable(path, _unix_sockets()):
-        return False
     profile = tempfile.mkdtemp(prefix="oc-box-screenshot-")
     browser = None
     try:
+        path = find_browser(profile, _unix_sockets())
+        if path is None:
+            return False
         browser = _Browser(path, profile, time.monotonic() + _PROBE_SECONDS)
         return _draws_text(browser)
     except (_Failed, OSError):

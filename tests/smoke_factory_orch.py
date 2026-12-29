@@ -51,11 +51,11 @@ from oc_box import (  # noqa: E402
     factory_orch_host,
     factory_orch_protocol as protocol,
     factory_sandbox,
-    factory_screenshot,
     factory_service,
     oc_box,
     sync_config,
 )
+from test_factory_screenshot import browser_here  # noqa: E402
 
 WORKSPACE = "7" * 32
 OPENCODE = "/opt/oc-box/runtime/bin/opencode"
@@ -1437,7 +1437,7 @@ def drive_planted(box, project, *, retried=False):
 def drive_screenshots(box, project):
     """A screenshot check: tried, run, shown to the reviewers and saved."""
     sockets = factory_sandbox.unix_sockets(factory_sandbox.landlock_abi())
-    if not factory_screenshot.usable(factory_screenshot.find_browser(), sockets):
+    if not browser_here(sockets):
         print("SKIP screenshot checks: no Chromium that starts here")
         return
     fonts = Path("/usr/share/fonts").rglob("*")

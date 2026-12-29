@@ -21,6 +21,7 @@ from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_orch_stages as stages
 from test_factory_agent import processes_with
 from test_factory_sandbox import HOME, namespaces_available
+from test_factory_screenshot import browser_here
 
 
 GIT_ENV = {
@@ -36,8 +37,7 @@ GIT_ENV = {
 
 
 def screenshots_work():
-    sockets = factory_sandbox.unix_sockets(factory_sandbox.landlock_abi())
-    return factory_screenshot.usable(factory_screenshot.find_browser(), sockets)
+    return browser_here(factory_sandbox.unix_sockets(factory_sandbox.landlock_abi()))
 
 
 def fonts_installed():
@@ -1852,6 +1852,17 @@ class SandboxAgent(factory_agent.Agent):
             opencode="/usr/bin/git",
             project_config=False,
         )
+
+
+class CollectionTests(unittest.TestCase):
+    def test_deciding_what_to_skip_runs_no_browser(self):
+        refuse = AssertionError("collecting the tests started a program")
+        with (
+            patch.object(shutil, "which", lambda name, **_: f"/usr/bin/{name}"),
+            patch.object(subprocess, "Popen", side_effect=refuse),
+            patch.object(os, "posix_spawn", side_effect=refuse),
+        ):
+            screenshots_work()
 
 
 @unittest.skipUnless(namespaces_available(), "needs Linux 6.12 and user namespaces")

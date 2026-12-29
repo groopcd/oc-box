@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -46,6 +47,20 @@ def png(width=200, height=200):
         + chunk(b"IDAT", zlib.compress(rows))
         + chunk(b"IEND", b"")
     )
+
+
+def browser_here(sockets, search=screenshot._SEARCH):
+    """Whether there is a Chromium to test with: found by name and read, never run,
+    so that collecting tests starts no browser. Ubuntu's package only says to
+    install a snap."""
+    for name in screenshot.BROWSERS:
+        path = shutil.which(name, path=search)
+        if path and screenshot.usable(path, sockets):
+            with contextlib.suppress(OSError), open(path, "rb") as handle:
+                head = handle.read(4096)
+                if not (head.startswith(b"#!") and b"snap install" in head):
+                    return True
+    return False
 
 
 def report(**changes):
@@ -121,9 +136,14 @@ class ProbeTests(unittest.TestCase):
                 started.append(path)
                 return SimpleNamespace(pid=0)
 
+            def which(name, b=browser, **_):
+                return b if b and b.endswith(f"/{name}") else None
+
+            done = SimpleNamespace(returncode=0)
             with (
                 self.subTest(browser=browser, sockets=sockets),
-                patch.object(screenshot, "find_browser", lambda b=browser: b),
+                patch.object(screenshot.shutil, "which", which),
+                patch.object(screenshot.subprocess, "run", lambda *a, **k: done),
                 patch.object(screenshot, "_unix_sockets", lambda s=sockets: s),
                 patch.object(screenshot, "_Browser", start),
                 patch.object(screenshot, "_draws_text", lambda browser: True),
@@ -132,22 +152,6 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(screenshot.main([screenshot.PROBE]), status)
                 # One that would crash is not started at all.
                 self.assertEqual(started, [] if status else [browser])
-
-    def test_a_check_does_not_start_a_browser_that_would_crash(self):
-        output = io.StringIO()
-        with (
-            patch.object(screenshot, "find_browser", lambda: "/usr/bin/chromium"),
-            patch.object(screenshot, "_unix_sockets", lambda: False),
-            patch.object(screenshot, "_Browser", None),
-            patch.object(screenshot, "_start_server", None),
-            contextlib.redirect_stdout(output),
-        ):
-            status = screenshot.main([URL, *SERVER])
-        self.assertEqual(status, 1)
-        self.assertEqual(
-            screenshot.read_report(output.getvalue().encode()),
-            (False, [screenshot.NEEDS_SOCKETS], []),
-        )
 
     def test_the_browser_writes_in_its_profile_whatever_home_is(self):
         with (
@@ -159,13 +163,14 @@ class ProbeTests(unittest.TestCase):
             os.close(browser.reading)
             os.close(browser.writing)
             environment = spawned.call_args.args[2]
-            for name in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+            for name in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
                 self.assertEqual(os.path.dirname(environment[name]), profile)
 
     def test_a_check_without_a_browser_says_so_and_starts_nothing(self):
         output = io.StringIO()
         with (
-            patch.object(screenshot, "find_browser", lambda: None),
+            patch.object(screenshot, "find_browser", lambda *a: None),
+            patch.object(screenshot, "installed", lambda: False),
             patch.object(screenshot, "_start_server", None),
             contextlib.redirect_stdout(output),
         ):
@@ -173,6 +178,26 @@ class ProbeTests(unittest.TestCase):
         passed, lines, _ = screenshot.read_report(output.getvalue().encode())
         self.assertEqual((status, passed), (1, False))
         self.assertEqual(lines, [screenshot.NO_BROWSER[:300]])
+
+
+class BrowserHereTests(unittest.TestCase):
+    def test_what_tests_need_is_read_and_never_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+
+            def program(name, body):
+                path = Path(folder, name)
+                path.write_text(f"#!/bin/sh\ntouch {folder}/ran\n{body}\n")
+                path.chmod(0o755)
+
+            self.assertFalse(browser_here(True, folder))
+            program("chromium-browser", "echo snap install chromium")
+            self.assertFalse(browser_here(True, folder))
+            program("chromium", "exec /usr/lib/chromium/chromium")
+            self.assertTrue(browser_here(True, folder))
+            self.assertFalse(browser_here(False, folder))
+            program("headless_shell", "exec /opt/headless_shell")
+            self.assertTrue(browser_here(False, folder))
+            self.assertFalse(Path(folder, "ran").exists())
 
 
 class ReportTests(unittest.TestCase):
@@ -213,13 +238,18 @@ class BrowserTests(unittest.TestCase):
                 path.chmod(0o755)
                 return str(path)
 
-            self.assertIsNone(screenshot.find_browser(folder))
+            def find(sockets=True):
+                return screenshot.find_browser(folder, sockets, folder)
+
+            self.assertIsNone(find())
             program("chromium-browser", 1)  # as Ubuntu's snap stub
-            self.assertIsNone(screenshot.find_browser(folder))
+            self.assertIsNone(find())
             full = program("chromium", 0)
-            self.assertEqual(screenshot.find_browser(folder), full)
+            self.assertEqual(find(), full)
+            self.assertIsNone(find(sockets=False))
             shell = program("chromium-headless-shell", 0)
-            self.assertEqual(screenshot.find_browser(folder), shell)
+            self.assertEqual(find(), shell)
+            self.assertEqual(find(sockets=False), shell)
         # Full Chromium needs a Unix socket, which older kernels' sandboxes deny.
         for browser, sockets, usable in (
             (shell, False, True),
@@ -228,6 +258,50 @@ class BrowserTests(unittest.TestCase):
             (None, True, False),
         ):
             self.assertIs(screenshot.usable(browser, sockets), usable)
+
+
+class DiscoveryTests(unittest.TestCase):
+    """Finding a browser runs it: none that would crash, and never with the
+    user's folders."""
+
+    def discover(self, *, sockets):
+        ran = []
+
+        def run(argv, **options):
+            ran.append((argv, options.get("env")))
+            return SimpleNamespace(returncode=1)  # the check ends after discovery
+
+        def which(name, **_):
+            return "/usr/bin/chromium" if name == "chromium" else None
+
+        output = io.StringIO()
+        with (
+            patch.object(screenshot.subprocess, "run", run),
+            patch.object(screenshot.shutil, "which", which),
+            patch.object(screenshot, "_unix_sockets", lambda: sockets),
+            patch.object(screenshot, "_Browser", None),
+            patch.dict(os.environ, {"HOME": "/nonexistent"}),
+            contextlib.redirect_stdout(output),
+        ):
+            screenshot.main([URL, *SERVER])
+        return ran, screenshot.read_report(output.getvalue().encode())[1]
+
+    def test_a_browser_that_would_crash_is_not_run_even_for_its_version(self):
+        ran, lines = self.discover(sockets=False)
+        self.assertEqual(ran, [])
+        self.assertEqual(lines, [screenshot.NEEDS_SOCKETS])
+
+    def test_the_version_is_asked_with_folders_of_its_own(self):
+        ((argv, environment),), lines = self.discover(sockets=True)
+        self.assertEqual(argv, ["/usr/bin/chromium", "--version"])
+        self.assertEqual(lines, [screenshot.NO_BROWSER])
+        folders = [
+            (environment or {}).get(name, "")
+            for name in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+        ]
+        own = os.path.dirname(folders[0])
+        self.assertIn("oc-box-screenshot-", own)
+        self.assertEqual([os.path.dirname(folder) for folder in folders], [own] * 3)
 
 
 class OutsideTheSandboxTests(unittest.TestCase):
@@ -588,7 +662,7 @@ class BrowserLogTests(unittest.TestCase):
         output = io.StringIO()
         shell = "/usr/bin/headless_shell"
         with (
-            patch.object(screenshot, "find_browser", lambda: shell),
+            patch.object(screenshot, "find_browser", lambda *a: shell),
             patch.object(screenshot, "_Browser", Silent),
             patch.object(
                 screenshot, "_start_server", lambda *a: SimpleNamespace(pid=0)
@@ -627,7 +701,7 @@ class TextTests(unittest.TestCase):
         output = io.StringIO()
         shell = "/usr/bin/headless_shell"
         with (
-            patch.object(screenshot, "find_browser", lambda: shell),
+            patch.object(screenshot, "find_browser", lambda *a: shell),
             patch.object(screenshot, "_Browser", Pictures),
             patch.object(screenshot, "_start_server", serve),
             patch.object(screenshot, "_capture", lambda *a: None),

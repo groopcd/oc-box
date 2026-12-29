@@ -551,11 +551,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     offline sandbox, in a copy made for that (`stage-browser`), with the
     environment a check has, and any failure offers no screenshot check.
   - A crashing browser is reported on the user's computer: a piped
-    `core_pattern` runs despite the sandbox's core limit of 0. Start none that is
-    known to crash. Full Chromium without Unix sockets (`usable`) ends with
-    SIGABRT, so neither the probe nor a check starts it; without a writable
-    config folder it ends with SIGTRAP, so `_Browser` gives it one in its own
-    profile.
+    `core_pattern` runs despite the sandbox's core limit of 0. Run none that is
+    known to crash, not even for its version. Full Chromium without Unix sockets
+    (`usable`) ends with SIGABRT; without a writable config folder it ends with
+    SIGTRAP, so every run gets home, config and cache folders of its own.
+  - The rule covers tests: they decide what to skip by finding and reading a
+    browser (`browser_here`), never by running one, as collection happens outside
+    the sandbox.
   - A picture without words is no evidence. Before the server command runs, the
     driver draws two words on a blank page of its own and requires different
     pictures, else the probe and the check fail (`NO_TEXT`). Detect this by what
