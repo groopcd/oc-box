@@ -366,19 +366,19 @@ class ResourceFixTests(unittest.TestCase):
 
         def apply(*args, **kwargs):
             entered.set()
-            self.assertTrue(release.wait(3))
+            self.assertTrue(release.wait(60))
 
         with patch.object(host, "apply", side_effect=apply) as action:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 running = pool.submit(self.apply, review, choice)
                 try:
-                    self.assertTrue(entered.wait(3))
+                    self.assertTrue(entered.wait(60))
                     self.collect()
                     self.assert_refused("stale", review, choice)
                     action.assert_called_once()
                 finally:
                     release.set()
-                self.assertIsNone(running.result(timeout=3))
+                self.assertIsNone(running.result(timeout=60))
             self.collect()
             self.assert_refused("stale", review, choice)
 
@@ -626,7 +626,7 @@ class ResourceFixTests(unittest.TestCase):
 
         def held_collection(*args, **kwargs):
             entered.set()
-            self.assertTrue(release.wait(3))
+            self.assertTrue(release.wait(60))
             return {"workspaces": [deepcopy(self.item)]}
 
         with (
@@ -639,13 +639,13 @@ class ResourceFixTests(unittest.TestCase):
         ):
             in_flight = pool.submit(self.backend.collect)
             try:
-                self.assertTrue(entered.wait(3))
+                self.assertTrue(entered.wait(60))
                 with box.workspace_lock(self.path):
                     self.assert_refused("busy", review, choice)
                 self.assert_refused("stale", review, choice)
             finally:
                 release.set()
-            prior_item = in_flight.result(timeout=3)["workspaces"][0]
+            prior_item = in_flight.result(timeout=60)["workspaces"][0]
             self.assertIsNone(resource_fix.plan(prior_item).collection_epoch)
 
         self.collect()

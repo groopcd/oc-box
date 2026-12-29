@@ -351,7 +351,7 @@ class PrivateProtocolTests(unittest.TestCase):
             if fd == process.master and first:
                 first = False
                 delivered.set()
-                if not release.wait(5):
+                if not release.wait(60):
                     raise OSError("Synthetic write barrier timed out")
             return count
 
@@ -372,13 +372,13 @@ class PrivateProtocolTests(unittest.TestCase):
                     process.submit_secret, 1, bytearray(b"synthetic-first")
                 )
                 try:
-                    self.assertTrue(delivered.wait(5))
+                    self.assertTrue(delivered.wait(60))
                     event("prompt-closed", id=1)
                     event("prompt", id=2, purpose="backup-confirm", maximum=1024)
                     self.assertEqual(process._prompt, 2)
                 finally:
                     release.set()
-                future.result(timeout=5)
+                future.result(timeout=60)
                 self.assertEqual(process._prompt, 2)
                 process.submit_secret(2, bytearray(b"synthetic-second"))
                 with self.assertRaises(channel.OperationIOError):

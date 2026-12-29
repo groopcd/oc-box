@@ -49,7 +49,7 @@ if AVAILABLE:
 
         def _wait(self):
             self.entered.set()
-            if not self.release.wait(15):
+            if not self.release.wait(60):
                 raise TimeoutError("synthetic Apply gate timed out")
 
         def apply_fix(self, review, proposal, *, read_only, demo):
@@ -75,7 +75,7 @@ if AVAILABLE:
 @unittest.skipUnless(AVAILABLE, "optional dashboard dependencies unavailable")
 class PressureFixTests(FastAsyncioTestCase):
     async def settle(self, app, pilot):
-        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=60)
         await pilot.pause()
 
     @asynccontextmanager
@@ -304,7 +304,7 @@ class PressureFixTests(FastAsyncioTestCase):
             apply.press()
             apply.press()
             await pilot.pause()
-            self.assertTrue(await asyncio.to_thread(backend.entered.wait, 3))
+            self.assertTrue(await asyncio.to_thread(backend.entered.wait, 60))
             self.assertEqual(backend.calls, [(dialog.review, proposal, False, False)])
             self.assertTrue(app.query_one("#fix-pressure", Button).disabled)
             self.assertTrue(app.query_one("#limit-cpu-more", Button).disabled)
@@ -396,7 +396,7 @@ class PressureFixTests(FastAsyncioTestCase):
         async with self.dashboard(backend) as (app, pilot):
             app._stage_limit("cpu", 1)
             app._apply_limits()
-            self.assertTrue(await asyncio.to_thread(backend.entered.wait, 3))
+            self.assertTrue(await asyncio.to_thread(backend.entered.wait, 60))
             dialog = await self.open_fix(app, pilot)
             self.assertTrue(dialog.query_one("#fix-apply", Button).disabled)
             self.assertIn("Wait for the current operation", self.review_text(dialog))

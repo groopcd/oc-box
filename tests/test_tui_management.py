@@ -166,7 +166,7 @@ class ManagementInteractionTests(FastAsyncioTestCase):
                 self.assertFalse(storage.disabled)
                 try:
                     await pilot.click(storage)
-                    self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                    self.assertTrue(await asyncio.to_thread(started.wait, 60))
                     scan.assert_called_once_with(app.selected)
                     for button in (status, storage):
                         self.assertEqual(button.label.plain, "Running…")
