@@ -943,6 +943,15 @@ def _call_db_hashes(
         return raw_snapshot
 
 
+def _host_unchecked(box, ident):
+    error = box.BoxError(
+        f"Could not check the conversation {ident} on the host; it was left as it "
+        "is and history sync remains pending."
+    )
+    error.history_host_unchecked = True
+    return error
+
+
 def _check_host_copy(box, path, data, archived, target):
     """Refuse to replace a host conversation holding anything the new copy lacks.
 
@@ -1013,12 +1022,7 @@ def _check_host_copy(box, path, data, archived, target):
             or getattr(exc, "history_budget_expired", False)
         ):
             raise
-        error = box.BoxError(
-            f"Could not check the conversation {ident} on the host; it was left as it "
-            "is and history sync remains pending."
-        )
-        error.history_host_unchecked = True
-        raise error from None
+        raise _host_unchecked(box, ident) from None
     if not replaceable:
         error = box.BoxError(
             f"Host conversation {ident} has content the workspace copy lacks; "
@@ -1051,13 +1055,17 @@ def _archive_to_host(
     check = guarded_purge is None
     # A 1.x import never refuses: it appends to an existing conversation. So that
     # one is looked up before the first write, and then replaced whole.
+    read_back = False
     if (
         check
         and (replace or not native)
         and ident not in (state or {}).get("synced", {})
     ):
         found = _check_host_copy(box, path, data, archived, target)
-        replace = replace or (found and not native)
+        if not native:
+            # 1.x calls any failed export "not found". So only a copy that was
+            # read is deleted, and a write over an "absent" one is read back.
+            replace, read_back = found, not found
     direct_handled = False
     if (
         native
@@ -1184,6 +1192,8 @@ def _archive_to_host(
                 ):
                     raise
                 write(True)
+            if read_back and not _check_host_copy(box, path, data, archived, target):
+                raise _host_unchecked(box, archived["info"]["id"])
 
 
 def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=None):

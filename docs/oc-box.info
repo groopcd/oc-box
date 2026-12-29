@@ -1116,7 +1116,8 @@ ID > ID.json’), then delete it with ‘opencode session delete ID’ and
 sync again.  A conversation that cannot be checked is left the same way:
 sync again, and if it keeps failing, look at it on the host and delete
 it there if you do not need it.  Background sync never replaces such a
-copy; the sync at exit decides.
+copy; the sync at exit decides.  On OpenCode 1.x, records written by
+earlier ‘oc-box’ releases are trusted as they are.
 
 Treat generated host conversations as archive mirrors, not bidirectional
 working copies.  Do not edit them or create native children while sync
@@ -7152,20 +7153,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options211629
-Node: Lifecycle and persistence311299
-Node: Distribution images313782
-Node: Sessions and recovery319438
-Node: Devices and host permissions326791
-Node: Resource reports329148
-Node: Configuration and environment331488
-Node: Files350595
-Node: Exit status361505
-Node: Examples362913
-Node: Troubleshooting365081
-Node: Installation and manuals378579
-Node: Authors and license389163
-Node: See also389770
+Node: Options211721
+Node: Lifecycle and persistence311391
+Node: Distribution images313874
+Node: Sessions and recovery319530
+Node: Devices and host permissions326883
+Node: Resource reports329240
+Node: Configuration and environment331580
+Node: Files350687
+Node: Exit status361597
+Node: Examples363005
+Node: Troubleshooting365173
+Node: Installation and manuals378671
+Node: Authors and license389255
+Node: See also389862
 
 End Tag Table
 

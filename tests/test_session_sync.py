@@ -1681,7 +1681,7 @@ class SessionSyncTests(unittest.TestCase):
         """A host that behaves like OpenCode 1.3.4 to 1.19.6 did when probed."""
         self.data["opencode_version"] = "1.19.5"
         box.atomic_json(self.path, self.data)
-        copies, sources, calls = {}, {}, []
+        copies, sources, calls, failing = {}, {}, [], {}
 
         def message(number, text, session):
             return {
@@ -1728,7 +1728,11 @@ class SessionSyncTests(unittest.TestCase):
                 return self.result(None)
             ident = words[-1]
             calls.append((action, ident))
-            if ident not in copies:
+            # 1.x names any conversation it cannot export as not found.
+            broken = action == "export" and failing.get(ident, 0) > 0
+            if broken:
+                failing[ident] -= 1
+            if broken or ident not in copies:
                 return subprocess.CompletedProcess(
                     argv, 1, "", f"Error: Session not found: {ident}\n"
                 )
@@ -1773,14 +1777,50 @@ class SessionSyncTests(unittest.TestCase):
             sync=sync,
             lose_record=lose_record,
             message=message,
+            failing=failing,
         )
 
     def test_v1_new_conversation_is_looked_up_once_then_imported(self):
         host = self.v1_host()
         host.workspace("ses_new", "New", "first")
         host.sync()
-        self.assertEqual([action for action, _ in host.calls], ["export", "import"])
+        # The second export reads back a copy that was taken to be absent.
+        self.assertEqual(
+            [action for action, _ in host.calls], ["export", "import", "export"]
+        )
         self.assertIn("ses_new", box.session_state(self.path)["synced"])
+
+    def test_v1_failed_export_never_costs_a_host_message(self):
+        initial = box.session_state(self.path)
+        for failures, mapped in itertools.product((1, 10**9), (False, True)):
+            with self.subTest(failures=failures, mapped=mapped):
+                box.atomic_json(box.session_file(self.path), initial)
+                host = self.v1_host()
+                host.workspace("ses_root", "Root", "first")
+                host.sync()
+                ((ident, copied),) = host.copies.items()
+                copied["messages"].append(
+                    host.message("host", "typed on the host", ident)
+                )
+                host.lose_record("ses_root")
+                if mapped:  # A record that still maps the copy but never verified it.
+                    state = box.session_state(self.path)
+                    state.setdefault("host_sessions", {})["ses_root"] = ident
+                    box.atomic_json(box.session_file(self.path), state)
+                host.failing[ident] = failures
+                host.calls.clear()
+                for count in (1, 2, 3):
+                    host.workspace("ses_root", "Root", *["first", "b", "c"][:count])
+                    with self.assertRaises(box.BoxError):
+                        host.sync()
+                    self.assertNotIn(
+                        "ses_root", box.session_state(self.path).get("synced", {})
+                    )
+                self.assertNotIn(("delete", ident), host.calls)
+                self.assertIn(
+                    "typed on the host",
+                    [m["parts"][0]["text"] for m in host.copies[ident]["messages"]],
+                )
 
     def test_v1_host_copy_continued_after_a_lost_record_is_never_replaced(self):
         host = self.v1_host()
