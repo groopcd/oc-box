@@ -1907,6 +1907,8 @@ class SandboxedStageTests(SeamFixture):
             kept[name] = text, shots
 
         ctx.check_output = check_output
+        probe = engine_stages.HANDLERS["stage-browser"](self.box, {"base": self.base})
+        self.assertEqual(probe, {"usable": True})
         outcome = self.run_stages(ctx)
         self.assertEqual((outcome.state, outcome.reason), ("failed", "checks"))
         states = [check["state"] for check in ctx.result["checks"]]

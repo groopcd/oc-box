@@ -3123,9 +3123,11 @@ address can be loaded: `http://127.0.0.1:PORT/...` or `http://localhost:PORT/...
 
 The planner is told it may propose such a check when the workspace has a browser
 that can run it. The check runs like any other: offline, on a fresh copy, and
-tried on the unchanged code first. It fails when nothing listens on the port,
-the page does not load or answers with status 400 or higher, a script throws an
-uncaught error, or the selector never appears, and a failed check blocks apply.
+tried on the unchanged code first. It passes only when the page itself answered
+with a status from 200 to 399 and finished loading. It fails when nothing listens
+on the port, the page does not load, gives no answer or another status, a script
+throws an uncaught error, or the selector never appears, and a failed check
+blocks apply.
 Console errors, failed requests (nothing from the internet loads) and a page
 wider than the window are listed in its output and do not fail it.
 
@@ -3140,7 +3142,8 @@ oc-box factory screenshots RUN_ID CHECK --output FOLDER
 ```
 
 The command writes PNG files that only you can read into `FOLDER`, or into a new
-temporary folder, prints their paths and never replaces a file. Open them with
+temporary folder, prints their paths and never replaces a file. `FOLDER` is made
+if its parent exists, and must be reached through no symbolic link. Open them with
 your image viewer. Agent code drew them: a picture can show anything, including
 fake oc-box messages, and whatever your pages show, secrets too. The coordinator
 holds them in memory only, at most 1 MiB each and 4 MiB per run. Like check

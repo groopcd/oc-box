@@ -3,6 +3,8 @@
 import argparse
 import base64
 import binascii
+import contextlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -1328,6 +1330,25 @@ def _print_held(protocol, runs):
     print("Until it ends, 'oc-box factory serve' is unavailable.")
 
 
+def _open_folder(path):
+    """A descriptor of the folder ``path``, absolute and made if missing, reached
+    through no symbolic link: what is created relative to it lands there."""
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(path.anchor, flags)
+    try:
+        for number, part in enumerate(path.parts[1:], 2):
+            if number == len(path.parts):
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=descriptor)
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 def _save_screenshots(box, ask, selected, folder):
     """Fetch a screenshot check's pictures and write them, checked once more, under
     names chosen here. Nothing is printed to the terminal but the paths: agent
@@ -1352,16 +1373,25 @@ def _save_screenshots(box, ask, selected, folder):
         pictures.append((f"{selected['run_id']}-{number}-{size}.png", png))
     try:
         if folder is None:
-            folder = Path(tempfile.mkdtemp(prefix="oc-box-screenshots-"))
-        else:
-            folder.mkdir(mode=0o700, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        for name, png in pictures:
-            with os.fdopen(os.open(folder / name, flags, 0o600), "wb") as handle:
-                handle.write(png)
+            made = tempfile.mkdtemp(prefix="oc-box-screenshots-")
+            folder = os.path.realpath(made)  # TMPDIR may lead through a link
+        folder = Path(os.path.abspath(folder))
+        descriptor = _open_folder(folder)
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            for name, png in pictures:
+                created = os.open(name, flags, 0o600, dir_fd=descriptor)
+                with os.fdopen(created, "wb") as handle:
+                    handle.write(png)
+        finally:
+            os.close(descriptor)
     except FileExistsError:
         raise box.BoxError("A file of that name exists already; choose --output.") from None
     except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise box.BoxError(
+                "The screenshot folder must be a folder reached through no symbolic link."
+            ) from None
         raise box.BoxError(f"Could not save the screenshots: {error.strerror}.") from None
     print(
         "Made by agent code: a picture can show anything, including fake oc-box "

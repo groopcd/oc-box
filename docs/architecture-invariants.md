@@ -546,6 +546,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   check whose program is `oc-box-screenshot` is an ordinary plan check, shown
   whole wherever checks are approved. The engine runs the driver inside the
   offline check sandbox, on this check's own loopback pages only.
+  - Never run the workspace's browser outside the sandbox, not even for its
+    version. The engine looks for it by name; whether it starts is asked in an
+    offline sandbox, in a copy made for that (`stage-browser`), and any failure
+    offers no screenshot check.
+  - A page passes only with the HTTP answer and the load event of its own main
+    document (the navigation's loader and frame), with a status from 200 to 399.
+    Anything missing fails. Everything read from what the served code can write
+    is bounded.
   - Chromium runs with `--no-sandbox`. Never weaken the agent sandbox to keep
     Chromium's own: no user namespaces, writable `/proc` or Unix sockets for it.
     Use it only for these offline checks; give no agent with network access a
@@ -559,7 +567,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     them in result bundles, state files, the journal or logs, and never print
     image escape sequences. The host chooses file names and writes them private
     without replacing, only on the user's command, with a warning that agent code
-    drew them. Nothing opens them on its own.
+    drew them. It opens the folder through no symbolic link and creates them
+    relative to that descriptor. Nothing opens them on its own.
 
 - **Factory model relay and keys (`factory_relay.py`, `factory_engine.py`):**
   The relay holds the model key outside every sandbox; an agent holds only its

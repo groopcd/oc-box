@@ -2935,15 +2935,12 @@ class ScreenshotTests(OrchestratorCase):
         self.assertFalse((self.root / "none").exists())
 
     def test_the_planner_hears_of_screenshot_checks_only_with_a_browser(self):
-        for offered in (False, True):
-            with self.subTest(offered=offered):
-                info = {"home": "/home", "sandbox": None, "screenshots": offered}
-
-                def init(link, args, info=info):
-                    link.run = args["run_id"]
-                    return info
-
-                self.engines.override["init"] = init
+        answers = ({"usable": False}, {"error": "sandbox"}, {"usable": True})
+        for answer in answers:
+            with self.subTest(answer=answer):
+                offered = answer.get("usable", False)
+                probe = lambda link, args, answer=answer: answer
+                self.engines.override["stage-browser"] = probe
                 run_id = self.start(approval="ask")
                 self.in_state(run_id, "awaiting_plan")
                 asked = self.engines.prompts[run_id, "planner"][0]

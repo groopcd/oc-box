@@ -2436,19 +2436,37 @@ _NO_SOCKETS = (
 )
 
 
+def _screenshot_argv(*args):
+    """The driver as a command of the sandbox. It alone runs the browser."""
+    with open(factory_screenshot.__file__, encoding="utf-8") as handle:
+        return ["/usr/bin/python3", "-I", "-B", "-c", handle.read(), *args]
+
+
+def _browser(engine, args):
+    """Whether screenshot checks can run here. Outside, the workspace's browser
+    is only looked for by name; it is tried in an offline sandbox, in a copy made
+    for that and thrown away."""
+    if not factory_screenshot.installed():
+        return {"usable": False}
+    agent = engine.new_agent(f"browser-{secrets.token_hex(4)}")
+    try:
+        agent.create(args["base"])
+        status, _, _ = agent.run_step(
+            _screenshot_argv(factory_screenshot.PROBE), timeout=150, system=True
+        )
+    finally:
+        agent.cleanup(keep_result=False)
+    return {"usable": status == 0}
+
+
 def _screenshot_check(engine, agent, args):
     """Run a screenshot check. Its pictures are kept for the combined result
     only, normalized, and never written to disk."""
     argv = list(args["argv"])
     head = _state(engine).get("head") if args["side"] == "head" else None
-    browser = factory_screenshot.find_browser()
-    if browser is None:
-        return {"state": "failed", "exit": None, "output": factory_screenshot.NO_BROWSER}
-    with open(factory_screenshot.__file__, encoding="utf-8") as handle:
-        driver = handle.read()
     try:
         status, output, _ = agent.run_step(
-            ["/usr/bin/python3", "-I", "-B", "-c", driver, browser, *argv[1:]],
+            _screenshot_argv(*argv[1:]),
             timeout=_WORK_TIMEOUT,
             limit=factory_screenshot.REPORT_LIMIT,
         )
@@ -2683,6 +2701,7 @@ HANDLERS = {
     "stage-check": _handler(_check),
     "stage-checks-close": _handler(_checks_close),
     "stage-shot": _handler(_shot),
+    "stage-browser": _handler(_browser),
     "stage-apply": _handler(_apply_stored),
     "stage-recover": _handler(_recover_apply),
     "stage-round": _handler(_round_open),
