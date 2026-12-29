@@ -74,7 +74,7 @@ Factory alerts and Factory in Studio over SSH were checked in a disposable
 Tumbleweed virtual machine with a scripted model; the [testing
 record](testing.md#factory-orchestrator-and-agent-sandbox) says what was seen.
 
-Not yet published, and not checked in a virtual machine or with a real model: your
+Not yet published, or checked with a real model: your
 required checks, a second reviewer model and its web access, saved run reports
 and what they bring back after a restart, questions before a plan, and comments
 on plans and diffs. Check verdicts are what

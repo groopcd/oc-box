@@ -721,6 +721,7 @@ REFUSED = (
     "connect",  # start Factory
     "orch_start",
     "orch_apply",
+    "orch_revise",  # it has the planner work again
     "orch_recover",
     "orch_discard",
     "orch_retry_agent",  # it, and each round, starts new agent work
@@ -739,6 +740,7 @@ ASKED = (  # (kind, action, what "once" does from a phone)
     ("package", "system", "host-only"),
     ("service", "service", "host-only"),
     ("something-new", "shell", "host-only"),
+    ("question", "question", "host-only"),  # its answer becomes part of the goal
 )
 
 
@@ -782,6 +784,73 @@ class RemoteStudioTests(_StudioCase):
                 self.assertEqual(reply["status"], "refused")
                 self.assertEqual(client.sent, [])
                 ensure.assert_not_called()
+
+    def test_nothing_new_of_verification_or_steering_reaches_a_coordinator(self):
+        run = {"run_id": "F-" + "0" * 16}
+        comment = {"path": "a", "side": "new", "line": 1, "text": "Keep it."}
+        asked = {
+            "a revision of the plan": (
+                "orch_revise",
+                {**run, "plan_revision": 1, "comment": "One task only."},
+            ),
+            "comments and picks for a fix": (
+                "orch_fix",
+                {
+                    **run,
+                    "head": "b" * 40,
+                    "round": 1,
+                    "message": "",
+                    "comments": [comment],
+                    "findings": [{"agent_id": "r1", "number": 1}],
+                },
+            ),
+            "a second reviewer with web access": (
+                "orch_start",
+                {"goal": "Do it.", "reviewer2_model": "a/b", "reviewer_web": True},
+            ),
+            "questions before the plan": (
+                "orch_start",
+                {"goal": "Do it.", "ask_first": True},
+            ),
+            # Host commands only: no action of Studio's sets or reads them.
+            "a required check": ("orch_checks", {"add": "mine", "argv": ["true"]}),
+            "saved run reports": ("orch_reports", {"on": True}),
+        }
+        for name, (action, payload) in asked.items():
+            with self.subTest(name), patch.object(
+                factory_orch_daemon, "ensure", Mock()
+            ) as ensure:
+                client = self.stub()
+                reply = self.write(
+                    self.text(action, payload, generation="a" * 32), client=client
+                )
+                self.assertEqual(reply["status"], "refused")
+                self.assertEqual(client.sent, [])
+                ensure.assert_not_called()
+
+    def test_a_planners_question_can_only_be_skipped(self):
+        run = {
+            "reason": None,
+            "result": None,
+            "warnings": [],
+            "state": "planning",
+            "summary": "",
+            "requests": [
+                {
+                    "id": "q1",
+                    "kind": "question",
+                    "action": "question",
+                    "message": "Which name?",
+                }
+            ],
+        }
+        with patch.object(protocol, "keeps_work", return_value=False):
+            remote = web_manager_orch._words(run, True)
+            local = web_manager_orch._words(run)
+        self.assertEqual(remote["answers"], {"q1": ("deny",)})
+        self.assertEqual(remote["deny_only"], {"q1": web_manager_orch.SKIP_ONLY_TEXT})
+        self.assertEqual(local["answers"], {"q1": ("once", "deny")})
+        self.assertEqual(local["deny_only"], {})
 
     def test_a_hand_built_apply_reaches_no_coordinator(self):
         fake = self.fake("ready")

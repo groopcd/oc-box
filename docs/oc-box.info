@@ -3083,13 +3083,14 @@ or a run | | Approve a plan | Apply or recover | | Allow a command once;
 approve a Python or npm package; deny anything | Discard or remove | |
 Message or stop an agent, drop a failed task | Allow for the whole run;
 approve a system package, local service or website | | Pause, resume or
-stop a run | Retry a failed task, fix, move or verify |
+stop a run | Retry a failed task, fix, move or verify | | Skip a
+planner's question | Answer it, or ask for changes to a plan |
 
 The host checks this for every request, not only the page, and never
 starts Factory for one.  An approved Python or npm package is for the
 rest of the run, as everywhere.  For a run's apply, recovery, discarding
-and further agent work the page shows the command to run on the
-computer.
+and further agent work, a change to its plan and a planner's question,
+the page shows the command to run on the computer.
 
 **This limits Factory's view, not the phone.** Full Studio also has Chat
 and a terminal in the workspace, where your project is writable.  While
@@ -8847,20 +8848,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options298451
-Node: Lifecycle and persistence403548
-Node: Distribution images406987
-Node: Sessions and recovery412646
-Node: Devices and host permissions419734
-Node: Resource reports422091
-Node: Configuration and environment424453
-Node: Files445644
-Node: Exit status456642
-Node: Examples458050
-Node: Troubleshooting460218
-Node: Installation and manuals473720
-Node: Authors and license484511
-Node: See also485118
+Node: Options298571
+Node: Lifecycle and persistence403668
+Node: Distribution images407107
+Node: Sessions and recovery412766
+Node: Devices and host permissions419854
+Node: Resource reports422211
+Node: Configuration and environment424573
+Node: Files445764
+Node: Exit status456762
+Node: Examples458170
+Node: Troubleshooting460338
+Node: Installation and manuals473840
+Node: Authors and license484631
+Node: See also485238
 
 End Tag Table
 

@@ -1105,11 +1105,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Remote writes are the list `_REMOTE_WRITES`: approve a plan, answer, message,
     stop an agent, pause, resume, stop a run. Never apply, recover, discard,
     delete, clear, shut down, start a run or anything else that starts agent work
-    (retry, fix, move, verify), and never start the coordinator. A new action is
-    refused until it is listed.
+    (retry, fix, move, verify, ask for changes to a plan), and never start the
+    coordinator. A new action is refused until it is listed. Required checks and
+    saved run reports are host commands: give Studio no action for them.
   - A remote answer is checked against the question as the coordinator holds it:
     `once` only for a permission or a Python or npm package (whose approval
     covers the rest of the run, as everywhere), `deny` for anything, never `run`.
+    A planner's question can only be skipped: its answer joins the goal.
   - The profile limits this view, not full Studio, and a hand-made tunnel to a
     local launch is not limited: never document it as access control.
   - `--ssh --port N` without `--ssh-host`'s port hints binds N and N+1 or

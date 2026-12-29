@@ -108,7 +108,6 @@ const findingText = (result, name) => {
   const [agent, number] = name.split(":");
   return result.reviews.find(review => review.agent_id === agent)?.findings[number - 1]?.text;
 };
-const mayFix = current => (current?.offers ?? []).some(offer => offer.action === "fix");
 
 export function mountOrchestrator({ document, panel, tab, runLive, alive, listenerOptions }) {
   const win = document.defaultView;
@@ -218,6 +217,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   // Studio over SSH, as the host says: it follows and steers, and the rest waits
   // for that computer. The host refuses the rest whatever the page shows.
   let remote = false;
+  // Over SSH no fix round starts here, so nothing is commented on or picked for one.
+  const mayFix = current => !remote && (current?.offers ?? []).some(offer => offer.action === "fix");
   let selectedRun = "", selectedAgent = "";
   let epoch = 0, timer = null, reading = false, writing = false;
   let stale = true;  // no writes until a read made after the last write
@@ -955,6 +956,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (discards(current)) commands.push(["Discard the results:", command("discard")]);
     const listed = [
       ...(confirms ? ["apply it, which needs something confirmed first"] : []),
+      ...(current.state === "awaiting_plan" ? ["ask for changes to the plan"] : []),
+      ...((current.requests ?? []).some(request => request.kind === "question") ? ["answer the planner"] : []),
       ...(["retry", ...ROUNDS].some(kind => offers(current, kind)) ? ["start more agent work"] : []),
     ];
     // One entry, as the list is keyed by its command.
@@ -1077,7 +1080,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     });
     ui.approve.hidden = !waiting;
     ui.approve.disabled = !mayWrite();
-    revise.hidden = !waiting;
+    revise.hidden = remote || !waiting;
     const typing = waiting ? current.id : "";
     if (reviseFor !== typing) {
       reviseFor = typing;
@@ -1299,12 +1302,13 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }
 
   function updateQuestion(card, request) {
-    const [, title, asked, refusal, form] = card.children;
+    const [, title, asked, refusal, form, waits] = card.children;
     setText(title, `${agentName(request.agent_id)} asks you a question`);
     setText(asked, request.message);
     setText(refusal, refusals.get(card.dataset.key) ?? "");
     const [send, skip] = form.lastElementChild.children;
-    send.hidden = !view.words.answers?.[request.id]?.includes("once");
+    send.hidden = form.firstElementChild.hidden = !view.words.answers?.[request.id]?.includes("once");
+    setText(waits, view.words.deny_only?.[request.id] ?? "The planner waits until you answer or skip.");
     send.disabled = skip.disabled = !mayWrite();
   }
 

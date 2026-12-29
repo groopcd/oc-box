@@ -2775,11 +2775,13 @@ reduced Factory view:
 | Allow a command once; approve a Python or npm package; deny anything | Discard or remove |
 | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website |
 | Pause, resume or stop a run | Retry a failed task, fix, move or verify |
+| Skip a planner's question | Answer it, or ask for changes to a plan |
 
 The host checks this for every request, not only the page, and never starts
 Factory for one. An approved Python or npm package is for the rest of the run,
-as everywhere. For a run's apply, recovery, discarding and further agent work
-the page shows the command to run on the computer.
+as everywhere. For a run's apply, recovery, discarding and further agent work, a
+change to its plan and a planner's question, the page shows the command to run on
+the computer.
 
 **This limits Factory's view, not the phone.** Full Studio also has Chat and a
 terminal in the workspace, where your project is writable. While a window

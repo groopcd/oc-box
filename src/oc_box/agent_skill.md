@@ -241,7 +241,9 @@ holds a one-use token.
   `oc-box preferences --factory-alerts off` turns it off.
 - In Studio over SSH (`oc-box web --ssh` or `--ssh-host`), also from a phone,
   Factory follows and steers runs. Starting, applying, recovering, discarding and
-  anything that starts more agent work are done on the computer itself. For a
+  anything that starts more agent work are done on the computer itself, as are
+  answering a planner's question, which can only be skipped there, and comments
+  on a plan or diff. For a
   tunnel to save, `oc-box web --ssh --port N` uses ports N and N+1.
 
 **Timing**
