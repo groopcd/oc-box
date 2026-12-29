@@ -1440,6 +1440,10 @@ def drive_screenshots(box, project):
     if not factory_screenshot.usable(factory_screenshot.find_browser(), sockets):
         print("SKIP screenshot checks: no Chromium that starts here")
         return
+    fonts = Path("/usr/share/fonts").rglob("*")
+    if not any(path.suffix in (".ttf", ".otf", ".ttc") for path in fonts):
+        print("SKIP screenshot checks: no font is installed")
+        return
     first = len(Model.seen)
     options = ("--approval", "start", "--permissions", "auto")
     run_id = start_run(box, "SCENARIO-SCREEN: show the project.", *options)

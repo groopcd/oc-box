@@ -115,12 +115,52 @@ class ProbeTests(unittest.TestCase):
             ("/usr/bin/headless_shell", False, 0),
             (None, True, 1),
         ):
+            started = []
+
+            def start(path, *args):
+                started.append(path)
+                return SimpleNamespace(pid=0)
+
             with (
                 self.subTest(browser=browser, sockets=sockets),
                 patch.object(screenshot, "find_browser", lambda b=browser: b),
                 patch.object(screenshot, "_unix_sockets", lambda s=sockets: s),
+                patch.object(screenshot, "_Browser", start),
+                patch.object(screenshot, "_draws_text", lambda browser: True),
+                patch.object(screenshot, "_end", lambda group: None),
             ):
                 self.assertEqual(screenshot.main([screenshot.PROBE]), status)
+                # One that would crash is not started at all.
+                self.assertEqual(started, [] if status else [browser])
+
+    def test_a_check_does_not_start_a_browser_that_would_crash(self):
+        output = io.StringIO()
+        with (
+            patch.object(screenshot, "find_browser", lambda: "/usr/bin/chromium"),
+            patch.object(screenshot, "_unix_sockets", lambda: False),
+            patch.object(screenshot, "_Browser", None),
+            patch.object(screenshot, "_start_server", None),
+            contextlib.redirect_stdout(output),
+        ):
+            status = screenshot.main([URL, *SERVER])
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            screenshot.read_report(output.getvalue().encode()),
+            (False, [screenshot.NEEDS_SOCKETS], []),
+        )
+
+    def test_the_browser_writes_in_its_profile_whatever_home_is(self):
+        with (
+            tempfile.TemporaryDirectory() as profile,
+            patch.dict(os.environ, {"HOME": "/nonexistent"}),
+            patch.object(screenshot.os, "posix_spawn", return_value=1) as spawned,
+        ):
+            browser = screenshot._Browser("/usr/bin/chromium", profile, 0)
+            os.close(browser.reading)
+            os.close(browser.writing)
+            environment = spawned.call_args.args[2]
+            for name in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+                self.assertEqual(os.path.dirname(environment[name]), profile)
 
     def test_a_check_without_a_browser_says_so_and_starts_nothing(self):
         output = io.StringIO()
@@ -249,7 +289,7 @@ class OutsideTheSandboxTests(unittest.TestCase):
         done = []
 
         def run_step(argv, **options):
-            done.append(("step", argv[-1], options["system"]))
+            done.append(("step", argv[-1], options.get("system", False)))
             return status, b"", False
 
         agent = SimpleNamespace(
@@ -262,7 +302,8 @@ class OutsideTheSandboxTests(unittest.TestCase):
         return handler(engine, {"base": "a" * 40}), done
 
     def test_whether_it_starts_is_asked_in_a_copy_that_is_thrown_away(self):
-        probe = [("step", screenshot.PROBE, True), ("cleanup", False)]
+        # With the environment a check has: without a home, Chromium stops.
+        probe = [("step", screenshot.PROBE, False), ("cleanup", False)]
         self.assertEqual(self.browser_usable(), ({"usable": True}, probe))
         self.assertEqual(self.browser_usable(1), ({"usable": False}, probe))
         self.assertEqual(self.browser_usable(None), ({"usable": False}, probe))
@@ -563,6 +604,55 @@ class BrowserLogTests(unittest.TestCase):
                 tracemalloc.stop()
         self.assertIn("last words", output.getvalue())
         self.assertLess(peak, 8 * 1024 * 1024)
+
+
+class TextTests(unittest.TestCase):
+    """A picture without words shows nothing: two words must look different."""
+
+    def drive(self, *pictures, argv=(URL, *SERVER)):
+        served, shown = [], list(pictures)
+
+        class Pictures:
+            def __init__(self, path, profile, deadline):
+                self.pid = 0
+
+            def call(self, method, params=None, session=None):
+                data = shown.pop(0) if method == "Page.captureScreenshot" else ""
+                return {"targetId": "t", "sessionId": "s", "data": data}
+
+        def serve(*args):
+            served.append(args)
+            return SimpleNamespace(pid=0)
+
+        output = io.StringIO()
+        shell = "/usr/bin/headless_shell"
+        with (
+            patch.object(screenshot, "find_browser", lambda: shell),
+            patch.object(screenshot, "_Browser", Pictures),
+            patch.object(screenshot, "_start_server", serve),
+            patch.object(screenshot, "_capture", lambda *a: None),
+            patch.object(screenshot, "_end", lambda group: None),
+            contextlib.redirect_stdout(output),
+        ):
+            status = screenshot.main(list(argv))
+        return status, output.getvalue().encode(), served
+
+    def test_words_that_look_alike_fail_before_the_projects_code_runs(self):
+        # Blank with no font at all, the same boxes with none for the letters.
+        status, output, served = self.drive("same", "same")
+        self.assertEqual(
+            screenshot.read_report(output), (False, [screenshot.NO_TEXT], [])
+        )
+        self.assertEqual((status, served), (1, []))
+
+    def test_words_that_can_be_read_let_the_check_go_on(self):
+        status, _, served = self.drive("AAAA", "oooo")
+        self.assertEqual((status, len(served)), (0, 1))
+
+    def test_the_probe_answers_the_same_way(self):
+        probe = [screenshot.PROBE]
+        self.assertEqual(self.drive("same", "same", argv=probe)[0], 1)
+        self.assertEqual(self.drive("AAAA", "oooo", argv=probe)[0], 0)
 
 
 class FetchTests(unittest.TestCase):

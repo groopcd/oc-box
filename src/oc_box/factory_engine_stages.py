@@ -2445,14 +2445,14 @@ def _screenshot_argv(*args):
 def _browser(engine, args):
     """Whether screenshot checks can run here. Outside, the workspace's browser
     is only looked for by name; it is tried in an offline sandbox, in a copy made
-    for that and thrown away."""
+    for that and thrown away, with the environment a check there has."""
     if not factory_screenshot.installed():
         return {"usable": False}
     agent = engine.new_agent(f"browser-{secrets.token_hex(4)}")
     try:
         agent.create(args["base"])
         status, _, _ = agent.run_step(
-            _screenshot_argv(factory_screenshot.PROBE), timeout=150, system=True
+            _screenshot_argv(factory_screenshot.PROBE), timeout=150
         )
     finally:
         agent.cleanup(keep_result=False)

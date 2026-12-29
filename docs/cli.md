@@ -3157,8 +3157,15 @@ in the workspace like any system package; `oc-box reset` removes it. A browser i
 your home folder, such as one Playwright downloaded, is hidden from checks, and a
 package that only points to a snap does not count. Without a browser the planner
 is not offered screenshot checks, and one in a plan fails saying so. Before Linux
-7.1 the full Chromium cannot start in the agent sandbox; a headless shell build
-works, where your distribution has a package for it.
+7.1 the full Chromium cannot start in the agent sandbox, so it is not started
+there; a headless shell build works, where your distribution has a package for it.
+
+The workspace needs a font as well. A Chromium package may bring none, and then
+pages show no words; install a font package, such as your distribution's DejaVu
+fonts (`dejavu-fonts` on openSUSE). oc-box looks for no package by name: before
+your server command runs, the browser draws two different words on a blank page
+of its own, and they must not look alike. Where they do, this counts as a missing
+browser does: no screenshot check is offered, and one in a plan fails saying so.
 
 Chromium runs here with its own sandbox off (`--no-sandbox`), as the agent
 sandbox denies what that sandbox needs. The agent sandbox is unchanged and holds

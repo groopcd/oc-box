@@ -40,6 +40,16 @@ def screenshots_work():
     return factory_screenshot.usable(factory_screenshot.find_browser(), sockets)
 
 
+def fonts_installed():
+    """Asked apart from the driver, so that it cannot skip its own failure."""
+    found = Path("/usr/share/fonts").rglob("*")
+    return any(path.suffix in (".ttf", ".otf", ".ttc") for path in found)
+
+
+# A fontconfig setup that names no font folder.
+NO_FONTS = '<?xml version="1.0"?>\n<fontconfig></fontconfig>\n'
+
+
 LINES = "".join(f"line {number}\n" for number in range(1, 21))
 
 
@@ -1881,6 +1891,34 @@ class SandboxedStageTests(SeamFixture):
         self.assertNotIn("state", replies[0])  # no verdict for what was cut off
 
     @unittest.skipUnless(screenshots_work(), "needs a Chromium that starts here")
+    def test_screenshot_checks_are_refused_where_the_browser_draws_no_text(self):
+        url = "http://127.0.0.1:8000/index.html"
+        serve = "echo ran; exec python3 -m http.server 8000 --bind 127.0.0.1"
+        argv = ["oc-box-screenshot", url, "--", "sh", "-c", serve]
+        ctx = self.context({"index.html": "<!doctype html><p>Hello</p>"}, checks=[argv])
+        kept = {}
+        ctx.check_output = lambda name, text, shots=(): kept.update(
+            {name: (text, list(shots))}
+        )
+        environment = factory_agent.Agent.environment
+
+        def fontless(agent, box=None):
+            setup = Path(box or agent.box, "fonts.conf")
+            setup.write_text(NO_FONTS)
+            return {**environment(agent, box), "FONTCONFIG_FILE": str(setup)}
+
+        with patch.object(factory_agent.Agent, "environment", fontless):
+            browser = engine_stages.HANDLERS["stage-browser"]
+            self.assertEqual(
+                browser(self.box, {"base": self.base}), {"usable": False}
+            )
+            outcome = self.run_stages(ctx)
+        self.assertEqual((outcome.state, outcome.reason), ("failed", "checks"))
+        # Only the reason: the server command never ran.
+        self.assertEqual(kept["check 0"], (factory_screenshot.NO_TEXT, []))
+
+    @unittest.skipUnless(screenshots_work(), "needs a Chromium that starts here")
+    @unittest.skipUnless(fonts_installed(), "needs an installed font")
     def test_screenshot_checks_keep_pictures_for_the_result_and_reviewers(self):
         def argv(page):
             url = f"http://127.0.0.1:8000/{page}"

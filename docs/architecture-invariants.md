@@ -548,8 +548,18 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   offline check sandbox, on this check's own loopback pages only.
   - Never run the workspace's browser outside the sandbox, not even for its
     version. The engine looks for it by name; whether it starts is asked in an
-    offline sandbox, in a copy made for that (`stage-browser`), and any failure
-    offers no screenshot check.
+    offline sandbox, in a copy made for that (`stage-browser`), with the
+    environment a check has, and any failure offers no screenshot check.
+  - A crashing browser is reported on the user's computer: a piped
+    `core_pattern` runs despite the sandbox's core limit of 0. Start none that is
+    known to crash. Full Chromium without Unix sockets (`usable`) ends with
+    SIGABRT, so neither the probe nor a check starts it; without a writable
+    config folder it ends with SIGTRAP, so `_Browser` gives it one in its own
+    profile.
+  - A picture without words is no evidence. Before the server command runs, the
+    driver draws two words on a blank page of its own and requires different
+    pictures, else the probe and the check fail (`NO_TEXT`). Detect this by what
+    is drawn, never by package or font file names.
   - A page passes only with the HTTP answer and the load event of its own main
     document (the navigation's loader and frame), with a status from 200 to 399.
     Anything missing fails. Everything read from what the served code can write

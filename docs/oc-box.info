@@ -3490,8 +3490,17 @@ removes it.  A browser in your home folder, such as one Playwright
 downloaded, is hidden from checks, and a package that only points to a
 snap does not count.  Without a browser the planner is not offered
 screenshot checks, and one in a plan fails saying so.  Before Linux 7.1
-the full Chromium cannot start in the agent sandbox; a headless shell
-build works, where your distribution has a package for it.
+the full Chromium cannot start in the agent sandbox, so it is not
+started there; a headless shell build works, where your distribution has
+a package for it.
+
+The workspace needs a font as well.  A Chromium package may bring none,
+and then pages show no words; install a font package, such as your
+distribution's DejaVu fonts (‘dejavu-fonts’ on openSUSE). oc-box looks
+for no package by name: before your server command runs, the browser
+draws two different words on a blank page of its own, and they must not
+look alike.  Where they do, this counts as a missing browser does: no
+screenshot check is offered, and one in a plan fails saying so.
 
 Chromium runs here with its own sandbox off (‘--no-sandbox’), as the
 agent sandbox denies what that sandbox needs.  The agent sandbox is
@@ -9002,20 +9011,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options306581
-Node: Lifecycle and persistence411779
-Node: Distribution images415282
-Node: Sessions and recovery420941
-Node: Devices and host permissions428578
-Node: Resource reports430935
-Node: Configuration and environment433915
-Node: Files455106
-Node: Exit status466104
-Node: Examples467512
-Node: Troubleshooting469680
-Node: Installation and manuals483182
-Node: Authors and license493973
-Node: See also494580
+Node: Options307099
+Node: Lifecycle and persistence412297
+Node: Distribution images415800
+Node: Sessions and recovery421459
+Node: Devices and host permissions429096
+Node: Resource reports431453
+Node: Configuration and environment434433
+Node: Files455624
+Node: Exit status466622
+Node: Examples468030
+Node: Troubleshooting470198
+Node: Installation and manuals483700
+Node: Authors and license494491
+Node: See also495098
 
 End Tag Table
 

@@ -177,7 +177,8 @@ references/commands/factory-moving-and-verifying-again.md.
 
 **See how a web page looks after a Factory run.** A plan's check that starts
 with `oc-box-screenshot` loads the project's own page offline and takes pictures;
-it needs Chromium installed in the workspace. Save them on the host with
+it needs Chromium and a font installed in the workspace (without a font it fails
+rather than showing blank text). Save them on the host with
 `oc-box factory screenshots RUN_ID CHECK`. A pass proves nothing about looks or
 safety, and agent code drew the pictures:
 references/commands/factory-screenshot-checks.md.

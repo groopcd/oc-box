@@ -2,17 +2,22 @@
 
 A check whose program is ``oc-box-screenshot`` is run by this file, which the
 engine passes to ``python3 -I -B -c`` inside the offline agent sandbox: it
-starts the server command, loads the page in headless Chromium over the DevTools
-pipe and prints one JSON report. Stdlib only.
+starts headless Chromium, driven over the DevTools pipe, then the server command,
+loads the page and prints one JSON report. Stdlib only.
 
 Nothing outside the sandbox runs the workspace's browser. The engine only looks
-for its name (``installed``); whether it starts is asked in there (``--probe``).
+for its name (``installed``); whether it starts and draws text is asked in there
+(``--probe``).
 
 The served code is the agent's. It can tell that it is checked, draw anything
 and interfere with this process, so the report is untrusted evidence, not proof.
 
 Chromium runs with ``--no-sandbox``: its own sandbox needs user namespaces,
 which the agent sandbox denies. Use it only for these offline loopback pages.
+
+A browser that crashes is reported on the user's computer, so none is started
+where it is known to: without Unix sockets (``usable``), and ``_Browser`` gives
+it folders of its own to write.
 """
 
 import base64
@@ -42,6 +47,11 @@ NO_BROWSER = (
     "No Chromium browser is installed in this workspace. Install your "
     "distribution's Chromium package in the workspace to use screenshot checks."
 )
+NO_TEXT = (
+    "Chromium in this workspace draws no readable text, as where no font is "
+    "installed. Install a font package, such as your distribution's DejaVu fonts, "
+    "in the workspace to use screenshot checks."
+)
 # A headless shell first: it needs no Unix socket, so it also starts where the
 # kernel makes the sandbox deny them (before Linux 7.1). Full Chromium does not.
 _SHELLS = ("chrome-headless-shell", "chromium-headless-shell", "headless_shell")
@@ -59,6 +69,7 @@ NEEDS_SOCKETS = (
     "if your distribution has one, or use Linux 7.1 or later."
 )
 _SELECTOR_SECONDS = 10
+_PROBE_SECONDS = 60
 PROBE = "--probe"
 SIZES = 3  # of one check
 DEFAULT_SIZES = ((1280, 800), (390, 844))
@@ -297,10 +308,15 @@ class _Browser:
             "about:blank",
         ]
         write = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        # Chromium crashes where it cannot write its crash folder, as with no home.
+        own = {
+            name: os.path.join(profile, name)
+            for name in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+        }
         self.pid = os.posix_spawn(
             path,
             argv,
-            os.environ,
+            {**os.environ, **own},
             file_actions=[
                 (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
                 (os.POSIX_SPAWN_OPEN, 1, self.log, write, 0o600),
@@ -374,6 +390,24 @@ def _unix_sockets():
     except PermissionError:
         return False
     return True
+
+
+def _draws_text(browser):
+    """Whether text can be read in a picture: two words on a blank page of our own
+    must not look alike. With no font Chromium paints neither, and with none for
+    their letters the same boxes for both."""
+    target = browser.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+    session = browser.call(
+        "Target.attachToTarget", {"targetId": target, "flatten": True}
+    )["sessionId"]
+    pictures = []
+    for word in ("AAAA", "oooo"):
+        write = f"document.body.textContent = {json.dumps(word)}"
+        browser.call("Runtime.evaluate", {"expression": write}, session)
+        shot = browser.call("Page.captureScreenshot", {"format": "png"}, session)
+        pictures.append(shot["data"])
+    browser.call("Target.closeTarget", {"targetId": target})
+    return pictures[0] != pictures[1]
 
 
 def _capture(browser, url, width, height, selector, report):
@@ -492,21 +526,23 @@ def _check(args, report):
     if path is None:
         report.fail(NO_BROWSER)
         return
+    if not usable(path, _unix_sockets()):  # it would crash
+        report.fail(NEEDS_SOCKETS)
+        return
     deadline = time.monotonic() + timeout
     kept, server, browser = bytearray(), None, None
     profile = tempfile.mkdtemp(prefix="oc-box-screenshot-")
     try:
-        server = _start_server(command, host, port, deadline, report, kept)
         browser = _Browser(path, profile, deadline)
         try:
             browser.call("Browser.getVersion")
         except _Failed:
             for line in _log_tail(browser.log):
                 report.note(line.decode("utf-8", "replace"))
-            if not is_headless_shell(path) and not _unix_sockets():
-                report.lines.clear()  # its crash output says nothing more
-                raise _Failed(NEEDS_SOCKETS)
             raise _Failed("The browser did not start.")
+        if not _draws_text(browser):  # before any of the project's code runs
+            raise _Failed(NO_TEXT)
+        server = _start_server(command, host, port, deadline, report, kept)
         for width, height in sizes:
             _capture(browser, url, width, height, selector, report)
     except _Failed as failure:
@@ -522,11 +558,29 @@ def _check(args, report):
         shutil.rmtree(profile, ignore_errors=True)
 
 
+def _probe():
+    """Whether a browser here starts in this sandbox and draws text."""
+    path = find_browser()
+    if not usable(path, _unix_sockets()):
+        return False
+    profile = tempfile.mkdtemp(prefix="oc-box-screenshot-")
+    browser = None
+    try:
+        browser = _Browser(path, profile, time.monotonic() + _PROBE_SECONDS)
+        return _draws_text(browser)
+    except (_Failed, OSError):
+        return False
+    finally:
+        if browser is not None:
+            _end(browser.pid)
+        shutil.rmtree(profile, ignore_errors=True)
+
+
 def main(argv):
     """``--probe`` says by its status whether screenshot checks can run here;
     otherwise ``argv`` is a check's arguments, and a report is printed."""
     if argv == [PROBE]:
-        return 0 if usable(find_browser(), _unix_sockets()) else 1
+        return 0 if _probe() else 1
     report = _Report()
     try:
         _check(argv, report)
