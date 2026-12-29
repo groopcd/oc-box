@@ -239,18 +239,11 @@ def load(
         if read_only_chat
         else b'<div id="workspace-studio-composer"></div>'
     )
-    turn_check = (
-        b'<button type="button" id="studio-check-turn" hidden disabled>Check turn</button>'
-        b'<p id="studio-original-turn-status" role="status" hidden></p>'
-        if send_only_chat
-        else b""
-    )
     view_switcher = (
         b""
         if auto_panels
         else b'<button type="button" id="studio-open-chat" aria-pressed="true">Chat</button> '
         b'<button type="button" id="studio-open-stock" aria-pressed="false">Original OpenCode</button>'
-        + turn_check
         + b'<p id="studio-view-status" role="status"></p>'
     )
     chat_html = (

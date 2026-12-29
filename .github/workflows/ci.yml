@@ -330,6 +330,8 @@ jobs:
         env:
           BROWSER: ${{ matrix.browser }}
         run: |
-          "$RUNNER_TEMP/studio-browser-tests/bin/python" -B tests/smoke_web_studio_live_browser.py \
-            --opencode "$RUNNER_TEMP/opencode-v2-browser/node_modules/.bin/opencode" \
-            --browser "$BROWSER"
+          for mode in "" --read-only --send-only; do
+            "$RUNNER_TEMP/studio-browser-tests/bin/python" -B tests/smoke_web_studio_live_browser.py \
+              --opencode "$RUNNER_TEMP/opencode-v2-browser/node_modules/.bin/opencode" \
+              --browser "$BROWSER" $mode
+          done

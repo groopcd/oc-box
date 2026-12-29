@@ -2531,6 +2531,7 @@ class OriginalPairTransport:
                         ident, "version", conversation.NATIVE_VERSION
                     ),
                     live_attached=is_attached,
+                    attached_text_only=is_attached and not live_panels_allowed,
                     live_questions=live_panels_allowed and not history_action,
                     history_key=self._history_key if live_panels_allowed else None,
                     earlier=attempt.live_action[1] if history_action else None,

@@ -588,7 +588,7 @@ def _answered_questions(part, hidden):
     return rows
 
 
-def _project_live_message(raw, seen, hidden):
+def _project_live_message(raw, seen, hidden, *, text_only=False):
     """Project verified user/assistant text on a live attached Studio workspace."""
     if (
         not isinstance(raw, dict)
@@ -610,7 +610,7 @@ def _project_live_message(raw, seen, hidden):
         if not isinstance(text, str):
             return None
         raw_files = raw.get("files")
-        if isinstance(raw_files, list):
+        if not text_only and isinstance(raw_files, list):
             for item in raw_files[:16]:
                 if not isinstance(item, dict):
                     continue
@@ -638,7 +638,7 @@ def _project_live_message(raw, seen, hidden):
             if part.get("type") == "text" and isinstance(part.get("text"), str):
                 text_parts.append(part["text"])
                 continue
-            questions = _answered_questions(part, hidden)
+            questions = [] if text_only else _answered_questions(part, hidden)
             if not questions:
                 continue
             if text_parts:
@@ -667,7 +667,7 @@ def _project_live_message(raw, seen, hidden):
             if segment.strip():
                 blocks.append({"text": segment})
             text = ""
-    elif kind == "shell":
+    elif kind == "shell" and not text_only:
         cmd = raw.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             return None
@@ -696,7 +696,8 @@ def _project_live_message(raw, seen, hidden):
         kind = "assistant"
     else:
         return None
-    text, shortened = _plain(text, LIVE_MAX_TEXT_BYTES, hidden, multiline=True)
+    text_limit = MAX_TEXT_BYTES if text_only else LIVE_MAX_TEXT_BYTES
+    text, shortened = _plain(text, text_limit, hidden, multiline=True)
     if any(secret in ident for secret in hidden):
         _refuse()
     if not text.strip() and not files_meta and not blocks:
@@ -706,8 +707,10 @@ def _project_live_message(raw, seen, hidden):
         "role": kind,
         "text": text,
         "truncated": clipped or shortened,
-        "created": times["created"],
     }
+    if text_only:
+        return row
+    row["created"] = times["created"]
     if _timestamp(times.get("completed")):
         row["completed"] = times["completed"]
     if files_meta:
@@ -905,13 +908,17 @@ def _conversation(
     expected_version=NATIVE_VERSION,
     *,
     live_attached=False,
+    attached_text_only=False,
     live_questions=False,
     history_key=None,
     earlier=None,
 ):
     if not _session_id(ident) or any(secret in ident for secret in hidden):
         _refuse()
-    if (history_key is not None or earlier is not None) and not live_attached:
+    # Restricted Studio can use the attached transport, but its renderer only
+    # accepts the bounded text projection (no timestamps or rich live activity).
+    rich_live = live_attached and not attached_text_only
+    if (history_key is not None or earlier is not None) and not rich_live:
         _refuse()
     cursor, boundary = (
         _open_history_cursor(history_key, ident, earlier)
@@ -975,7 +982,7 @@ def _conversation(
                 # The boundary is already drawn; only return older entries.
                 continue
             if (
-                live_attached
+                rich_live
                 and earlier is None
                 and page_idx == 0
                 and not saw_newest_turn
@@ -1018,7 +1025,7 @@ def _conversation(
                             ):
                                 has_live_text = True
             row = (
-                _project_live_message(raw, seen, hidden)
+                _project_live_message(raw, seen, hidden, text_only=attached_text_only)
                 if live_attached
                 else _project_message(raw, seen, hidden)
             )
@@ -1059,7 +1066,7 @@ def _conversation(
         "messages": ordered,
         "hasEarlier": has_earlier,
     }
-    if live_attached and earlier is None:
+    if rich_live and earlier is None:
         revert_raw = after[-1].get("revert")
         if isinstance(revert_raw, dict) and _message_id(revert_raw.get("messageID")):
             result["revert"] = {"messageID": revert_raw["messageID"]}

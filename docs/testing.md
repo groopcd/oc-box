@@ -764,6 +764,11 @@ errors. The
 pipelines. This fixture replaces the outer Podman exec boundary with local
 processes and does not replace external-host rootless-Podman acceptance.
 
+Each CI engine then runs the fixture again with `--read-only` and with
+`--send-only`. Both approve the read review in the terminal and check that the
+transcript appears. `--read-only` must offer no composer; `--send-only` queues
+one message and waits for the reply in the transcript.
+
 ### Reviewed 5573965 candidate evidence
 
 The following is a review of retained evidence for clean

@@ -171,13 +171,6 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
   }
 }
 
-const turnNotices = Object.freeze({
-  none: "",
-  pending: "Native turn pending.",
-  unconfirmed: "Native turn outcome unconfirmed.",
-  verified: "Native turn verified.",
-});
-
 // Full Studio reads are independently admitted by the same signed endpoint.
 // Restricted views and operations that change state keep the ordered slot.
 const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19]);
@@ -191,8 +184,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const chat = liveRail ? null : document.getElementById("studio-open-chat");
   const stock = liveRail ? null : document.getElementById("studio-open-stock");
   const viewStatus = liveRail ? null : document.getElementById("studio-view-status");
-  const checkTurn = sendOnly ? document.getElementById("studio-check-turn") : null;
-  const turnStatus = sendOnly ? document.getElementById("studio-original-turn-status") : null;
   const transcriptMount = document.getElementById("workspace-studio-transcript");
   const draft = readOnly ? document.getElementById("studio-chat-draft") : null;
   if (readOnly && (draft?.localName !== "textarea" || !mount.contains(draft) || draft.closest("form"))) {
@@ -316,23 +307,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     priorityChain = next.then(() => {}, () => {});
     return next;
   }
-  let stockFrame = null, stockMounted = false, stockWindow = null;
-  let originalCheck = null;
+  let stockFrame = null, stockMounted = false;
   let follow = null, viewEpoch = {};
-
-  const originalVisible = () => alive() && !document.hidden && !chatChoice.hidden &&
-    document.getElementById("studio-frame") === frameHost &&
-    document.getElementById("studio-chat-choice") === chatChoice &&
-    document.getElementById("studio-chat") === mount && chatChoice.dataset.session === root.sessionID &&
-    checkTurn?.parentNode === chatChoice && turnStatus?.parentNode === chatChoice &&
-    mount.hidden && mount.inert && !frameHost.hidden && !frameHost.inert &&
-    !opening && stockMounted && stockWindow !== null && frameHost.children.length === 1 &&
-    stockFrame.parentNode === frameHost && stockFrame.contentWindow === stockWindow &&
-    stockFrame.src === originalFrameURL && !stockFrame.hidden && !stockFrame.inert;
-  const ownsOriginalCheck = check => originalCheck === check && originalVisible();
-  const currentOriginalCheck = check => ownsOriginalCheck(check) &&
-    !check.abort.signal.aborted && performance.now() < check.deadline;
-  const checkingOriginal = () => originalCheck !== null && pending === originalCheck;
 
   const followVisible = () => active() && !document.hidden && !mount.inert &&
     document.getElementById("studio-chat") === mount &&
@@ -352,17 +328,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     clearTimeout(sample.timeout);
     sample.abort.abort();
     if (notice.textContent === checking) notice.textContent = manual;
-  }
-
-  function stopOriginalCheck() {
-    originalCheck?.abort.abort();
-    originalCheck = null;
-    if (turnStatus) turnStatus.textContent = "";
-  }
-
-  function stopObservations() {
-    stopFollow();
-    stopOriginalCheck();
   }
 
   function followOnce(epoch) {
@@ -390,17 +355,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       transcript.updateEarlier?.();
       return;
     }
-    chat.disabled = (pending !== null && !checkingOriginal()) || opening || !mount.hidden;
+    chat.disabled = pending !== null || opening || !mount.hidden;
     stock.disabled = (pending !== null && !(stockMounted && followingRead())) ||
       opening || (!stockMounted && attempted) || !frameHost.hidden;
-    if (checkTurn && turnStatus) {
-      checkTurn.hidden = turnStatus.hidden = !originalVisible();
-      checkTurn.disabled = checkTurn.hidden || pending !== null;
-    }
   }
 
   async function action(kind, text = "", sample = null, onProgress = null) {
-    const fromOriginal = sample !== null && sample === originalCheck;
     const reading = independentRead(kind, sample);
     const generation = readGeneration;
     const read = reading ? { abort: new AbortController(), finish: null, done: null } : null;
@@ -410,7 +370,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           (!sessionReadKinds.has(kind) || generation === readGeneration);
       }
       if (sample === null) return kind >= 5 ? alive() : active();
-      return fromOriginal ? currentOriginalCheck(sample) : currentFollow(sample);
+      return currentFollow(sample);
     };
     if (!current() || (kind === 19 && !reading) ||
         (reading ? reads.has(kind) : pending !== null) || ordinal >= 0xffffffff ||
@@ -585,7 +545,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     switchSeq += 1;
     switching = false;
     invalidateSessionReads();
-    stopObservations();
+    stopFollow();
     stopChatPoll();
     slashApi?.hideAll();
     root = Object.freeze({ sessionID: NEW_DRAFT_ID, generation: root.generation + 1 });
@@ -793,13 +753,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     try {
       const value = await action(1, "", sample);
       if (!current() || root !== scope) return;
-      if (sendOnly) {
-        if (!value || !Object.hasOwn(value, "turnStatus")) throw new TypeError();
-        const { turnStatus, ...snapshot } = value;
-        if (typeof turnStatus !== "string" || !Object.hasOwn(turnNotices, turnStatus) ||
-            !transcript.commit(ticket, snapshot)) throw new TypeError();
-        notice.textContent = turnNotices[turnStatus];
-      } else if (transcript.commit(ticket, value)) {
+      if (transcript.commit(ticket, value)) {
         boundSession = root.sessionID;
         transcript.updateEarlier?.();
         composer?.refresh();
@@ -808,7 +762,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         syncActivity(value);
         notice.textContent = sample === null ? "" : manual;
         if (first && liveRail) scrollTranscriptToEnd();
-      } else questions?.suspend();
+      } else if (sendOnly) throw new TypeError();
+      else questions?.suspend();
     } catch {
       if (current() && root === scope) {
         questions?.suspend();
@@ -933,7 +888,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   function show(original) {
-    stopObservations();
+    stopFollow();
     // Neither view is moved, reloaded, or given the other's draft.
     mount.hidden = mount.inert = original;
     frameHost.hidden = frameHost.inert = !original;
@@ -949,7 +904,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   chat?.addEventListener("click", event => {
-    if (event.isTrusted && alive() && (!pending || checkingOriginal()) &&
+    if (event.isTrusted && alive() && !pending &&
         !opening && stockMounted && mount.hidden) show(false);
   });
   stock?.addEventListener("click", async event => {
@@ -987,17 +942,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const mounted = once(frame, "load", () => true, wait.signal);
       frame.contentWindow.postMessage({ originalNonce, originalProof: proof }, nativeOrigin);
       await mounted;
-      if (sendOnly) {
-        stockWindow = frame.contentWindow;
-        // The WindowProxy can survive navigation. A later load permanently
-        // retires Check turn for this mount without touching the stock frame.
-        frame.addEventListener("load", event => {
-          if (!event.isTrusted) return;
-          stockWindow = null;
-          stopOriginalCheck();
-          controls();
-        }, { signal: controller.signal });
-      }
       // Load is just a scheduling hint, not proof the checked entry was sent.
       if (!owns() || (await action(3))?.mounted !== true || !owns()) throw new TypeError();
       stockMounted = true;
@@ -1012,33 +956,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       else controls();
     }
   });
-  checkTurn?.addEventListener("click", async event => {
-    if (event.isTrusted !== true || checkTurn.hidden || checkTurn.disabled || pending || !originalVisible()) return;
-    const lifetime = 6000;
-    const check = originalCheck = { abort: new AbortController(), deadline: performance.now() + lifetime };
-    const timer = setTimeout(() => check.abort.abort(), lifetime);
-    turnStatus.textContent = "Checking native turn…";
-    try {
-      const value = await action(1, "", check);
-      if (!currentOriginalCheck(check) || value?.sessionID !== root.sessionID ||
-          Object.keys(value).length !== 5 || typeof value.title !== "string" ||
-          typeof value.hasEarlier !== "boolean" || !Array.isArray(value.messages) ||
-          !Object.hasOwn(value, "turnStatus") || typeof value.turnStatus !== "string" ||
-          !Object.hasOwn(turnNotices, value.turnStatus)) throw new TypeError();
-      turnStatus.textContent = turnNotices[value.turnStatus] || "No reviewed native turn to check.";
-    } catch {
-      check.abort.abort();
-      if (originalCheck === check) {
-        turnStatus.textContent = originalVisible() ? "The native turn could not be checked." : "";
-      }
-    } finally {
-      clearTimeout(timer);
-      if (originalCheck === check) originalCheck = null;
-    }
-  }, { signal: controller.signal });
   const listenerOptions = { signal: controller.signal };
-  window.addEventListener("popstate", stopObservations, listenerOptions);
-  window.addEventListener("hashchange", stopObservations, listenerOptions);
+  window.addEventListener("popstate", stopFollow, listenerOptions);
+  window.addEventListener("hashchange", stopFollow, listenerOptions);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       stopFollow();
@@ -1050,13 +970,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       scheduleChatPoll(350);
       scheduleQueuePoll(0);
     }
-    if (sendOnly) {
-      stopOriginalCheck();
-      controls();
-    }
   }, listenerOptions);
   window.addEventListener("pagehide", () => {
-    stopObservations();
+    stopFollow();
     stopChatPoll();
     stopQueuePoll();
     if (scrollEndRaf !== null) {
@@ -1119,7 +1035,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     syncRailActive(nextID, nextTitle);
     await withPriority(async () => {
       if (seq !== switchSeq || !alive()) return;
-      stopObservations();
+      stopFollow();
       const prev = root;
       try {
         if (pending || opening) throw new TypeError();
