@@ -327,17 +327,20 @@ class HistoryExportsTests(unittest.TestCase):
             }
         )
         popen = subprocess.Popen
+
+        def host_run(argv, **_kwargs):
+            # A copy with a record is read before it is deleted.
+            if "export" in argv:
+                ident = argv[argv.index("export") + 1]
+                copied = {"info": {"id": ident}, "messages": []}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(copied))
+            return subprocess.CompletedProcess(argv, 0, '{"data":[],"cursor":{}}')
+
         with (
             patch.object(reader.subprocess, "Popen", wraps=popen) as processes,
             patch.object(box, "private_host_env", return_value={}),
             patch.object(box, "verify_host_archive") as verify,
-            patch.object(
-                box,
-                "run",
-                return_value=subprocess.CompletedProcess(
-                    [], 0, '{"data":[],"cursor":{}}'
-                ),
-            ) as destination,
+            patch.object(box, "run", side_effect=host_run) as destination,
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             for attempt in range(3):
