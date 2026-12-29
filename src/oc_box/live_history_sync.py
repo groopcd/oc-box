@@ -1920,6 +1920,24 @@ class LiveBackgroundSync:
                     raise host_archive_service.DirectArchiveError("request")
                 if response["data"]:
                     raise host_archive_service.DirectArchiveError("child-sessions")
+                # Anything but a clean look at the copy is for Quit's sync.
+                current = run_cli("--pure", "export", archive_id, check=False)
+                try:
+                    keep = bool(current.returncode) or opencode_compat.written_on_host(
+                        json.loads(current.stdout)["messages"],
+                        archive_id,
+                        native=True,
+                    )
+                except (
+                    AttributeError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    RecursionError,
+                ):
+                    keep = True
+                if keep:
+                    raise host_archive_service.DirectArchiveError("host-content")
                 run_cli(
                     "--pure",
                     "session",
@@ -2818,12 +2836,12 @@ class LiveBackgroundSync:
                 except Exception as exc:
                     if (
                         isinstance(exc, host_archive_service.DirectArchiveError)
-                        and exc.category == "conflict"
+                        and exc.category in ("conflict", "host-content")
                         and not exc.mutated
                         and not exc.history_destination_cleanup_failed
                     ):
-                        # The host already has this conversation: Quit's sync
-                        # decides whether it may be replaced.
+                        # The host already has this conversation, or wrote on
+                        # its copy: Quit's sync decides whether to replace it.
                         self._mark_touched(sid)
                         self._deferred_quit_watermarks[sid] = updated
                         self._failed_watermarks.pop(sid, None)

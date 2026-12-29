@@ -1305,6 +1305,25 @@ def unrecorded_host_copies(source, host, data, path, sync, archive_id, backgroun
         )
         return copy_of(ident)
 
+    def rewrite_in_workspace(ident):
+        copy = exported(source, ident)
+        source("DELETE", "/api/session/" + ident)
+        message = {
+            "id": "msg_rewritten_" + ident.split("_", 1)[-1],
+            "type": "user",
+            "text": "REWRITTEN_IN_THE_WORKSPACE",
+            "time": {"created": 7},
+        }
+        source(
+            "POST",
+            "/api/experimental/session/import",
+            {
+                "info": copy["info"],
+                "messages": [message],
+                "location": {"directory": str(project)},
+            },
+        )
+
     for route, limit in (("direct", None), ("command-line", 8192)):
         tag = route.split("-")[0]
         with (
@@ -1377,8 +1396,36 @@ def unrecorded_host_copies(source, host, data, path, sync, archive_id, backgroun
                 host("DELETE", "/api/session/" + archive_id(later))
                 sync()
                 current(later)
+            recorded = seed(source, f"ses_{tag}_recorded", project)
+            beside = seed(source, f"ses_{tag}_beside", project)
+            sync()
+            before = continue_on_host(recorded)
+            rename(source, recorded, "renamed after a recorded copy continued")
+            status = background(beside)
+            require(
+                copy_of(recorded) == before,
+                "Background sync replaced a host copy that was continued.",
+            )
+            require(
+                status["write_clean"] is True and recorded in status["touched_sessions"],
+                "Background sync did not leave a continued copy for Quit.",
+            )
+            for _ in range(2):
+                expect_refusal(sync, "What was written on the host was discarded.")
+                unchanged(recorded, before)
+            current(beside)
+            host("DELETE", "/api/session/" + archive_id(recorded))
+            sync()
+            current(recorded)
+
+            # A message gone from the workspace is no reason to keep its copy.
+            rewritten = seed(source, f"ses_{tag}_rewritten", project)
+            sync()
+            rewrite_in_workspace(rewritten)
+            sync()
+            current(rewritten)
         print(
-            f"PASS: native V2 {route} writes keep host content that has no verified record.",
+            f"PASS: native V2 {route} writes keep what oc-box did not write on the host.",
             flush=True,
         )
 

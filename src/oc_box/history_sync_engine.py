@@ -213,6 +213,12 @@ def _archive_host_session_direct(
                     "Container history and host conversations are retained."
                 )
                 error.history_host_children = True
+            elif exc.category == "host-content":
+                error = box.BoxError(
+                    f"Host conversation {archived['info']['id']} has content the "
+                    "workspace copy lacks; it was left as it is."
+                )
+                error.history_host_kept = True
             elif exc.category == "conflict":
                 error = box.BoxError(
                     "Host archive verification failed; history sync remains pending."
@@ -950,12 +956,13 @@ def _host_unchecked(box, ident):
     return error
 
 
-def _check_host_copy(box, path, data, archived, target):
-    """Refuse to replace a host conversation holding anything the new copy lacks.
+def _check_host_copy(box, path, data, archived, target, *, recorded=False):
+    """Refuse to replace a host conversation holding something of its own.
 
-    For a host copy without a verified record. Message IDs are unique to this
-    workspace, so a copy whose messages are all in the new one lost nothing that
-    oc-box did not write. Returns False when the host has no such conversation.
+    With a verified record, that is a message oc-box did not write, so one
+    removed in the workspace still goes. Without a record, the copy must also
+    carry oc-box's title and hold nothing the new one lacks. Returns False when
+    the host has no such conversation.
     """
     ident = archived["info"]["id"]
     native = opencode_compat.native(archived)
@@ -1000,9 +1007,14 @@ def _check_host_copy(box, path, data, archived, target):
                 for message in export["messages"]
             }
 
-        replaceable = copy["info"].get("title", "").startswith("[oc-box ") and (
-            message_ids(copy) <= message_ids(archived)
-        )
+        if recorded:
+            replaceable = not opencode_compat.written_on_host(
+                copy["messages"], ident, native=native
+            )
+        else:
+            replaceable = copy["info"].get("title", "").startswith("[oc-box ") and (
+                message_ids(copy) <= message_ids(archived)
+            )
     # Not plain ValueError: recovery, ownership and writer refusals are subclasses
     # of it and must stop the whole sync.
     except (
@@ -1051,15 +1063,15 @@ def _archive_to_host(
     native = opencode_compat.native(archived)
     # Guarded purge has its own, stricter proof of the copy it replaces.
     check = guarded_purge is None
+    recorded = ident in (state or {}).get("synced", {})
     # A 1.x import never refuses: it appends to an existing conversation. So that
-    # one is looked up before the first write, and then replaced whole.
+    # one is looked up before the first write, and then replaced whole. A 2.x
+    # copy with a record is looked at where it is deleted.
     read_back = False
-    if (
-        check
-        and (replace or not native)
-        and ident not in (state or {}).get("synced", {})
-    ):
-        found = _check_host_copy(box, path, data, archived, target)
+    if check and (replace or not native) and not (native and recorded):
+        found = _check_host_copy(
+            box, path, data, archived, target, recorded=recorded
+        )
         if not native:
             # 1.x calls any failed export "not found". So only a copy that was
             # read is deleted, and a write over an "absent" one is read back.
@@ -1147,6 +1159,10 @@ def _archive_to_host(
                         box.guard_host_archive_children(
                             path, data, archived["info"]["id"]
                         )
+                        if recorded:
+                            _check_host_copy(
+                                box, path, data, archived, target, recorded=True
+                            )
                     # Mainline import appends new messages but does not update
                     # existing parts or metadata. Replace only this namespaced copy.
                     box._run_host_archive(
@@ -1832,8 +1848,10 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                     state["db_hashes"].pop(ident, None)
                     digests_seeded = True
                 if foreign:
-                    # Not ours after all: forget any record that claimed it.
+                    # Not ours to replace: forget any record that claimed it,
+                    # so that purge and background sync leave it alone too.
                     state.get("host_sessions", {}).pop(ident, None)
+                    state.get("synced", {}).pop(ident, None)
                     digests_seeded = True
                     foreign_hosts.append(archived["info"]["id"])
                 elif unchecked:

@@ -1870,6 +1870,37 @@ class SessionSyncTests(unittest.TestCase):
         self.assertNotIn("session export", stderr.getvalue())
         self.assertNotIn("private-", stderr.getvalue())
 
+    def test_v1_synced_copy_keeps_what_was_written_on_the_host(self):
+        host = self.v1_host()
+        host.workspace("ses_root", "Root", "first")
+        host.sync()
+        ((ident, copied),) = host.copies.items()
+        copied["messages"].append(host.message("host", "typed on the host", ident))
+        for texts in (("first", "second"), ("first", "second", "third")):
+            host.workspace("ses_root", "Root", *texts)
+            host.calls.clear()
+            with self.assertRaisesRegex(box.BoxError, "content the workspace copy"):
+                host.sync()
+            self.assertEqual(host.calls, [("export", ident)])
+        self.assertEqual(len(host.copies[ident]["messages"]), 2)
+        # The record goes, so that purge and background sync leave the copy alone.
+        state = box.session_state(self.path)
+        self.assertNotIn("ses_root", state.get("synced", {}))
+        self.assertNotIn("ses_root", state.get("host_sessions", {}))
+
+    def test_v1_synced_copy_follows_messages_removed_in_the_workspace(self):
+        host = self.v1_host()
+        host.workspace("ses_root", "Root", "first", "undone")
+        host.sync()
+        host.workspace("ses_root", "Root", "first")
+        host.calls.clear()
+        host.sync()
+        self.assertEqual(
+            [action for action, _ in host.calls], ["export", "delete", "import"]
+        )
+        (copied,) = host.copies.values()
+        self.assertEqual([m["parts"][0]["text"] for m in copied["messages"]], ["first"])
+
     def test_v1_stale_unrecorded_copy_is_replaced_whole(self):
         host = self.v1_host()
         host.workspace("ses_root", "Before", "first")
