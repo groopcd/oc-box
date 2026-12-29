@@ -20,7 +20,7 @@ oc-box factory ACTION [--project PATH | --workspace ID] [ACTION-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--factory-alerts on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--factory-alerts on|off] [--factory-local-limits N|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box purge --workspace ID --discard-guarded
 oc-box purge --cleanup
@@ -664,6 +664,7 @@ oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
 oc-box preferences --project ~/devel/demo --features-sidebar off
 oc-box preferences --project ~/devel/demo --factory off
 oc-box preferences --project ~/devel/demo --factory-alerts off
+oc-box preferences --project ~/devel/demo --factory-local-limits 5
 oc-box preferences --project ~/devel/demo --startup-logo graphics
 oc-box preferences --project ~/devel/demo --json
 oc-box preferences --project ~/devel/demo --table
@@ -727,6 +728,7 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--features-sidebar` | `on`: show active oc-box features in the right sidebar on native V2 TUI clients |
 | `--factory` | `on`: offer `/factory` on launches that start the workspace |
 | `--factory-alerts` | `on`: [alert](#factory--alerts) when a Factory run needs you; applies at once |
+| `--factory-local-limits N\|off` | `1`: usual [Factory limits](#--factory-local-limits-noff) also for models on this computer |
 | `--startup-logo ascii\|graphics` | `graphics`: cube PNG where supported; otherwise `[/]` |
 
 The symlink preference can be saved independently, even while clipboard
@@ -3454,7 +3456,9 @@ request whose size the provider did not report counts as what was reserved for
 it. They are not prices. They are kept only while the coordinator runs; after a
 restart nothing is shown. Builders, the resolver and
 reviewers are told these numbers. Each fix round, move or verification you
-start adds its own 150 requests and 4 million tokens to the run's limit. The limits are fixed and are
+start adds its own 150 requests and 4 million tokens to the run's limit. The limits
+are fixed, except that you can raise or remove them for
+[models on this computer](#--factory-local-limits-noff), and are
 not a money limit: there is no daily or per-workspace cap, several runs can be
 unfinished at once, and your provider bills or counts every request. Watch your
 provider's usage page.
@@ -6437,6 +6441,32 @@ by default and applies at once, also to runs already going. See
 
 ```sh
 oc-box preferences --project ~/devel/demo --factory-alerts off
+```
+
+### --factory-local-limits N|off
+
+`preferences` only. A Factory run has [fixed limits](#factory--models-sign-ins-and-spending) on
+model requests and tokens, set low because providers bill by use. For models on
+this computer you can save `N`, a whole number from 1 to 100, to multiply every
+one of them (each agent's, the run's, and those of fix rounds, moves and
+verifications), or `off` to remove them. The default is `1`.
+
+It applies only while every model in use is addressed as `localhost`,
+`127.0.0.1`, `::1`, `host.containers.internal` or its address `169.254.1.2`.
+The run, and each fix round, move or verification, count only the models they
+load themselves, so a fix round, which needs no planner, can get the raised
+limits although the planner is elsewhere. One loaded model elsewhere, including
+any GitHub Copilot model, keeps the usual limits. A local address can still
+forward to a paid service, for example through a proxy, so turn this on only
+when you know what answers there. The time limits do not change. Agents, and the
+confirmations before a fix round, move or verification, still name the usual
+numbers. A change applies from the next engine Factory starts, such as that of a
+new run or fix round.
+
+```sh
+oc-box preferences --project ~/devel/demo --factory-local-limits 5
+oc-box preferences --project ~/devel/demo --factory-local-limits off
+oc-box preferences --project ~/devel/demo --factory-local-limits 1
 ```
 
 ### --features-sidebar

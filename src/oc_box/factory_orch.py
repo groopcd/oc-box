@@ -798,6 +798,7 @@ class Run:
         self.limit = ""  # whose budget ran out; names a task, so never saved
         self.spent = False  # the run's own budget is used up
         self.used = None  # (model requests, tokens) of all its attempts
+        self.factors = {}  # round number, 0 the run itself: local-model multiplier
         # Rounds are kept in memory only: a restart offers none.
         self.rounds = 0  # started, of every kind
         self.fixes = 0  # of those, fix rounds
@@ -1253,6 +1254,7 @@ class Orchestrator:
                     "project": self._host.project(),
                     "port": port,
                     "password": password,
+                    "local_limits": self._host.local_limits(),
                     **options,
                 },
                 60,
@@ -1430,6 +1432,11 @@ class Orchestrator:
         )
         if isinstance(linked := opened.get("linked"), list):
             agent.linked = tuple(p for p in linked if isinstance(p, str))
+        factor = opened.get("limits")
+        if factor == "off" or type(factor) is int and 1 <= factor <= 100:
+            with self.lock:
+                # The round that asked: a stop may have ended it meanwhile.
+                run.factors[args.get("round", 0)] = factor
         return opened
 
     def _report_setup(self, run, agent, opened):
@@ -3329,11 +3336,7 @@ class Orchestrator:
             "result": self._result_view(run),
         }
         if extras:
-            limits = (  # each round started has an allowance of its own
-                factory_relay.RUN_REQUESTS + protocol.ROUND_REQUESTS * run.rounds,
-                factory_relay.RUN_TOKENS + protocol.ROUND_TOKENS * run.rounds,
-            )
-            view["usage"] = _usage(run.used, *limits)
+            view["usage"] = _usage(run.used, *_ceilings(run))
             view["offers"] = _offers(run, rounds)
             held = _held(run)
             for item, agent in zip(view["agents"], run.agents.values()):
@@ -5086,6 +5089,19 @@ def _may_apply(run):
     return run.state in ("ready", "applying", "uncertain")
 
 
+def _ceilings(run):
+    """The requests and tokens ``run`` may use in all; zeros for no maximum."""
+    factors = [run.factors.get(number, 1) for number in range(run.rounds + 1)]
+    if "off" in factors:
+        return 0, 0
+    requests = factory_relay.RUN_REQUESTS * factors[0]
+    tokens = factory_relay.RUN_TOKENS * factors[0]
+    for factor in factors[1:]:  # each round started has an allowance of its own
+        requests += protocol.ROUND_REQUESTS * factor
+        tokens += protocol.ROUND_TOKENS * factor
+    return requests, tokens
+
+
 def _usage(used, max_requests=None, max_tokens=None):
     """A view's ``usage``: nothing rather than zero where nothing was reported,
     as after a restart."""
@@ -5094,7 +5110,7 @@ def _usage(used, max_requests=None, max_tokens=None):
     view = {"requests": used[0], "tokens": used[1]}
     if max_requests is not None:
         view |= {"max_requests": max_requests, "max_tokens": max_tokens}
-    view["text"] = protocol.usage_text(*used, max_requests, max_tokens)
+    view["text"] = protocol.usage_text(*used, max_requests or None, max_tokens or None)
     return view
 
 

@@ -964,6 +964,8 @@ class Engine:
         # The stages' folder when it is not the run folder, and whether it is a
         # round's candidate; a round also has an allowance of its own.
         self.stage_dir, self.round, self.budget = None, False, None
+        self.allowance = None  # the round's own (requests, tokens)
+        self.local_limits = 1  # the user's multiplier for local models
         self.workspace = None
         self.setups, self._loading = {}, threading.Lock()  # by (keyed, mcp)
         self.unlisted = None  # the project's local servers that are not listed
@@ -1041,9 +1043,11 @@ class Engine:
         self.root = os.path.join(self.home, _ROOT)
         self.run_dir = os.path.join(self.root, self.run_id)
         if allowance := args.get("budget"):
-            self.budget = factory_relay.Budget(
-                allowance["requests"], allowance["tokens"]
-            )
+            self.allowance = allowance["requests"], allowance["tokens"]
+            self.budget = factory_relay.Budget(*self.allowance)
+        factor = args.get("local_limits")
+        if factor == "off" or type(factor) is int and 1 <= factor <= 100:
+            self.local_limits = factor
         if args.get("port"):
             self.workspace = Workspace(args["port"], args["password"], self.project)
         if self.mode == "run":
@@ -1327,6 +1331,7 @@ class Engine:
             user_policies=setup.policies if setup else (),
             run_budget=self.budget,
         )
+        limits = self._set_limits(agent)
         member = Member(ident, agent)
         member.folder = folder
         member.tools = tools
@@ -1377,6 +1382,7 @@ class Engine:
         opened = {
             "commit": checkout.commit,
             "dirty": checkout.dirty,
+            "limits": limits,
             "prepared": all(step.returncode == 0 for step in steps),
             "left_out": [text[:300] for text in left_out[:32]],
         }
@@ -1397,6 +1403,22 @@ class Engine:
         if not isinstance(value, dict):
             raise factory_agent.AgentError("api")
         return value
+
+    def _set_limits(self, agent):
+        """Apply the multiplier while every model in use is local; return it."""
+        if self.local_limits == 1:
+            return 1
+        routes = [route for route, _ in self.routes.values()]
+        factor = self.local_limits if all(map(factory_relay.is_local, routes)) else 1
+        agent.budget.limit(
+            factory_relay.AGENT_REQUESTS, factory_relay.AGENT_TOKENS, factor
+        )
+        shared = self.allowance or (
+            factory_relay.RUN_REQUESTS,
+            factory_relay.RUN_TOKENS,
+        )
+        agent.run_budget.limit(*shared, factor)
+        return factor
 
     def op_prompt(self, args):
         member = self._member(args["agent"])

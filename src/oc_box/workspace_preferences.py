@@ -38,6 +38,7 @@ DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR = True
 DEFAULT_FEATURES_SIDEBAR = True
 DEFAULT_FACTORY = True
 DEFAULT_FACTORY_ALERTS = True
+DEFAULT_FACTORY_LOCAL_LIMITS = 1
 DEFAULT_HOST_FILE_OPEN_PODMAN_ARGS = True
 DEFAULT_HOST_FILE_OPEN_STRICT = False
 DEFAULT_STARTUP_LOGO = "graphics"
@@ -76,6 +77,9 @@ INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
 INVALID_FEATURES_SIDEBAR = "Features sidebar preference must be a boolean."
 INVALID_FACTORY = "Factory preference must be a boolean."
 INVALID_FACTORY_ALERTS = "Factory alerts preference must be a boolean."
+INVALID_FACTORY_LOCAL_LIMITS = (
+    "Factory local limits must be a whole number from 1 to 100, or off."
+)
 PODMAN_ARGS_OPEN_WARNING = (
     "Affects only workspaces created with --podman-arg. oc-box checks container "
     "mounts, but a deliberately hostile container can hide one unless the strict "
@@ -263,6 +267,19 @@ PREFERENCES = (
         help="save whether a Factory run that needs you raises a desktop and terminal alert (default: on)",
         note="Factory alerts apply at once.",
         invalid=INVALID_FACTORY_ALERTS,
+    ),
+    Preference(
+        "factory_local_limits",
+        "Factory local-model limits",
+        DEFAULT_FACTORY_LOCAL_LIMITS,
+        kind="number",
+        minimum=1,
+        maximum=100,
+        help="save how many times the usual request and token limits a Factory run may use when all its models are on this computer; off removes them (default: 1)",
+        note="Factory uses it from the next engine it starts.",
+        invalid=INVALID_FACTORY_LOCAL_LIMITS,
+        control_label="Factory limit multiplier for local models",
+        warning="A local address can still forward to a paid service.",
     ),
     Preference(
         "startup_logo",
@@ -1170,7 +1187,7 @@ def save_controls(workspace_path, workspace_id, changes):
         elif item.accepts(value):
             values[item.name] = value
         else:
-            raise PreferenceError(f"Invalid value for {item.name}.")
+            raise PreferenceError(item.invalid or f"Invalid value for {item.name}.")
     if values or clear:
         set_preferences(workspace_path, workspace_id, clear=tuple(clear), **values)
     return bool(values or clear)

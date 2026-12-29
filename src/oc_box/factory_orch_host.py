@@ -305,6 +305,13 @@ class WorkspaceHost:
 
     def alerts_enabled(self):
         """The workspace's saved choice, read for each alert."""
+        return self._saved("factory_alerts", unreadable=False)
+
+    def local_limits(self):
+        """The saved multiplier for local models, read for each engine."""
+        return self._saved("factory_local_limits", unreadable=1)
+
+    def _saved(self, name, *, unreadable):
         if __package__:
             from . import workspace_preferences
         else:
@@ -312,8 +319,8 @@ class WorkspaceHost:
         try:
             saved = workspace_preferences.read(self.path, self.data["id"])
         except workspace_preferences.PreferenceError:
-            return False
-        return saved.get("factory_alerts", workspace_preferences.DEFAULT_FACTORY_ALERTS)
+            return unreadable
+        return saved.get(name, getattr(workspace_preferences, f"DEFAULT_{name.upper()}"))
 
     def owner_ready(self):
         """Whether an owner answers on its private control socket."""
