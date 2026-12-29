@@ -5778,6 +5778,15 @@ merged back automatically.  Container/home storage normally survives a
 client crash or reboot; the last uncommitted turn can still be lost.
 Retry missed archival with ‘oc-box sync’.
 
+A host archive is a copy of what the workspace reports, not a
+tamper-proof record.  Anything running in the workspace can change its
+conversations before the next sync, and reusing a conversation's ID
+replaces that workspace's host copy of it.  On OpenCode 1.x, reusing a
+message ID can also add text to the host copy of another conversation
+from the same workspace.  Each workspace gets its own archive IDs, so it
+cannot reach another workspace's copies this way.  Keep this in mind
+when reading archives from a workspace that ran untrusted code.
+
 OpenCode 2.x history exports are checked for unsettled messages.  A
 running direct shell or compaction and an unfinished assistant message
 at the end of a session are refused; that session keeps its last good
@@ -7142,16 +7151,16 @@ Node: Options211391
 Node: Lifecycle and persistence311061
 Node: Distribution images313544
 Node: Sessions and recovery319200
-Node: Devices and host permissions326004
-Node: Resource reports328361
-Node: Configuration and environment330701
-Node: Files349808
-Node: Exit status360718
-Node: Examples362126
-Node: Troubleshooting364294
-Node: Installation and manuals377792
-Node: Authors and license388376
-Node: See also388983
+Node: Devices and host permissions326553
+Node: Resource reports328910
+Node: Configuration and environment331250
+Node: Files350357
+Node: Exit status361267
+Node: Examples362675
+Node: Troubleshooting364843
+Node: Installation and manuals378341
+Node: Authors and license388925
+Node: See also389532
 
 End Tag Table
 
