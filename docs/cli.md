@@ -988,8 +988,8 @@ workspace until you save it if you need it, delete it and sync again. Until then
 `purge` without `--delete-sessions` or `--all` refuses, since it would discard
 what the workspace added. Messages
 you remove in the workspace are still removed from the copy. Other changes made
-on the host, such as a new title, are overwritten, and `purge --delete-sessions`
-deletes a continued copy that no sync has looked at since.
+on the host, such as a new title, are overwritten, and `purge --delete-sessions` or
+`--all` deletes a continued copy that no sync has looked at since.
 
 Treat generated host conversations as archive mirrors, not bidirectional working
 copies. Do not edit them or create native children while sync runs: the child
