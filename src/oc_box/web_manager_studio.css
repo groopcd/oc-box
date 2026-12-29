@@ -180,8 +180,7 @@ button[aria-pressed="true"] {
   font-size: 13px;
 }
 
-#studio-view-status,
-#studio-original-turn-status {
+#studio-view-status {
   margin-left: auto;
   color: var(--workspace-muted);
   font-size: 12.5px;
@@ -4062,8 +4061,7 @@ details.studio-orch-card {
     gap: 10px;
   }
 
-  #studio-view-status,
-  #studio-original-turn-status {
+  #studio-view-status {
     margin-left: 0;
     width: 100%;
   }

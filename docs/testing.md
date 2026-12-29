@@ -819,6 +819,11 @@ a visit to the Factory view keeps the Chat draft. The
 pipelines. This fixture replaces the outer Podman exec boundary with local
 processes and does not replace external-host rootless-Podman acceptance.
 
+Each CI engine then runs the fixture again with `--read-only` and with
+`--send-only`. Both approve the read review in the terminal and check that the
+transcript appears. `--read-only` must offer no composer; `--send-only` queues
+one message and waits for the reply in the transcript.
+
 ### Factory orchestrator and agent sandbox
 
 The sandbox checks need a host that meets the

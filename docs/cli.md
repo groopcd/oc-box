@@ -1027,6 +1027,22 @@ deletion would recursively remove those conversations. Only that archive is left
 as it was; the other sessions still synchronize, and the command reports how many
 were not updated. Successful V2 imports are
 re-exported to verify transcript and metadata before marking them synchronized.
+
+On OpenCode 2.x, a host conversation that `oc-box` has no verified record of,
+because the record was lost or a write was cut off, is replaced only if nothing
+in it would be lost:
+its title starts with `[oc-box ` and every message in it is also in the workspace
+copy. Otherwise, for example when it was continued on the host, it is left as it
+is, the other sessions still synchronize and the command names it. While
+`oc-box` is recovering from an interruption or a disconnect, the first such copy
+stops that pass instead. Save its messages on the host with `opencode session
+export ID` if you need them, delete it with `opencode session delete ID`, then
+sync again. A conversation that
+cannot be checked is left the same way: sync again, and if it keeps failing, look
+at it on the host and delete it there if you do not need it. Background sync never replaces such a
+copy; the sync at exit decides. OpenCode 1.x copies are not checked this way:
+after a lost record, messages added to a copy on the host can be replaced.
+
 Treat generated host conversations as archive mirrors, not bidirectional working
 copies. Do not edit them or create native children while sync runs: the child
 preflight and replacement are not an atomic transaction with unrelated host clients.
@@ -1302,10 +1318,10 @@ payloads.
 Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
 limit Studio to read-only browsing or text-Send-only access without composer
 setters, terminals, or manager writes. These modes offer **Chat** and
-**Original OpenCode** views for the selected session.
-Known problem: with `--send-only` the page cannot show the conversation and says
-that the original transcript could not be verified. Messages you send still reach
-the session; use `--read-only` or the default mode to read it. `--no-open` prints the
+**Original OpenCode** views for the selected session. In these modes Chat shows
+only recent messages as plain text, up to 4 KiB each, without files, tool
+activity, questions or earlier history, and it does not mark undone messages.
+`--no-open` prints the
 one-use Studio link without launching a host browser, and `--port N` selects the manager
 loopback port (`0` by default; with `--ssh`, port N+1 is used too). Press `Ctrl-C` (or `Enter` on an interactive
 terminal) to disconnect Studio cleanly.
@@ -3681,7 +3697,8 @@ Podman does not offer an atomic compare-and-remove for a volume's filesystem
 identity.
 
 `--delete-sessions` additionally deletes the recorded host archive copies, not
-an original host conversation imported into oc-box. `--all` additionally deletes
+an original host conversation imported into oc-box. A copy whose last write
+`oc-box` did not verify is kept, not deleted. `--all` additionally deletes
 the entire project directory. Project deletion requires the original directory
 identity and matching marker; if either belongs to another workspace, `--all`
 is rejected before deleting any history or resources. Extra externally supplied
@@ -6571,12 +6588,15 @@ resources. Project files remain unless `--all` is used. It never deletes an
 original host source conversation merely because that conversation was imported
 into this workspace. Refused for standalone workspaces, which have no host
 archives, and for runtime-guarded workspaces.
+A host copy whose last write
+`oc-box` did not verify is kept.
 Example: `oc-box purge --workspace WORKSPACE_ID --delete-sessions`.
 
 ### --all
 
-Purge-only. Remove environment resources, recorded host session archives,
-metadata, and the entire original project directory, including untracked files.
+Purge-only. Remove environment resources, verified host session archives (other
+recorded copies are kept), metadata, and the entire original project directory,
+including untracked files.
 The directory identity and marker must still match. Refused for runtime-guarded
 workspaces. Example:
 `oc-box purge --project ~/devel/disposable --all`.
@@ -6624,7 +6644,8 @@ purge --all            deleted   deleted                deleted
 ```
 
 Default purge retains host archive copies; `--delete-sessions` and `--all`
-remove recorded host archive copies. Imported source host conversations remain.
+remove the recorded host archive copies whose last write `oc-box` verified, and
+keep the others. Imported source host conversations remain.
 Shared base images are retained by all operations. Stop/reset do not checkpoint
 running processes. Packages installed in the private home survive reset;
 system-wide packages do not. No command currently manages Btrfs snapshots.

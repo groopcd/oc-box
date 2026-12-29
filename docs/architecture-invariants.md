@@ -312,6 +312,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
   native imports; CLI conflict success is not proof of synchronization.
+  Never delete or replace a host conversation without a verified `synced`
+  checkpoint unless `_check_host_copy` shows nothing would be lost: an oc-box
+  title, and every host message ID in the new copy. Message IDs are
+  workspace-namespaced, so that shows oc-box wrote them. A check that cannot run
+  keeps that conversation only. A refused create (409, or CLI "Session already
+  exists") changed nothing and records no ownership. The result
+  reporter prints fixed text and drops the error, so held conversations are
+  recorded on the sync report (before any re-raise) and named there by ID. Background sync leaves
+  unverified copies to the exit sync, and `purge --delete-sessions` deletes only
+  verified ones.
   Container exports are untrusted: before any archive or host import, require
   unique message/part IDs and parts that belong to their message and session,
   and refuse a 2.x-shaped export from a 1.x workspace. A 1.x host imports
@@ -1133,7 +1143,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   incompatible schemas refuse. Actual binary versions must match the captured
   exact patch on both sides; a shared series is not a patch-mismatch waiver or
   untested-future-native acceptance. Prereleases, modified/malformed identities,
-  and unknown minor/major series refuse.
+  unaudited releases before 2.4 and other major versions refuse; 2.6 and later
+  share the `2.x` profile.
 - A new native table goes into the reader's `_AUDITED_2X_TABLES` and the
   change-detection worker's `known_non_history` only after an audit of what it
   holds (secrets included), whether native export and import carry it, and what

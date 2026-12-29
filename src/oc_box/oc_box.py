@@ -6327,7 +6327,10 @@ def archive_session(export, data, *, copy_payload=True):
     return result
 
 
-def _run_host_archive(path, data, *arguments, **options):
+def _run_host_archive(path, data, *arguments, missing_ok=False, **options):
+    if missing_ok:
+        # The caller tells an absent session apart from a failed lookup.
+        options["check"] = False
     reader = history_reader.current()
     host = getattr(reader, "audited_host", None)
     env = private_host_env(path, data)
@@ -6379,7 +6382,9 @@ def _run_host_archive(path, data, *arguments, **options):
                 action_deadline=deadline,
                 **{**audited_options, "private": True},
             )
-            if result.returncode != 0:
+            if result.returncode != 0 and not (
+                missing_ok and opencode_compat.session_missing(result)
+            ):
                 raise BoxError("The pinned native host history operation failed.")
             return result
     except history_overlap_writer.WriterRefusal as error:
@@ -8487,14 +8492,28 @@ def purge(path, data, args, *, before_effects=None):
     if not standalone:
         if args.delete_sessions or args.all:
             recorded = session_state(path)
-            for ident in recorded.get("host_sessions", {}).values():
+            unverified = []
+            for source, ident in recorded.get("host_sessions", {}).items():
                 if not re.fullmatch(r"ses[A-Za-z0-9_-]+", ident):
                     raise BoxError("Invalid stored session ID.")
+                # A claim without a verified record may name a conversation
+                # that oc-box did not write.
+                if source not in recorded.get("synced", {}):
+                    unverified.append(ident)
+                    continue
                 run(
                     host_command(data, "--pure", "session", "delete", ident),
                     env=private_host_env(path, data),
                     cwd=path.parent / "controller",
                     timeout=60,
+                )
+            if unverified:
+                startup_output.line(
+                    "oc-box: Kept on the host because oc-box never verified writing "
+                    f"them: {', '.join(unverified)}. Delete them with `opencode "
+                    "session delete ID` if you do not want them.",
+                    file=sys.stderr,
+                    flush=True,
                 )
         else:
             retain_archive_provenance(path, data)

@@ -3101,6 +3101,60 @@ class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
             info["location"] = {"directory": str(cwd)}
             return {"info": info, "messages": parsed["messages"]}
 
+    def test_background_sync_leaves_an_unrecorded_host_conversation_to_quit(self):
+        # Nothing records it, so the direct route tries to create it and is refused.
+        _insert_session(self.conn, "ses_kept", str(self.project), title="Kept")
+        calls = []
+
+        def refused(*_args, replace=False, **_kwargs):
+            calls.append(replace)
+            raise host_archive_service.DirectArchiveError(
+                "conflict", operation="write", mutated=False
+            )
+
+        with (
+            patch.object(
+                host_archive_service, "archive_session_direct", side_effect=refused
+            ),
+            patch.object(box, "state_root", return_value=self.state_root),
+        ):
+            sync = lhs.LiveBackgroundSync(
+                box,
+                self.ws_path,
+                self.data,
+                self.srv.endpoint,
+                stop_token=self.stop_token,
+                poll_interval=0.03,
+                cooldown_polls=1,
+                executable="/usr/bin/true",
+                host_env=self.host_env,
+                state_root=self.state_root,
+                worker_factory=lambda ev: lhs.LiveExportWorker(
+                    self.srv.endpoint,
+                    str(self.project),
+                    local=True,
+                    worker_timeout=None,
+                    abort_event=ev,
+                    version="2.5.1",
+                ),
+                expected_version="2.5.1",
+            )
+            sync.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not calls:
+                    time.sleep(0.03)
+                time.sleep(0.3)
+            finally:
+                result = sync.stop(timeout=10.0)
+        self.assertEqual(calls, [False])
+        self.assertEqual(sync.metrics()["errors"], 0)
+        self.assertTrue(result["write_clean"])
+        self.assertIn("ses_kept", result["touched_sessions"])
+        state = box.session_state(self.ws_path)
+        self.assertNotIn("ses_kept", state.get("synced", {}))
+        self.assertNotIn("ses_kept", state.get("host_sessions", {}))
+
     def test_background_sync_seeds_export_digest_on_unchanged_uses_if_not_match_and_tracks_touched(
         self,
     ):

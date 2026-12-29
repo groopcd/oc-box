@@ -1645,22 +1645,23 @@ class RetryTests(OrchestratorCase):
             with self.subTest(how=how):
                 self.host.container = ("c" * 64, "start", how)
                 run_id = self.failed()
+                if how == "container":
+                    self.host.stop_token = "stopping"
+                    # The coordinator exits after failing its runs, so read them
+                    # once it has.
+                    self.serving.join(15)
+                    self.assertFalse(self.serving.is_alive())
+                    run = self.orchestrator.runs[run_id]
+                    self.assertEqual((run.state, run.reason), ("failed", reason))
+                    return  # the service ended, so nothing more can be asked
                 if how == "stop":
                     self.call("orch_stop", run_id=run_id)
-                    self.in_state(run_id, "stopped")
-                elif how == "engine":
+                    run = self.in_state(run_id, "stopped")
+                else:
                     link = self.engines.agents[run_id, "t1"][0]
                     link.on_exit(link)
                     run = self.in_state(run_id, "failed")
                     self.assertEqual(run["reason"], reason)
-                else:
-                    held = self.orchestrator.runs[run_id]
-                    self.host.stop_token = "stopping"
-                    # The coordinator exits once it has failed its runs, so a
-                    # request can arrive too late; read the run directly.
-                    self.until(lambda: held.state == "failed")
-                    self.assertEqual(held.reason, reason)
-                    return  # the service ends, so nothing more can be asked
                 self.assertEqual(self.extras(run_id)["offers"], [])
                 self.refused(
                     "not-retryable",
