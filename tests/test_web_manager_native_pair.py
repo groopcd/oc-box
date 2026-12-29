@@ -524,6 +524,17 @@ class AttachedChatSendTests(unittest.TestCase):
                     for forward in self.forwarded_to:
                         forward.assert_not_called()
 
+    def test_an_inexact_copy_of_a_credential_is_held(self):
+        hidden = ("synthetic-password", "c3ludGhldGljOnZhbHVl==")
+        for sent in (
+            "c3ludGhldGljOnZhbHVl",
+            "?auth_token=c3ludGhldGljOnZhbHVl%3D%3D",
+            "synthetic-\u200bpassword",
+        ):
+            with self.subTest(sent=sent):
+                self.assertTrue(pair_transport._carries_credential(sent, hidden))
+        self.assertFalse(pair_transport._carries_credential("synthetic password", hidden))
+
     def test_ordinary_text_about_passwords_is_still_sent(self):
         text = "Reset my password; where is the auth token cookie kept?"
         result, posted, *_ = self.send(text=text)

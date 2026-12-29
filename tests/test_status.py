@@ -244,10 +244,16 @@ class StatusTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 125, "", "unknown command")
             return real(*args, **kwargs)
 
+        def timing_out(*args, **kwargs):
+            if args[0] == "generate":
+                raise box.BoxError("Podman timed out.")
+            return real(*args, **kwargs)
+
         other = {**self.spec, "labels": {box.LABEL: "someone-else"}}
         bare = {k: v for k, v in self.spec.items() if k != "resource_limits"}
         for name, podman, spec in (
             ("command", failing, self.spec),
+            ("timeout", timing_out, self.spec),
             ("owner", real, other),
             ("no resources", real, bare),
         ):

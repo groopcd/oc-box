@@ -393,7 +393,7 @@ def stopped_limits(podman, ident, name, owner):
             "Memory": memory.get("limit", 0),
             "PidsLimit": pids.get("limit", 0),
         }
-    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+    except Exception:  # Includes a Podman timeout; report the limits as unknown.
         return None
     return limits if all(type(value) is int for value in limits.values()) else None
 

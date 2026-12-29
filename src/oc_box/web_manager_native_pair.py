@@ -138,6 +138,8 @@ def _carries_credential(sent, hidden):
 
     A pasted one would reach the model provider.
     """
+    # A copy may drop or percent-encode the padding.
+    hidden = [secret.rstrip("=") for secret in hidden]
     pending = [sent]
     try:
         pending.append(json.loads(sent))  # Actions: escaped text and attachments.
@@ -146,6 +148,8 @@ def _carries_credential(sent, hidden):
     while pending:
         value = pending.pop()
         if type(value) is str:
+            # Factory later drops invisible characters, rejoining a split value.
+            value = "".join(filter(str.isprintable, value))
             if any(secret in value for secret in hidden):
                 return True
         elif type(value) is list:
