@@ -3051,7 +3051,7 @@ export function mountLiveQuestions(mount, respond) {
       } else {
         status.textContent = outcome?.status === "too-large"
           ? "The answers are too long. Shorten them or answer in the OpenCode TUI."
-          : "OpenCode did not accept the action. The question may already have been resolved.";
+          : outcome?.message || "OpenCode did not accept the action. The question may already have been resolved.";
       }
       writing = false;
       refresh();

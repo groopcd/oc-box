@@ -785,6 +785,24 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 self.assertEqual(self._dispatch(state, frame, busy_status), [])
         busy_status.assert_not_called()
 
+    def test_a_refused_send_keeps_its_explanation_and_does_not_block_the_next(self):
+        refusal = {"status": "refused", "message": "Synthetic reason."}
+        state, key = self._make_possession()
+        with patch.object(possession.owners, "_is_attached", return_value=True):
+            self.assertEqual(
+                self._dispatch(
+                    state, _sign_chat(key, 1, 2, b"draft"), lambda _a, **_k: refusal
+                ),
+                [refusal],
+            )
+            self.assertFalse(state._chat_send_blocked)
+            self.assertEqual(
+                self._dispatch(
+                    state, _sign_chat(key, 2, 2, b"draft"), lambda _a, **_k: "queued"
+                ),
+                [{"status": "queued"}],
+            )
+
     def test_factory_opcodes_require_full_local_studio_and_spend_signed_ordinals(self):
         state, key = self._make_possession()
         pause = (
@@ -966,6 +984,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             live_settings_write=Mock(return_value={"ok": True}),
             live_session_rail=Mock(return_value={"ok": True}),
             live_send_with_files=Mock(return_value={"status": "queued"}),
+            _connection={"password": "a" * 42 + "A"},
         )
         scope = pairing._Scope(owner, SimpleNamespace(version="2.5.1"))
         transport = object.__new__(pairing.OriginalPairTransport)

@@ -1333,12 +1333,17 @@ class _Possession:
             else:
                 value = relay(attempt, deadline=deadline, current=current)
             if kind == 2:
-                if value not in ("queued", "refused", "unconfirmed"):
+                if type(value) is str:
+                    value = {"status": value}  # A refusal may also say why.
+                if type(value) is not dict or value.get("status") not in (
+                    "queued",
+                    "refused",
+                    "unconfirmed",
+                ):
                     return
                 with self._lock:
-                    if value == "unconfirmed":
+                    if value["status"] == "unconfirmed":
                         self._chat_send_blocked = True
-                value = {"status": value}
             elif kind in (11, 16, 18):
                 done = "queued" if kind == 11 else "settled"
                 allowed = (done, "refused", "unconfirmed")

@@ -159,6 +159,10 @@ def _conflict(message):
 
 
 REFUSED = _conflict("oc-box did not forward this Send.")
+CREDENTIAL = _conflict(
+    "oc-box did not forward this Send: it contains this workspace's OpenCode "
+    "password, token or sign-in cookie."
+)
 USED = _conflict(
     "oc-box already handled this message ID. Check the native session before sending again."
 )

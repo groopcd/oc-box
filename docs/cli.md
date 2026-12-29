@@ -1260,6 +1260,9 @@ non-extractable HMAC-SHA256 subkeys, commit-and-reveal cross-origin iframe
 pairing, and strict Content-Security-Policy and Origin checks. No container port
 is published, no LAN listener is opened, and native credentials never leave the
 host process to browser JavaScript or storage.
+Studio refuses to send text or an attached file that contains the workspace's
+OpenCode password, token or sign-in cookie; the check does not cover the
+**Terminals** view, which is a shell.
 
 In default interactive mode, Studio automatically activates all workspace views
 and panels after cryptographic enrollment completes:

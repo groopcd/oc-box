@@ -461,7 +461,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
             !response.body) throw new TypeError();
         const sizeText = response.headers.get("content-length");
         const size = Number(sizeText);
-        const maxReply = kind === 15 ? 6 * 1024 * 1024 : (kind === 1 || kind >= 4) ? 512 * 1024 : 64;
+        const maxReply = kind === 15 ? 6 * 1024 * 1024 : (kind === 1 || kind >= 4) ? 512 * 1024 : kind === 2 ? 512 : 64;
         if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 ||
             size > maxReply) throw new TypeError();
         buffer = new Uint8Array(size);
@@ -693,7 +693,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       if (!result || typeof code !== "string" || !["queued", "refused", "unconfirmed"].includes(code)) {
         throw new TypeError();
       }
-      if (!liveRail && Object.keys(result).length !== 1) throw new TypeError();
+      const explained = code === "refused" && typeof result.message === "string";
+      if (!liveRail && Object.keys(result).length !== (explained ? 2 : 1)) throw new TypeError();
       if (code === "queued" && active()) {
         notice.textContent = manual;
         if (liveRail) {
@@ -708,7 +709,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           try { followOnce(epoch); } catch { stopFollow(); }
         }
       }
-      return liveRail ? result : code;
+      return liveRail || explained ? result : code;
     };
     return liveRail ? withPriority(run) : run();
   };

@@ -1419,7 +1419,10 @@ invitation, non-extractable HMAC-SHA256 subkeys, commit-and-reveal
 cross-origin iframe pairing, and strict Content-Security-Policy and
 Origin checks.  No container port is published, no LAN listener is
 opened, and native credentials never leave the host process to browser
-JavaScript or storage.
+JavaScript or storage.  Studio refuses to send text or an attached file
+that contains the workspace's OpenCode password, token or sign-in
+cookie; the check does not cover the **Terminals** view, which is a
+shell.
 
 In default interactive mode, Studio automatically activates all
 workspace views and panels after cryptographic enrollment completes:
@@ -8897,20 +8900,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options301086
-Node: Lifecycle and persistence406284
-Node: Distribution images409787
-Node: Sessions and recovery415446
-Node: Devices and host permissions422534
-Node: Resource reports424891
-Node: Configuration and environment427871
-Node: Files449062
-Node: Exit status460060
-Node: Examples461468
-Node: Troubleshooting463636
-Node: Installation and manuals477138
-Node: Authors and license487929
-Node: See also488536
+Node: Options301276
+Node: Lifecycle and persistence406474
+Node: Distribution images409977
+Node: Sessions and recovery415636
+Node: Devices and host permissions422724
+Node: Resource reports425081
+Node: Configuration and environment428061
+Node: Files449252
+Node: Exit status460250
+Node: Examples461658
+Node: Troubleshooting463826
+Node: Installation and manuals477328
+Node: Authors and license488119
+Node: See also488726
 
 End Tag Table
 

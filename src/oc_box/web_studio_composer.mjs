@@ -45,7 +45,8 @@ function sendIcon(document) {
  * adapter, called once directly from a trusted Send click. It must recheck
  * admission and the same exact selection through delivery. Resolve to "queued"
  * only for a verified native acknowledgement, "refused" only if no native
- * POST was attempted, or "unconfirmed". Throws/rejections and other values
+ * POST was attempted (or {status: "refused", message} to say why), or
+ * "unconfirmed". Throws/rejections and other values
  * are unconfirmed, not permission to retry. The view does not authenticate
  * actions or implement any endpoint, permit or native work.
  * The private guest page may retain a bounded, text-free uncertainty fence
@@ -204,6 +205,8 @@ export function createStudioComposerView(mount, readSelection, send, { retainUnc
     try { result = await send(action); }
     catch { /* A callback failure cannot prove that a write did not happen. */ }
     pending = null;
+    const reason = result?.status === "refused" ? result.message : "";
+    if (reason) result = "refused";
     if (unconfirmedSessions && result !== "queued" && result !== "refused" &&
         unconfirmedSessions.size < maxUnconfirmedSessions) {
       // Remember the session even when the scope was left during Send.
@@ -221,7 +224,7 @@ export function createStudioComposerView(mount, readSelection, send, { retainUnc
         }
         owner.notice = "OpenCode acknowledged the queued message. Execution is not confirmed.";
       } else if (result === "refused") {
-        owner.notice = "Not sent. Native OpenCode was not asked to queue this message.";
+        owner.notice = reason || "Not sent. Native OpenCode was not asked to queue this message.";
       } else {
         owner.blocked = true;
         owner.notice = unconfirmed;

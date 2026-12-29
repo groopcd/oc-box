@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 import hmac
+import json
 import re
 import secrets
 import ssl
@@ -78,6 +79,10 @@ _CATALOG_ETAG_PATHS = frozenset(
     )
 )
 _CATALOG_VARY = "accept-encoding, authorization, x-opencode-directory, origin"
+_CREDENTIAL_SEND = (
+    "Not sent: your text or an attached file contains this workspace's OpenCode "
+    "password, token or sign-in cookie. Remove it and try again."
+)
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -126,6 +131,36 @@ def _hidden_credentials(transport, cookie):
         token = transport._native_token
         hidden += (token, native._basic_token_auth(token)[6:])
     return hidden
+
+
+def _carries_credential(sent, hidden):
+    """Whether browser text, or a file attached to it, holds a hidden credential.
+
+    A pasted one would reach the model provider.
+    """
+    pending = [sent]
+    try:
+        pending.append(json.loads(sent))  # Actions: escaped text and attachments.
+    except (ValueError, RecursionError):
+        pass
+    while pending:
+        value = pending.pop()
+        if type(value) is str:
+            if any(secret in value for secret in hidden):
+                return True
+        elif type(value) is list:
+            pending += value
+        elif type(value) is dict:
+            pending += (*value, *value.values())
+            files = value.get("files")
+            for item in files if type(files) is list else ():
+                try:
+                    content = base64.b64decode(item["data"], validate=True)
+                except (KeyError, TypeError, ValueError):
+                    continue  # Not a file that could be attached.
+                if any(secret.encode() in content for secret in hidden):
+                    return True
+    return False
 
 
 def _wire(site, method, path, *, auth=None, cookie=None, accept=None, keep_alive=False):
@@ -1236,6 +1271,14 @@ class OriginalPairTransport:
                 self._check_send_lane(scope)
             except Exception:
                 return "refused"
+        kind, sent = attempt.live_action or (2, attempt.text)
+        if sent is not None and _carries_credential(
+            sent, _hidden_credentials(self, proof.cookie)
+        ):
+            refusal = {"status": "refused", "message": _CREDENTIAL_SEND}
+            if kind == 25:
+                return {"orch": refusal}
+            return {"ok": False, **refusal} if kind in (13, 14) else refusal
         counted = _Counted()
         activity = workers.admit(use, wake=counted.wake)
         if activity is None:
@@ -1810,6 +1853,10 @@ class OriginalPairTransport:
                 return possession._StockReply(attempt, send.REFUSED)
             if state._composer_gate is not None and state._composer_gate.uncertain:
                 return possession._StockReply(attempt, composer.SEND_BLOCKED)
+            if _carries_credential(
+                prompt.raw.decode("utf-8"), _hidden_credentials(self, cookie)
+            ):
+                return possession._StockReply(attempt, send.CREDENTIAL)
             if (conflict := gate.claim(prompt.ident)) is not None:
                 return possession._StockReply(attempt, conflict)
 
