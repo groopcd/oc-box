@@ -550,6 +550,20 @@ def wait_for(condition, seconds=10):
         time.sleep(0.02)
 
 
+def wait_for_relay(path):
+    """Wait until the relay accepts; its socket file appears a step earlier."""
+
+    def accepts():
+        with socket.socket(socket.AF_UNIX) as client:
+            try:
+                client.connect(str(path))
+            except (ConnectionRefusedError, FileNotFoundError):
+                return False
+        return True
+
+    wait_for(accepts)
+
+
 class RelayTests(unittest.TestCase):
     NAME = "e" * 32
 
@@ -595,7 +609,7 @@ class RelayTests(unittest.TestCase):
 
     def test_one_private_socket_copies_one_line_each_way(self):
         process = self.relay()
-        wait_for(self.path.exists)
+        wait_for_relay(self.path)
         self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.assertEqual(self.answered(process, b"one\ntwo\n"), (b"one\n", b"reply\n"))
@@ -604,7 +618,7 @@ class RelayTests(unittest.TestCase):
 
     def test_unfinished_and_oversized_requests_never_reach_the_host(self):
         process = self.relay(CLIENT_SECONDS=("2.0", "0.3"))
-        wait_for(self.path.exists)
+        wait_for_relay(self.path)
         for data in (b"", b"no newline", b"x" * 100_000 + b"\n", b"y" * 16384 + b"\n"):
             with socket.socket(socket.AF_UNIX) as client:
                 client.settimeout(10)
@@ -631,7 +645,7 @@ class RelayTests(unittest.TestCase):
         for waiting in (False, True):
             with self.subTest(client_waiting=waiting):
                 process = self.relay()
-                wait_for(self.path.exists)
+                wait_for_relay(self.path)
                 client = socket.socket(socket.AF_UNIX)
                 self.addCleanup(client.close)
                 if waiting:  # its request is with the host, unanswered
@@ -775,7 +789,7 @@ class EndToEndTests(unittest.TestCase):
             )
             path = root / "ui" / f"{name}.sock"
             try:
-                wait_for(path.exists)
+                wait_for_relay(path)
 
                 def ask(action, payload=None, generation=None):
                     return json.loads(exchange(path, line(action, payload, generation)))
@@ -894,7 +908,7 @@ class RealOwnerTests(unittest.TestCase):
             )
             self.addCleanup(channel.close)
             path = root / "ui" / f"{channel.name}.sock"
-            wait_for(path.exists)
+            wait_for_relay(path)
 
             def ask(action, payload=None, generation=None):
                 return json.loads(exchange(path, line(action, payload, generation)))
