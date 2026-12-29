@@ -2530,7 +2530,7 @@ for a volume's filesystem identity.
 
 ‘--delete-sessions’ additionally deletes the recorded host archive
 copies, not an original host conversation imported into oc-box.  A copy
-whose write ‘oc-box’ never verified is kept, not deleted.  ‘--all’
+whose last write ‘oc-box’ did not verify is kept, not deleted.  ‘--all’
 additionally deletes the entire project directory.  Project deletion
 requires the original directory identity and matching marker; if either
 belongs to another workspace, ‘--all’ is rejected before deleting any
@@ -5575,17 +5575,18 @@ dedicated device list unchanged.
 Purge-only.  Delete recorded host archive session copies as well as
 environment resources.  Project files remain unless ‘--all’ is used.  It
 never deletes an original host source conversation merely because that
-conversation was imported into this workspace.  A host copy whose write
-was never verified is kept.  Example: ‘oc-box purge --workspace
-WORKSPACE_ID --delete-sessions’.
+conversation was imported into this workspace.  A host copy whose last
+write ‘oc-box’ did not verify is kept.  Example: ‘oc-box purge
+--workspace WORKSPACE_ID --delete-sessions’.
 
 5.117 -all
 ==========
 
-Purge-only.  Remove environment resources, recorded host session
-archives, metadata, and the entire original project directory, including
-untracked files.  The directory identity and marker must still match.
-Example: ‘oc-box purge --project ~/devel/disposable --all’.
+Purge-only.  Remove environment resources, verified host session
+archives (other recorded copies are kept), metadata, and the entire
+original project directory, including untracked files.  The directory
+identity and marker must still match.  Example: ‘oc-box purge --project
+~/devel/disposable --all’.
 
 5.118 -y, -yes
 ==============
@@ -5637,7 +5638,8 @@ File: oc-box.info,  Node: Lifecycle and persistence,  Next: Distribution images,
      purge --all            deleted   deleted                deleted
 
 Default purge retains host archive copies; ‘--delete-sessions’ and
-‘--all’ remove recorded host archive copies.  Imported source host
+‘--all’ remove the recorded host archive copies whose last write
+‘oc-box’ verified, and keep the others.  Imported source host
 conversations remain.  Shared base images are retained by all
 operations.  Stop/reset do not checkpoint running processes.  Packages
 installed in the private home survive reset; system-wide packages do
@@ -7136,20 +7138,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options211386
-Node: Lifecycle and persistence311008
-Node: Distribution images313427
-Node: Sessions and recovery319083
-Node: Devices and host permissions325887
-Node: Resource reports328244
-Node: Configuration and environment330584
-Node: Files349691
-Node: Exit status360601
-Node: Examples362009
-Node: Troubleshooting364177
-Node: Installation and manuals377675
-Node: Authors and license388259
-Node: See also388866
+Node: Options211391
+Node: Lifecycle and persistence311061
+Node: Distribution images313544
+Node: Sessions and recovery319200
+Node: Devices and host permissions326004
+Node: Resource reports328361
+Node: Configuration and environment330701
+Node: Files349808
+Node: Exit status360718
+Node: Examples362126
+Node: Troubleshooting364294
+Node: Installation and manuals377792
+Node: Authors and license388376
+Node: See also388983
 
 End Tag Table
 

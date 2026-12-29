@@ -447,7 +447,8 @@ in the live owner; neither diagnostics nor snapshots repair native job cleanup.
 
 Eligible timeouts can trigger one bounded post-stop snapshot: native 2.2.6/2.2.7
 uses the shell-only profile, and canonical stable 2.3.x uses the guarded
-shell/subagent profile. Host and container binaries must match the captured exact
+shell/subagent profile; 2.4, 2.5, and 2.6 and later have their own profiles (see
+[`cli.md`](cli.md)). Host and container binaries must match the captured exact
 patch; a shared series does not waive contract/schema checks or certify untested
 future native behavior. Unsupported identities and incompatible contracts refuse.
 The last validated pairs are routing hints, not
