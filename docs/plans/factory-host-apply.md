@@ -127,6 +127,18 @@ the checkout's staging folder**, which the workspace can change:
 - **Paths**: every component opened relative to the previous descriptor with
   `O_NOFOLLOW`; no `..`. A folder swapped for a link fails. A rename cannot take
   an opened folder out of the project: rename does not cross mounts.
+- **Other mounts**: every folder, file to replace and `.git` must be on the
+  mount of the folder holding it, by the mount ID in `/proc/self/fdinfo`. A bind
+  mount of the same filesystem keeps the device number, and Podman does not list
+  one made outside it. Where the ID cannot be read, nothing is written.
+- **Nothing is replaced**: originals and emptied folders are moved with
+  `renameat2(RENAME_NOREPLACE)`, as the workspace can fill a backup slot first.
+  The host refuses a filesystem without it, before anything moves; the
+  workspace's writer looks at the name first there.
+- **Durability**: the staging folder, what is set aside in it and every folder
+  above a changed path are synced once the originals are aside, again before
+  the apply is recorded as done, and before recovery drops a backup or the
+  record. A folder that cannot be synced fails the apply or leaves it to recover.
 - **Git folder**: `.git` must be a real folder in the project, without
   `commondir`. A `.git` file (linked worktree, submodule) or link is refused:
   following it would let the container choose where the host writes. Apply could

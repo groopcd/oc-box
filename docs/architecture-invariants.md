@@ -1226,10 +1226,17 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - The host runs no Git on a project. `.git` must be a real folder there without
     `commondir`; what is read from it goes through no link, with size limits,
     and never widens what is written.
-  - Open every path one component at a time without following links, never
-    write into an existing inode, refuse paths below the container's mounts, and
-    pin the root to the workspace's recorded filesystem identity. Never write
+  - Open every path one component at a time without following links and
+    without crossing onto another mount (compare mount IDs: a same-device bind
+    mount keeps `st_dev`; refuse where the ID cannot be read), never write into
+    an existing inode, refuse paths below the container's mounts, and pin the
+    root to the workspace's recorded filesystem identity. Never write
     through links, into `.git`, or into submodules.
+  - Move originals and emptied folders only with a rename that cannot replace
+    (`_move`); the host writer refuses a filesystem without one.
+  - Sync every folder a change touched, the backup folders included, before
+    success is recorded and before recovery drops a backup or the record
+    (`_sync`). Deletion-only folders and new ancestors count.
   - Never publish from the checkout: a file is written while unnamed
     (`O_TMPFILE`), recorded in host state, and only then linked without
     replacing. A set-aside file is restored only from a pinned descriptor, and

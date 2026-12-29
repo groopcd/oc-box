@@ -3415,7 +3415,12 @@ be open.  Apply refuses and leaves your files unchanged when:
    • A file cannot be replaced safely, for example because of its access
      rules, because the workspace has a volume mounted over it, or
      because the filesystem takes no hard links, which neither writer
-     can do without.
+     can do without.  Your computer's writer also needs a filesystem
+     that can rename without replacing.
+   • Something is mounted inside the project on the way to a changed
+     file, or over the file or ‘.git’.  A bind mount counts, also of the
+     same filesystem, so that nothing is written outside your checkout;
+     so does a mount that cannot be told apart.
    • A folder the changes would empty has access rules or other
      attributes of its own.
    • ‘.git’ is not a folder in the project, as in a linked worktree or a
@@ -9332,20 +9337,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options319163
-Node: Lifecycle and persistence429320
-Node: Distribution images433001
-Node: Sessions and recovery438660
-Node: Devices and host permissions446330
-Node: Resource reports448687
-Node: Configuration and environment451667
-Node: Files472858
-Node: Exit status483856
-Node: Examples485264
-Node: Troubleshooting487432
-Node: Installation and manuals503095
-Node: Authors and license513886
-Node: See also514493
+Node: Options319519
+Node: Lifecycle and persistence429676
+Node: Distribution images433357
+Node: Sessions and recovery439016
+Node: Devices and host permissions446686
+Node: Resource reports449043
+Node: Configuration and environment452023
+Node: Files473214
+Node: Exit status484212
+Node: Examples485620
+Node: Troubleshooting487788
+Node: Installation and manuals503451
+Node: Authors and license514242
+Node: See also514849
 
 End Tag Table
 

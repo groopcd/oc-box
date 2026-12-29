@@ -2,13 +2,14 @@
 
 The coordinator runs this on the host, while a program in the workspace may be
 changing anything below the project folder, ``.git`` included. So no Git runs,
-every path is opened one component at a time through no link, no existing inode
-is written into, and only the host's own journal is followed. The files are
-written here, so no attribute, filter or hook is involved, and nothing is staged
-or committed. Every file to be replaced must hold exactly its committed content.
-Originals are renamed aside and new files linked in, with a journal: a failure
-puts the originals back, and ``recover`` does the same after the process was
-killed.
+every path is opened one component at a time through no link and onto no other
+mount, no existing inode is written into, and only the host's own journal is
+followed. The files are written here, so no attribute, filter or hook is
+involved, and nothing is staged or committed. Every file to be replaced must hold
+exactly its committed content. Originals are renamed aside, onto nothing, and
+new files linked in, with a journal: a failure puts the originals back, and
+``recover`` does the same after the process was killed. Success is recorded once
+the folders are synced.
 
 ``recover`` returns ``state`` (``clean``, ``restored`` or ``applied``), the
 ``head`` of the apply that was unfinished, which need not be the caller's, the
@@ -17,6 +18,7 @@ place) pairs of originals set aside in the Git folder.
 """
 
 import contextlib
+import ctypes
 import errno
 import fcntl
 import functools
@@ -26,6 +28,7 @@ import os
 import secrets
 import signal
 import stat
+import sys
 from dataclasses import dataclass
 
 if __package__:
@@ -64,6 +67,9 @@ _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
 _SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+_RENAME_NOREPLACE = 1
+_RENAMEAT2 = {"x86_64": 316, "aarch64": 276}  # for a libc without the wrapper
+_NO_SUCH_RENAME = (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP)
 _OPERATIONS = (
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
@@ -102,9 +108,40 @@ class ApplyError(Exception):
 
 
 # ---- the checkout ---------------------------------------------------------------
+def _mount(descriptor):
+    """The ID of the mount ``descriptor`` was reached through; OSError where it
+    cannot be told."""
+    with open(f"/proc/self/fdinfo/{descriptor}", "rb") as lines:
+        for line in lines:
+            name, _, value = line.partition(b":")
+            if name == b"mnt_id":
+                return int(value)
+    raise OSError(errno.EXDEV, "the mount cannot be told")
+
+
+def _same_mount(descriptor, dir_fd):
+    """Refuse what is on another mount than ``dir_fd``, the folder holding it.
+    A bind mount of the same filesystem keeps the device number, and Podman
+    lists only the mounts it made."""
+    if _mount(descriptor) != _mount(dir_fd):
+        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+
+
+def _child(name, dir_fd):
+    """A folder in ``dir_fd``, opened through no link and onto no other mount."""
+    descriptor = os.open(name, _DIR, dir_fd=dir_fd)
+    try:
+        _same_mount(descriptor, dir_fd)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 @contextlib.contextmanager
 def _open(path, dir_fd=None):
-    descriptor = os.open(path, _DIR, dir_fd=dir_fd)
+    """The checkout itself by its ``path``, or a folder in ``dir_fd``."""
+    descriptor = os.open(path, _DIR) if dir_fd is None else _child(path, dir_fd)
     try:
         yield descriptor
     finally:
@@ -118,7 +155,7 @@ def _parent(root_fd, path):
     descriptor = os.dup(root_fd)
     try:
         for folder in folders:
-            child = os.open(folder, _DIR, dir_fd=descriptor)
+            child = _child(folder, descriptor)
             os.close(descriptor)
             descriptor = child
         yield descriptor, name
@@ -131,6 +168,70 @@ def _lstat(dir_fd, name):
         return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
+
+
+# ---- moving and syncing ---------------------------------------------------------
+def _libc():
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def _rename_noreplace(source_fd, name, target_fd, new_name):
+    """``renameat2`` with ``RENAME_NOREPLACE``; OSError where libc, kernel or
+    filesystem has no such rename."""
+    libc = _libc()
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        number = _RENAMEAT2.get(os.uname().machine)
+        if number is None or sys.maxsize < 2**32:
+            raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+        rename = functools.partial(libc.syscall, number)
+    names = os.fsencode(name), os.fsencode(new_name)
+    if rename(source_fd, names[0], target_fd, names[1], _RENAME_NOREPLACE):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), name)
+
+
+def _move(source_fd, name, target_fd, new_name, *, exact=False):
+    """Rename, never onto anything: FileExistsError where ``new_name`` is taken.
+    Where that cannot be promised, ``exact`` refuses. Otherwise the name is
+    looked at first, which only the workspace's own writer may settle for."""
+    try:
+        _rename_noreplace(source_fd, name, target_fd, new_name)
+    except OSError as error:
+        if exact or error.errno not in _NO_SUCH_RENAME:
+            raise
+        if _lstat(target_fd, new_name) is not None:
+            taken = os.strerror(errno.EEXIST)
+            raise FileExistsError(errno.EEXIST, taken, new_name) from None
+        os.rename(name, new_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+
+
+def _sync_staging(git_fd):
+    """The staging folder, what is set aside in it and the folder holding it."""
+    with contextlib.suppress(FileNotFoundError), _open(_STAGE, git_fd) as stage_fd:
+        for part in ("held", "new", "old", "dirs"):
+            with contextlib.suppress(FileNotFoundError), _open(part, stage_fd) as sub:
+                if part == "dirs":  # an emptied folder set aside lost its own too
+                    for name in os.listdir(sub):
+                        with contextlib.suppress(NotADirectoryError):
+                            with _open(name, sub) as emptied:
+                                os.fsync(emptied)
+                os.fsync(sub)
+        os.fsync(stage_fd)
+    os.fsync(git_fd)
+
+
+def _sync(root_fd, git_fd, record):
+    """Make what was added, moved or removed survive a power cut: in the staging
+    folder, and in every folder above a path of the apply ``record`` is of. One
+    that is gone, or is no folder now, is recorded in the folder above it."""
+    _sync_staging(git_fd)
+    paths = [op["path"] for op in record["ops"]] + record["make"] + record["remove"]
+    for folder in sorted({""}.union(*(parents(path) for path in paths))):
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            inside = f"{folder}/_" if folder else "_"
+            with _parent(root_fd, inside) as (descriptor, _):
+                os.fsync(descriptor)
 
 
 def _identity(info):
@@ -217,7 +318,7 @@ def _walk(root_fd, path, gone, forbidden):
                     return None
                 code = "symlink" if stat.S_ISLNK(info.st_mode) else "untracked"
                 raise ApplyError(code, [path])
-            child = os.open(folder, _DIR, dir_fd=descriptor)
+            child = _child(folder, descriptor)
             os.close(descriptor)
             descriptor = child
             # The Git folder under any name, or another repository.
@@ -226,8 +327,15 @@ def _walk(root_fd, path, gone, forbidden):
             if _lstat(descriptor, ".git") is not None:
                 raise ApplyError("submodule", [path])
         info = _lstat(descriptor, name)
-        if info is not None and _identity(info) in forbidden:
-            raise ApplyError("unsafe", [path])
+        if info is not None:
+            if _identity(info) in forbidden:
+                raise ApplyError("unsafe", [path])
+            flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+            pin = os.open(name, flags, dir_fd=descriptor)
+            try:
+                _same_mount(pin, descriptor)  # a file can be mounted over too
+            finally:
+                os.close(pin)
         return info
     finally:
         os.close(descriptor)
@@ -245,7 +353,7 @@ def _in_the_way(root_fd, path):
                 return None
             if not stat.S_ISDIR(info.st_mode):
                 return "/".join(parts[: index + 1])
-            child = os.open(folder, _DIR, dir_fd=descriptor)
+            child = _child(folder, descriptor)
             os.close(descriptor)
             descriptor = child
         return None
@@ -294,9 +402,9 @@ def line_endings(project, writeset, *, filemode=True):
             if not old or mode in (None, "120000") or not _converts(data):
                 continue
             with contextlib.suppress(OSError), _parent(root_fd, path) as (folder, name):
-                if not _matches(
-                    folder, name, *old, algorithm, filemode
-                ) and _matches(folder, name, *old, algorithm, filemode, crlf=True):
+                if not _matches(folder, name, *old, algorithm, filemode) and _matches(
+                    folder, name, *old, algorithm, filemode, crlf=True
+                ):
                     found.add(path)
     return frozenset(found)
 
@@ -554,7 +662,7 @@ def _link_stays(root_fd, path, data, entries, gone, forbidden):
             continue
         try:
             info = _walk(root_fd, step, gone, forbidden)
-        except ApplyError:
+        except (ApplyError, OSError):
             return False
         if info is not None and stat.S_ISLNK(info.st_mode):
             return False
@@ -601,11 +709,14 @@ class Journal:
     def note(self, number, identity):
         """Record a file the apply is about to make, before it has a name."""
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        first = _lstat(self.directory, self.name + ".made") is None
         descriptor = os.open(self.name + ".made", flags, 0o600, dir_fd=self.directory)
         with os.fdopen(descriptor, "w") as handle:
             handle.write("%d %d %d\n" % (number, *identity))
             handle.flush()
             os.fsync(handle.fileno())
+        if first:
+            os.fsync(self.directory)
 
     def made(self):
         """``{number: (device, inode)}`` of the recorded files."""
@@ -678,6 +789,10 @@ def _locked(project, check_root=None):
             except OSError:
                 raise ApplyError("repository") from None
             try:
+                try:
+                    _same_mount(git_fd, root_fd)
+                except OSError:
+                    raise ApplyError("filesystem") from None
                 if gitstate.exists(git_fd, "commondir"):  # a linked worktree
                     raise ApplyError("repository")
                 forbidden = {_identity(os.fstat(git_fd))}
@@ -766,12 +881,15 @@ def _preserve(git_fd, folder_fd, name):
         os.mkdir(_SAVED, 0o700, dir_fd=git_fd)
     kept = secrets.token_hex(8)
     with _open(_SAVED, git_fd) as saved:
-        os.rename(name, kept, src_dir_fd=folder_fd, dst_dir_fd=saved)
+        _move(folder_fd, name, saved, kept)
+        os.fsync(saved)
+    os.fsync(folder_fd)
+    os.fsync(git_fd)
     return f"{_SAVED}/{kept}"
 
 
 def _discard(git_fd, record=None, made=None):
-    """Remove the staging folder, journal last; True once it is gone.
+    """Remove the staging folder, journal last; True once it is durably gone.
 
     A file set aside there is deleted only where ``record`` shows it is safe: an
     original that Git holds, or a new file of this apply that still holds what
@@ -800,7 +918,9 @@ def _discard(git_fd, record=None, made=None):
                 _preserve(git_fd, stage_fd, name)
         os.rmdir(_STAGE, dir_fd=git_fd)
     with contextlib.suppress(OSError):  # a finished apply must not fail here
-        return _lstat(git_fd, _STAGE) is None
+        if _lstat(git_fd, _STAGE) is None:
+            os.fsync(git_fd)
+            return True
     return False
 
 
@@ -897,7 +1017,7 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                             undone.edited.append(op["path"])
                             continue
                         held = f"{number}-{secrets.token_hex(8)}"
-                        os.rename(name, held, src_dir_fd=folder, dst_dir_fd=held_fd)
+                        _move(folder, name, held_fd, held)
                         if _proven(held_fd, held, "held", journal, made):
                             continue
                         # Something else arrived between the look and the move.
@@ -936,12 +1056,7 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                     with _parent(root_fd, path) as (above, name):
                         info = _lstat(above, name)
                         if info is None:
-                            os.rename(
-                                str(number),
-                                name,
-                                src_dir_fd=dirs_fd,
-                                dst_dir_fd=above,
-                            )
+                            _move(dirs_fd, str(number), above, name)
                         elif stat.S_ISDIR(info.st_mode):  # made again meanwhile
                             os.rmdir(str(number), dir_fd=dirs_fd)
                         else:
@@ -991,6 +1106,11 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                             undone.saved.append((path, place))
                 except OSError:
                     undone.failed.append(path)
+    try:
+        _sync(root_fd, git_fd, journal)  # before anything set aside is dropped
+    except OSError:
+        if not undone.failed:  # which leave the record in any case
+            raise
     return undone
 
 
@@ -1001,8 +1121,8 @@ def _give_back(held_fd, held, folder, name):
         try:
             if not stat.S_ISDIR(os.fstat(pin).st_mode):
                 _name(pin, folder, name)
-            elif _lstat(folder, name) is None:  # at most an empty folder is there
-                os.rename(held, name, src_dir_fd=held_fd, dst_dir_fd=folder)
+            elif _lstat(folder, name) is None:
+                _move(held_fd, held, folder, name)
             else:
                 return False
         finally:
@@ -1125,6 +1245,8 @@ def _stage(root_fd, git_fd, entries, plan):
     with _open(_STAGE, git_fd) as stage_fd:
         os.mkdir("old", 0o700, dir_fd=stage_fd)
         _require_unnamed_files(stage_fd)
+        _require_exclusive_renames(stage_fd)
+    _sync_staging(git_fd)
     kept = {}
     for path, (_, mode, _) in sorted(entries.items()):
         before = plan.existing.get(path)
@@ -1166,6 +1288,17 @@ def _require_unnamed_files(stage_fd):
             os.unlink(probe, dir_fd=stage_fd)
         finally:
             os.close(descriptor)
+    except OSError:
+        raise ApplyError("filesystem") from None
+
+
+def _require_exclusive_renames(stage_fd):
+    """Without them an original could be moved onto something."""
+    probe = "probe-" + secrets.token_hex(8)
+    try:
+        os.close(os.open(probe, _NEW, 0o600, dir_fd=stage_fd))
+        _rename_noreplace(stage_fd, probe, stage_fd, probe + "-moved")
+        os.unlink(probe + "-moved", dir_fd=stage_fd)
     except OSError:
         raise ApplyError("filesystem") from None
 
@@ -1274,7 +1407,8 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                 with _parent(root_fd, op["path"]) as (folder, name):
                     if (info := _lstat(folder, name)) is not None:
                         moved[number] = _identity(info)
-                    os.rename(name, str(number), src_dir_fd=folder, dst_dir_fd=old_fd)
+                    _move(folder, name, old_fd, str(number), exact=True)
+        _sync(root_fd, git_fd, journal)  # safely aside before anything is new
         nothing_changed()  # an edit may have landed since the check
         for path in sorted(journal["remove"], key=lambda p: -p.count("/")):
             with _parent(root_fd, path) as (above, name):
@@ -1309,6 +1443,7 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                 except ApplyError as error:
                     raise ApplyError(error.code, [path]) from None
                 os.fsync(folder)
+        _sync(root_fd, git_fd, journal)
         _require_base(git_fd, base)
         nothing_changed()
         if changed := list(not_written()):
@@ -1573,6 +1708,7 @@ def _stage_named(root_fd, git_fd, entries, plan, ops):
                     os.close(descriptor)
             os.fsync(new_fd)
         _require_hard_links(stage_fd)
+    _sync_staging(git_fd)
 
 
 def _require_hard_links(stage_fd):
@@ -1634,14 +1770,15 @@ def _write_named(root_fd, git_fd, base, record, plan, moved):
                 with _parent(root_fd, op["path"]) as (folder, name):
                     if (info := _lstat(folder, name)) is not None:
                         moved[number] = _identity(info)
-                    os.rename(name, str(number), src_dir_fd=folder, dst_dir_fd=old_fd)
+                    _move(folder, name, old_fd, str(number))
+        _sync(root_fd, git_fd, record)
         nothing_changed()  # an edit may have landed since the check
         # Moved rather than removed, so rolling back restores them exactly.
         for number, path in sorted(
             enumerate(record["remove"]), key=lambda item: -item[1].count("/")
         ):
             with _parent(root_fd, path) as (above, name):
-                os.rename(name, str(number), src_dir_fd=above, dst_dir_fd=dirs_fd)
+                _move(above, name, dirs_fd, str(number))
         nothing_changed()
         for path in record["make"]:
             with _parent(root_fd, path) as (above, name):
@@ -1662,6 +1799,7 @@ def _write_named(root_fd, git_fd, base, record, plan, moved):
                 except FileExistsError:
                     raise ApplyError("untracked", [op["path"]]) from None
                 os.fsync(folder)
+        _sync(root_fd, git_fd, record)
         _require_base(git_fd, base)
         nothing_changed()
 
@@ -1714,6 +1852,11 @@ def recover(project, *, journal=None, check_root=None):
                         raise ApplyError("incomplete", missing)
                     kept.update(_differing(root_fd, record))
                     kept.difference_update(path for path, _ in undone.saved)
+                if not staged:  # someone else put it back
+                    try:
+                        _sync(root_fd, git_fd, record)
+                    except OSError:
+                        raise ApplyError("incomplete") from None
             result = {
                 "state": "restored",
                 "head": head,

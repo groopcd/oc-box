@@ -3089,7 +3089,12 @@ refuses and leaves your files unchanged when:
 * A file it would change is over 256 MiB in your checkout.
 * A file cannot be replaced safely, for example because of its access rules,
   because the workspace has a volume mounted over it, or because the filesystem
-  takes no hard links, which neither writer can do without.
+  takes no hard links, which neither writer can do without. Your computer's
+  writer also needs a filesystem that can rename without replacing.
+* Something is mounted inside the project on the way to a changed file, or over
+  the file or `.git`. A bind mount counts, also of the same filesystem, so that
+  nothing is written outside your checkout; so does a mount that cannot be told
+  apart.
 * A folder the changes would empty has access rules or other attributes of its
   own.
 * `.git` is not a folder in the project, as in a linked worktree or a submodule,

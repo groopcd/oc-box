@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -838,8 +839,8 @@ class SecurityLabelTests(CheckoutFixture):
 
 
 class InterruptionTests(CheckoutFixture):
-    def fail_on(self, name, number, error):
-        real = getattr(os, name)
+    def fail_on(self, name, number, error, owner=os):
+        real = getattr(owner, name)
         calls = []
 
         def replacement(*args, **kwargs):
@@ -848,17 +849,19 @@ class InterruptionTests(CheckoutFixture):
                 raise error
             return real(*args, **kwargs)
 
-        return unittest.mock.patch.object(os, name, replacement)
+        return unittest.mock.patch.object(owner, name, replacement)
 
     def test_a_failure_at_any_step_leaves_the_checkout_as_it_was(self):
         payload = self.everything()
         before = snapshot(self.project)
         failures = 0
-        for name in ("rename", "rmdir", "mkdir", "link", "symlink", "fsync"):
-            for number in range(1, 60):
+        steps = [(os, "rmdir"), (os, "mkdir"), (os, "link"), (os, "symlink")]
+        steps += [(os, "rename"), (os, "fsync"), (checkout, "_rename_noreplace")]
+        for owner, name in steps:
+            for number in range(1, 200):
                 with self.subTest(name=name, number=number):
                     try:
-                        with self.fail_on(name, number, OSError(28, "full")):
+                        with self.fail_on(name, number, OSError(28, "full"), owner):
                             self.apply(payload)
                     except checkout.ApplyError as error:
                         self.assertIn(error.code, ("failed", "filesystem"))
@@ -882,14 +885,14 @@ class InterruptionTests(CheckoutFixture):
         self.assert_no_leftovers()
 
     def test_an_edit_made_during_apply_survives(self):
-        real = os.rename
+        real = checkout._move
 
-        def edit_first(source, target, **kwargs):
+        def edit_first(source_fd, source, *args, **kwargs):
             if source == "app.py":
                 self.write("app.py", b"saved just now\n")
-            return real(source, target, **kwargs)
+            return real(source_fd, source, *args, **kwargs)
 
-        with unittest.mock.patch.object(os, "rename", edit_first):
+        with unittest.mock.patch.object(checkout, "_move", edit_first):
             with self.assertRaises(checkout.ApplyError) as raised:
                 self.apply(self.everything())
         self.assertEqual(raised.exception.code, "dirty")
@@ -1506,22 +1509,29 @@ class HostileWorkspaceTests(CheckoutFixture):
 
     def arriving(self, name, data):
         """Put another file at ``name`` just before something takes it away."""
-        real = {call: getattr(os, call) for call in ("unlink", "rename")}
-        arrived = []
+        unlink, move, arrived = os.unlink, checkout._move, []
 
-        def before(call):
-            def then(source, *args, **kwargs):
-                if source == name and not arrived:
-                    arrived.append(True)
-                    real["unlink"](self.project / name)
-                    self.write(name, data)
-                return real[call](source, *args, **kwargs)
+        def arrive(source):
+            if source == name and not arrived:
+                arrived.append(True)
+                unlink(self.project / name)
+                self.write(name, data)
 
-            return then
+        def unlinking(source, *args, **kwargs):
+            arrive(source)
+            return unlink(source, *args, **kwargs)
 
-        return unittest.mock.patch.multiple(
-            os, unlink=before("unlink"), rename=before("rename")
-        )
+        def moving(source_fd, source, *args, **kwargs):
+            arrive(source)
+            return move(source_fd, source, *args, **kwargs)
+
+        @contextlib.contextmanager
+        def both():
+            with unittest.mock.patch.object(os, "unlink", unlinking):
+                with unittest.mock.patch.object(checkout, "_move", moving):
+                    yield
+
+        return both()
 
     def test_a_file_that_arrives_while_rolling_back_is_not_deleted(self):
         payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
@@ -1966,6 +1976,357 @@ class WorkspaceApplyTests(CheckoutFixture):
             self.outcome(lambda: self.write_here(payload, filemode=False)), "applied"
         )
         self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
+
+
+def can_bind_mount():
+    """Whether a namespace of our own may bind mount, as a real mount needs."""
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            done = subprocess.run(
+                ["unshare", "-Urm", "mount", "--bind", folder, folder],
+                capture_output=True,
+                timeout=30,
+            )
+        except OSError:
+            return False
+    return done.returncode == 0
+
+
+@unittest.skipUnless(can_bind_mount(), "needs a user namespace that may bind mount")
+class MountTests(CheckoutFixture):
+    """A bind mount of the same filesystem inside the checkout: no device number
+    shows it, and Podman lists only the mounts it made."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+
+    def mounted(self, source, target, payload, call="run()"):
+        """What ``call`` gives in a child that alone sees ``source`` mounted over
+        ``target``."""
+        mount = ["mount", "--bind", str(source), str(target)]
+        script = (
+            f"import subprocess\nsubprocess.run({mount!r}, check=True)\n"
+            + self.child("")
+            + f"try:\n    print({call})\n"
+            "except checkout.ApplyError as error:\n    print(error.code)\n"
+        )
+        done = subprocess.run(
+            ["unshare", "-Urm", sys.executable, "-I", "-B", "-c", script],
+            input=payload.encode(),
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.decode().strip()
+
+    def assert_refused_under(
+        self, name, change, call="run()", source=None, code="filesystem"
+    ):
+        """Nothing is written, inside or out, with a copy of ``name`` mounted
+        over it."""
+        if source is None:
+            source = self.outside / "copy"
+            shutil.rmtree(source, True)
+            shutil.copytree(self.project / name, source, symlinks=True)
+        payload = self.payload(change)
+        inside, outside = snapshot(self.project), snapshot(self.outside)
+        found = self.mounted(source, self.project / name, payload, call)
+        self.assertEqual(snapshot(self.outside), outside)
+        self.assertEqual(found, code)
+        self.assertEqual(snapshot(self.project), inside)
+        self.assert_no_leftovers()
+
+    def test_nothing_is_written_into_a_folder_mounted_from_elsewhere(self):
+        for change in (
+            ("old/new.txt", b"x\n"),
+            ("old/sub/new.txt", b"x\n"),
+            ("old/name.txt", b"changed\n"),
+            ("old/name.txt", None),
+        ):
+            with self.subTest(change=change[:2]):
+                self.assert_refused_under("old", change)
+
+    def test_a_file_mounted_over_one_to_be_replaced_is_refused(self):
+        source = self.outside / "app.py"
+        source.write_bytes(b"value = 1\n")
+        self.assert_refused_under("app.py", ("app.py", b"two\n"), source=source)
+
+    def test_a_git_folder_mounted_from_elsewhere_is_refused(self):
+        self.assert_refused_under(".git", ("added.txt", b"x\n"))
+
+    def test_the_workspaces_writer_stays_in_the_checkout_too(self):
+        call = f"checkout.apply_in_workspace({str(self.project)!r}, writeset)['state']"
+        self.assert_refused_under("old", ("old/new.txt", b"x\n"), call)
+
+    def test_recovery_writes_nothing_through_a_mount(self):
+        payload = self.payload(("gone/deep/only.txt", None), ("added.txt", b"x\n"))
+        # The probe's link, then the one that would publish the new file.
+        done = self.process(payload, "SIGKILL", 2)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        self.assertFalse((self.project / "gone").exists())
+        source = self.outside / "empty"
+        source.mkdir()
+        (self.project / "gone").mkdir()
+        call = (
+            f"checkout.recover({str(self.project)!r}, "
+            "journal=checkout.Journal(folder))['state']"
+        )
+        found = self.mounted(source, self.project / "gone", payload, call)
+        self.assertEqual(os.listdir(source), [])
+        self.assertEqual(found, "incomplete")
+        # Unmounted, it can be recovered after all.
+        self.assertEqual(self.recover()["state"], "restored")
+        only = self.project / "gone/deep/only.txt"
+        self.assertEqual(only.read_bytes(), b"delete me\n")
+        self.assert_no_leftovers()
+
+    def test_where_the_mount_cannot_be_told_nothing_is_written(self):
+        unknown = OSError(errno.EXDEV, "unknown")
+        with unittest.mock.patch.object(checkout, "_mount", side_effect=unknown):
+            self.assert_refused("filesystem", self.payload(("old/new.txt", b"x\n")))
+        self.assert_no_leftovers()
+
+
+def no_exclusive_renames():
+    """A filesystem that cannot rename without replacing."""
+    refused = OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+    return unittest.mock.patch.object(
+        checkout, "_rename_noreplace", side_effect=refused
+    )
+
+
+class BackupSlotTests(CheckoutFixture):
+    """The workspace can fill a backup slot before an original is moved there."""
+
+    def planted(self, state):
+        """Fill the first slot once it is there, before anything moves."""
+        real = checkout._write_journal
+
+        def write(stage_fd, journal):
+            real(stage_fd, journal)
+            if journal["state"] == state:
+                (self.project / ".git/oc-box-apply/old/0").write_bytes(b"theirs\n")
+
+        return unittest.mock.patch.object(checkout, "_write_journal", write)
+
+    def assert_both_survive(self, apply):
+        with self.assertRaises(checkout.ApplyError):
+            apply()
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 1\n")
+        files = (p for p in (self.project / ".git").rglob("*") if p.is_file())
+        self.assertEqual(sum(p.read_bytes() == b"theirs\n" for p in files), 1)
+
+    def write_here(self):
+        writeset = self.writeset(self.payload(("app.py", b"value = 2\n")))
+        return checkout.apply_in_workspace(str(self.project), writeset)
+
+    def test_the_host_replaces_nothing_in_a_slot(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        with self.planted("writing"):
+            self.assert_both_survive(lambda: self.apply(payload))
+
+    def test_the_workspaces_writer_replaces_nothing_in_a_slot(self):
+        with self.planted("applying"):
+            self.assert_both_survive(self.write_here)
+
+    def test_without_such_a_rename_the_host_refuses_before_anything_moves(self):
+        with no_exclusive_renames():
+            self.assert_refused("filesystem", self.payload(("app.py", b"two\n")))
+        self.assert_no_leftovers()
+
+    def test_without_such_a_rename_the_workspaces_writer_looks_first(self):
+        with no_exclusive_renames(), self.planted("applying"):
+            self.assert_both_survive(self.write_here)
+        with no_exclusive_renames():
+            self.assertEqual(self.write_here()["state"], "applied")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
+
+    def test_a_libc_without_the_wrapper_still_replaces_nothing(self):
+        real = checkout._libc()
+
+        class Bare:
+            syscall = real.syscall
+
+        with unittest.mock.patch.object(checkout, "_libc", return_value=Bare()):
+            payload = self.payload(("app.py", b"value = 2\n"))
+            with self.planted("writing"):
+                self.assert_both_survive(lambda: self.apply(payload))
+            (self.project / ".git/oc-box-apply").exists() and self.recover()
+            self.assertEqual(self.apply(payload)["state"], "applied")
+
+
+def listing(folder):
+    with os.scandir(folder) as entries:
+        return sorted(
+            (entry.name, entry.inode())
+            for entry in entries
+            if entry.name != "oc-box-apply.lock"
+        )
+
+
+class Syncs:
+    """The project's folders that changed since they were last synced."""
+
+    def __init__(self, project):
+        self.project, self.seen = str(project), {}
+        for folder, _, _ in os.walk(self.project):  # as it is now counts
+            self.seen[self.identity(folder)] = listing(folder)
+
+    def identity(self, folder):
+        info = os.stat(folder)
+        return info.st_dev, info.st_ino
+
+    def unsynced(self):
+        return sorted(
+            os.path.relpath(folder, self.project)
+            for folder, _, _ in os.walk(self.project)
+            if self.seen.get(self.identity(folder), []) != listing(folder)
+        )
+
+    def watching(self):
+        real = os.fsync
+
+        def fsync(descriptor):
+            real(descriptor)
+            info = os.fstat(descriptor)
+            if stat.S_ISDIR(info.st_mode):
+                # Reopened: a listing through a used descriptor can miss what
+                # was added since it was opened.
+                fresh = os.open(f"/proc/self/fd/{descriptor}", os.O_RDONLY)
+                try:
+                    self.seen[info.st_dev, info.st_ino] = listing(fresh)
+                finally:
+                    os.close(fresh)
+
+        return unittest.mock.patch.object(os, "fsync", fsync)
+
+    def checked_at(self, owner, name, found, when=lambda *args: True):
+        """Note what is unsynced each time ``owner.name`` is about to run."""
+        real = getattr(owner, name)
+
+        def call(*args, **kwargs):
+            if when(*args):
+                found.extend(self.unsynced())
+            return real(*args, **kwargs)
+
+        return unittest.mock.patch.object(owner, name, call)
+
+
+class DurabilityTests(CheckoutFixture):
+    """Success is recorded only once what was done would survive a power cut."""
+
+    FILES = {**CheckoutFixture.FILES, "pair/one": b"1\n", "pair/two": b"2\n"}
+
+    def changes(self, *more):
+        """A folder that only loses a file, folders that go, and new ones."""
+        return self.payload(
+            ("pair/one", None),
+            ("gone/deep/only.txt", None),
+            ("new/nested/file.py", b"print()\n"),
+            *more,
+        )
+
+    def committed_record(self, journal, record):
+        return record["state"] == "committed"
+
+    def test_every_changed_folder_is_synced_before_an_apply_is_recorded(self):
+        payload, found, early = self.changes(), [], []
+        syncs = Syncs(self.project)
+        published = syncs.checked_at(checkout, "_publish", early)
+        recorded = syncs.checked_at(
+            checkout.Journal, "write", found, self.committed_record
+        )
+        with syncs.watching(), published, recorded:
+            self.assertEqual(self.apply(payload)["state"], "applied")
+        self.assertEqual(found, [])
+        # The originals were safely aside before anything new was published.
+        self.assertNotIn(".git/oc-box-apply/old", early)
+        self.assertNotIn("pair", early)
+
+    def test_the_list_of_new_files_is_durable_before_one_is_published(self):
+        payload, found = self.payload(("added.txt", b"x\n")), []
+        syncs = Syncs(self.host)
+        named = syncs.checked_at(
+            checkout,
+            "_name",
+            found,
+            lambda pin, folder, name: not name.startswith("probe-"),
+        )
+        with syncs.watching(), named:
+            self.apply(payload)
+        self.assertEqual(found, [])
+
+    def test_the_workspaces_writer_syncs_them_too(self):
+        writeset, found = self.writeset(self.changes()), []
+        syncs = Syncs(self.project)
+        recorded = syncs.checked_at(
+            checkout,
+            "_write_journal",
+            found,
+            lambda stage_fd, record: record["state"] == "committed",
+        )
+        with syncs.watching(), recorded:
+            checkout.apply_in_workspace(str(self.project), writeset)
+        self.assertEqual(found, [])
+
+    def assert_recovery_syncs(self, recover):
+        """Before the set-aside files are dropped and before the record is."""
+        found, syncs = [], Syncs(self.project)
+        dropped = syncs.checked_at(checkout, "_discard", found)
+        forgotten = syncs.checked_at(checkout.Journal, "remove", found)
+        with syncs.watching(), dropped, forgotten:
+            self.assertEqual(recover()["state"], "restored")
+        self.assertEqual(found, [])
+        self.assertEqual(syncs.unsynced(), [])
+
+    def test_a_recovery_syncs_what_it_put_back(self):
+        payload = self.changes(("app.py", b"value = 2\n"))
+        # The probe's link and app.py's are made; the next new file's is not.
+        done = self.process(payload, "SIGKILL", 3)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        self.assert_recovery_syncs(self.recover)
+
+    def test_the_engines_recovery_syncs_it_too(self):
+        payload = self.changes(("app.py", b"value = 2\n"))
+        script = (
+            self.child(
+                "real, seen = os.link, []\n"
+                "def link(*a, **k):\n"
+                "    seen.append(1)\n"
+                "    if len(seen) == 4:\n"  # two probes and app.py
+                "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    return real(*a, **k)\n"
+                "os.link = link\n"
+            )
+            + f"checkout.apply_in_workspace({str(self.project)!r}, writeset)\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script],
+            input=payload.encode(),
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        self.assert_recovery_syncs(lambda: checkout.recover(str(self.project)))
+
+    def test_a_folder_that_cannot_be_synced_stops_the_apply(self):
+        payload, pair = self.changes(), os.stat(self.project / "pair").st_ino
+        real = os.fsync
+
+        def fsync(descriptor):
+            if os.fstat(descriptor).st_ino == pair:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real(descriptor)
+
+        with unittest.mock.patch.object(os, "fsync", fsync):
+            with self.assertRaises(checkout.ApplyError) as raised:
+                self.apply(payload)
+        self.assertEqual(raised.exception.code, "incomplete")
+        self.assertEqual(self.recover()["state"], "restored")
+        self.assertEqual((self.project / "pair/one").read_bytes(), b"1\n")
+        self.assertFalse((self.project / "new").exists())
 
 
 if __name__ == "__main__":
