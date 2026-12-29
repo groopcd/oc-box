@@ -1654,6 +1654,28 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         finally:
             c_wor.close()
 
+    def test_native_tool_state_tables_do_not_disable_or_change_session_hashes(self):
+        # Native 2.7.0 caches offered tool definitions; export does not include them.
+        _insert_session(self.conn, "ses_tools", str(self.project))
+        without = self._query_hashes()
+        self.conn.execute(
+            "CREATE TABLE tool_blob (hash text PRIMARY KEY, value text NOT NULL)"
+        )
+        self.conn.execute(
+            "CREATE TABLE tool_state (session_id text PRIMARY KEY, model text NOT NULL, "
+            "epoch_start integer NOT NULL, baseline text NOT NULL, changes text NOT NULL, "
+            "FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE)"
+        )
+        self.conn.commit()
+        empty = self._query_hashes()
+        self.assertTrue(empty["available"], empty.get("reason"))
+        self.assertEqual(empty["hashes"], without["hashes"])
+        self.conn.execute(
+            "INSERT INTO tool_state VALUES ('ses_tools', 'fixture/model', 0, '[]', '[]')"
+        )
+        self.conn.commit()
+        self.assertEqual(self._query_hashes()["hashes"], without["hashes"])
+
     def test_unknown_history_linking_tables_cross_session_blob_ref_and_on_disk_blobs(
         self,
     ):

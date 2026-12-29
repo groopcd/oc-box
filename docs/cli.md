@@ -991,8 +991,9 @@ container ID and local engine before startup and keeps that binding through
 preparation, every source read and final stop verification. The lease checks the
 exact native process and verifies the closed-world SQLite schema and startup
 capabilities (audited table inventory, virtual/shadow table rejection, migration
-journal structure, `space` epoch and `blob_v2` safety, audited `artifact` and
-`codemode_repl_*` schemas, `blobs/` integrity, and absence of persisted push,
+journal structure, `space` epoch and `blob_v2` safety, audited `artifact`,
+`codemode_repl_*` and `tool_state`/`tool_blob` schemas, `blobs/` integrity, and
+absence of persisted push,
 workspace, video, machine, scheduler, job, inbox, or active execution state).
 Every active non-global project's canonical checkout must be the existing
 verified project bind, so native startup cannot sweep an unrelated checkout.
@@ -1402,8 +1403,17 @@ post-stop persisted-history snapshot** automatically:
   `artifact`, and the `codemode_repl_*` tables when present) and exact 2.5
   `session_inbox` schema validation (including valid integer `wake_on_restart`
   flags without resuming or clearing queued rows on unregistered `serve
-  --stdio`). Unknown minor series (such as `2.6.x` or `3.x`) do not inherit the
-  2.4 or 2.5 contracts.
+  --stdio`).
+* Stable native **2.6 and later 2.x** releases share one `2.x` profile with the
+  same shell/subagent recovery and the 2.5.x checks. This selects the checks; it
+  does not certify untested releases. Prereleases, build suffixes and `3.x` do
+  not inherit these contracts. OpenCode 2.7.0 adds the `tool_state` and
+  `tool_blob` tables, which record the tool definitions a model was offered.
+  They are accepted when both have their audited columns, and are not part of
+  conversation history. Until `oc-box` knows the tables of a newer release,
+  `sync --persisted`, recovery after a disconnect and guarded purge refuse its
+  store with `database-schema`, while plain `sync` reads a private copy instead.
+  The workspace keeps its history.
 
 Other native integrations retain their independently documented version limits.
 
