@@ -736,7 +736,7 @@ Options of \fBgoal\fR:
 .IP "\(bu" 2
 \fB\-\-reviewer2 MODEL\fR gives the second reviewer another model; by default both use the first one's. Its provider receives the changes and the project files it reads. If it cannot be used, its review is missing, which blocks apply; the first model is never used instead.
 .IP "\(bu" 2
-\fB\-\-reviewer\-web\fR lets the second reviewer, and no other, fetch web pages to check facts; see \fBfactory — checks, reviews and apply\fR\&.
+\fB\-\-reviewer\-web\fR lets the second reviewer, and no other, fetch web pages to check facts; see \fBfactory — checks, reviews and apply\fR\&. With OpenCode 2.7 it gets no web access.
 .IP "\(bu" 2
 \fB\-\-ask\-first\fR lets the planner ask you up to four questions, once, before its plan. Answer each with \fBanswer RUN_ID REQUEST_ID once \-\-reply\fR, or skip it with \fBanswer RUN_ID REQUEST_ID deny\fR\&. The planner holds no agent slot and no time counts while it waits; \fBstop\-run\fR ends a waiting run, and a restart of Factory interrupts it. Your answers go to the planner and, as part of the goal, to the builders and reviewers. Any program in the workspace can answer, as it can approve. With \fB\-\-approval start\fR the run still starts after the plan.
 .IP "\(bu" 2
@@ -769,7 +769,7 @@ The planner uses one task for a small or tightly coupled change. Builders are to
 .PP
 Permissions decide what builders, and the agent that resolves conflicts, may do and ask you while they work. They follow the permission rules of your workspace's \fBgeneral\fR subagent, so they can use what it can: file and shell tools, web search and fetch, Code Mode, subagents, skills, and MCP and plugin tools.
 .IP "\(bu" 2
-\fBask\fR (default): every shell command needs your approval, also those of subagents, and so does every edit of OpenCode or git configuration (such as \fBopencode.json\fR, \fB\&.opencode\fR or \fB\&.git\fR) and of the agent's own settings outside its copy, also under the names that your committed symbolic links give them, besides whatever your rules already ask about. Everything else your rules allow runs without asking.
+\fBask\fR (default): every shell command needs your approval, also those of subagents, and so does every edit of OpenCode or git configuration (such as \fBopencode.json\fR, \fB\&.opencode\fR or \fB\&.git\fR) and of the agent's own settings outside its copy, also under the names that your committed symbolic links give them, besides whatever your rules already ask about. An edit through a committed link that leads out of the copy needs your approval too. Only links in the commit the run started from are known. Everything else your rules allow runs without asking.
 .IP "\(bu" 2
 \fBauto\fR: what your rules ask about is allowed without asking.
 .PP
@@ -787,7 +787,7 @@ When your rules allow edits of only some paths, every edit they allow needs your
 .PP
 \fBask\fR has a known, accepted limit. It confirms the agent's shell commands and edits of configuration, but an agent can edit a script that the project's own plugin or MCP server runs. The script then runs without asking you, with the keys of your listed servers available to it.
 .PP
-The planner, also as the run's supervisor, reads, uses skills and searches and fetches the web, as far as your rules allow that without asking. It cannot edit, run commands, start subagents or use Code Mode, MCP or plugin tools. Reviewers only read. Neither asks you anything.
+The planner, also as the run's supervisor, reads, uses skills and searches the web, and fetches pages with OpenCode's \fBwebfetch\fR tool, as far as your rules allow that without asking. It cannot edit, run commands, start subagents or use Code Mode, MCP or plugin tools. OpenCode 2.7 has no \fBwebfetch\fR tool: it fetches pages only inside Code Mode, which can also send data, so there the planner searches but cannot fetch a page. Reviewers only read. Neither asks you anything.
 .PP
 If Factory cannot read your \fBgeneral\fR subagent's rules, the run warns you and stricter rules of its own apply: agents cannot start subagents or use web search, web fetch, Code Mode, automation or browser tools. With \fBask\fR, reading and editing files in the agent's copy then need no approval, and other tools do.
 .PP
@@ -1016,6 +1016,8 @@ A failed check fails the run, which names it, and those changes can never be app
 Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. They decide nothing about claims the repository cannot settle, such as a latest version or how an outside service behaves, do not take a builder's word for them, and list them in their notes after \fBNot checked:\fR; this needs no confirmation, and a model may not follow it.
 .PP
 Reviewers have no network. With \fB\-\-reviewer\-web\fR, the second one alone may fetch web pages (\fBwebfetch\fR), with open network access, or a question per website where Factory asks about each; it gets no web search, shell, setup, MCP server or local service, and your rules that refuse pages stay. A page can mislead it, and it can send out what it reads, which includes the changes and project files. The first reviewer stays without network, and any reviewer's requested changes need your confirmation, so the second one cannot lift the first one's objection. The run says that reviewer 2 has web access, and its notes start \fBHad web access.\fR
+.PP
+This needs OpenCode's \fBwebfetch\fR tool. OpenCode 2.7 has none, and the second reviewer is not given Code Mode in its place, because Code Mode can send data. There it cannot fetch anything, although the run and its notes still say that it had web access.
 .PP
 Results also show the final replies of the builders, the resolver and fixers, where bugs they found and did not fix are said first. They are the agents' own claims, not checked, and are kept only while the coordinator runs.
 .PP

@@ -566,6 +566,22 @@ class ServerSetupTests(AgentFixture):
             agent.session()
         self.assertEqual(sent[0]["title"], "Factory one")
 
+    def test_a_session_names_its_own_checkout_in_the_rules_marked_for_it(self):
+        self.checkout()
+        agent = self.agent()
+        sent = []
+
+        def reply(method, path, body=None, **options):
+            sent.append(body)
+            return {"data": {"id": "ses_1"}}
+
+        kept = {"action": "shell", "resource": "*", "effect": "ask"}
+        marked = {"action": "edit", "resource": "", "effect": "allow", "checkout": True}
+        with unittest.mock.patch.object(agent, "_json", reply):
+            agent.session(permissions=[kept, marked])
+        named = {"action": "edit", "resource": f"{agent.clone}/*", "effect": "allow"}
+        self.assertEqual(sent[0]["permissions"], [kept, named])
+
     def test_extra_agent_settings_are_kept_beside_the_disabled_title(self):
         extra = {"build": {"system": "x"}, "title": {"temperature": 0}}
         agent = self.agent(config_extra={"agents": extra})

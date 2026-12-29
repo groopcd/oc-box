@@ -2216,7 +2216,8 @@ Options of `goal`:
   reads. If it cannot be used, its review is missing, which blocks apply; the
   first model is never used instead.
 * `--reviewer-web` lets the second reviewer, and no other, fetch web pages to
-  check facts; see `factory — checks, reviews and apply`.
+  check facts; see `factory — checks, reviews and apply`. With OpenCode 2.7 it
+  gets no web access.
 * `--ask-first` lets the planner ask you up to four questions, once, before its
   plan. Answer each with `answer RUN_ID REQUEST_ID once --reply`, or skip it with
   `answer RUN_ID REQUEST_ID deny`. The planner holds no agent slot and no time
@@ -2297,8 +2298,10 @@ tools.
   subagents, and so does every edit of OpenCode or git configuration (such as
   `opencode.json`, `.opencode` or `.git`) and of the agent's own settings outside
   its copy, also under the names that your committed symbolic links give them,
-  besides whatever your rules already ask about. Everything else your rules allow
-  runs without asking.
+  besides whatever your rules already ask about. An edit through a committed link
+  that leads out of the copy needs your approval too. Only links in the commit the
+  run started from are known. Everything else your rules allow runs without
+  asking.
 * `auto`: what your rules ask about is allowed without asking.
 
 In both modes what your rules deny stays denied, and agents cannot put free-form
@@ -2324,10 +2327,13 @@ edits of configuration, but an agent can edit a script that the project's own
 plugin or MCP server runs. The script then runs without asking you, with the
 keys of your listed servers available to it.
 
-The planner, also as the run's supervisor, reads, uses skills and searches and
-fetches the web, as far as your rules allow that without asking. It cannot edit,
-run commands, start subagents or use Code Mode, MCP or plugin tools. Reviewers
-only read. Neither asks you anything.
+The planner, also as the run's supervisor, reads, uses skills and searches the
+web, and fetches pages with OpenCode's `webfetch` tool, as far as your rules
+allow that without asking. It cannot edit, run commands, start subagents or use
+Code Mode, MCP or plugin tools. OpenCode 2.7 has no `webfetch` tool: it fetches
+pages only inside Code Mode, which can also send data, so there the planner
+searches but cannot fetch a page. Reviewers only read. Neither asks you
+anything.
 
 If Factory cannot read your `general` subagent's rules, the run warns you and
 stricter rules of its own apply: agents cannot start subagents or use web search,
@@ -2923,6 +2929,11 @@ send out what it reads, which includes the changes and project files. The first
 reviewer stays without network, and any reviewer's requested changes need your
 confirmation, so the second one cannot lift the first one's objection. The run
 says that reviewer 2 has web access, and its notes start `Had web access.`
+
+This needs OpenCode's `webfetch` tool. OpenCode 2.7 has none, and the second
+reviewer is not given Code Mode in its place, because Code Mode can send data.
+There it cannot fetch anything, although the run and its notes still say that it
+had web access.
 
 Results also show the final replies of the builders, the resolver and fixers,
 where bugs they found and did not fix are said first. They are the agents' own

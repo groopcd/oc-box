@@ -327,6 +327,13 @@ def _plan(prompt):
     }
 
 
+def fetch_tools():
+    """``{"webfetch"}`` where this OpenCode has that tool, as its builders show.
+    2.7 fetches only inside Code Mode, which planners and reviewers are refused."""
+    builders = [r for r in Model.seen if "Your task (" in r["prompt"]]
+    return {"webfetch"} & {tool for r in builders for tool in r["tools"]}
+
+
 class Model(BaseHTTPRequestHandler):
     seen = []
     unreadable = False  # whether SCENARIO-MOVE's reviewers can be read
@@ -1152,8 +1159,8 @@ def drive(box, config, project, reviewer):
     }
     check(
         "the planner can reach the web but cannot edit or run anything",
-        {"read", "webfetch"} <= offered["planner"]
-        and not offered["planner"] & {"shell", "write", "edit", "patch"},
+        {"read", "websearch"} | fetch_tools() <= offered["planner"]
+        and not offered["planner"] & {"execute", "shell", "write", "edit", "patch"},
         offered["planner"],
     )
     check(
@@ -1555,12 +1562,16 @@ def drive_steer(box, config, project, reviewer):
         "only the second reviewer may fetch web pages",
         web
         and plain
-        and all("webfetch" in r["tools"] for r in web)
-        and not any({"webfetch", "websearch"} & set(r["tools"]) for r in plain)
-        and not any({"websearch", "shell", "bash"} & set(r["tools"]) for r in web),
+        and all(fetch_tools() <= set(r["tools"]) for r in web)
+        and not any(
+            {"webfetch", "websearch", "execute"} & set(r["tools"]) for r in plain
+        )
+        and not any(
+            {"websearch", "execute", "shell", "bash"} & set(r["tools"]) for r in web
+        ),
         [r["tools"] for r in reviews],
     )
-    if Model.internet:
+    if Model.internet and fetch_tools():
         got = [any(PAGE_WORDS in text for text in r["results"]) for r in web]
         refused = [text for r in plain for text in r["results"]]
         check(
@@ -1895,7 +1906,7 @@ def drive_package(box, config, project, *, open_network):
     )
     check(
         f"{label}: the planner, also supervising, has no MCP tool",
-        {"read", "webfetch"} <= offered["planner"]
+        {"read", "websearch"} | fetch_tools() <= offered["planner"]
         and not offered["planner"] & {*tools, "execute", "shell", "write", "edit"},
         sorted(offered["planner"]),
     )

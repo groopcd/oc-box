@@ -556,6 +556,20 @@ def _clear(folder, top):
     return moved
 
 
+def checkout_rules(rules, checkout):
+    """``rules`` with those marked ``checkout`` naming every file in that folder.
+    OpenCode cannot quote a wildcard, so for a path holding one they are left out,
+    which keeps the confirmation."""
+    quotable = not {"*", "?"} & set(checkout)
+    return [
+        {"action": r["action"], "resource": f"{checkout}/*", "effect": r["effect"]}
+        if r.get("checkout")
+        else r
+        for r in rules
+        if quotable or not r.get("checkout")
+    ]
+
+
 class Agent:
     """One agent: ``create``, optionally ``prepare``, ``start``, ``prompt`` and
     ``wait``, then ``stop``, ``collect`` and ``cleanup``.
@@ -1443,7 +1457,7 @@ class Agent:
         if variant is not None:
             body["model"]["variant"] = variant
         if permissions is not None:
-            body["permissions"] = permissions
+            body["permissions"] = checkout_rules(permissions, self.clone)
         reply = self._json("POST", "/api/session", body)
         info = reply.get("data", reply)
         session = info.get("id") if isinstance(info, dict) else None

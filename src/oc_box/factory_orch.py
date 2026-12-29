@@ -151,8 +151,7 @@ _PLANNER_TOOLS = (  # reading and the web
     "websearch",
 )
 # What OpenCode or git loads can start programs with the agent's keys, so with
-# ``ask`` the user confirms these edits. Paths in the checkout are relative and
-# others absolute; the last pattern is the rest of the agent's box.
+# ``ask`` the user confirms these edits.
 _CONFIGURATION = (
     "*opencode.json",
     "*opencode.jsonc",
@@ -161,8 +160,10 @@ _CONFIGURATION = (
     "*.agents/*",
     "*.git",
     "*.git/*",
-    "/*/box/*",
 )
+# The agent's own files. Paths in the checkout are relative and others absolute,
+# but OpenCode 2.7 matches an edit in the checkout by its absolute path as well.
+_BOX = "/*/box/*"
 # A session in another folder would name its edits relative to that folder.
 _ELSEWHERE = ("opencode_session_create", "opencode_session_move")
 _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
@@ -310,7 +311,8 @@ def session_rules(kind, general=None, linked=()):
     Builders follow the rules of the workspace's ``general`` subagent, so their
     own subagents inherit them. With ``ask``, a shell command and an edit of
     configuration are confirmed even where those rules allow them; ``linked`` is
-    the further configuration of ``linked_configuration``. The planner,
+    the further configuration of ``linked_configuration``. A rule marked
+    ``checkout`` is for the engine, which alone knows that folder. The planner,
     also as the run's supervisor, only reads and uses the web as far as those
     rules allow: everything else is denied, so no edit and no MCP or plugin tool
     is allowed whatever they say. Without the rules, stricter ones apply.
@@ -383,12 +385,20 @@ def _confirm_edits(resource, linked):
     """Rules that ask for the configuration an edit rule for ``resource`` allows.
     A rule for only part of the paths is confirmed as a whole, so that no refusal
     before it is undone."""
-    patterns = (*_CONFIGURATION, *linked) if resource == "*" else (resource,)
-    return [{"action": "edit", "resource": p, "effect": "ask"} for p in patterns]
+
+    def ask(pattern):
+        return {"action": "edit", "resource": pattern, "effect": "ask"}
+
+    if resource != "*":
+        return [ask(resource)]
+    # The checkout is inside the box, so it is allowed again: straight after the
+    # box, so that configuration and every later rule still decide.
+    checkout = {"action": "edit", "resource": "", "effect": "allow", "checkout": True}
+    return [ask(_BOX), checkout, *map(ask, (*_CONFIGURATION, *linked))]
 
 
 def _is_configuration(action, resource, linked=()):
-    patterns = (*_CONFIGURATION, *linked)
+    patterns = (*_CONFIGURATION, _BOX, *linked)
     return action == "edit" and any(wildcard(resource, p) for p in patterns)
 
 
@@ -433,7 +443,18 @@ def linked_configuration(links):
         return any(_is_configuration("edit", p) for p in (path, path + "/"))
 
     pending = [p for p in targets if configures(p)]
-    found = []
+    # A link out of the checkout, or to a folder from which one leads out, can
+    # take an edit anywhere, the agent's own files included.
+    ends = {p: followed(p) for p in targets}
+    leaving = {p for p, end in ends.items() if end is None}
+    while more := {
+        p
+        for p, end in ends.items()
+        if p not in leaving
+        and any(o.startswith(f"{end}/" if end else "") for o in leaving)
+    }:
+        leaving |= more
+    found = sorted(leaving)
     while pending:
         target = followed(pending.pop())
         if target is None or target in found:

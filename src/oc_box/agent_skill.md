@@ -187,7 +187,8 @@ a pass: references/commands/factory-required-checks.md.
 
 **Review or steer a Factory run differently.** `factory goal` takes `--reviewer2
 MODEL` (that provider receives the code too), `--reviewer-web` (that reviewer
-alone may fetch pages, and can send out what it reads) and `--ask-first`
+alone may fetch pages, and can send out what it reads; with OpenCode 2.7, which
+has no `webfetch` tool, it cannot fetch, and neither can the planner) and `--ask-first`
 (questions before the plan, answered with `factory answer`). `revise-plan
 RUN_ID` changes a waiting plan; `fix` takes `--comments --head` for lines of the
 diff or `--finding` for single objections. The screens offer the same:

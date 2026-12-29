@@ -21,7 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oc_box import activity_log, factory_cli, factory_client
+from oc_box import activity_log, factory_agent, factory_cli, factory_client
 from oc_box import factory_orch
 from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
 from oc_box import factory_terminal_orch
@@ -560,6 +560,8 @@ GENERAL = [
 
 
 class SubagentRuleTests(OrchestratorCase):
+    CHECKOUT = "/h/run/t1/box/clone"
+
     def rules(self, permissions):
         self.engines.override["rules"] = lambda link, args: {"rules": GENERAL}
         run_id = self.start(approval="start", base="HEAD", permissions=permissions)
@@ -570,12 +572,24 @@ class SubagentRuleTests(OrchestratorCase):
         }
 
     def effect(self, rules, action, resource="x"):
-        return [
-            r["effect"]
-            for r in rules
-            if factory_orch.wildcard(action, r["action"])
-            and factory_orch.wildcard(resource, r["resource"])
-        ][-1]  # the last match wins
+        """What OpenCode answers. 2.6 matches a resource by its name; 2.7 also
+        matches a read or edit in the checkout by its absolute path. Both must
+        answer alike."""
+        rules = factory_agent.checkout_rules(rules, self.CHECKOUT)
+
+        def last(*names):  # the last rule matching any name wins
+            return [
+                r["effect"]
+                for r in rules
+                if factory_orch.wildcard(action, r["action"])
+                and any(factory_orch.wildcard(n, r["resource"]) for n in names)
+            ][-1]
+
+        answer = last(resource)
+        if action in ("read", "edit") and not resource.startswith("/"):
+            both = last(resource, f"{self.CHECKOUT}/{resource}")
+            self.assertEqual(both, answer, (action, resource))
+        return answer
 
     def test_builders_follow_the_subagent_but_confirm_every_command(self):
         builder = self.rules("ask")["t1"]
@@ -678,6 +692,89 @@ class SubagentRuleTests(OrchestratorCase):
             self.assertEqual(self.effect(planner, "edit", path), "deny", path)
         auto = self.rules("auto")["t1"]
         self.assertEqual(self.effect(auto, "edit", "opencode.json"), "allow")
+
+    def test_ask_confirms_edits_of_the_agents_files_outside_its_checkout(self):
+        builder = factory_orch.session_rules("ask", GENERAL)
+        for path in (
+            "/h/run/t1/box/home/notes",
+            "/h/run/t1/box/config/opencode/plugins/a.js",
+            "/h/run/t1/box/config/opencode/plugins/box/clone/a.js",
+            "/h/run/t1/box/clone-before/a.py",
+            "/h/run/t1/box/new",
+        ):
+            self.assertEqual(self.effect(builder, "edit", path), "ask", path)
+
+    def test_allowing_the_checkout_again_overrides_no_refusal_or_question(self):
+        def rule(resource, effect="allow"):
+            return {"action": "edit", "resource": resource, "effect": effect}
+
+        own = [
+            rule("secrets/*", "deny"),
+            rule("docs/*", "ask"),
+            rule("*.lock", "deny"),
+            rule("*/box/clone/kept", "deny"),
+        ]
+        paths = ("secrets/key", "docs/a.md", "uv.lock", "src/a.py", ".git/config")
+        refused = ["deny", "ask", "deny", "allow", "ask"]
+        for general, expected in (
+            ([rule("*"), *own[:3]], refused),
+            # A later rule for everything overrides these, as in the workspace.
+            ([*own[:3], rule("*")], ["allow"] * 4 + ["ask"]),
+            ([rule("*"), *own[:3], rule("*")], ["allow"] * 4 + ["ask"]),
+            # A rule for part of the paths is confirmed as a whole.
+            ([rule("*"), *own[:3], rule("src/*")], [*refused[:3], "ask", "ask"]),
+            ([rule("*", "ask")], ["ask"] * 5),
+            ([rule("*", "deny")], ["deny"] * 5),
+            ([rule("*"), rule("*", "deny")], ["deny"] * 5),
+        ):
+            builder = factory_orch.session_rules("ask", general)
+            answers = [self.effect(builder, "edit", path) for path in paths]
+            self.assertEqual(answers, expected, general)
+        # A refusal by absolute path, which only 2.7 applies, still applies.
+        rules = factory_agent.checkout_rules(
+            factory_orch.session_rules("ask", [rule("*"), own[3]]), self.CHECKOUT
+        )
+        names = ("kept", f"{self.CHECKOUT}/kept")
+        matching = [
+            r["effect"]
+            for r in rules
+            if factory_orch.wildcard("edit", r["action"])
+            and any(factory_orch.wildcard(n, r["resource"]) for n in names)
+        ]
+        self.assertEqual(matching[-1], "deny")
+
+    def test_a_checkout_whose_path_cannot_be_named_keeps_confirming(self):
+        rules = factory_orch.session_rules("ask", GENERAL)
+        for checkout in ("/h/a*b/box/clone", "/h/a?b/box/clone"):
+            placed = factory_agent.checkout_rules(rules, checkout)
+            self.assertEqual(placed, [r for r in rules if not r.get("checkout")])
+        # Unplaced, the rule matches no file.
+        marked = [r for r in rules if r.get("checkout")]
+        self.assertEqual([r["resource"] for r in marked], [""])
+
+    def test_ask_confirms_edits_through_links_that_leave_the_checkout(self):
+        linked = factory_orch.linked_configuration(
+            [
+                ["out", "../config"],
+                ["far/abs", "/h/run/t1/box/home"],
+                # Folders from which a link leads out, through further links.
+                ["p", "q"],
+                ["q/r", "../s"],
+                ["s/out", "../../x"],
+                ["docs/latest", "v2"],
+            ]
+        )
+        builder = factory_orch.session_rules("ask", GENERAL, linked)
+        for path in (
+            "out/opencode/plugins/a.js",
+            "far/abs/.profile",
+            "s/out/a",
+            "q/r/out/a",
+            "p/r/out/a",
+        ):
+            self.assertEqual(self.effect(builder, "edit", path), "ask", path)
+        for path in ("docs/latest/a.md", "far/a.py", "outer.py"):
+            self.assertEqual(self.effect(builder, "edit", path), "allow", path)
 
     def test_ask_confirms_edits_under_the_names_of_linked_configuration(self):
         linked = factory_orch.linked_configuration(

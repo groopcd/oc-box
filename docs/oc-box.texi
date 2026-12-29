@@ -782,7 +782,7 @@ Options of @code{goal}:
 @item
 @code{--reviewer2 MODEL} gives the second reviewer another model; by default both use the first one's. Its provider receives the changes and the project files it reads. If it cannot be used, its review is missing, which blocks apply; the first model is never used instead.
 @item
-@code{--reviewer-web} lets the second reviewer, and no other, fetch web pages to check facts; see @code{factory — checks, reviews and apply}.
+@code{--reviewer-web} lets the second reviewer, and no other, fetch web pages to check facts; see @code{factory — checks, reviews and apply}. With OpenCode 2.7 it gets no web access.
 @item
 @code{--ask-first} lets the planner ask you up to four questions, once, before its plan. Answer each with @code{answer RUN_ID REQUEST_ID once --reply}, or skip it with @code{answer RUN_ID REQUEST_ID deny}. The planner holds no agent slot and no time counts while it waits; @code{stop-run} ends a waiting run, and a restart of Factory interrupts it. Your answers go to the planner and, as part of the goal, to the builders and reviewers. Any program in the workspace can answer, as it can approve. With @code{--approval start} the run still starts after the plan.
 @item
@@ -819,7 +819,7 @@ Permissions decide what builders, and the agent that resolves conflicts, may do 
 
 @itemize @bullet
 @item
-@code{ask} (default): every shell command needs your approval, also those of subagents, and so does every edit of OpenCode or git configuration (such as @code{opencode.json}, @code{.opencode} or @code{.git}) and of the agent's own settings outside its copy, also under the names that your committed symbolic links give them, besides whatever your rules already ask about. Everything else your rules allow runs without asking.
+@code{ask} (default): every shell command needs your approval, also those of subagents, and so does every edit of OpenCode or git configuration (such as @code{opencode.json}, @code{.opencode} or @code{.git}) and of the agent's own settings outside its copy, also under the names that your committed symbolic links give them, besides whatever your rules already ask about. An edit through a committed link that leads out of the copy needs your approval too. Only links in the commit the run started from are known. Everything else your rules allow runs without asking.
 @item
 @code{auto}: what your rules ask about is allowed without asking.
 @end itemize
@@ -841,7 +841,7 @@ When your rules allow edits of only some paths, every edit they allow needs your
 
 @code{ask} has a known, accepted limit. It confirms the agent's shell commands and edits of configuration, but an agent can edit a script that the project's own plugin or MCP server runs. The script then runs without asking you, with the keys of your listed servers available to it.
 
-The planner, also as the run's supervisor, reads, uses skills and searches and fetches the web, as far as your rules allow that without asking. It cannot edit, run commands, start subagents or use Code Mode, MCP or plugin tools. Reviewers only read. Neither asks you anything.
+The planner, also as the run's supervisor, reads, uses skills and searches the web, and fetches pages with OpenCode's @code{webfetch} tool, as far as your rules allow that without asking. It cannot edit, run commands, start subagents or use Code Mode, MCP or plugin tools. OpenCode 2.7 has no @code{webfetch} tool: it fetches pages only inside Code Mode, which can also send data, so there the planner searches but cannot fetch a page. Reviewers only read. Neither asks you anything.
 
 If Factory cannot read your @code{general} subagent's rules, the run warns you and stricter rules of its own apply: agents cannot start subagents or use web search, web fetch, Code Mode, automation or browser tools. With @code{ask}, reading and editing files in the agent's copy then need no approval, and other tools do.
 
@@ -1091,6 +1091,8 @@ A failed check fails the run, which names it, and those changes can never be app
 Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. They decide nothing about claims the repository cannot settle, such as a latest version or how an outside service behaves, do not take a builder's word for them, and list them in their notes after @code{Not checked:}; this needs no confirmation, and a model may not follow it.
 
 Reviewers have no network. With @code{--reviewer-web}, the second one alone may fetch web pages (@code{webfetch}), with open network access, or a question per website where Factory asks about each; it gets no web search, shell, setup, MCP server or local service, and your rules that refuse pages stay. A page can mislead it, and it can send out what it reads, which includes the changes and project files. The first reviewer stays without network, and any reviewer's requested changes need your confirmation, so the second one cannot lift the first one's objection. The run says that reviewer 2 has web access, and its notes start @code{Had web access.}
+
+This needs OpenCode's @code{webfetch} tool. OpenCode 2.7 has none, and the second reviewer is not given Code Mode in its place, because Code Mode can send data. There it cannot fetch anything, although the run and its notes still say that it had web access.
 
 Results also show the final replies of the builders, the resolver and fixers, where bugs they found and did not fix are said first. They are the agents' own claims, not checked, and are kept only while the coordinator runs.
 
