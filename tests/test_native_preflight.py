@@ -987,7 +987,7 @@ class EmbeddedCodeTests(unittest.TestCase):
                         ("7.1.1", True),
                     ),
                 ),
-                ("tar", (("7.5.24", False), ("8.0.1", False), ("8.0.2", True))),
+                ("tar", (("7.5.24", False), ("8.1.5", False), ("8.1.6", True))),
             ):
                 for version, safe in releases:
                     with self.subTest(name=name, version=version):

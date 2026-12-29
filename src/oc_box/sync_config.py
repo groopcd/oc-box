@@ -55,13 +55,14 @@ _EXTRA_STAMP_FILES = (
 # GHSA-w3gc-668g-rf8f extends GHSA-ghv9-86vm-4v8m on both cross-spawn majors.
 # GHSA-3924-r96c-gp9w extends the earlier minimatch ranges
 # (GHSA-g3hv-75wg-m249, GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4).
-# GHSA-7c32-79xj-j3jp has no fix on tar 7.x.
+# GHSA-7c32-79xj-j3jp has no fix on tar 7.x. GHSA-2h56-6pjq-xv8m,
+# GHSA-5vw7-xqq4-x9hg, GHSA-q6pp-gp3x-fc7h and later reports need tar 8.1.6.
 SDK_PATCH_RANGES = (
     ("glob", (9, 0, 0), (14, 0, 6)),
     ("minimatch", (7, 0, 0), (11, 0, 10)),
     ("cross-spawn", (0, 0, 0), (6, 0, 8)),
     ("cross-spawn", (7, 0, 0), (7, 1, 1)),
-    ("tar", (0, 0, 0), (8, 0, 2)),
+    ("tar", (0, 0, 0), (8, 1, 6)),
 )
 SDK_PATCH_PACKAGES = {name for name, _, _ in SDK_PATCH_RANGES}
 
