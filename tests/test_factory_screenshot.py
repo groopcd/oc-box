@@ -150,8 +150,14 @@ class BrowserTests(unittest.TestCase):
             self.assertEqual(screenshot.find_browser(folder), full)
             shell = program("chromium-headless-shell", 0)
             self.assertEqual(screenshot.find_browser(folder), shell)
-        self.assertTrue(screenshot.is_headless_shell(shell))
-        self.assertFalse(screenshot.is_headless_shell(full))
+        # Full Chromium needs a Unix socket, which older kernels' sandboxes deny.
+        for browser, sockets, usable in (
+            (shell, False, True),
+            (full, False, False),
+            (full, True, True),
+            (None, True, False),
+        ):
+            self.assertIs(screenshot.usable(browser, sockets), usable)
 
 
 class FetchTests(unittest.TestCase):
