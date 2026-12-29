@@ -3802,7 +3802,12 @@ details.studio-orch-card {
     overflow: auto;
   }
 
-  /* When mode banner <p> is present (read-only / send-only / reviewed), shift rows down cleanly */
+  /* When mode banner <p> is present (read-only / send-only / reviewed), shift rows down cleanly.
+     The flexible row moves down with them, so the conversation gets the free height. */
+  main:has(> p:not([id])) {
+    grid-template-rows: auto auto auto minmax(0, 1fr);
+  }
+
   main:has(> p:not([id])) > p:not([id]) {
     grid-column: 1 / -1;
     grid-row: 2;
@@ -3818,7 +3823,7 @@ details.studio-orch-card {
 
   main:has(> p:not([id])) #studio-chat,
   main:has(> p:not([id])) #studio-frame {
-    grid-row: 4 / span 4;
+    grid-row: 4;
   }
 
   main:has(> p:not([id])) #studio-approval-check,
@@ -3826,6 +3831,10 @@ details.studio-orch-card {
   main:has(> p:not([id])) #studio-settings,
   main:has(> p:not([id])) #studio-terminal {
     grid-row: 4;
+  }
+
+  main:has(> p:not([id])) #studio-approval-check {
+    align-self: start;
   }
 
   /* Live 3-pane Studio shell: Sessions | Divider | Chat/Original | Divider | Workspace Inspector */

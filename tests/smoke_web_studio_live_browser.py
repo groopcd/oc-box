@@ -17,6 +17,7 @@ optional `pyte`, verifying:
   - Right-pane Sidebar <-> Inspector toggle with zero duplicate sidebars
   - Attached Terminal zero-scroll viewport fit, Set exact size placement & dynamic
     PTY row adaptation on toggle at both 1600x900 and 1440x900 viewports
+  - Read-only and send-only: the transcript takes the free height and scrolls
   - Zero uncaught browser page errors
 
 Usage:
@@ -596,6 +597,16 @@ def run_browser_smoke(
                         expect(reply).to_be_visible()
                     else:
                         expect(page.locator("#workspace-studio-composer")).to_have_count(0)
+                    # The conversation, not the view buttons, gets the free height,
+                    # and a long transcript scrolls inside it.
+                    layout = transcript.evaluate(
+                        """el => ({ height: el.clientHeight, content: el.scrollHeight,
+                          cardBottom: el.closest("section").getBoundingClientRect().bottom })"""
+                    )
+                    assert 400 <= layout["height"] < layout["content"], (
+                        f"The restricted transcript does not fill its column: {layout}"
+                    )
+                    assert layout["cardBottom"] <= 900, layout
                     assert not page_errors, page_errors
                     return {
                         "browser": browser_name,
