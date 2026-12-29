@@ -90,10 +90,15 @@ see the [testing record](testing.md#factory-orchestrator-and-agent-sandbox).
 
 A Tumbleweed virtual machine check of screenshot checks at `8ca80247` found one
 defect: with no font installed, a check passed with blank pictures. Such a check
-is refused now. That fix has not been checked in a virtual machine; it has run in
-an openSUSE Tumbleweed workspace container, with its Chromium and a scripted
-model. No real model has been shown the pictures. Agents get no browser tool, and
-Studio and the other screens do not show the pictures.
+is refused now. At `be74dcfc`, disposable openSUSE Tumbleweed (SELinux
+enforcing) and Debian 13 (Linux 6.12) virtual machines with OpenCode 2.6.7 and a
+scripted model confirmed that refusal and readable pictures once fonts were
+installed, and on Debian 13 that a headless shell works while the full Chromium
+is not started as a browser. The later change, which also stops asking that
+Chromium for its version there, has not been checked in a virtual machine. None
+of this is a release host acceptance. No real model has been shown the pictures.
+Agents get no browser tool, and Studio and the other screens do not show the
+pictures.
 
 Not established: any real API-key provider, GitHub Copilot Enterprise, release
 acceptance on hosts other than openSUSE Tumbleweed, logout survival, and large
