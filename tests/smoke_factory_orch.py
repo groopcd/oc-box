@@ -60,7 +60,7 @@ from oc_box import (  # noqa: E402
 WORKSPACE = "7" * 32
 OPENCODE = "/opt/oc-box/runtime/bin/opencode"
 PASSWORD = "SYNTHETIC-SERVER-PASSWORD"
-PAGE = [
+SCREEN_CHECK = [
     "oc-box-screenshot",
     "http://127.0.0.1:8000/",
     "--size=640x480",
@@ -326,7 +326,7 @@ def _plan(prompt):
         }
     checks = [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}]
     if "SCENARIO-SCREEN" in prompt:
-        checks = [{"name": "Page", "argv": PAGE}]
+        checks = [{"name": "Page", "argv": SCREEN_CHECK}]
     if "REPLACED-CHECK" in prompt:
         checks.append({"name": "Greeting", "argv": UNFIT})
     return {
