@@ -283,6 +283,78 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         self.assertFalse(owner._in_original_scope())
         self.assertIsNone(owner.current(deadline=monotonic() + 5))
 
+    def test_only_full_studio_with_a_session_serves_the_factory_view(self):
+        """Every way of launching, through the real owner, bind and page: the
+        Factory view holds the box that answers a planner's question."""
+
+        class Served(BaseException):  # not caught as a binding failure
+            pass
+
+        real_bind, real_load = pairing.OriginalPairTransport.bind, page.load
+        owners_bound, pages = [], []
+
+        def bind(transport, **kwargs):
+            owners_bound.append(transport._owner)
+            return real_bind(transport, **kwargs)
+
+        def load(*args, **kwargs):
+            pages.append(real_load(*args, **kwargs))
+            raise Served
+
+        session = "ses_active_root"
+        with (
+            patch.object(
+                web_named_protocol,
+                "_running_instance",
+                return_value=(self.cid, self.started_at),
+            ),
+            patch.object(
+                service,
+                "api",
+                return_value={"pid": 4242, "version": self.connection["version"]},
+            ),
+            patch.object(pairing.OriginalPairTransport, "bind", bind),
+            patch.object(page, "load", load),
+            patch.object(
+                attach.studio_init_offer,
+                "terminal",
+                return_value=contextlib.nullcontext(None),
+            ),
+        ):
+            for options, chosen, expected in (
+                ({}, session, "local"),
+                ({"ssh_mode": True}, session, "remote"),
+                ({"read_only": True}, session, None),
+                ({"send_only": True}, session, None),
+                ({"ssh_mode": True, "read_only": True}, session, None),
+                ({"ssh_mode": True, "send_only": True}, session, None),
+                ({}, None, None),
+                ({"ssh_mode": True}, None, None),
+            ):
+                with self.subTest(options=options, session=chosen):
+                    with (
+                        patch.object(
+                            attach.AttachedStudioOwner,
+                            "resolve_session",
+                            return_value=chosen,
+                        ),
+                        self.assertRaises(Served),
+                    ):
+                        attach.run_live_studio(
+                            box,
+                            self.path,
+                            self.data,
+                            self.connection,
+                            owning=False,
+                            no_open=True,
+                            **options,
+                        )
+                    owner, served = owners_bound.pop(), pages.pop()
+                    offered = expected is not None
+                    self.assertEqual(owner._factory_access, expected)
+                    self.assertIs(served.factory, offered)
+                    self.assertEqual(b'id="studio-factory"' in served.html, offered)
+
     def test_resolve_session_accepts_explicit_eligible_root_without_fallback(self):
         owner = self._make_owner()
         ident = "ses_explicit"

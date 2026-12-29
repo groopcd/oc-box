@@ -643,6 +643,34 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 self.assertEqual(replies, [])
                 relay.assert_not_called()
 
+    def test_factory_requests_are_dispatched_only_from_full_studio(self):
+        # Kind 25 carries the writes, a planner's answer among them. ``--ssh``
+        # dispatches like a local launch; the owner then limits what it may do.
+        body = b'{"action":"orch_answer"}'
+        for view, flags, factory, admitted in (
+            ("full", {}, True, True),
+            ("read-only", {"read_only": True}, True, False),
+            ("send-only", {"send_only": True}, True, False),
+            ("no panels", {"auto_panels": False}, True, False),
+            ("no Factory view", {}, False, False),
+        ):
+            for kind in (24, 25):
+                state, key = self._make_possession(**flags)
+                state._factory_enabled = factory
+                relay = Mock(return_value={"orch": {"status": "ok"}})
+                with (
+                    self.subTest(view=view, kind=kind),
+                    patch.object(possession.owners, "_is_attached", return_value=True),
+                ):
+                    replies = self._dispatch(
+                        state, _sign_chat(key, 1, kind, body), relay
+                    )
+                    self.assertEqual(len(replies), int(admitted))
+                    self.assertEqual(
+                        [call.args[0].live_action for call in relay.call_args_list],
+                        [(kind, body.decode())] if admitted else [],
+                    )
+
     def test_kind_11_obeys_and_latches_fail_closed_send_gate(self):
         body11 = b'{"text":"hi","files":[{"name":"a.txt","mime":"text/plain","data":"YQ=="}]}'
 
