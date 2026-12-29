@@ -89,6 +89,8 @@ _REFUSALS = {
     "index": "A split Git index cannot be checked",
     "repository": "This checkout cannot be changed here",
 }
+# Said where the host left an apply half undone rather than replace anything.
+STUCK_TEXT = "Cannot move without replacing; originals are in .git/oc-box-apply"
 # What a writer can say went wrong.
 WRITE_CODES = frozenset(_REFUSALS) | {"incomplete", "kept"}
 # Refusals that mean the checkout no longer fits. The surfaces explain these as a
@@ -1049,6 +1051,8 @@ def run_recover(ctx):
     ctx.progress("apply", "Recovering the unfinished apply")
     try:
         reply = ctx.restore()
+    except factory_checkout.ApplyError as error:
+        reply = {"code": error.code}
     except Exception:
         reply = {}
     state = reply.get("state")
@@ -1058,7 +1062,8 @@ def run_recover(ctx):
         ctx.progress("apply", "Tidied up after another run's completed apply")
         return Outcome("ready")
     if state not in ("clean", "restored"):
-        ctx.progress("apply", "Recovery did not finish; it can be tried again")
+        said = "Recovery did not finish; it can be tried again"
+        ctx.progress("apply", STUCK_TEXT if reply.get("code") == "stuck" else said)
         return Outcome("ready", "checkout")
     kept = reply.get("kept", []) + [path for path, _ in reply.get("saved", [])]
     detail = f"Recovered; kept your {kept[0]}" if kept else "Recovered"
@@ -1085,14 +1090,16 @@ def run_apply(ctx):
         paths = [visible(path, raw=True)[:200] for path in error.paths[:20]]
     except Exception:
         pass  # unclear, like an unconfirmed call
-    if code and code not in ("incomplete", "kept"):  # the checkout is as it was
+    if code and code not in ("incomplete", "kept", "stuck"):  # it is as it was
         detail = _REFUSALS.get(code, "Apply was refused")
         if paths:
             detail = f"{detail}: {paths[0]}"
         ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES, shown=True))
         return Outcome("ready", "checkout" if code in _CHECKOUT_REFUSALS else code)
     detail = "Unclear result: check your checkout"
-    if code == "incomplete":
+    if code == "stuck":
+        detail = STUCK_TEXT
+    elif code == "incomplete":
         detail = "Not every file was restored; recover the apply"
     elif paths:
         detail = f"Kept files you changed: {paths[0]}"

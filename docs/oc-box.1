@@ -1078,7 +1078,7 @@ An untracked or ignored file is in the way.
 .IP "\(bu" 2
 A file it would change is over 256 MiB in your checkout.
 .IP "\(bu" 2
-A file cannot be replaced safely, for example because of its access rules, because the workspace has a volume mounted over it, or because the filesystem takes no hard links, which neither writer can do without. Your computer's writer also needs a filesystem that can rename without replacing.
+A file cannot be replaced safely, for example because of its access rules, because the workspace has a volume mounted over it, or because the filesystem takes no hard links, which neither writer can do without. Your computer's writer also needs a filesystem that can rename without replacing. It never replaces a file to undo an apply either: where such a rename stops working, apply and \fBrecover\fR leave things as they are and say that your originals are in \fB\&.git/\:oc\-box\-apply\fR\&.
 .IP "\(bu" 2
 Something is mounted inside the project on the way to a changed file, or over the file or \fB\&.git\fR\&. A bind mount counts, also of the same filesystem, so that nothing is written outside your checkout; so does a mount that cannot be told apart.
 .IP "\(bu" 2

@@ -3416,7 +3416,10 @@ be open.  Apply refuses and leaves your files unchanged when:
      rules, because the workspace has a volume mounted over it, or
      because the filesystem takes no hard links, which neither writer
      can do without.  Your computer's writer also needs a filesystem
-     that can rename without replacing.
+     that can rename without replacing.  It never replaces a file to
+     undo an apply either: where such a rename stops working, apply and
+     ‘recover’ leave things as they are and say that your originals are
+     in ‘.git/oc-box-apply’.
    • Something is mounted inside the project on the way to a changed
      file, or over the file or ‘.git’.  A bind mount counts, also of the
      same filesystem, so that nothing is written outside your checkout;
@@ -9337,20 +9340,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options319519
-Node: Lifecycle and persistence429676
-Node: Distribution images433357
-Node: Sessions and recovery439016
-Node: Devices and host permissions446686
-Node: Resource reports449043
-Node: Configuration and environment452023
-Node: Files473214
-Node: Exit status484212
-Node: Examples485620
-Node: Troubleshooting487788
-Node: Installation and manuals503451
-Node: Authors and license514242
-Node: See also514849
+Node: Options319729
+Node: Lifecycle and persistence429886
+Node: Distribution images433567
+Node: Sessions and recovery439226
+Node: Devices and host permissions446896
+Node: Resource reports449253
+Node: Configuration and environment452233
+Node: Files473424
+Node: Exit status484422
+Node: Examples485830
+Node: Troubleshooting487998
+Node: Installation and manuals503661
+Node: Authors and license514452
+Node: See also515059
 
 End Tag Table
 

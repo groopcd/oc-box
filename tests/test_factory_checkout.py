@@ -2157,6 +2157,112 @@ class BackupSlotTests(CheckoutFixture):
             self.assertEqual(self.apply(payload)["state"], "applied")
 
 
+class NoHostMoveReplacesTests(CheckoutFixture):
+    """Where a rename that cannot replace is rejected, the host moves nothing."""
+
+    def plain_renames(self):
+        """``(patch, names)``: before any rename that could replace, a file
+        appears where it is about to go."""
+        real, names = os.rename, []
+
+        def rename(source, target, **kwargs):
+            folder = kwargs.get("dst_dir_fd")
+            if folder is not None and source != "journal.tmp":
+                names.append(target)
+                with contextlib.suppress(FileExistsError):
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    descriptor = os.open(target, flags, 0o600, dir_fd=folder)
+                    os.write(descriptor, b"appeared\n")
+                    os.close(descriptor)
+            return real(source, target, **kwargs)
+
+        return unittest.mock.patch.object(os, "rename", rename), names
+
+    def originals_are_recoverable(self, *paths):
+        """Each is where it was, or set aside, byte for byte."""
+        aside = self.project / ".git/oc-box-apply/old"
+        kept = [p.read_bytes() for p in aside.iterdir()] if aside.exists() else []
+        for path in paths:
+            found = self.project / path
+            if not found.exists() or found.read_bytes() != self.FILES[path]:
+                self.assertIn(self.FILES[path], kept, path)
+
+    def killed(self):
+        """An apply killed once ``app.py`` is published."""
+        payload = self.payload(
+            ("app.py", b"value = 2\n"), ("keep.txt", b"new\n"), ("tool.sh", None)
+        )
+        done = self.process(payload, "SIGKILL", 3)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+
+    def assert_recovery_stops(self):
+        renames, used = self.plain_renames()
+        with no_exclusive_renames(), renames:
+            with self.assertRaises(checkout.ApplyError) as raised:
+                self.recover()
+        self.assertEqual(used, [], "the host used a rename that replaces")
+        self.assertEqual(raised.exception.code, "stuck")
+        self.assertTrue((self.host / "apply-journal.json").exists())
+        self.originals_are_recoverable("app.py", "keep.txt", "tool.sh")
+
+    def assert_recovers_later(self, before):
+        self.assertEqual(self.recover()["state"], "restored")
+        self.assertEqual(snapshot(self.project).keys(), before.keys())
+        for path in ("app.py", "keep.txt", "tool.sh"):
+            self.assertEqual((self.project / path).read_bytes(), self.FILES[path])
+
+    def test_recovery_never_uses_a_rename_that_replaces(self):
+        before = snapshot(self.project)
+        self.killed()
+        self.assert_recovery_stops()
+        self.assert_recovers_later(before)
+        self.assert_no_leftovers()
+
+    def test_nor_to_keep_what_it_cannot_vouch_for(self):
+        before = snapshot(self.project)
+        self.killed()
+        # Left in the staging folder, as by a rollback that was cut short.
+        stage = self.project / ".git/oc-box-apply"
+        (stage / "held").mkdir(exist_ok=True)
+        (stage / "held/theirs").write_bytes(b"theirs\n")
+        self.assert_recovery_stops()
+        self.assertEqual((stage / "held/theirs").read_bytes(), b"theirs\n")
+        self.assert_recovers_later(before)
+        (saved,) = (self.project / ".git/oc-box-saved").iterdir()
+        self.assertEqual(saved.read_bytes(), b"theirs\n")
+
+    def test_nor_does_a_failed_apply_as_it_rolls_back(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        real_publish, real_rename = checkout._publish, checkout._rename_noreplace
+        published = []
+
+        def publish(*args, **kwargs):
+            if published:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            published.append(True)
+            real_publish(*args, **kwargs)
+
+        def rename(*args):  # works until something has been published
+            if published:
+                raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+            real_rename(*args)
+
+        renames, used = self.plain_renames()
+        with (
+            unittest.mock.patch.object(checkout, "_publish", publish),
+            unittest.mock.patch.object(checkout, "_rename_noreplace", rename),
+            renames,
+        ):
+            with self.assertRaises(checkout.ApplyError) as raised:
+                self.apply(payload)
+        self.assertEqual(used, [], "the host used a rename that replaces")
+        self.assertEqual(raised.exception.code, "stuck")
+        self.originals_are_recoverable("app.py", "keep.txt")
+        self.assertEqual(self.recover()["state"], "restored")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 1\n")
+        self.assert_no_leftovers()
+
+
 def listing(folder):
     with os.scandir(folder) as entries:
         return sorted(

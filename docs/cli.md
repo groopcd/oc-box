@@ -3090,7 +3090,10 @@ refuses and leaves your files unchanged when:
 * A file cannot be replaced safely, for example because of its access rules,
   because the workspace has a volume mounted over it, or because the filesystem
   takes no hard links, which neither writer can do without. Your computer's
-  writer also needs a filesystem that can rename without replacing.
+  writer also needs a filesystem that can rename without replacing. It never
+  replaces a file to undo an apply either: where such a rename stops working,
+  apply and `recover` leave things as they are and say that your originals are
+  in `.git/oc-box-apply`.
 * Something is mounted inside the project on the way to a changed file, or over
   the file or `.git`. A bind mount counts, also of the same filesystem, so that
   nothing is written outside your checkout; so does a mount that cannot be told

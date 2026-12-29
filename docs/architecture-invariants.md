@@ -1233,7 +1233,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     root to the workspace's recorded filesystem identity. Never write
     through links, into `.git`, or into submodules.
   - Move originals and emptied folders only with a rename that cannot replace
-    (`_move`); the host writer refuses a filesystem without one.
+    (`_move`); the host writer refuses a filesystem without one. No host-side
+    move may replace, rollback and recovery included: `exact=False` is for the
+    workspace's writer and its recovery only, and a rejected rename leaves the
+    originals and the record in place (`stuck`).
   - Sync every folder a change touched, the backup folders included, before
     success is recorded and before recovery drops a backup or the record
     (`_sync`). Deletion-only folders and new ancestors count.

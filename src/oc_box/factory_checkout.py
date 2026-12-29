@@ -98,6 +98,9 @@ REASONS = {
     "failed": "The changes could not be written. The checkout was left as it was.",
     "kept": "Files changed during apply were kept. Compare them with HEAD.",
     "incomplete": "Some files could not be put back. Recover the apply.",
+    "stuck": "This filesystem cannot move a file without replacing another, so "
+    "the apply is not fully undone. Your originals are kept in oc-box-apply "
+    "inside the Git folder.",
 }
 
 
@@ -191,10 +194,11 @@ def _rename_noreplace(source_fd, name, target_fd, new_name):
         raise OSError(error, os.strerror(error), name)
 
 
-def _move(source_fd, name, target_fd, new_name, *, exact=False):
+def _move(source_fd, name, target_fd, new_name, *, exact=True):
     """Rename, never onto anything: FileExistsError where ``new_name`` is taken.
-    Where that cannot be promised, ``exact`` refuses. Otherwise the name is
-    looked at first, which only the workspace's own writer may settle for."""
+    Where that cannot be promised, this refuses. Only the workspace's own writer
+    and its recovery pass ``exact=False``, to look at the name first and rename
+    plainly; nothing the host does may."""
     try:
         _rename_noreplace(source_fd, name, target_fd, new_name)
     except OSError as error:
@@ -875,20 +879,20 @@ def _valid_journal(data):
     return journal
 
 
-def _preserve(git_fd, folder_fd, name):
+def _preserve(git_fd, folder_fd, name, *, exact=True):
     """Move something that must not be deleted to a lasting place."""
     with contextlib.suppress(FileExistsError):
         os.mkdir(_SAVED, 0o700, dir_fd=git_fd)
     kept = secrets.token_hex(8)
     with _open(_SAVED, git_fd) as saved:
-        _move(folder_fd, name, saved, kept)
+        _move(folder_fd, name, saved, kept, exact=exact)
         os.fsync(saved)
     os.fsync(folder_fd)
     os.fsync(git_fd)
     return f"{_SAVED}/{kept}"
 
 
-def _discard(git_fd, record=None, made=None):
+def _discard(git_fd, record=None, made=None, *, exact=True):
     """Remove the staging folder, journal last; True once it is durably gone.
 
     A file set aside there is deleted only where ``record`` shows it is safe: an
@@ -904,18 +908,18 @@ def _discard(git_fd, record=None, made=None):
                             try:
                                 os.rmdir(name, dir_fd=folder)
                             except OSError:  # something was put into it since
-                                _preserve(git_fd, folder, name)
+                                _preserve(git_fd, folder, name, exact=exact)
                         elif _proven(folder, name, part, record, made or {}):
                             os.unlink(name, dir_fd=folder)
                         else:
-                            _preserve(git_fd, folder, name)
+                            _preserve(git_fd, folder, name, exact=exact)
                 os.rmdir(part, dir_fd=stage_fd)
         # Anything else a killed process left, then the journal.
         for name in sorted(os.listdir(stage_fd), key=lambda name: name == "journal"):
             if name in ("journal", "journal.tmp") or name.startswith("probe-"):
                 os.unlink(name, dir_fd=stage_fd)
             else:
-                _preserve(git_fd, stage_fd, name)
+                _preserve(git_fd, stage_fd, name, exact=exact)
         os.rmdir(_STAGE, dir_fd=git_fd)
     with contextlib.suppress(OSError):  # a finished apply must not fail here
         if _lstat(git_fd, _STAGE) is None:
@@ -969,7 +973,7 @@ class _Undone:
     cleared: bool = False  # the staging folder is confirmed gone
 
 
-def _rollback(root_fd, git_fd, journal, made, moved):
+def _rollback(root_fd, git_fd, journal, made, moved, *, exact=True):
     """Put the originals back. Never replaces or deletes anyone's changes.
 
     Nothing is deleted here: what has to leave a path is moved aside in one step
@@ -1001,7 +1005,8 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                     number = name.partition("-")[0]
                     known = number.isdecimal() and int(number) < len(ops)
                     path = journal["ops"][int(number)]["path"] if known else name
-                    undone.saved.append((path, _preserve(git_fd, held_fd, name)))
+                    place = _preserve(git_fd, held_fd, name, exact=exact)
+                    undone.saved.append((path, place))
             for number, op in ops:
                 if not op["new"]:
                     continue
@@ -1017,13 +1022,13 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                             undone.edited.append(op["path"])
                             continue
                         held = f"{number}-{secrets.token_hex(8)}"
-                        _move(folder, name, held_fd, held)
+                        _move(folder, name, held_fd, held, exact=exact)
                         if _proven(held_fd, held, "held", journal, made):
                             continue
                         # Something else arrived between the look and the move.
                         undone.replaced.append(op["path"])
-                        if not _give_back(held_fd, held, folder, name):
-                            place = _preserve(git_fd, held_fd, held)
+                        if not _give_back(held_fd, held, folder, name, exact=exact):
+                            place = _preserve(git_fd, held_fd, held, exact=exact)
                             undone.saved.append((op["path"], place))
                 except FileNotFoundError:
                     pass
@@ -1056,7 +1061,7 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                     with _parent(root_fd, path) as (above, name):
                         info = _lstat(above, name)
                         if info is None:
-                            _move(dirs_fd, str(number), above, name)
+                            _move(dirs_fd, str(number), above, name, exact=exact)
                         elif stat.S_ISDIR(info.st_mode):  # made again meanwhile
                             os.rmdir(str(number), dir_fd=dirs_fd)
                         else:
@@ -1102,7 +1107,7 @@ def _rollback(root_fd, git_fd, journal, made, moved):
                             if path not in undone.edited:
                                 undone.replaced.append(path)
                         else:
-                            place = _preserve(git_fd, old_fd, str(number))
+                            place = _preserve(git_fd, old_fd, str(number), exact=exact)
                             undone.saved.append((path, place))
                 except OSError:
                     undone.failed.append(path)
@@ -1114,7 +1119,7 @@ def _rollback(root_fd, git_fd, journal, made, moved):
     return undone
 
 
-def _give_back(held_fd, held, folder, name):
+def _give_back(held_fd, held, folder, name, *, exact=True):
     """Put what was taken from ``name`` back, without replacing anything."""
     try:
         pin = os.open(held, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=held_fd)
@@ -1122,7 +1127,7 @@ def _give_back(held_fd, held, folder, name):
             if not stat.S_ISDIR(os.fstat(pin).st_mode):
                 _name(pin, folder, name)
             elif _lstat(folder, name) is None:
-                _move(held_fd, held, folder, name)
+                _move(held_fd, held, folder, name, exact=exact)
             else:
                 return False
         finally:
@@ -1145,17 +1150,30 @@ def _make_again(root_fd, path, mode, group):
             os.fchmod(descriptor, mode)
 
 
-def _undo(root_fd, git_fd, journal, made, moved):
+def _unfinished(git_fd, paths=(), *, exact=True):
+    """What to raise where an apply could not be undone: ``stuck`` where that is
+    because nothing can be moved without replacing, which its message says."""
+    if exact:
+        try:
+            with _open(_STAGE, git_fd) as stage_fd:
+                _probe_exclusive_rename(stage_fd)
+        except OSError as error:
+            if error.errno in _NO_SUCH_RENAME:
+                return ApplyError("stuck", paths)
+    return ApplyError("incomplete", paths)
+
+
+def _undo(root_fd, git_fd, journal, made, moved, *, exact=True):
     """Roll back, then remove the staging unless something could not be restored.
     While ``cleared`` is not set, the caller keeps its record."""
     try:
-        undone = _rollback(root_fd, git_fd, journal, made, moved)
+        undone = _rollback(root_fd, git_fd, journal, made, moved, exact=exact)
     except OSError:
-        raise ApplyError("incomplete") from None
+        raise _unfinished(git_fd, exact=exact) from None
     if undone.failed:
         paths = undone.failed + [path for path, _ in undone.saved]
-        raise ApplyError("incomplete", sorted(set(paths)))
-    undone.cleared = _discard(git_fd, journal, made)
+        raise _unfinished(git_fd, sorted(set(paths)), exact=exact)
+    undone.cleared = _discard(git_fd, journal, made, exact=exact)
     return undone
 
 
@@ -1292,13 +1310,19 @@ def _require_unnamed_files(stage_fd):
         raise ApplyError("filesystem") from None
 
 
+def _probe_exclusive_rename(stage_fd):
+    """OSError unless a rename that cannot replace works here. ``_discard``
+    removes what a failed probe leaves."""
+    probe = "probe-" + secrets.token_hex(8)
+    os.close(os.open(probe, _NEW, 0o600, dir_fd=stage_fd))
+    _rename_noreplace(stage_fd, probe, stage_fd, probe + "-moved")
+    os.unlink(probe + "-moved", dir_fd=stage_fd)
+
+
 def _require_exclusive_renames(stage_fd):
     """Without them an original could be moved onto something."""
-    probe = "probe-" + secrets.token_hex(8)
     try:
-        os.close(os.open(probe, _NEW, 0o600, dir_fd=stage_fd))
-        _rename_noreplace(stage_fd, probe, stage_fd, probe + "-moved")
-        os.unlink(probe + "-moved", dir_fd=stage_fd)
+        _probe_exclusive_rename(stage_fd)
     except OSError:
         raise ApplyError("filesystem") from None
 
@@ -1519,7 +1543,7 @@ def apply(
                         raise ApplyError("incomplete") from None
                     undone = _undo(root_fd, git_fd, record, made, moved)
                     if not undone.cleared:  # its record stays: not finished
-                        raise ApplyError("incomplete")
+                        raise _unfinished(git_fd)
                     journal.remove()
                     _refuse_kept(error, undone)
             if isinstance(error, ApplyError) or not isinstance(error, Exception):
@@ -1636,7 +1660,7 @@ def apply_in_workspace(
         found = _read_journal(git_fd)
         if found is not None and found["state"] != "committed":
             raise ApplyError("interrupted")
-        if not _discard(git_fd, found, {}):
+        if not _discard(git_fd, found, {}, exact=False):
             raise ApplyError("failed")
         plan, record = _preflight(
             root_fd, git_fd, forbidden, writeset, mounts, crlf, head, filemode
@@ -1659,21 +1683,21 @@ def apply_in_workspace(
         except BaseException as error:
             with _uninterrupted():
                 if not touching:
-                    _discard(git_fd, record, {})
+                    _discard(git_fd, record, {}, exact=False)
                 else:
                     # As in ``apply``: undo only what is recorded as unfinished.
                     try:
                         journal(record)
                     except OSError:
                         raise ApplyError("incomplete") from None
-                    undone = _undo(root_fd, git_fd, record, {}, moved)
+                    undone = _undo(root_fd, git_fd, record, {}, moved, exact=False)
                     if not undone.cleared:
                         raise ApplyError("incomplete")
                     _refuse_kept(error, undone)
             if isinstance(error, ApplyError) or not isinstance(error, Exception):
                 raise
             raise ApplyError("failed") from None
-        _discard(git_fd, committed, {})
+        _discard(git_fd, committed, {}, exact=False)
     return _applied(entries)
 
 
@@ -1770,7 +1794,7 @@ def _write_named(root_fd, git_fd, base, record, plan, moved):
                 with _parent(root_fd, op["path"]) as (folder, name):
                     if (info := _lstat(folder, name)) is not None:
                         moved[number] = _identity(info)
-                    _move(folder, name, old_fd, str(number))
+                    _move(folder, name, old_fd, str(number), exact=False)
         _sync(root_fd, git_fd, record)
         nothing_changed()  # an edit may have landed since the check
         # Moved rather than removed, so rolling back restores them exactly.
@@ -1778,7 +1802,7 @@ def _write_named(root_fd, git_fd, base, record, plan, moved):
             enumerate(record["remove"]), key=lambda item: -item[1].count("/")
         ):
             with _parent(root_fd, path) as (above, name):
-                _move(above, name, dirs_fd, str(number))
+                _move(above, name, dirs_fd, str(number), exact=False)
         nothing_changed()
         for path in record["make"]:
             with _parent(root_fd, path) as (above, name):
@@ -1814,6 +1838,7 @@ def recover(project, *, journal=None, check_root=None):
     Without, the checkout's own is followed: for the engine only. Raises
     ApplyError.
     """
+    exact = journal is not None  # the host's: nothing it moves may replace
     with _locked(project, check_root) as (root_fd, git_fd, _):
         staged = _staged(git_fd)
         if journal is None:
@@ -1830,18 +1855,18 @@ def recover(project, *, journal=None, check_root=None):
         gone = True
         if record is None or record["state"] == "committed":
             result["state"] = "clean" if record is None else "applied"
-            gone = _discard(git_fd, record, made)
+            gone = _discard(git_fd, record, made, exact=exact)
             if record is None and not gone:
-                raise ApplyError("incomplete")
+                raise _unfinished(git_fd, exact=exact)
         else:
             with _uninterrupted():
                 undone = _Undone([], [], [], [])
                 # Without it an older release recovered, or it was removed.
                 if staged:
-                    undone = _undo(root_fd, git_fd, record, made, {})
+                    undone = _undo(root_fd, git_fd, record, made, {}, exact=exact)
                     if not undone.cleared:
                         saved = sorted({path for path, _ in undone.saved})
-                        raise ApplyError("incomplete", saved)
+                        raise _unfinished(git_fd, saved, exact=exact)
                 kept = set(undone.replaced + undone.edited)
                 if journal is not None:
                     if missing := [

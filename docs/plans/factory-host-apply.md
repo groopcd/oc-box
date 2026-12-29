@@ -133,8 +133,12 @@ the checkout's staging folder**, which the workspace can change:
   one made outside it. Where the ID cannot be read, nothing is written.
 - **Nothing is replaced**: originals and emptied folders are moved with
   `renameat2(RENAME_NOREPLACE)`, as the workspace can fill a backup slot first.
-  The host refuses a filesystem without it, before anything moves; the
-  workspace's writer looks at the name first there.
+  The host refuses a filesystem without it, before anything moves, and never
+  moves plainly while undoing: where the rename is rejected then, it leaves
+  what it cannot move, keeps the originals and the record, and says so
+  (`stuck`). Only the workspace's writer and its recovery look at the name
+  first and rename plainly. The journal copy in the staging folder is oc-box's
+  own and is still replaced by its next state.
 - **Durability**: the staging folder, what is set aside in it and every folder
   above a changed path are synced once the originals are aside, again before
   the apply is recorded as done, and before recovery drops a backup or the

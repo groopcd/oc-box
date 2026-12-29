@@ -2004,7 +2004,8 @@ class ApplyOutcomeTests(SeamFixture):
         self.assert_checkout_untouched()
 
     def test_only_refusals_about_the_checkout_block_it(self):
-        for code in sorted(set(factory_checkout.REASONS) - {"incomplete", "kept"}):
+        unclear = {"incomplete", "kept", "stuck"}  # the checkout may have changed
+        for code in sorted(set(factory_checkout.REASONS) - unclear):
             with self.subTest(code=code):
                 refusal = factory_checkout.ApplyError(code)
                 self.ctx.write = Mock(side_effect=refusal)
@@ -2025,6 +2026,7 @@ class ApplyOutcomeTests(SeamFixture):
         for failure, detail in (
             (factory_checkout.ApplyError("incomplete"), "recover the apply"),
             (factory_checkout.ApplyError("kept", ["a.py"]), "you changed: a.py"),
+            (factory_checkout.ApplyError("stuck", ["a.py"]), stages.STUCK_TEXT),
             (OSError(), "Unclear result"),
         ):
             with self.subTest(failure=failure):
@@ -2034,6 +2036,34 @@ class ApplyOutcomeTests(SeamFixture):
                 )
                 self.assertIn(detail, self.ctx.details[-1][1])
                 self.ctx.write.assert_called_once_with()
+
+
+class StuckApplyTests(unittest.TestCase):
+    """Where the host left an apply half undone rather than replace anything,
+    the stage says where the originals are."""
+
+    def said(self, run, call):
+        details = []
+
+        def stuck(*args):
+            raise factory_checkout.ApplyError("stuck", ["app.py"])
+
+        ctx = SimpleNamespace(
+            head="a" * 40,
+            progress=lambda stage, detail: details.append(detail),
+            **{call: stuck},
+        )
+        return run(ctx), details[-1]
+
+    def test_the_apply_and_its_recovery_say_it(self):
+        self.assertLessEqual(len(stages.STUCK_TEXT.encode()), protocol.DETAIL_BYTES)
+        for run, call, state in (
+            (stages.run_apply, "write", "uncertain"),
+            (stages.run_recover, "restore", "ready"),
+        ):
+            with self.subTest(call=call):
+                outcome, detail = self.said(run, call)
+                self.assertEqual((outcome.state, detail), (state, stages.STUCK_TEXT))
 
 
 class HostSideTests(unittest.TestCase):
