@@ -325,6 +325,94 @@ class OutputFolderTests(unittest.TestCase):
         self.assertEqual(len(list(moved.iterdir())), 2)
 
 
+class SystemLinkTests(unittest.TestCase):
+    """A home reached through the system's own link, as on Fedora Atomic."""
+
+    setUp = OutputFolderTests.setUp
+    save = OutputFolderTests.save
+
+    def home(self):
+        """``home -> var/home`` below the test's folder."""
+        real = self.root / "var" / "home" / "u"
+        real.mkdir(parents=True)
+        (self.root / "home").symlink_to("var/home")
+        return real
+
+    @contextlib.contextmanager
+    def machine(self, home, root_made):
+        with (
+            patch.dict(os.environ, {"HOME": str(home)}),
+            patch.object(factory_cli, "_only_root_made", root_made),
+        ):
+            yield
+
+    def test_the_systems_link_above_the_home_is_followed(self):
+        real = self.home()
+        linked = self.root / "home" / "u"
+        # Whichever way the home is named, and the folder written.
+        for number, (home, folder) in enumerate(
+            (home, folder) for home in (linked, real) for folder in (linked, real)
+        ):
+            with self.subTest(number), self.machine(home, lambda link: True):
+                self.save(folder / f"shots{number}")
+                saved = list((real / f"shots{number}").iterdir())
+                self.assertEqual(len(saved), 2)
+
+    def test_a_home_that_is_itself_the_systems_link_is_followed(self):
+        real = self.root / "disk" / "u"
+        real.mkdir(parents=True)
+        named = self.root / "home" / "u"
+        named.parent.mkdir()
+        named.symlink_to(real)
+        with self.machine(named, lambda link: True):
+            self.save(named / "shots")
+        self.assertEqual(len(list((real / "shots").iterdir())), 2)
+
+    def test_every_link_anyone_else_could_make_is_still_refused(self):
+        real = self.home()
+        (real / "project").mkdir()
+        (real / "project" / "out").symlink_to(self.elsewhere)
+        (self.root / "alias").symlink_to(self.elsewhere)
+        linked = self.root / "home" / "u"
+        for name, folder, root_made in (
+            # Above the home, but not the system's.
+            ("the user's own", linked / "shots", lambda link: False),
+            # Below the home nothing is followed, whoever made it.
+            ("below the home", linked / "project" / "out", lambda link: True),
+            ("on the way below", linked / "project" / "out" / "new", lambda link: True),
+            # Not on the way to the home.
+            ("beside the way", self.root / "alias" / "shots", lambda link: True),
+        ):
+            with self.subTest(name), self.machine(linked, root_made):
+                with self.assertRaisesRegex(ValueError, "symbolic link"):
+                    self.save(folder)
+        self.assertEqual(list(self.elsewhere.iterdir()), [])
+        self.assertFalse((real / "shots").exists())
+
+    def test_only_roots_link_in_a_folder_only_root_writes_is_the_systems(self):
+        link = Path("/home")
+        for made, holder, mode, system in (
+            (0, 0, 0o755, True),
+            (0, 0, 0o555, True),
+            (1000, 0, 0o755, False),
+            (0, 1000, 0o755, False),
+            (0, 0, 0o775, False),
+            (0, 0, 0o1777, False),
+        ):
+            with (
+                self.subTest(made=made, holder=holder, mode=oct(mode)),
+                patch.object(
+                    factory_cli.os, "lstat", lambda path: SimpleNamespace(st_uid=made)
+                ),
+                patch.object(
+                    factory_cli.os,
+                    "stat",
+                    lambda path: SimpleNamespace(st_uid=holder, st_mode=0o040000 | mode),
+                ),
+            ):
+                self.assertIs(factory_cli._only_root_made(link), system)
+
+
 class Page:
     """A browser that reports ``events`` while the page loads."""
 
