@@ -912,15 +912,17 @@ sandbox in the runs above.
 Where new namespaces may not be used, the real-sandbox tests skip. Ubuntu's
 AppArmor rule does that to programs outside a container, as on a hosted runner:
 run them inside a workspace there. The skip probe writes a new namespace's ID
-maps and makes a mount private, because that rule allows `unshare` itself.
+maps and makes a mount private, because that rule allows `unshare` itself. Only
+a refusal skips; a probe that fails in any other way fails the tests.
 
-**Older kernels, disposable virtual machines, 2026-12-28.** The guests ran the
-`feat/factory-phase9` branch with a workspace made by its own
+**Older kernels, disposable virtual machines, 2026-12-28 and 29.** The guests
+ran the `feat/factory-phase9` branch with a workspace made by its own
 `oc-box create --standalone` under rootless Podman, stock OpenCode 2.6.7 and
 synthetic models; the whole-run smoke used stand-ins for `podman exec`, the
 workspace owner and container identity. A control run lifted only the Unix
 socket rule: the sandboxed command then reached a socket in `/opt`, and with the
-rule it got `EPERM`.
+rule it got `EPERM`. Commits named in the first two entries are the branch's
+before it was rebased onto `657a0ecb`.
 
 - **Debian 13, kernel 6.12.122 (Landlock ABI 6), Debian workspace, `e222509e`
   and `683202c8`:** sandbox tests 50/50. Factory modules: 684 tests, with one
@@ -942,6 +944,41 @@ rule it got `EPERM`.
 One test, the approved package reaching later agents and check copies, failed
 about half of its runs on the Ubuntu guest by timing out. It uses a fake engine
 and failed the same way on unchanged `devel` (`307232ac`).
+
+**arm64, emulated, on the rebased branch.** QEMU full emulation of a Cortex-A72
+(no hardware acceleration), Debian 13, kernel 6.12.122 (Landlock ABI 6),
+rootless Podman 5.4.2, a Debian workspace and the arm64 build of OpenCode 2.6.7.
+The workspace was made by the branch before the rebase; its source was then
+replaced.
+
+- At `b403c92e`, in the workspace: sandbox smoke with dependency preparation
+  60/61, the same Node 24 check failing; whole-run smoke with stand-ins 202/202,
+  showing the sockets warning.
+- At `f937d4f5`, in the workspace: the sandbox and stage test modules, 128
+  tests with one skip (Podman's filter refuses `io_uring`), and the control run
+  as above. Directly on the guest, outside a container: the sandbox module, 53
+  tests with two skips (no writable system folder), among them the refusal of a
+  real `io_uring` ring.
+- Earlier, before the rebase: the first whole-run smoke passed 154/157, as one
+  run had not finished when its check timed out and two cleanup checks then
+  found it; a sandbox test and the sandbox smoke asked for thread stacks smaller
+  than arm64 takes (fixed); and the sandbox, agent and network modules outside a
+  container ran 137 tests with two skips and one failure, the guest having no
+  `npm`.
+
+This shows the sandbox and Factory's arm64 system call table working on an
+emulated 6.12 kernel. It is not a run on arm64 hardware, used no real model
+provider or run started from the host, and ran only the modules and smokes named
+here.
+
+**Kernel 7.3 workspace and restricted Ubuntu guest.** In a 7.3 workspace, where
+Unix sockets stay allowed, the full suite at `f937d4f5` ran 6,135 tests in 292
+modules, 12 skipped. At `b403c92e`, with the same product code, the sandbox,
+Copilot, orchestrator, orchestrator on Copilot, screens, actions, agent MCP and
+TUI smokes passed, and the Studio orchestrator smoke in Chromium only. On an
+Ubuntu 26.04 guest with AppArmor's restriction on, the sandbox, agent, network
+and stage modules of `f937d4f5` outside a container ran 214 tests with 66
+skipped and none failed.
 
 Factory alerts and Factory over SSH (2026-12-28), before their rebase onto the
 merged fix rounds. On `7a943e19` the full suite (6152 tests, 11 skipped, Python
