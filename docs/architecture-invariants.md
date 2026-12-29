@@ -580,7 +580,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Open network access (`OpenProxy`) is for the planner, builders and the
     resolver only, never preparation or checks. The one exception among
     reviewers is the second one of a run started with `reviewer_web`, which gets
-    `webfetch` and open access, or the website gate, and none of the run's local
+    `webfetch` and open access, or the website gate, where OpenCode has a
+    `webfetch` tool (otherwise no network), and none of the run's local
     services (`local` false); it never gets project configuration, setup, MCP,
     a shell or `websearch`, and the user's refusals of pages stay. Otherwise:
     `CONNECT` to any

@@ -41,8 +41,8 @@ If that says *a source checkout*, oc-box runs straight from a git checkout:
 | `oc-box reset` (plain: rebuilds; changing distro or devices needs `--recreate`) | **Deleted** | Kept | Kept |
 | `oc-box reset --cpus/--memory/--swap/--pids-limit` or settings only | Kept (no rebuild) | Kept | Kept |
 | `oc-box purge` | **Deleted** | **Deleted** after a final history sync; kept if that sync fails | Kept |
-| `oc-box purge --delete-sessions` | **Deleted** | **Deleted**, and the host copies of its conversations | Kept |
-| `oc-box purge --all` | **Deleted** | **Deleted**, and the host copies of its conversations | **Deleted** |
+| `oc-box purge --delete-sessions` | **Deleted** | **Deleted**, and the verified host copies of its conversations (others are kept) | Kept |
+| `oc-box purge --all` | **Deleted** | **Deleted**, and the verified host copies of its conversations (others are kept) | **Deleted** |
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to
@@ -261,8 +261,8 @@ holds a one-use token.
 - A new OpenCode release can change its database. `oc-box sync --persisted` and
   recovery after a disconnect then refuse with `database-schema` until `oc-box`
   knows the new layout: run `oc-box upgrade`. Plain `oc-box sync` reads a private
-  copy meanwhile, and the workspace keeps its history. OpenCode 2.7.0 is such a
-  release.
+  copy meanwhile, and the workspace keeps its history. OpenCode 2.7.0 was such a
+  release; this version of `oc-box` knows its tables.
 - When a stop, crash or restart cut work off, `oc-box sync` copies what had
   finished. A conversation too large to copy is skipped and named while the
   others are copied, and `purge` refuses while it cannot be; `oc-box backup`
@@ -273,8 +273,8 @@ holds a one-use token.
   save it with `opencode session export ID` if needed, delete it on the host with
   `opencode session delete ID`, then run `oc-box sync`. OpenCode 1.x copies are
   not checked this way.
-  `purge --delete-sessions` also keeps host copies whose last write it did not
-  verify.
+  `purge --delete-sessions` and `--all` also keep host copies whose last write
+  they did not verify.
 - Quitting OpenCode 2.x while turns, background commands or subagents (yours
   included) are running makes `oc-box` ask whether to wait (Enter) or stop (`s`).
   Closing the terminal window skips that question and the history sync, and
