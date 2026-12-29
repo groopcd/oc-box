@@ -942,7 +942,8 @@ before it was rebased onto `657a0ecb`.
 
 One test, the approved package reaching later agents and check copies, failed
 about half of its runs on the Ubuntu guest by timing out. It uses a fake engine
-and failed the same way on unchanged `devel` (`307232ac`).
+and failed the same way on unchanged `devel` (`307232ac`). The test ended a
+turn before its prompt was sent; fixed in `216cd5c4`.
 
 **arm64, emulated, on the rebased branch.** QEMU full emulation of a Cortex-A72
 (no hardware acceleration), Debian 13, kernel 6.12.122 (Landlock ABI 6),
@@ -978,6 +979,11 @@ TUI smokes passed, and the Studio orchestrator smoke in Chromium only. On an
 Ubuntu 26.04 guest with AppArmor's restriction on, the sandbox, agent, network
 and stage modules of `f937d4f5` outside a container ran 214 tests with 66
 skipped and none failed.
+
+At `7721feac`, which denies `io_uring` on every kernel, the full suite ran 6,138
+tests, 13 skipped, and the sandbox, orchestrator and orchestrator on Copilot
+smokes passed. No ring can be made in that workspace, so there the refusal of
+one is covered only by another anonymous file.
 
 ### Reviewed 5573965 candidate evidence
 
