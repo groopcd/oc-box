@@ -38,7 +38,8 @@ if Pilot is not None:
         """
         await _pause(pilot, delay)
         for _ in range(100):
-            if delay is not None or not _unfinished(pilot.app):
+            # An app asked to exit stops handling messages and never settles.
+            if delay is not None or pilot.app._exit or not _unfinished(pilot.app):
                 return
             if not await pilot._wait_for_screen():
                 return
