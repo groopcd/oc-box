@@ -76,9 +76,10 @@ accepted limit. Known gaps are listed in the
 A Factory alert is one of four fixed sentences, with nothing from a run. In
 Studio over SSH the host refuses Factory's apply, recovery, discard and new agent
 work. It does take an answer to a planner's question, which becomes part of the
-goal, so whoever can use that view can steer planning. That limits this view only: full Studio still has a terminal in the
-workspace, and a tunnel set up by hand to a Studio started without `--ssh` gets no
-limits ([details](docs/cli.md#factory--over-ssh-and-from-a-phone)).
+goal, so whoever can use that view can steer planning. The refusals limit this
+view only: full Studio still has a terminal in the workspace, and a tunnel set up
+by hand to a Studio started without `--ssh` gets no limits
+([details](docs/cli.md#factory--over-ssh-and-from-a-phone)).
 
 By default the host home, host OpenCode DB, private oc-box registry, engine
 socket, SSH agent, desktop sockets, host PID/network namespaces, and host devices
