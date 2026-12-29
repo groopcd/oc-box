@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -1329,30 +1330,58 @@ def _print_held(protocol, runs):
     print("Until it ends, 'oc-box factory serve' is unavailable.")
 
 
-def _only_root_made(link):
-    """Whether only root can have made ``link``: it is root's, in a folder only
-    root writes. oc-box and the workspace run as the user, who can do neither."""
-    made, holder = os.lstat(link), os.stat(link.parent)
-    return made.st_uid == holder.st_uid == 0 and not holder.st_mode & 0o022
+def _is_roots(info):
+    return info.st_uid == 0
 
 
-def _system_link_target(link, depth=8):
-    """Where ``link`` leads, if only root can have made it and every link it leads
-    through; else None."""
-    if not depth or not _only_root_made(link):
-        return None
-    target = Path(os.readlink(link))
-    place = Path(target.anchor) if target.is_absolute() else link.parent
-    for part in target.parts[1:] if target.is_absolute() else target.parts:
-        if part == "..":
-            place = place.parent
-            continue
-        place /= part
-        if place.is_symlink():
-            place = _system_link_target(place, depth - 1)
-            if place is None:
+def _only_root_writes(info):
+    """Whether only root can change the folder ``info`` describes."""
+    return _is_roots(info) and not info.st_mode & 0o022
+
+
+def _system_link_target(link):
+    """Where ``link``, an absolute path, leads if the system set it up, else None:
+    it, and every link it leads through, is root's, below folders that are all,
+    up to ``/``, root's and writable by no one else. oc-box and the workspace run
+    as the user, who can then neither make nor swap any of it. Each folder is
+    held open from its check until what it holds has been read."""
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    held = [os.open(link.anchor, flags)]
+    try:
+        # Of each held folder below the first: its name, and whether it and all
+        # above it are root's alone.
+        names, sound = [], [_only_root_writes(os.fstat(held[0]))]
+        parts, followed = list(link.parts[1:]), 0
+
+        def leave():
+            os.close(held.pop())
+            names.pop()
+            sound.pop()
+
+        while parts:
+            part = parts.pop(0)
+            if part == "..":
+                if names:
+                    leave()
+                continue
+            info = os.stat(part, dir_fd=held[-1], follow_symlinks=False)
+            if not stat.S_ISLNK(info.st_mode):
+                held.append(os.open(part, flags, dir_fd=held[-1]))
+                names.append(part)
+                sound.append(sound[-1] and _only_root_writes(os.fstat(held[-1])))
+                continue
+            followed += 1
+            if followed > 8 or not (sound[-1] and _is_roots(info)):
                 return None
-    return place
+            target = Path(os.readlink(part, dir_fd=held[-1]))
+            if target.is_absolute():
+                while names:
+                    leave()
+            parts[:0] = target.parts[1:] if target.is_absolute() else target.parts
+        return Path(link.anchor, *names)
+    finally:
+        for descriptor in held:
+            os.close(descriptor)
 
 
 def _past_system_links(path):
