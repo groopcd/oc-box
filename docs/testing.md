@@ -1225,6 +1225,8 @@ A new Pilot module imports `tests/tui_test_support.py`, whose pause also handles
 what is still queued, being built or waiting for a redraw, and which turns
 animations off so a widget cannot move under a click. To reproduce a
 load-only failure, replace `textual.pilot.wait_for_idle` with a plain 20 ms sleep.
+A wait for a background step, held request included, only guards against a hang:
+allow it 60 s, not what the step usually takes.
 
 **Stdlib unit/contract layer.** Keep normal non-TUI imports and commands usable
 without Textual/pyte. Cover CLI selectors, optional-dependency diagnostics,

@@ -284,7 +284,7 @@ class DeleteNotificationTests(FastAsyncioTestCase):
 
             def delayed(ident):
                 entered.set()
-                if not release.wait(8):
+                if not release.wait(60):
                     raise AssertionError("Synthetic review gate timed out")
                 return original(ident)
 
@@ -292,7 +292,7 @@ class DeleteNotificationTests(FastAsyncioTestCase):
                 try:
                     app.prepare_delete(store.records["ses_notice_0"], catalog)
                     self.assertTrue(
-                        await asyncio.wait_for(asyncio.to_thread(entered.wait, 6), 7)
+                        await asyncio.wait_for(asyncio.to_thread(entered.wait, 60), 61)
                     )
                     app.query_one("#session-scope", Select).value = "project"
                     await pilot.pause()
