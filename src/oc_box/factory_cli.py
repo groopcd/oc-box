@@ -1329,6 +1329,53 @@ def _print_held(protocol, runs):
     print("Until it ends, 'oc-box factory serve' is unavailable.")
 
 
+def _only_root_made(link):
+    """Whether only root can have made ``link``: it is root's, in a folder only
+    root writes. oc-box and the workspace run as the user, who can do neither."""
+    made, holder = os.lstat(link), os.stat(link.parent)
+    return made.st_uid == holder.st_uid == 0 and not holder.st_mode & 0o022
+
+
+def _system_link_target(link, depth=8):
+    """Where ``link`` leads, if only root can have made it and every link it leads
+    through; else None."""
+    if not depth or not _only_root_made(link):
+        return None
+    target = Path(os.readlink(link))
+    place = Path(target.anchor) if target.is_absolute() else link.parent
+    for part in target.parts[1:] if target.is_absolute() else target.parts:
+        if part == "..":
+            place = place.parent
+            continue
+        place /= part
+        if place.is_symlink():
+            place = _system_link_target(place, depth - 1)
+            if place is None:
+                return None
+    return place
+
+
+def _past_system_links(path):
+    """``path``, absolute, with the system's links above the home folder resolved,
+    as /home -> var/home on Fedora Atomic. Only such a link on the way down to the
+    home folder is followed; any other is left for ``_open_folder`` to refuse."""
+    named = Path(os.path.abspath(os.path.expanduser("~")))
+    home = Path(os.path.realpath(named))
+    above = {*named.parents, *home.parents}
+    resolved = Path(path.anchor)
+    for number, part in enumerate(path.parts[1:], 2):
+        step = resolved / part
+        if step.is_symlink():
+            target = _system_link_target(step)
+            if target != home and target not in home.parents:
+                return step.joinpath(*path.parts[number:])
+            step = target
+        resolved = step
+        if resolved not in above:  # the home folder itself, or off the way to it
+            return resolved.joinpath(*path.parts[number:])
+    return resolved
+
+
 def _open_folder(path):
     """A descriptor of the folder ``path``, absolute and made if missing, reached
     through no symbolic link: what is created relative to it lands there."""
@@ -1375,7 +1422,7 @@ def _save_screenshots(box, ask, selected, folder):
             made = tempfile.mkdtemp(prefix="oc-box-screenshots-")
             folder = os.path.realpath(made)  # TMPDIR may lead through a link
         folder = Path(os.path.abspath(folder))
-        descriptor = _open_folder(folder)
+        descriptor = _open_folder(_past_system_links(folder))
         try:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             for name, png in pictures:
@@ -1389,7 +1436,8 @@ def _save_screenshots(box, ask, selected, folder):
     except OSError as error:
         if error.errno in (errno.ENOTDIR, errno.ELOOP):
             raise box.BoxError(
-                "The screenshot folder must be a folder reached through no symbolic link."
+                "The screenshot folder must be a folder reached through no symbolic "
+                "link, apart from the system's own above your home folder."
             ) from None
         raise box.BoxError(f"Could not save the screenshots: {error.strerror}.") from None
     print(

@@ -3413,14 +3413,15 @@ reads images sees them.  Save them with:
 
 The command writes PNG files that only you can read into ‘FOLDER’, or
 into a new temporary folder, prints their paths and never replaces a
-file.  ‘FOLDER’ is made if its parent exists, and must be reached
-through no symbolic link.  Open them with your image viewer.  Agent code
-drew them: a picture can show anything, including fake oc-box messages,
-and whatever your pages show, secrets too.  The coordinator holds them
-in memory only, at most 1 MiB each and 4 MiB per run.  Like check
-output, they are gone when it restarts and once the run is applied or
-discarded.  Studio, the dashboard and the ‘/factory’ screens show the
-check and its output, not the pictures.
+file.  ‘FOLDER’ is made if its parent exists.  It must be reached
+through no symbolic link, except one the system made above your home
+folder, such as ‘/home’ on Fedora Atomic.  Open them with your image
+viewer.  Agent code drew them: a picture can show anything, including
+fake oc-box messages, and whatever your pages show, secrets too.  The
+coordinator holds them in memory only, at most 1 MiB each and 4 MiB per
+run.  Like check output, they are gone when it restarts and once the run
+is applied or discarded.  Studio, the dashboard and the ‘/factory’
+screens show the check and its output, not the pictures.
 
 The browser is Chromium from a package of the workspace's distribution,
 installed in the workspace like any system package; ‘oc-box reset’
@@ -8914,20 +8915,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options302092
-Node: Lifecycle and persistence407189
-Node: Distribution images410628
-Node: Sessions and recovery416287
-Node: Devices and host permissions423375
-Node: Resource reports425732
-Node: Configuration and environment428094
-Node: Files449285
-Node: Exit status460283
-Node: Examples461691
-Node: Troubleshooting463859
-Node: Installation and manuals477361
-Node: Authors and license488152
-Node: See also488759
+Node: Options302181
+Node: Lifecycle and persistence407278
+Node: Distribution images410717
+Node: Sessions and recovery416376
+Node: Devices and host permissions423464
+Node: Resource reports425821
+Node: Configuration and environment428183
+Node: Files449374
+Node: Exit status460372
+Node: Examples461780
+Node: Troubleshooting463948
+Node: Installation and manuals477450
+Node: Authors and license488241
+Node: See also488848
 
 End Tag Table
 

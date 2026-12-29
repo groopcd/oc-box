@@ -3085,7 +3085,8 @@ oc-box factory screenshots RUN_ID CHECK --output FOLDER
 
 The command writes PNG files that only you can read into `FOLDER`, or into a new
 temporary folder, prints their paths and never replaces a file. `FOLDER` is made
-if its parent exists, and must be reached through no symbolic link. Open them with
+if its parent exists. It must be reached through no symbolic link, except one the
+system made above your home folder, such as `/home` on Fedora Atomic. Open them with
 your image viewer. Agent code drew them: a picture can show anything, including
 fake oc-box messages, and whatever your pages show, secrets too. The coordinator
 holds them in memory only, at most 1 MiB each and 4 MiB per run. Like check

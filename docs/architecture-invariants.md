@@ -550,7 +550,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     image escape sequences. The host chooses file names and writes them private
     without replacing, only on the user's command, with a warning that agent code
     drew them. It opens the folder through no symbolic link and creates them
-    relative to that descriptor. Nothing opens them on its own.
+    relative to that descriptor. The one exception is a link root made, in a
+    folder only root writes, on the way down to the home folder: neither agents
+    nor the project can make one. Never follow a link below the home folder.
+    Nothing opens the pictures on its own.
 
 - **Factory model relay and keys (`factory_relay.py`, `factory_engine.py`):**
   The relay holds the model key outside every sandbox; an agent holds only its
