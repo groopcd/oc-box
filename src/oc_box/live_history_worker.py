@@ -644,6 +644,8 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                 "session_share",
                 "space",
                 "todo",
+                "tool_blob",
+                "tool_state",
                 "workspace",
                 "worktree",
                 "__drizzle_migrations",

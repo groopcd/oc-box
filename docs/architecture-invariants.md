@@ -843,7 +843,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     use its slot, so the saved head stays readable after a crash at any point.
     Round agents have folders of their own (`-r<n>`), since earlier folders can
     hold results, and share the round's allowance, not the run's budget.
-  - A fix round is started only by the user (`orch_fix`, which names the result's
+  - A fix round is never started by itself: the user starts it, or a program in
+    the workspace through the `/factory` channel (`orch_fix`, which names the result's
     `head` and the round, so a repeated request starts no other), for any result
     still in memory and not applied, `ROUNDS` times. Without a failed check or
     requested changes it needs a message (`needs_message`), comments or picked
@@ -1133,6 +1134,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   exact patch on both sides; a shared series is not a patch-mismatch waiver or
   untested-future-native acceptance. Prereleases, modified/malformed identities,
   and unknown minor/major series refuse.
+- A new native table goes into the reader's `_AUDITED_2X_TABLES` and the
+  change-detection worker's `known_non_history` only after an audit of what it
+  holds (secrets included), whether native export and import carry it, and what
+  fork, move and delete do with it. Until then `sync --persisted`, recovery and
+  guarded purge refuse the store (plain `sync` reads a private copy), and a new
+  table with a session or message column turns change detection off, so every
+  sync exports every conversation.
+  `tool_state`/`tool_blob` (2.7.0) cache offered tool definitions; export
+  carries none of it, so change detection ignores them.
 - Only inside one post-stop Reader export pass, a positive destination version
   probe may be reused for the same current runtime admission and rechecked
   pinned host descriptor/identity/digest, exact patch, and fenced environment.
@@ -1593,7 +1603,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   stable V2 releases, attached clients may select an open root from a fresh
   report with tabs enabled from the exact owner TUI, verified through the same
   private service. That report does not replace the owner's saved binding.
-  The separately qualified 2.6.7 attachment fallback can replace an ineligible
+  The separately qualified 2.6.7 and 2.7.0 attachment fallback can replace an ineligible
   published default with the first saved-tab root verified by the same service.
   It cannot replace native Home, supersede a usable live report, or update the
   owner's published binding.

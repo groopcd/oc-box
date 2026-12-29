@@ -74,12 +74,19 @@ Factory alerts and Factory in Studio over SSH were checked in a disposable
 Tumbleweed virtual machine with a scripted model; the [testing
 record](testing.md#factory-orchestrator-and-agent-sandbox) says what was seen.
 
-Not yet published, or checked with a real model: your
+Not checked with a real model: your
 required checks, a second reviewer model and its web access, saved run reports
 and what they bring back after a restart, questions before a plan, and comments
 on plans and diffs. Check verdicts are what
 the workspace container reports, a
-[known, accepted limit](cli.md#factory--checks-reviews-and-apply).
+[known, accepted limit](cli.md#factory--checks-reviews-and-apply). Required
+checks, the second reviewer, saved reports, planner questions and comments passed
+a disposable openSUSE Tumbleweed virtual machine check with SELinux enforcing and
+a scripted model at `af82b1de`; this is not a release host acceptance.
+
+Factory on Linux 6.12 to 7.0 and on arm64 was checked in Debian 13 and Ubuntu
+26.04 virtual machines and on an emulated arm64 machine, not on arm64 hardware;
+see the [testing record](testing.md#factory-orchestrator-and-agent-sandbox).
 
 Not established: any real API-key provider, GitHub Copilot Enterprise, release
 acceptance on hosts other than openSUSE Tumbleweed, logout survival, and large

@@ -84,6 +84,14 @@ hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL)"""
 CODEMODE_REPL_BLOB_REF_SCHEMA = """CREATE TABLE codemode_repl_blob_ref (
 session_id TEXT NOT NULL, hash TEXT NOT NULL,
 PRIMARY KEY (session_id, hash))"""
+# Native migration 20261228052453_tool_state.
+TOOL_BLOB_SCHEMA = """CREATE TABLE `tool_blob` (
+`hash` text PRIMARY KEY, `value` text NOT NULL)"""
+TOOL_STATE_SCHEMA = """CREATE TABLE `tool_state` (
+`session_id` text PRIMARY KEY, `model` text NOT NULL,
+`epoch_start` integer NOT NULL, `baseline` text NOT NULL, `changes` text NOT NULL,
+CONSTRAINT `fk_tool_state_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`)
+REFERENCES `session_v2`(`id`) ON DELETE CASCADE)"""
 DATA = {
     "id": "synthetic-workspace",
     "container": "a" * 64,
@@ -1117,6 +1125,49 @@ class JobMetadataGuardTests(unittest.TestCase):
                 with self.connect() as connection:
                     connection.executescript(sql)
                 self.assert_pre_native_refusal(category, version="2.5.0")
+
+    def test_27_reader_accepts_tool_state_tables_and_refuses_their_drift(self):
+        def build(change=""):
+            self.database.unlink(missing_ok=True)
+            with self.connect() as connection:
+                for schema in (SCHEDULE_SCHEMA, JOB_SCHEMA, KV_SCHEMA):
+                    connection.execute(schema)
+            self.audited_250_database()
+            with self.connect() as connection:
+                connection.execute(TOOL_BLOB_SCHEMA)
+                connection.execute(TOOL_STATE_SCHEMA)
+                connection.execute(
+                    "INSERT INTO tool_blob VALUES ('" + "a" * 64 + "', '{}')"
+                )
+                connection.execute(
+                    "INSERT INTO tool_state VALUES ('ses_1', 'fixture/model', 0, "
+                    "'[]', '[]')"
+                )
+                connection.executescript(change)
+
+        build()
+        reader._check_database(self.database, version="2.7.0")
+        faults = (
+            ("state-without-blob", "DROP TABLE tool_blob"),
+            ("blob-without-state", "DROP TABLE tool_state"),
+            ("state-extra-column", "ALTER TABLE tool_state ADD COLUMN extra TEXT"),
+            ("blob-extra-column", "ALTER TABLE tool_blob ADD COLUMN extra TEXT"),
+            (
+                "state-nullable-column",
+                "DROP TABLE tool_state; CREATE TABLE tool_state (session_id text "
+                "PRIMARY KEY, model text, epoch_start integer NOT NULL, "
+                "baseline text NOT NULL, changes text NOT NULL)",
+            ),
+            (
+                "blob-without-key",
+                "DROP TABLE tool_blob; "
+                "CREATE TABLE tool_blob (hash text NOT NULL, value text NOT NULL)",
+            ),
+        )
+        for label, sql in faults:
+            with self.subTest(fault=label):
+                build(sql)
+                self.assert_pre_native_refusal("database-schema", version="2.7.0")
 
     def test_241_checks_native_blob_retention_before_both_stores(self):
         self.audited_241_database()

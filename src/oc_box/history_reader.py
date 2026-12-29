@@ -362,6 +362,8 @@ _AUDITED_2X_TABLES = frozenset(
         "session_part",
         "session_v2",
         "space",
+        "tool_blob",
+        "tool_state",
         "workspace",
         "worktree",
     )
@@ -409,6 +411,9 @@ def audited_disconnect(version):
 _CODEMODE_REPL_TABLES = frozenset(
     ("codemode_repl_session", "codemode_repl_blob", "codemode_repl_blob_ref")
 )
+# Which tool definitions each conversation's model was offered. Native export
+# carries none of it, import creates none, and the row goes with its session.
+_TOOL_STATE_TABLES = frozenset(("tool_blob", "tool_state"))
 _LEGACY_TABLES = frozenset(("session", "message", "part", "session_share", "todo"))
 _LEGACY_DRIZZLE_TABLE = "__drizzle_migrations"
 _LEGACY_DRIZZLE_COLUMN_TYPES = {
@@ -1060,6 +1065,25 @@ def _check_2x_capability_tables(connection):
         }
         if ref_pks.get("session_id") != 1 or ref_pks.get("hash") != 2:
             raise Refusal("database-schema")
+    if names & _TOOL_STATE_TABLES:
+        if not _TOOL_STATE_TABLES <= names:
+            raise Refusal("database-schema")
+        _table_schema(
+            connection,
+            "tool_blob",
+            _columns(primary="hash", text="value"),
+            "database-schema",
+        )
+        _table_schema(
+            connection,
+            "tool_state",
+            _columns(
+                primary="session_id",
+                text="model baseline changes",
+                integers="epoch_start",
+            ),
+            "database-schema",
+        )
     if "env_secret" in names:
         _table_schema(
             connection,

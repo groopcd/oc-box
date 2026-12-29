@@ -385,7 +385,7 @@ def exercise(binary, root, *, probe=False):
                 snapshot(), inventory(), closed, directory=str(project)
             )
             require(selected == keep, "Closed newest root remained a default.")
-            if release == "2.6.7":
+            if release in native_tabs.ATTACH_SAVED_TAB_RELEASES:
                 owner = workspace_service.Owner(box, root / "fixture.json", data)
                 owner.connection = connection
                 owner.publish(closed)
@@ -408,14 +408,14 @@ def exercise(binary, root, *, probe=False):
                 process.x_close(0)
                 process.wait(lambda: snapshot().tabs == (), "last X close")
             state = snapshot()
-            if release == "2.6.7":
+            if release in native_tabs.ATTACH_SAVED_TAB_RELEASES:
                 with patch.object(box, "run", side_effect=local_exec):
                     require(
                         owner.default_session(admission=True) is None,
-                        "2.6.7 offered an attachment after all tabs were closed.",
+                        f"{release} offered an attachment after all tabs were closed.",
                     )
                 print(
-                    "PASS: 2.6.7 attachment verifies the saved replacement and "
+                    f"PASS: {release} attachment verifies the saved replacement and "
                     "returns no default after the final tab closes.",
                     flush=True,
                 )

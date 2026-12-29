@@ -494,14 +494,15 @@ class ServerSetupTests(AgentFixture):
     def test_a_server_that_will_not_start_leaves_its_cause(self):
         self.checkout()
         (self.project / "serve").write_text(
-            "case $SERVE in abort) kill -ABRT $$;; exit) exit 3;; *) sleep 30;; esac\n"
+            "case $SERVE in signal) kill -USR1 $$;; exit) exit 3;; *) sleep 30;; esac\n"
         )
         git(self.project, "add", "serve")
         git(self.project, "commit", "-qm", "failing server")
         factory_sandbox.take_notes()
         factory_sandbox._NOTED.clear()
         for mode, cause in (
-            ("abort", "SIGABRT"),
+            # A signal that dumps core makes the host report a bash crash.
+            ("signal", "SIGUSR1"),
             ("exit", "exit"),
             ("sleep", "timeout"),
         ):

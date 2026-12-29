@@ -503,13 +503,13 @@ model selections retain their deliberate selection behavior; ‘--new’
 starts another conversation in the same environment.  On other stable
 OpenCode 2.x releases, additional clients can also select an open root
 when the workspace's running terminal reports verified tabs.  For
-OpenCode 2.6.7 attachment, if that report is unavailable, the running
-service verifies a replacement from the saved tabs in tab order when the
-original session is no longer an eligible open root.  Without a verified
-open default, the terminal offers native Home or the session picker.
-Historical sessions aren't chosen for an attached client just because
-they were used recently.  Archived roots remain synchronized but are
-never chosen automatically.
+OpenCode 2.6.7 and 2.7.0 attachment, if that report is unavailable, the
+running service verifies a replacement from the saved tabs in tab order
+when the original session is no longer an eligible open root.  Without a
+verified open default, the terminal offers native Home or the session
+picker.  Historical sessions aren't chosen for an attached client just
+because they were used recently.  Archived roots remain synchronized but
+are never chosen automatically.
 
      mkdir -p ~/devel/demo
      oc-box --project ~/devel/demo
@@ -1196,11 +1196,12 @@ and final stop verification.  The lease checks the exact native process
 and verifies the closed-world SQLite schema and startup capabilities
 (audited table inventory, virtual/shadow table rejection, migration
 journal structure, ‘space’ epoch and ‘blob_v2’ safety, audited
-‘artifact’ and ‘codemode_repl_*’ schemas, ‘blobs/’ integrity, and
-absence of persisted push, workspace, video, machine, scheduler, job,
-inbox, or active execution state).  Every active non-global project's
-canonical checkout must be the existing verified project bind, so native
-startup cannot sweep an unrelated checkout.
+‘artifact’, ‘codemode_repl_*’ and ‘tool_state’/‘tool_blob’ schemas,
+‘blobs/’ integrity, and absence of persisted push, workspace, video,
+machine, scheduler, job, inbox, or active execution state).  Every
+active non-global project's canonical checkout must be the existing
+verified project bind, so native startup cannot sweep an unrelated
+checkout.
 
 A store that does not pass those checks, for example because it holds
 queued or scheduled work, is read from a private copy instead.  A native
@@ -1467,8 +1468,9 @@ and says that the original transcript could not be verified.  Messages
 you send still reach the session; use ‘--read-only’ or the default mode
 to read it.  ‘--no-open’ prints the one-use Studio link without
 launching a host browser, and ‘--port N’ selects the manager loopback
-port (‘0’ by default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive
-terminal) to disconnect Studio cleanly.
+port (‘0’ by default; with ‘--ssh’, port N+1 is used too).  Press
+‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to disconnect Studio
+cleanly.
 
 The one-use link waits about 30 seconds for a browser to connect, or 5
 minutes with ‘--ssl’, ‘--ssh’ or ‘--ssh-host’.  If none finishes
@@ -1691,7 +1693,14 @@ For supported native owners, an eligible live-sync failure can trigger
      profile with the same shell/subagent recovery and the 2.5.x checks.
      This selects the checks; it does not certify untested releases.
      Prereleases, build suffixes and ‘3.x’ do not inherit these
-     contracts.
+     contracts.  OpenCode 2.7.0 adds the ‘tool_state’ and ‘tool_blob’
+     tables, which record the tool definitions a model was offered.
+     They are accepted when both have their audited columns, and are not
+     part of conversation history.  Until ‘oc-box’ knows the tables of a
+     newer release, ‘sync --persisted’, recovery after a disconnect and
+     guarded purge refuse its store with ‘database-schema’, while plain
+     ‘sync’ reads a private copy instead.  The workspace keeps its
+     history.
 
 Other native integrations retain their independently documented version
 limits.
@@ -2325,9 +2334,10 @@ tasks, builder agents work in parallel, each on its own sandboxed copy
 of your committed files, and the combined changes are checked and
 reviewed.  Nothing reaches your project until you apply it.  You can
 give a result another round: to fix failed checks or objections, to move
-it onto a newer commit or to verify it again.  Each starts only when you
-ask; see ‘factory — fix rounds’ and ‘factory — moving and verifying
-again’.
+it onto a newer commit or to verify it again.  None starts by itself,
+but while ‘/factory’ is open a program in the workspace can start one
+too; see ‘factory — the ’/factory‘ screens’, ‘factory — fix rounds’ and
+‘factory — moving and verifying again’.
 
 The syntax is ‘oc-box factory ACTION’.  Each action accepts ‘--project
 PATH’ or ‘--workspace ID’ after the action name, and otherwise selects
@@ -2359,9 +2369,10 @@ There is no weaker fallback.  If any part of the sandbox cannot be set
 up, the run fails with a fixed reason, for example that the agent
 sandbox needs Linux 6.12 or later, and no agent runs.  ‘auto’
 permissions and starting right away change nothing about this.  Whole
-runs have been exercised with rootless Podman on openSUSE Tumbleweed
-only.  The agent sandbox was also checked inside workspaces on Debian 13
-and Ubuntu 26.04 hosts.  Other systems may restrict user namespaces.
+runs have been exercised with rootless Podman on openSUSE Tumbleweed and
+Fedora.  The agent sandbox was also checked inside workspaces on Debian
+13 and Ubuntu 26.04 hosts, and on arm64 only on an emulated machine, not
+on real hardware.  Other systems may restrict user namespaces.
 
 Ubuntu restricts them for ordinary programs through AppArmor.  On 26.04
 that does not stop a rootless Podman workspace, whose runtime ‘crun’ is
@@ -2411,7 +2422,7 @@ coordinator when needed, so ‘oc-box factory serve’ is not required.
      oc-box factory answer RUN_ID q1 once
      oc-box factory diff RUN_ID
      oc-box factory fix RUN_ID --confirm
-     oc-box factory move RUN_ID --confirm    # after HEAD moved
+     oc-box factory move RUN_ID --confirm    # after apply found HEAD moved
      oc-box factory apply RUN_ID --head HEAD_COMMIT
 
 Options of ‘goal’:
@@ -2599,7 +2610,7 @@ workspace; see ‘factory — the /factory screens’.
 The planner, builders, the conflict resolver and the fixer can reach
 every public website and server, on any port, over HTTPS or plain HTTP,
 without asking you, in both permission modes.  Reviewers and checks have
-no network.
+no network, except the second reviewer with ‘--reviewer-web’.
 
    • Each agent keeps a private network of its own.  Name lookups work
      inside it, and traffic leaves through a proxy set in the
@@ -3012,12 +3023,13 @@ the agents' sandboxes, can use what these screens use.  It can start
 Factory and paid runs on your host, also with a second reviewer model or
 web access for reviewer 2, read runs, **approve plans and answer
 permission questions and package and service requests, those for system
-packages included**, message, stop, retry, start fix rounds, moves and
-verifications, discard and remove finished runs.  Its runs keep the
-workspace running until they end; one that waits for you or is paused
-does not end by itself, and ‘oc-box stop’ ends it.  It can also draw a
-look-alike over your terminal.  It cannot confirm an apply, or start a
-run with ‘--supervisor-installs’.
+packages included**, ask for plan changes, answer planner questions,
+message, stop, retry, start fix rounds, moves and verifications, discard
+and remove finished runs.  Its runs keep the workspace running until
+they end; one that waits for you or is paused does not end by itself,
+and ‘oc-box stop’ ends it.  It can also draw a look-alike over your
+terminal.  It cannot confirm an apply, or start a run with
+‘--supervisor-installs’.
 
 To turn this off, save ‘oc-box preferences --factory off’ for the
 workspace, or start once with ‘--no-factory’; there is then no
@@ -3095,11 +3107,11 @@ the page shows the command to run on the computer.
 **This limits Factory's view, not the phone.** Full Studio also has Chat
 and a terminal in the workspace, where your project is writable.  While
 a window offers ‘/factory’, a program in that terminal can also use the
-window's channel to start runs, approve plans, answer and discard (not
-apply).  Whoever holds an unlocked phone with Studio open can change
-your checkout.  And a tunnel you set up by hand to a Studio started
-without ‘--ssh’ gets no limits at all: the option chooses what Studio
-offers, it is not access control.
+window's channel to start runs and rounds, approve plans, answer, retry,
+stop, discard and remove runs (not apply).  Whoever holds an unlocked
+phone with Studio open can change your checkout.  And a tunnel you set
+up by hand to a Studio started without ‘--ssh’ gets no limits at all:
+the option chooses what Studio offers, it is not access control.
 
 **From a phone.** You need an SSH app that forwards local ports; Android
 with Termux is the intended setup, and iOS is not tested.
@@ -3350,10 +3362,11 @@ secret that any of those quotes is in the report.
 
 Turning reports off keeps what exists.  The newest 50 are kept.
 ‘delete-run’, ‘clear-finished’ and making room for new runs keep them;
-‘purge’ and uninstall remove them.  Full backups include them,
-encrypted, and a restore does not bring them back.  Nothing inside the
-workspace can turn reports on, read them or remove them.  A report that
-cannot be written adds a line to the run's notes and stops nothing.
+‘purge’ and uninstall remove them.  Workspace backups, ‘--portable’ ones
+too, include them, encrypted, and a restore does not bring them back.
+Nothing inside the workspace can turn reports on, read them or remove
+them.  A report that cannot be written adds a line to the run's notes
+and stops nothing.
 
 While reports are on, a result that was ready, or kept work, when
 Factory restarted shows its review notes, findings, earlier objections
@@ -3411,8 +3424,8 @@ not object to what you asked for.  Every result and apply screen lists
 those messages, since a program in the workspace can start rounds too;
 after a Factory restart only with saved run reports on.  A run can have
 two fix rounds, and each has an allowance of its own: 150 model requests
-and 4 million tokens.  Only you start a round; nothing starts one by
-itself.
+and 4 million tokens.  Nothing starts a round by itself: you start it,
+or a program in the workspace does through the ‘/factory’ channel.
 
 A run can have at most six rounds in all: fix rounds, moves and
 verifications together, however they are started, also when they fail or
@@ -3483,10 +3496,11 @@ the engine or container was lost before it could, the work stays
 readable, and ‘show’ says why nothing more is offered.
 
 Each move and each verification has an allowance of its own, 150 model
-requests and 4 million tokens, and you start each one yourself.  They
-count toward the run's six rounds (see ‘factory — fix rounds’).  Like
-fix rounds, they are offered only while the run's results are in memory,
-so not after Factory restarts.
+requests and 4 million tokens, and none starts by itself; a program in
+the workspace can start one through the ‘/factory’ channel.  They count
+toward the run's six rounds (see ‘factory — fix rounds’).  Like fix
+rounds, they are offered only while the run's results are in memory, so
+not after Factory restarts.
 
 4.32 factory — closing, quitting and stopping
 =============================================
@@ -3520,14 +3534,15 @@ depends on the system and has not been tested.
 
 The coordinator saves only run facts, such as state, models, commits and
 check and review verdicts, in ‘orch-v1.json’, which runs had a check
-replaced, in ‘replaced-v1.json’, and which required checks each result
-passed, in ‘required-verified.json’.  An earlier release reads a run
-with a replaced check as one whose checks failed, so it cannot apply it.
-Goals, titles, plans, notes, questions, transcripts, check output and
-review findings are held in memory only, except in a saved run report
-that you turned on (see ‘factory — saved run reports’).  Changes waiting
-to be applied, and those of runs whose checks failed, are kept in the
-workspace's private home.
+replaced, in ‘replaced-v1.json’, which required checks each result
+passed, in ‘required-verified.json’, and how many rounds each run had
+and how the latest ended, in ‘rounds-v1.json’.  An earlier release reads
+a run with a replaced check as one whose checks failed, so it cannot
+apply it.  Goals, titles, plans, notes, questions, transcripts, check
+output and review findings are held in memory only, except in a saved
+run report that you turned on (see ‘factory — saved run reports’).
+Changes waiting to be applied, and those of runs whose checks failed,
+are kept in the workspace's private home.
 
 While the container keeps running, the coordinator stays as long as a
 run is unfinished or keeps work after failed checks, including one whose
@@ -3695,7 +3710,8 @@ Not protected:
      above with any key written in them, and, for builders, the command
      lines and environment variables of the local servers you listed.
      The planner, builders, the conflict resolver and the fixer can also
-     send it to any public server.
+     send it to any public server, and with ‘--reviewer-web’ so can the
+     second reviewer.
    • ‘ask’ does not ask about every change.  Writes by MCP or plugin
      tools your rules allow, and edits of scripts that the project's
      existing configuration runs, need no approval.
@@ -8848,20 +8864,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options298571
-Node: Lifecycle and persistence403668
-Node: Distribution images407107
-Node: Sessions and recovery412766
-Node: Devices and host permissions419854
-Node: Resource reports422211
-Node: Configuration and environment424573
-Node: Files445764
-Node: Exit status456762
-Node: Examples458170
-Node: Troubleshooting460338
-Node: Installation and manuals473840
-Node: Authors and license484631
-Node: See also485238
+Node: Options299822
+Node: Lifecycle and persistence404919
+Node: Distribution images408358
+Node: Sessions and recovery414017
+Node: Devices and host permissions421105
+Node: Resource reports423462
+Node: Configuration and environment425824
+Node: Files447015
+Node: Exit status458013
+Node: Examples459421
+Node: Troubleshooting461589
+Node: Installation and manuals475091
+Node: Authors and license485882
+Node: See also486489
 
 End Tag Table
 
