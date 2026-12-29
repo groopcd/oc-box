@@ -824,7 +824,7 @@ Permissions decide what builders, and the agent that resolves conflicts, may do 
 @code{auto}: what your rules ask about is allowed without asking.
 @end itemize
 
-With @code{ask}, links made after an agent starts are **not** looked at. A command you approved, a test, or a script of a plugin or MCP server can make one, and writes through it are then not asked about, even into the agent's own settings. Where Factory cannot read the links of a copy, or would have to confirm too many of them, every edit needs your approval.
+With @code{ask}, links made after an agent starts are **not** looked at. A command you approved, a test, or a script of a plugin or MCP server can make one, and writes through it are then not asked about, even into the agent's own settings. Where Factory cannot read the links of a copy, cannot judge them in time, or would have to confirm too many of them, every edit of that agent needs your approval, and each is covered by a @code{run} answer only under its exact name.
 
 In both modes what your rules deny stays denied, and agents cannot put free-form questions to you or use image generation or classification tools. Requests for packages and services are decided separately; see @code{factory — package and service requests}.
 
@@ -1094,7 +1094,7 @@ Two reviewer agents then read the project as it was before the changes, together
 
 Reviewers have no network. With @code{--reviewer-web}, the second one alone may fetch web pages (@code{webfetch}), with open network access, or a question per website where Factory asks about each; it gets no web search, shell, setup, MCP server or local service, and your rules that refuse pages stay. A page can mislead it, and it can send out what it reads, which includes the changes and project files. The first reviewer stays without network, and any reviewer's requested changes need your confirmation, so the second one cannot lift the first one's objection. The run says that reviewer 2 has web access, and its notes start @code{Had web access.}
 
-This needs OpenCode's @code{webfetch} tool, which Factory looks for when it starts planning. OpenCode 2.7 has none, and the second reviewer is not given Code Mode in its place, because Code Mode can send data. There the run warns that reviewer 2 has no web access, and it reviews like the first one, without network; nothing then says that it had web access. The run is not refused.
+This needs OpenCode's @code{webfetch} tool, which Factory looks for when it starts planning. OpenCode 2.7 has none, and the second reviewer is not given Code Mode in its place, because Code Mode can send data. There, and where your rules refuse @code{webfetch} altogether, the run warns that reviewer 2 has no web access, and it reviews like the first one, without network; nothing then says that it had web access. The run is not refused.
 
 Results also show the final replies of the builders, the resolver and fixers, where bugs they found and did not fix are said first. They are the agents' own claims, not checked, and are kept only while the coordinator runs.
 

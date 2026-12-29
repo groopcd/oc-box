@@ -1379,7 +1379,7 @@ class Engine:
             "prepared": all(step.returncode == 0 for step in steps),
             "left_out": [text[:300] for text in left_out[:32]],
         }
-        if agent.linked not in ((), ("*",)):  # no grant of "*" may cover these
+        if agent.linked:  # ``*`` too: no grant for every edit may cover these
             opened["linked"] = list(agent.linked)
         if args.get("webfetch"):  # asked where the run wants it for a reviewer
             opened["webfetch"] = agent.webfetch()

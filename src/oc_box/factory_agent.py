@@ -573,6 +573,7 @@ AGENT_BOX = "/*/box/*"
 # What is read of a copy's links, and confirmed of them, before none of it counts.
 _SCAN_ENTRIES, _SCAN_SECONDS, _SCAN_LINKS = 1_000_000, 60, 20_000
 _LINKED, _LINKED_CHARS = 500, 100_000  # the latter fits an engine reply
+_JUDGE_SECONDS = 20
 
 
 def wildcard(value, pattern):
@@ -616,8 +617,19 @@ def linked_configuration(links):
     """Further patterns of configuration that a checkout's symbolic links make:
     what linked configuration points at, links that lead to configuration, and
     links that lead out of the checkout, as an edit is named by the path the agent
-    used. ``links`` is a list of [path, target]; when it is not one, or too much
-    would have to be confirmed, every edit is."""
+    used. ``links`` is a list of [path, target]; when it is not one, too much
+    would have to be confirmed or judging takes too long, every edit is."""
+    try:
+        return _judged(links, time.monotonic() + _JUDGE_SECONDS)
+    except TimeoutError:
+        return ("*",)
+
+
+def _judged(links, deadline):
+    def in_time():
+        if time.monotonic() > deadline:
+            raise TimeoutError
+
     if not (
         isinstance(links, list)
         and all(
@@ -634,6 +646,7 @@ def linked_configuration(links):
         """``path`` with every link in it followed, or None outside the checkout."""
         done, parts, hops = [], path.split("/"), 0
         while parts:
+            in_time()
             part, current = parts.pop(0), ""
             if part == "..":
                 if not done:
@@ -665,11 +678,13 @@ def linked_configuration(links):
     while queue and len(leaving) <= _LINKED:
         parts = queue.pop().split("/")
         for depth in range(len(parts)):  # every folder that holds it
+            in_time()
             for path in leading.pop("/".join(parts[:depth]), ()):
                 leaving.add(path)
                 queue.append(path)
     found = sorted(leaving)
     while pending and len(found) <= _LINKED:
+        in_time()
         target = followed(pending.pop())
         if target is None or target in found:
             continue
@@ -711,8 +726,8 @@ def _copy_links(checkout):
                         target = os.readlink(entry.path)
                         f"{path}{target}".encode()  # else no rule can name it
                         links.append([path, target])
-                    # What is reached through .git is configuration by its name.
-                    elif entry.name != ".git" and entry.is_dir(follow_symlinks=False):
+                    # .git folders too: a path through one can leave the copy.
+                    elif entry.is_dir(follow_symlinks=False):
                         folders.append(path + "/")
                     if entries > _SCAN_ENTRIES or len(links) > _SCAN_LINKS:
                         return None

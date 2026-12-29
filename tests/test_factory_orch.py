@@ -942,6 +942,30 @@ class RunTests(OrchestratorCase):
             lambda: "queued" not in [a["state"] for a in self.view(second)["agents"]]
         )
 
+    def test_no_grant_for_every_edit_covers_an_agent_whose_links_are_unknown(self):
+        def opened(link, args):
+            self.engines.agents[link.run, args["agent"]] = [link, args, 0]
+            reply = {"commit": BASE, "dirty": False, "prepared": True}
+            if args["agent"] == "t2":  # the engine could not judge its links
+                reply["linked"] = ["*"]
+            return reply
+
+        self.engines.override["open"] = opened
+        run_id = self.building()
+        self.request("per_1", "src/a.py", ["*"], action="edit")
+        run = self.until(lambda: (r := self.view(run_id))["requests"] and r)
+        self.call(
+            "orch_answer",
+            run_id=run_id,
+            request_id=run["requests"][0]["id"],
+            answer="run",
+            message="",
+        )
+        self.until(lambda: len(self.engines.called("permission")) == 1)
+        self.request("per_2", "src/b.py", ["*"], agent="t2", action="edit")
+        run = self.until(lambda: (r := self.view(run_id))["requests"] and r)
+        self.assertEqual(run["requests"][0]["patterns"], ["src/b.py"])
+
     def test_no_grant_for_every_edit_covers_a_link_an_agents_copy_holds(self):
         def opened(link, args):
             self.engines.agents[link.run, args["agent"]] = [link, args, 0]
@@ -2753,6 +2777,27 @@ class ReviewerWebTests(ReviewedCase):
                 if not found:
                     read_only = factory_orch.session_rules("read-only")
                     self.assertEqual(second["rules"], read_only)
+
+    def test_rules_that_refuse_every_page_give_no_reviewer_the_web(self):
+        def rule(effect, resource="*"):
+            return {"action": "webfetch", "resource": resource, "effect": effect}
+
+        everything = {"action": "*", "resource": "*", "effect": "allow"}
+        for rules, web in (
+            ([everything, rule("deny")], False),
+            ([everything, {"action": "*", "resource": "*", "effect": "deny"}], False),
+            # Some pages may still be fetched.
+            ([everything, rule("deny"), rule("ask", "https://ok.example/*")], True),
+            ([everything, rule("deny", "https://blocked.example/*")], True),
+        ):
+            with self.subTest(rules=rules):
+                reply = {"rules": rules}
+                self.engines.override["rules"] = lambda link, args, r=reply: r
+                run_id = self.start(reviewer_web=True)
+                run = self.in_state(run_id, "ready")
+                self.assertEqual(run.get("reviewer_web", False), web)
+                self.assertEqual("web" in run["warnings"], not web)
+                self.assertEqual(self.web, web)
 
     def test_only_a_run_that_wants_the_web_asks_for_the_tool(self):
         run_id = self.start()

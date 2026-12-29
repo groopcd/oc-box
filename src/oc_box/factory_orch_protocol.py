@@ -311,8 +311,8 @@ WARNING_TEXT = {
     "tools": "Agents lack some of your tools; their timelines say which.",
     "sockets": "Linux here is older than 7.1: agents and checks cannot listen or "
     "connect on Unix sockets, so what needs that fails, even if the code is right.",
-    "web": "Reviewer 2 has no web access: Factory found no webfetch tool in this "
-    "OpenCode.",
+    "web": "Reviewer 2 has no web access: your rules refuse webfetch, or this "
+    "OpenCode has no webfetch tool.",
 }
 BLOCKER_TEXT = {
     "checks": "A check failed.",

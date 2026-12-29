@@ -375,6 +375,18 @@ def session_rules(kind, general=None, linked=()):
     return rules + [rule(action, "deny") for action in _DENIED]
 
 
+def _refuses_pages(general):
+    """Whether the rules leave reviewer 2 no webfetch tool: OpenCode hides one
+    that nothing allows."""
+    effects = set()
+    for rule in session_rules("read-only-web", general):
+        if wildcard("webfetch", rule["action"]):
+            if not rule["resource"].strip("* "):  # every page
+                effects.clear()
+            effects.add(rule["effect"])
+    return effects == {"deny"}
+
+
 def _confirm_edits(resource, linked):
     """Rules that ask for the configuration an edit rule for ``resource`` allows.
     A rule for only part of the paths is confirmed as a whole, so that no refusal
@@ -1662,6 +1674,10 @@ class Orchestrator:
         with self.lock:
             run.general, run.keyed = general, keyed
             run.services = {factory_needs.service(item) for item in listed}
+        if run.reviewer_web and _refuses_pages(general):
+            with self.lock:
+                run.reviewer_web = False
+            self._warn(run, "web")
         if general is None and "rules" in reply:
             with self.lock:
                 self._log(run, planner, "status", _NO_RULES)

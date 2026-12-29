@@ -2308,8 +2308,9 @@ tools.
 With `ask`, links made after an agent starts are **not** looked at. A command you
 approved, a test, or a script of a plugin or MCP server can make one, and writes
 through it are then not asked about, even into the agent's own settings. Where
-Factory cannot read the links of a copy, or would have to confirm too many of
-them, every edit needs your approval.
+Factory cannot read the links of a copy, cannot judge them in time, or would have
+to confirm too many of them, every edit of that agent needs your approval, and
+each is covered by a `run` answer only under its exact name.
 
 In both modes what your rules deny stays denied, and agents cannot put free-form
 questions to you or use image generation or classification tools. Requests for
@@ -2940,9 +2941,10 @@ says that reviewer 2 has web access, and its notes start `Had web access.`
 
 This needs OpenCode's `webfetch` tool, which Factory looks for when it starts
 planning. OpenCode 2.7 has none, and the second reviewer is not given Code Mode in
-its place, because Code Mode can send data. There the run warns that reviewer 2
-has no web access, and it reviews like the first one, without network; nothing
-then says that it had web access. The run is not refused.
+its place, because Code Mode can send data. There, and where your rules refuse
+`webfetch` altogether, the run warns that reviewer 2 has no web access, and it
+reviews like the first one, without network; nothing then says that it had web
+access. The run is not refused.
 
 Results also show the final replies of the builders, the resolver and fixers,
 where bugs they found and did not fix are said first. They are the agents' own

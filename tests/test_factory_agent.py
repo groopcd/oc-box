@@ -400,6 +400,14 @@ class CopyLinkTests(unittest.TestCase):
         self.assertEqual(self.answers(*asked), ["ask"] * len(asked))
         self.assertEqual(self.answers("a.py", "node_modules/pkg/a.js"), ["allow"] * 2)
 
+    def test_a_link_inside_a_git_folder_is_read_like_any_other(self):
+        # "npm ci" links into a sub/.git that a "file:" dependency names, and the
+        # committed "a" then only looks as if it stayed in the copy.
+        self.link("sub/.git/node_modules/h", "../../../../data/opencode")
+        self.link("a", "sub/.git/node_modules/h/../../..")
+        planted = "a/box/config/opencode/plugins/evil.js"
+        self.assertEqual(self.answers(planted, "a.py"), ["ask", "allow"])
+
     def test_links_that_stay_in_the_copy_change_nothing_unless_to_configuration(self):
         self.link("node_modules/.bin/tool", "../pkg/tool.js")
         self.link("node_modules/ws", "../packages/ws")
@@ -424,6 +432,8 @@ class CopyLinkTests(unittest.TestCase):
         self.link("one", "../../config")
         self.link("two", "../../home")
         limits = ("_SCAN_LINKS", "_LINKED", "_LINKED_CHARS")
+        with unittest.mock.patch.object(factory_agent, "_JUDGE_SECONDS", -1):
+            self.assertEqual(self.answers("a.py", "one/x"), ["ask", "ask"])
         for case in (unreadable(), *map(too_many, limits)):
             with case:
                 self.assertEqual(self.answers("a.py", "one/x"), ["ask", "ask"])

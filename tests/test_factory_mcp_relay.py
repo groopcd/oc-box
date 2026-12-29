@@ -828,6 +828,14 @@ class EngineTests(RelayFixture):
         self.assertEqual([os.path.exists(path) for path in paths], [False, True])
         engine.close_agents()
 
+    def test_the_coordinator_hears_what_an_agents_links_made_confirmed(self):
+        engine = self.engine()
+        for ident, linked in (("t1", ("*",)), ("t2", ("a", "a/*")), ("r1", ())):
+            with unittest.mock.patch.object(Agent, "linked", linked):
+                opened = self.open(engine, ident)
+            self.assertEqual(opened.get("linked", []), list(linked), ident)
+        engine.close_agents()
+
     def test_a_rounds_agents_have_folders_and_an_allowance_of_their_own(self):
         engine = self.engine()
         engine.budget = factory_relay.Budget(150, 4_000_000)

@@ -2555,8 +2555,10 @@ MCP and plugin tools.
 With ‘ask’, links made after an agent starts are **not** looked at.  A
 command you approved, a test, or a script of a plugin or MCP server can
 make one, and writes through it are then not asked about, even into the
-agent's own settings.  Where Factory cannot read the links of a copy, or
-would have to confirm too many of them, every edit needs your approval.
+agent's own settings.  Where Factory cannot read the links of a copy,
+cannot judge them in time, or would have to confirm too many of them,
+every edit of that agent needs your approval, and each is covered by a
+‘run’ answer only under its exact name.
 
 In both modes what your rules deny stays denied, and agents cannot put
 free-form questions to you or use image generation or classification
@@ -3252,10 +3254,11 @@ web access.’
 
 This needs OpenCode's ‘webfetch’ tool, which Factory looks for when it
 starts planning.  OpenCode 2.7 has none, and the second reviewer is not
-given Code Mode in its place, because Code Mode can send data.  There
-the run warns that reviewer 2 has no web access, and it reviews like the
-first one, without network; nothing then says that it had web access.
-The run is not refused.
+given Code Mode in its place, because Code Mode can send data.  There,
+and where your rules refuse ‘webfetch’ altogether, the run warns that
+reviewer 2 has no web access, and it reviews like the first one, without
+network; nothing then says that it had web access.  The run is not
+refused.
 
 Results also show the final replies of the builders, the resolver and
 fixers, where bugs they found and did not fix are said first.  They are
@@ -8913,20 +8916,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options302259
-Node: Lifecycle and persistence407457
-Node: Distribution images410960
-Node: Sessions and recovery416619
-Node: Devices and host permissions424256
-Node: Resource reports426613
-Node: Configuration and environment428975
-Node: Files450166
-Node: Exit status461164
-Node: Examples462572
-Node: Troubleshooting464740
-Node: Installation and manuals478242
-Node: Authors and license489033
-Node: See also489640
+Node: Options302426
+Node: Lifecycle and persistence407624
+Node: Distribution images411127
+Node: Sessions and recovery416786
+Node: Devices and host permissions424423
+Node: Resource reports426780
+Node: Configuration and environment429142
+Node: Files450333
+Node: Exit status461331
+Node: Examples462739
+Node: Troubleshooting464907
+Node: Installation and manuals478409
+Node: Authors and license489200
+Node: See also489807
 
 End Tag Table
 
