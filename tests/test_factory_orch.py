@@ -575,7 +575,7 @@ class SubagentRuleTests(OrchestratorCase):
         """What OpenCode answers. 2.6 matches a resource by its name; 2.7 also
         matches a read or edit in the checkout by its absolute path. Both must
         answer alike."""
-        rules = factory_agent.checkout_rules(rules, self.CHECKOUT)
+        rules = factory_agent.checkout_rules(rules, self.CHECKOUT, ())  # no links
 
         def last(*names):  # the last rule matching any name wins
             return [
@@ -732,7 +732,7 @@ class SubagentRuleTests(OrchestratorCase):
             self.assertEqual(answers, expected, general)
         # A refusal by absolute path, which only 2.7 applies, still applies.
         rules = factory_agent.checkout_rules(
-            factory_orch.session_rules("ask", [rule("*"), own[3]]), self.CHECKOUT
+            factory_orch.session_rules("ask", [rule("*"), own[3]]), self.CHECKOUT, ()
         )
         names = ("kept", f"{self.CHECKOUT}/kept")
         matching = [
@@ -746,7 +746,7 @@ class SubagentRuleTests(OrchestratorCase):
     def test_a_checkout_whose_path_cannot_be_named_keeps_confirming(self):
         rules = factory_orch.session_rules("ask", GENERAL)
         for checkout in ("/h/a*b/box/clone", "/h/a?b/box/clone"):
-            placed = factory_agent.checkout_rules(rules, checkout)
+            placed = factory_agent.checkout_rules(rules, checkout, ())
             self.assertEqual(placed, [r for r in rules if not r.get("checkout")])
         # Unplaced, the rule matches no file.
         marked = [r for r in rules if r.get("checkout")]
@@ -941,6 +941,35 @@ class RunTests(OrchestratorCase):
         self.until(
             lambda: "queued" not in [a["state"] for a in self.view(second)["agents"]]
         )
+
+    def test_no_grant_for_every_edit_covers_a_link_an_agents_copy_holds(self):
+        def opened(link, args):
+            self.engines.agents[link.run, args["agent"]] = [link, args, 0]
+            reply = {"commit": BASE, "dirty": False, "prepared": True}
+            if args["agent"] == "t2":  # what the engine found on its disk
+                reply["linked"] = ["node_modules/cfg", "node_modules/cfg/*"]
+            return reply
+
+        self.engines.override["open"] = opened
+        run_id = self.building()
+        linked = "node_modules/cfg/opencode/plugins/a.js"
+        self.request("per_1", linked, ["*"], agent="t2", action="edit")
+        run = self.until(lambda: (r := self.view(run_id))["requests"] and r)
+        self.assertEqual(run["requests"][0]["patterns"], [linked])  # never "*"
+        self.request("per_2", "src/a.py", ["*"], action="edit")
+        run = self.until(lambda: len((r := self.view(run_id))["requests"]) == 2 and r)
+        self.call(
+            "orch_answer",
+            run_id=run_id,
+            request_id=run["requests"][1]["id"],
+            answer="run",
+            message="",
+        )
+        self.until(lambda: len(self.engines.called("permission")) == 1)
+        # Every other edit is covered; those through the link wait or ask again.
+        self.assertEqual(len(self.view(run_id)["requests"]), 1)
+        self.request("per_3", "src/b.py", agent="t2", action="edit")
+        self.until(lambda: len(self.engines.called("permission")) == 2)
 
     def test_permission_answers_grants_and_uncertain_replies(self):
         run_id = self.building()

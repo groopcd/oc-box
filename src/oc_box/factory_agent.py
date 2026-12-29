@@ -556,18 +556,202 @@ def _clear(folder, top):
     return moved
 
 
-def checkout_rules(rules, checkout):
-    """``rules`` with those marked ``checkout`` naming every file in that folder.
-    OpenCode cannot quote a wildcard, so for a path holding one they are left out,
-    which keeps the confirmation."""
-    quotable = not {"*", "?"} & set(checkout)
-    return [
-        {"action": r["action"], "resource": f"{checkout}/*", "effect": r["effect"]}
-        if r.get("checkout")
-        else r
-        for r in rules
-        if quotable or not r.get("checkout")
+# What OpenCode or git loads can start programs with the agent's keys, so with
+# ``ask`` the user confirms these edits.
+CONFIGURATION = (
+    "*opencode.json",
+    "*opencode.jsonc",
+    "*.opencode/*",
+    "*.claude/*",
+    "*.agents/*",
+    "*.git",
+    "*.git/*",
+)
+# The agent's own files. Paths in the checkout are relative and others absolute,
+# but OpenCode 2.7 matches an edit in the checkout by its absolute path as well.
+AGENT_BOX = "/*/box/*"
+# What is read of a copy's links, and confirmed of them, before none of it counts.
+_SCAN_ENTRIES, _SCAN_SECONDS, _SCAN_LINKS = 1_000_000, 60, 20_000
+_LINKED, _LINKED_CHARS = 500, 100_000  # the latter fits an engine reply
+
+
+def wildcard(value, pattern):
+    """OpenCode's wildcard match: ``*`` any text, ``?`` one character, and a
+    trailing `` *`` also matching nothing."""
+    if pattern.endswith(" *") and _glob(value, pattern[:-2]):
+        return True
+    return _glob(value, pattern)
+
+
+def _glob(value, pattern):
+    """Takes the fixed pieces between stars leftmost first: never backtracks."""
+    pieces = [
+        re.compile(
+            "".join("." if char == "?" else re.escape(char) for char in piece),
+            re.DOTALL,
+        )
+        for piece in pattern.split("*")
     ]
+    if len(pieces) == 1:
+        return pieces[0].fullmatch(value) is not None
+    found = pieces[0].match(value)
+    if found is None:
+        return False
+    position = found.end()
+    for piece in pieces[1:-1]:
+        found = piece.search(value, position)
+        if found is None:
+            return False
+        position = found.end()
+    start = len(value) - len(pattern.rsplit("*", 1)[1])
+    return start >= position and pieces[-1].match(value, start) is not None
+
+
+def is_configuration(action, resource, linked=()):
+    patterns = (*CONFIGURATION, AGENT_BOX, *linked)
+    return action == "edit" and any(wildcard(resource, p) for p in patterns)
+
+
+def linked_configuration(links):
+    """Further patterns of configuration that a checkout's symbolic links make:
+    what linked configuration points at, links that lead to configuration, and
+    links that lead out of the checkout, as an edit is named by the path the agent
+    used. ``links`` is a list of [path, target]; when it is not one, or too much
+    would have to be confirmed, every edit is."""
+    if not (
+        isinstance(links, list)
+        and all(
+            isinstance(link, list)
+            and len(link) == 2
+            and all(isinstance(part, str) for part in link)
+            for link in links
+        )
+    ):
+        return ("*",)
+    targets = dict(links)
+
+    def followed(path):
+        """``path`` with every link in it followed, or None outside the checkout."""
+        done, parts, hops = [], path.split("/"), 0
+        while parts:
+            part, current = parts.pop(0), ""
+            if part == "..":
+                if not done:
+                    return None
+                done.pop()
+            elif part not in ("", "."):
+                current = "/".join([*done, part])
+                if current not in targets:
+                    done.append(part)
+                    continue
+                hops += 1
+                if hops > 40 or targets[current].startswith("/"):
+                    return None
+                parts[:0] = targets[current].split("/")
+        return "/".join(done)
+
+    def configures(path):
+        return any(is_configuration("edit", p) for p in (path, path + "/"))
+
+    pending = [p for p in targets if configures(p)]
+    # A link out of the checkout, or to a folder from which one leads out, can
+    # take an edit anywhere, the agent's own files included.
+    ends = {p: followed(p) for p in targets}
+    leaving, leading = {p for p, end in ends.items() if end is None}, {}
+    for path, end in ends.items():
+        if end is not None:
+            leading.setdefault(end, []).append(path)
+    queue = list(leaving)
+    while queue and len(leaving) <= _LINKED:
+        parts = queue.pop().split("/")
+        for depth in range(len(parts)):  # every folder that holds it
+            for path in leading.pop("/".join(parts[:depth]), ()):
+                leaving.add(path)
+                queue.append(path)
+    found = sorted(leaving)
+    while pending and len(found) <= _LINKED:
+        target = followed(pending.pop())
+        if target is None or target in found:
+            continue
+        found.append(target)
+        # Links in a folder of configuration are configuration as well.
+        pending += [p for p in targets if p.startswith(target + "/" if target else "")]
+    if "" in found or len(found) > _LINKED:
+        return ("*",)
+    for path in targets:
+        target = followed(path)
+        if target is None:
+            continue
+        if configures(target) or any(f"{target}/".startswith(f"{t}/") for t in found):
+            found.append(path)
+        else:  # it may be a folder above linked configuration
+            below = f"{target}/" if target else ""
+            found += [f"{path}/{t[len(below) :]}" for t in found if t.startswith(below)]
+        if len(found) > _LINKED:
+            return ("*",)
+    patterns = tuple(p for t in dict.fromkeys(found) for p in (t, t + "/*"))
+    return patterns if sum(map(len, patterns)) <= _LINKED_CHARS else ("*",)
+
+
+def _copy_links(checkout):
+    """Every symbolic link now in ``checkout`` as [path, target], or None where
+    they cannot all be read. Nothing is followed."""
+    if os.path.islink(checkout):
+        return None
+    links, entries, folders = [], 0, [""]
+    deadline = time.monotonic() + _SCAN_SECONDS
+    try:
+        while folders:
+            folder = folders.pop()
+            with os.scandir(os.path.join(checkout, folder)) as listed:
+                for entry in listed:
+                    entries += 1
+                    path = folder + entry.name
+                    if entry.is_symlink():
+                        target = os.readlink(entry.path)
+                        f"{path}{target}".encode()  # else no rule can name it
+                        links.append([path, target])
+                    # What is reached through .git is configuration by its name.
+                    elif entry.name != ".git" and entry.is_dir(follow_symlinks=False):
+                        folders.append(path + "/")
+                    if entries > _SCAN_ENTRIES or len(links) > _SCAN_LINKS:
+                        return None
+            if time.monotonic() > deadline:
+                return None
+    except (OSError, UnicodeError):
+        return None
+    return links
+
+
+def copy_linked(checkout):
+    """``linked_configuration`` of the links in ``checkout`` as they are now:
+    committed, installed with the dependencies or brought from other agents."""
+    return linked_configuration(_copy_links(checkout))
+
+
+def checkout_rules(rules, checkout, linked=None):
+    """``rules`` with each one marked ``checkout`` made to name the files in that
+    folder, followed by the confirmations its links ask for (``linked``, or what
+    ``copy_linked`` finds).
+
+    Where the links cannot be told, or the folder's path holds a wildcard, which
+    OpenCode cannot quote, the files are not named and stay confirmed."""
+    if not any(rule.get("checkout") for rule in rules):
+        return rules
+    if linked is None:
+        linked = copy_linked(checkout)
+    named = linked != ("*",) and not {"*", "?"} & set(checkout)
+    placed = []
+    for rule in rules:
+        if not rule.get("checkout"):
+            placed.append(rule)
+            continue
+        if named:
+            effect = rule["effect"]
+            every = f"{checkout}/*"
+            placed.append({"action": "edit", "resource": every, "effect": effect})
+        placed += [{"action": "edit", "resource": p, "effect": "ask"} for p in linked]
+    return placed
 
 
 class Agent:
@@ -637,6 +821,7 @@ class Agent:
             config_extra, env_extra, forward_extra
         )
         self.name, self.route = name, route
+        self.linked = ()  # what links in the copy made confirmed, see ``session``
         self.project_config = bool(project_config)
         self.keep_setup = bool(keep_setup)
         self.mcp = bool(mcp)
@@ -1457,7 +1642,11 @@ class Agent:
         if variant is not None:
             body["model"]["variant"] = variant
         if permissions is not None:
-            body["permissions"] = checkout_rules(permissions, self.clone)
+            # Looked at now, with dependencies installed and others' work loaded.
+            if any(rule.get("checkout") for rule in permissions):
+                self.linked = copy_linked(self.clone)
+            placed = checkout_rules(permissions, self.clone, self.linked)
+            body["permissions"] = placed
         reply = self._json("POST", "/api/session", body)
         info = reply.get("data", reply)
         session = info.get("id") if isinstance(info, dict) else None

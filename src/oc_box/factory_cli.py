@@ -121,8 +121,9 @@ def _orchestrator_commands(command, run_command):
     goal.add_argument(
         "--reviewer-web",
         action="store_true",
-        help="let the second reviewer fetch web pages to check facts; a page can "
-        "mislead it, and it can send out what it reads",
+        help="let the second reviewer fetch web pages to check facts, where "
+        "OpenCode has a webfetch tool; a page can mislead it, and it can send out "
+        "what it reads",
     )
     goal.add_argument(
         "--ask-first",

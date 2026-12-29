@@ -819,10 +819,12 @@ Permissions decide what builders, and the agent that resolves conflicts, may do 
 
 @itemize @bullet
 @item
-@code{ask} (default): every shell command needs your approval, also those of subagents, and so does every edit of OpenCode or git configuration (such as @code{opencode.json}, @code{.opencode} or @code{.git}) and of the agent's own settings outside its copy, also under the names that your committed symbolic links give them, besides whatever your rules already ask about. An edit through a committed link that leads out of the copy needs your approval too. Only links in the commit the run started from are known. Everything else your rules allow runs without asking.
+@code{ask} (default): every shell command needs your approval, also those of subagents, besides whatever your rules already ask about. So does an edit that names OpenCode or git configuration (such as @code{opencode.json}, @code{.opencode} or @code{.git}) or a file of the agent outside its copy, its own settings among them. When an agent starts, Factory also looks at the symbolic links in its copy, whether committed, made by installing the dependencies or brought in from other agents' work, and asks for edits through those that give configuration another name or lead out of the copy. Everything else your rules allow runs without asking.
 @item
 @code{auto}: what your rules ask about is allowed without asking.
 @end itemize
+
+With @code{ask}, links made after an agent starts are **not** looked at. A command you approved, a test, or a script of a plugin or MCP server can make one, and writes through it are then not asked about, even into the agent's own settings. Where Factory cannot read the links of a copy, or would have to confirm too many of them, every edit needs your approval.
 
 In both modes what your rules deny stays denied, and agents cannot put free-form questions to you or use image generation or classification tools. Requests for packages and services are decided separately; see @code{factory — package and service requests}.
 
@@ -839,13 +841,13 @@ Agents cannot create or move sessions, which would change how their edits are na
 When your rules allow edits of only some paths, every edit they allow needs your approval.
 @end itemize
 
-@code{ask} has a known, accepted limit. It confirms the agent's shell commands and edits of configuration, but an agent can edit a script that the project's own plugin or MCP server runs. The script then runs without asking you, with the keys of your listed servers available to it.
+@code{ask} has known, accepted limits. Besides the links made after an agent starts, an agent can edit a script that the project's own plugin or MCP server runs. The script then runs without asking you, with the keys of your listed servers available to it.
 
 The planner, also as the run's supervisor, reads, uses skills and searches the web, and fetches pages with OpenCode's @code{webfetch} tool, as far as your rules allow that without asking. It cannot edit, run commands, start subagents or use Code Mode, MCP or plugin tools. OpenCode 2.7 has no @code{webfetch} tool: it fetches pages only inside Code Mode, which can also send data, so there the planner searches but cannot fetch a page. Reviewers only read. Neither asks you anything.
 
 If Factory cannot read your @code{general} subagent's rules, the run warns you and stricter rules of its own apply: agents cannot start subagents or use web search, web fetch, Code Mode, automation or browser tools. With @code{ask}, reading and editing files in the agent's copy then need no approval, and other tools do.
 
-Answer with @code{answer RUN_ID REQUEST_ID once}, @code{run} or @code{deny}, using the request ID that @code{show} prints. @code{once} allows this request. @code{run} also allows later requests from any agent of the run that match the patterns shown. @code{deny} refuses and tells the agent. @code{--reply} adds your own message to an answer.
+Answer with @code{answer RUN_ID REQUEST_ID once}, @code{run} or @code{deny}, using the request ID that @code{show} prints. @code{once} allows this request. @code{run} also allows later requests from any agent of the run that match the patterns shown; an edit of configuration, or through a link as above, is covered only by its exact name. @code{deny} refuses and tells the agent. @code{--reply} adds your own message to an answer.
 
 Nothing is allowed that cannot be shown to you in full. A long command is shown whole: @code{show} prints it and the screens page through it. A request with more than 64 commands or 32 KiB of them, or containing control or format characters, such as zero-width or direction override characters, offers only @code{deny}; denying it tells the agent to split it.
 
@@ -1315,7 +1317,7 @@ Not protected:
 @item
 Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. The planner, builders, the conflict resolver and the fixer can also send it to any public server, and with @code{--reviewer-web} so can the second reviewer.
 @item
-@code{ask} does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
+@code{ask} does not ask about every change. Writes by MCP or plugin tools your rules allow, edits of scripts that the project's existing configuration runs, and writes through links made after an agent started need no approval.
 @item
 A plugin, or an agent that writes one, can start a local MCP server you have not listed; see @code{factory — MCP servers and their keys}.
 @item

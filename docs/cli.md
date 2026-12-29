@@ -2295,14 +2295,21 @@ tools, web search and fetch, Code Mode, subagents, skills, and MCP and plugin
 tools.
 
 * `ask` (default): every shell command needs your approval, also those of
-  subagents, and so does every edit of OpenCode or git configuration (such as
-  `opencode.json`, `.opencode` or `.git`) and of the agent's own settings outside
-  its copy, also under the names that your committed symbolic links give them,
-  besides whatever your rules already ask about. An edit through a committed link
-  that leads out of the copy needs your approval too. Only links in the commit the
-  run started from are known. Everything else your rules allow runs without
+  subagents, besides whatever your rules already ask about. So does an edit that
+  names OpenCode or git configuration (such as `opencode.json`, `.opencode` or
+  `.git`) or a file of the agent outside its copy, its own settings among them.
+  When an agent starts, Factory also looks at the symbolic links in its copy,
+  whether committed, made by installing the dependencies or brought in from other
+  agents' work, and asks for edits through those that give configuration another
+  name or lead out of the copy. Everything else your rules allow runs without
   asking.
 * `auto`: what your rules ask about is allowed without asking.
+
+With `ask`, links made after an agent starts are **not** looked at. A command you
+approved, a test, or a script of a plugin or MCP server can make one, and writes
+through it are then not asked about, even into the agent's own settings. Where
+Factory cannot read the links of a copy, or would have to confirm too many of
+them, every edit needs your approval.
 
 In both modes what your rules deny stays denied, and agents cannot put free-form
 questions to you or use image generation or classification tools. Requests for
@@ -2322,10 +2329,10 @@ say nothing.
 * When your rules allow edits of only some paths, every edit they allow needs
   your approval.
 
-`ask` has a known, accepted limit. It confirms the agent's shell commands and
-edits of configuration, but an agent can edit a script that the project's own
-plugin or MCP server runs. The script then runs without asking you, with the
-keys of your listed servers available to it.
+`ask` has known, accepted limits. Besides the links made after an agent starts,
+an agent can edit a script that the project's own plugin or MCP server runs. The
+script then runs without asking you, with the keys of your listed servers
+available to it.
 
 The planner, also as the run's supervisor, reads, uses skills and searches the
 web, and fetches pages with OpenCode's `webfetch` tool, as far as your rules
@@ -2342,8 +2349,9 @@ editing files in the agent's copy then need no approval, and other tools do.
 
 Answer with `answer RUN_ID REQUEST_ID once`, `run` or `deny`, using the request
 ID that `show` prints. `once` allows this request. `run` also allows later
-requests from any agent of the run that match the patterns shown. `deny` refuses
-and tells the agent. `--reply` adds your own message to an answer.
+requests from any agent of the run that match the patterns shown; an edit of
+configuration, or through a link as above, is covered only by its exact name.
+`deny` refuses and tells the agent. `--reply` adds your own message to an answer.
 
 Nothing is allowed that cannot be shown to you in full. A long command is shown
 whole: `show` prints it and the screens page through it. A request with more than
@@ -3383,8 +3391,8 @@ Not protected:
   fixer can also send it to any public server, and with `--reviewer-web` so can
   the second reviewer.
 * `ask` does not ask about every change. Writes by MCP or plugin tools your
-  rules allow, and edits of scripts that the project's existing configuration
-  runs, need no approval.
+  rules allow, edits of scripts that the project's existing configuration runs,
+  and writes through links made after an agent started need no approval.
 * A plugin, or an agent that writes one, can start a local MCP server you have
   not listed; see `factory — MCP servers and their keys`.
 * Apply writes your files from inside the workspace container, so a hostile

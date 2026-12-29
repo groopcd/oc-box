@@ -28,13 +28,15 @@ import typing
 import uuid
 
 if __package__:
-    from . import activity_log, factory_alerts, factory_needs, factory_orch_host
+    from . import activity_log, factory_agent, factory_alerts, factory_needs
+    from . import factory_orch_host
     from . import factory_orch_stages
     from . import factory_relay, factory_reports, factory_sandbox
     from . import factory_orch_protocol as protocol
     from .factory_client import FactoryError
 else:
     import activity_log
+    import factory_agent
     import factory_alerts
     import factory_needs
     import factory_orch_host
@@ -150,20 +152,12 @@ _PLANNER_TOOLS = (  # reading and the web
     "webfetch",
     "websearch",
 )
-# What OpenCode or git loads can start programs with the agent's keys, so with
-# ``ask`` the user confirms these edits.
-_CONFIGURATION = (
-    "*opencode.json",
-    "*opencode.jsonc",
-    "*.opencode/*",
-    "*.claude/*",
-    "*.agents/*",
-    "*.git",
-    "*.git/*",
-)
-# The agent's own files. Paths in the checkout are relative and others absolute,
-# but OpenCode 2.7 matches an edit in the checkout by its absolute path as well.
-_BOX = "/*/box/*"
+# Shared with the engine, which looks at each agent's copy itself.
+wildcard = factory_agent.wildcard
+linked_configuration = factory_agent.linked_configuration
+_CONFIGURATION = factory_agent.CONFIGURATION
+_BOX = factory_agent.AGENT_BOX
+_is_configuration = factory_agent.is_configuration
 # A session in another folder would name its edits relative to that folder.
 _ELSEWHERE = ("opencode_session_create", "opencode_session_move")
 _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
@@ -395,117 +389,6 @@ def _confirm_edits(resource, linked):
     # box, so that configuration and every later rule still decide.
     checkout = {"action": "edit", "resource": "", "effect": "allow", "checkout": True}
     return [ask(_BOX), checkout, *map(ask, (*_CONFIGURATION, *linked))]
-
-
-def _is_configuration(action, resource, linked=()):
-    patterns = (*_CONFIGURATION, _BOX, *linked)
-    return action == "edit" and any(wildcard(resource, p) for p in patterns)
-
-
-def linked_configuration(links):
-    """Further patterns of configuration that the checkout's committed symbolic
-    links make: what linked configuration points at, and links that lead to
-    configuration, as an edit is named by the path the agent used. ``links`` is
-    the engine's list of [path, target]; when it is not one, every edit is."""
-    if not (
-        isinstance(links, list)
-        and all(
-            isinstance(link, list)
-            and len(link) == 2
-            and all(isinstance(part, str) for part in link)
-            for link in links
-        )
-    ):
-        return ("*",)
-    targets = dict(links)
-
-    def followed(path):
-        """``path`` with every link in it followed, or None outside the checkout."""
-        done, parts, hops = [], path.split("/"), 0
-        while parts:
-            part, current = parts.pop(0), ""
-            if part == "..":
-                if not done:
-                    return None
-                done.pop()
-            elif part not in ("", "."):
-                current = "/".join([*done, part])
-                if current not in targets:
-                    done.append(part)
-                    continue
-                hops += 1
-                if hops > 40 or targets[current].startswith("/"):
-                    return None
-                parts[:0] = targets[current].split("/")
-        return "/".join(done)
-
-    def configures(path):
-        return any(_is_configuration("edit", p) for p in (path, path + "/"))
-
-    pending = [p for p in targets if configures(p)]
-    # A link out of the checkout, or to a folder from which one leads out, can
-    # take an edit anywhere, the agent's own files included.
-    ends = {p: followed(p) for p in targets}
-    leaving = {p for p, end in ends.items() if end is None}
-    while more := {
-        p
-        for p, end in ends.items()
-        if p not in leaving
-        and any(o.startswith(f"{end}/" if end else "") for o in leaving)
-    }:
-        leaving |= more
-    found = sorted(leaving)
-    while pending:
-        target = followed(pending.pop())
-        if target is None or target in found:
-            continue
-        found.append(target)
-        # Links in a folder of configuration are configuration as well.
-        pending += [p for p in targets if p.startswith(target + "/" if target else "")]
-    if "" in found:
-        return ("*",)
-    for path in targets:
-        target = followed(path)
-        if target is None:
-            continue
-        if configures(target) or any(f"{target}/".startswith(f"{t}/") for t in found):
-            found.append(path)
-        else:  # it may be a folder above linked configuration
-            below = f"{target}/" if target else ""
-            found += [f"{path}/{t[len(below) :]}" for t in found if t.startswith(below)]
-    return tuple(p for t in dict.fromkeys(found) for p in (t, t + "/*"))
-
-
-def wildcard(value, pattern):
-    """OpenCode's wildcard match: ``*`` any text, ``?`` one character, and a
-    trailing `` *`` also matching nothing."""
-    if pattern.endswith(" *") and _glob(value, pattern[:-2]):
-        return True
-    return _glob(value, pattern)
-
-
-def _glob(value, pattern):
-    """Takes the fixed pieces between stars leftmost first: never backtracks."""
-    pieces = [
-        re.compile(
-            "".join("." if char == "?" else re.escape(char) for char in piece),
-            re.DOTALL,
-        )
-        for piece in pattern.split("*")
-    ]
-    if len(pieces) == 1:
-        return pieces[0].fullmatch(value) is not None
-    found = pieces[0].match(value)
-    if found is None:
-        return False
-    position = found.end()
-    for piece in pieces[1:-1]:
-        found = piece.search(value, position)
-        if found is None:
-            return False
-        position = found.end()
-    start = len(value) - len(pattern.rsplit("*", 1)[1])
-    return start >= position and pieces[-1].match(value, start) is not None
 
 
 def prepare_commands(files):
@@ -745,6 +628,7 @@ class _Ask(typing.NamedTuple):
 class RunAgent:
     def __init__(self, ident, role, name, model, *, task="", state="queued"):
         self.id, self.role, self.name, self.model = ident, role, name, model
+        self.linked = ()  # what links in its copy made configuration
         self.state, self.task, self.latest = state, task, ""
         self.changes, self.changes_total = [], 0
         self.report = ""  # a builder's final answer, for the reviewers
@@ -1514,11 +1398,14 @@ class Orchestrator:
             args["attempt"] = agent.attempt
         if run.stash is not None:
             args["round"] = run.rounds
-        return self._link(run).call(
+        opened = self._link(run).call(
             "open",
             {"agent": agent.id, "ref": agent.model, "base": run.base, **args},
             4 * protocol.STEP_SECONDS,
         )
+        if isinstance(linked := opened.get("linked"), list):
+            agent.linked = tuple(p for p in linked if isinstance(p, str))
+        return opened
 
     def _report_setup(self, run, agent, opened):
         """Say in an agent's timeline what of the workspace's setup it lacks."""
@@ -2657,7 +2544,7 @@ class Orchestrator:
         run.requests.append(request)
         return request
 
-    def _granted(self, run, action, resources, complete):
+    def _granted(self, run, agent, action, resources, complete):
         patterns = [pattern for a, pattern in run.grants if a == action]
         return bool(
             patterns
@@ -2670,7 +2557,7 @@ class Orchestrator:
                 any(
                     # A configuration file only by a grant that names it.
                     r == p
-                    if _is_configuration(action, r, run.linked)
+                    if _is_configuration(action, r, (*run.linked, *agent.linked))
                     else wildcard(r, p)
                     for p in patterns
                 )
@@ -2700,7 +2587,8 @@ class Orchestrator:
             resources = [str(r) for r in item.get("resources") or []]
             action = str(item.get("action", ""))
             # OpenCode offers "*" for edits; configuration is allowed file by file.
-            named = any(_is_configuration(action, r, run.linked) for r in resources)
+            linked = (*run.linked, *agent.linked)
+            named = any(_is_configuration(action, r, linked) for r in resources)
             fields = {
                 "engine_id": engine_id,
                 "action": action,
@@ -2709,7 +2597,7 @@ class Orchestrator:
                 "complete": item.get("complete") is True,
                 "message": str(item.get("message") or ""),
             }
-            if self._granted(run, action, resources, fields["complete"]):
+            if self._granted(run, agent, action, resources, fields["complete"]):
                 self._reply(
                     run, agent, Request("", agent.id, "permission", **fields), "once"
                 )
@@ -3781,7 +3669,11 @@ class Orchestrator:
                             other.kind == "permission"
                             and not other.unconfirmed
                             and self._granted(
-                                run, other.action, other.resources, other.complete
+                                run,
+                                run.agents[other.agent_id],
+                                other.action,
+                                other.resources,
+                                other.complete,
                             )
                         ):
                             run.requests.remove(other)

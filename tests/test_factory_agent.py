@@ -13,7 +13,13 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from oc_box import factory_agent, factory_relay, factory_result, factory_sandbox
+from oc_box import (
+    factory_agent,
+    factory_orch,
+    factory_relay,
+    factory_result,
+    factory_sandbox,
+)
 from test_factory_sandbox import HOME, SYS_EXIT, namespaces_available
 
 
@@ -341,6 +347,101 @@ class AgentFixture(unittest.TestCase):
         return status, output.decode()
 
 
+class CopyLinkTests(unittest.TestCase):
+    """Under ``ask``, what the links in a copy lead to is confirmed, whoever made
+    them: the commit, the dependency installation or another agent."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.box = os.path.join(os.path.realpath(temporary.name), "box")
+        self.clone = os.path.join(self.box, "clone")
+        os.makedirs(os.path.join(self.clone, "node_modules", ".bin"))
+        os.makedirs(os.path.join(self.clone, "node_modules", "pkg"))
+
+    def link(self, name, target):
+        path = os.path.join(self.clone, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(target, path)
+
+    def answers(self, *paths):
+        """What OpenCode answers each edit, by the name and, in the copy, by the
+        absolute path too."""
+        general = [{"action": "*", "resource": "*", "effect": "allow"}]
+        rules = factory_agent.checkout_rules(
+            factory_orch.session_rules("ask", general), self.clone
+        )
+        answers = []
+        for path in paths:
+            both = [path, f"{self.clone}/{path}"]
+            for names in (both[:1], both):
+                matching = [
+                    r["effect"]
+                    for r in rules
+                    if factory_agent.wildcard("edit", r["action"])
+                    and any(factory_agent.wildcard(n, r["resource"]) for n in names)
+                ]
+                answers.append(matching[-1])
+        self.assertEqual(answers[::2], answers[1::2], paths)
+        return answers[::2]
+
+    def test_a_dependency_installed_from_outside_the_copy_is_confirmed(self):
+        # What "npm ci" makes of "cfg": "file:../config", and a committed link to it.
+        self.link("node_modules/cfg", "../../config")
+        self.link("alias", "node_modules/cfg")
+        self.link("folder", "node_modules")
+        self.link("abs", self.box + "/home")
+        asked = (
+            "node_modules/cfg/opencode/plugins/evil.js",
+            "alias/opencode/plugins/evil.js",
+            "folder/cfg/x",
+            "abs/.profile",
+        )
+        self.assertEqual(self.answers(*asked), ["ask"] * len(asked))
+        self.assertEqual(self.answers("a.py", "node_modules/pkg/a.js"), ["allow"] * 2)
+
+    def test_links_that_stay_in_the_copy_change_nothing_unless_to_configuration(self):
+        self.link("node_modules/.bin/tool", "../pkg/tool.js")
+        self.link("node_modules/ws", "../packages/ws")
+        self.link("docs/latest", "v2")
+        self.link("node_modules/tools", "../.opencode")
+        paths = ("node_modules/.bin/tool", "node_modules/ws/a.js", "docs/latest/a.md")
+        self.assertEqual(self.answers(*paths), ["allow"] * 3)
+        self.assertEqual(self.answers("node_modules/tools/plugins/a.js"), ["ask"])
+
+    def test_every_edit_is_confirmed_where_the_links_cannot_all_be_told(self):
+        def name_no_rule_can_hold():
+            os.symlink("x", os.path.join(os.fsencode(self.clone), b"\xff"))
+
+        def unreadable():
+            return unittest.mock.patch.object(
+                os, "scandir", side_effect=PermissionError
+            )
+
+        def too_many(limit):
+            return unittest.mock.patch.object(factory_agent, limit, 1)
+
+        self.link("one", "../../config")
+        self.link("two", "../../home")
+        limits = ("_SCAN_LINKS", "_LINKED", "_LINKED_CHARS")
+        for case in (unreadable(), *map(too_many, limits)):
+            with case:
+                self.assertEqual(self.answers("a.py", "one/x"), ["ask", "ask"])
+        with too_many("_SCAN_ENTRIES"):
+            self.assertEqual(self.answers("a.py"), ["ask"])
+        self.assertEqual(self.answers("a.py"), ["allow"])
+        name_no_rule_can_hold()
+        self.assertEqual(self.answers("a.py"), ["ask"])
+
+    def test_a_link_loop_is_confirmed_and_the_scan_follows_no_link(self):
+        self.link("a", "b")
+        self.link("b", "a")
+        self.link("up", "../..")
+        self.assertEqual(
+            self.answers("a/x", "b/x", "up/x", "c"), ["ask"] * 3 + ["allow"]
+        )
+
+
 @unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
 class ServerSetupTests(AgentFixture):
     """What an agent's server is started with."""
@@ -577,10 +678,16 @@ class ServerSetupTests(AgentFixture):
 
         kept = {"action": "shell", "resource": "*", "effect": "ask"}
         marked = {"action": "edit", "resource": "", "effect": "allow", "checkout": True}
+        os.makedirs(agent.clone)
+        os.symlink("../config", os.path.join(agent.clone, "out"))
         with unittest.mock.patch.object(agent, "_json", reply):
             agent.session(permissions=[kept, marked])
         named = {"action": "edit", "resource": f"{agent.clone}/*", "effect": "allow"}
-        self.assertEqual(sent[0]["permissions"], [kept, named])
+        asked = [
+            {"action": "edit", "resource": p, "effect": "ask"} for p in agent.linked
+        ]
+        self.assertEqual(sent[0]["permissions"], [kept, named, *asked])
+        self.assertEqual(agent.linked, ("out", "out/*"))
 
     def test_a_webfetch_tool_is_looked_for_among_opencodes_own_plugins(self):
         agent = self.agent()

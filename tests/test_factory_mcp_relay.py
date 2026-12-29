@@ -730,6 +730,7 @@ class Agent:
 
     made, variant = [], None
     clone, state = "/box/clone", "removed"
+    linked = ()
 
     def __init__(self, root, run, name, project, route, **options):
         self.options = options

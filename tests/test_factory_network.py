@@ -1080,7 +1080,7 @@ class EngineNetworkTests(unittest.TestCase):
         made = {}
 
         class Agent:
-            variant = None
+            variant, linked = None, ()
 
             def __init__(self, *args, **options):
                 made.update(options)
