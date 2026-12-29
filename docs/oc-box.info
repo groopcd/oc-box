@@ -1463,10 +1463,13 @@ Optional restriction flags ‘--read-only’ and ‘--send-only’ (mutually
 exclusive) limit Studio to read-only browsing or text-Send-only access
 without composer setters, terminals, or manager writes.  These modes
 offer **Chat** and **Original OpenCode** views for the selected session.
-‘--no-open’ prints the one-use Studio link without launching a host
-browser, and ‘--port N’ selects the manager loopback port (‘0’ by
-default; with ‘--ssh’, port N+1 is used too).  Press ‘Ctrl-C’ (or
-‘Enter’ on an interactive terminal) to disconnect Studio cleanly.
+In these modes Chat shows only recent messages as plain text, up to 4
+KiB each, without files, tool activity, questions or earlier history,
+and it does not mark undone messages.  ‘--no-open’ prints the one-use
+Studio link without launching a host browser, and ‘--port N’ selects the
+manager loopback port (‘0’ by default; with ‘--ssh’, port N+1 is used
+too).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to
+disconnect Studio cleanly.
 
 The one-use link waits about 30 seconds for a browser to connect, or 5
 minutes with ‘--ssl’, ‘--ssh’ or ‘--ssh-host’.  If none finishes
@@ -8860,20 +8863,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options299586
-Node: Lifecycle and persistence404683
-Node: Distribution images408122
-Node: Sessions and recovery413781
-Node: Devices and host permissions420869
-Node: Resource reports423226
-Node: Configuration and environment425588
-Node: Files446779
-Node: Exit status457777
-Node: Examples459185
-Node: Troubleshooting461353
-Node: Installation and manuals474855
-Node: Authors and license485646
-Node: See also486253
+Node: Options299765
+Node: Lifecycle and persistence404862
+Node: Distribution images408301
+Node: Sessions and recovery413960
+Node: Devices and host permissions421048
+Node: Resource reports423405
+Node: Configuration and environment425767
+Node: Files446958
+Node: Exit status457956
+Node: Examples459364
+Node: Troubleshooting461532
+Node: Installation and manuals475034
+Node: Authors and license485825
+Node: See also486432
 
 End Tag Table
 

@@ -1302,7 +1302,10 @@ payloads.
 Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
 limit Studio to read-only browsing or text-Send-only access without composer
 setters, terminals, or manager writes. These modes offer **Chat** and
-**Original OpenCode** views for the selected session. `--no-open` prints the
+**Original OpenCode** views for the selected session. In these modes Chat shows
+only recent messages as plain text, up to 4 KiB each, without files, tool
+activity, questions or earlier history, and it does not mark undone messages.
+`--no-open` prints the
 one-use Studio link without launching a host browser, and `--port N` selects the manager
 loopback port (`0` by default; with `--ssh`, port N+1 is used too). Press `Ctrl-C` (or `Enter` on an interactive
 terminal) to disconnect Studio cleanly.
