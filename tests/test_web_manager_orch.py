@@ -785,6 +785,18 @@ class RemoteStudioTests(_StudioCase):
                 self.assertEqual(client.sent, [])
                 ensure.assert_not_called()
 
+    def test_screenshots_are_saved_on_the_computer_only(self):
+        payload = {"run_id": "F-" + "0" * 16, "check": "Page", "number": 0}
+        text = self.text("orch_shot", {**payload, "offset": 0}, generation="a" * 32)
+        for access in ("remote", "local"):
+            self.access = access
+            client = self.stub()
+            with self.subTest(access=access):
+                # Neither read nor write: the view shows no picture anywhere.
+                self.assertEqual(self.read(text, client=client), {"status": "refused"})
+                self.assertEqual(self.write(text, client=client)["status"], "refused")
+                self.assertEqual(client.sent, [])
+
     def test_nothing_new_of_verification_or_steering_reaches_a_coordinator(self):
         run = {"run_id": "F-" + "0" * 16}
         comment = {"path": "a", "side": "new", "line": 1, "text": "Keep it."}

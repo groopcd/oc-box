@@ -5880,6 +5880,13 @@ class RestoredDetailTests(StoredResultsCase):
         self.call("orch_apply", **self.apply_args(run_id, ack_findings=True))
         self.in_state(run_id, "applied")
 
+    def test_no_screenshot_comes_back_and_the_refusal_says_so(self):
+        run_id = self.done()
+        self.restart(run_id)
+        self.assertEqual(self.output(run_id), "CHECK-OUTPUT\n")
+        payload = {"run_id": run_id, "check": "Unit", "number": 0, "offset": 0}
+        self.refused("output-lost", "orch_shot", **payload)
+
     def test_every_reason_to_stop_and_look_is_still_there(self):
         described = self.engines.override["stage-describe"]
         # What the engine says of the same result, then and after the restart.
