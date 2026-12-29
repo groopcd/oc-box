@@ -50,8 +50,6 @@ updates are distinct; read its source and scope qualifications.
 - [Named sign-in](web-runtime.md): why it was removed, and the decision.
 - [Named owner and stop fence](web-named-stop-fence.md): durable stop intent for
   a named owner.
-- [Guest admission](web-studio-guest.md): confirmation and page grants for a
-  guest.
 - [Stock composer context](studio-manager-stock-composer.md): provider, model
   and agent projections.
 
@@ -63,6 +61,8 @@ updates are distinct; read its source and scope qualifications.
   evidence.
 - [Private managed Gateway](web-studio-managed-gateway.md): includes the durable
   guest fence that still ships.
+- [Guest admission](web-studio-guest.md): confirmation and page grants for a
+  guest.
 
 For current commands, use the [CLI reference](../cli.md). For acceptance status
 and publication requirements, use [Testing](../testing.md),

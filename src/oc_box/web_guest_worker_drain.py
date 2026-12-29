@@ -421,16 +421,6 @@ class AcceptedWorkers:
         """Fence and bounded-join; a timeout can recheck only this same drain."""
         return self.close_review(timeout=timeout) is DrainReview.VERIFIED
 
-    def drained(self):
-        """Observe an already verified empty, permanently fenced registry."""
-        with self._lock:
-            return (
-                self._closed
-                and not self._failed
-                and not self._workers
-                and not self._notifications
-            )
-
     def close_review(self, *, timeout=5.0):
         """Distinguish a known in-flight join from lost lifetime evidence."""
         if type(timeout) not in (int, float) or not 0 <= timeout <= 30:

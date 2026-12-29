@@ -1,5 +1,10 @@
 # Studio legacy guest admission (unserved)
 
+> **Removed:** `web_studio_guest.py` and its tests were deleted; nothing ever
+> constructed `GuestAdmission`. This page is kept as a design record. The
+> `GuestGrant` browser identity is now in `web_manager_access.py`, and the
+> cookie check is in `web_studio_guest_send.py`.
+
 `web_studio_guest.GuestAdmission` is an in-memory admission registry for a
 future first-party Studio adapter. It does not open a socket, acquire an
 owner lease, serve a route, or modify the native one-use link. The existing

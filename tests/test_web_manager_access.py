@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from oc_box import web_manager_access as manager
 from oc_box.web_admission import BrowserSession
-from oc_box.web_studio_guest import GuestGrant
+from oc_box.web_manager_access import GuestGrant
 
 
 class ManagerAccessTests(unittest.TestCase):

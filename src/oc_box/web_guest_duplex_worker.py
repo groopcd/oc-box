@@ -1,4 +1,4 @@
-"""Unserved native-side duplex proof over the original exec's private pipes."""
+"""Native-side duplex relay over the original exec's private pipes."""
 
 from collections import deque
 from dataclasses import dataclass
@@ -12,7 +12,7 @@ import socket
 import stat
 import struct
 import sys
-from time import monotonic, sleep
+from time import monotonic
 
 
 MAX_DATA = 16 * 1024
@@ -45,82 +45,6 @@ class Closure(IntEnum):
 class DuplexError(ValueError):
     def __init__(self):
         super().__init__("Native duplex worker protocol failed.")
-
-
-def _tcp_socket_path(proc, server_port, client_port, deadline):
-    """Match one exact loopback listener or one reverse established tuple."""
-    inodes = set()
-    state = b"0A" if client_port is None else b"01"
-    for name, address in (
-        ("tcp", b"0100007F"),
-        ("tcp6", b"0000000000000000FFFF00000100007F"),
-    ):
-        local = address + f":{server_port:04X}".encode("ascii")
-        remote = (
-            b"0" * len(address) + b":0000"
-            if client_port is None
-            else address + f":{client_port:04X}".encode("ascii")
-        )
-        with open(proc + "/net/" + name, "rb") as table:
-            for count, line in enumerate(table, 1):
-                if count > 4096 or monotonic() >= deadline:
-                    raise DuplexError()
-                fields = line.split()
-                if fields[1:4] == [local, remote, state]:
-                    if len(fields) < 10 or not fields[9].isdigit():
-                        raise DuplexError()
-                    inodes.add(fields[9])
-    if len(inodes) > 1:
-        raise DuplexError()
-    if not inodes or b"0" in inodes:
-        return None
-    inode = int(next(iter(inodes)))
-    target = f"socket:[{inode}]"
-    with os.scandir(proc + "/fd") as files:
-        for count, item in enumerate(files, 1):
-            if count > 512 or monotonic() >= deadline:
-                raise DuplexError()
-            try:
-                if os.readlink(item.path) == target:
-                    return item.path, inode
-            except FileNotFoundError:
-                pass  # An unrelated native descriptor may close.
-    return None
-
-
-def _owns_tcp_socket(proc, server_port, client_port, deadline):
-    return _tcp_socket_path(proc, server_port, client_port, deadline) is not None
-
-
-def _original_peer(stream, pid, deadline):
-    """Prove the connected server-side socket belongs to the retained native PID.
-
-    Check the accepted socket, not just a listener or an HTTP claim. The
-    resident parent retains the native PID and never releases it on loss.
-    """
-    local, remote = stream.getpeername(), stream.getsockname()
-    if local[0] != "127.0.0.1" or remote[0] != "127.0.0.1":
-        raise DuplexError()
-    proc = f"/proc/{pid}"
-    if not os.path.samestat(os.stat(proc + "/ns/net"), os.stat("/proc/self/ns/net")):
-        raise DuplexError()
-    primed = False
-    while monotonic() < deadline:
-        if _owns_tcp_socket(proc, local[1], remote[1], deadline):
-            return primed
-        if not primed:
-            # Stock may defer accept until data arrives. With the original
-            # listener proved, send only the first byte of the fixed info
-            # request. Require the accepted socket before any more bytes.
-            if (
-                not _owns_tcp_socket(proc, local[1], None, deadline)
-                or monotonic() >= deadline
-                or stream.send(_INFO_REQUEST_LINE[:1]) != 1
-            ):
-                raise DuplexError()
-            primed = True
-        sleep(min(0.01, max(0, deadline - monotonic())))
-    raise DuplexError()
 
 
 def _check_size(op, size):
@@ -168,11 +92,10 @@ class _Output:
 
 
 class _Worker:
-    def __init__(self, port, native_pid=None):
-        self.port, self.native_pid = port, native_pid
+    def __init__(self, port):
+        self.port = port
         self.native = None
         self.opened = self.connecting = self.ready = self.ended = False
-        self.primed = False
         self.tag = self.challenge = None
         self.cancelled = self.input_eof = self.done = False
         self.phase_deadline = monotonic() + _START_SECONDS
@@ -201,12 +124,6 @@ class _Worker:
             native.close()  # No duplicate, linger setting, or reopen.
 
     def _connected(self):
-        if self.native_pid is not None:
-            self.primed = _original_peer(
-                self.native,
-                self.native_pid,
-                min(self.phase_deadline, monotonic() + 1),
-            )
         self.connecting = False
         self._send(Op.READY, self.tag)
 
@@ -249,18 +166,12 @@ class _Worker:
             serial = _SERIAL.unpack_from(payload)[0]
             if self.owe_ack is not None or serial != self.input_serial + 1:
                 raise DuplexError()
-            start = _CREDIT_SIZE
-            if self.primed:
-                if not payload.startswith(_INFO_REQUEST_LINE, start):
-                    raise DuplexError()
-                start += 1  # The first byte is already on this socket.
-                self.primed = False
             self.input_serial = serial
             self.owe_ack = payload[:_CREDIT_SIZE]
             # At most one DATA can cross an observed native EOF before its
             # END reaches the host. Do not send or credit that DATA.
             if not self.ended:
-                self.to_native = memoryview(payload)[start:]
+                self.to_native = memoryview(payload)[_CREDIT_SIZE:]
                 self.write_deadline = monotonic() + _FRAME_SECONDS
         elif self.ready and op == Op.ACK:
             if not self.data_emitted or payload != self.await_ack:
@@ -450,7 +361,7 @@ def _run_worker(worker):
 
 def main(args: list[str]) -> int:
     try:
-        if len(args) not in (1, 2):
+        if len(args) != 1:
             raise DuplexError()
         text = args[0]
         if not 1 <= len(text) <= 5 or not text.isascii() or not text.isdecimal():
@@ -458,15 +369,7 @@ def main(args: list[str]) -> int:
         port = int(text)
         if not 1 <= port <= 65535 or text != str(port):
             raise DuplexError()
-        pid = None
-        if len(args) == 2:
-            text = args[1]
-            if not 1 <= len(text) <= 10 or not text.isascii() or not text.isdecimal():
-                raise DuplexError()
-            pid = int(text)
-            if not 1 < pid <= 2**31 - 1 or text != str(pid):
-                raise DuplexError()
-        _run_worker(_Worker(port, pid))
+        _run_worker(_Worker(port))
     except (OSError, DuplexError):
         return 1  # No arguments, OS errors, or traffic in diagnostics.
     return 0

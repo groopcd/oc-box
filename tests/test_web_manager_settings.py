@@ -18,7 +18,7 @@ from oc_box import web_manager_access as access
 from oc_box import web_manager_operations as ops
 from oc_box import web_manager_settings as settings
 from oc_box import workspace_preferences as prefs
-from oc_box.web_studio_guest import GuestGrant
+from oc_box.web_manager_access import GuestGrant
 from fixture_context import ContextTestCase
 
 

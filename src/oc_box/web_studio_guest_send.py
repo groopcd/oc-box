@@ -6,18 +6,30 @@ if __package__:
     from . import (
         web_guest_duplex_worker,
         web_named_native_profile,
-        web_studio_guest,
         web_studio_send,
     )
 else:
     import web_guest_duplex_worker
     import web_named_native_profile
-    import web_studio_guest
     import web_studio_send
+
+
+_MAX_COOKIE_BYTES = 4096
 
 
 def _refuse():
     raise web_studio_send.SendError()
+
+
+def _check_cookie(cookie):
+    """Cookie syntax is not authority; this only keeps it inside its header."""
+    if (
+        type(cookie) is not str
+        or not 0 < len(cookie) <= _MAX_COOKIE_BYTES
+        or not cookie.strip(" ")
+        or any(not 32 <= ord(char) <= 126 for char in cookie)
+    ):
+        _refuse()
 
 
 class _Peer:
@@ -35,8 +47,7 @@ class _Peer:
         identity=None,
         auth_header=None,
     ):
-        if web_studio_guest._native_headers(binding, cookie) is None:
-            _refuse()
+        _check_cookie(cookie)
         if auth_header is not None:
             if (
                 type(auth_header) is not tuple
