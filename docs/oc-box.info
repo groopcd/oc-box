@@ -6445,11 +6445,11 @@ alpha but not embedded metadata.  Input is limited to 4 MiB and
 4,194,304 pixels (up to 4,096 per side).  The normalized image must also
 fit within 5 MiB. Animation and interlacing are refused.  - TXT and
 Markdown: opens the UTF-8 snapshot, up to 256 KiB, in the host's
-associated application.  Markdown is not sanitized like HTML; a Markdown
-viewer can render active content or fetch resources.  Use a plain-text
-editor for untrusted drafts.  - Source, data and configuration files
-that Studio shows as text, such as ‘.py’, ‘.json’, ‘.yaml’, ‘Makefile’
-or ‘README’: open the same way as a ‘.txt’ copy, which is not run.  From
+associated application.  Markdown opens as a ‘.txt’ copy with its text
+unchanged, so it shows as written, not formatted: links stay plain text
+and images are not loaded.  - Source, data and configuration files that
+Studio shows as text, such as ‘.py’, ‘.json’, ‘.yaml’, ‘Makefile’ or
+‘README’: open the same way as a ‘.txt’ copy, which is not run.  From
 the terminal they open only inside the project folder, because such
 files elsewhere often hold sign-ins.  - A project that is itself inside
 ‘.ssh’, ‘.gnupg’, ‘.aws’ or ‘.kube’ can open no file from the terminal,
@@ -6461,10 +6461,11 @@ environment, a copy that still looks like a program or data format is
 refused (‘mime-type-rejected’).  Shell scripts mostly open there; most
 Python and Perl scripts, and some JavaScript and Ruby ones, do not.  A
 text file that starts with a byte order mark is refused, from Studio
-too.  - HTML: opens a safe static copy of the article structure and text
-in the browser.  Scripts, styles, links and remote resources do not
-carry over.  This is not a test of the original page's appearance or
-behavior.
+too.  The same content check applies to Markdown, so a Markdown file
+that starts with ‘<html>’, for example, is refused there.  - HTML: opens
+a safe static copy of the article structure and text in the browser.
+Scripts, styles, links and remote resources do not carry over.  This is
+not a test of the original page's appearance or behavior.
 
 Other formats, special files, filesystem links, unsafe paths, changing
 files and unexpected mounts are refused.  So are names that usually hold
@@ -9170,19 +9171,19 @@ Node: Synopsis930
 Node: Description7218
 Node: Commands13395
 Node: Options310704
-Node: Lifecycle and persistence419599
-Node: Distribution images423102
-Node: Sessions and recovery428761
-Node: Devices and host permissions436431
-Node: Resource reports438788
-Node: Configuration and environment441768
-Node: Files462959
-Node: Exit status473957
-Node: Examples475365
-Node: Troubleshooting477533
-Node: Installation and manuals493196
-Node: Authors and license503987
-Node: See also504594
+Node: Lifecycle and persistence419725
+Node: Distribution images423228
+Node: Sessions and recovery428887
+Node: Devices and host permissions436557
+Node: Resource reports438914
+Node: Configuration and environment441894
+Node: Files463085
+Node: Exit status474083
+Node: Examples475491
+Node: Troubleshooting477659
+Node: Installation and manuals493322
+Node: Authors and license504113
+Node: See also504720
 
 End Tag Table
 

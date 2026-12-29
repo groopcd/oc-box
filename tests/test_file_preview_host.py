@@ -537,8 +537,6 @@ class HostOpenerTests(unittest.TestCase):
     def test_text_markdown_and_static_html_use_fixed_extensions_and_allowed_mime(self):
         for kind, source, mime in (
             ("txt", b"Plain text\r\n", b"text/plain\n"),
-            ("md", b"# Markdown\n", b"text/markdown\n"),
-            ("md", b"# Markdown\n", b"text/x-markdown\n"),
             ("md", b"# Markdown\n", b"text/plain\n"),
             (
                 "html",
@@ -552,7 +550,8 @@ class HostOpenerTests(unittest.TestCase):
                 host.open_artifact(kind, source)
                 path, _, _ = self.command_pair()
                 self.assertEqual(path.parent, self.spool)
-                self.assertRegex(path.name, rf"^artifact-[0-9a-f]{{32}}\.{kind}$")
+                suffix = "txt" if kind == "md" else kind
+                self.assertRegex(path.name, rf"^artifact-[0-9a-f]{{32}}\.{suffix}$")
                 staged = path.read_bytes()
                 if kind == "html":
                     self.assertTrue(staged.startswith(b"<!doctype html>"))
@@ -563,11 +562,25 @@ class HostOpenerTests(unittest.TestCase):
                 else:
                     self.assertEqual(staged, source)
 
+    def test_markdown_opens_as_a_plain_text_copy_whatever_it_holds(self):
+        # Viewers read Markdown too differently to clean it, so none gets it.
+        source = (
+            b"[x](javascript:alert(1))\n~<javascript:alert(1)>~\n"
+            b"![t](https://evil.invalid/p.png) <img src=x>\n"
+            b"> 1. ```\n> \t[x](file:///etc/passwd)\n>    ```\n"
+        )
+        self.mime_result.stdout = b"text/plain\n"
+        host.open_artifact("md", source)
+        path, _, _ = self.command_pair()
+        self.assertEqual(path.suffix, ".txt")
+        self.assertEqual(path.read_bytes(), source)
+
     def test_nonmatching_or_invalid_mime_never_dispatches_to_opener(self):
         for kind, source, mime, returncode in (
             ("png", self.canonical, b"text/plain\n", 0),
             ("txt", b"plain\n", b"application/x-desktop\n", 0),
             ("md", b"# Article\n", b"application/x-shellscript\n", 0),
+            ("md", b"# Article\n", b"text/markdown\n", 0),
             ("html", b"<p>Article</p>", b"text/plain\n", 0),
             ("txt", b"plain\n", b"text/plain\n", 1),
             ("txt", b"plain\n", b"", 0),
@@ -769,7 +782,7 @@ class HostOpenerTests(unittest.TestCase):
             host.open_artifact("txt", b"new file\n")
             self.assertFalse(old.exists())
             self.assertEqual(
-                {path.suffix for path in self.spool.iterdir()}, {".md", ".txt"}
+                {path.suffix for path in self.spool.iterdir()}, {".txt"}
             )
             self.assertEqual(self.run_desktop.call_count, 6)
 
@@ -783,7 +796,7 @@ class HostOpenerTests(unittest.TestCase):
             path.chmod(0o600)
             originals[path] = original
 
-        self.mime_result.stdout = b"text/markdown\n"
+        self.mime_result.stdout = b"text/plain\n"
         for index in range(16):
             host.open_artifact("md", f"# current copy {index}\n".encode())
 

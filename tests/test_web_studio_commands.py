@@ -817,6 +817,11 @@ class WebStudioFilePreviewTests(unittest.TestCase):
                     mock_open.call_args.kwargs["host_mounts"],
                     [str(proj), "/synthetic/volume"],
                 )
+                note = wfp.live_file_preview(
+                    fake, {"action": "open_host", "path": "README.md"}
+                )
+                self.assertTrue(note["ok"], note)
+                self.assertEqual(mock_open.call_args.args[0], "txt")
                 mounts.return_value = None
                 mock_open.reset_mock()
                 unverified = wfp.live_file_preview(

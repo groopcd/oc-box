@@ -825,6 +825,10 @@ def open_artifact(kind: str, data: bytes, *, host_mounts=()) -> bool:
         or not 0 < len(data) <= MAX_BYTES
     ):
         raise PreviewError("Host artifact refused.", reason="artifact-rejected")
+    if kind == "md":
+        # A plain-text copy: no viewer formats it or follows its links. The
+        # viewers disagree too much about Markdown to clean it.
+        kind = "txt"
     try:
         data, types = _prepare(kind, data)
     except ValueError:

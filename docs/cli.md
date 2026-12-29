@@ -5847,9 +5847,9 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
   (up to 4,096 per side). The normalized image must also fit within 5 MiB.
   Animation and interlacing are refused.
 - TXT and Markdown: opens the UTF-8 snapshot, up to 256 KiB, in the host's
-  associated application. Markdown is not sanitized like HTML; a Markdown
-  viewer can render active content or fetch resources. Use a plain-text
-  editor for untrusted drafts.
+  associated application. Markdown opens as a `.txt` copy with its text
+  unchanged, so it shows as written, not formatted: links stay plain text and
+  images are not loaded.
 - Source, data and configuration files that Studio shows as text, such as
   `.py`, `.json`, `.yaml`, `Makefile` or `README`: open the same way as a `.txt`
   copy, which is not run. From the terminal they open only inside the project
@@ -5863,7 +5863,8 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
   program or data format is refused (`mime-type-rejected`). Shell scripts
   mostly open there; most Python and Perl scripts, and some JavaScript and
   Ruby ones, do not. A text file that starts with a byte order mark is refused,
-  from Studio too.
+  from Studio too. The same content check applies to Markdown, so a Markdown
+  file that starts with `<html>`, for example, is refused there.
 - HTML: opens a safe static copy of the article structure and text in the
   browser. Scripts, styles, links and remote resources do not carry over.
   This is not a test of the original page's appearance or behavior.

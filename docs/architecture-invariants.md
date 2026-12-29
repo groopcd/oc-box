@@ -1546,7 +1546,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   nothing, so a later failure of that opener is not reported. Filter `PATH` only
   when the same absolute `podman` is still found, and never leave it empty. Validate
   mount/descriptor boundaries, bound each read and transfer, and
-  open only verified private PNG/text/Markdown/static HTML copies. The terminal
+  open only verified private PNG, text or static HTML copies. Markdown is one of
+  the text copies: never hand it to a Markdown viewer, or try to clean it for
+  one, since viewers read it too differently. The terminal
   offers the same text types as Studio, as `.txt` copies; keep the two lists
   equal. Beyond `.txt`, Markdown, HTML and PNG it opens them from the project
   only: the container home holds sign-in files under ordinary names. `file_preview_io.is_sensitive_path` is the one list of secret-looking
