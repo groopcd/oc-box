@@ -89,8 +89,9 @@ user**, not inside oc-box and not with sudo.
 
 ### 1. Install
 
-You need Python 3.10+, Git, curl, rootless Podman with pasta networking and
-delegated CPU/memory/process cgroup controllers. Standard workspaces match your
+You need Python 3.10+ (on Debian and Ubuntu also `python3-venv`), Git, curl,
+rootless Podman with pasta networking and delegated CPU/memory/process cgroup
+controllers. Standard workspaces match your
 host OpenCode **2.x** binary; or use `--standalone` below to run without a host
 OpenCode installation. Initial setup needs network access. See
 [installation and prerequisites](docs/installation.md) for all methods.
