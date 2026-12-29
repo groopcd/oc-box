@@ -267,12 +267,12 @@ holds a one-use token.
   finished. A conversation too large to copy is skipped and named while the
   others are copied, and `purge` refuses while it cannot be; `oc-box backup`
   keeps it.
-- On OpenCode 2.x, sync never replaces a host conversation it has no verified
-  record of when that one holds messages the workspace copy lacks, for example one continued on the
-  host after the record was lost. It names it, leaves it and copies the others:
-  save it with `opencode session export ID` if needed, delete it on the host with
-  `opencode session delete ID`, then run `oc-box sync`. OpenCode 1.x copies are
-  not checked this way.
+- Sync never replaces a host conversation it has no verified record of when that
+  one holds messages the workspace copy lacks, for example one continued on the
+  host after the record was lost. It names it, leaves it and copies the others.
+  Save it first with `opencode session export ID > ID.json` (1.x: `opencode
+  export ID > ID.json`), delete it on the host with `opencode session delete ID`,
+  then run `oc-box sync`.
   `purge --delete-sessions` and `--all` also keep host copies whose last write
   they did not verify.
 - Quitting OpenCode 2.x while turns, background commands or subagents (yours

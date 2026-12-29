@@ -1028,20 +1028,20 @@ as it was; the other sessions still synchronize, and the command reports how man
 were not updated. Successful V2 imports are
 re-exported to verify transcript and metadata before marking them synchronized.
 
-On OpenCode 2.x, a host conversation that `oc-box` has no verified record of,
-because the record was lost or a write was cut off, is replaced only if nothing
-in it would be lost:
+A host conversation that `oc-box` has no verified record of, because the record
+was lost or a write was cut off, is replaced only if nothing in it would be lost:
 its title starts with `[oc-box ` and every message in it is also in the workspace
 copy. Otherwise, for example when it was continued on the host, it is left as it
 is, the other sessions still synchronize and the command names it. While
 `oc-box` is recovering from an interruption or a disconnect, the first such copy
-stops that pass instead. Save its messages on the host with `opencode session
-export ID` if you need them, delete it with `opencode session delete ID`, then
-sync again. A conversation that
+stops that pass instead. To keep its messages, first save them on the host with
+`opencode session export ID > ID.json` (OpenCode 1.x: `opencode export ID >
+ID.json`), then delete it with `opencode session delete ID` and sync again. A
+conversation that
 cannot be checked is left the same way: sync again, and if it keeps failing, look
 at it on the host and delete it there if you do not need it. Background sync never replaces such a
-copy; the sync at exit decides. OpenCode 1.x copies are not checked this way:
-after a lost record, messages added to a copy on the host can be replaced.
+copy; the sync at exit decides. On OpenCode 1.x, records written by earlier
+`oc-box` releases are trusted as they are.
 
 Treat generated host conversations as archive mirrors, not bidirectional working
 copies. Do not edit them or create native children while sync runs: the child

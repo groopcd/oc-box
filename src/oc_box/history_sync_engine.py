@@ -941,6 +941,15 @@ def _call_db_hashes(
         return raw_snapshot
 
 
+def _host_unchecked(box, ident):
+    error = box.BoxError(
+        f"Could not check the conversation {ident} on the host; it was left as it "
+        "is and history sync remains pending."
+    )
+    error.history_host_unchecked = True
+    return error
+
+
 def _check_host_copy(box, path, data, archived, target):
     """Refuse to replace a host conversation holding anything the new copy lacks.
 
@@ -949,20 +958,22 @@ def _check_host_copy(box, path, data, archived, target):
     oc-box did not write. Returns False when the host has no such conversation.
     """
     ident = archived["info"]["id"]
+    native = opencode_compat.native(archived)
     try:
-        found = box._run_host_archive(
-            path,
-            data,
-            "api",
-            "get",
-            "/api/session/" + ident,
-            private=True,
-            missing_ok=True,
-        )
-        if found.returncode:
-            if opencode_compat.session_missing(found):
-                return False
-            raise box.BoxError("lookup failed")
+        if native:
+            found = box._run_host_archive(
+                path,
+                data,
+                "api",
+                "get",
+                "/api/session/" + ident,
+                private=True,
+                missing_ok=True,
+            )
+            if found.returncode:
+                if opencode_compat.session_missing(found):
+                    return False
+                raise box.BoxError("lookup failed")
         options = {"private": True}
         with contextlib.suppress(OSError):
             size = target.stat().st_size
@@ -974,13 +985,23 @@ def _check_host_copy(box, path, data, archived, target):
 
                 options["timeout"] = host_archive_service.scaled_archive_timeout(size)
         result = box._run_host_archive(
-            path, data, "--pure", "export", ident, **options
+            path, data, "--pure", "export", ident, missing_ok=not native, **options
         )
+        if not native and result.returncode:
+            if opencode_compat.legacy_session_missing(result, ident):
+                return False
+            raise box.BoxError("lookup failed")
         copy = json.loads(result.stdout)
         box.validate_session_export(copy, ident)
-        written = {message["id"] for message in archived["messages"]}
-        replaceable = copy["info"].get("title", "").startswith("[oc-box ") and all(
-            message["id"] in written for message in copy["messages"]
+
+        def message_ids(export):
+            return {
+                (message if native else message["info"])["id"]
+                for message in export["messages"]
+            }
+
+        replaceable = copy["info"].get("title", "").startswith("[oc-box ") and (
+            message_ids(copy) <= message_ids(archived)
         )
     # Not plain ValueError: recovery, ownership and writer refusals are subclasses
     # of it and must stop the whole sync.
@@ -999,12 +1020,7 @@ def _check_host_copy(box, path, data, archived, target):
             or getattr(exc, "history_budget_expired", False)
         ):
             raise
-        error = box.BoxError(
-            f"Could not check the conversation {ident} on the host; it was left as it "
-            "is and history sync remains pending."
-        )
-        error.history_host_unchecked = True
-        raise error from None
+        raise _host_unchecked(box, ident) from None
     if not replaceable:
         error = box.BoxError(
             f"Host conversation {ident} has content the workspace copy lacks; "
@@ -1032,13 +1048,25 @@ def _archive_to_host(
 ):
     if report is not None:
         report.phase = "host archive replacement"
+    native = opencode_compat.native(archived)
     # Guarded purge has its own, stricter proof of the copy it replaces.
-    check = opencode_compat.native(archived) and guarded_purge is None
-    if check and replace and ident not in (state or {}).get("synced", {}):
-        _check_host_copy(box, path, data, archived, target)
+    check = guarded_purge is None
+    # A 1.x import never refuses: it appends to an existing conversation. So that
+    # one is looked up before the first write, and then replaced whole.
+    read_back = False
+    if (
+        check
+        and (replace or not native)
+        and ident not in (state or {}).get("synced", {})
+    ):
+        found = _check_host_copy(box, path, data, archived, target)
+        if not native:
+            # 1.x calls any failed export "not found". So only a copy that was
+            # read is deleted, and a write over an "absent" one is read back.
+            replace, read_back = found, not found
     direct_handled = False
     if (
-        opencode_compat.native(archived)
+        native
         and guarded_purge is None
         and not audited
         and box._direct_host_archive_eligible(data)
@@ -1110,6 +1138,7 @@ def _archive_to_host(
             else contextlib.nullcontext()
         )
         with fallback_lock:
+
             def write(replace):
                 if replace:
                     if guarded_purge is not None:
@@ -1137,9 +1166,7 @@ def _archive_to_host(
                     "import",
                     str(target),
                     **({"private": True} if guarded_purge is not None else {}),
-                    **(
-                        {"timeout": fallback_timeout} if fallback_timeout != 60 else {}
-                    ),
+                    **({"timeout": fallback_timeout} if fallback_timeout != 60 else {}),
                 )
                 if opencode_compat.native(archived):
                     if report is not None:
@@ -1163,6 +1190,8 @@ def _archive_to_host(
                 ):
                     raise
                 write(True)
+            if read_back and not _check_host_copy(box, path, data, archived, target):
+                raise _host_unchecked(box, archived["info"]["id"])
 
 
 def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=None):
@@ -1782,6 +1811,7 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 unchecked = getattr(exc, "history_host_unchecked", False)
                 # Recorded before any re-raise: the reporter drops the error text.
                 if report is not None:
+                    report.legacy_host_copies = not opencode_compat.native(archived)
                     if foreign:
                         report.kept_host_copies += (archived["info"]["id"],)
                     elif unchecked:
@@ -1971,6 +2001,11 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
         foreign = ", ".join(foreign_hosts[:5]) + (
             ", ..." if len(foreign_hosts) > 5 else ""
         )
+        export_command = (
+            "opencode export"
+            if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 1
+            else "opencode session export"
+        )
         kept = " ".join(
             text
             for affected, text in (
@@ -1985,8 +2020,9 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                     foreign_hosts,
                     f"{len(foreign_hosts)} session(s) not updated: the host "
                     "conversation has content the workspace copy lacks, so it was left "
-                    f"as it is ({foreign}). Delete it on the host, then sync again. "
-                    "Other sessions were synchronized.",
+                    f"as it is ({foreign}). To keep what it holds, save it first "
+                    f"with `{export_command} ID > ID.json`. Then delete it on the "
+                    "host and sync again. Other sessions were synchronized.",
                 ),
                 (
                     unchecked_hosts,
