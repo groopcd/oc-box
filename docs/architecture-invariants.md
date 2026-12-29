@@ -1178,9 +1178,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     coordinator. A new action is refused until it is listed. Required checks and
     saved run reports are host commands: give Studio no action for them.
   - A remote answer is checked against the question as the coordinator holds it:
-    `once` only for a permission or a Python or npm package (whose approval
-    covers the rest of the run, as everywhere), `deny` for anything, never `run`.
-    A planner's question can only be skipped: its answer joins the goal.
+    `once` only for a planner's question, a permission or a Python or npm package
+    (whose approval covers the rest of the run, as everywhere), `deny` for
+    anything, never `run`.
+  - By decision, answering a planner's question is remote, so whoever can use the
+    view can steer planning. The answer stays bounded (`ANSWER_BYTES`) and bound
+    to its question by coordinator generation, run ID and request ID: request
+    numbers only count up within a generation. Keep the three together and never
+    reuse a number.
   - The profile limits this view, not full Studio, and a hand-made tunnel to a
     local launch is not limited: never document it as access control.
   - `--ssh --port N` without `--ssh-host`'s port hints binds N and N+1 or

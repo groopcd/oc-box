@@ -6,9 +6,10 @@ unconfirmed, and one that was never sent as refused.
 
 ``access`` says where the launch may be used from. ``"local"`` may do what Studio
 offers; anything else is treated as ``"remote"`` (``web --ssh``): it follows and
-steers runs, while applying, recovering, discarding and starting wait for the
-computer that runs oc-box. This is checked here, not only in the page. It limits
-this view, not what the rest of full Studio can do in the workspace.
+steers runs, which includes answering a planner's question, while applying,
+recovering, discarding and starting wait for the computer that runs oc-box. This
+is checked here, not only in the page. It limits this view, not what the rest of
+full Studio can do in the workspace.
 
 Every string in a reply that came from the coordinator is untrusted plain text.
 """
@@ -41,18 +42,16 @@ HOST_ONLY_TEXT = "Over SSH, do this on the computer that runs oc-box."
 DENY_ONLY_TEXT = (
     "Over SSH this can only be denied. Approve it on the computer that runs oc-box."
 )
-SKIP_ONLY_TEXT = (
-    "Over SSH this question can only be skipped. Answer it on the computer that "
-    "runs oc-box."
-)
 
 
 def remote_answers(kind, action):
     """What a remote launch may answer a question with: never "for this run",
     and no root install, local service or website. A Python or npm package may be
     approved, which as everywhere covers the rest of the run. A planner's
-    question, whose answer becomes part of the goal, can only be skipped."""
-    if kind == "permission" or (kind == "package" and action in ("python", "npm")):
+    question is answered in words that become part of the goal, so whoever can
+    use the view can steer planning with them."""
+    packaged = kind == "package" and action in ("python", "npm")
+    if packaged or kind in ("permission", "question"):
         return ("once", "deny")
     return ("deny",)
 
@@ -164,9 +163,7 @@ def _words(run, remote=False):
         },
         # Why a remote launch is offered fewer.
         "deny_only": {
-            request["id"]: (
-                SKIP_ONLY_TEXT if request["kind"] == "question" else DENY_ONLY_TEXT
-            )
+            request["id"]: DENY_ONLY_TEXT
             for request in run["requests"]
             if remote
             and "once" in protocol.request_answers(request)

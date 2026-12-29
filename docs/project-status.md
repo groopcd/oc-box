@@ -83,6 +83,8 @@ the workspace container reports, a
 checks, the second reviewer, saved reports, planner questions and comments passed
 a disposable openSUSE Tumbleweed virtual machine check with SELinux enforcing and
 a scripted model at `af82b1de`; this is not a release host acceptance.
+Answering a planner's question over SSH came after these checks and is in none
+of them.
 
 Factory on Linux 6.12 to 7.0 and on arm64 was checked in Debian 13 and Ubuntu
 26.04 virtual machines and on an emulated arm64 machine, not on arm64 hardware;

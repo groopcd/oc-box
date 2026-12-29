@@ -1989,7 +1989,7 @@ class PhoneFlow(Flow):
         assert sent["answer"] == "once", sent
         self.checked.append("phone_allows_a_long_command_once_after_reading")
 
-    def a_planners_question_can_only_be_skipped(self):
+    def a_planners_question_is_answered_from_the_phone(self):
         expect = self.expect
         self.scenario("mockup", "Add a workspace summary command")
         asked = {
@@ -2000,17 +2000,21 @@ class PhoneFlow(Flow):
         }  # fmt: skip
         self.studio("patch", values={"requests": [asked]})
         card = self.at("[data-orch-requests] section").first
-        expect(card).to_contain_text(
-            "Over SSH this question can only be skipped", timeout=10_000
-        )
-        expect(card.get_by_role("textbox")).to_be_hidden()
-        expect(card.get_by_role("button", name="Answer", exact=True)).to_be_hidden()
+        expect(card).to_contain_text(asked["message"], timeout=10_000)
+        typed = "Call it summary."
+        card.get_by_role("textbox").fill(typed)
         self.fits()
+        self.touch_sized()
+        self.shot("phone-question", full=True)
         before = self.count()
-        self.tap(card.get_by_role("button", name="Skip", exact=True))
+        self.tap(card.get_by_role("button", name="Answer", exact=True))
         sent = self.studio.last_call("orch_answer", before)
-        assert sent["answer"] == "deny", sent
-        self.checked.append("phone_can_only_skip_a_planners_question")
+        assert (sent["request_id"], sent["answer"], sent["message"]) == (
+            "q71",
+            "once",
+            typed,
+        ), sent
+        self.checked.append("phone_answers_a_planners_question")
 
     def an_install_can_only_be_denied(self):
         self.scenario("mockup", "Add a workspace summary command")
@@ -2137,7 +2141,7 @@ def run_phone_smoke(opencode, browser_name, executable, shots):
                 for step in (
                     flow.following,
                     flow.a_question_is_allowed_once_after_reading,
-                    flow.a_planners_question_can_only_be_skipped,
+                    flow.a_planners_question_is_answered_from_the_phone,
                     flow.an_install_can_only_be_denied,
                     flow.a_plan_is_read_while_the_address_bar_moves,
                     flow.a_ready_result_names_the_host_command,

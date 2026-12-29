@@ -740,7 +740,7 @@ ASKED = (  # (kind, action, what "once" does from a phone)
     ("package", "system", "host-only"),
     ("service", "service", "host-only"),
     ("something-new", "shell", "host-only"),
-    ("question", "question", "host-only"),  # its answer becomes part of the goal
+    ("question", "question", "ok"),  # the planner's: its words join the goal
 )
 
 
@@ -840,29 +840,44 @@ class RemoteStudioTests(_StudioCase):
                 self.assertEqual(client.sent, [])
                 ensure.assert_not_called()
 
-    def test_a_planners_question_can_only_be_skipped(self):
+    def test_a_planners_question_is_answered_in_bounded_text(self):
+        asked = {"id": "q1", "kind": "question", "action": "question", "message": "?"}
         run = {
             "reason": None,
             "result": None,
             "warnings": [],
             "state": "planning",
             "summary": "",
-            "requests": [
-                {
-                    "id": "q1",
-                    "kind": "question",
-                    "action": "question",
-                    "message": "Which name?",
-                }
-            ],
+            "requests": [asked],
         }
         with patch.object(protocol, "keeps_work", return_value=False):
-            remote = web_manager_orch._words(run, True)
-            local = web_manager_orch._words(run)
-        self.assertEqual(remote["answers"], {"q1": ("deny",)})
-        self.assertEqual(remote["deny_only"], {"q1": web_manager_orch.SKIP_ONLY_TEXT})
-        self.assertEqual(local["answers"], {"q1": ("once", "deny")})
-        self.assertEqual(local["deny_only"], {})
+            words = web_manager_orch._words(run, True)
+        self.assertEqual(words["answers"], {"q1": ("once", "deny")})
+        self.assertEqual(words["deny_only"], {})
+        client = self.stub([asked])
+        payload = {
+            "run_id": "F-" + "0" * 16,
+            "request_id": "q1",
+            "answer": "once",
+            "message": "Use\r\nsum\tup.",
+        }
+
+        def send(**changes):
+            text = self.text("orch_answer", {**payload, **changes}, generation="a" * 32)
+            return self.write(text, client=client)["status"]
+
+        self.assertEqual(send(), "ok")
+        tidied = [("orch_answer", {**payload, "message": "Use\nsum    up."})]
+        self.assertEqual(client.sent, tidied)
+        limit = protocol.ANSWER_BYTES  # of bytes, not of characters
+        for changes in (
+            {"message": "x" * (limit + 1)},
+            {"message": "\u00e9" * (limit // 2 + 1)},
+            {"goal": "Another goal."},
+        ):
+            with self.subTest(changes=list(changes)):
+                self.assertEqual(send(**changes), "refused")
+                self.assertEqual(client.sent, tidied)
 
     def test_a_hand_built_apply_reaches_no_coordinator(self):
         fake = self.fake("ready")

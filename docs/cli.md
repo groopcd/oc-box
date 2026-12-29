@@ -2825,13 +2825,19 @@ reduced Factory view:
 | Allow a command once; approve a Python or npm package; deny anything | Discard or remove |
 | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website |
 | Pause, resume or stop a run | Retry a failed task, fix, move or verify |
-| Skip a planner's question | Answer it, or ask for changes to a plan |
+| Answer or skip a planner's question | Ask for changes to a plan |
 
 The host checks this for every request, not only the page, and never starts
 Factory for one. An approved Python or npm package is for the rest of the run,
-as everywhere. For a run's apply, recovery, discarding and further agent work, a
-change to its plan and a planner's question, the page shows the command to run on
-the computer.
+as everywhere. For a run's apply, recovery, discarding and further agent work,
+and a change to its plan, the page shows the command to run on the computer.
+
+**Whoever can use this view can steer planning.** An answer to a planner's
+question becomes part of the goal: the planner writes its plan from it, the
+agents that build and review are given it with the question, and the same view
+can approve that plan. An answer holds up to 1,000 bytes and reaches only the
+question it was written for. Sent again, after that question was answered or
+skipped or after Factory restarted, it is refused.
 
 **This limits Factory's view, not the phone.** Full Studio also has Chat and a
 terminal in the workspace, where your project is writable. While a window
@@ -5053,8 +5059,9 @@ oc-box web --ssh --project ~/devel/demo
 oc-box web --ssh --project ~/devel/demo --port 18080
 ```
 
-Over SSH the Factory view follows and steers runs. Starting, applying,
-recovering and discarding stay on this computer. See
+Over SSH the Factory view follows and steers runs, which includes answering a
+planner's question. Starting, applying, recovering and discarding stay on this
+computer. See
 [over SSH and from a phone](#factory--over-ssh-and-from-a-phone).
 
 ### --ssh-host DEST

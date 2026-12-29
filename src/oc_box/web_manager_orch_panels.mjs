@@ -957,7 +957,6 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const listed = [
       ...(confirms ? ["apply it, which needs something confirmed first"] : []),
       ...(current.state === "awaiting_plan" ? ["ask for changes to the plan"] : []),
-      ...((current.requests ?? []).some(request => request.kind === "question") ? ["answer the planner"] : []),
       ...(["retry", ...ROUNDS].some(kind => offers(current, kind)) ? ["start more agent work"] : []),
     ];
     // One entry, as the list is keyed by its command.
@@ -1302,13 +1301,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }
 
   function updateQuestion(card, request) {
-    const [, title, asked, refusal, form, waits] = card.children;
+    const [, title, asked, refusal, form] = card.children;
     setText(title, `${agentName(request.agent_id)} asks you a question`);
     setText(asked, request.message);
     setText(refusal, refusals.get(card.dataset.key) ?? "");
     const [send, skip] = form.lastElementChild.children;
-    send.hidden = form.firstElementChild.hidden = !view.words.answers?.[request.id]?.includes("once");
-    setText(waits, view.words.deny_only?.[request.id] ?? "The planner waits until you answer or skip.");
+    send.hidden = !view.words.answers?.[request.id]?.includes("once");
     send.disabled = skip.disabled = !mayWrite();
   }
 

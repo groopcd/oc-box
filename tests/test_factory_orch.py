@@ -29,8 +29,8 @@ from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
 from oc_box import factory_terminal_orch
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
-from oc_box import factory_screenshot, file_preview_png, oc_box, workspace_control
-from oc_box import workspace_service
+from oc_box import factory_screenshot, file_preview_png, oc_box, web_manager_orch
+from oc_box import workspace_control, workspace_service
 from test_factory_screenshot import png
 
 WORKSPACE = "3" * 32
@@ -2310,6 +2310,101 @@ class AskFirstTests(OrchestratorCase):
         built = self.engines.prompts[run_id, "t1"][0]
         self.assertIn('- "One?": "Uno."', built)
         self.assertNotIn("Two?", built)
+
+    def test_over_ssh_only_the_pending_question_is_answered_and_only_once(self):
+        box = SimpleNamespace(state_root=lambda: self.root / "state")
+
+        def remote(action, generation=None, /, **payload):
+            envelope = {
+                "workspace_id": WORKSPACE,
+                "action": action,
+                "generation": generation or self.orchestrator.generation,
+                "payload": payload,
+            }
+            reply = web_manager_orch.write(
+                factory_client,
+                box,
+                self.registration,
+                {},
+                WORKSPACE,
+                json.dumps(envelope),
+                access="remote",
+            )
+            return reply.get("code") or reply["status"]
+
+        def pending(run_id):
+            return [request["id"] for request in self.view(run_id)["requests"]]
+
+        run_id, run = self.asking("One?", "Two?", approval="ask")
+        other_id, other = self.asking("Other?", approval="ask")
+        first, second = [request["id"] for request in run["requests"]]
+        (theirs,) = [request["id"] for request in other["requests"]]
+        sent = {
+            "run_id": run_id,
+            "request_id": first,
+            "answer": "once",
+            "message": "Uno.",
+        }
+        for expected, changes in (
+            ("request-gone", {"request_id": theirs}),
+            ("request-gone", {"run_id": other_id}),
+            ("request-gone", {"request_id": "q999999"}),
+            ("host-only", {"answer": "run"}),
+            ("answer-required", {"message": " "}),
+            ("refused", {"message": "x" * (protocol.ANSWER_BYTES + 1)}),
+        ):
+            with self.subTest(expected, changes=list(changes)):
+                self.assertEqual(remote("orch_answer", **{**sent, **changes}), expected)
+        # Every other way to change the work stays on the computer.
+        named = {"run_id": run_id}
+        read = {**named, "head": HEAD, "round": 1}
+        for action, payload in (
+            (
+                "orch_revise",
+                {**named, "plan_revision": 1, "comment": "Another plan."},
+            ),
+            ("orch_fix", {**read, "message": ""}),
+            ("orch_move", read),
+            ("orch_verify", read),
+            (
+                "orch_apply",
+                {**named, "head": HEAD, "ack_flags": True, "ack_findings": True},
+            ),
+            ("orch_recover", named),
+            ("orch_discard", named),
+            (
+                "orch_retry_agent",
+                {**named, "agent_id": "planner", "attempt": 2, "message": ""},
+            ),
+            ("orch_start", self.start_arguments()),
+        ):
+            with self.subTest(action):
+                self.assertTrue(protocol.valid_request(action, payload))
+                self.assertEqual(remote(action, **payload), "host-only")
+        self.assertEqual(pending(run_id), [first, second])
+        self.assertEqual(pending(other_id), [theirs])
+        self.assertEqual(len(self.call("orch_snapshot")["runs"]), 2)
+
+        self.assertEqual(remote("orch_answer", **sent), "ok")
+        # Sent again it answers nothing, least of all the next question.
+        self.assertEqual(remote("orch_answer", **sent), "request-gone")
+        self.assertEqual(pending(run_id), [second])
+        later = {**sent, "request_id": second, "message": "Dos."}
+        self.assertEqual(remote("orch_answer", **later), "ok")
+        self.in_state(run_id, "awaiting_plan")
+        told = json.loads(self.engines.prompts[run_id, "planner"][1].split("\n")[1])
+        self.assertEqual([item["answer"] for item in told], ["Uno.", "Dos."])
+        self.assertEqual(remote("orch_answer", **sent), "request-gone")
+
+        # A restarted coordinator numbers its questions from the start again.
+        before = self.orchestrator.generation
+        self.shut_down()
+        self.start_coordinator()
+        again_id, again = self.asking("One?")
+        self.assertEqual([request["id"] for request in again["requests"]], [first])
+        replayed = {**sent, "run_id": again_id}
+        self.assertEqual(remote("orch_answer", before, **replayed), "changed")
+        self.assertEqual(pending(again_id), [first])
 
     def test_a_question_keeps_right_to_left_prose_and_is_shown_whole(self):
         question = "\u05d0" * 150  # 300 bytes, which escaped would not fit
