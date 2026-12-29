@@ -859,21 +859,27 @@ stand-ins. Repeat both with `--browser firefox`. None of them is rootless-Podman
 acceptance. The first ends with Studio over SSH at 360x740, which `--phone-only`
 runs alone; it emulates a phone and is not a check on one.
 
-Screenshot checks have unit tests in `tests/test_factory_screenshot.py`. A stage
-test in `test_factory_orch_stages.py` and a scenario of `smoke_factory_orch.py`
-run the real driver and Chromium in the agent sandbox, and skip without a
-Chromium that starts there. In an openSUSE Tumbleweed workspace container on
-Linux 7.3 with the distribution's Chromium 159, the full suite (6283 tests, 13
-skipped) and the orchestrator and actions smokes had no failures at `ade37587`,
-and the orchestrator on Copilot, agent MCP, screens and sandbox smokes had none
-at `21dc0768`, which differs from it in the orchestrator smoke only. The actions
-smoke stopped once at `21dc0768` on a request it could not verify; that did not
-recur with the requests traced, and its cause is not known. The filter of
-kernels before 7.1 was imitated with a stricter copy of the sandbox: full
-Chromium does not start there, and the probe says so. A headless shell build did
-start under it, in a trial of an earlier form of the driver. Not checked: a
-virtual machine, a real older kernel, another distribution's Chromium or a real
-model reading the pictures.
+Screenshot checks have unit tests in `tests/test_factory_screenshot.py`. Stage
+tests in `test_factory_orch_stages.py`, with fonts and with none, and a scenario
+of `smoke_factory_orch.py` run the real driver and Chromium in the agent
+sandbox, and skip without a Chromium that starts there. In an openSUSE
+Tumbleweed workspace container on Linux 7.3 with the distribution's Chromium
+159, at `f152f7f6`: the full suite (6300 tests, 13 skipped) had no failures, nor
+did the orchestrator on Copilot, agent MCP, screens and sandbox smokes with
+OpenCode 2.7.0. The orchestrator and actions smokes failed with 2.7.0 and had no
+failures with the agents' OpenCode set to 2.6.7. The orchestrator smoke failed
+the same way on `devel` `c7bfc366`, without screenshot checks: there a builder's
+write of an ordinary file raised a permission question in `ask` mode. The filter
+of kernels before 7.1 was imitated with a stricter copy of the sandbox: full
+Chromium ends there with SIGABRT, so neither the probe nor a check starts it. A
+headless shell build did start under it, in a trial of an earlier form of the
+driver. Not checked: a virtual machine, a real older kernel, another
+distribution's Chromium or a real model reading the pictures.
+
+Without a writable home Chromium ended with SIGTRAP. Either crash is reported on
+the user's computer, also from inside the sandbox, whose core limit of 0 does
+not stop a piped `core_pattern`. An experiment that may crash a process needs
+that limit set to exactly 1, inside the sandbox too.
 
 Recorded results, each for the source named. Among the source changes after
 `c9d658d`, holding back Studio's older-workflows section until the orchestrator
