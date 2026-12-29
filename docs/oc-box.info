@@ -7668,7 +7668,9 @@ next start will use, read from Podman's stored container configuration
 changes, as well as live or external changes that Podman kept, which can
 differ from the saved ‘configured_limits’.  If that configuration cannot
 be read, a note says so, ‘effective_limits’ values are ‘null’, and
-‘limits’ shows the saved values.
+‘limits’ shows the saved values.  An open dashboard or web view reuses
+this reading, so a change made outside ‘oc-box’ can take up to 30
+seconds to appear there.
 
 It also checks the project's regular marker and recorded filesystem
 identity, identifies multiple registered workspaces for the same project
@@ -8901,14 +8903,14 @@ Node: Distribution images409787
 Node: Sessions and recovery415446
 Node: Devices and host permissions422534
 Node: Resource reports424891
-Node: Configuration and environment427738
-Node: Files448929
-Node: Exit status459927
-Node: Examples461335
-Node: Troubleshooting463503
-Node: Installation and manuals477005
-Node: Authors and license487796
-Node: See also488403
+Node: Configuration and environment427871
+Node: Files449062
+Node: Exit status460060
+Node: Examples461468
+Node: Troubleshooting463636
+Node: Installation and manuals477138
+Node: Authors and license487929
+Node: See also488536
 
 End Tag Table
 

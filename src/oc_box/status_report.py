@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import stat
@@ -29,6 +30,8 @@ _MAX_CPU_MILLI = _MAX_CPU_CORES * 1000
 _MAX_CPU_PERCENT = float(_MAX_CPU_CORES * 100)
 _MIN_CPU_INTERVAL_NS = 250_000_000
 _MAX_CPU_INTERVAL_NS = 60_000_000_000
+# workspace ID -> (what the read belongs to, expiry, stopped limits)
+_stopped_limits_cache = {}
 
 
 def _exact_uint64(value):
@@ -378,7 +381,8 @@ def stopped_limits(podman, ident, name, owner):
         if result.returncode:
             return None
         spec = json.loads(result.stdout)
-        if spec["name"] != name or spec["labels"][LABEL] != owner:
+        # `name` is the caller's selector: the web views pin the full ID instead.
+        if name not in (spec["name"], ident) or spec["labels"][LABEL] != owner:
             return None
         cpu, memory, pids = (
             spec["resource_limits"].get(key, {}) for key in ("cpu", "memory", "pids")
@@ -392,6 +396,31 @@ def stopped_limits(podman, ident, name, owner):
     except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
         return None
     return limits if all(type(value) is int for value in limits.values()) else None
+
+
+def recent_stopped_limits(podman, path, info, name, owner):
+    """Reuse `stopped_limits` between the refreshes of a long-lived process.
+
+    A new container, a start and stop, or any oc-box write in the workspace folder
+    (record or reset intent) reads again. An outside `podman update` leaves no
+    such trace, so each result also expires. Failures are not kept.
+    """
+    ident = info.get("Id", info.get("ID"))
+    current = info.get("State", {})
+    try:
+        stamp = os.stat(Path(path).parent).st_mtime_ns
+    except OSError:
+        return stopped_limits(podman, ident, name, owner)
+    key = (ident, name, current.get("StartedAt"), current.get("FinishedAt"), stamp)
+    cached = _stopped_limits_cache.get(owner)
+    if cached and cached[0] == key and time.monotonic() < cached[1]:
+        return cached[2]
+    limits = stopped_limits(podman, ident, name, owner)
+    if limits is not None:
+        # Spread expiry so one refresh does not reread every workspace.
+        expiry = time.monotonic() + random.uniform(15, 25)
+        _stopped_limits_cache[owner] = (key, expiry, limits)
+    return limits
 
 
 def collect_workspace(
@@ -515,11 +544,8 @@ def collect_workspace(
             current = info.get("State", {})
             limits = info.get("HostConfig", {})
             if current.get("Status") in ("configured", "created", "exited", "stopped"):
-                limits = stopped_limits(
-                    podman,
-                    info.get("Id", info.get("ID")),
-                    data["container"],
-                    data["id"],
+                limits = recent_stopped_limits(
+                    podman, path, info, data["container"], data["id"]
                 )
                 if limits is None:
                     limits = {}

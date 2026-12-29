@@ -6950,6 +6950,8 @@ will use, read from Podman's stored container configuration
 as live or external changes that Podman kept, which can differ from the saved
 `configured_limits`. If that configuration cannot be read, a note says so,
 `effective_limits` values are `null`, and `limits` shows the saved values.
+An open dashboard or web view reuses this reading, so a change made outside
+`oc-box` can take up to 30 seconds to appear there.
 
 It also checks the project's regular marker and recorded filesystem identity,
 identifies

@@ -80,7 +80,14 @@ class StatusTests(unittest.TestCase):
         self.calls.append(args)
         if args[:2] == ("container", "inspect"):
             return subprocess.CompletedProcess(args, 0, json.dumps([self.info]), "")
-        if args == ("generate", "spec", "--compact", "--name=false", "--", "c" * 64):
+        if args == (
+            "generate",
+            "spec",
+            "--compact",
+            "--name=false",
+            "--",
+            self.info["Id"],
+        ):
             return subprocess.CompletedProcess(args, 0, json.dumps(self.spec), "")
         if args[:2] == ("volume", "inspect"):
             return subprocess.CompletedProcess(args, 0, json.dumps([self.volume]), "")
@@ -259,6 +266,84 @@ class StatusTests(unittest.TestCase):
                 )
                 self.assertEqual(item["limits"]["cpu_cores"], "4")
                 self.assertIn("saved ones", " ".join(item["notes"]))
+
+    def stopped_memory(self):
+        """Return (effective memory, spec reads) for one more refresh."""
+        self.calls.clear()
+        item = self.collect()["workspaces"][0]
+        reads = sum(call[0] == "generate" for call in self.calls)
+        return item["effective_limits"]["memory_bytes"], reads
+
+    def test_repeated_refreshes_reuse_the_stopped_limits(self):
+        self.stop()
+        self.assertEqual(self.stopped_memory(), (8 * 1024**3, 1))
+        for _ in range(3):
+            self.assertEqual(self.stopped_memory(), (8 * 1024**3, 0))
+
+    def test_stopped_limits_are_read_again_after_a_local_change(self):
+        self.stop()
+        folder = self.path.parent
+        intent = folder / "intent"
+
+        def reset_to_the_saved_value():
+            # Writes and removes its intent but leaves workspace.json alone.
+            intent.touch()
+            intent.unlink()
+
+        changes = {
+            "saved record": lambda: box.atomic_json(self.path, self.data),
+            "resource intent": reset_to_the_saved_value,
+            "start and stop": lambda: self.info["State"].update(
+                FinishedAt="2026-11-05T11:30:00Z"
+            ),
+            "new container": lambda: self.info.update(Id="d" * 64),
+        }
+        for size, (name, change) in enumerate(changes.items(), 1):
+            with self.subTest(name):
+                # An old folder time keeps the next write visibly newer.
+                os.utime(folder, ns=(size, size))
+                self.collect()
+                self.assertEqual(self.stopped_memory()[1], 0)
+                self.spec["resource_limits"]["memory"]["limit"] = size * 1024**3
+                change()
+                self.assertEqual(self.stopped_memory(), (size * 1024**3, 1))
+
+    def test_outside_update_appears_within_thirty_seconds(self):
+        self.stop()
+        with patch.object(status.time, "monotonic", return_value=1000.0) as clock:
+            self.assertEqual(self.stopped_memory(), (8 * 1024**3, 1))
+            # `podman update` changes neither inspect nor the workspace folder.
+            self.spec["resource_limits"]["memory"]["limit"] = 2 * 1024**3
+            clock.return_value = 1010.0
+            self.assertEqual(self.stopped_memory(), (8 * 1024**3, 0))
+            clock.return_value = 1030.0
+            self.assertEqual(self.stopped_memory(), (2 * 1024**3, 1))
+
+    def test_failed_stopped_read_is_retried_at_once(self):
+        self.stop()
+        spec, self.spec = self.spec, {}
+        self.assertEqual(self.stopped_memory(), (None, 1))
+        self.spec = spec
+        self.assertEqual(self.stopped_memory(), (8 * 1024**3, 1))
+        self.assertEqual(self.stopped_memory(), (8 * 1024**3, 0))
+
+    def test_stopped_limits_accept_a_selection_by_full_container_id(self):
+        # The web manager and Studio pin the container ID in place of its name.
+        self.stop()
+        owner = self.data["id"]
+        real = self.data["container"]
+        cases = (
+            (self.info["Id"], real, owner, 8 * 1024**3),
+            (self.info["Id"], real, "someone-else", None),
+            (real, "another-name", owner, None),
+            ("d" * 64, real + "-other", owner, None),
+        )
+        for step, (selector, name, label, memory) in enumerate(cases, 1):
+            with self.subTest(selector=selector, name=name, label=label):
+                os.utime(self.path.parent, ns=(step, step))  # no reuse across cases
+                self.data["container"] = selector
+                self.spec.update(name=name, labels={box.LABEL: label})
+                self.assertEqual(self.stopped_memory()[0], memory)
 
     def test_running_and_paused_limits_still_come_from_inspect(self):
         self.spec["resource_limits"]["memory"]["limit"] = 3 * 1024**3
