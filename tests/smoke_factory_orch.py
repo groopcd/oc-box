@@ -433,6 +433,28 @@ class Model(BaseHTTPRequestHandler):
                     ]
                 }
                 finish = "tool_calls"
+            elif (
+                "Review the combined changes" in prompt
+                and "SCENARIO-SCREEN" in prompt
+                and not any(m.get("role") == "tool" for m in messages[users[0] :])
+            ):  # open the pictures, as a model that reads images would
+                delta = {
+                    "tool_calls": [
+                        {
+                            "index": number,
+                            "id": f"call_{len(self.seen)}_{number}",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": json.dumps(
+                                    {"path": f"_factory_review/screenshots/{name}"}
+                                ),
+                            },
+                        }
+                        for number, name in enumerate(("index.txt", "1-640x480.png"))
+                    ]
+                }
+                finish = "tool_calls"
             elif "Review the combined changes" in prompt:
                 review = {
                     "change_set": re.search(r"CS-[A-Z2-7]{8}", prompt)[0],
@@ -1471,6 +1493,18 @@ def drive_screenshots(box, project):
             for r in seen
             if r["prompt"].startswith("Review the combined")
         ),
+    )
+    opened = [
+        r["results"]
+        for r in seen
+        if r["prompt"].startswith("Review the combined") and r["results"]
+    ]
+    check(
+        "reviewers can read the pictures",
+        opened
+        and all("oc-box-screenshot" in results[0] for results in opened)
+        and not any("permission." in text for results in opened for text in results),
+        [[text[:300] for text in results] for results in opened[:1]],
     )
     folder = project.parent / "screenshots"
     status, printed = cli(
