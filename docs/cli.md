@@ -1217,9 +1217,9 @@ Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
 limit Studio to read-only browsing or text-Send-only access without composer
 setters, terminals, or manager writes. These modes offer **Chat** and
 **Original OpenCode** views for the selected session.
-Known problem: with `--send-only` the page cannot show the conversation and says
-that the original transcript could not be verified. Messages you send still reach
-the session; use `--read-only` or the default mode to read it. `--no-open` prints the
+Known problem: with `--read-only` or `--send-only` the page cannot show the
+conversation. Messages you send with `--send-only` still reach the session; use
+the default mode to read it. `--no-open` prints the
 one-use Studio link without launching a host browser, and `--port N` selects the manager
 loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
 terminal) to disconnect Studio cleanly.

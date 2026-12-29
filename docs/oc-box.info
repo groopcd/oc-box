@@ -1374,13 +1374,12 @@ Optional restriction flags ‘--read-only’ and ‘--send-only’ (mutually
 exclusive) limit Studio to read-only browsing or text-Send-only access
 without composer setters, terminals, or manager writes.  These modes
 offer **Chat** and **Original OpenCode** views for the selected session.
-Known problem: with ‘--send-only’ the page cannot show the conversation
-and says that the original transcript could not be verified.  Messages
-you send still reach the session; use ‘--read-only’ or the default mode
-to read it.  ‘--no-open’ prints the one-use Studio link without
-launching a host browser, and ‘--port N’ selects the manager loopback
-port (‘0’ by default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive
-terminal) to disconnect Studio cleanly.
+Known problem: with ‘--read-only’ or ‘--send-only’ the page cannot show
+the conversation.  Messages you send with ‘--send-only’ still reach the
+session; use the default mode to read it.  ‘--no-open’ prints the
+one-use Studio link without launching a host browser, and ‘--port N’
+selects the manager loopback port (‘0’ by default).  Press ‘Ctrl-C’ (or
+‘Enter’ on an interactive terminal) to disconnect Studio cleanly.
 
 **Accessing Studio over SSH**
 
@@ -7106,20 +7105,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options209583
-Node: Lifecycle and persistence309152
-Node: Distribution images311571
-Node: Sessions and recovery317227
-Node: Devices and host permissions324031
-Node: Resource reports326388
-Node: Configuration and environment328728
-Node: Files347835
-Node: Exit status358745
-Node: Examples360153
-Node: Troubleshooting362321
-Node: Installation and manuals375819
-Node: Authors and license386403
-Node: See also387010
+Node: Options209546
+Node: Lifecycle and persistence309115
+Node: Distribution images311534
+Node: Sessions and recovery317190
+Node: Devices and host permissions323994
+Node: Resource reports326351
+Node: Configuration and environment328691
+Node: Files347798
+Node: Exit status358708
+Node: Examples360116
+Node: Troubleshooting362284
+Node: Installation and manuals375782
+Node: Authors and license386366
+Node: See also386973
 
 End Tag Table
 
