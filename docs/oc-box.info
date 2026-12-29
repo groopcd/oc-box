@@ -3395,12 +3395,13 @@ or ‘http://localhost:PORT/...’.
 
 The planner is told it may propose such a check when the workspace has a
 browser that can run it.  The check runs like any other: offline, on a
-fresh copy, and tried on the unchanged code first.  It fails when
-nothing listens on the port, the page does not load or answers with
-status 400 or higher, a script throws an uncaught error, or the selector
-never appears, and a failed check blocks apply.  Console errors, failed
-requests (nothing from the internet loads) and a page wider than the
-window are listed in its output and do not fail it.
+fresh copy, and tried on the unchanged code first.  It passes only when
+the page itself answered with a status from 200 to 399 and finished
+loading.  It fails when nothing listens on the port, the page does not
+load, gives no answer or another status, a script throws an uncaught
+error, or the selector never appears, and a failed check blocks apply.
+Console errors, failed requests (nothing from the internet loads) and a
+page wider than the window are listed in its output and do not fail it.
 
 A pass is evidence, not proof, and no security check: code the agents
 wrote serves the page, can tell that it is checked and can draw
@@ -3412,13 +3413,14 @@ reads images sees them.  Save them with:
 
 The command writes PNG files that only you can read into ‘FOLDER’, or
 into a new temporary folder, prints their paths and never replaces a
-file.  Open them with your image viewer.  Agent code drew them: a
-picture can show anything, including fake oc-box messages, and whatever
-your pages show, secrets too.  The coordinator holds them in memory
-only, at most 1 MiB each and 4 MiB per run.  Like check output, they are
-gone when it restarts and once the run is applied or discarded.  Studio,
-the dashboard and the ‘/factory’ screens show the check and its output,
-not the pictures.
+file.  ‘FOLDER’ is made if its parent exists, and must be reached
+through no symbolic link.  Open them with your image viewer.  Agent code
+drew them: a picture can show anything, including fake oc-box messages,
+and whatever your pages show, secrets too.  The coordinator holds them
+in memory only, at most 1 MiB each and 4 MiB per run.  Like check
+output, they are gone when it restarts and once the run is applied or
+discarded.  Studio, the dashboard and the ‘/factory’ screens show the
+check and its output, not the pictures.
 
 The browser is Chromium from a package of the workspace's distribution,
 installed in the workspace like any system package; ‘oc-box reset’
@@ -8912,20 +8914,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options301907
-Node: Lifecycle and persistence407004
-Node: Distribution images410443
-Node: Sessions and recovery416102
-Node: Devices and host permissions423190
-Node: Resource reports425547
-Node: Configuration and environment427909
-Node: Files449100
-Node: Exit status460098
-Node: Examples461506
-Node: Troubleshooting463674
-Node: Installation and manuals477176
-Node: Authors and license487967
-Node: See also488574
+Node: Options302092
+Node: Lifecycle and persistence407189
+Node: Distribution images410628
+Node: Sessions and recovery416287
+Node: Devices and host permissions423375
+Node: Resource reports425732
+Node: Configuration and environment428094
+Node: Files449285
+Node: Exit status460283
+Node: Examples461691
+Node: Troubleshooting463859
+Node: Installation and manuals477361
+Node: Authors and license488152
+Node: See also488759
 
 End Tag Table
 

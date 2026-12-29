@@ -5,6 +5,9 @@ engine passes to ``python3 -I -B -c`` inside the offline agent sandbox: it
 starts the server command, loads the page in headless Chromium over the DevTools
 pipe and prints one JSON report. Stdlib only.
 
+Nothing outside the sandbox runs the workspace's browser. The engine only looks
+for its name (``installed``); whether it starts is asked in there (``--probe``).
+
 The served code is the agent's. It can tell that it is checked, draw anything
 and interfere with this process, so the report is untrusted evidence, not proof.
 
@@ -23,6 +26,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,6 +59,7 @@ NEEDS_SOCKETS = (
     "if your distribution has one, or use Linux 7.1 or later."
 )
 _SELECTOR_SECONDS = 10
+PROBE = "--probe"
 SIZES = 3  # of one check
 DEFAULT_SIZES = ((1280, 800), (390, 844))
 _SIDE = range(200, 4097)
@@ -124,9 +129,15 @@ def parse(args):
     return url, match[1], int(match[2]), sizes, selector, timeout, command
 
 
+def installed(search=_SEARCH):
+    """Whether a program of a browser's name is there. Runs nothing."""
+    return any(shutil.which(name, path=search) for name in BROWSERS)
+
+
 def find_browser(search=_SEARCH):
     """A Chromium that runs, else None. A packaging stub that only says where to
-    get one (as on Ubuntu) fails ``--version`` and does not count."""
+    get one (as on Ubuntu) fails ``--version`` and does not count. It runs the
+    program: call it only inside the sandbox."""
     for name in BROWSERS:
         path = shutil.which(name, path=search)
         if not path:
@@ -371,7 +382,8 @@ def _capture(browser, url, width, height, selector, report):
     session = browser.call(
         "Target.attachToTarget", {"targetId": target, "flatten": True}
     )["sessionId"]
-    seen = {"requests": {}, "status": None, "loaded": False, "frame": None}
+    # Answers and load events by (loader, frame): only the page's own count.
+    seen = {"requests": {}, "answers": {}, "loaded": set()}
     size = f"{width}x{height}"
 
     def handle(method, params):
@@ -379,15 +391,16 @@ def _capture(browser, url, width, height, selector, report):
             seen["requests"][params["requestId"]] = params["request"]["url"]
         elif method == "Network.responseReceived":
             if params.get("type") == "Document":
-                if params.get("frameId") == seen["frame"]:
-                    seen["status"] = params["response"]["status"]
+                # A navigation's request is named after its loader.
+                document = params.get("requestId"), params.get("frameId")
+                seen["answers"][document] = params["response"]["status"]
         elif method == "Network.loadingFailed":
             failed = seen["requests"].get(params["requestId"], "")
             if failed and not params.get("canceled"):
                 if not failed.endswith("/favicon.ico"):
                     report.note(f"Request failed: {failed} ({params['errorText']})")
-        elif method == "Page.loadEventFired":
-            seen["loaded"] = True
+        elif method == "Page.lifecycleEvent" and params.get("name") == "load":
+            seen["loaded"].add((params.get("loaderId"), params.get("frameId")))
         elif method == "Page.javascriptDialogOpening":
             browser.send("Page.handleJavaScriptDialog", {"accept": False}, session)
         elif method == "Runtime.exceptionThrown":
@@ -405,6 +418,7 @@ def _capture(browser, url, width, height, selector, report):
     browser.handle = handle
     for domain in ("Page", "Runtime", "Network"):
         browser.call(f"{domain}.enable", session=session)
+    browser.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
     browser.call(
         "Emulation.setDeviceMetricsOverride",
         {
@@ -415,17 +429,19 @@ def _capture(browser, url, width, height, selector, report):
         },
         session,
     )
-    # Known before the reply, which the response events can overtake.
-    seen["frame"] = target
     started = browser.call("Page.navigate", {"url": url}, session)
-    seen["frame"] = started.get("frameId", target)
+    document = started.get("loaderId"), started.get("frameId")
     if started.get("errorText"):
         report.fail(f"The page did not load: {started['errorText']}.")
-    elif not browser.pump(lambda: seen["loaded"], browser.deadline):
+    elif not browser.pump(lambda: document in seen["loaded"], browser.deadline):
         report.fail(f"The page did not finish loading within the time limit ({size}).")
-    if seen["status"] is not None:
-        line = f"{url} at {size}: HTTP {seen['status']}"
-        report.fail(line) if seen["status"] >= 400 else report.note(line)
+    status = seen["answers"].get(document)
+    if type(status) is not int:
+        report.fail(f"The page gave no HTTP answer at {size}.")
+    elif 200 <= status < 400:
+        report.note(f"{url} at {size}: HTTP {status}")
+    else:
+        report.fail(f"{url} at {size}: HTTP {status}")
 
     def evaluate(expression):
         reply = browser.call(
@@ -457,8 +473,25 @@ def _capture(browser, url, width, height, selector, report):
         report.shots.append({"size": size, "png": data})
 
 
-def _check(path, args, report):
+def _log_tail(path, limit=2000):
+    """The last lines of the browser's log. The served code can have replaced or
+    filled it, so only a regular file is read, and only its end."""
+    with contextlib.suppress(OSError):
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if stat.S_ISREG(info.st_mode):
+                handle.seek(max(0, info.st_size - limit))
+                return handle.read(limit).splitlines()[-5:]
+    return []
+
+
+def _check(args, report):
     url, host, port, sizes, selector, timeout, command = parse(args)
+    path = find_browser()
+    if path is None:
+        report.fail(NO_BROWSER)
+        return
     deadline = time.monotonic() + timeout
     kept, server, browser = bytearray(), None, None
     profile = tempfile.mkdtemp(prefix="oc-box-screenshot-")
@@ -468,10 +501,8 @@ def _check(path, args, report):
         try:
             browser.call("Browser.getVersion")
         except _Failed:
-            with contextlib.suppress(OSError):
-                with open(browser.log, "rb") as handle:
-                    for line in handle.read()[-2000:].splitlines()[-5:]:
-                        report.note(line.decode("utf-8", "replace"))
+            for line in _log_tail(browser.log):
+                report.note(line.decode("utf-8", "replace"))
             if not is_headless_shell(path) and not _unix_sockets():
                 report.lines.clear()  # its crash output says nothing more
                 raise _Failed(NEEDS_SOCKETS)
@@ -492,9 +523,13 @@ def _check(path, args, report):
 
 
 def main(argv):
+    """``--probe`` says by its status whether screenshot checks can run here;
+    otherwise ``argv`` is a check's arguments, and a report is printed."""
+    if argv == [PROBE]:
+        return 0 if usable(find_browser(), _unix_sockets()) else 1
     report = _Report()
     try:
-        _check(argv[0], argv[1:], report)
+        _check(argv, report)
     except ValueError as problem:
         report.fail(str(problem))
     except Exception as error:  # never lose what was found

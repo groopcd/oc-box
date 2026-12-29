@@ -1800,12 +1800,16 @@ class Orchestrator:
         with self.lock:
             run.linked = linked_configuration(reply.get("links"))
         prepare = prepare_commands(files)
+        screenshots = False
+        with contextlib.suppress(protocol.EngineError):  # then none are offered
+            reply = link.call("stage-browser", {"base": run.base}, 600)
+            screenshots = reply.get("usable") is True
         prompt = _PLANNER.format(
             goal=run.goal,
             max_agents=run.max_agents,
             copy=_copy_contents(files)
             + _planner_limits(run)
-            + (_SCREENSHOTS if info.get("screenshots") is True else ""),
+            + (_SCREENSHOTS if screenshots else ""),
             required=_required_note(run.required),
         )
         if run.ask_first:

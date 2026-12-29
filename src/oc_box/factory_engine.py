@@ -33,7 +33,6 @@ if __package__:
         factory_needs,
         factory_relay,
         factory_sandbox,
-        factory_screenshot,
         factory_setup,
     )
 else:
@@ -42,7 +41,6 @@ else:
     import factory_needs
     import factory_relay
     import factory_sandbox
-    import factory_screenshot
     import factory_setup
 
 
@@ -1061,11 +1059,7 @@ class Engine:
             )
         except factory_sandbox.Refused as refused:
             sandbox = refused.code
-        info = {"home": self.home, "sandbox": sandbox, "unix_sockets": sockets}
-        if self.mode == "run":  # for the planner: whether to offer screenshot checks
-            browser = factory_screenshot.find_browser()
-            info["screenshots"] = factory_screenshot.usable(browser, sockets)
-        return info
+        return {"home": self.home, "sandbox": sandbox, "unix_sockets": sockets}
 
     def _catalog(self, wanted=()):
         if self.workspace is None:

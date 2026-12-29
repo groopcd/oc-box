@@ -10,12 +10,16 @@ import io
 import json
 import os
 import struct
+import subprocess
 import tempfile
+import tracemalloc
 import unittest
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from oc_box import factory_cli, factory_engine, factory_engine_stages
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_orch_stages as stages
 from oc_box import factory_screenshot as screenshot
@@ -97,12 +101,38 @@ class ArgumentTests(unittest.TestCase):
     def test_a_refused_argument_is_reported_without_starting_anything(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            status = screenshot.main(
-                ["/nonexistent", "http://example.com/", "--", "no"]
-            )
+            status = screenshot.main(["http://example.com/", "--", "no"])
         passed, lines, shots = screenshot.read_report(output.getvalue().encode())
         self.assertEqual((status, passed, shots), (1, False, []))
         self.assertIn("loopback", lines[0])
+
+
+class ProbeTests(unittest.TestCase):
+    def test_the_probe_says_whether_a_browser_starts_under_this_filter(self):
+        for browser, sockets, status in (
+            ("/usr/bin/chromium", True, 0),
+            ("/usr/bin/chromium", False, 1),
+            ("/usr/bin/headless_shell", False, 0),
+            (None, True, 1),
+        ):
+            with (
+                self.subTest(browser=browser, sockets=sockets),
+                patch.object(screenshot, "find_browser", lambda b=browser: b),
+                patch.object(screenshot, "_unix_sockets", lambda s=sockets: s),
+            ):
+                self.assertEqual(screenshot.main([screenshot.PROBE]), status)
+
+    def test_a_check_without_a_browser_says_so_and_starts_nothing(self):
+        output = io.StringIO()
+        with (
+            patch.object(screenshot, "find_browser", lambda: None),
+            patch.object(screenshot, "_start_server", None),
+            contextlib.redirect_stdout(output),
+        ):
+            status = screenshot.main([URL, *SERVER])
+        passed, lines, _ = screenshot.read_report(output.getvalue().encode())
+        self.assertEqual((status, passed), (1, False))
+        self.assertEqual(lines, [screenshot.NO_BROWSER[:300]])
 
 
 class ReportTests(unittest.TestCase):
@@ -158,6 +188,235 @@ class BrowserTests(unittest.TestCase):
             (None, True, False),
         ):
             self.assertIs(screenshot.usable(browser, sockets), usable)
+
+
+class OutsideTheSandboxTests(unittest.TestCase):
+    """A workspace's browser is only ever run inside the offline agent sandbox."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = temporary.name
+        self.ran = []
+        run = subprocess.run
+
+        def watched(argv, *args, **options):
+            if "chrom" in str(argv[0]):
+                self.ran.append(argv)
+                return SimpleNamespace(returncode=0)
+            return run(argv, *args, **options)
+
+        for patcher in (
+            patch.object(screenshot.subprocess, "run", watched),
+            patch.object(
+                screenshot.shutil, "which", lambda name, **_: f"/usr/bin/{name}"
+            ),
+            patch.dict(os.environ, {"HOME": self.home}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_starting_an_engine_runs_no_browser(self):
+        engine = factory_engine.Engine(io.BytesIO())
+        engine.op_init(
+            {"mode": "run", "run_id": "F-" + "1" * 16, "project": self.home}
+        )
+        self.assertEqual(self.ran, [])
+
+    def test_a_screenshot_check_leaves_the_browser_to_the_sandbox(self):
+        stepped = []
+
+        def run_step(argv, **options):
+            stepped.append(argv)
+            return 0, report(shots=[]), False
+
+        key = self.home, "base"
+        check = [screenshot.NAME, URL, *SERVER]
+        agent = SimpleNamespace(run_step=run_step)
+        engine = SimpleNamespace(run_dir=self.home, shots={})
+        with patch.dict(factory_engine_stages._CHECK_COPIES, {key: agent}):
+            reply = factory_engine_stages.HANDLERS["stage-check"](
+                engine, {"side": "base", "argv": check}
+            )
+        self.assertEqual((reply["state"], len(stepped)), ("passed", 1))
+        # The driver is given the check's arguments and no program to run.
+        self.assertEqual(stepped[0][-len(check) + 1 :], check[1:])
+        self.assertNotIn("/usr/bin/chrom", " ".join(stepped[0][5:]))
+        self.assertEqual(self.ran, [])
+
+    def browser_usable(self, status=0, create=lambda base: None):
+        """What ``stage-browser`` answers, and what was done to the copy."""
+        done = []
+
+        def run_step(argv, **options):
+            done.append(("step", argv[-1], options["system"]))
+            return status, b"", False
+
+        agent = SimpleNamespace(
+            create=create,
+            run_step=run_step,
+            cleanup=lambda keep_result: done.append(("cleanup", keep_result)),
+        )
+        engine = SimpleNamespace(new_agent=lambda name: agent)
+        handler = factory_engine_stages.HANDLERS["stage-browser"]
+        return handler(engine, {"base": "a" * 40}), done
+
+    def test_whether_it_starts_is_asked_in_a_copy_that_is_thrown_away(self):
+        probe = [("step", screenshot.PROBE, True), ("cleanup", False)]
+        self.assertEqual(self.browser_usable(), ({"usable": True}, probe))
+        self.assertEqual(self.browser_usable(1), ({"usable": False}, probe))
+        self.assertEqual(self.browser_usable(None), ({"usable": False}, probe))
+
+        def refused(base):
+            raise factory_engine_stages.factory_sandbox.Refused("setup")
+
+        reply, done = self.browser_usable(create=refused)
+        self.assertEqual((reply, done), ({"error": "sandbox"}, [("cleanup", False)]))
+        self.assertEqual(self.ran, [])
+
+    def test_without_a_program_of_that_name_no_copy_is_made(self):
+        with patch.object(screenshot.shutil, "which", lambda name, **_: None):
+            handler = factory_engine_stages.HANDLERS["stage-browser"]
+            reply = handler(None, {"base": "a" * 40})
+        self.assertEqual(reply, {"usable": False})
+
+
+class OutputFolderTests(unittest.TestCase):
+    """Saved pictures land in the folder named, never behind a link."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.elsewhere = self.root / "elsewhere"
+        self.elsewhere.mkdir()
+
+    def save(self, folder):
+        def ask(name, payload):
+            data = base64.b64encode(png()).decode()
+            return {"size": "200x200", "count": 2, "data": data, "next": None}
+
+        box = SimpleNamespace(BoxError=ValueError)
+        selected = {"run_id": "F-" + "1" * 16, "check": "Page"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            factory_cli._save_screenshots(box, ask, selected, folder)
+
+    def test_a_link_as_the_folder_or_on_its_way_is_refused(self):
+        (self.root / "link").symlink_to(self.elsewhere)
+        for folder in (self.root / "link", self.root / "link" / "new"):
+            with self.subTest(folder=folder.name):
+                with self.assertRaisesRegex(ValueError, "symbolic link"):
+                    self.save(folder)
+                self.assertEqual(list(self.elsewhere.iterdir()), [])
+
+    def test_a_folder_swapped_for_a_link_while_writing_gets_nothing_outside(self):
+        folder, moved = self.root / "shots", self.root / "moved"
+        opened = os.open
+
+        def swapping(path, flags, *args, **options):
+            if str(path).endswith(".png") and not moved.exists():
+                folder.rename(moved)
+                folder.symlink_to(self.elsewhere)
+            return opened(path, flags, *args, **options)
+
+        with patch.object(factory_cli.os, "open", swapping):
+            self.save(folder)
+        self.assertEqual(list(self.elsewhere.iterdir()), [])
+        self.assertEqual(len(list(moved.iterdir())), 2)
+
+
+class Page:
+    """A browser that reports ``events`` while the page loads."""
+
+    def __init__(self, events):
+        self.events, self.deadline = events, float("inf")
+        self.handle = lambda method, params: None
+
+    def call(self, method, params=None, session=None):
+        if method == "Page.navigate":
+            return {"frameId": "main", "loaderId": "this"}
+        if method == "Runtime.evaluate":
+            return {"result": {"value": True}}
+        return {"targetId": "main", "sessionId": "s", "data": ""}
+
+    def send(self, *args, **options):
+        pass
+
+    def pump(self, until, deadline):
+        events, self.events = self.events, []
+        for event in events:
+            self.handle(*event)
+        return until()
+
+
+def answered(status=200, loader="this", frame="main"):
+    params = {"type": "Document", "frameId": frame, "requestId": loader}
+    params |= {"loaderId": loader, "response": {"status": status}}
+    return ("Network.responseReceived", params)
+
+
+def loaded(loader="this"):
+    params = {"name": "load", "frameId": "main", "loaderId": loader}
+    return [("Page.lifecycleEvent", params), ("Page.loadEventFired", {})]
+
+
+class MainDocumentTests(unittest.TestCase):
+    def capture(self, *events):
+        found = screenshot._Report()
+        with patch.object(screenshot, "_SETTLE", 0):
+            screenshot._capture(Page(list(events)), URL, 640, 480, None, found)
+        return found.passed, found.lines
+
+    def test_a_page_passes_with_its_own_answer_and_load(self):
+        passed, lines = self.capture(answered(), *loaded())
+        self.assertTrue(passed, lines)
+
+    def test_anything_less_fails(self):
+        for name, events in {
+            "no answer": loaded(),
+            "no load": [answered()],
+            "a frame's answer": [answered(frame="child", loader="x"), *loaded()],
+            "another document's answer": [answered(loader="other"), *loaded()],
+            "another document's load": [answered(), *loaded("other")],
+            "status 0": [answered(0), *loaded()],
+            "status 404": [answered(404), *loaded()],
+        }.items():
+            with self.subTest(name):
+                self.assertFalse(self.capture(*events)[0])
+
+
+class BrowserLogTests(unittest.TestCase):
+    def test_only_the_end_of_the_browsers_log_is_read(self):
+        class Silent:
+            def __init__(self, path, profile, deadline):
+                self.pid, self.log = 0, os.path.join(profile, "browser.log")
+                with open(self.log, "wb") as handle:
+                    handle.truncate(64 * 1024 * 1024)
+                    handle.seek(0, os.SEEK_END)
+                    handle.write(b"\nlast words\n")
+
+            def call(self, *args):
+                raise screenshot._Failed("no answer")
+
+        output = io.StringIO()
+        shell = "/usr/bin/headless_shell"
+        with (
+            patch.object(screenshot, "find_browser", lambda: shell),
+            patch.object(screenshot, "_Browser", Silent),
+            patch.object(
+                screenshot, "_start_server", lambda *a: SimpleNamespace(pid=0)
+            ),
+            patch.object(screenshot, "_end", lambda group: None),
+            contextlib.redirect_stdout(output),
+        ):
+            tracemalloc.start()
+            try:
+                screenshot.main([URL, *SERVER])
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assertIn("last words", output.getvalue())
+        self.assertLess(peak, 8 * 1024 * 1024)
 
 
 class FetchTests(unittest.TestCase):

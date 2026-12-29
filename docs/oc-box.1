@@ -1099,7 +1099,7 @@ oc\-box\-screenshot http://127.0.0.1:8000/ \-\-size=390x844 \-\-wait=#app \-\- p
 .IP "\(bu" 2
 \fB\-\-timeout=SECONDS\fR for the whole check, from 5 to 600; 120 by default.
 .PP
-The planner is told it may propose such a check when the workspace has a browser that can run it. The check runs like any other: offline, on a fresh copy, and tried on the unchanged code first. It fails when nothing listens on the port, the page does not load or answers with status 400 or higher, a script throws an uncaught error, or the selector never appears, and a failed check blocks apply. Console errors, failed requests (nothing from the internet loads) and a page wider than the window are listed in its output and do not fail it.
+The planner is told it may propose such a check when the workspace has a browser that can run it. The check runs like any other: offline, on a fresh copy, and tried on the unchanged code first. It passes only when the page itself answered with a status from 200 to 399 and finished loading. It fails when nothing listens on the port, the page does not load, gives no answer or another status, a script throws an uncaught error, or the selector never appears, and a failed check blocks apply. Console errors, failed requests (nothing from the internet loads) and a page wider than the window are listed in its output and do not fail it.
 .PP
 A pass is evidence, not proof, and no security check: code the agents wrote serves the page, can tell that it is checked and can draw anything. Reviewers get the pictures to look at; only a model that reads images sees them. Save them with:
 .PP
@@ -1110,7 +1110,7 @@ oc\-box factory screenshots RUN_ID CHECK \-\-output FOLDER
 .fam T
 .fi
 .PP
-The command writes PNG files that only you can read into \fBFOLDER\fR, or into a new temporary folder, prints their paths and never replaces a file. Open them with your image viewer. Agent code drew them: a picture can show anything, including fake oc\-box messages, and whatever your pages show, secrets too. The coordinator holds them in memory only, at most 1 MiB each and 4 MiB per run. Like check output, they are gone when it restarts and once the run is applied or discarded. Studio, the dashboard and the \fB/\:factory\fR screens show the check and its output, not the pictures.
+The command writes PNG files that only you can read into \fBFOLDER\fR, or into a new temporary folder, prints their paths and never replaces a file. \fBFOLDER\fR is made if its parent exists, and must be reached through no symbolic link. Open them with your image viewer. Agent code drew them: a picture can show anything, including fake oc\-box messages, and whatever your pages show, secrets too. The coordinator holds them in memory only, at most 1 MiB each and 4 MiB per run. Like check output, they are gone when it restarts and once the run is applied or discarded. Studio, the dashboard and the \fB/\:factory\fR screens show the check and its output, not the pictures.
 .PP
 The browser is Chromium from a package of the workspace's distribution, installed in the workspace like any system package; \fBoc\-box reset\fR removes it. A browser in your home folder, such as one Playwright downloaded, is hidden from checks, and a package that only points to a snap does not count. Without a browser the planner is not offered screenshot checks, and one in a plan fails saying so. Before Linux 7.1 the full Chromium cannot start in the agent sandbox; a headless shell build works, where your distribution has a package for it.
 .PP
