@@ -19,7 +19,9 @@ optional feature.
 
 ## Prerequisites
 
-- Linux, Python 3.10+ and rootless Podman with pasta networking.
+- Linux, Python 3.10+ and rootless Podman with pasta networking. On Debian and
+  Ubuntu, also install `python3-venv`, which the installer needs for the default
+  features.
 - Delegated CPU, memory and process cgroup controllers.
 - A host OpenCode **2.x** installation for these guides (not needed for
   [standalone](cli.md#--standalone) workspaces). V2 support requires
