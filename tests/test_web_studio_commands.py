@@ -792,6 +792,11 @@ class WebStudioFilePreviewTests(unittest.TestCase):
                 self.assertTrue(opened["ok"], opened)
                 mock_open.assert_called_once()
                 self.assertEqual(mock_open.call_args.args[0], "png")
+                note = wfp.live_file_preview(
+                    fake, {"action": "open_host", "path": "README.md"}
+                )
+                self.assertTrue(note["ok"], note)
+                self.assertEqual(mock_open.call_args.args[0], "txt")
 
 
 if __name__ == "__main__":

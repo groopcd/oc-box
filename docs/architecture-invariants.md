@@ -655,7 +655,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   A drag-state refusal may warn on a verified release, never substitute it
   for a matching native press. Child output must not independently grant file
   opens. Validate mount/descriptor boundaries, bound each read and transfer, and
-  open only verified private PNG/text/Markdown/static HTML copies. Avoid
+  open only verified private PNG, text or static HTML copies. Markdown is one of
+  the text copies: never hand it to a Markdown viewer, or try to clean it for
+  one, since viewers read it too differently. Avoid
   clipboard coupling, active HTML, arbitrary protocol dispatch, and mainline
   patches. Before each open, judge every container that is not stopped by its
   mount table as well as its configured sources, since a configured path does

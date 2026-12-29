@@ -303,7 +303,7 @@ def _classify_file(basename):
         mime, host_kind = _IMAGE_MIMES[ext]
         return "image", mime, host_kind, MAX_BINARY_BYTES
     if ext in _MARKDOWN_EXTS:
-        return "markdown", "text/markdown", "md", MAX_TEXT_BYTES
+        return "markdown", "text/markdown", "txt", MAX_TEXT_BYTES
     if ext in _HTML_EXTS:
         return "html", "text/html", "html", MAX_TEXT_BYTES
     if ext in _PDF_EXTS:
@@ -615,7 +615,7 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
 
     sanitized_html = None
     can_host_open = False
-    if host_enabled and host_kind in ("txt", "md", "html"):
+    if host_enabled and host_kind in ("txt", "html"):
         try:
             prepared = file_open_formats.prepare(host_kind, raw)
             can_host_open = True
@@ -650,7 +650,7 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
 
 
 def _dispatch_host_open(allowed, host_kind, raw_bytes, host_root, basename):
-    if not allowed or host_kind not in ("png", "txt", "md", "html"):
+    if not allowed or host_kind not in ("png", "txt", "html"):
         return {
             "ok": False,
             "reason": "host-open-disabled",

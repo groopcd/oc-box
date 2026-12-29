@@ -4241,9 +4241,11 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
   (up to 4,096 per side). The normalized image must also fit within 5 MiB.
   Animation and interlacing are refused.
 - TXT and Markdown: opens the UTF-8 snapshot, up to 256 KiB, in the host's
-  associated application. Markdown is not sanitized like HTML; a Markdown
-  viewer can render active content or fetch resources. Use a plain-text
-  editor for untrusted drafts.
+  associated application. Markdown opens as a `.txt` copy with its text
+  unchanged, so it shows as written, not formatted: links stay plain text and
+  images are not loaded. Where the desktop judges a file's type by its content,
+  as on WSL 2 or without a desktop environment, a Markdown file that starts like
+  a program or data format, such as with `<html>`, is refused.
 - HTML: opens a safe static copy of the article structure and text in the
   browser. Scripts, styles, links and remote resources do not carry over.
   This is not a test of the original page's appearance or behavior.

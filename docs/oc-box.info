@@ -4677,12 +4677,15 @@ alpha but not embedded metadata.  Input is limited to 4 MiB and
 4,194,304 pixels (up to 4,096 per side).  The normalized image must also
 fit within 5 MiB. Animation and interlacing are refused.  - TXT and
 Markdown: opens the UTF-8 snapshot, up to 256 KiB, in the host's
-associated application.  Markdown is not sanitized like HTML; a Markdown
-viewer can render active content or fetch resources.  Use a plain-text
-editor for untrusted drafts.  - HTML: opens a safe static copy of the
-article structure and text in the browser.  Scripts, styles, links and
-remote resources do not carry over.  This is not a test of the original
-page's appearance or behavior.
+associated application.  Markdown opens as a ‘.txt’ copy with its text
+unchanged, so it shows as written, not formatted: links stay plain text
+and images are not loaded.  Where the desktop judges a file's type by
+its content, as on WSL 2 or without a desktop environment, a Markdown
+file that starts like a program or data format, such as with ‘<html>’,
+is refused.  - HTML: opens a safe static copy of the article structure
+and text in the browser.  Scripts, styles, links and remote resources do
+not carry over.  This is not a test of the original page's appearance or
+behavior.
 
 Other formats, special files, filesystem links, unsafe paths, changing
 files and unexpected mounts are refused.  Custom Podman arguments
@@ -7201,19 +7204,19 @@ Node: Synopsis930
 Node: Description6776
 Node: Commands12756
 Node: Options213534
-Node: Lifecycle and persistence314263
-Node: Distribution images316746
-Node: Sessions and recovery322402
-Node: Devices and host permissions330030
-Node: Resource reports332387
-Node: Configuration and environment334727
-Node: Files353834
-Node: Exit status364744
-Node: Examples366152
-Node: Troubleshooting368320
-Node: Installation and manuals381818
-Node: Authors and license392402
-Node: See also393009
+Node: Lifecycle and persistence314464
+Node: Distribution images316947
+Node: Sessions and recovery322603
+Node: Devices and host permissions330231
+Node: Resource reports332588
+Node: Configuration and environment334928
+Node: Files354035
+Node: Exit status364945
+Node: Examples366353
+Node: Troubleshooting368521
+Node: Installation and manuals382019
+Node: Authors and license392603
+Node: See also393210
 
 End Tag Table
 
