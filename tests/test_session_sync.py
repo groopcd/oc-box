@@ -644,6 +644,11 @@ class SessionSyncTests(unittest.TestCase):
                             archived["info"]["title"] = "private-verification-mismatch"
                         events.append("host export checked")
                         return self.result(archived)
+                    elif "api" in argv:
+                        # No such conversation, so a mismatch is reported as it is.
+                        missing = self.result({"_tag": "SessionNotFoundError"})
+                        missing.returncode = 1
+                        return missing
                     else:
                         self.fail("Unexpected native command.")
                     return self.result(None)
@@ -1315,19 +1320,196 @@ class SessionSyncTests(unittest.TestCase):
                 "directory": str(self.path.parent / "controller")
             }
             wrong["info"].update(changes)
+            actions = []
+
+            def host_run(argv, **_kwargs):
+                if "export" in argv:
+                    return self.result(wrong)
+                if "api" in argv and "parentID=" in argv[argv.index("get") + 1]:
+                    return self.result({"data": [], "cursor": {}})
+                actions.extend(word for word in ("delete", "import") if word in argv)
+                return self.result({"data": {}})
+
+            # Only a title without oc-box's prefix marks a copy as someone else's.
+            expected = (
+                "content the workspace copy lacks"
+                if name == "title"
+                else "verification failed"
+            )
             with (
                 self.subTest(field=name),
                 patch.object(
                     box, "list_container_sessions", return_value=[source["info"]]
                 ),
                 patch.object(box, "export_container_session", return_value=source),
-                patch.object(
-                    box, "run", side_effect=[self.result(None), self.result(wrong)]
-                ),
-                self.assertRaisesRegex(box.BoxError, "verification failed"),
+                patch.object(box, "run", side_effect=host_run),
+                self.assertRaisesRegex(box.BoxError, expected),
             ):
                 box.sync_sessions(self.path, self.data)
+            if name == "title":
+                self.assertEqual(actions, ["import"])
             self.assertNotIn("ses_root", box.session_state(self.path).get("synced", {}))
+
+    def test_audited_history_reports_an_absent_session_only_when_asked(self):
+        reader = SimpleNamespace(
+            audited_host=SimpleNamespace(command=lambda _box: "/proc/123/fd/9"),
+            remaining=lambda: 100,
+        )
+
+        @contextlib.contextmanager
+        def lease(*_args, **_kwargs):
+            yield {"url": "http://127.0.0.1:12345", "password": "synthetic"}
+
+        replies = {
+            "absent": '{"_tag":"SessionNotFoundError"}',
+            "failed": '{"_tag":"UnknownError"}',
+        }
+        token = box.history_reader.CURRENT.set(reader)
+        try:
+            for name, stdout in replies.items():
+                for asked in (False, True):
+                    failed = subprocess.CompletedProcess([], 1, stdout, "")
+                    with (
+                        self.subTest(reply=name, asked=asked),
+                        patch.object(
+                            history_overlap_writer, "pinned_archive_service", lease
+                        ),
+                        patch.object(box, "private_host_env", return_value={}),
+                        patch.object(box, "run", return_value=failed),
+                    ):
+                        call = lambda: box._run_host_archive(
+                            self.path,
+                            {**self.data, "opencode_version": "2.6.7"},
+                            "api",
+                            "get",
+                            "/api/session/ses_example",
+                            missing_ok=asked,
+                        )
+                        if asked and name == "absent":
+                            self.assertIs(call(), failed)
+                        else:
+                            with self.assertRaisesRegex(box.BoxError, "pinned"):
+                                call()
+        finally:
+            box.history_reader.CURRENT.reset(token)
+
+    def test_unchecked_host_copy_is_kept_and_does_not_block_other_sessions(self):
+        infos = [self.session("ses_claimed"), self.session("ses_other")]
+        claimed = box.archive_session(
+            {"info": infos[0], "messages": []}, self.data
+        )["info"]["id"]
+        state = box.session_state(self.path)
+        state["host_sessions"] = {"ses_claimed": claimed}
+        box.atomic_json(box.session_file(self.path), state)
+        written = {}
+        touched = []
+
+        def export(_data, ident):
+            info = next(info for info in infos if info["id"] == ident)
+            return {"info": copy.deepcopy(info), "messages": []}
+
+        def host_run(argv, **_kwargs):
+            if "api" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "unreachable")
+            if "import" in argv:
+                archived = box.read_json(Path(argv[-2]))
+                archived["info"]["location"] = {
+                    "directory": str(self.path.parent / "controller")
+                }
+                written[archived["info"]["id"]] = archived
+            elif "export" in argv:
+                return self.result(written[argv[-2]])
+            touched.extend(word for word in argv if word == claimed)
+            return self.result(None)
+
+        with (
+            patch.object(box, "list_container_sessions", return_value=infos),
+            patch.object(box, "export_container_session", side_effect=export),
+            patch.object(box, "run", side_effect=host_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(box.BoxError, "could not be checked"),
+        ):
+            box.sync_sessions(self.path, self.data)
+        state = box.session_state(self.path)
+        self.assertIn("ses_other", state["synced"])
+        self.assertNotIn("ses_claimed", state["synced"])
+        self.assertEqual(state["host_sessions"]["ses_claimed"], claimed)
+        self.assertEqual(touched, [])
+
+    def test_refusals_during_a_host_copy_check_stop_the_sync_unchanged(self):
+        expired = box.BoxError("the command ran out of time")
+        expired.history_budget_expired = True
+        refusals = {
+            "recovery": box.history_recovery.RecoveryError("deadline"),
+            "ownership": box.workspace_control.ControlError("synthetic refusal"),
+            "writer": history_overlap_writer.WriterRefusal("deadline"),
+            "reader": box.history_reader.Refusal("deadline"),
+            "budget": expired,
+        }
+        infos = [self.session("ses_claimed"), self.session("ses_other")]
+        claimed = box.archive_session(
+            {"info": infos[0], "messages": []}, self.data
+        )["info"]["id"]
+        state = box.session_state(self.path)
+        state["host_sessions"] = {"ses_claimed": claimed}
+        box.atomic_json(box.session_file(self.path), state)
+
+        def export(_data, ident):
+            info = next(info for info in infos if info["id"] == ident)
+            return {"info": copy.deepcopy(info), "messages": []}
+
+        for name, refusal in refusals.items():
+
+            def host_run(argv, **_kwargs):
+                if "api" in argv:
+                    raise refusal
+                self.fail("The host was changed after a refusal.")
+
+            with (
+                self.subTest(refusal=name),
+                patch.object(box, "list_container_sessions", return_value=infos),
+                patch.object(box, "export_container_session", side_effect=export),
+                patch.object(box, "run", side_effect=host_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(type(refusal)) as raised:
+                    box.sync_sessions(self.path, self.data)
+                self.assertIs(raised.exception, refusal)
+                self.assertEqual(box.session_state(self.path).get("synced", {}), {})
+
+    def test_kept_host_copy_drops_the_claim_that_named_it(self):
+        info = self.session("ses_claimed")
+        claimed = box.archive_session({"info": info, "messages": []}, self.data)[
+            "info"
+        ]["id"]
+        state = box.session_state(self.path)
+        state["host_sessions"] = {"ses_claimed": claimed}
+        box.atomic_json(box.session_file(self.path), state)
+        changes = []
+
+        def host_run(argv, **_kwargs):
+            if "export" in argv:
+                return self.result({"info": self.session(claimed), "messages": []})
+            changes.extend(word for word in ("delete", "import") if word in argv)
+            return self.result({"data": {}})
+
+        with (
+            patch.object(box, "list_container_sessions", return_value=[info]),
+            patch.object(
+                box,
+                "export_container_session",
+                return_value={"info": info, "messages": []},
+            ),
+            patch.object(box, "run", side_effect=host_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(box.BoxError, "content the workspace copy lacks"),
+        ):
+            box.sync_sessions(self.path, self.data)
+        self.assertEqual(changes, [])
+        self.assertNotIn(
+            "ses_claimed", box.session_state(self.path).get("host_sessions", {})
+        )
 
     def test_host_archive_verification_accepts_only_native_timestamp_normalization(
         self,

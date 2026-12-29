@@ -1936,7 +1936,13 @@ class LiveBackgroundSync:
                     mutates=True,
                 )
 
-            run_cli("--pure", "import", str(target), mutates=True)
+            added = run_cli("--pure", "import", str(target), mutates=True)
+            if not replace and "Session already exists" in (
+                f"{added.stdout}{added.stderr}"
+            ):
+                # Nothing was written: leave the host's conversation to Quit's sync.
+                mutated = False
+                raise host_archive_service.DirectArchiveError("conflict")
             export_res = run_cli("--pure", "export", archive_id)
             try:
                 imported = json.loads(export_res.stdout)
@@ -2676,6 +2682,18 @@ class LiveBackgroundSync:
                     raise
                 self._bg_added_files += quota_delta_files
                 self._bg_added_bytes += quota_delta_bytes
+                if replace and sid not in latest_state.get("synced", {}):
+                    # An unverified copy may hold host content. Only Quit's sync
+                    # checks that before replacing it.
+                    self._deferred_quit_watermarks[sid] = updated
+                    self._failed_watermarks.pop(sid, None)
+                    self._dirty_sids.add(sid)
+                    self._mark_touched(sid)
+                    synced_sids.discard(sid)
+                    pending_sids.add(sid)
+                    deferred_quit = True
+                    needs_summary_publish = True
+                    continue
                 direct_limit = host_archive_service.direct_archive_limit()
                 direct_cap = max(0, direct_limit - 8192)
                 try:
@@ -2805,6 +2823,23 @@ class LiveBackgroundSync:
                                     self._write_clean = False
                             raise
                 except Exception as exc:
+                    if (
+                        isinstance(exc, host_archive_service.DirectArchiveError)
+                        and exc.category == "conflict"
+                        and not exc.mutated
+                        and not exc.history_destination_cleanup_failed
+                    ):
+                        # The host already has this conversation: Quit's sync
+                        # decides whether it may be replaced.
+                        self._mark_touched(sid)
+                        self._deferred_quit_watermarks[sid] = updated
+                        self._failed_watermarks.pop(sid, None)
+                        self._dirty_sids.add(sid)
+                        synced_sids.discard(sid)
+                        pending_sids.add(sid)
+                        deferred_quit = True
+                        needs_summary_publish = True
+                        continue
                     clean_deadline_timeout = (
                         isinstance(exc, host_archive_service.DirectArchiveError)
                         and exc.category == "deadline"

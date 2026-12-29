@@ -68,6 +68,7 @@ class StaleWorkspaceTests(unittest.TestCase):
                 "last": "ses_original",
                 "sessions": ["ses_original"],
                 "host_sessions": {"ses_original": self.ident},
+                "synced": {"ses_original": "a" * 64},
             },
         )
         # Reproduce the original lost-marker incident, not merely two paths.
@@ -206,6 +207,23 @@ class StaleWorkspaceTests(unittest.TestCase):
         self.assertEqual((self.project / box.MARKER).read_bytes(), before)
         self.assertFalse((box.state_root() / "retired" / self.old["id"]).exists())
         self.assertTrue(self.new_path.exists())
+
+    def test_session_deletion_keeps_a_claim_that_was_never_verified(self):
+        self.args.delete_sessions = True
+        state = box.session_state(self.old_path)
+        state["synced"] = {}
+        box.atomic_json(box.session_file(self.old_path), state)
+        errors = io.StringIO()
+        with (
+            patch.object(box, "stop_container"),
+            patch.object(box, "remove_resources"),
+            patch.object(box, "run") as host_cli,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(errors),
+        ):
+            box.purge(self.old_path, self.old, self.args)
+        host_cli.assert_not_called()
+        self.assertIn(self.ident, errors.getvalue())
 
     def test_retired_provenance_is_validated_not_trusted_by_title(self):
         box.retain_archive_provenance(self.old_path, self.old)
