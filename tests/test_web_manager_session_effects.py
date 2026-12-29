@@ -14,12 +14,14 @@ from oc_box import web_manager_operations as ops
 from oc_box import web_manager_resident_sessions as resident
 from oc_box import web_manager_session_proposals as proposals
 from oc_box import web_studio_attach as attach
+from test_tui_delete_notifications import NativeStore
 from test_tui_sessions import session
 
 WORKSPACE = "a" * 32
 DIRECTORY = "/synthetic-project"
 ROOT = "ses_root"
 CHILD = "ses_child"
+RUNNING = {"type": "running"}
 ARCHIVE = ops.Operation.SESSION_ARCHIVE
 UNARCHIVE = ops.Operation.SESSION_UNARCHIVE
 DELETE = ops.Operation.SESSION_DELETE_TREE
@@ -242,6 +244,73 @@ class PairedArchiveEffectTests(unittest.TestCase):
                             (b"GET", b"/api/location"),
                         ],
                     )
+
+
+class SessionTreeDeleteOutcomeTests(unittest.TestCase):
+    def delete(self, *, reply="success", during_review=None):
+        store = NativeStore()
+        store.delete_reply = reply
+        catalog = tui_sessions.SessionCatalog(
+            store.request,
+            "workspace",
+            WORKSPACE,
+            ownership=lambda *_: "exclusive",
+        )
+        written = []
+        document = SimpleNamespace(
+            _owner=SimpleNamespace(
+                data={"id": WORKSPACE},
+                session_catalog=lambda: catalog,
+                _reviewed_gateway=object(),
+            )
+        )
+        broker = proposals.SessionProposals(document, None, b"k" * 32)
+        review = broker._review = SimpleNamespace(
+            target=SimpleNamespace(session_id="ses_notice_0"),
+            deadline=monotonic() + 10,
+            result=b"p",
+        )
+
+        def line(**_):
+            if during_review is not None:
+                during_review(store)
+            return b"DELETE ses_notice_0\n"
+
+        terminal = SimpleNamespace(
+            discard_typeahead=lambda: None,
+            write=lambda text, **_: written.append(text.strip()),
+            line=line,
+        )
+        with patch.object(proposals.owners, "_is_attached", return_value=True):
+            broker._delete_local(terminal, review, lambda: True)
+        return review.result, written[-1], store.delete_count
+
+    def test_failure_before_dispatch_says_nothing_was_deleted(self):
+        for name, change in (
+            ("active", lambda store: store.active.update(ses_notice_0=RUNNING)),
+            ("lost-read", lambda store: setattr(store, "reads_fail", True)),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.delete(during_review=change),
+                    (b"n", "No session delete was admitted.", 0),
+                )
+
+    def test_failure_after_dispatch_is_unconfirmed_and_never_retried(self):
+        for reply in ("lost", "malformed"):
+            with self.subTest(reply=reply):
+                self.assertEqual(
+                    self.delete(reply=reply),
+                    (
+                        b"u",
+                        "Deletion of session tree ses_notice_0 is unconfirmed. "
+                        "Check the session list before trying again.",
+                        1,
+                    ),
+                )
+
+    def test_success_reports_the_deleted_tree(self):
+        self.assertEqual(self.delete(), (b"s", "Deleted session tree ses_notice_0.", 1))
 
 
 class SessionPanelProposalTests(unittest.TestCase):

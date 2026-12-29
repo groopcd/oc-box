@@ -218,6 +218,10 @@ references/commands/restore-host-settings-on-a-new-machine.md first.
 reloading the tab, run `oc-box web` again. A Studio terminal's shell is still
 reachable with `oc-box terminal` while Studio or an `oc-box` window is running.
 
+**Studio says "Not sent: your text or an attached file contains this
+workspace's OpenCode password, token or sign-in cookie".** Nothing was sent.
+Remove that value from the text or file and send again.
+
 **Browser certificate warning.** It can only come from `oc-box web --ssl`; see
 references/options/ssl.md. Never ask the user to paste the Studio link, which
 holds a one-use token.

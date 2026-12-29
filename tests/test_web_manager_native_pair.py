@@ -308,12 +308,27 @@ class AttachedChatSendTests(unittest.TestCase):
         delivery="queue",
         current=True,
         archived=False,
+        text=None,
+        action=None,
+        token=None,
     ):
+        text = self.text if text is None else text
         transport = object.__new__(pair_transport.OriginalPairTransport)
+        transport._native_token = token
         commit = Mock()
         owner = transport._owner = SimpleNamespace(
             owner=SimpleNamespace(path=Path("/synthetic/workspace.json")),
             commit_staged_revert=commit,
+            live_send_with_files=Mock(return_value={"status": "queued"}),
+            live_run_command=Mock(return_value={"ok": True}),
+            live_session_tab_action=Mock(return_value={"ok": True}),
+            live_orch_write=Mock(return_value={"orch": {"status": "ok"}}),
+        )
+        self.forwarded_to = (
+            owner.live_send_with_files,
+            owner.live_run_command,
+            owner.live_session_tab_action,
+            owner.live_orch_write,
         )
         scope = transport._attached_scope = pair_transport._Scope(
             owner,
@@ -332,7 +347,10 @@ class AttachedChatSendTests(unittest.TestCase):
         )
         proof = SimpleNamespace(profile=profile, project="project", cookie=_COOKIE)
         attempt = possession._ChatAttempt(
-            SimpleNamespace(proof=proof), object(), self.text
+            SimpleNamespace(proof=proof),
+            object(),
+            text if action is None else None,
+            live_action=action,
         )
         transport._selected, transport._selected_project = profile, proof.project
         manager, use = object(), object()
@@ -356,6 +374,7 @@ class AttachedChatSendTests(unittest.TestCase):
                 _worker_current=lambda *_: True,
             ),
             _auto_panels_enabled=panels,
+            _factory_enabled=True,
         )
         posted = []
 
@@ -371,7 +390,7 @@ class AttachedChatSendTests(unittest.TestCase):
                     "sessionID": profile.session,
                     "time": {"created": 1},
                     "type": "user",
-                    "payload": {"text": self.text},
+                    "payload": {"text": text},
                     "delivery": delivery,
                 }
             }
@@ -427,6 +446,110 @@ class AttachedChatSendTests(unittest.TestCase):
         self.assertEqual(admit.call_args.args[0], Path("/synthetic/workspace.json"))
         admission.__enter__.assert_called_once()
         commit.assert_not_called()
+
+    def hidden_values(self):
+        """Every value Studio hides, all of them obvious synthetic fixtures."""
+        token = "t" * 10 + "." + "u" * 43
+        return token, (
+            _PASSWORD,
+            _BASIC[6:],
+            _COOKIE,
+            token,
+            base64.b64encode(("opencode:" + token).encode()).decode(),
+        )
+
+    @staticmethod
+    def actions(secret):
+        def attached(content, name="notes.txt"):
+            data = base64.b64encode(content.encode()).decode()
+            return [{"name": name, "mime": "text/plain", "data": data}]
+
+        escaped = "".join(f"\\u{ord(ch):04x}" for ch in secret)
+        return {
+            "send": (2, None),
+            "send with files": (11, {"text": f"see {secret}", "files": []}),
+            "escaped text": (11, '{"text":"' + escaped + '","files":[]}'),
+            "file name": (11, {"text": "", "files": attached("x", secret + ".txt")}),
+            "file contents": (11, {"text": "", "files": attached(f"a\n{secret}\n")}),
+            "command": (13, {"action": "command", "name": "review", "text": secret}),
+            "shell": (13, {"action": "shell", "command": f"echo {secret}"}),
+            "side question": (13, {"action": "btw", "prompt": secret}),
+            "rename": (13, {"action": "rename", "title": secret}),
+            "new chat": (14, {"action": "create_and_send", "text": secret}),
+            "new chat command file": (
+                14,
+                {
+                    "action": "create_and_send",
+                    "commandName": "review",
+                    "text": "",
+                    "files": attached(secret),
+                },
+            ),
+            "typed answer": (16, {"id": "frm_a", "answer": {"q0": secret}}),
+            "chosen answers": (16, {"id": "frm_a", "answer": {"q0": ["a", secret]}}),
+            "factory": (25, {"action": "orch_message", "payload": {"text": secret}}),
+        }
+
+    def test_no_send_forwards_a_credential_that_studio_hides(self):
+        token, secrets = self.hidden_values()
+        message = pair_transport._CREDENTIAL_SEND
+        self.assertFalse(any(secret in message for secret in secrets))
+        refused = {"status": "refused", "message": message}
+        for index, secret in enumerate(secrets):
+            for label, (kind, payload) in self.actions(secret).items():
+                with self.subTest(secret=index, path=label):
+                    if type(payload) is dict:
+                        payload = json.dumps(payload)
+                    with patch.object(
+                        pair_transport.conversation, "_question_write"
+                    ) as answer:
+                        result, posted, commit, *_ = self.send(
+                            panels=True,
+                            revert=True,
+                            text=f"my key is {secret} ok" if kind == 2 else None,
+                            action=None if kind == 2 else (kind, payload),
+                            token=token,
+                        )
+                    self.assertEqual(
+                        result,
+                        {"orch": refused}
+                        if kind == 25
+                        else {"ok": False, **refused}
+                        if kind in (13, 14)
+                        else refused,
+                    )
+                    self.assertEqual(posted, [])
+                    commit.assert_not_called()
+                    answer.assert_not_called()
+                    for forward in self.forwarded_to:
+                        forward.assert_not_called()
+
+    def test_an_inexact_copy_of_a_credential_is_held(self):
+        hidden = ("synthetic-password", "c3ludGhldGljOnZhbHVl==")
+        for sent in (
+            "c3ludGhldGljOnZhbHVl",
+            "?auth_token=c3ludGhldGljOnZhbHVl%3D%3D",
+            "synthetic-\u200bpassword",
+        ):
+            with self.subTest(sent=sent):
+                self.assertTrue(pair_transport._carries_credential(sent, hidden))
+        self.assertFalse(pair_transport._carries_credential("synthetic password", hidden))
+
+    def test_ordinary_text_about_passwords_is_still_sent(self):
+        text = "Reset my password; where is the auth token cookie kept?"
+        result, posted, *_ = self.send(text=text)
+        self.assertEqual(result, "queued")
+        self.assertEqual(len(posted), 1)
+        data = base64.b64encode(b"password=example\n").decode()
+        payload = json.dumps(
+            {
+                "text": text,
+                "files": [{"name": "password.txt", "mime": "text/plain", "data": data}],
+            }
+        )
+        result, *_ = self.send(panels=True, action=(11, payload))
+        self.assertEqual(result, {"status": "queued"})
+        self.forwarded_to[0].assert_called_once()
 
     def test_an_unmatched_reply_after_the_post_is_unconfirmed(self):
         result, posted, *_ = self.send(delivery="steer")
@@ -1693,6 +1816,15 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
                         ),
                     ):
                         self.assertEqual(post(value, **kwargs), b"")
+                    self.assertEqual(len(backend.requests), initial)
+                    leaked = body(9)
+                    for part in (leaked, leaked["metadata"]):
+                        key = "text" if "text" in part else "displayText"
+                        part[key] = "my password is " + _PASSWORD
+                    refusal = post(leaked)
+                    self.assertIn(b"did not forward this Send", refusal)
+                    self.assertIn(b"password, token or sign-in cookie", refusal)
+                    self.assertNotIn(_PASSWORD.encode(), refusal)
                     self.assertEqual(len(backend.requests), initial)
                     first, queued = body(1), body(2, delivery="queue")
                     self.assertEqual(post(first), ack(first))

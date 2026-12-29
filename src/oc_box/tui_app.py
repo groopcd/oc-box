@@ -4189,15 +4189,20 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             return
         generation = self._catalog_generation
         dispatched = completed = False
-        try:
-            # Catalog methods revalidate before dispatch. Only their known
-            # preflight reasons prove refusal; transport errors are ambiguous.
+
+        def dispatching():
+            nonlocal dispatched
             dispatched = True
+
+        try:
             if archived is None:
-                catalog.delete(preview)
+                catalog.delete(preview, dispatching=dispatching)
                 completed = True
                 self._journal("session.deleted", catalog)
             else:
+                # Archive revalidates before dispatch. Only its known preflight
+                # reasons prove refusal; transport errors are ambiguous.
+                dispatched = True
                 catalog.archive(ident, archived)
                 completed = True
                 self._journal(
@@ -4220,6 +4225,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                     error,
                     dispatched=dispatched,
                     completed=completed,
+                    uncertain=archived is None and dispatched,
                 )
         finally:
             self._operation_lock.release()

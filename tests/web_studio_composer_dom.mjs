@@ -655,6 +655,22 @@ test("Send-only Chat shows the transcript and reads it once after a Send", async
   assert.match(f.sendStatus.textContent, /Send unconfirmed/);
 });
 
+test("Send-only Chat says why a Send was refused, keeps the draft and can send again", async () => {
+  const f = await managerChat({ sendOnly: true });
+  const message = "Not sent: a synthetic reason, long enough to outgrow a bare status receipt.";
+  f.type("draft to fix");
+  f.reply({ status: "refused", message });
+  await f.send.fire("click", true);
+  assert.equal(f.sendStatus.textContent, message);
+  assert.equal(f.editor.value, "draft to fix");
+  assert(!f.send.disabled);
+  f.type("fixed draft");
+  f.reply({ status: "queued" });
+  await f.send.fire("click", true);
+  assert.match(f.sendStatus.textContent, /acknowledged/);
+  assert.equal(f.editor.value, "");
+});
+
 test("manager Chat takes one signed snapshot after queued, without attributing assistant text or changing a new draft", async () => {
   const f = await managerChat();
   f.type("exactly one explicit Send");

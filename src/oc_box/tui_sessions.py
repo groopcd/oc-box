@@ -453,11 +453,15 @@ class SessionCatalog:
             _fail("snapshot-changed")
         return selected, ownership
 
-    def delete(self, preview):
-        """Revalidate confirmed origin, full tree, identity and quiet ownership."""
-        self._delete(preview)
+    def delete(self, preview, *, dispatching=None):
+        """Revalidate confirmed origin, full tree, identity and quiet ownership.
 
-    def _delete(self, preview, *, authorize=None, verifying=None):
+        ``dispatching`` is called right before the DELETE request; any failure
+        after that call leaves the outcome unconfirmed.
+        """
+        self._delete(preview, dispatching=dispatching)
+
+    def _delete(self, preview, *, authorize=None, verifying=None, dispatching=None):
         reviewed = authorize is not None
         selected, ownership = self._validate_delete_preview(preview, reviewed=reviewed)
         # A second full tree observation also detects newly linked children that
@@ -490,6 +494,8 @@ class SessionCatalog:
                 _fail("invalid-preview")
             self._previews.clear()  # Spend even if the native response is lost.
         received = False
+        if dispatching is not None:
+            dispatching()
         try:
             result = _call(
                 self.request, "DELETE", "/api/session/" + quote(preview["id"], safe="")

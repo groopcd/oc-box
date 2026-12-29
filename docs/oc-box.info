@@ -1419,7 +1419,10 @@ invitation, non-extractable HMAC-SHA256 subkeys, commit-and-reveal
 cross-origin iframe pairing, and strict Content-Security-Policy and
 Origin checks.  No container port is published, no LAN listener is
 opened, and native credentials never leave the host process to browser
-JavaScript or storage.
+JavaScript or storage.  Studio refuses to send text or an attached file
+that contains the workspace's OpenCode password, token or sign-in
+cookie; the check does not cover the **Terminals** view, which is a
+shell.
 
 In default interactive mode, Studio automatically activates all
 workspace views and panels after cryptographic enrollment completes:
@@ -1440,16 +1443,18 @@ message (PNG, JPEG, GIF or WebP images, PDF, or text files), at most 20
 MiB each and 25 MiB in total.  Attachments need the default full mode,
 not ‘--read-only’ or ‘--send-only’.  - **Status**, **Sessions**
 (paginated workspace catalog, favorites, archive, unarchive, tree
-inspection, and session-tree delete with host-TTY confirmation),
-**Logs** (private activity and preparation rings), and **Storage** (with
-explicit measurement).  - **Terminals** (persistent native session shell
-PTY with resize, pop-out, docking, detach, and reconnect).  -
-**Settings** (saves of Studio display choices and future-client
-workspace preferences in ‘ui-preferences.json’, host logging settings
-and automatic resource ceilings).  - **Factory** (a view next to Chat,
-with a session open): orchestrator runs.  With ‘--ssh’ and ‘--ssh-host’
-it follows and steers them only.  See [factory](#factory) and [over SSH
-and from a phone](#factory-over-ssh-and-from-a-phone).
+inspection, and session-tree delete with host-TTY confirmation; a delete
+that fails after its request was sent is reported as unconfirmed, so
+check the session list before trying again), **Logs** (private activity
+and preparation rings), and **Storage** (with explicit measurement).  -
+**Terminals** (persistent native session shell PTY with resize, pop-out,
+docking, detach, and reconnect).  - **Settings** (saves of Studio
+display choices and future-client workspace preferences in
+‘ui-preferences.json’, host logging settings and automatic resource
+ceilings).  - **Factory** (a view next to Chat, with a session open):
+orchestrator runs.  With ‘--ssh’ and ‘--ssh-host’ it follows and steers
+them only.  See [factory](#factory) and [over SSH and from a
+phone](#factory-over-ssh-and-from-a-phone).
 
 In the **Terminals** view, type as in a terminal: dead keys, input
 methods and Alt, Control and Shift combinations work.  Paste with
@@ -2223,10 +2228,12 @@ live manager APIs are V2-only.
 Failed or refused deletion shows a reason-specific notification and a
 persistent notice.  These distinguish active work, running shells,
 managed copies with native children, stale reviews, unknown ownership,
-incomplete inventories and read-only mode.  Transport/protocol failures
-after submission leave the outcome unverified: inspect the source before
-retrying.  A completed deletion followed by a failed inventory refresh
-is not reported as though the deletion itself was refused.
+incomplete inventories and read-only mode.  A failure before the delete
+request is sent is a refusal: nothing was deleted.  Transport/protocol
+failures after submission leave the outcome unverified: inspect the
+source before retrying.  A completed deletion followed by a failed
+inventory refresh is not reported as though the deletion itself was
+refused.
 
 Storage and Backup/restore offer three **separate scopes**: host
 OpenCode, selected workspace, and all registered workspaces.  Host
@@ -7691,6 +7698,16 @@ available, and the latest saved session and archive IDs.  Device
 mappings and saved Podman option names (values are omitted) are
 included.  No container commands run during collection.
 
+For a stopped container, ‘limits’ and ‘effective_limits’ are what its
+next start will use, read from Podman's stored container configuration
+(‘podman generate spec’).  They therefore include ‘oc-box reset’
+changes, as well as live or external changes that Podman kept, which can
+differ from the saved ‘configured_limits’.  If that configuration cannot
+be read, a note says so, ‘effective_limits’ values are ‘null’, and
+‘limits’ shows the saved values.  An open dashboard or web view reuses
+this reading, so a change made outside ‘oc-box’ can take up to 30
+seconds to appear there.
+
 It also checks the project's regular marker and recorded filesystem
 identity, identifies multiple registered workspaces for the same project
 in an all-workspace report, and includes specific repair or
@@ -8916,20 +8933,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options302448
-Node: Lifecycle and persistence407646
-Node: Distribution images411149
-Node: Sessions and recovery416808
-Node: Devices and host permissions424445
-Node: Resource reports426802
-Node: Configuration and environment429164
-Node: Files450355
-Node: Exit status461353
-Node: Examples462761
-Node: Troubleshooting464929
-Node: Installation and manuals478431
-Node: Authors and license489222
-Node: See also489829
+Node: Options302840
+Node: Lifecycle and persistence408038
+Node: Distribution images411541
+Node: Sessions and recovery417200
+Node: Devices and host permissions424837
+Node: Resource reports427194
+Node: Configuration and environment430174
+Node: Files451365
+Node: Exit status462363
+Node: Examples463771
+Node: Troubleshooting465939
+Node: Installation and manuals479441
+Node: Authors and license490232
+Node: See also490839
 
 End Tag Table
 

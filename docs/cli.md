@@ -1260,6 +1260,9 @@ non-extractable HMAC-SHA256 subkeys, commit-and-reveal cross-origin iframe
 pairing, and strict Content-Security-Policy and Origin checks. No container port
 is published, no LAN listener is opened, and native credentials never leave the
 host process to browser JavaScript or storage.
+Studio refuses to send text or an attached file that contains the workspace's
+OpenCode password, token or sign-in cookie; the check does not cover the
+**Terminals** view, which is a shell.
 
 In default interactive mode, Studio automatically activates all workspace views
 and panels after cryptographic enrollment completes:
@@ -1280,8 +1283,9 @@ and panels after cryptographic enrollment completes:
   Attachments need the default full mode, not `--read-only` or `--send-only`.
 - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
   unarchive, tree inspection, and session-tree delete with host-TTY
-  confirmation), **Logs** (private activity and preparation rings), and
-  **Storage** (with explicit measurement).
+  confirmation; a delete that fails after its request was sent is reported as
+  unconfirmed, so check the session list before trying again), **Logs** (private
+  activity and preparation rings), and **Storage** (with explicit measurement).
 - **Terminals** (persistent native session shell PTY with resize, pop-out,
   docking, detach, and reconnect).
 - **Settings** (saves of Studio display choices and future-client workspace
@@ -2009,9 +2013,11 @@ commands remain supported; these new live manager APIs are V2-only.
 Failed or refused deletion shows a reason-specific notification and a persistent
 notice. These distinguish active work, running shells, managed copies with native
 children, stale reviews, unknown ownership, incomplete inventories and read-only
-mode. Transport/protocol failures after submission leave the outcome unverified:
-inspect the source before retrying. A completed deletion followed by a failed
-inventory refresh is not reported as though the deletion itself was refused.
+mode. A failure before the delete request is sent is a refusal: nothing was
+deleted. Transport/protocol failures after submission leave the outcome
+unverified: inspect the source before retrying. A completed deletion followed by
+a failed inventory refresh is not reported as though the deletion itself was
+refused.
 
 Storage and Backup/restore offer three **separate scopes**: host OpenCode,
 selected workspace, and all registered workspaces. Host actions operate only on
@@ -6970,6 +6976,15 @@ image, storage driver, restart/exit/OOM/health information when available, and
 the latest saved session and archive IDs. Device mappings and saved Podman
 option names (values are omitted) are included. No container commands run during
 collection.
+
+For a stopped container, `limits` and `effective_limits` are what its next start
+will use, read from Podman's stored container configuration
+(`podman generate spec`). They therefore include `oc-box reset` changes, as well
+as live or external changes that Podman kept, which can differ from the saved
+`configured_limits`. If that configuration cannot be read, a note says so,
+`effective_limits` values are `null`, and `limits` shows the saved values.
+An open dashboard or web view reuses this reading, so a change made outside
+`oc-box` can take up to 30 seconds to appear there.
 
 It also checks the project's regular marker and recorded filesystem identity,
 identifies
