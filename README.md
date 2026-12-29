@@ -314,8 +314,10 @@ commands are under `oc-box factory`;
 [read the requirements and limits](docs/cli.md#factory) before the first run.
 A run that needs you raises a [desktop and terminal alert](docs/cli.md#factory--alerts),
 and Studio over SSH, also from a phone, can
-[follow and steer runs](docs/cli.md#factory--over-ssh-and-from-a-phone) while
-starting runs and rounds, and applying, stay on your computer.
+[follow and steer runs](docs/cli.md#factory--over-ssh-and-from-a-phone), where
+the Factory view leaves starting runs and rounds, and applying, to your computer.
+While `/factory` is open, on by default, any program in the workspace can also
+[start paid runs and rounds](docs/cli.md#factory--the-factory-screens).
 
 **What Factory agents can read and send:** your committed files with their
 history, your OpenCode instructions, skills and plugins, and, for builders, the

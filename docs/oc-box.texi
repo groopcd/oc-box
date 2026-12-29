@@ -489,7 +489,7 @@ In the **Terminals** view, type as in a terminal: dead keys, input methods and A
 
 Studio does not back up, restore, or remove workspaces; use @code{oc-box backup}, @code{oc-box restore}, and @code{oc-box purge} on the host. Destructive confirmations stay on the host controlling terminal and never cross browser DOM or HTTP/WebSocket payloads.
 
-Optional restriction flags @code{--read-only} and @code{--send-only} (mutually exclusive) limit Studio to read-only browsing or text-Send-only access without composer setters, terminals, or manager writes. These modes offer **Chat** and **Original OpenCode** views for the selected session. Known problem: with @code{--send-only} the page cannot show the conversation and says that the original transcript could not be verified. Messages you send still reach the session; use @code{--read-only} or the default mode to read it. @code{--no-open} prints the one-use Studio link without launching a host browser, and @code{--port N} selects the manager loopback port (@code{0} by default). Press @code{Ctrl-C} (or @code{Enter} on an interactive terminal) to disconnect Studio cleanly.
+Optional restriction flags @code{--read-only} and @code{--send-only} (mutually exclusive) limit Studio to read-only browsing or text-Send-only access without composer setters, terminals, or manager writes. These modes offer **Chat** and **Original OpenCode** views for the selected session. Known problem: with @code{--send-only} the page cannot show the conversation and says that the original transcript could not be verified. Messages you send still reach the session; use @code{--read-only} or the default mode to read it. @code{--no-open} prints the one-use Studio link without launching a host browser, and @code{--port N} selects the manager loopback port (@code{0} by default; with @code{--ssh}, port N+1 is used too). Press @code{Ctrl-C} (or @code{Enter} on an interactive terminal) to disconnect Studio cleanly.
 
 The one-use link waits about 30 seconds for a browser to connect, or 5 minutes with @code{--ssl}, @code{--ssh} or @code{--ssh-host}. If none finishes connecting, @code{oc-box web} says so on the same terminal and ends with exit status 0; run it again for a new link.
 
@@ -710,7 +710,7 @@ The Logs tab defaults to @code{log/activity.jsonl} under the configured state ro
 
 @section factory
 
-Factory runs additional agents for an existing private OpenCode 2.x workspace. It is opt-in: nothing runs until you ask for it. It is an orchestrator: you state a goal, a planner splits it into one to six tasks, builder agents work in parallel, each on its own sandboxed copy of your committed files, and the combined changes are checked and reviewed. Nothing reaches your project until you apply it. You can give a result another round: to fix failed checks or objections, to move it onto a newer commit or to verify it again. Each starts only when you ask; see @code{factory — fix rounds} and @code{factory — moving and verifying again}.
+Factory runs additional agents for an existing private OpenCode 2.x workspace. It is opt-in: nothing runs until you ask for it. It is an orchestrator: you state a goal, a planner splits it into one to six tasks, builder agents work in parallel, each on its own sandboxed copy of your committed files, and the combined changes are checked and reviewed. Nothing reaches your project until you apply it. You can give a result another round: to fix failed checks or objections, to move it onto a newer commit or to verify it again. None starts by itself, but while @code{/factory} is open a program in the workspace can start one too; see @code{factory — the }/factory@code{ screens}, @code{factory — fix rounds} and @code{factory — moving and verifying again}.
 
 The syntax is @code{oc-box factory ACTION}. Each action accepts @code{--project PATH} or @code{--workspace ID} after the action name, and otherwise selects the registered current directory. Run the commands in a host terminal, not inside the workspace. You can follow and steer runs from these commands, the Factory tab in Studio, the Factory tab in the dashboard (@code{oc-box tui}) and the @code{/factory} screens inside OpenCode.
 
@@ -731,7 +731,7 @@ A rootless Podman workspace container that allows its user to create unprivilege
 A model agents can use; see @code{factory — models, sign-ins and spending}.
 @end itemize
 
-There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or later, and no agent runs. @code{auto} permissions and starting right away change nothing about this. Whole runs have been exercised with rootless Podman on openSUSE Tumbleweed only. The agent sandbox was also checked inside workspaces on Debian 13 and Ubuntu 26.04 hosts. Other systems may restrict user namespaces.
+There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or later, and no agent runs. @code{auto} permissions and starting right away change nothing about this. Whole runs have been exercised with rootless Podman on openSUSE Tumbleweed and Fedora. The agent sandbox was also checked inside workspaces on Debian 13 and Ubuntu 26.04 hosts, and on arm64 only on an emulated machine, not on real hardware. Other systems may restrict user namespaces.
 
 Ubuntu restricts them for ordinary programs through AppArmor. On 26.04 that does not stop a rootless Podman workspace, whose runtime @code{crun} is allowed to use them. Where such a restriction does apply to the workspace, the run fails saying that the sandbox needs unprivileged user namespaces.
 
@@ -766,7 +766,7 @@ oc-box factory approve-plan RUN_ID
 oc-box factory answer RUN_ID q1 once
 oc-box factory diff RUN_ID
 oc-box factory fix RUN_ID --confirm
-oc-box factory move RUN_ID --confirm    # after HEAD moved
+oc-box factory move RUN_ID --confirm    # after apply found HEAD moved
 oc-box factory apply RUN_ID --head HEAD_COMMIT
 @end example
 
@@ -853,7 +853,7 @@ These prompts are not a security boundary: an agent with a shell could change it
 
 @section factory — network and notes
 
-The planner, builders, the conflict resolver and the fixer can reach every public website and server, on any port, over HTTPS or plain HTTP, without asking you, in both permission modes. Reviewers and checks have no network.
+The planner, builders, the conflict resolver and the fixer can reach every public website and server, on any port, over HTTPS or plain HTTP, without asking you, in both permission modes. Reviewers and checks have no network, except the second reviewer with @code{--reviewer-web}.
 
 @itemize @bullet
 @item
@@ -1013,7 +1013,7 @@ A plan or a question is approved or allowed only after all of it has been on scr
 
 An apply that did not finish is recovered on your computer. The run's screen shows the command, @code{oc-box factory recover RUN_ID}, to run in the project folder.
 
-**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, also with a second reviewer model or web access for reviewer 2, read runs, **approve plans and answer permission questions and package and service requests, those for system packages included**, message, stop, retry, start fix rounds, moves and verifications, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot confirm an apply, or start a run with @code{--supervisor-installs}.
+**This is on by default, even if you never use Factory.** While a window that offers @code{/factory} is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, also with a second reviewer model or web access for reviewer 2, read runs, **approve plans and answer permission questions and package and service requests, those for system packages included**, ask for plan changes, answer planner questions, message, stop, retry, start fix rounds, moves and verifications, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and @code{oc-box stop} ends it. It can also draw a look-alike over your terminal. It cannot confirm an apply, or start a run with @code{--supervisor-installs}.
 
 To turn this off, save @code{oc-box preferences --factory off} for the workspace, or start once with @code{--no-factory}; there is then no @code{/factory}. To turn off only the channel, set @code{OC_BOX_FACTORY_CHANNEL} to any value but @code{1}, such as @code{0}, before @code{oc-box start}; @code{/factory} then says that its screens are off, and you use the dashboard or the host commands.
 
@@ -1046,7 +1046,7 @@ Turn all of them off with @code{oc-box preferences --factory-alerts off}, which 
 
 The host checks this for every request, not only the page, and never starts Factory for one. An approved Python or npm package is for the rest of the run, as everywhere. For a run's apply, recovery, discarding and further agent work, a change to its plan and a planner's question, the page shows the command to run on the computer.
 
-**This limits Factory's view, not the phone.** Full Studio also has Chat and a terminal in the workspace, where your project is writable. While a window offers @code{/factory}, a program in that terminal can also use the window's channel to start runs, approve plans, answer and discard (not apply). Whoever holds an unlocked phone with Studio open can change your checkout. And a tunnel you set up by hand to a Studio started without @code{--ssh} gets no limits at all: the option chooses what Studio offers, it is not access control.
+**This limits Factory's view, not the phone.** Full Studio also has Chat and a terminal in the workspace, where your project is writable. While a window offers @code{/factory}, a program in that terminal can also use the window's channel to start runs and rounds, approve plans, answer, retry, stop, discard and remove runs (not apply). Whoever holds an unlocked phone with Studio open can change your checkout. And a tunnel you set up by hand to a Studio started without @code{--ssh} gets no limits at all: the option chooses what Studio offers, it is not access control.
 
 **From a phone.** You need an SSH app that forwards local ports; Android with Termux is the intended setup, and iOS is not tested.
 
@@ -1154,7 +1154,7 @@ oc-box factory reports --remove RUN_ID  # or --clear
 
 While they are on for a workspace, the coordinator writes one report per run in the private @code{factory/reports/} folder of the workspace's state, when a plan is offered, when a run becomes ready, failed or stopped, and on apply and discard. A report holds the run's ID, times, base and head, models and options, goal, plan, check results with the last 16 KiB of each output, reviews, changed and flagged paths, conflicts, outcome, the confirmations given at apply, your plan and fix comments, and what the result says of its rounds and warnings. Factory does not copy the diff, transcripts, final replies, agent notes, permission questions or commands, package or service requests, grants or its model and tool keys into a report. It saves free text as written, without looking for secrets in it: your goal and comments, the planner's text, check commands and output, and review notes and findings. A key or other secret that any of those quotes is in the report.
 
-Turning reports off keeps what exists. The newest 50 are kept. @code{delete-run}, @code{clear-finished} and making room for new runs keep them; @code{purge} and uninstall remove them. Full backups include them, encrypted, and a restore does not bring them back. Nothing inside the workspace can turn reports on, read them or remove them. A report that cannot be written adds a line to the run's notes and stops nothing.
+Turning reports off keeps what exists. The newest 50 are kept. @code{delete-run}, @code{clear-finished} and making room for new runs keep them; @code{purge} and uninstall remove them. Workspace backups, @code{--portable} ones too, include them, encrypted, and a restore does not bring them back. Nothing inside the workspace can turn reports on, read them or remove them. A report that cannot be written adds a line to the run's notes and stops nothing.
 
 While reports are on, a result that was ready, or kept work, when Factory restarted shows its review notes, findings, earlier objections and check output again, from its report: in @code{show} and @code{output}, in the screens (those inside the workspace too, as before the restart) and in the apply confirmation, which all say that they come from the report. What fix rounds were asked, adopted or not, the files they changed, the commit a move started from, why the latest round kept the previous result and the run's warnings are shown again too; the agents' final replies are not kept. A report is used only for that very result, and only where its verdicts agree with those Factory saved; otherwise the details stay lost, as without reports. It is read to be shown and never to decide: what applying needs and what blocks it come from the saved verdicts, and no fix, move or verification is offered after a restart. Check output is then its last 16 KiB. A file on your computer is all a report is, so treat what it shows as you treat the rest of an agent's text.
 
@@ -1179,7 +1179,7 @@ oc-box factory fix RUN_ID --finding r1:2 --finding r2:1 --confirm
 
 @code{--comments} reads one comment per line: @code{path:12:} for a line of the new file, @code{path:old:12:} for a removed or unchanged line of the old one and @code{path:} for a whole file, at most 12 of 500 bytes each, on the result named by @code{--head}. A line or file that is not in the result's diff is refused. The fixer gets your comments as instructions, each with the diff line it is about as data, and with comments or @code{--finding} (at most 10) it is given only the findings you picked, not every requested change. The reviewers get your comments as part of the goal. In the screens, tick the findings; in Studio, select a line of the diff to comment on it, and in the dashboard and @code{/factory} screens type comments as above. Drafts stay in the screen until the round starts.
 
-@code{-m} sends a message read from stdin. It is optional when a check failed or a reviewer asked for changes. Otherwise it is required: reviewers can approve a result that is still wrong, and then only you can say what to change. The fixer gets your message, and so do the reviewers of this and later rounds, as your instruction, so that they do not object to what you asked for. Every result and apply screen lists those messages, since a program in the workspace can start rounds too; after a Factory restart only with saved run reports on. A run can have two fix rounds, and each has an allowance of its own: 150 model requests and 4 million tokens. Only you start a round; nothing starts one by itself.
+@code{-m} sends a message read from stdin. It is optional when a check failed or a reviewer asked for changes. Otherwise it is required: reviewers can approve a result that is still wrong, and then only you can say what to change. The fixer gets your message, and so do the reviewers of this and later rounds, as your instruction, so that they do not object to what you asked for. Every result and apply screen lists those messages, since a program in the workspace can start rounds too; after a Factory restart only with saved run reports on. A run can have two fix rounds, and each has an allowance of its own: 150 model requests and 4 million tokens. Nothing starts a round by itself: you start it, or a program in the workspace does through the @code{/factory} channel.
 
 A run can have at most six rounds in all: fix rounds, moves and verifications together, however they are started, also when they fail or are stopped. Of the six, at most two can be fix rounds. Once a limit is reached no such round is offered any more, and the run says so.
 
@@ -1205,7 +1205,7 @@ oc-box factory verify RUN_ID --confirm
 
 Only the checks without a result and the reviewers without a readable verdict run again, so neither a check nor a reviewer can be asked for another answer. No round is offered while a check might still be running: Factory has to confirm first that its process has ended. Where the engine or container was lost before it could, the work stays readable, and @code{show} says why nothing more is offered.
 
-Each move and each verification has an allowance of its own, 150 model requests and 4 million tokens, and you start each one yourself. They count toward the run's six rounds (see @code{factory — fix rounds}). Like fix rounds, they are offered only while the run's results are in memory, so not after Factory restarts.
+Each move and each verification has an allowance of its own, 150 model requests and 4 million tokens, and none starts by itself; a program in the workspace can start one through the @code{/factory} channel. They count toward the run's six rounds (see @code{factory — fix rounds}). Like fix rounds, they are offered only while the run's results are in memory, so not after Factory restarts.
 
 @section factory — closing, quitting and stopping
 
@@ -1224,7 +1224,7 @@ Starting a run, applying and recovering need the workspace open.
 
 Logging out of the host may end the coordinator or the container; this depends on the system and has not been tested.
 
-The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in @code{orch-v1.json}, which runs had a check replaced, in @code{replaced-v1.json}, and which required checks each result passed, in @code{required-verified.json}. An earlier release reads a run with a replaced check as one whose checks failed, so it cannot apply it. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only, except in a saved run report that you turned on (see @code{factory — saved run reports}). Changes waiting to be applied, and those of runs whose checks failed, are kept in the workspace's private home.
+The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in @code{orch-v1.json}, which runs had a check replaced, in @code{replaced-v1.json}, which required checks each result passed, in @code{required-verified.json}, and how many rounds each run had and how the latest ended, in @code{rounds-v1.json}. An earlier release reads a run with a replaced check as one whose checks failed, so it cannot apply it. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only, except in a saved run report that you turned on (see @code{factory — saved run reports}). Changes waiting to be applied, and those of runs whose checks failed, are kept in the workspace's private home.
 
 While the container keeps running, the coordinator stays as long as a run is unfinished or keeps work after failed checks, including one whose changes wait for you, so that its plan, findings and check output are there when you come back. It holds up neither quitting nor starting, @code{reset} or @code{backup}. It exits:
 
@@ -1307,7 +1307,7 @@ Not protected:
 
 @itemize @bullet
 @item
-Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. The planner, builders, the conflict resolver and the fixer can also send it to any public server.
+Anything an agent can read can reach its model provider: your committed files and their history, the parts of your OpenCode setup above with any key written in them, and, for builders, the command lines and environment variables of the local servers you listed. The planner, builders, the conflict resolver and the fixer can also send it to any public server, and with @code{--reviewer-web} so can the second reviewer.
 @item
 @code{ask} does not ask about every change. Writes by MCP or plugin tools your rules allow, and edits of scripts that the project's existing configuration runs, need no approval.
 @item

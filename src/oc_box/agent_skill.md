@@ -165,9 +165,9 @@ it with `oc-box factory tool-keys --allow NAME`. One that a plugin adds is not
 always blocked. Say first that agents can read a server's environment values and
 could send them elsewhere: references/commands/factory-mcp-servers-and-their-keys.md.
 
-**A Factory result failed a check, drew objections or is behind `HEAD`.** Read
+**A Factory result failed a check, drew objections or met a moved `HEAD`.** Read
 `oc-box factory show RUN_ID` first; it says what is offered. `fix` (at most two
-per run; `-m` sends a message), `move` (onto the newer commit) and `verify` (rerun
+per run; `-m` sends a message), `move` (once `apply` found `HEAD` moved) and `verify` (rerun
 what gave no result) each start a paid round only with `--confirm`, so ask the
 user; six rounds per run at most. The earlier result stays unless the round's is
 taken, and rounds are not offered after Factory restarts, as after `oc-box stop`.
@@ -237,14 +237,19 @@ holds a one-use token.
 - On OpenCode 2.x `/factory` is on by default, but only on the launch
   that starts the workspace. `--no-factory` leaves it out once;
   `oc-box preferences --factory off` saves that choice.
+- While `/factory` is open, any program in the workspace can start paid Factory
+  runs and rounds, approve plans and answer requests; `--confirm` does not stop
+  that.
 - A Factory run that needs the user raises a desktop and terminal alert;
   `oc-box preferences --factory-alerts off` turns it off.
 - In Studio over SSH (`oc-box web --ssh` or `--ssh-host`), also from a phone,
   Factory follows and steers runs. Starting, applying, recovering, discarding and
   anything that starts more agent work are done on the computer itself, as are
   answering a planner's question, which can only be skipped there, and comments
-  on a plan or diff. For a
-  tunnel to save, `oc-box web --ssh --port N` uses ports N and N+1.
+  on a plan or diff. System
+  packages, local services and websites can only be denied there. This limits
+  Factory's view, not Studio's terminal. For a tunnel to save,
+  `oc-box web --ssh --port N` uses ports N and N+1.
 
 **Timing**
 

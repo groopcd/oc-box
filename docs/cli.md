@@ -1307,7 +1307,7 @@ Known problem: with `--send-only` the page cannot show the conversation and says
 that the original transcript could not be verified. Messages you send still reach
 the session; use `--read-only` or the default mode to read it. `--no-open` prints the
 one-use Studio link without launching a host browser, and `--port N` selects the manager
-loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
+loopback port (`0` by default; with `--ssh`, port N+1 is used too). Press `Ctrl-C` (or `Enter` on an interactive
 terminal) to disconnect Studio cleanly.
 
 The one-use link waits about 30 seconds for a browser to connect, or 5 minutes
@@ -2106,8 +2106,9 @@ a goal, a planner splits it into one to six tasks, builder agents work in
 parallel, each on its own sandboxed copy of your committed files, and the
 combined changes are checked and reviewed. Nothing reaches your project until you
 apply it. You can give a result another round: to fix failed checks or
-objections, to move it onto a newer commit or to verify it again. Each starts
-only when you ask; see `factory — fix rounds` and
+objections, to move it onto a newer commit or to verify it again. None starts
+by itself, but while `/factory` is open a program in the workspace can start one
+too; see `factory — the `/factory` screens`, `factory — fix rounds` and
 `factory — moving and verifying again`.
 
 The syntax is `oc-box factory ACTION`. Each action accepts `--project PATH` or
@@ -2137,8 +2138,9 @@ There is no weaker fallback. If any part of the sandbox cannot be set up, the ru
 fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or
 later, and no agent runs. `auto` permissions and starting right away change
 nothing about this. Whole runs have been exercised with rootless Podman on
-openSUSE Tumbleweed only. The agent sandbox was also checked inside workspaces
-on Debian 13 and Ubuntu 26.04 hosts. Other systems may restrict user namespaces.
+openSUSE Tumbleweed and Fedora. The agent sandbox was also checked inside
+workspaces on Debian 13 and Ubuntu 26.04 hosts, and on arm64 only on an emulated
+machine, not on real hardware. Other systems may restrict user namespaces.
 
 Ubuntu restricts them for ordinary programs through AppArmor. On 26.04 that does
 not stop a rootless Podman workspace, whose runtime `crun` is allowed to use
@@ -2184,7 +2186,7 @@ oc-box factory approve-plan RUN_ID
 oc-box factory answer RUN_ID q1 once
 oc-box factory diff RUN_ID
 oc-box factory fix RUN_ID --confirm
-oc-box factory move RUN_ID --confirm    # after HEAD moved
+oc-box factory move RUN_ID --confirm    # after apply found HEAD moved
 oc-box factory apply RUN_ID --head HEAD_COMMIT
 ```
 
@@ -2354,7 +2356,8 @@ also be forged by other programs in the workspace; see
 
 The planner, builders, the conflict resolver and the fixer can reach every
 public website and server, on any port, over HTTPS or plain HTTP, without asking
-you, in both permission modes. Reviewers and checks have no network.
+you, in both permission modes. Reviewers and checks have no network, except the
+second reviewer with `--reviewer-web`.
 
 * Each agent keeps a private network of its own. Name lookups work inside it,
   and traffic leaves through a proxy set in the `HTTP_PROXY` and `HTTPS_PROXY`
@@ -2713,7 +2716,8 @@ offers `/factory` is open, any program in the workspace, outside the agents'
 sandboxes, can use what these screens use. It can start Factory and paid runs on
 your host, also with a second reviewer model or web access for reviewer 2, read
 runs, **approve plans and answer permission questions and
-package and service requests, those for system packages included**, message,
+package and service requests, those for system packages included**, ask for plan
+changes, answer planner questions, message,
 stop, retry, start fix rounds, moves and verifications, discard and remove
 finished runs.
 Its runs keep the
@@ -2793,7 +2797,8 @@ the computer.
 **This limits Factory's view, not the phone.** Full Studio also has Chat and a
 terminal in the workspace, where your project is writable. While a window
 offers `/factory`, a program in that terminal can also use the window's channel
-to start runs, approve plans, answer and discard (not apply). Whoever holds an
+to start runs and rounds, approve plans, answer, retry, stop, discard and remove
+runs (not apply). Whoever holds an
 unlocked phone with Studio open can change your checkout. And a tunnel you set
 up by hand to a Studio started without `--ssh` gets no limits at all: the option
 chooses what Studio offers, it is not access control.
@@ -3030,8 +3035,8 @@ that any of those quotes is in the report.
 
 Turning reports off keeps what exists. The newest 50 are kept. `delete-run`,
 `clear-finished` and making room for new runs keep them; `purge` and uninstall
-remove them. Full backups include them, encrypted, and a restore does not bring
-them back. Nothing inside the workspace can turn reports on, read them or remove
+remove them. Workspace backups, `--portable` ones too, include them, encrypted,
+and a restore does not bring them back. Nothing inside the workspace can turn reports on, read them or remove
 them. A report that cannot be written adds a line to the run's notes and stops
 nothing.
 
@@ -3090,8 +3095,8 @@ gets your message, and so do the reviewers of this and later rounds, as your
 instruction, so that they do not object to what you asked for. Every result and
 apply screen lists those messages, since a program in the workspace can start
 rounds too; after a Factory restart only with saved run reports on. A run can have two fix rounds, and each has an allowance of its own:
-150 model requests and 4 million tokens. Only you start a round; nothing starts
-one by itself.
+150 model requests and 4 million tokens. Nothing starts a round by itself: you
+start it, or a program in the workspace does through the `/factory` channel.
 
 A run can have at most six rounds in all: fix rounds, moves and verifications
 together, however they are started, also when they fail or are stopped. Of the
@@ -3157,7 +3162,8 @@ first that its process has ended. Where the engine or container was lost before
 it could, the work stays readable, and `show` says why nothing more is offered.
 
 Each move and each verification has an allowance of its own, 150 model requests
-and 4 million tokens, and you start each one yourself. They count toward the
+and 4 million tokens, and none starts by itself; a program in the workspace can
+start one through the `/factory` channel. They count toward the
 run's six rounds (see `factory — fix rounds`). Like fix rounds, they are offered
 only while the run's results are in memory, so not after Factory restarts.
 
@@ -3189,8 +3195,9 @@ the system and has not been tested.
 
 The coordinator saves only run facts, such as state, models, commits and check
 and review verdicts, in `orch-v1.json`, which runs had a check replaced, in
-`replaced-v1.json`, and which required checks each result passed, in
-`required-verified.json`. An earlier release reads a run with a replaced check as
+`replaced-v1.json`, which required checks each result passed, in
+`required-verified.json`, and how many rounds each run had and how the latest
+ended, in `rounds-v1.json`. An earlier release reads a run with a replaced check as
 one whose checks failed, so it cannot apply it. Goals, titles, plans, notes,
 questions, transcripts, check output and review findings are held in memory only,
 except in a saved run report that you turned on (see
@@ -3345,7 +3352,8 @@ Not protected:
   and their history, the parts of your OpenCode setup above with any key written
   in them, and, for builders, the command lines and environment variables of the
   local servers you listed. The planner, builders, the conflict resolver and the
-  fixer can also send it to any public server.
+  fixer can also send it to any public server, and with `--reviewer-web` so can
+  the second reviewer.
 * `ask` does not ask about every change. Writes by MCP or plugin tools your
   rules allow, and edits of scripts that the project's existing configuration
   runs, need no approval.

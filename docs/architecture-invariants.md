@@ -843,7 +843,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     use its slot, so the saved head stays readable after a crash at any point.
     Round agents have folders of their own (`-r<n>`), since earlier folders can
     hold results, and share the round's allowance, not the run's budget.
-  - A fix round is started only by the user (`orch_fix`, which names the result's
+  - A fix round is never started by itself: the user starts it, or a program in
+    the workspace through the `/factory` channel (`orch_fix`, which names the result's
     `head` and the round, so a repeated request starts no other), for any result
     still in memory and not applied, `ROUNDS` times. Without a failed check or
     requested changes it needs a message (`needs_message`), comments or picked
