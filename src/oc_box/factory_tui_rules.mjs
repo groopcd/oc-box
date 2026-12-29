@@ -542,6 +542,7 @@ export const WARNING_TEXT = {
   tools: "Agents lack some of your tools; their timelines say which.",
   sockets: "Linux here is older than 7.1: agents and checks cannot listen or " +
     "connect on Unix sockets, so what needs that fails, even if the code is right.",
+  web: "Reviewer 2 has no web access: Factory found no webfetch tool in this OpenCode.",
 }
 export const BLOCKER_TEXT = {
   checks: "A check failed.",
@@ -614,8 +615,8 @@ export const ASKED_TEXT = "Instructions given to the fixer and reviewers"
 export const UNUSED_TEXT = "Asked of a fix round that was not adopted, so not in these changes"
 export const REPLIES_TEXT = "Final replies of the agents: their own claims, not checked"
 export const REVIEWER2_TEXT = "Its provider receives the changes and the project files it reads."
-export const REVIEWER_WEB_TEXT = "Reviewer 2 can fetch web pages. A page can mislead it, and it can send out " +
-  "what it reads."
+export const REVIEWER_WEB_TEXT = "Reviewer 2 can fetch web pages where OpenCode has a webfetch tool. " +
+  "A page can mislead it, and it can send out what it reads."
 export const REPORTS_KEPT_TEXT = "Saved run reports are kept."
 export const PLAN_WAITS_TEXT = "Your approval" // the plan stage's detail while nothing else is said
 export const REQUIRED_TEXT = "yours" // marks a check the user requires of every run

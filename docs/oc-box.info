@@ -2453,7 +2453,7 @@ Options of ‘goal’:
      used instead.
    • ‘--reviewer-web’ lets the second reviewer, and no other, fetch web
      pages to check facts; see ‘factory — checks, reviews and apply’.
-     With OpenCode 2.7 it gets no web access.
+     With OpenCode 2.7 it gets no web access, and the run warns you.
    • ‘--ask-first’ lets the planner ask you up to four questions, once,
      before its plan.  Answer each with ‘answer RUN_ID REQUEST_ID once
      --reply’, or skip it with ‘answer RUN_ID REQUEST_ID deny’.  The
@@ -3243,10 +3243,12 @@ confirmation, so the second one cannot lift the first one's objection.
 The run says that reviewer 2 has web access, and its notes start ‘Had
 web access.’
 
-This needs OpenCode's ‘webfetch’ tool.  OpenCode 2.7 has none, and the
-second reviewer is not given Code Mode in its place, because Code Mode
-can send data.  There it cannot fetch anything, although the run and its
-notes still say that it had web access.
+This needs OpenCode's ‘webfetch’ tool, which Factory looks for when it
+starts planning.  OpenCode 2.7 has none, and the second reviewer is not
+given Code Mode in its place, because Code Mode can send data.  There
+the run warns that reviewer 2 has no web access, and it reviews like the
+first one, without network; nothing then says that it had web access.
+The run is not refused.
 
 Results also show the final replies of the builders, the resolver and
 fixers, where bugs they found and did not fix are said first.  They are
@@ -8894,20 +8896,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options301549
-Node: Lifecycle and persistence406747
-Node: Distribution images410250
-Node: Sessions and recovery415909
-Node: Devices and host permissions422997
-Node: Resource reports425354
-Node: Configuration and environment427716
-Node: Files448907
-Node: Exit status459905
-Node: Examples461313
-Node: Troubleshooting463481
-Node: Installation and manuals476983
-Node: Authors and license487774
-Node: See also488381
+Node: Options301697
+Node: Lifecycle and persistence406895
+Node: Distribution images410398
+Node: Sessions and recovery416057
+Node: Devices and host permissions423145
+Node: Resource reports425502
+Node: Configuration and environment427864
+Node: Files449055
+Node: Exit status460053
+Node: Examples461461
+Node: Troubleshooting463629
+Node: Installation and manuals477131
+Node: Authors and license487922
+Node: See also488529
 
 End Tag Table
 

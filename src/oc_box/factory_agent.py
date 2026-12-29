@@ -1485,6 +1485,23 @@ class Agent:
         path = self._session_path(session, "/interrupt?resume=false")
         return self._json("POST", path).get("interrupted") is True
 
+    def webfetch(self, seconds=30):
+        """Whether this OpenCode has a webfetch tool. Its own tools are plugins,
+        listed shortly after a location starts; False where that cannot be told."""
+        path = "/api/plugin?" + urlencode({"location[directory]": self.clone})
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                listed = self._json("GET", path).get("data")
+            except AgentError:
+                break
+            listed = listed if isinstance(listed, list) else []
+            names = [item.get("id") for item in listed if isinstance(item, dict)]
+            if "opencode.tool.read" in names:
+                return "opencode.tool.webfetch" in names
+            time.sleep(0.2)
+        return False
+
     def messages(self, session, limit=100):
         path = self._session_path(session, f"/message?order=asc&limit={int(limit)}")
         data = self._json("GET", path).get("data")

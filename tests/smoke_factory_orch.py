@@ -1558,19 +1558,34 @@ def drive_steer(box, config, project, reviewer):
     reviews = [r for r in Model.seen[seen:] if "Review the combined" in r["prompt"]]
     web = [r for r in reviews if "You may check claims" in r["prompt"]]
     plain = [r for r in reviews if r not in web]
-    check(
-        "only the second reviewer may fetch web pages",
-        web
-        and plain
-        and all(fetch_tools() <= set(r["tools"]) for r in web)
-        and not any(
-            {"webfetch", "websearch", "execute"} & set(r["tools"]) for r in plain
+    if fetch_tools():
+        check(
+            "only the second reviewer may fetch web pages",
+            web
+            and plain
+            and all(fetch_tools() <= set(r["tools"]) for r in web)
+            and not any(
+                {"webfetch", "websearch", "execute"} & set(r["tools"]) for r in plain
+            )
+            and not any(
+                {"websearch", "execute", "shell", "bash"} & set(r["tools"]) for r in web
+            ),
+            [r["tools"] for r in reviews],
         )
-        and not any(
-            {"websearch", "execute", "shell", "bash"} & set(r["tools"]) for r in web
-        ),
-        [r["tools"] for r in reviews],
-    )
+    else:
+        notes = [r["notes"] for r in result["reviews"]]
+        check(
+            "without a webfetch tool no reviewer gets the web, and the run says so",
+            plain
+            and not web
+            and "web" in run["warnings"]
+            and not run.get("reviewer_web")
+            and not any(n.startswith(protocol.HAD_WEB_TEXT) for n in notes)
+            and not any(
+                {"webfetch", "websearch", "execute"} & set(r["tools"]) for r in plain
+            ),
+            (run["warnings"], notes, [r["tools"] for r in reviews]),
+        )
     if Model.internet and fetch_tools():
         got = [any(PAGE_WORDS in text for text in r["results"]) for r in web]
         refused = [text for r in plain for text in r["results"]]

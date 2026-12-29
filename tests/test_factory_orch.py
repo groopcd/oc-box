@@ -2554,7 +2554,7 @@ class ReviewedCase(OrchestratorCase):
         self.addCleanup(patcher.stop)
 
     def reviewed(self, ctx):
-        self.failed = []
+        self.failed, self.web = [], ctx.web
         for agent in ("r1", "r2"):
             try:
                 ctx.run_agent(
@@ -2700,6 +2700,35 @@ class SecondReviewerTests(ReviewedCase):
 
 class ReviewerWebTests(ReviewedCase):
     """Reviewer 2 alone may fetch pages, and only when the run says so."""
+
+    def test_without_a_webfetch_tool_the_run_warns_and_no_reviewer_gets_the_web(self):
+        for found in (True, False):
+            with self.subTest(found=found):
+
+                def opened(link, args, found=found):
+                    if args["agent"] != "planner":
+                        return None
+                    self.engines.agents[link.run, "planner"] = [link, args, 0]
+                    reply = {"commit": BASE, "dirty": False, "prepared": True}
+                    return {**reply, "webfetch": found}
+
+                self.engines.override["open"] = opened
+                run_id = self.start(reviewer_web=True)
+                run = self.in_state(run_id, "ready")
+                self.assertTrue(self.engines.called("open", "planner")[-1]["webfetch"])
+                self.assertEqual(run.get("reviewer_web", False), found)
+                self.assertEqual("web" in run["warnings"], not found)
+                self.assertEqual(self.web, found)  # what its prompt and notes follow
+                second = self.opened()[1]
+                self.assertEqual(second.get("network"), True if found else None)
+                if not found:
+                    read_only = factory_orch.session_rules("read-only")
+                    self.assertEqual(second["rules"], read_only)
+
+    def test_only_a_run_that_wants_the_web_asks_for_the_tool(self):
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        self.assertNotIn("webfetch", self.engines.called("open", "planner")[-1])
 
     def test_only_the_second_reviewer_is_given_the_web(self):
         for web in (False, True):

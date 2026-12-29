@@ -236,7 +236,7 @@ REASONS = (
 )
 STAGES = ("plan", "build", "combine", "verify", "apply")
 STAGE_STATES = ("waiting", "active", "done", "failed")
-WARNINGS = ("uncommitted", "prepare", "skipped", "tools", "sockets")
+WARNINGS = ("uncommitted", "prepare", "skipped", "tools", "sockets", "web")
 _RULES, _RULE_BYTES = 500, 1000
 # The codes of factory_sandbox.REASONS, which also holds their text.
 UNAVAILABLE = (
@@ -311,6 +311,8 @@ WARNING_TEXT = {
     "tools": "Agents lack some of your tools; their timelines say which.",
     "sockets": "Linux here is older than 7.1: agents and checks cannot listen or "
     "connect on Unix sockets, so what needs that fails, even if the code is right.",
+    "web": "Reviewer 2 has no web access: Factory found no webfetch tool in this "
+    "OpenCode.",
 }
 BLOCKER_TEXT = {
     "checks": "A check failed.",
@@ -345,8 +347,8 @@ REQUEST_WARNINGS = {
 REVIEWER2_TEXT = "Its provider receives the changes and the project files it reads."
 # What the form and the run say where reviewer 2 has web access.
 REVIEWER_WEB_TEXT = (
-    "Reviewer 2 can fetch web pages. A page can mislead it, and it can send out "
-    "what it reads."
+    "Reviewer 2 can fetch web pages where OpenCode has a webfetch tool. A page can "
+    "mislead it, and it can send out what it reads."
 )
 # The plan stage's detail while there is nothing else to say about the plan.
 PLAN_WAITS_TEXT = "Your approval"

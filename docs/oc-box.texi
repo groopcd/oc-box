@@ -782,7 +782,7 @@ Options of @code{goal}:
 @item
 @code{--reviewer2 MODEL} gives the second reviewer another model; by default both use the first one's. Its provider receives the changes and the project files it reads. If it cannot be used, its review is missing, which blocks apply; the first model is never used instead.
 @item
-@code{--reviewer-web} lets the second reviewer, and no other, fetch web pages to check facts; see @code{factory — checks, reviews and apply}. With OpenCode 2.7 it gets no web access.
+@code{--reviewer-web} lets the second reviewer, and no other, fetch web pages to check facts; see @code{factory — checks, reviews and apply}. With OpenCode 2.7 it gets no web access, and the run warns you.
 @item
 @code{--ask-first} lets the planner ask you up to four questions, once, before its plan. Answer each with @code{answer RUN_ID REQUEST_ID once --reply}, or skip it with @code{answer RUN_ID REQUEST_ID deny}. The planner holds no agent slot and no time counts while it waits; @code{stop-run} ends a waiting run, and a restart of Factory interrupts it. Your answers go to the planner and, as part of the goal, to the builders and reviewers. Any program in the workspace can answer, as it can approve. With @code{--approval start} the run still starts after the plan.
 @item
@@ -1092,7 +1092,7 @@ Two reviewer agents then read the project as it was before the changes, together
 
 Reviewers have no network. With @code{--reviewer-web}, the second one alone may fetch web pages (@code{webfetch}), with open network access, or a question per website where Factory asks about each; it gets no web search, shell, setup, MCP server or local service, and your rules that refuse pages stay. A page can mislead it, and it can send out what it reads, which includes the changes and project files. The first reviewer stays without network, and any reviewer's requested changes need your confirmation, so the second one cannot lift the first one's objection. The run says that reviewer 2 has web access, and its notes start @code{Had web access.}
 
-This needs OpenCode's @code{webfetch} tool. OpenCode 2.7 has none, and the second reviewer is not given Code Mode in its place, because Code Mode can send data. There it cannot fetch anything, although the run and its notes still say that it had web access.
+This needs OpenCode's @code{webfetch} tool, which Factory looks for when it starts planning. OpenCode 2.7 has none, and the second reviewer is not given Code Mode in its place, because Code Mode can send data. There the run warns that reviewer 2 has no web access, and it reviews like the first one, without network; nothing then says that it had web access. The run is not refused.
 
 Results also show the final replies of the builders, the resolver and fixers, where bugs they found and did not fix are said first. They are the agents' own claims, not checked, and are kept only while the coordinator runs.
 

@@ -582,6 +582,20 @@ class ServerSetupTests(AgentFixture):
         named = {"action": "edit", "resource": f"{agent.clone}/*", "effect": "allow"}
         self.assertEqual(sent[0]["permissions"], [kept, named])
 
+    def test_a_webfetch_tool_is_looked_for_among_opencodes_own_plugins(self):
+        agent = self.agent()
+        read, fetch = {"id": "opencode.tool.read"}, {"id": "opencode.tool.webfetch"}
+        for listed, found in (([read, fetch], True), ([read], False)):
+            replies = [{"data": []}, {"data": listed}]  # loaded after a moment
+            with unittest.mock.patch.object(agent, "_json", side_effect=replies):
+                self.assertIs(agent.webfetch(), found)
+        # Never listed, or not answered: not claimed.
+        with unittest.mock.patch.object(agent, "_json", return_value={"data": [fetch]}):
+            self.assertIs(agent.webfetch(seconds=0.3), False)
+        refused = factory_agent.AgentError("api")
+        with unittest.mock.patch.object(agent, "_json", side_effect=refused):
+            self.assertIs(agent.webfetch(), False)
+
     def test_extra_agent_settings_are_kept_beside_the_disabled_title(self):
         extra = {"build": {"system": "x"}, "title": {"temperature": 0}}
         agent = self.agent(config_extra={"agents": extra})

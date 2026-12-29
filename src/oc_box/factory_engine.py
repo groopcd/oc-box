@@ -1373,12 +1373,15 @@ class Engine:
             target=self._watch, args=(member,), daemon=True
         )
         member.watcher.start()
-        return {
+        opened = {
             "commit": checkout.commit,
             "dirty": checkout.dirty,
             "prepared": all(step.returncode == 0 for step in steps),
             "left_out": [text[:300] for text in left_out[:32]],
         }
+        if args.get("webfetch"):  # asked where the run wants it for a reviewer
+            opened["webfetch"] = agent.webfetch()
+        return opened
 
     def _api(self, member, method, path, body=None):
         status, data = member.agent.request(method, path, body)

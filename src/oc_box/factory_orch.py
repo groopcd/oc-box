@@ -1788,8 +1788,13 @@ class Orchestrator:
             project_config=True,
             setup=True,
             mcp=False,
+            **({"webfetch": True} if run.reviewer_web else {}),
         )
         self._report_setup(run, planner, opened)
+        if opened.get("webfetch") is False:  # reviewer 2 could not use the web
+            with self.lock:
+                run.reviewer_web = False
+            self._warn(run, "web")
         # Listed in the plan: the user approves what builders are given.
         asked = {"keyed": run.keyed, "agent": planner.id}
         setup = protocol.listed_setup(link.call("setup", asked, 150))

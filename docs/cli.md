@@ -2217,7 +2217,7 @@ Options of `goal`:
   first model is never used instead.
 * `--reviewer-web` lets the second reviewer, and no other, fetch web pages to
   check facts; see `factory — checks, reviews and apply`. With OpenCode 2.7 it
-  gets no web access.
+  gets no web access, and the run warns you.
 * `--ask-first` lets the planner ask you up to four questions, once, before its
   plan. Answer each with `answer RUN_ID REQUEST_ID once --reply`, or skip it with
   `answer RUN_ID REQUEST_ID deny`. The planner holds no agent slot and no time
@@ -2930,10 +2930,11 @@ reviewer stays without network, and any reviewer's requested changes need your
 confirmation, so the second one cannot lift the first one's objection. The run
 says that reviewer 2 has web access, and its notes start `Had web access.`
 
-This needs OpenCode's `webfetch` tool. OpenCode 2.7 has none, and the second
-reviewer is not given Code Mode in its place, because Code Mode can send data.
-There it cannot fetch anything, although the run and its notes still say that it
-had web access.
+This needs OpenCode's `webfetch` tool, which Factory looks for when it starts
+planning. OpenCode 2.7 has none, and the second reviewer is not given Code Mode in
+its place, because Code Mode can send data. There the run warns that reviewer 2
+has no web access, and it reviews like the first one, without network; nothing
+then says that it had web access. The run is not refused.
 
 Results also show the final replies of the builders, the resolver and fixers,
 where bugs they found and did not fix are said first. They are the agents' own
