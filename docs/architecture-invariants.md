@@ -323,8 +323,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   onto an existing conversation it keeps the old title and text, adds new
   messages and reports success. So 1.x looks the host copy up before the first
   unrecorded write (a missing one is named in `Session not found: ID`) and
-  replaces a permitted one whole. 1.x writes are not read back, so records made
-  by releases without this lookup are still trusted. Background sync leaves
+  deletes and re-imports a permitted one. 1.x reports any failed export that
+  way too, so it never deletes on that answer: it imports, reads the copy back
+  and records it only if the same check passes (the import may then have added
+  messages to a copy that is held back). Recorded writes are not read back, so
+  records made by releases without this lookup are still trusted. Background sync leaves
   unverified copies to the exit sync, and `purge --delete-sessions` deletes only
   verified ones.
   Container exports are untrusted: before any archive or host import, require

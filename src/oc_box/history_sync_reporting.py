@@ -168,7 +168,7 @@ def _name_held_host_copies(box, report):
         with contextlib.suppress(OSError, ValueError):
             startup_output.line(
                 f"oc-box: Not updated, the host copy {problem}: "
-                f"{', '.join(named[:5])}{more}. It was left as it is. {remedy}",
+                f"{', '.join(named[:5])}{more}. It was not replaced. {remedy}",
                 file=sys.stderr,
                 flush=True,
             )
