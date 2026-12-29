@@ -50,6 +50,7 @@ from oc_box import (  # noqa: E402
     factory_orch_daemon,
     factory_orch_host,
     factory_orch_protocol as protocol,
+    factory_sandbox,
     factory_screenshot,
     factory_service,
     oc_box,
@@ -1435,8 +1436,9 @@ def drive_planted(box, project, *, retried=False):
 
 def drive_screenshots(box, project):
     """A screenshot check: tried, run, shown to the reviewers and saved."""
-    if factory_screenshot.find_browser() is None:
-        print("SKIP screenshot checks: no Chromium here")
+    sockets = factory_sandbox.unix_sockets(factory_sandbox.landlock_abi())
+    if not factory_screenshot.usable(factory_screenshot.find_browser(), sockets):
+        print("SKIP screenshot checks: no Chromium that starts here")
         return
     first = len(Model.seen)
     options = ("--approval", "start", "--permissions", "auto")

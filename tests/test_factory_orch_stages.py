@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oc_box import factory_agent, factory_relay, factory_result, factory_terminal_orch
-from oc_box import factory_screenshot, file_preview_png
+from oc_box import factory_sandbox, factory_screenshot, file_preview_png
 from oc_box import factory_engine_stages as engine_stages
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_orch_stages as stages
@@ -33,6 +33,13 @@ GIT_ENV = {
     "GIT_COMMITTER_NAME": "User",
     "GIT_COMMITTER_EMAIL": "user@example.invalid",
 }
+
+
+def screenshots_work():
+    sockets = factory_sandbox.unix_sockets(factory_sandbox.landlock_abi())
+    return factory_screenshot.usable(factory_screenshot.find_browser(), sockets)
+
+
 LINES = "".join(f"line {number}\n" for number in range(1, 21))
 
 
@@ -1873,7 +1880,7 @@ class SandboxedStageTests(SeamFixture):
         thread.join(20)
         self.assertNotIn("state", replies[0])  # no verdict for what was cut off
 
-    @unittest.skipUnless(factory_screenshot.find_browser(), "needs a Chromium")
+    @unittest.skipUnless(screenshots_work(), "needs a Chromium that starts here")
     def test_screenshot_checks_keep_pictures_for_the_result_and_reviewers(self):
         def argv(page):
             url = f"http://127.0.0.1:8000/{page}"
