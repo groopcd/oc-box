@@ -1375,10 +1375,12 @@ Optional restriction flags ‘--read-only’ and ‘--send-only’ (mutually
 exclusive) limit Studio to read-only browsing or text-Send-only access
 without composer setters, terminals, or manager writes.  These modes
 offer **Chat** and **Original OpenCode** views for the selected session.
-‘--no-open’ prints the one-use Studio link without launching a host
-browser, and ‘--port N’ selects the manager loopback port (‘0’ by
-default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to
-disconnect Studio cleanly.
+In these modes Chat shows only recent messages as plain text, up to 4
+KiB each, without files, tool activity, questions or earlier history,
+and it does not mark undone messages.  ‘--no-open’ prints the one-use
+Studio link without launching a host browser, and ‘--port N’ selects the
+manager loopback port (‘0’ by default).  Press ‘Ctrl-C’ (or ‘Enter’ on
+an interactive terminal) to disconnect Studio cleanly.
 
 **Accessing Studio over SSH**
 
@@ -7115,20 +7117,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options210093
-Node: Lifecycle and persistence309662
-Node: Distribution images312081
-Node: Sessions and recovery317737
-Node: Devices and host permissions324541
-Node: Resource reports326898
-Node: Configuration and environment329238
-Node: Files348345
-Node: Exit status359255
-Node: Examples360663
-Node: Troubleshooting362831
-Node: Installation and manuals376329
-Node: Authors and license386913
-Node: See also387520
+Node: Options210272
+Node: Lifecycle and persistence309841
+Node: Distribution images312260
+Node: Sessions and recovery317916
+Node: Devices and host permissions324720
+Node: Resource reports327077
+Node: Configuration and environment329417
+Node: Files348524
+Node: Exit status359434
+Node: Examples360842
+Node: Troubleshooting363010
+Node: Installation and manuals376508
+Node: Authors and license387092
+Node: See also387699
 
 End Tag Table
 
