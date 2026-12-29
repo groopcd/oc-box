@@ -1505,10 +1505,12 @@ workspace it serves stops, its local web server stops, a ‘--read-only’
 or ‘--send-only’ read review is not approved, Studio has been open for
 12 hours, or it hits an error.
 
-On a slow or busy computer, setting up the link can take too long, or a
-browser can fail to connect before the link expires.  ‘oc-box web’ says
-that Podman or the workspace answered too slowly, or may be doing so;
-run it again when the computer is less busy.
+On a slow or busy computer, setting up the link can take too long, and
+‘oc-box web’ says that Podman or the workspace answered too slowly.  A
+browser may also fail to connect before a 30-second link expires, and
+the message names slowness as one possible cause.  Run the command again
+when the computer is less busy; if it keeps happening on an idle one,
+the workspace itself may not be responding.
 
 **Accessing Studio over SSH**
 
@@ -9081,20 +9083,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options307777
-Node: Lifecycle and persistence414133
-Node: Distribution images417636
-Node: Sessions and recovery423295
-Node: Devices and host permissions430932
-Node: Resource reports433289
-Node: Configuration and environment436269
-Node: Files457460
-Node: Exit status468458
-Node: Examples469866
-Node: Troubleshooting472034
-Node: Installation and manuals487697
-Node: Authors and license498488
-Node: See also499095
+Node: Options307917
+Node: Lifecycle and persistence414273
+Node: Distribution images417776
+Node: Sessions and recovery423435
+Node: Devices and host permissions431072
+Node: Resource reports433429
+Node: Configuration and environment436409
+Node: Files457600
+Node: Exit status468598
+Node: Examples470006
+Node: Troubleshooting472174
+Node: Installation and manuals487837
+Node: Authors and license498628
+Node: See also499235
 
 End Tag Table
 

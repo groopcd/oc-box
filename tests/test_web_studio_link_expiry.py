@@ -15,7 +15,10 @@ _EXPIRED = (
     "\noc-box: Studio closed because no browser finished connecting before the "
     "one-use link expired.\n"
     "Run the command again for a new link, and open it right away.\n"
-    "If you did open it, Podman or the workspace may be answering too slowly.\n"
+)
+_SLOW = (
+    "If you did open it, one possible cause is Podman or the workspace answering "
+    "too slowly.\n"
 )
 
 
@@ -121,7 +124,9 @@ class StudioLinkExpiryTests(unittest.TestCase):
         ):
             with self.subTest(label):
                 text = self.run_studio(**options)
-                self.assertTrue(text.endswith(_EXPIRED), text)
+                # A 5-minute link does not suggest slowness.
+                expected = _EXPIRED if "ssh_mode" in options else _EXPIRED + _SLOW
+                self.assertTrue(text.endswith(expected), text)
                 self.assertEqual(text.count("/studio#"), 1)
 
     def test_closing_it_yourself_says_nothing(self):

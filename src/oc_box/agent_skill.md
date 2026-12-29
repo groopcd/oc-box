@@ -238,9 +238,10 @@ reachable with `oc-box terminal` while Studio or an `oc-box` window is running.
 workspace's OpenCode password, token or sign-in cookie".** Nothing was sent.
 Remove that value from the text or file and send again.
 
-**`oc-box web` mentions answering too slowly, or the page never connects.** The
-computer is slow or busy, or the workspace is not responding. Run the command
-again when the computer is less loaded.
+**`oc-box web` says Podman or the workspace answered too slowly.** Run the
+command again when the computer is less loaded. If it keeps happening on an idle
+computer, the workspace itself may not be responding. When a link expires
+although the user opened it, slowness is only one possible cause.
 
 **Browser certificate warning.** It can only come from `oc-box web --ssl`; see
 references/options/ssl.md. Never ask the user to paste the Studio link, which

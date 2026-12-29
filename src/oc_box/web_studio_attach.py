@@ -2662,8 +2662,14 @@ def run_live_studio(
                             "\noc-box: Studio closed because no browser finished connecting "
                             "before the one-use link expired.\n"
                             "Run the command again for a new link, and open it right away.\n"
-                            "If you did open it, Podman or the workspace may be answering "
-                            "too slowly.\n",
+                            # Over a tunnel or with a certificate to accept, slowness
+                            # is rarely why a 5-minute link goes unused.
+                            + (
+                                ""
+                                if ssh_mode or ssl_mode
+                                else "If you did open it, one possible cause is Podman "
+                                "or the workspace answering too slowly.\n"
+                            ),
                             deadline=monotonic() + 5,
                         )
                     else:
