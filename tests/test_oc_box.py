@@ -734,9 +734,10 @@ class WorkspaceTests(unittest.TestCase):
         def fake(command, **kwargs):
             calls.append(command)
             exporting = "/usr/bin/python3" in command and "ses_source" in command
-            return subprocess.CompletedProcess(
-                command, 0, json.dumps(source) if exporting else "", ""
-            )
+            output = json.dumps(source) if exporting else ""
+            if "export" in command and old in command:  # The host's own copy.
+                output = json.dumps({"info": {"id": old}, "messages": []})
+            return subprocess.CompletedProcess(command, 0, output, "")
 
         with (
             patch.object(box, "refresh_sessions", return_value=state),
