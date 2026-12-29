@@ -3141,6 +3141,7 @@ Inside an agent's sandbox:
 * `ps`, `pkill` and libraries such as `psutil` fail, so tests that use them fail.
 * There are no new pseudo-terminals, no `/dev/tty` and no GPU, KVM or other
   special devices, and no mounting, new namespaces or containers.
+* There is no `io_uring`, so software that requires it fails.
 * Before Linux 7.1 nothing can listen or connect on a Unix socket; see
   `factory — Linux 6.12 to 7.0`.
 * System folders are read-only, so an agent cannot install system packages

@@ -1220,6 +1220,8 @@ Inside an agent's sandbox:
 @item
 There are no new pseudo-terminals, no @code{/dev/tty} and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
 @item
+There is no @code{io_uring}, so software that requires it fails.
+@item
 Before Linux 7.1 nothing can listen or connect on a Unix socket; see @code{factory — Linux 6.12 to 7.0}.
 @item
 System folders are read-only, so an agent cannot install system packages itself; it can ask for them.

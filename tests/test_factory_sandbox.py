@@ -523,6 +523,8 @@ class SystemCallFilterTests(unittest.TestCase):
             ("open_by_handle_at", (304,), self.EPERM),
             ("keyctl", (250,), self.EPERM),
             ("io_uring_setup", (425,), self.ENOSYS),
+            ("io_uring_enter", (426, 3), self.ENOSYS),
+            ("io_uring_register", (427, 3), self.ENOSYS),
             ("clone3", (435,), self.ENOSYS),
             ("newer than reviewed", (472,), self.ENOSYS),
             ("x32 alias", (0x40000000 | 165,), self.EPERM),
@@ -589,6 +591,8 @@ class SystemCallFilterTests(unittest.TestCase):
             ("read", (63,), self.ALLOW),
             ("getrusage, x86 mount's number", (165,), self.ALLOW),
             ("io_uring_setup", (425,), self.ENOSYS),
+            ("io_uring_enter", (426, 3), self.ENOSYS),
+            ("io_uring_register", (427, 3), self.ENOSYS),
             ("clone3", (435,), self.ENOSYS),
             ("newer than reviewed", (472,), self.ENOSYS),
             ("plain clone", (220, 0x00000011), self.ALLOW),
@@ -620,7 +624,6 @@ class SystemCallFilterTests(unittest.TestCase):
         for label, call, expected in (
             ("unix socket", (198, 1, 1, 0), self.EPERM),
             ("datagram pair", (199, 1, 2, 0), self.EPERM),
-            ("io_uring_enter", (426, 3), self.ENOSYS),
             ("stream pair", (199, 1, 1, 0), self.ALLOW),
         ):
             with self.subTest(label, unix=False):
@@ -655,9 +658,6 @@ class SystemCallFilterTests(unittest.TestCase):
             ("flagged datagram pair", (53, 1, 2 | cloexec, 0), self.EPERM),
             ("raw pair", (53, 1, 3, 0), self.EPERM),
             ("tipc pair", (53, 30, 1, 0), self.EPERM),
-            ("io_uring_setup", (425,), self.ENOSYS),
-            ("io_uring_enter", (426, 3), self.ENOSYS),
-            ("io_uring_register", (427, 3), self.ENOSYS),
         ]
         for label, call, expected in cases:
             with self.subTest(label):
@@ -665,8 +665,7 @@ class SystemCallFilterTests(unittest.TestCase):
         # Nothing else differs from the filter of a newer kernel.
         for number in range(sandbox._LAST_SYSCALL + 2):
             for args in ((0, 0, 0), (2, 1, 6), (10, 2, 17), (16, 3, 0)):
-                unix = number in (41, 53) and args[0] == 1
-                if not unix and number not in sandbox._RING_USE:
+                if number not in (41, 53) or args[0] != 1:
                     self.assertEqual(
                         evaluate(program, number, *args),
                         evaluate(full, number, *args),
@@ -864,6 +863,14 @@ attempt("renice", lambda: os.setpriority(os.PRIO_PROCESS, pid, 5))
 attempt("affinity", lambda: os.sched_setaffinity(pid, os.sched_getaffinity(0)))
 attempt("userns", namespaces)
 
+def ring(number):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(number, -1, 0, 0, 0, None, 0) < 0:
+        raise OSError(ctypes.get_errno(), "io_uring")
+
+attempt("ring_enter", lambda: ring(426))
+attempt("ring_register", lambda: ring(427))
+
 def forwarders():
     own = os.readlink("/proc/self")  # /proc keeps the outer process IDs
     for name in os.listdir("/proc"):
@@ -1018,6 +1025,8 @@ class KernelSandboxTests(SandboxCase):
         self.assertEqual(report["shadow"], ["allowed", 0])
         self.assertEqual(report["mptcp"], ["blocked", errno.EPERM])
         self.assertEqual(report["userns"], ["blocked", errno.EPERM])
+        self.assertEqual(report["ring_enter"], ["blocked", errno.ENOSYS])
+        self.assertEqual(report["ring_register"], ["blocked", errno.ENOSYS])
         self.assertEqual(report["stat_home"], ["blocked", errno.ENOENT])
         self.assertGreaterEqual(report["forwarders"], 1)
         self.assertEqual(report["reached"], [])
@@ -1120,6 +1129,22 @@ class KernelSandboxTests(SandboxCase):
         ):
             with self.subTest(label):
                 self.refuse(code, preexec_fn=deny(call, error))
+
+    def test_an_anonymous_file_handed_in_is_refused(self):
+        counter = os.eventfd(0)  # the same kind of file as an io_uring ring
+        self.addCleanup(os.close, counter)
+        for stream in ("stdin", "stdout", "stderr"):
+            with self.subTest(stream):
+                self.refuse("setup", **{stream: counter})
+
+    def test_an_io_uring_ring_handed_in_is_refused(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        # io_uring_setup, with an empty struct io_uring_params
+        ring = libc.syscall(425, 4, ctypes.create_string_buffer(120))
+        if ring < 0:
+            self.skipTest("io_uring is not available here")
+        self.addCleanup(os.close, ring)
+        self.refuse("setup", stdin=ring)
 
     def test_a_planted_symlink_cannot_redirect_the_private_tmp(self):
         shutil.rmtree(self.agent_dir / "tmp")
@@ -1568,7 +1593,7 @@ class KernelSandboxTests(SandboxCase):
 
 # What a command tries where it may not create Unix sockets.
 UNIX_PROBE = r"""
-import asyncio, ctypes, json, multiprocessing, socket, subprocess, sys
+import asyncio, json, multiprocessing, socket, subprocess, sys
 
 outside = sys.argv[1:]
 report = {}
@@ -1602,10 +1627,6 @@ attempt("asyncio", lambda: asyncio.run(child()))
 with multiprocessing.get_context("fork").Pool(2) as pool:
     report["pool"] = sum(pool.map(abs, [-1, -2]))
 attempt("manager", lambda: multiprocessing.get_context("fork").Manager().shutdown())
-libc = ctypes.CDLL(None, use_errno=True)
-for name, number in (("ring enter", 426), ("ring register", 427)):
-    libc.syscall(number, -1, 0, 0, 0, None, 0)
-    report[name] = ctypes.get_errno()
 print(json.dumps(report))
 """
 
@@ -1635,6 +1656,12 @@ class OlderKernelSandboxTests(SandboxCase):
     )
     test_the_forwarder_still_reaches_its_sockets = (
         KernelSandboxTests.test_only_the_given_sockets_cross_the_private_network
+    )
+    test_an_anonymous_file_is_still_refused = (
+        KernelSandboxTests.test_an_anonymous_file_handed_in_is_refused
+    )
+    test_a_ring_is_still_refused = (
+        KernelSandboxTests.test_an_io_uring_ring_handed_in_is_refused
     )
 
     def test_no_unix_socket_leads_outside(self):
@@ -1681,8 +1708,6 @@ class OlderKernelSandboxTests(SandboxCase):
             self.assertEqual(report[name], "allowed", name)
         self.assertEqual(report["pool"], 3)
         self.assertEqual(report["manager"], "ended")
-        self.assertEqual(report["ring enter"], errno.ENOSYS)
-        self.assertEqual(report["ring register"], errno.ENOSYS)
         # A pair is joined for good. A listener of its own type is the case that
         # could work; another type is already wrong by its type.
         self.assertEqual(report["connect STREAM 0"], errno.EISCONN)
@@ -1706,7 +1731,6 @@ class OlderKernelSandboxTests(SandboxCase):
             "socket": theirs.detach(),
             "folder": os.open(self.root, os.O_RDONLY),
             "other device": os.open("/dev/zero", os.O_RDWR),
-            "anonymous, as a ring is": os.eventfd(0),
         }
         for label, descriptor in handed.items():
             self.addCleanup(os.close, descriptor)
@@ -1715,15 +1739,6 @@ class OlderKernelSandboxTests(SandboxCase):
                     self.refuse("setup", **{stream: descriptor})
         with open(self.project / ".env", "rb") as plain:
             self.launch(self.spec(["/bin/true"]), stdin=plain).communicate(timeout=30)
-
-    def test_an_io_uring_ring_handed_in_is_refused(self):
-        libc = ctypes.CDLL(None, use_errno=True)
-        # io_uring_setup, with an empty struct io_uring_params
-        ring = libc.syscall(425, 4, ctypes.create_string_buffer(120))
-        if ring < 0:
-            self.skipTest("io_uring is not available here")
-        self.addCleanup(os.close, ring)
-        self.refuse("setup", stdin=ring)
 
 
 if __name__ == "__main__":

@@ -557,10 +557,9 @@ _DENIED = (
     460,  # lsm_set_self_attr
     467,  # open_tree_attr
 )
-_UNAVAILABLE = (425, 435)  # io_uring_setup; clone3 (libc falls back to clone)
-# io_uring_enter and io_uring_register. A ring makes sockets past the filter, so
-# where that is all that keeps them inside, not even one handed in may be used.
-_RING_USE = (426, 427)
+# io_uring_setup, io_uring_enter and io_uring_register, so that not even a ring
+# handed in can be used; clone3 (libc falls back to clone).
+_UNAVAILABLE = (425, 426, 427, 435)
 # Calls that name another process: allow them only for the caller itself.
 _SELF_ONLY = {
     "prlimit64": ((0, 0),),  # (pid)
@@ -612,7 +611,7 @@ def seccomp_program(*, unix, machine=None):
     )
     for name in _DENIED:
         rule(number_of(name), (_RET, _EPERM))
-    for number in _UNAVAILABLE if unix else (*_UNAVAILABLE, *_RING_USE):
+    for number in _UNAVAILABLE:
         rule(number, (_RET, _ENOSYS))
     for number in (number_of("clone"), number_of("unshare")):
         rule(
@@ -1292,15 +1291,18 @@ def _close_other_descriptors(keep):
                 os.close(descriptor)
 
 
+def _anonymous(descriptor):
+    """Whether it is a file of no folder, as an io_uring ring is."""
+    return os.readlink(f"/proc/self/fd/{descriptor}").startswith("anon_inode:")
+
+
 def _plain_stream(descriptor):
     """Whether it is a pipe, a file or /dev/null, which give a command no more
     than reading and writing."""
     status = os.fstat(descriptor)
     if stat.S_ISCHR(status.st_mode):
         return status.st_rdev == os.makedev(1, 3)
-    if stat.S_ISREG(status.st_mode):  # an io_uring ring and the like are not files
-        return not os.readlink(f"/proc/self/fd/{descriptor}").startswith("anon_inode:")
-    return stat.S_ISFIFO(status.st_mode)
+    return stat.S_ISREG(status.st_mode) or stat.S_ISFIFO(status.st_mode)
 
 
 def enter(spec, report_fd):
@@ -1318,8 +1320,12 @@ def enter(spec, report_fd):
         _close_other_descriptors({0, 1, 2, report_fd, api_fd, owner})
         if any(os.isatty(descriptor) for descriptor in (0, 1, 2)):
             raise Refused("setup", "descriptors")
-        # Here only the filter keeps sockets inside. One handed in would not have
-        # to be created, and a ring that polls needs no system call to make one.
+        # A ring works as whoever made it, and one that polls needs no system
+        # call, so the filter cannot stop one handed in.
+        if any(map(_anonymous, (0, 1, 2))):
+            raise Refused("setup", "descriptors")
+        # Here only the filter keeps sockets inside: one handed in would not have
+        # to be created.
         if not unix_sockets(abi) and not all(map(_plain_stream, (0, 1, 2))):
             raise Refused("setup", "descriptors")
         if os.getsid(0) != os.getpid():
