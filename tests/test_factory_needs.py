@@ -581,7 +581,8 @@ class SupervisorTests(RequestCase):
         self.assertEqual(self.engines.called("finish", "planner"), [])
 
         self.engines.idle("t1", run=run_id)
-        self.until(lambda: self.engines.called("open", "t2"))
+        # Its turn counts from its prompt: an idle reported before that is dropped.
+        self.until(lambda: self.engines.agents.get((run_id, "t2"), [0, 0, 0])[2] == 1)
         [opened] = self.engines.called("open", "t2")
         self.assertIn("tabulate==0.9.0", opened["prepare"][-1])
         self.assertTrue(opened["requests"])
