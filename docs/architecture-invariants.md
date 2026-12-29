@@ -294,7 +294,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   title, and every host message ID in the new copy. Message IDs are
   workspace-namespaced, so that shows oc-box wrote them. A check that cannot run
   keeps that conversation only. A refused create (409, or CLI "Session already
-  exists") changed nothing and records no ownership. Background sync leaves
+  exists") changed nothing and records no ownership. The result
+  reporter prints fixed text and drops the error, so held conversations are
+  recorded on the sync report (before any re-raise) and named there by ID. Background sync leaves
   unverified copies to the exit sync, and `purge --delete-sessions` deletes only
   verified ones.
   Container exports are untrusted: before any archive or host import, require

@@ -570,6 +570,8 @@ def sync_sessions(box, path, data, *, announce=True):
         if report is not None:
             report.populated = populated
             report.omitted_interrupted_assistants = bool(counts["interrupted"])
+            # A later pass of the same command that succeeded holds nothing back.
+            report.kept_host_copies = report.unchecked_host_copies = ()
     finally:
         if report is not None:
             report.verified |= bool(counts["unchanged"] or counts["updated"])
@@ -1780,6 +1782,12 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 # unverified cleanup must stop the whole sync.
                 foreign = getattr(exc, "history_host_kept", False)
                 unchecked = getattr(exc, "history_host_unchecked", False)
+                # Recorded before any re-raise: the reporter drops the error text.
+                if report is not None:
+                    if foreign:
+                        report.kept_host_copies += (archived["info"]["id"],)
+                    elif unchecked:
+                        report.unchecked_host_copies += (archived["info"]["id"],)
                 if (
                     not (
                         foreign

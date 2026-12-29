@@ -141,6 +141,36 @@ _HISTORY_SOURCE_INSPECT_FIRST = (
 )
 
 
+def _name_held_host_copies(box, report):
+    """Name held back conversations: fixed text and session IDs only."""
+    for held, problem, remedy in (
+        (
+            report.kept_host_copies,
+            "holds content the workspace copy lacks",
+            "To replace it, save it first with 'opencode session export ID' if "
+            "you need it, delete it with 'opencode session delete ID', then run "
+            "'oc-box sync' again.",
+        ),
+        (
+            report.unchecked_host_copies,
+            "could not be checked",
+            "Run 'oc-box sync' again. If this repeats, look at it on the host and "
+            "delete it there if you do not need it.",
+        ),
+    ):
+        named = [ident for ident in dict.fromkeys(held) if box.valid_session_id(ident)]
+        if not named:
+            continue
+        more = f" and {len(named) - 5} more" if len(named) > 5 else ""
+        with contextlib.suppress(OSError, ValueError):
+            startup_output.line(
+                f"oc-box: Not updated, the host copy {problem}: "
+                f"{', '.join(named[:5])}{more}. It was left as it is. {remedy}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
 def _report_history_result(box, report, *, recovered, error):
     """Emit the final archive outcome after required cleanup."""
     concise = lifecycle_output.concise()
@@ -325,3 +355,9 @@ def _report_history_result(box, report, *, recovered, error):
         except (OSError, ValueError):
             # A closed output stream cannot turn a verified sync into failure.
             return
+    # Deleting a host copy is no advice to give while its state is unverified.
+    if report.reason not in (
+        "cleanup-unverified",
+        "destination-unverified",
+    ) and not getattr(error, "history_write_intent_unresolved", False):
+        _name_held_host_copies(box, report)
