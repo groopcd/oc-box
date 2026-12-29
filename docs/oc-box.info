@@ -495,13 +495,13 @@ model selections retain their deliberate selection behavior; ‘--new’
 starts another conversation in the same environment.  On other stable
 OpenCode 2.x releases, additional clients can also select an open root
 when the workspace's running terminal reports verified tabs.  For
-OpenCode 2.6.7 attachment, if that report is unavailable, the running
-service verifies a replacement from the saved tabs in tab order when the
-original session is no longer an eligible open root.  Without a verified
-open default, the terminal offers native Home or the session picker.
-Historical sessions aren't chosen for an attached client just because
-they were used recently.  Archived roots remain synchronized but are
-never chosen automatically.
+OpenCode 2.6.7 and 2.7.0 attachment, if that report is unavailable, the
+running service verifies a replacement from the saved tabs in tab order
+when the original session is no longer an eligible open root.  Without a
+verified open default, the terminal offers native Home or the session
+picker.  Historical sessions aren't chosen for an attached client just
+because they were used recently.  Archived roots remain synchronized but
+are never chosen automatically.
 
      mkdir -p ~/devel/demo
      oc-box --project ~/devel/demo
@@ -7106,20 +7106,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options209572
-Node: Lifecycle and persistence309141
-Node: Distribution images311560
-Node: Sessions and recovery317216
-Node: Devices and host permissions324020
-Node: Resource reports326377
-Node: Configuration and environment328717
-Node: Files347824
-Node: Exit status358734
-Node: Examples360142
-Node: Troubleshooting362310
-Node: Installation and manuals375808
-Node: Authors and license386392
-Node: See also386999
+Node: Options209583
+Node: Lifecycle and persistence309152
+Node: Distribution images311571
+Node: Sessions and recovery317227
+Node: Devices and host permissions324031
+Node: Resource reports326388
+Node: Configuration and environment328728
+Node: Files347835
+Node: Exit status358745
+Node: Examples360153
+Node: Troubleshooting362321
+Node: Installation and manuals375819
+Node: Authors and license386403
+Node: See also387010
 
 End Tag Table
 

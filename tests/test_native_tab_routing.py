@@ -337,7 +337,12 @@ class NativeTabRoutingTests(unittest.TestCase):
         catalog.assert_not_called()
 
     def test_verified_tabs_authorize_attach_without_caching_a_binding(self):
-        for release, live in (("2.7.42", True), ("2.6.7", True), ("2.6.7", False)):
+        for release, live in (
+            ("2.7.42", True),
+            ("2.6.7", True),
+            ("2.6.7", False),
+            ("2.7.0", False),
+        ):
             with self.subTest(release=release, live=live):
                 self._check_verified_attachment(release, live)
 

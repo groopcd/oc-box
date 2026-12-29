@@ -406,7 +406,7 @@ retain latest-root selection. Explicit owning-launch `--resume`, import and mode
 selections retain their deliberate selection behavior; `--new` starts another
 conversation in the same environment. On other stable OpenCode 2.x releases,
 additional clients can also select an open root when the workspace's running
-terminal reports verified tabs. For OpenCode 2.6.7 attachment, if that report is
+terminal reports verified tabs. For OpenCode 2.6.7 and 2.7.0 attachment, if that report is
 unavailable, the running service verifies a replacement from the saved tabs in
 tab order when the original session is no longer an eligible open root.
 Without a verified open default, the terminal offers native Home or the session
