@@ -149,6 +149,10 @@ def approval(prompt, decision="approve", findings=(), change_set=None):
     return f"Looks fine.\n```json\n{json.dumps(reply)}\n```\n"
 
 
+# What a fixer is given of a result with nothing left to say.
+FIXED_NOTHING = {"failed_checks": [], "requested_changes": [], "asked": []}
+
+
 class Context:
     """The coordinator's side of the seam, with the 1 MiB line limit."""
 
@@ -497,6 +501,32 @@ class VerifyTests(SeamFixture):
         for agent in ("resolver", "r1", "r2"):
             self.assertIn(note, ctx.prompts[agent])
 
+    def assert_socket_limit_told(self, abi, limited):
+        note = stages.SOCKETS_NOTE
+        ctx = self.context(FIRST, checks=[["true"], ["false"]])
+        ctx.limits, ctx.allowance = note if limited else "", None
+        with patch.object(
+            engine_stages.factory_sandbox, "landlock_abi", return_value=abi
+        ):
+            self.run_stages(ctx)
+        self.assertNotIn(engine_stages._NO_SOCKETS, ctx.outputs["check 0"])
+        self.assertEqual(
+            ctx.outputs["check 1"].endswith(engine_stages._NO_SOCKETS), limited
+        )
+        for prompt in (
+            ctx.prompts["r1"],
+            ctx.prompts["r2"],
+            stages._resolver_prompt(ctx, ["app.py"]),
+            stages._fix_prompt(ctx, FIXED_NOTHING),
+        ):
+            self.assertEqual(note in prompt, limited)
+
+    def test_without_unix_sockets_agents_and_a_failed_check_say_so(self):
+        self.assert_socket_limit_told(8, True)
+
+    def test_with_unix_sockets_nothing_is_added(self):
+        self.assert_socket_limit_told(9, False)
+
     def test_the_base_side_is_not_run_again_once_it_is_known(self):
         ctx = self.context(FIRST, checks=[["false"], ["test", "-e", "one.txt"]])
         reports = stages.run_base_checks(ctx, ctx.checks)
@@ -558,7 +588,9 @@ class VerifyTests(SeamFixture):
                 ("passed", "not-run", 0),
             ],
         )
-        self.assertTrue(ctx.outputs["check 0"].endswith("END\n"))
+        # On a kernel older than Linux 7.1 a note follows the check's own output.
+        output = ctx.outputs["check 0"].removesuffix("\n" + engine_stages._NO_SOCKETS)
+        self.assertTrue(output.endswith("END\n"))
         self.assertIn("checks", ctx.result["apply"]["blockers"])
         self.assertFalse(ctx.result["apply"]["allowed"])
         self.assertIn("one.txt", ctx.diff)
@@ -585,6 +617,43 @@ class VerifyTests(SeamFixture):
                 (told["command"], told["replaced_command"]), (["true"], old)
             )
             self.assertNotIn("command", kept)
+
+    def test_required_checks_run_first_and_reviewers_are_told_they_are_fixed(self):
+        # The second check finds what the first one left: required ones come
+        # first, so no other check can prepare the copy for them.
+        ctx = self.context(
+            FIRST, checks=[["test", "!", "-e", "marker"], ["touch", "marker"]]
+        )
+        ctx.checks[0]["required"] = True
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        first, second = ctx.result["checks"]
+        self.assertEqual((first["required"], first["state"]), (True, "passed"))
+        self.assertNotIn("required", second)
+        for reviewer in ("r1", "r2"):
+            prompt = ctx.prompts[reviewer]
+            self.assertIn("the user's own and their commands are fixed", prompt)
+            material = next(x for x in prompt.split("\n") if x.startswith('{"goal"'))
+            told, _ = json.loads(material)["checks"]
+            self.assertEqual(
+                (told["required"], told["command"]),
+                (True, ["test", "!", "-e", "marker"]),
+            )
+
+    def test_reviewers_leave_outside_facts_open_and_only_r2_may_fetch(self):
+        for web in (False, True):
+            with self.subTest(web=web):
+                self.setUp()
+                ctx = self.context(FIRST)
+                ctx.web = web
+                self.assertEqual(self.run_stages(ctx).state, "ready")
+                first, second = ctx.prompts["r1"], ctx.prompts["r2"]
+                for prompt in (first, second):
+                    self.assertIn('in notes after "Not checked:"', prompt)
+                self.assertNotIn("webfetch", first)
+                self.assertEqual("webfetch" in second, web)
+                notes = [review["notes"] for review in ctx.result["reviews"]]
+                self.assertNotIn("Had web access.", notes[0])
+                self.assertEqual(notes[1].startswith("Had web access."), web)
 
     def test_a_replaced_check_that_fails_still_blocks_apply(self):
         ctx = self.context(FIRST, checks=[["false"]])
@@ -625,9 +694,7 @@ class VerifyTests(SeamFixture):
                 for reviewer in ("r1", "r2"):
                     lines = ctx.prompts[reviewer].split("\n")
                     material = next(x for x in lines if x.startswith('{"goal"'))
-                    self.assertEqual(
-                        json.loads(material).get("dropped_tasks"), dropped
-                    )
+                    self.assertEqual(json.loads(material).get("dropped_tasks"), dropped)
 
     def test_a_reviewer_that_replaces_the_change_set_is_asked_once_more(self):
         # As seen with a real model: it looked the value up in its folder, which
@@ -1046,6 +1113,26 @@ class VerifyTests(SeamFixture):
         )
         self.assertEqual(ctx.result["flags_total"], 110)
 
+    def test_changes_to_protected_paths_are_flagged_first(self):
+        def rename_and_delete(clone):
+            return "git mv app.py moved.py && git rm -q data.bin && echo x > other.txt"
+
+        files = {f".agents/{n:03}.md": "#\n" for n in range(110)}
+        files["tests/test_a.py"] = "x\n"
+        ctx = self.context(rename_and_delete, files)
+        ctx.protect = ["app.py", "data.*", "tests/*", "moved.py"]
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        protected = [
+            flag["path"]
+            for flag in ctx.result["flags"]
+            if flag["category"] == "required-check"
+        ]
+        self.assertEqual(
+            protected, ["app.py", "data.bin", "moved.py", "tests/test_a.py"]
+        )
+        self.assertEqual([f["path"] for f in ctx.result["flags"][:4]], protected)
+        self.assertIn("flags", ctx.result["apply"]["needs"])
+
     def test_a_hidden_repository_layout_fails_the_run(self):
         ctx = self.context(
             {
@@ -1185,9 +1272,7 @@ class SlotTests(SeamFixture):
     def apply(self, head):
         engine = Engine(self.project, self.box.home, self.box.run_dir)
         args = {"base": self.base, "head": head}
-        self.assertEqual(
-            self.call(engine, "stage-apply", **args), {"state": "applied"}
-        )
+        self.assertEqual(self.call(engine, "stage-apply", **args), {"state": "applied"})
 
     def test_a_fix_is_the_fixers_tree_committed_on_the_base(self):
         clone = self.fixer({"two.txt": "two\n", "one.txt": None})
@@ -1750,7 +1835,7 @@ class SandboxAgent(factory_agent.Agent):
         )
 
 
-@unittest.skipUnless(namespaces_available(), "needs Linux 7.1 and user namespaces")
+@unittest.skipUnless(namespaces_available(), "needs Linux 6.12 and user namespaces")
 class SandboxedStageTests(SeamFixture):
     factory = SandboxAgent
 

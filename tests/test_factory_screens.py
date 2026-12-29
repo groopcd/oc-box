@@ -130,6 +130,15 @@ def requests():
         {**base, "message": protocol.LONG_NOTICE},
         network,
         {**network, "held": False},
+        {
+            **base,
+            "agent_id": "planner",
+            "kind": "question",
+            "action": "question",
+            "resources": [],
+            "patterns": [],
+            "message": "Which port should it use?",
+        },
     ]
     return {
         "agents": [{"id": "t1", "name": "Cache", "role": "builder"}],
@@ -161,6 +170,9 @@ class ScreenRuleTests(unittest.TestCase):
             "NO_SERVERS_TEXT RELAYED_TEXT LEFT_OUT_TITLE PROJECT_REMOTE_TEXT "
             "PROJECT_LOCAL_TEXT ATTEMPTS RETRY_WARNING DROPPED_TEXT ROUNDS FIX_SHORT "
             "UNVERIFIED_TEXT VERIFY_SHORT NOT_TESTED_TEXT ASKED_TEXT UNUSED_TEXT "
+            "REPLIES_TEXT REVIEWER2_TEXT REVIEWER_WEB_TEXT REPORTS_KEPT_TEXT "
+            "REQUIRED_TEXT REQUIRED_FAILS_TEXT CHECK_DROPPED_TEXT COMMENT_FORMAT "
+            "PATH_BYTES COMMENTS COMMENT_BYTES PICKED PLAN_WAITS_TEXT FROM_REPORT_TEXT "
             "ALERTS ALERT_TITLE"
         ).split()
         got = node(
@@ -216,15 +228,28 @@ class ScreenRuleTests(unittest.TestCase):
         rounds |= {"round_files": ["a.py"], "round_files_total": 3}
         rounds |= {"moved_from": "e" * 40, "asked": ["Greet by name."]}
         rounds |= {"checks": [], "unused_message": "Be brief."}
+        comment = {"path": "a.py", "side": "old", "line": 4, "text": "Keep it."}
+        rounds |= {"unused_comments": [comment]}
+        rounds |= {"unused_findings": [{"agent_id": "r2", "number": 1}]}
+        reply = {"agent_id": "t1", "name": "Cache", "text": "Done.\nAll of it."}
+        rounds |= {"replies": [reply]}
         latest = {"number": 1, "fixes": 1, "kind": "fix", "outcome": "adopted"}
         latest["text"] = protocol.round_text("fix", 1, "adopted")
         views.append({**done, "round": latest, "result": {**done["result"], **rounds}})
         fixed = factory_terminal_orch._result_text(views[-1])
         moved = protocol.moved_text("e" * 40, done["base"])
         said = (protocol.NOT_TESTED_TEXT, protocol.ASKED_TEXT, "Greet by name.")
-        said += (protocol.UNUSED_TEXT, "Be brief.")
+        said += (protocol.UNUSED_TEXT, "Be brief.", "a.py:old:4: Keep it.")
+        said += ("Finding r2:1", protocol.REPLIES_TEXT, "t1 Cache", "All of it.")
         for text in (latest["text"], "On the first result:", "No test.", "2 more", moved, *said):
             self.assertIn(text, fixed)
+        check = {"name": "unit", "argv": ["make"], "state": "passed", "exit": 0}
+        check |= {"baseline": "failed", "required": True}
+        views.append({**done, "result": {**done["result"], "checks": [check]}})
+        self.assertIn(
+            f"unit ({protocol.REQUIRED_TEXT}): passed",
+            factory_terminal_orch._result_text(views[-1]),
+        )
         screens = node(
             "console.log(JSON.stringify(input.map((run) => "
             "run.result && rules.resultText(run))))",
@@ -425,6 +450,58 @@ class ScreenRuleTests(unittest.TestCase):
         # The gateway adds the last two; a payload of its own may not.
         full = {**payload, "base": "HEAD", "source": "terminal"}
         self.assertTrue(protocol.valid_request("orch_start", full), payload)
+        options = {"reviewer2": "fake/m#high", "web": True, "askFirst": True}
+        more = node(
+            "console.log(JSON.stringify(rules.startOptions('fake/m', input)))", options
+        )
+        self.assertEqual(set(more), {"reviewer2_model", "reviewer_web", "ask_first"})
+        self.assertTrue(protocol.valid_request("orch_start", {**full, **more}), more)
+
+    def test_a_fix_round_reads_and_sends_what_the_coordinator_takes(self):
+        typed = [
+            "a.py:12: Why?\n\n b c.py:old:3: gone  \nREADME.md: too: long",
+            "a.py:12:  spaced\u3000\r\n\tb.py:\ttabbed",
+            "a.py: see b.py:4: there",
+            "a.py:1234567890: nine digits at most",
+            "no colon",
+            "a.py:0: x",
+            "a.py:1:x",
+            "a.py:old: x",
+            "a.py: ",
+            ":12: x",
+            "  : x",
+            "",
+            "a: b\n" * 12,
+            "a: b\n" * 13,
+            f"a: {'é' * 250}",
+            f"a: {'é' * 251}",
+            f"{'p' * 201}: x",
+        ]
+        got = node(
+            "console.log(JSON.stringify(input.map((text) => {\n"
+            "  const [comments, problem] = rules.parseComments(rules.normalize(text))\n"
+            "  return [comments, problem, comments?.map(rules.commentLine) ?? []]\n"
+            "})))",
+            typed,
+        )
+        expected = []
+        for text in typed:
+            comments, problem = protocol.parse_comments(protocol.normalize(text))
+            said = [protocol.comment_line(item) for item in comments or ()]
+            expected.append([comments, problem, said])
+        self.assertEqual(got, expected)
+        request = {"message": "", "comments": expected[0][0]}
+        request["findings"] = [{"agent_id": "r2", "number": protocol.FINDINGS}]
+        sent = node(
+            "const sent = []\n"
+            "const ask = async (action, payload) => (sent.push(payload), { ok: true })\n"
+            "const run = { id: 'F-0000000000000001', result: { head: 'b'.repeat(40) } }\n"
+            "await rules.fixRun(ask, run, input, 'g')\n"
+            "console.log(JSON.stringify(sent[0]))",
+            request,
+        )
+        self.assertEqual({**sent, **request}, sent)
+        self.assertTrue(protocol.valid_request("orch_fix", sent), sent)
 
     def test_what_python_writes_out_is_written_out_here_too(self):
         hidden = [

@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """A whole orchestrator run from the CLI, with stock OpenCode and a fake model.
 
-python3 -B tests/smoke_factory_orch.py [--keep]
+python3 -B tests/smoke_factory_orch.py [--keep] [--internet] [--steer-only]
+
+``--internet`` also has both reviewers of the steering scenario call ``webfetch``
+on a public page, which only the second may get; ``--steer-only`` runs just that
+scenario.
 
 Runs where the agent sandbox works, normally inside a workspace container. Real:
 the ``factory`` CLI, the detached coordinator started by it, its socket, the
@@ -190,6 +194,9 @@ def _script(prompt, answered=False):
     """What an agent does, told apart by the goal and task in its prompt.
     ``answered`` once a request of its has been."""
     again = "This is attempt 2 of 3." in prompt
+    if "SCENARIO-STEER" in prompt:
+        said = "changed" if "You are the fixer" in prompt else "steered"
+        return [_shell(f"printf '{said}\\n' > steer.txt")]
     if "You are the fixer" in prompt:
         if "SCENARIO-MOVE" in prompt:
             return [_shell("printf 'bye\\n' > bye.txt")]
@@ -323,6 +330,7 @@ def _plan(prompt):
 class Model(BaseHTTPRequestHandler):
     seen = []
     unreadable = False  # whether SCENARIO-MOVE's reviewers can be read
+    internet = False  # whether SCENARIO-STEER's reviewers try a real page
 
     def log_message(self, *args):
         pass
@@ -358,8 +366,18 @@ class Model(BaseHTTPRequestHandler):
             if "You now supervise" in latest:
                 verdict = {"decision": "approve", "message": ""}
                 delta = {"content": f"```json\n{json.dumps(verdict)}\n```"}
+            elif (
+                "You are the planner" in prompt
+                and "SCENARIO-STEER" in prompt
+                and "answers to your questions" not in latest
+                and "asks you to change the plan" not in latest
+            ):
+                asked = {"version": 1, "questions": [STEER_QUESTION]}
+                delta = {"content": f"```json\n{json.dumps(asked)}\n```"}
             elif "You are the planner" in prompt:
                 plan = _plan(prompt)
+                if "asks you to change the plan" in latest:
+                    plan = {**plan, "tasks": plan["tasks"][:1]}
                 if "revise the checks" in latest:  # no tests yet: keep that check
                     plan = {
                         "checks": [
@@ -370,6 +388,24 @@ class Model(BaseHTTPRequestHandler):
                 elif first_run and "could not be used" not in latest:
                     plan = {**plan, "title": "A title " * 12}
                 delta = {"content": f"```json\n{json.dumps(plan)}\n```"}
+            elif (
+                Model.internet
+                and "Review the combined changes" in prompt
+                and "SCENARIO-STEER" in prompt
+                and not any(m.get("role") == "tool" for m in messages[users[0] :])
+            ):
+                fetch = {"name": "webfetch", "arguments": json.dumps({"url": PAGE})}
+                delta = {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": f"call_{len(self.seen)}",
+                            "type": "function",
+                            "function": fetch,
+                        }
+                    ]
+                }
+                finish = "tool_calls"
             elif "Review the combined changes" in prompt:
                 review = {
                     "change_set": re.search(r"CS-[A-Z2-7]{8}", prompt)[0],
@@ -771,18 +807,22 @@ def until(condition, seconds=30):
     return condition()
 
 
-def agent_settings():
-    """``(formatter, lsp)`` of each builder's server that runs now."""
+def agent_settings(config):
+    """``(formatter, lsp)`` of each builder's server of this smoke that runs now;
+    others on the machine run their own Factory agents."""
     found = set()
+    own = str(Path(config["pid_file"]).parent).encode()
     for name in os.listdir("/proc"):
         if name.isdigit():
             with contextlib.suppress(OSError, ValueError):
                 entries = Path(f"/proc/{name}/environ").read_bytes().split(b"\0")
+                if not any(own in entry for entry in entries):
+                    continue
                 for entry in entries:
                     key, _, value = entry.partition(b"=")
                     if key == b"OPENCODE_CONFIG_CONTENT" and b"note.py" in value:
-                        config = json.loads(value)
-                        found.add((config.get("formatter"), config.get("lsp")))
+                        settings = json.loads(value)
+                        found.add((settings.get("formatter"), settings.get("lsp")))
     return found
 
 
@@ -904,7 +944,7 @@ def drive(box, config, project, reviewer):
             key = request["id"]
             if key in {a[0] for a in answered}:
                 continue
-            settings |= agent_settings()
+            settings |= agent_settings(config)
             if request["kind"] == "network":
                 status, _ = cli(box, "answer", run_id, key, "deny")
             elif request["resources"] == ["sleep 6"]:
@@ -1454,6 +1494,143 @@ def drive_fix(box, project):
     git(project, "commit", "-qm", "no rules after the fix")
 
 
+PAGE, PAGE_WORDS = "https://example.com/", "documentation examples"
+STEER_QUESTION = "Which word should the note hold?"
+REQUIRED = ("python3", "-c", "print('required')")
+
+
+def drive_steer(box, config, project, reviewer):
+    """A required check, a question before the plan, a revised plan, a second
+    reviewer with web access, a saved report, a comment on the result and a
+    restart that the report brings the details back after."""
+    check_add = ("checks", "--add", "mine", "--protect", "steer.*", "--", *REQUIRED)
+    status, output = cli(box, *check_add)
+    check("the user requires a check", status == 0, (status, output))
+    status, output = cli(box, "reports", "--on")
+    check("the user turns reports on", status == 0, (status, output))
+    seen = len(Model.seen)
+    run_id = start_run(
+        box,
+        "SCENARIO-STEER: write a note.",
+        "--ask-first",
+        "--reviewer-web",
+        "--reviewer2",
+        reviewer,
+    )
+    run = wait_for(box, run_id, lambda run: run["requests"] or settled(run))
+    asked = [(r["kind"], r["message"]) for r in run["requests"]]
+    check("the planner asks first", asked == [("question", STEER_QUESTION)], run)
+    status, output = cli(
+        box, "answer", run_id, run["requests"][0]["id"], "once", "--reply",
+        stdin=b"The word steered.",
+    )  # fmt: skip
+    check("the user answers", status == 0, (status, output))
+    run = wait_for(box, run_id, lambda run: run["state"] == "awaiting_plan")
+    checks = [(c["name"], c.get("required")) for c in run["plan"]["checks"]]
+    check("the plan holds the required check", checks == [("mine", True)], run)
+    status, output = cli(box, "revise-plan", run_id, stdin=b"One task only.")
+    check("the user asks for changes", status == 0, (status, output))
+    run = wait_for(
+        box,
+        run_id,
+        lambda run: run["state"] == "awaiting_plan" and run["plan"]["revision"] == 2,
+    )
+    check("the plan is revised", len(run["plan"]["tasks"]) == 1, run)
+    cli(box, "approve-plan", run_id)
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    result = run["result"] or {}
+    check(
+        "the result passes the required check and flags the protected path",
+        run["state"] == "ready"
+        and [c["state"] for c in result["checks"]] == ["passed"]
+        and {"path": "steer.txt", "category": "required-check"} in result["flags"]
+        and result["replies"],
+        run,
+    )
+    reviews = [r for r in Model.seen[seen:] if "Review the combined" in r["prompt"]]
+    web = [r for r in reviews if "You may check claims" in r["prompt"]]
+    plain = [r for r in reviews if r not in web]
+    check(
+        "only the second reviewer may fetch web pages",
+        web
+        and plain
+        and all("webfetch" in r["tools"] for r in web)
+        and not any({"webfetch", "websearch"} & set(r["tools"]) for r in plain)
+        and not any({"websearch", "shell", "bash"} & set(r["tools"]) for r in web),
+        [r["tools"] for r in reviews],
+    )
+    if Model.internet:
+        got = [any(PAGE_WORDS in text for text in r["results"]) for r in web]
+        refused = [text for r in plain for text in r["results"]]
+        check(
+            "reviewer 2 fetched a real page, and reviewer 1 was refused it",
+            any(got)
+            and refused
+            and not any(PAGE_WORDS in text for text in refused),
+            (got, refused[:1], [r["results"][:1] for r in web][-1:]),
+        )
+    head = result["head"]
+    status, output = cli(
+        box, "fix", run_id, "--comments", "--head", head, "--confirm",
+        stdin=b"steer.txt:1: Say changed.",
+    )  # fmt: skip
+    check("the user comments on a line", status == 0, (status, output))
+    answer_until_settled(box, run_id)
+    run = show(box, run_id)
+    status, diff = cli(box, "diff", run_id)
+    check(
+        "the fix changes the line and is verified again",
+        run["state"] == "ready" and "+changed" in diff,
+        run,
+    )
+    stop_coordinator(config)  # a new one knows no round, and reads the report
+    again = wait_for(box, run_id, lambda run: run["result"])
+    before, after = run["result"], again["result"]
+    status, said = cli(box, "output", run_id, "mine")
+    check(
+        "after a restart the report brings the review and check details back",
+        after.get("from_report")
+        and after["reviews"] == before["reviews"]
+        and after["checks"] == before["checks"]
+        and after["apply"] == before["apply"]
+        and (status, said) == (0, "required\n"),
+        (status, said, after),
+    )
+    status, shown = cli(box, "show", run_id)
+    keys = ("asked", "round_files", "round_files_total", "earlier")
+    check(
+        "and what the fix round was asked and that it ran",
+        "Say changed." in "".join(after["asked"])
+        and all(after.get(key) == before.get(key) for key in keys)
+        and again["round"] == run["round"]
+        and "Say changed." in shown
+        and run["round"]["text"] in shown,
+        (status, shown, after),
+    )
+    suggested = shown.split("Apply: oc-box factory ")[1].splitlines()[0]
+    check("the suggested command names the round", " --round 1 " in suggested, shown)
+    status, output = cli(box, *suggested.split())
+    check(
+        "the fixed result is applied",
+        status == 0 and (project / "steer.txt").read_text() == "changed\n",
+        (status, output),
+    )
+    status, output = cli(box, "reports", "--show", run_id)
+    check(
+        "the report holds the goal, the comments and the outcome",
+        status == 0
+        and "SCENARIO-STEER" in output
+        and "One task only." in output
+        and "State: applied" in output,
+        (status, output),
+    )
+    cli(box, "reports", "--off")
+    cli(box, "checks", "--remove", "mine")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "steered")
+
+
 def drive_move(box, project):
     """A result without checks whose reviews cannot be read is verified again,
     changed by a message, moved onto a conflicting commit and applied."""
@@ -1783,8 +1960,8 @@ def drive_stop(box, config, project):
     run = show(box, run_id)
     check(
         "agents that do not ask keep the workspace's formatter",
-        {formatter for formatter, _ in agent_settings()} == {True},
-        agent_settings(),
+        {formatter for formatter, _ in agent_settings(config)} == {True},
+        agent_settings(config),
     )
     check(
         "the run shows two working agents",
@@ -2006,7 +2183,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--serve", metavar="CONFIG", help=argparse.SUPPRESS)
     parser.add_argument("--keep", action="store_true", help="keep the work folder")
+    parser.add_argument(
+        "--internet", action="store_true", help="let reviewer 2 fetch a real page"
+    )
+    parser.add_argument(
+        "--steer-only", action="store_true", help="run only the steering scenario"
+    )
     args = parser.parse_args(argv)
+    Model.internet = args.internet
     if args.serve:
         config = json.loads(Path(args.serve).read_text())
         return serve(config)
@@ -2052,19 +2236,23 @@ def main(argv=None):
     factory_orch_host.WorkspaceHost = lambda box, path, data: Host(config)
     try:
         reviewer = connect_keys(config, project)
-        drive(box, config, project, reviewer)
-        drive_conflict(box, config, project, reviewer)
-        drive_planted(box, project)
-        drive_planted(box, project, retried=True)
-        drive_fix(box, project)
-        drive_move(box, project)
-        drive_subagent(box, config, project)
-        drive_package(box, config, project, open_network=False)
-        drive_stop(box, config, project)
-        drive_reopen(box, config, project)
-        drive_upgrade(box, config, project)
-        restart_coordinator(box, config, work, open_network=True)
-        drive_package(box, config, project, open_network=True)
+        if args.steer_only:
+            drive_steer(box, config, project, reviewer)
+        else:
+            drive(box, config, project, reviewer)
+            drive_conflict(box, config, project, reviewer)
+            drive_planted(box, project)
+            drive_planted(box, project, retried=True)
+            drive_fix(box, project)
+            drive_move(box, project)
+            drive_steer(box, config, project, reviewer)
+            drive_subagent(box, config, project)
+            drive_package(box, config, project, open_network=False)
+            drive_stop(box, config, project)
+            drive_reopen(box, config, project)
+            drive_upgrade(box, config, project)
+            restart_coordinator(box, config, work, open_network=True)
+            drive_package(box, config, project, open_network=True)
     finally:
         with contextlib.suppress(Exception):
             cli(box, "shutdown")

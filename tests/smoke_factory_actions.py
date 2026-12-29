@@ -440,6 +440,8 @@ class Screens:
         self.press(*(["down"] if start_right_away else []), "enter", settle=0.3)
         self.wait("Commands and tools run without")
         self.press(*(["down"] if start_right_away else []), "enter", settle=0.3)
+        self.wait("More options")
+        self.press("enter", settle=0.3)  # continue without any
         self.wait("Start this run?")
         if first:
             before = self.runs() or {}
@@ -990,6 +992,11 @@ def fix_failed(it, reviewer):
     it.press("f", settle=1)
     it.wait("Not now")
     it.press("down", "enter", settle=1)
+    # Its reviewer objected: all of it is settled, with nothing added.
+    it.wait("Continue without picking")
+    it.press("enter", settle=1)
+    it.wait("Continue without comments")
+    it.press("enter", settle=1)
     it.wait("enter starts the round")
     it.press("enter", settle=1)
     it.wait("Fix round 1 requested.")

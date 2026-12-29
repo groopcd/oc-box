@@ -245,7 +245,7 @@ export default { id: 'factory-probe', setup: async () => {
 FILL = """
 import pathlib, threading, time
 done = threading.Event()
-threading.stack_size(65536)
+threading.stack_size(131072)
 try:
     while True:
         threading.Thread(target=done.wait, daemon=True).start()

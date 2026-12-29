@@ -1729,7 +1729,7 @@ class Flow:
     def unavailable(self):
         expect = self.expect
         self.scenario("unavailable")
-        self.text("[data-orch-notice-text]", "Linux 7.1 or later")
+        self.text("[data-orch-notice-text]", "Linux 6.12 or later")
         expect(self.button("Start agents")).to_be_disabled()
         self.shot("unavailable")
         self.scenario("mockup")
@@ -1947,8 +1947,14 @@ class PhoneFlow(Flow):
             '[data-orch-act="move"]',
             '[data-orch-act="verify"]',
             "[data-orch-agent-retry]",
+            "[data-orch-marks]",
+            "[data-orch-comment]",
         ):
             expect(self.at(name)).to_be_hidden()
+        expect(
+            self.panel.get_by_role("button", name="Ask for changes\u2026")
+        ).to_be_hidden()
+        expect(self.at("[data-orch-reviews] input[type=checkbox]")).to_have_count(0)
 
     def following(self):
         expect = self.expect
@@ -1982,6 +1988,29 @@ class PhoneFlow(Flow):
         sent = self.studio.last_call("orch_answer", before)
         assert sent["answer"] == "once", sent
         self.checked.append("phone_allows_a_long_command_once_after_reading")
+
+    def a_planners_question_can_only_be_skipped(self):
+        expect = self.expect
+        self.scenario("mockup", "Add a workspace summary command")
+        asked = {
+            "id": "q71", "agent_id": "planner", "kind": "question",
+            "action": "question", "resources": [], "patterns": [], "host": "",
+            "message": "Which name should the command have?", "held": True,
+            "created_at": 1,
+        }  # fmt: skip
+        self.studio("patch", values={"requests": [asked]})
+        card = self.at("[data-orch-requests] section").first
+        expect(card).to_contain_text(
+            "Over SSH this question can only be skipped", timeout=10_000
+        )
+        expect(card.get_by_role("textbox")).to_be_hidden()
+        expect(card.get_by_role("button", name="Answer", exact=True)).to_be_hidden()
+        self.fits()
+        before = self.count()
+        self.tap(card.get_by_role("button", name="Skip", exact=True))
+        sent = self.studio.last_call("orch_answer", before)
+        assert sent["answer"] == "deny", sent
+        self.checked.append("phone_can_only_skip_a_planners_question")
 
     def an_install_can_only_be_denied(self):
         self.scenario("mockup", "Add a workspace summary command")
@@ -2034,6 +2063,8 @@ class PhoneFlow(Flow):
         self.page.set_viewport_size(PHONE)
         self.fits()
         self.shot("phone-plan")
+        self.host_only_controls_are_absent()  # no asking for changes, either
+        expect(self.at("[data-orch-host]")).to_contain_text("ask for changes to the plan")
         self.tap(approve)
         self.studio.last_call("orch_approve", before)
         self.checked.append("phone_approves_a_plan_read_with_the_bar_moving")
@@ -2053,6 +2084,14 @@ class PhoneFlow(Flow):
         shown = host.locator("pre").all_inner_texts()
         assert shown and len(shown) == len(set(shown)), shown
         expect(self.at("[data-orch-diff]")).to_be_enabled()
+        # The diff opens to be read: no line of it takes a comment.
+        self.button("Review diff").click()
+        viewer = self.at("[data-orch-viewer-body]")
+        expect(viewer).to_contain_text("diff --git", timeout=10_000)
+        viewer.locator(".studio-orch-add").first.click()
+        expect(self.panel.get_by_text("Select a line to comment on it")).to_be_hidden()
+        self.host_only_controls_are_absent()
+        self.at("[data-orch-viewer-close]").click()
         self.fits()
         self.touch_sized()
         host.scroll_into_view_if_needed()
@@ -2098,6 +2137,7 @@ def run_phone_smoke(opencode, browser_name, executable, shots):
                 for step in (
                     flow.following,
                     flow.a_question_is_allowed_once_after_reading,
+                    flow.a_planners_question_can_only_be_skipped,
                     flow.an_install_can_only_be_denied,
                     flow.a_plan_is_read_while_the_address_bar_moves,
                     flow.a_ready_result_names_the_host_command,

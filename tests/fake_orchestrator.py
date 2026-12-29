@@ -705,7 +705,7 @@ class FakeOrchestrator:
             if (number := sum(a["state"] == name for a in builders))
         )
         details = {
-            "plan": "Your approval" if state == "awaiting_plan" else "",
+            "plan": protocol.PLAN_WAITS_TEXT if state == "awaiting_plan" else "",
             "build": counts,
             "combine": "",
             "verify": "Checks and 2 reviews",
@@ -816,8 +816,13 @@ class FakeOrchestrator:
             "runs": [{key: view[key] for key in _ROW} for view in views],
         }
 
-    def _orch_run(self, run_id, extras=False, rounds=False):
+    def _orch_run(self, run_id, extras=False, rounds=False, replies=False):
         view = copy.deepcopy(self._find(run_id).view)
+        if view["result"] is not None:
+            if replies:
+                view["result"].setdefault("replies", [])
+            else:
+                view["result"].pop("replies", None)
         for agent in view["agents"]:
             if extras:
                 agent.setdefault("usage", None)
@@ -871,10 +876,11 @@ class FakeOrchestrator:
         agent.update(state="working", latest="", attempt=attempt, failure=None)
         return self._done(run)
 
-    def _orch_fix(self, run_id, head, round, message):
+    def _orch_fix(self, run_id, head, round, message, comments=(), findings=()):
         run = self._find(run_id)
         offer = protocol.offered({"offers": self._round_offers(run)}, "fix")
-        if offer and offer.get("needs_message") and not message.strip():
+        said = message.strip() or comments or findings
+        if offer and offer.get("needs_message") and not said:
             raise FactoryError("message-required")
         reply = self._start_round("fix", run_id, head, round)
         run.message = message
@@ -974,6 +980,10 @@ class FakeOrchestrator:
             models=models,
         )
         run.view["agents"][0]["model"] = models["planner"]
+        if second := payload.get("reviewer2_model"):
+            run.view["models"] = {**models, "reviewer2": second}
+        if payload.get("reviewer_web"):
+            run.view["reviewer_web"] = True
         self._say(run, "planner", "prompt", payload["goal"])
         self._keys[key] = (dict(payload), run.view["id"])
         return {"run_id": run.view["id"]}
@@ -991,6 +1001,15 @@ class FakeOrchestrator:
         ):
             raise FactoryError("plan-changed")
         view["state"] = "preparing"
+        return self._done(run)
+
+    def _orch_revise(self, run_id, plan_revision, comment):
+        run = self._find(run_id)
+        view = run.view
+        if view["state"] != "awaiting_plan" or view["plan"]["revision"] != plan_revision:
+            raise FactoryError("plan-changed")
+        view["plan"]["revision"] += 1
+        view["plan"]["summary"] = f"Revised: {comment}"[: protocol.PLAN_SUMMARY_BYTES]
         return self._done(run)
 
     def _orch_answer(self, run_id, request_id, answer, message):

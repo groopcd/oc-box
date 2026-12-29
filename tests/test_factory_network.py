@@ -686,7 +686,7 @@ ready, go = os.pipe(), os.pipe()
 guest = os.fork()
 if not guest:
     factory_sandbox._syscall(
-        factory_sandbox._SYS_UNSHARE, factory_sandbox._CLONE_NEWNET
+        factory_sandbox._number("unshare"), factory_sandbox._CLONE_NEWNET
     )
     factory_sandbox._loopback_up()
     os.write(ready[1], b"1")
@@ -1129,6 +1129,12 @@ class EngineNetworkTests(unittest.TestCase):
             with self.subTest(network=network):
                 with self.assertRaises(factory_engine.Fault):
                     self.open(network=network)
+
+    def test_an_agent_without_local_services_gets_none_of_the_runs(self):
+        self.open(network=True, services=[["model.local", 13305]])
+        for network in (True, "ask"):
+            made, _ = self.open(network=network, local=False)
+            self.assertEqual(made["services"], ())
 
     def test_services_are_enabled_for_the_run_also_later(self):
         made, _ = self.open(network=True, services=[["model.local", 13305]])

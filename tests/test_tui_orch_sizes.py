@@ -42,7 +42,7 @@ class OrchestratorSizeTests(OrchestratorViewCase):
                             self.assertLessEqual(button.region.right, width)
                             self.assertLessEqual(button.region.bottom, height)
                         if scenario == "unavailable":
-                            self.assertIn("Linux 7.1", text(app, "#orch-notice"))
+                            self.assertIn("Linux 6.12", text(app, "#orch-notice"))
                             continue
                         narrow = panel.has_class("-narrow")
                         self.assertEqual(narrow, width == 60)

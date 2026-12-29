@@ -255,8 +255,10 @@ tools that change things elsewhere.
 
 What stays: agents cannot read the workspace home, uncommitted or ignored files,
 or write to the checkout. Nothing is applied without the host confirmation.
-Reviewers have no web or MCP tools, and checks run offline. A builder's diff can
-still carry text written to mislead a reviewer.
+Reviewers have no web or MCP tools, except that the user can let the second
+reviewer fetch pages (phase 5), and checks run offline. A builder's diff can
+still carry text written to mislead a reviewer, and a page can mislead a
+reviewer that reads it, which can also send out what it reads.
 
 ### Accepted limits
 
@@ -274,6 +276,9 @@ The maintainer accepted these after the security review.
   reading the code, not demonstrated. Listed keys are readable by agents anyway.
 - The check for links to keys knows the usual key and sign-in files and
   OpenCode's data folder, not every place a secret may be kept.
+- Check verdicts, those of the user's required checks too, are what the engine in
+  the workspace container reports, so a hostile workspace could report a pass.
+  Wanted later, not built: the host runs the required checks itself.
 
 ## Build plan
 
@@ -318,8 +323,9 @@ the block on unlisted servers, and none covers a commit after `a6d9acbe`.
 | 9 | Staged tasks, a queue, schedules, more package managers, research reports, a study of older kernels without weakening the sandbox |
 | 10 | Stable release: documentation, security audit, virtual machine acceptance |
 
-Saved run reports (phase 5) will change the rule that goals, plans and findings
-stay in memory.
+Phases 5 and 6 are built; see [the invariants](../architecture-invariants.md)
+and the [CLI reference](../cli.md). Saved run reports are the one exception to
+the rule that goals, plans and findings stay in memory.
 
 ## Reproducing
 

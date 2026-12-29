@@ -57,7 +57,8 @@ checked on which source.
 
 Known limits: providers and endpoint or key overrides that only a project's
 OpenCode configuration defines do not work in Factory, and a normal exit of the
-workspace ends the coordinator, with the plans, findings and check output it held.
+workspace ends the coordinator, with the plans, findings and check output it
+held; only saved run reports, where on, show findings and check output again.
 Fix rounds, moves and verifications of a result are offered only while the
 coordinator that holds it runs.
 
@@ -72,6 +73,13 @@ This is not a release host acceptance; the
 Factory alerts and Factory in Studio over SSH were checked in a disposable
 Tumbleweed virtual machine with a scripted model; the [testing
 record](testing.md#factory-orchestrator-and-agent-sandbox) says what was seen.
+
+Not yet published, or checked with a real model: your
+required checks, a second reviewer model and its web access, saved run reports
+and what they bring back after a restart, questions before a plan, and comments
+on plans and diffs. Check verdicts are what
+the workspace container reports, a
+[known, accepted limit](cli.md#factory--checks-reviews-and-apply).
 
 Not established: any real API-key provider, GitHub Copilot Enterprise, release
 acceptance on hosts other than openSUSE Tumbleweed, logout survival, and large

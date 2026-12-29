@@ -49,6 +49,7 @@ FLAG_WORDS = {
     "ignore-rules": "changes ignore rules",
     "not-shown": "not shown in the diff",
     "ignored": "hidden by your ignore rules",
+    "required-check": "protected by your required check",
 }
 # A read refused while saved results load is asked again this often, half a second
 # apart.
@@ -209,6 +210,9 @@ def stage_detail(run):
     # The plan's approval and the builders' counts are already on screen, but
     # not what a held builder waits for.
     counts = stage["state"] == "active" and stage["id"] in ("plan", "build")
+    if stage["id"] == "plan" and run["state"] == "awaiting_plan":
+        # A revision that could not be made says why only here.
+        counts = stage["detail"] == protocol.PLAN_WAITS_TEXT
     latest = run.get("round")  # a running one says what it is at
     running = bool(latest) and latest["outcome"] is None
     if not stage["detail"] or counts and not (run.get("offers") or running):
@@ -245,9 +249,7 @@ def _named(run):
 
 
 def _review_lines(review):
-    lines = [
-        f"  Reviewer {review['agent_id'][1:]}: {_DECISIONS[review['decision']]}"
-    ]
+    lines = [f"  Reviewer {review['agent_id'][1:]}: {_DECISIONS[review['decision']]}"]
     if review["notes"]:
         lines.append(_quote(review["notes"]))
     for finding in review["findings"]:
@@ -283,15 +285,32 @@ def earlier_lines(result):
     return lines
 
 
+def reply_lines(result):
+    """What the agents that wrote the changes said when they finished."""
+    lines = []
+    if replies := result.get("replies"):
+        lines.append(protocol.REPLIES_TEXT)
+        for reply in replies:
+            lines.append(f"  {reply['agent_id']} {_one(reply['name'])}")
+            lines.append(_quote(reply["text"]))
+    return lines
+
+
 def round_lines(result):
     """What a result says about its rounds, besides what its reviews say."""
     lines = []
     if asked := result.get("asked"):
         lines.append(protocol.ASKED_TEXT)
         lines.extend(_quote(message) for message in asked)
-    if unused := result.get("unused_message"):
+    unused = [result.get("unused_message", "")]
+    unused += map(protocol.comment_line, result.get("unused_comments", ()))
+    unused += (
+        f"Finding {pick['agent_id']}:{pick['number']}"
+        for pick in result.get("unused_findings", ())
+    )
+    if said := [text for text in unused if text]:
         lines.append(protocol.UNUSED_TEXT)
-        lines.append(_quote(unused))
+        lines.extend(map(_quote, said))
     if files := result.get("round_files"):
         lines.append("Changed by the fix rounds' last result")
         lines.extend(f"  {_one(path)}" for path in files)
@@ -338,10 +357,12 @@ def _result_text(run):
     lines.append("Checks")
     if result["details_lost"]:
         lines.append(f"  {protocol.DETAILS_LOST_TEXT}")
+    if result.get("from_report"):
+        lines.append(f"  {protocol.FROM_REPORT_TEXT}")
     if not result["checks"]:
         lines.append(f"  {protocol.NOT_TESTED_TEXT}")
     for check in result["checks"]:
-        line = f"  {_one(check['name'])}: {check['state']}"
+        line = f"  {_one(protocol.check_name(check))}: {check['state']}"
         if check["baseline"] != "not-run":
             line += f" · on the base commit: {check['baseline']}"
         lines.append(line)
@@ -350,6 +371,7 @@ def _result_text(run):
     for review in result["reviews"]:
         lines.extend(_review_lines(review))
     lines.extend(round_lines(result))
+    lines.extend(reply_lines(result))
     if run["state"] == "ready":
         lines.extend(text for _, text in blocker_notes(run))
     return "\n".join(lines) + "\n"
@@ -650,7 +672,7 @@ class _Confirm:
     def confirm(self, run_id, head, generation):
         """True once applied; a refusal code where the request no longer holds or
         the change was refused; None where the user did not go through with it."""
-        read = {"run_id": run_id, "extras": True, "rounds": True}
+        read = {"run_id": run_id, "extras": True, "rounds": True, "replies": True}
         reply = self.read("orch_run", read)
         if problem := apply_problem(reply, head, generation):
             return problem

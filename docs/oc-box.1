@@ -684,13 +684,28 @@ An OpenCode 2.x workspace, opened with \fBoc\-box start\fR or \fBoc\-box web\fR\
 .IP "\(bu" 2
 A project folder that is the top folder of a Git repository with at least one commit.
 .IP "\(bu" 2
-On the host, Linux 7.1 or later on x86_64, with Landlock enabled (ABI 9 or later). The container uses the host kernel; check with \fBuname \-r\fR\&.
+On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled. The container uses the host kernel; check with \fBuname \-r\fR\&. Before Linux 7.1 agents cannot listen or connect on Unix sockets; see \fBfactory — Linux 6.12 to 7.0\fR\&.
 .IP "\(bu" 2
 A rootless Podman workspace container that allows its user to create unprivileged user namespaces, private mounts and networks, and a system call filter.
 .IP "\(bu" 2
 A model agents can use; see \fBfactory — models, sign\-ins and spending\fR\&.
 .PP
-There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 7.1 or later, and no agent runs. \fBauto\fR permissions and starting right away change nothing about this. The orchestrator has been exercised with rootless Podman on openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or later, and no agent runs. \fBauto\fR permissions and starting right away change nothing about this. Whole runs have been exercised with rootless Podman on openSUSE Tumbleweed only. The agent sandbox was also checked inside workspaces on Debian 13 and Ubuntu 26.04 hosts. Other systems may restrict user namespaces.
+.PP
+Ubuntu restricts them for ordinary programs through AppArmor. On 26.04 that does not stop a rootless Podman workspace, whose runtime \fBcrun\fR is allowed to use them. Where such a restriction does apply to the workspace, the run fails saying that the sandbox needs unprivileged user namespaces.
+.SS factory — Linux 6.12 to 7.0
+.PP
+Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a system folder, such as the socket of a database or another service. So on these kernels agents and checks cannot create a Unix socket to listen or connect with: \fBsocket(AF_UNIX)\fR fails with "Operation not permitted". Pipes, TCP on the sandbox's own loopback and stream or sequenced\-packet socket pairs still work, which covers ordinary subprocesses.
+.PP
+These do not work there:
+.IP "\(bu" 2
+Python's \fBmultiprocessing\fR with \fBforkserver\fR, which is the default on Linux from Python 3.14, also for \fBProcessPoolExecutor\fR; and \fBmultiprocessing.Manager\fR\&.
+.IP "\(bu" 2
+A server that listens on a socket path, and a client that connects to one, such as a local database reached that way.
+.IP "\(bu" 2
+Other tools that need such a socket, for example some test daemons and headless browsers.
+.PP
+A check that needs one fails there even when the code is right, and a failed check blocks apply. The run shows a warning before you approve its plan, its agents are told not to work around the limit, and the output of a check that did not pass says that sockets may be why. On Linux 7.1 or later nothing is limited.
 .SS factory — starting a run
 .PP
 Open the workspace first. The orchestrator commands start a background coordinator when needed, so \fBoc\-box factory serve\fR is not required.
@@ -715,6 +730,12 @@ Options of \fBgoal\fR:
 .IP "\(bu" 2
 \fB\-\-model\fR sets the model for all roles. \fB\-\-planner\fR, \fB\-\-builder\fR and \fB\-\-reviewer\fR override one role. Without \fB\-\-model\fR, give all three. A model is \fBprovider/\:model\fR or \fBprovider/\:model#variant\fR\&.
 .IP "\(bu" 2
+\fB\-\-reviewer2 MODEL\fR gives the second reviewer another model; by default both use the first one's. Its provider receives the changes and the project files it reads. If it cannot be used, its review is missing, which blocks apply; the first model is never used instead.
+.IP "\(bu" 2
+\fB\-\-reviewer\-web\fR lets the second reviewer, and no other, fetch web pages to check facts; see \fBfactory — checks, reviews and apply\fR\&.
+.IP "\(bu" 2
+\fB\-\-ask\-first\fR lets the planner ask you up to four questions, once, before its plan. Answer each with \fBanswer RUN_ID REQUEST_ID once \-\-reply\fR, or skip it with \fBanswer RUN_ID REQUEST_ID deny\fR\&. The planner holds no agent slot and no time counts while it waits; \fBstop\-run\fR ends a waiting run, and a restart of Factory interrupts it. Your answers go to the planner and, as part of the goal, to the builders and reviewers. Any program in the workspace can answer, as it can approve. With \fB\-\-approval start\fR the run still starts after the plan.
+.IP "\(bu" 2
 \fB\-\-approval ask\fR (default) waits for you to approve the plan; \fBstart\fR does not.
 .IP "\(bu" 2
 \fB\-\-permissions ask\fR (default) or \fBauto\fR; see \fBfactory — plan approval and permissions\fR\&.
@@ -734,7 +755,7 @@ A workspace keeps at most four unfinished runs, including runs whose changes wai
 .PP
 Both are chosen for each run.
 .PP
-With plan approval \fBask\fR, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run, the commands that install dependencies and the MCP servers builders get (see \fBfactory — MCP servers and their keys\fR). Start the agents with \fBapprove\-plan\fR or with the approve action in the screens. A plan cannot be edited: stop the run and start again with a clearer goal. With \fBstart\fR, agents start as soon as the plan is made.
+With plan approval \fBask\fR, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run, the commands that install dependencies and the MCP servers builders get (see \fBfactory — MCP servers and their keys\fR). Start the agents with \fBapprove\-plan\fR or with the approve action in the screens. To change a waiting plan, comment on it with \fBrevise\-plan RUN_ID\fR (read from stdin) or **Ask for changes** in the screens; the planner sends a new revision, and the old one can no longer be approved. A plan can be revised five times. A revision may remove the planner's own checks, and the plan lists each command removed; your required checks stay. Where the planner cannot revise it (an unreadable reply twice, a spent budget, a time limit or a lost planner), the plan stays as it was. With \fBstart\fR, agents start as soon as the plan is made.
 .PP
 The planner is told that a check copy holds only the system's tools and what the dependency files in the project's top folder install. Before the plan is offered, or before agents start with \fBstart\fR, its checks run once on your committed code, unchanged, in such a copy. When one does not pass, the planner sees its name, exit status and the end of its output, and may revise the checks once. It can give a failing check a new command under the same name, and add checks while there is room for four; it may keep one that should fail until the work is done. It cannot drop a check: one it leaves out is kept. The plan says for each check whether it passes or fails on the unchanged code now, shows the original command of each one the planner replaced, and says which it tried to drop.
 .PP
@@ -904,22 +925,22 @@ A builder that fails, reaches a limit, or reports a blocker without changing any
 .PP
 A retry is offered only once the last attempt is confirmed stopped and its copy removed, and while the run's own limit is not used up; \fBshow\fR says when it is not. Nothing is ever retried by itself. What an attempt did outside its copy, such as posts through MCP tools, installed system packages or calls to services, is not undone. The resolver waits in the same way when it fails or leaves a conflict, and can be retried but not dropped. In a fix round or a move there is no waiting: a resolver or fixer that fails, reaches a limit or leaves a conflict ends that round, and the result it started from is kept. A failing planner, a lost workspace container or engine, and \fBoc\-box stop\fR still end the run, and so does a restart of Factory while it waits. Where the combined changes were already described, the run keeps them to be verified again (see \fBfactory — moving and verifying again\fR).
 .PP
-\fBdelete\-run RUN_ID \-\-confirm\fR removes an applied, discarded, failed or stopped run from the list, and \fBclear\-finished \-\-confirm\fR removes all of those at once. A run whose checks failed or whose verification did not finish loses the work it keeps. Without \fB\-\-confirm\fR they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. \fBclear\-finished\fR also removes the program folders that earlier releases left in the workspace home (and under \fB/\:root\fR, where \fBv2.1.338.dev0\fR kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
+\fBdelete\-run RUN_ID \-\-confirm\fR removes an applied, discarded, failed or stopped run from the list (a saved run report stays), and \fBclear\-finished \-\-confirm\fR removes all of those at once. A run whose checks failed or whose verification did not finish loses the work it keeps. Without \fB\-\-confirm\fR they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. \fBclear\-finished\fR also removes the program folders that earlier releases left in the workspace home (and under \fB/\:root\fR, where \fBv2.1.338.dev0\fR kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
 .PP
 A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. Asking again never takes an objection back: if the first reply asked for changes or listed findings, the review requests changes, and a second reply can approve only if the first one already plainly did. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated unless you verify again. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder, the resolver or the fixer, and 15 for each installation or check command.
 .SS factory — the \fB/\:factory\fR screens
 .PP
 \fB/\:factory\fR, or **Open Factory** in the command palette, shows Factory as screens of the running OpenCode terminal. \fBesc\fR goes back.
 .PP
-| Screen | Keys | | \-\-\- | \-\-\- | | Runs, grouped by what they need | arrows and \fBenter\fR open a run; \fBn\fR new goal; \fBo\fR models; \fBc\fR clear finished runs; \fBs\fR start Factory when it is not running | | New goal, several lines of text | \fBctrl+s\fR, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions | | One run | read \fBp\fR plan, \fBr\fR results, \fBd\fR changes, \fBw\fR waiting questions, \fBt\fR transcripts, \fBo\fR check output, \fBn\fR notes; \fBz\fR pause or resume; \fBg\fR message an agent; \fBe\fR retry a failed agent; \fBs\fR stop an agent, the run or a round, or drop a failed task; \fBf\fR start a fix round; \fBm\fR move onto your newer commit; \fBv\fR verify again; \fBy\fR apply; \fBx\fR discard; \fBX\fR remove | | A question | \fBo\fR allow once (approve a package or service), \fBR\fR allow for this run, \fBd\fR deny, with an optional reply |
+| Screen | Keys | | \-\-\- | \-\-\- | | Runs, grouped by what they need | arrows and \fBenter\fR open a run; \fBn\fR new goal; \fBo\fR models; \fBc\fR clear finished runs; \fBs\fR start Factory when it is not running | | New goal, several lines of text | \fBctrl+s\fR, then a model and variant for the planner, builders and reviewers, agents at once, plan approval, permissions and more options: a second reviewer model, web access for reviewer 2 and questions first | | One run | read \fBp\fR plan, \fBr\fR results, \fBd\fR changes, \fBw\fR waiting questions, \fBt\fR transcripts, \fBo\fR check output, \fBn\fR notes; \fBz\fR pause or resume; \fBg\fR message an agent; \fBe\fR retry a failed agent; \fBs\fR stop an agent, the run or a round, or drop a failed task; \fBf\fR start a fix round, ticking reviewer findings and adding line comments as \fBpath:12: text\fR; \fBm\fR move onto your newer commit; \fBv\fR verify again; \fBy\fR apply; \fBx\fR discard; \fBX\fR remove | | A question | \fBo\fR allow once (approve a package or service), \fBR\fR allow for this run, \fBd\fR deny, with an optional reply; a planner's question takes \fBa\fR to answer and \fBd\fR to skip | | A waiting plan | \fBc\fR ask for changes, \fBa\fR approve |
 .PP
 A plan or a question is approved or allowed only after all of it has been on screen, a second after the last row. Jumping to the end does not count, nor do rows under a dialog or a toast. Stop, discard and remove use a list that starts on keeping what there is. A finished run that keeps no results is only removed.
 .PP
-**Apply** is confirmed on your computer, not inside the workspace: \fBy\fR pauses OpenCode, and the host's own screen shows the results, the changes to flagged files, the replaced checks and the reviewers' objections, then asks for a random code. Factory applies nothing without it. The code names the result, but Factory inside the workspace container writes the files, so a hostile program in the container could write something other than what was shown. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone; it says so and offers the whole diff there.
+**Apply** is confirmed on your computer, not inside the workspace: \fBy\fR pauses OpenCode, and the host's own screen shows the results, the changes to flagged files, the replaced checks and the reviewers' objections, then asks for a random code. Factory applies nothing without it. The code names the result, but Factory inside the workspace container writes the files, so a hostile program in the container could write something other than what was shown. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone, unless saved run reports are on (see \fBfactory — saved run reports\fR); where they are gone, it says so and offers the whole diff there.
 .PP
 An apply that did not finish is recovered on your computer. The run's screen shows the command, \fBoc\-box factory recover RUN_ID\fR, to run in the project folder.
 .PP
-**This is on by default, even if you never use Factory.** While a window that offers \fB/\:factory\fR is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, read runs, **approve plans and answer permission questions and package and service requests, those for system packages included**, message, stop, retry, start fix rounds, moves and verifications, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and \fBoc\-box stop\fR ends it. It can also draw a look\-alike over your terminal. It cannot confirm an apply, or start a run with \fB\-\-supervisor\-installs\fR\&.
+**This is on by default, even if you never use Factory.** While a window that offers \fB/\:factory\fR is open, any program in the workspace, outside the agents' sandboxes, can use what these screens use. It can start Factory and paid runs on your host, also with a second reviewer model or web access for reviewer 2, read runs, **approve plans and answer permission questions and package and service requests, those for system packages included**, message, stop, retry, start fix rounds, moves and verifications, discard and remove finished runs. Its runs keep the workspace running until they end; one that waits for you or is paused does not end by itself, and \fBoc\-box stop\fR ends it. It can also draw a look\-alike over your terminal. It cannot confirm an apply, or start a run with \fB\-\-supervisor\-installs\fR\&.
 .PP
 To turn this off, save \fBoc\-box preferences \-\-factory off\fR for the workspace, or start once with \fB\-\-no\-factory\fR; there is then no \fB/\:factory\fR\&. To turn off only the channel, set \fBOC_BOX_FACTORY_CHANNEL\fR to any value but \fB1\fR, such as \fB0\fR, before \fBoc\-box start\fR; \fB/\:factory\fR then says that its screens are off, and you use the dashboard or the host commands.
 .PP
@@ -943,9 +964,9 @@ Turn all of them off with \fBoc\-box preferences \-\-factory\-alerts off\fR, whi
 .PP
 \fBoc\-box web \-\-ssh\fR, and \fB\-\-ssh\-host\fR, which runs it for you, serve Studio with a reduced Factory view:
 .PP
-| Over SSH you can | Only on the computer that runs oc\-box | | \-\-\- | \-\-\- | | Read runs, plans, transcripts, diffs and check output | Start Factory or a run | | Approve a plan | Apply or recover | | Allow a command once; approve a Python or npm package; deny anything | Discard or remove | | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website | | Pause, resume or stop a run | Retry a failed task, fix, move or verify |
+| Over SSH you can | Only on the computer that runs oc\-box | | \-\-\- | \-\-\- | | Read runs, plans, transcripts, diffs and check output | Start Factory or a run | | Approve a plan | Apply or recover | | Allow a command once; approve a Python or npm package; deny anything | Discard or remove | | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website | | Pause, resume or stop a run | Retry a failed task, fix, move or verify | | Skip a planner's question | Answer it, or ask for changes to a plan |
 .PP
-The host checks this for every request, not only the page, and never starts Factory for one. An approved Python or npm package is for the rest of the run, as everywhere. For a run's apply, recovery, discarding and further agent work the page shows the command to run on the computer.
+The host checks this for every request, not only the page, and never starts Factory for one. An approved Python or npm package is for the rest of the run, as everywhere. For a run's apply, recovery, discarding and further agent work, a change to its plan and a planner's question, the page shows the command to run on the computer.
 .PP
 **This limits Factory's view, not the phone.** Full Studio also has Chat and a terminal in the workspace, where your project is writable. While a window offers \fB/\:factory\fR, a program in that terminal can also use the window's channel to start runs, approve plans, answer and discard (not apply). Whoever holds an unlocked phone with Studio open can change your checkout. And a tunnel you set up by hand to a Studio started without \fB\-\-ssh\fR gets no limits at all: the option chooses what Studio offers, it is not access control.
 .PP
@@ -984,9 +1005,17 @@ The resolver's copy holds the builders' work, so its OpenCode takes no configura
 .PP
 The checks in the plan, at most four, run offline on a fresh copy: dependencies are installed at the base commit, then the combined changes are checked out. The results also say how each check did on the base commit, from the try before the plan. Checks run the combined code, including tests the agents changed, so a pass is only as good as those tests. A plan may have no check at all; the run list, the results and the apply confirmation then say \fBNot tested: no check ran on these changes.\fR and only the reviewers have read them.
 .PP
-A failed check fails the run, which names it, and those changes can never be applied; a fix round can make new ones (see \fBfactory — fix rounds\fR). The run keeps its work until you discard it: \fBdiff\fR and \fBshow\fR still give the diff, the changed and flagged files and the reviews, and \fBoutput RUN_ID CHECK\fR what the checks printed. As for changes waiting to be applied, review findings and check output last only while the coordinator runs. An earlier release shows such a run as waiting to be applied, with apply blocked by the failed check.
+Check verdicts have a known, accepted limit. Factory inside the workspace container runs the checks and reports how each did; your computer does not run them. A hostile program in that container, such as one the workspace's own OpenCode session runs, which is not sandboxed, could report a pass for a check that failed or never ran, required checks included, and apply would accept it.
 .PP
-Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. When a review requests changes, applying needs \fB\-\-ack\-findings\fR\&. When the planner replaced a check, applying needs \fB\-\-ack\-replaced\fR\&. A missing or unreadable review blocks apply.
+A failed check fails the run, which names it, and those changes can never be applied; a fix round can make new ones (see \fBfactory — fix rounds\fR). The run keeps its work until you discard it: \fBdiff\fR and \fBshow\fR still give the diff, the changed and flagged files and the reviews, and \fBoutput RUN_ID CHECK\fR what the checks printed. As for changes waiting to be applied, review findings and check output last only while the coordinator runs, unless saved run reports are on. An earlier release shows such a run as waiting to be applied, with apply blocked by the failed check.
+.PP
+Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. They decide nothing about claims the repository cannot settle, such as a latest version or how an outside service behaves, do not take a builder's word for them, and list them in their notes after \fBNot checked:\fR; this needs no confirmation, and a model may not follow it.
+.PP
+Reviewers have no network. With \fB\-\-reviewer\-web\fR, the second one alone may fetch web pages (\fBwebfetch\fR), with open network access, or a question per website where Factory asks about each; it gets no web search, shell, setup, MCP server or local service, and your rules that refuse pages stay. A page can mislead it, and it can send out what it reads, which includes the changes and project files. The first reviewer stays without network, and any reviewer's requested changes need your confirmation, so the second one cannot lift the first one's objection. The run says that reviewer 2 has web access, and its notes start \fBHad web access.\fR
+.PP
+Results also show the final replies of the builders, the resolver and fixers, where bugs they found and did not fix are said first. They are the agents' own claims, not checked, and are kept only while the coordinator runs.
+.PP
+When a review requests changes, applying needs \fB\-\-ack\-findings\fR\&. When the planner replaced a check, applying needs \fB\-\-ack\-replaced\fR\&. A missing or unreadable review blocks apply.
 .PP
 Files that could run or instruct later are flagged: for example OpenCode settings and plugins, Git hooks, CI, build files, scripts, executables, symbolic links, ignore rules, files your ignore rules hide, and content that is binary or too large to show. Read them; applying then needs \fB\-\-ack\-flags\fR\&. At most 100 flagged entries are listed, most pressing first, with folders of many files summed up. You can still apply when there are more, and the diff shows every changed file, binary and very large ones by size and hash. A submodule change, an unsafe path, a link leaving the project or a diff over 8 MiB fails the run.
 .PP
@@ -1011,6 +1040,47 @@ Edits to other files are fine. A replaced file keeps its access control lists an
 If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
 .PP
 \fBv2.1.338.dev0\fR could discard such a run, which took away its \fBrecover\fR\&. Your original files are still in \fBoc\-box\-apply\fR inside the Git folder: take another run as far as \fBapply\fR, which then reports the unfinished apply and offers \fBrecover\fR\&.
+.SS factory — required checks
+.PP
+You can require your own checks of every run of a workspace. Only this host command changes them; nothing in the workspace, the screens or a run can.
+.PP
+.nf
+.fam C
+oc\-box factory checks
+oc\-box factory checks \-\-add unit \-\-protect 'tests/*' \-\- python \-m unittest
+oc\-box factory checks \-\-remove unit
+.fam T
+.fi
+.PP
+\fB\-\-add NAME\fR requires the command after \fB\-\-\fR, run without a shell, and replaces a check of that name. A workspace requires at most four checks, and they share the limit of four with the checks the planner proposes: the planner is told yours and how many it may add, and it cannot change or drop them. Screens and results mark them \fByours\fR\&. They run first in every check copy, so that a check the planner wrote cannot rewrite what yours runs.
+.PP
+Required checks are also tried on the unchanged code. Where one fails there, the plan says so and the result can only be applied if the agents make it pass; a run started with \fB\-\-approval start\fR then waits for your approval instead. Builders are given the commands, and reviewers are told to look for changes that make such a check pass without doing the work.
+.PP
+This fixes which command runs, not what the project's code does when it runs: a \fBMakefile\fR, \fBconftest.py\fR or a module the agents wrote, which shadows the tool, can make a check pass. \fB\-\-protect GLOB\fR helps: a change to a matching path, added, changed, deleted or renamed, is flagged \fBrequired\-check\fR, listed first and needs \fB\-\-ack\-flags\fR before apply. \fB*\fR also matches \fB/\:\fR, and each check takes at most eight globs. The reviewers and the other flags help too.
+.PP
+Applying reads your checks again. Every check required now, with the command and globs it has now, must be among those the run passed on the result being applied, or apply refuses with a message naming the change. Removing a check does not block. A list that cannot be read refuses to start and to apply.
+.PP
+That a run passed them is what Factory inside the workspace container reported. Requiring a check keeps agents from changing it, not a hostile workspace from reporting a pass; see the limit under \fBfactory — checks, reviews and apply\fR\&.
+.PP
+\fB\-\-add\fR refuses while a coordinator of an earlier release runs, which would not enforce it; run \fBoc\-box factory shutdown\fR or \fBoc\-box stop\fR first. An earlier oc\-box release ignores the required checks, so they do not protect a workspace after a downgrade. A restored workspace keeps them.
+.SS factory — saved run reports
+.PP
+Off by default. Only this host command turns reports on, reads and removes them:
+.PP
+.nf
+.fam C
+oc\-box factory reports                  # the setting and the saved reports
+oc\-box factory reports \-\-on             # or \-\-off
+oc\-box factory reports \-\-show RUN_ID
+oc\-box factory reports \-\-remove RUN_ID  # or \-\-clear
+.fam T
+.fi
+.PP
+While they are on for a workspace, the coordinator writes one report per run in the private \fBfactory/\:reports/\:\fR folder of the workspace's state, when a plan is offered, when a run becomes ready, failed or stopped, and on apply and discard. A report holds the run's ID, times, base and head, models and options, goal, plan, check results with the last 16 KiB of each output, reviews, changed and flagged paths, conflicts, outcome, the confirmations given at apply, your plan and fix comments, and what the result says of its rounds and warnings. Factory does not copy the diff, transcripts, final replies, agent notes, permission questions or commands, package or service requests, grants or its model and tool keys into a report. It saves free text as written, without looking for secrets in it: your goal and comments, the planner's text, check commands and output, and review notes and findings. A key or other secret that any of those quotes is in the report.
+.PP
+Turning reports off keeps what exists. The newest 50 are kept. \fBdelete\-run\fR, \fBclear\-finished\fR and making room for new runs keep them; \fBpurge\fR and uninstall remove them. Full backups include them, encrypted, and a restore does not bring them back. Nothing inside the workspace can turn reports on, read them or remove them. A report that cannot be written adds a line to the run's notes and stops nothing.
+.PP
+While reports are on, a result that was ready, or kept work, when Factory restarted shows its review notes, findings, earlier objections and check output again, from its report: in \fBshow\fR and \fBoutput\fR, in the screens (those inside the workspace too, as before the restart) and in the apply confirmation, which all say that they come from the report. What fix rounds were asked, adopted or not, the files they changed, the commit a move started from, why the latest round kept the previous result and the run's warnings are shown again too; the agents' final replies are not kept. A report is used only for that very result, and only where its verdicts agree with those Factory saved; otherwise the details stay lost, as without reports. It is read to be shown and never to decide: what applying needs and what blocks it come from the saved verdicts, and no fix, move or verification is offered after a restart. Check output is then its last 16 KiB. A file on your computer is all a report is, so treat what it shows as you treat the rest of an agent's text.
 .SS factory — fix rounds
 .PP
 For any result not yet applied, you can have Factory try to fix it: \fBf\fR in the dashboard and on the \fB/\:factory\fR screens, **Fix** in Studio, or:
@@ -1023,13 +1093,26 @@ printf '%s\en' 'Greet by name.' | oc\-box factory fix RUN_ID \-m \-\-confirm
 .fam T
 .fi
 .PP
-\fB\-m\fR sends a message read from stdin. It is optional when a check failed or a reviewer asked for changes. Otherwise it is required: reviewers can approve a result that is still wrong, and then only you can say what to change. The fixer gets your message, and so do the reviewers of this and later rounds, as your instruction, so that they do not object to what you asked for. Every result and apply screen lists those messages, since a program in the workspace can start rounds too. A run can have two fix rounds, and each has an allowance of its own: 150 model requests and 4 million tokens. Only you start a round; nothing starts one by itself.
+To say what to change on particular lines, comment on the diff, or pick the reviewer findings the fixer settles, as \fBshow\fR numbers them:
+.PP
+.nf
+.fam C
+printf '%s\en' 'app.py:12: Keep the old name.' 'app.py:old:30: This was needed.' \e
+  'docs/usage.md: Say how to run it.' |
+  oc\-box factory fix RUN_ID \-\-comments \-\-head HEAD_COMMIT \-\-confirm
+oc\-box factory fix RUN_ID \-\-finding r1:2 \-\-finding r2:1 \-\-confirm
+.fam T
+.fi
+.PP
+\fB\-\-comments\fR reads one comment per line: \fBpath:12:\fR for a line of the new file, \fBpath:old:12:\fR for a removed or unchanged line of the old one and \fBpath:\fR for a whole file, at most 12 of 500 bytes each, on the result named by \fB\-\-head\fR\&. A line or file that is not in the result's diff is refused. The fixer gets your comments as instructions, each with the diff line it is about as data, and with comments or \fB\-\-finding\fR (at most 10) it is given only the findings you picked, not every requested change. The reviewers get your comments as part of the goal. In the screens, tick the findings; in Studio, select a line of the diff to comment on it, and in the dashboard and \fB/\:factory\fR screens type comments as above. Drafts stay in the screen until the round starts.
+.PP
+\fB\-m\fR sends a message read from stdin. It is optional when a check failed or a reviewer asked for changes. Otherwise it is required: reviewers can approve a result that is still wrong, and then only you can say what to change. The fixer gets your message, and so do the reviewers of this and later rounds, as your instruction, so that they do not object to what you asked for. Every result and apply screen lists those messages, since a program in the workspace can start rounds too; after a Factory restart only with saved run reports on. A run can have two fix rounds, and each has an allowance of its own: 150 model requests and 4 million tokens. Only you start a round; nothing starts one by itself.
 .PP
 A run can have at most six rounds in all: fix rounds, moves and verifications together, however they are started, also when they fail or are stopped. Of the six, at most two can be fix rounds. Once a limit is reached no such round is offered any more, and the run says so.
 .PP
 A fixer works on the combined changes in a fresh copy, given the failed checks with their output, the requested changes, the goal and the tasks. Like the resolver, its OpenCode takes no configuration from the copy. The checks, unchanged, and both reviewers then run again; the reviewers are told what the fix was meant to pass and to look for weakened tests. The new result replaces the previous one only if every check has a result, both reviews can be read and no check that passed before fails. Otherwise the previous result stays, \fBshow\fR says why, also when the fix left no change at all, and the fixer's transcript holds what the round's failed checks printed. A round counts even when it fails or you stop it, and stopping it keeps the previous result. The message of a round that was not adopted stays on the result and is offered for the next one: the screens fill it in, and \fBoc\-box factory fix RUN_ID \-\-again \-\-confirm\fR sends it. What the fixer does outside its copy, such as posts through MCP tools or installed system packages, is not undone.
 .PP
-A reviewer's requested changes still need \fB\-\-ack\-findings\fR after a fix, even when the new review approves. \fBshow\fR lists the files the fix changed and the earlier objections, and after a round its apply command carries \fB\-\-round N\fR: an apply naming another number of rounds is refused and says so, so what you apply is what you read. Rounds are offered only while the run's results are in memory, so not after Factory restarts, and not while an apply is unfinished.
+A reviewer's requested changes still need \fB\-\-ack\-findings\fR after a fix, even when the new review approves. \fBshow\fR lists the files the fix changed and the earlier objections, and after a round its apply command carries \fB\-\-round N\fR, also after Factory restarts: an apply naming another number of rounds is refused and says so, so what you apply is what you read. Rounds are offered only while the run's results are in memory, so not after Factory restarts, and not while an apply is unfinished.
 .SS factory — moving and verifying again
 .PP
 When an apply was refused because \fBHEAD\fR moved, or for work a run keeps, you can move the result onto your newer commit: \fBM\fR in the dashboard, \fBm\fR on the \fB/\:factory\fR screens, **Move onto current commit** in Studio, or:
@@ -1067,7 +1150,7 @@ Starting a run, applying and recovering need the workspace open.
 .PP
 Logging out of the host may end the coordinator or the container; this depends on the system and has not been tested.
 .PP
-The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in \fBorch\-v1.json\fR, and which runs had a check replaced, in \fBreplaced\-v1.json\fR\&. An earlier release reads such a run as one whose checks failed, so it cannot apply it. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only. Changes waiting to be applied, and those of runs whose checks failed, are kept in the workspace's private home.
+The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in \fBorch\-v1.json\fR, which runs had a check replaced, in \fBreplaced\-v1.json\fR, and which required checks each result passed, in \fBrequired\-verified.json\fR\&. An earlier release reads a run with a replaced check as one whose checks failed, so it cannot apply it. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only, except in a saved run report that you turned on (see \fBfactory — saved run reports\fR). Changes waiting to be applied, and those of runs whose checks failed, are kept in the workspace's private home.
 .PP
 While the container keeps running, the coordinator stays as long as a run is unfinished or keeps work after failed checks, including one whose changes wait for you, so that its plan, findings and check output are there when you come back. It holds up neither quitting nor starting, \fBreset\fR or \fBbackup\fR\&. It exits:
 .IP "\(bu" 2
@@ -1079,7 +1162,7 @@ While its window is open, after 30 idle minutes with no such run.
 .IP "\(bu" 2
 Once its window is closed, when no such run is left and no command or screen has asked it anything for a minute.
 .PP
-So read the plan, findings and check output you care about before you quit OpenCode. The changes are kept, but those details end with the coordinator.
+So read the plan, findings and check output you care about before you quit OpenCode. The changes are kept, but those details end with the coordinator, unless saved run reports are on for the workspace.
 .PP
 If it ends while the apply confirmation waits for you to read or type, as one from before an upgrade can, nothing is sent: the confirmation says that Factory restarted. Check the run and try again.
 .PP
@@ -1087,7 +1170,7 @@ If the window closed without a normal quit, a coordinator that still holds runs 
 .PP
 Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, run \fBoc\-box stop\fR: it interrupts working runs, and runs waiting to be applied or keeping work carry over. With no run unfinished or keeping work, \fBoc\-box factory shutdown\fR is enough. A coordinator from a build that had the [removed workflows](#factory\-\-removed\-workflows) no longer shows their runs, and ending it interrupts them. One from before the orchestrator is refused with a message to stop it; \fBoc\-box stop\fR ends it.
 .PP
-Once the coordinator has ended, \fBruns\fR lists the saved runs, by ID, without starting anything. With the workspace open, \fBshow RUN_ID\fR starts a coordinator again, which first rereads the saved changes. You can still read the diff and apply, or for a run whose checks failed only read and discard. The file list, flagged files and the verdicts of checks and reviews are kept; the plan, notes, check commands and output and review findings are not, and the result says so. That the planner replaced a check is kept too, without its commands, and apply still needs \fB\-\-ack\-replaced\fR\&. Runs that were working are marked interrupted, and nothing resumes by itself.
+Once the coordinator has ended, \fBruns\fR lists the saved runs, by ID, without starting anything. With the workspace open, \fBshow RUN_ID\fR starts a coordinator again, which first rereads the saved changes. You can still read the diff and apply, or for a run whose checks failed only read and discard. The file list, flagged files and the verdicts of checks and reviews are kept, and so are the number of rounds and how the latest ended, so apply still takes \fB\-\-round N\fR\&. The plan, notes, check commands and output, review findings and what fix rounds were asked are not, and the result says so. With saved run reports on, the checks, their output, the reviewers' notes and findings and what was asked of fix rounds are shown again from the report (see \fBfactory — saved run reports\fR). That the planner replaced a check is kept too, without its commands where there is no report, and apply still needs \fB\-\-ack\-replaced\fR\&. Runs that were working are marked interrupted, and nothing resumes by itself.
 .PP
 The screens list saved runs while Factory is stopped, and start it only when you ask: \fBg\fR or a new goal in the dashboard, \fBn\fR or \fBs\fR on the \fB/\:factory\fR screens, or **Start Factory** in Studio.
 .SS factory — models, sign\-ins and spending
@@ -1116,6 +1199,10 @@ Inside an agent's sandbox:
 \fBps\fR, \fBpkill\fR and libraries such as \fBpsutil\fR fail, so tests that use them fail.
 .IP "\(bu" 2
 There are no new pseudo\-terminals, no \fB/\:dev/\:tty\fR and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
+.IP "\(bu" 2
+There is no \fBio_uring\fR, so software that requires it fails.
+.IP "\(bu" 2
+Before Linux 7.1 nothing can listen or connect on a Unix socket; see \fBfactory — Linux 6.12 to 7.0\fR\&.
 .IP "\(bu" 2
 System folders are read\-only, so an agent cannot install system packages itself; it can ask for them.
 .IP "\(bu" 2

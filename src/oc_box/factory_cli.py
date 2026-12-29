@@ -16,6 +16,7 @@ _ORCH_ACTIONS = {
     "runs",
     "show",
     "approve-plan",
+    "revise-plan",
     "answer",
     "message",
     "stop-run",
@@ -37,6 +38,8 @@ _ORCH_ACTIONS = {
     "shutdown",
     "tool-keys",
     "services",
+    "checks",
+    "reports",
 }
 _APPLY_WAIT = 600
 _LOAD_WAIT = 60  # for saved results after the coordinator starts
@@ -110,6 +113,24 @@ def _orchestrator_commands(command, run_command):
             help=f"{role} override as provider/model or provider/model#variant",
         )
     goal.add_argument(
+        "--reviewer2",
+        metavar="MODEL",
+        help="another model for the second reviewer; its provider receives the "
+        "changes and the project files it reads (default: the first one's)",
+    )
+    goal.add_argument(
+        "--reviewer-web",
+        action="store_true",
+        help="let the second reviewer fetch web pages to check facts; a page can "
+        "mislead it, and it can send out what it reads",
+    )
+    goal.add_argument(
+        "--ask-first",
+        action="store_true",
+        help="let the planner ask you questions before its plan; answer each with "
+        "'answer RUN_ID REQUEST_ID once --reply', or deny to skip it",
+    )
+    goal.add_argument(
         "--approval",
         choices=("ask", "start"),
         default="ask",
@@ -162,6 +183,49 @@ def _orchestrator_commands(command, run_command):
         metavar="HOST:PORT",
         help="remove it from the list",
     )
+    checks = command(
+        "checks",
+        "List or change the checks you require of every run: your own commands, "
+        "which run first in each check copy, and without whose reported pass "
+        "nothing can be applied. The workspace container runs them and reports the "
+        "verdicts, so a hostile workspace could report a pass. "
+        "'checks --add NAME [--protect GLOB]... -- CMD [ARG]...' adds or "
+        "replaces one. This fixes which command runs, not what project code does "
+        "when it runs: a Makefile, conftest.py or module the agents wrote can make "
+        "it pass, which --protect and the reviewers help to catch. An older oc-box "
+        "release ignores these checks.",
+    )
+    change = checks.add_mutually_exclusive_group()
+    change.add_argument("--add", metavar="NAME", help="require the command after --")
+    change.add_argument("--remove", metavar="NAME", help="stop requiring it")
+    checks.add_argument(
+        "--protect",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="with --add: a change to a matching path needs your confirmation; "
+        "* also matches /",
+    )
+    checks.add_argument(
+        "argv", nargs="*", metavar="CMD", help="with --add, after --: the command"
+    )
+    reports = command(
+        "reports",
+        "Turn saved run reports of this workspace on or off, or list, show or "
+        "remove them. Off by default. A report keeps a run's goal, plan, your "
+        "comments, check output and review results on this computer, as written: "
+        "nothing looks for secrets in them. While on, a report also shows a "
+        "result's review notes, check output and fix instructions again after a "
+        "restart of Factory.",
+    )
+    which = reports.add_mutually_exclusive_group()
+    which.add_argument("--on", action="store_true", help="save reports from now on")
+    which.add_argument(
+        "--off", action="store_true", help="save no more; keep what is there"
+    )
+    which.add_argument("--show", metavar="RUN_ID", help="print one report")
+    which.add_argument("--remove", metavar="RUN_ID", help="remove one report")
+    which.add_argument("--clear", action="store_true", help="remove every report")
     models = command("agent-models", "List the models Factory agents can use.")
     models.add_argument("--json", action="store_true", help="emit the model list")
     runs = command("runs", "List the orchestrator runs.")
@@ -169,6 +233,11 @@ def _orchestrator_commands(command, run_command):
     show = run_command("show", "Show a run's plan, agents, questions and results.")
     show.add_argument("--json", action="store_true", help="emit one JSON object")
     run_command("approve-plan", "Start the agents on the shown plan.")
+    run_command(
+        "revise-plan",
+        "Ask the planner to change the waiting plan, with a comment read from "
+        "stdin (up to 2000 UTF-8 bytes). A plan can be revised 5 times.",
+    )
     answer = run_command("answer", "Answer an agent's question or request.")
     answer.add_argument("request_id", metavar="REQUEST_ID", help="shown by 'show'")
     answer.add_argument(
@@ -217,9 +286,28 @@ def _orchestrator_commands(command, run_command):
         help="also send a message read from stdin",
     )
     said.add_argument(
+        "-c",
+        "--comments",
+        action="store_true",
+        help="send comments on the diff read from stdin, one per line: "
+        "path:12: text, path:old:12: text for a removed line, or path: text",
+    )
+    said.add_argument(
         "--again",
         action="store_true",
-        help="send the message of the last fix round, which was not adopted",
+        help="send what the last fix round was asked, which was not adopted",
+    )
+    fix.add_argument(
+        "--finding",
+        action="append",
+        default=[],
+        metavar="R:N",
+        help="settle only this reviewer finding, as 'show' numbers it (r1:2)",
+    )
+    fix.add_argument(
+        "--head",
+        metavar="COMMIT",
+        help="the result's head as 'show' prints it, needed with --comments",
     )
     fix.add_argument("--confirm", action="store_true", help="start the round")
     for name, description in (
@@ -328,6 +416,10 @@ def _print_run(protocol, run):
         f"Base: {run['base']}  Plan: {run['approval']}  Permissions: "
         f"{run['permissions']}  Agents at once: {run['max_agents']}"
     )
+    if second := (run.get("models") or {}).get("reviewer2"):
+        print(f"Second reviewer: {second}. {protocol.REVIEWER2_TEXT}")
+    if run.get("reviewer_web"):
+        print(protocol.REVIEWER_WEB_TEXT)
     if run.get("system_installs"):
         print(protocol.SYSTEM_INSTALLS_TEXT)
     if latest := run.get("round"):
@@ -356,13 +448,18 @@ def _print_run(protocol, run):
             print(f"  {task['id']} {task['name']}: {_indent(task['goal'])}{paths}")
         for check in plan["checks"]:
             tried = protocol.BASELINE_TEXT.get(check.get("baseline"))
-            name = check["name"] + (f" ({tried})" if tried else "")
+            name = protocol.check_name(check) + (f" ({tried})" if tried else "")
             print(f"  Check {name}: {command_text(check['argv'])}")
+            if check.get("required") and check.get("baseline") == "failed":
+                print("    " + protocol.REQUIRED_FAILS_TEXT)
             if "replaced" in check:
                 before = command_text(check["replaced"])
                 print(f"    {protocol.CHECK_REPLACED_TEXT}: {before}")
             if check.get("restored"):
                 print("    " + protocol.CHECK_RESTORED_TEXT)
+        for check in plan.get("dropped", ()):
+            removed = f"{check['name']}: {command_text(check['argv'])}"
+            print(f"  {protocol.CHECK_DROPPED_TEXT}: {removed}")
         for argv in plan["prepare"]:
             print(f"  Prepare: {command_text(argv)}")
         if setup := plan.get("setup"):
@@ -393,6 +490,12 @@ def _print_run(protocol, run):
                 f"{request['host']}. {protocol.NETWORK_WARNING}"
                 + ("" if request["held"] else " (the connection already gave up)")
             )
+        elif request["kind"] == "question":
+            print(f"Question {request['id']} from the planner:")
+            print("  " + _indent(request["message"]))
+            answer = f"oc-box factory answer {run['id']} {request['id']}"
+            print(f"  {answer} once --reply  (type the answer; 'deny' skips it)")
+            continue
         elif request["kind"] in protocol.ASKED_KINDS:
             words = protocol.REQUEST_WORDS.get(request["action"], "asks for something")
             named = ", ".join(request["resources"])
@@ -434,11 +537,13 @@ def _print_run(protocol, run):
             if offer.get("needs_message"):
                 words, said = "Ask for a change (read from stdin)", " -m"
             print(f"{words}: oc-box factory {kind} {run['id']}{said}")
-            if kind == "fix" and (run["result"] or {}).get("unused_message"):
+            unused = ("unused_message", "unused_comments", "unused_findings")
+            if kind == "fix" and any((run["result"] or {}).get(k) for k in unused):
                 again = f"oc-box factory fix {run['id']} --again"
                 print(f"Send that message again: {again}")
     if run["state"] == "awaiting_plan":
         print(f"Start the agents: oc-box factory approve-plan {run['id']}")
+        print(f"Ask for changes: oc-box factory revise-plan {run['id']}")
     if protocol.keeps_work(run):
         print(protocol.kept_text(run))
         print(f"Discard them: oc-box factory discard {run['id']}")
@@ -465,16 +570,14 @@ def _print_offers(protocol, run):
             command, note = "stop-agent", "  (drops its task)"
         agent = offer["agent_id"]
         print(f"  oc-box factory {command} {run['id']} {agent}{note}")
-    print(
-        f"  oc-box factory stop-run {run['id']}  (finished tasks' work is lost too)"
-    )
+    print(f"  oc-box factory stop-run {run['id']}  (finished tasks' work is lost too)")
 
 
 def _print_result(protocol, run, result):
     if __package__:
-        from .factory_terminal_orch import replaced_lines, round_lines
+        from .factory_terminal_orch import replaced_lines, reply_lines, round_lines
     else:
-        from factory_terminal_orch import replaced_lines, round_lines
+        from factory_terminal_orch import replaced_lines, reply_lines, round_lines
 
     print(f"Result head: {result['head']} ({result['files_total']} files)")
     if old := result.get("moved_from"):
@@ -502,7 +605,9 @@ def _print_result(protocol, run, result):
             "" if check["baseline"] == "not-run" else f", on base {check['baseline']}"
         )
         # What is left of the checks after a restart is one line, not a check.
-        label = check["name"] if result["details_lost"] else f"Check {check['name']}"
+        label = check["name"]
+        if not result["details_lost"]:
+            label = f"Check {protocol.check_name(check)}"
         print(f"  {label}: {check['state']}{base}")
         for line in replaced_lines(check):
             print(line)
@@ -510,16 +615,18 @@ def _print_result(protocol, run, result):
         print(f"  {protocol.NOT_TESTED_TEXT}")
     if result["details_lost"]:
         print("  " + protocol.DETAILS_LOST_TEXT)
+    if result.get("from_report"):
+        print("  " + protocol.FROM_REPORT_TEXT)
     for review in result["reviews"]:
         print(f"  Review {review['agent_id']}: {review['decision']}")
         if review["notes"]:
             print(f"    {_indent(review['notes'])}")
-        for finding in review["findings"]:
+        for number, finding in enumerate(review["findings"], 1):
             print(
-                f"    {finding['path']}:{finding['line'] or ''} "
-                f"{_indent(finding['text'])}"
+                f"    [{review['agent_id']}:{number}] {finding['path']}:"
+                f"{finding['line'] or ''} {_indent(finding['text'])}"
             )
-    for line in round_lines(result):  # worded as the screens do
+    for line in (*round_lines(result), *reply_lines(result)):  # as the screens do
         print(line)
     apply = result["apply"]
     for blocker in apply["blockers"]:
@@ -538,6 +645,195 @@ def _print_result(protocol, run, result):
         )
 
 
+def _checks(box, protocol, daemon, client, path, data, args):
+    """List or change the required checks. Only private host state is touched."""
+    if __package__:
+        from .factory_terminal_orch import command_text
+    else:
+        from factory_terminal_orch import command_text
+
+    add = None
+    if args.add is not None:
+        add = {"name": args.add, "argv": args.argv, "protect": args.protect}
+        if not protocol.required_check(add):
+            raise box.BoxError(
+                f"A check needs a name of up to {protocol.NAME_BYTES} bytes, a command "
+                f"after -- of up to {protocol.ARGS} arguments of {protocol.ARG_BYTES} "
+                f"bytes each, and at most {protocol.PROTECT} different --protect "
+                "globs, all of printable text shown as written."
+            )
+        if daemon.lacks(data["id"], "required-checks", state_root=box.state_root()):
+            raise box.BoxError(
+                "The running Factory coordinator cannot say that it enforces required "
+                "checks. Run 'oc-box factory shutdown', or 'oc-box stop' to interrupt "
+                "its runs, then add the check."
+            )
+    elif args.argv or args.protect:
+        raise box.BoxError("A command and --protect go with --add NAME.")
+    checks, found = daemon.required_checks(path, add=add, remove=args.remove)
+    if args.remove is not None and not found:
+        raise box.BoxError(f"No required check is named {args.remove!a}.")
+    if not checks:
+        print("No required checks.")
+    else:
+        print("Required of every run, and run first in its check copies:")
+    for check in checks:
+        print(f"  {check['name']}: {command_text(check['argv'])}")
+        for glob in check["protect"]:
+            print(f"    protects: {glob}")
+    if add is not None:
+        print("Runs started from now on run it. A run that has not passed it")
+        print("cannot be applied.")
+
+
+def _quoted(text):
+    """Saved text, escaped again, so that none of it can pose as a line."""
+    if __package__:
+        from .factory_text import visible
+    else:
+        from factory_text import visible
+    lines = visible(str(text), prose=True).split("\n")
+    return "\n".join(f"  | {line}" for line in lines)
+
+
+def _print_report(protocol, report):
+    if __package__:
+        from .factory_terminal_orch import command_text, replaced_lines
+        from .factory_text import visible
+    else:
+        from factory_terminal_orch import command_text, replaced_lines
+        from factory_text import visible
+
+    def word(value):
+        return visible(str(value), prose=True).replace("\n", " ")
+
+    def when(seconds):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+
+    reason = f" ({word(report['reason'])})" if report.get("reason") else ""
+    print(f"Report of {word(report['run_id'])}, saved {when(report['updated_at'])}")
+    print(f"Started {when(report['created_at'])}. State: {word(report['state'])}{reason}")
+    print(f"Base: {word(report['base'])}  Head: {word(report.get('head') or '-')}")
+    models = ", ".join(f"{word(k)} {word(v)}" for k, v in report["models"].items())
+    print(f"Models: {models}")
+    options = ", ".join(
+        f"{word(k)} {word(v)}" for k, v in report["options"].items() if v is not False
+    )
+    print(f"Options: {options}")
+    print("Goal:")
+    print(_quoted(report.get("goal", "")))
+    if plan := report.get("plan"):
+        print(f"Plan (revision {plan['revision']}):")
+        print(_quoted(plan["summary"]))
+        for task in plan["tasks"]:
+            print(f"  {word(task['id'])} {word(task['name'])}")
+            print(_quoted(task["goal"]))
+        for check in plan["checks"]:
+            tried = protocol.BASELINE_TEXT.get(check.get("baseline"))
+            name = word(protocol.check_name(check)) + (f" ({tried})" if tried else "")
+            print(f"  Check {name}: {word(command_text(check['argv']))}")
+            for line in replaced_lines(check):
+                print(word(line))
+        for check in plan.get("dropped", ()):
+            print(f"  Dropped check {word(check['name'])}: {word(command_text(check['argv']))}")
+    for title, comments in (
+        ("Your comments on the plan:", report["comments"]["plan"]),
+        ("Asked of fix rounds:", report["comments"]["fix"]),
+    ):
+        if comments:
+            print(title)
+            for comment in comments:
+                print(_quoted(comment))
+    for entry in report.get("rounds", ()):
+        outcome = word(entry["outcome"] or "not finished")
+        print(f"Round {entry['number']} ({word(entry['kind'])}): {outcome}")
+    if result := report.get("result"):
+        files = result["files_total"]
+        print(f"Changes: {files} file{'s' * (files != 1)}")
+        for item in result["files"]:
+            print(f"  {word(item['status'])} {word(item['path'])}")
+        for flag in result["flags"]:
+            print(f"  Flagged: {word(flag['path'])} ({word(flag['category'])})")
+        for conflict in result["conflicts"]:
+            print(f"  Conflict: {word(conflict)}")
+        print("Checks:")
+        for check in result["checks"]:
+            print(f"  {word(protocol.check_name(check))}: {word(check['state'])}")
+            if check["output"]:
+                print(_quoted(check["output"].removesuffix("\n")))
+        if not result["checks"]:
+            print(f"  {protocol.NOT_TESTED_TEXT}")
+        reviews = [("", r) for r in result["reviews"]]
+        reviews += [
+            (" (earlier result)", r)
+            for entry in result["earlier"]
+            for r in entry["reviews"]
+        ]
+        for note, review in reviews:
+            print(f"Review {word(review['agent_id'])}{note}: {word(review['decision'])}")
+            if review["notes"]:
+                print(_quoted(review["notes"]))
+            for finding in review["findings"]:
+                print(f"  {word(finding['path'])}:{word(finding['line'] or '')}")
+                print(_quoted(finding["text"]))
+    if given := report.get("acknowledged"):
+        print(f"Confirmed at apply: {', '.join(map(word, given))}")
+
+
+def _reports(box, protocol, daemon, path, data, args):
+    """The saved run reports. Only private host files are read and changed."""
+    if __package__:
+        from . import factory_reports
+    else:
+        import factory_reports
+
+    run_id = args.show or args.remove
+    if run_id and not protocol.RUN_ID.fullmatch(run_id):
+        raise box.BoxError("Invalid Factory run ID.")
+    with daemon.state_folder(path, create=args.on or args.off) as folder:
+        if args.on or args.off:
+            factory_reports.set_enabled(folder, args.on)
+        on = folder is not None and factory_reports.enabled(folder)
+        if args.show:
+            report = None if folder is None else factory_reports.read(folder, run_id)
+            if report is None:
+                raise box.BoxError("No report of that run is saved.")
+            try:
+                _print_report(protocol, report)
+            except (KeyError, TypeError, ValueError):
+                raise box.BoxError("That report is damaged.") from None
+            return
+        if args.remove:
+            if folder is None or not factory_reports.remove(folder, run_id):
+                raise box.BoxError("No report of that run is saved.")
+            print("Report removed.")
+            return
+        if args.clear:
+            count = 0 if folder is None else factory_reports.clear(folder)
+            print(f"Removed {count} report{'' if count == 1 else 's'}.")
+            return
+        listed = [] if folder is None else factory_reports.listing(folder)
+    print(f"Saved run reports are {'on' if on else 'off'}.")
+    if args.on:
+        print(
+            "Each run's goal, plan, your comments, check output and review results "
+            "are then kept on this computer as written. Any secret they quote is "
+            "in the report."
+        )
+        if daemon.lacks(data["id"], "reports", state_root=box.state_root()):
+            print(
+                "The running Factory coordinator may save none until it is replaced "
+                "('oc-box factory shutdown', or 'oc-box stop')."
+            )
+    for run_id, report in listed:
+        if report is None:
+            print(f"{run_id}  (damaged)")
+            continue
+        state = str(report.get("state", ""))[:20]
+        goal = str(report.get("goal", "")).strip().split("\n")[0][:60]
+        print(_quoted(f"{run_id}  {state}  {goal}").removeprefix("  | "))
+
+
 def _orchestrate(box, client, path, data, args):
     """The orchestrator's host commands."""
     if __package__:
@@ -549,6 +845,13 @@ def _orchestrate(box, client, path, data, args):
 
     action, workspace_id = args.action, data["id"]
     state_root = box.state_root()
+
+    if action == "checks":
+        _checks(box, protocol, factory_orch_daemon, client, path, data, args)
+        return
+    if action == "reports":
+        _reports(box, protocol, factory_orch_daemon, path, data, args)
+        return
 
     def ask(name, payload=None, generation=None):
         deadline = time.monotonic() + _LOAD_WAIT
@@ -585,6 +888,8 @@ def _orchestrate(box, client, path, data, args):
             role: getattr(args, role) or args.model
             for role in ("planner", "builder", "reviewer")
         }
+        if args.reviewer2 is not None:
+            models["reviewer2"] = args.reviewer2
         if not all(m and client.MODEL.fullmatch(m) for m in models.values()):
             raise box.BoxError(
                 "Choose a model with --model, or for each of --planner, --builder "
@@ -595,11 +900,27 @@ def _orchestrate(box, client, path, data, args):
         text = _read_text(box, protocol.GOAL_BYTES, "goal")
     elif action == "message":
         text = _read_text(box, protocol.MESSAGE_BYTES, "message")
+    elif action == "revise-plan":
+        text = _read_text(box, protocol.MESSAGE_BYTES, "comment")
     elif action == "answer":
         text = _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
     elif action in ("retry", "fix"):
         limit = protocol.MESSAGE_BYTES
         text = _read_text(box, limit, "message") if args.message else ""
+    picks, comments = [], []
+    if action == "fix":
+        picks = [protocol.parse_finding(name) for name in args.finding]
+        if None in picks:
+            raise box.BoxError("Name a finding as r1:2, as 'show' numbers it.")
+        if args.comments:
+            if not args.head:
+                raise box.BoxError(
+                    "Pass --head with --comments, from the result they are about."
+                )
+            lines = _read_text(box, protocol.INSTRUCTION_BYTES, "comments")
+            comments, problem = protocol.parse_comments(lines)
+            if comments is None:
+                raise box.BoxError(problem)
 
     if action == "services":
         if __package__:
@@ -685,6 +1006,12 @@ def _orchestrate(box, client, path, data, args):
         }
         if args.supervisor_installs:
             payload["system_installs"] = True
+        if args.reviewer_web:
+            payload["reviewer_web"] = True
+        if args.ask_first:
+            payload["ask_first"] = True
+        if payload.get("reviewer2_model") == payload["reviewer_model"]:
+            del payload["reviewer2_model"]
         run_id = write("orch_start", payload, view)["run_id"]
         print(f"Factory run started: {run_id}")
         print(f"Follow it with: oc-box factory show {run_id}")
@@ -704,7 +1031,7 @@ def _orchestrate(box, client, path, data, args):
             print(f"{item['model']}  {item['label']}{note}")
     elif action == "show":
         deadline = time.monotonic() + _LOAD_WAIT
-        run = {**run, "extras": True, "rounds": True}
+        run = {**run, "extras": True, "rounds": True, "replies": True}
         shown = ask("orch_run", run)
         while (  # a ready run without its result is still being read
             view["owner"]
@@ -718,6 +1045,13 @@ def _orchestrate(box, client, path, data, args):
             print(json.dumps(shown, ensure_ascii=True, separators=(",", ":")))
         else:
             _print_run(protocol, shown["run"])
+    elif action == "revise-plan":
+        plan = ask("orch_run", run)["run"]["plan"]
+        if plan is None:
+            raise client.FactoryError("plan-changed")
+        payload = {**run, "plan_revision": plan["revision"], "comment": text}
+        write("orch_revise", payload, view)
+        print("Asked the planner to revise the plan; 'show' follows it.")
     elif action == "approve-plan":
         plan = ask("orch_run", run)["run"]["plan"]
         if plan is None:
@@ -765,9 +1099,14 @@ def _orchestrate(box, client, path, data, args):
             elif action == "fix" and latest["fixes"] >= protocol.ROUNDS:
                 code = "rounds-used"
             raise box.BoxError(client.ERRORS[code])
+        if action == "fix" and args.head and args.head != shown["result"]["head"]:
+            raise box.BoxError(client.ERRORS["head-mismatch"])
         if action == "fix" and args.again:
-            text = shown["result"].get("unused_message", "")
-            if not text:
+            result = shown["result"]
+            text = result.get("unused_message", "")
+            comments = result.get("unused_comments", [])
+            picks = picks or result.get("unused_findings", [])
+            if not (text or comments or picks):
                 raise box.BoxError("No fix message is waiting to be sent again.")
         if not args.confirm:
             words = {
@@ -776,7 +1115,8 @@ def _orchestrate(box, client, path, data, args):
                 "verify": protocol.VERIFY_TEXT,
             }[action]
             raise box.BoxError(f"{words} Add --confirm to start it.")
-        if offer.get("needs_message") and not (text or "").strip():
+        said = (text or "").strip() or comments or picks
+        if offer.get("needs_message") and not said:
             raise box.BoxError(
                 client.ERRORS["message-required"] + " Pass -m and type it on stdin."
             )
@@ -787,6 +1127,10 @@ def _orchestrate(box, client, path, data, args):
         }
         if action == "fix":
             payload["message"] = text
+            if comments:
+                payload["comments"] = comments
+            if picks:
+                payload["findings"] = picks
         write("orch_" + action, payload, view)
         started = {
             "fix": f"Fix round {latest['fixes'] + 1} of {protocol.ROUNDS}",
@@ -828,7 +1172,8 @@ def _orchestrate(box, client, path, data, args):
             kept = " and the changes it keeps" * protocol.keeps_work(row)
             raise box.BoxError(
                 f"{row['id']} ({row['state']}) would be removed from the run list"
-                f"{kept}; your checkout is not changed. Add --confirm to remove it."
+                f"{kept}; your checkout is not changed. "
+                f"{protocol.REPORTS_KEPT_TEXT} Add --confirm to remove it."
             )
         write("orch_delete", run, view)
         print("Run removed from the list.")
@@ -843,7 +1188,8 @@ def _orchestrate(box, client, path, data, args):
         if not args.confirm:
             raise box.BoxError(
                 "Add --confirm to remove these runs from the list, and old Factory "
-                "program folders nothing uses. Your checkout is not changed."
+                "program folders nothing uses. Your checkout is not changed. "
+                + protocol.REPORTS_KEPT_TEXT
             )
         run_ids = [row["id"] for row in rows]
         removed = write("orch_clear", {"run_ids": run_ids}, view)["removed"]
@@ -955,7 +1301,8 @@ def _print_held(protocol, runs):
         )
     print(
         "Or end it all with 'oc-box stop': working runs are interrupted, and ready "
-        "results and kept changes stay saved without their plan and review details."
+        "results and kept changes stay saved without their plan, and without review "
+        "details unless saved run reports are on."
     )
     print("Until it ends, 'oc-box factory serve' is unavailable.")
 
@@ -1008,7 +1355,14 @@ def _show_status(client, workspace_id, state_root, *, as_json):
 
 
 def cli(box, arguments):
+    command = []
+    # What follows -- is a check's command, which argparse must not read.
+    if arguments[:1] == ["checks"] and "--" in arguments:
+        cut = arguments.index("--")
+        arguments, command = arguments[:cut], arguments[cut + 1 :]
     args = parser().parse_args(arguments)
+    if command:
+        args.argv += command
     action = args.action
     if os.environ.get("OC_BOX_CONTAINER") == "1":
         raise box.BoxError("Run 'oc-box factory' from a host terminal.")

@@ -17,6 +17,8 @@ import {
   PERMISSION_OPTIONS, planText, questionText, questionTitle, rearm, removable, resultText, runLines,
   runRows, startRun, startText, stateText, stoppable, stopOptions, textProblem, track,
   UNCONFIRMED_TEXT, visible, watchAlerts, wrapRows, write,
+  commentLine, commentOptions, findingOptions, fixRun, numberedFindings, parseComments, pickKey, requestSummary,
+  runOptions, startOptions, unusedRequest, REPORTS_KEPT_TEXT, REQUIRED_FAILS_TEXT, REVIEWER2_TEXT, REVIEWER_WEB_TEXT,
 } from "../src/oc_box/factory_tui_rules.mjs"
 
 const HIDDEN = "evil\u202egpj.sh\x1b[2J"
@@ -643,6 +645,111 @@ test("checks with output and models with variants", () => {
     { model: "a/x#odd", label: "X (odd)", supported: false }, { model: "a/y", label: "Y", supported: false },
   ])
   assert.deepEqual(models.map((item) => [item.id, item.supported, item.variants]), [["a/x", true, ["high"]], ["a/y", false, []]])
+})
+
+// ---- questions, required checks, replies and a fix round's form -------------------
+
+test("a planner's question is read whole, and is answered with text or skipped", () => {
+  const request = { ...run.requests[0], agent_id: "planner", kind: "question", action: "question", resources: [],
+    patterns: [], message: `Which port ${HIDDEN}?` }
+  const asking = { ...run, agents: [{ ...run.agents[0], id: "planner", role: "planner", name: "Planner" }] }
+  assert.deepEqual(answersFor(request), ["once", "deny"])
+  const text = questionText(asking, request)
+  assert.match(text, /^Planner asks:\n {2}\| Which port evil\u27e6U\+202E\u27e7.*\?\nAnswer it with text, or skip it\.$/)
+  assert.doesNotMatch(text, /would also allow|refused for now/)
+  assert.match(questionTitle(asking, request), /^Planner asks: Which port evil\u27e6/)
+  assert.ok(runLines({ ...asking, requests: [request] }).some((line) => line.text.startsWith("  Planner asks: Which")))
+})
+
+test("the user's checks, a revision's removals and the agents' replies are said", () => {
+  const checks = [
+    { name: "Mine", argv: ["make"], baseline: "failed", required: true },
+    { name: "Also", argv: ["true"], baseline: "passed", required: true },
+  ]
+  const plan = planText({ ...run.plan, checks, dropped: [{ name: HIDDEN, argv: ["sh", "-c", HIDDEN] }] })
+  assert.ok(plan.includes(`  Mine (yours) (fails on the unchanged code): make\n    ${REQUIRED_FAILS_TEXT}\n`))
+  assert.match(plan, /^ {2}Also \(yours\) \(passes on the unchanged code\): true$/m)
+  assert.equal(plan.split(REQUIRED_FAILS_TEXT).length, 2)
+  assert.match(plan, /^ {2}Removed by a revision: evil\u27e6U\+202E\u27e7/m)
+  const result = { ...run.result, flags: [{ path: "a", category: "required-check" }],
+    checks: [{ name: "Mine", argv: [], state: "passed", baseline: "failed", required: true }],
+    replies: [{ agent_id: "t1", name: HIDDEN, text: `Done.\nChecks\n${HIDDEN}` }] }
+  const text = resultText({ ...run, result })
+  assert.match(text, /^ {2}! a · protected by your required check$/m)
+  assert.match(text, /^ {2}Mine \(yours\): passed · on the base commit: failed$/m)
+  assert.match(text, new RegExp("\nFinal replies of the agents: their own claims, not checked\n {2}t1 evil.*\n" +
+    " {2}\\| Done\\.\n {2}\\| Checks\n"))
+  for (const shown of [plan, text]) assert.ok(!shown.includes("\u202e") && !shown.includes("\x1b"))
+  assert.ok(runLines({ ...run, result }).some((line) => line.text.endsWith("Mine (yours) passed")))
+  assert.match(clearText([run]), new RegExp(`${REPORTS_KEPT_TEXT}$`))
+})
+
+test("the further start options are off until chosen, and are read before the start", () => {
+  const off = { reviewer2: "", web: false, askFirst: false }
+  assert.deepEqual(startOptions("a/x", off), {})
+  assert.deepEqual(startOptions("a/x", { ...off, reviewer2: "a/x" }), {})
+  const sent = startOptions("a/x", { reviewer2: "a/y#high", web: true, askFirst: true })
+  assert.deepEqual(sent, { reviewer2_model: "a/y#high", reviewer_web: true, ask_first: true })
+  assert.deepEqual(runOptions(off).map((option) => option.value), ["", "reviewer2", "web", "askFirst"])
+  assert.match(runOptions(off)[1].title, /same as the first/)
+  const inputs = { goal: "g", approval: "ask", permissions: "ask", max_agents: 2, planner_model: "a/x",
+    builder_model: "a/x", reviewer_model: "a/x" }
+  const said = startText({ ...inputs, ...sent })
+  assert.ok(said.includes(`\nSecond reviewer: a/y#high. ${REVIEWER2_TEXT}\n${REVIEWER_WEB_TEXT}\n`))
+  assert.match(said, /ask you questions/)
+  assert.doesNotMatch(startText(inputs), /Second reviewer|web pages|ask you/)
+  const shown = runLines({ ...run, models: { reviewer2: HIDDEN }, reviewer_web: true }).map((line) => line.text)
+  assert.ok(shown.includes(REVIEWER_WEB_TEXT))
+  assert.ok(shown.some((line) => line.startsWith("Second reviewer: evil\u27e6") && line.endsWith(REVIEWER2_TEXT)))
+  assert.ok(!runLines(run).some((line) => line.text.includes("web pages")))
+})
+
+test("comments are read as the command line reads them", () => {
+  const [comments, problem] = parseComments("a.py:12: Why? \n\n a:old:3: gone\nREADME.md: too: long ")
+  assert.equal(problem, "")
+  assert.deepEqual(comments, [
+    { path: "a.py", side: "new", line: 12, text: "Why?" },
+    { path: " a", side: "old", line: 3, text: "gone" },
+    { path: "README.md", side: "new", line: null, text: "too: long" },
+  ])
+  assert.deepEqual(comments.map(commentLine), ["a.py:12: Why?", " a:old:3: gone", "README.md: too: long"])
+  for (const bad of ["no colon", "a.py:0:x", "a.py: ", "", "a: b\n".repeat(13), `a: ${"é".repeat(251)}`,
+    `${"p".repeat(201)}: x`]) {
+    const [none, why] = parseComments(bad)
+    assert.ok(none === null && why, bad.slice(0, 20))
+  }
+  const options = commentOptions(comments)
+  assert.deepEqual(options.map((option) => option.value), [-1, 3, 0, 1, 2])
+  assert.equal(commentOptions([])[0].title, "Continue without comments")
+})
+
+test("a fix round takes ticked findings and comments, and sends an unused request whole", async () => {
+  const finding = (path, line) => ({ path, line, text: HIDDEN })
+  const result = { ...run.result, reviews: [
+    { agent_id: "r1", decision: "approve", notes: "", findings: [finding("a", 1)] },
+    { agent_id: "r2", decision: "changes-requested", notes: "", findings: [finding("b", 0), finding(HIDDEN, 2)] },
+  ] }
+  assert.deepEqual(numberedFindings(result).map((item) => pickKey(item.pick)), ["r1:1", "r2:1", "r2:2"])
+  const options = findingOptions(result, new Set(["r2:1"]))
+  assert.deepEqual(options.map((option) => option.value), ["", "r1:1", "r2:1", "r2:2"])
+  assert.deepEqual(options.slice(0, 3).map((option) => option.title),
+    ["Continue with 1 finding", "[ ] r1:1 a:1", "[x] r2:1 b"])
+  for (const option of options) assert.doesNotMatch(`${option.title}${option.description ?? ""}`, /[\n\x1b\u202e]/)
+  assert.equal(unusedRequest(result), undefined)
+  assert.equal(unusedRequest({ ...result, unused_message: "" }), undefined)
+  const unused = unusedRequest({ ...result, unused_message: "Be brief.\nReally.",
+    unused_comments: [{ path: "a", side: "old", line: 4, text: "Keep it." }],
+    unused_findings: [{ agent_id: "r2", number: 2 }] })
+  assert.equal(requestSummary(unused), "1 comment · findings r2:2 · Be brief. Really.")
+  const text = resultText({ ...run, result: { ...result, unused_message: unused.message,
+    unused_comments: unused.comments, unused_findings: unused.findings } })
+  assert.match(text, /not in these changes\n {2}\| Be brief\.\n {2}\| Really\.\n {2}\| a:old:4: Keep it\.\n {2}\| Finding r2:2\n/)
+  const sent = []
+  const ask = async (action, payload) => (sent.push([action, payload]), { ok: true })
+  await fixRun(ask, { ...run, round: { number: 1 } }, unused, "g")
+  await fixRun(ask, run, { message: "Go.", comments: [], findings: [] }, "g")
+  const of = (round) => ({ run_id: run.id, head: run.result.head, round })
+  assert.deepEqual(sent, [["orch_fix", { ...of(2), ...unused }], ["orch_fix", { ...of(1), message: "Go." }]])
 })
 
 // ---- the /factory command itself ------------------------------------------------

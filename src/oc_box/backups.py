@@ -1853,6 +1853,27 @@ def _recover_registry(box, directory, manifest, encrypted, private, interaction)
         or old.get("project") != manifest["project"]
     ):
         raise BackupError("Recovered registry does not match manifest.")
+    _carry_required_checks(registry_stage / "factory", directory / "factory")
+
+
+def _carry_required_checks(recovered, folder):
+    """Keep the checks the user requires of Factory runs, which gate apply. The
+    coordinator validates them, and starts no run where they are not valid."""
+    name = "required-checks.json"
+    try:
+        info = (recovered / name).lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    if not (
+        stat.S_ISDIR(recovered.lstat().st_mode)
+        and stat.S_ISREG(info.st_mode)
+        and info.st_size <= 64 * 1024
+    ):
+        raise BackupError("Recovered required checks must be a bounded regular file.")
+    folder.mkdir(mode=0o700)
+    descriptor = os.open(folder / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write((recovered / name).read_bytes())
 
 
 def _restore_workspace(

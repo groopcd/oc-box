@@ -165,7 +165,7 @@ click away.
 ## 8. Factory view
 
 > Development preview: the orchestrator is in the `2.1.338.dev0` prerelease and
-> later, not in stable `2.0`. It needs Linux 7.1 or later on x86_64.
+> later, not in stable `2.0`. It needs Linux 6.12 or later on x86_64 or arm64.
 
 In full Studio with a session open, **Factory** sits next to **Chat**. It
 lists orchestrator runs, starts one from a goal, shows the plan, agents, open

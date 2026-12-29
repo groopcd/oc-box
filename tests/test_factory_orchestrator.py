@@ -58,6 +58,7 @@ class ProtocolTests(unittest.TestCase):
             "orch_transcript": {**agent, "offset": 0},
             "orch_start": {**START, "request_key": request_key("2" * 32)},
             "orch_approve": {**run, "plan_revision": 1},
+            "orch_revise": {**run, "plan_revision": 1, "comment": "One task."},
             "orch_answer": {**run, "request_id": "q1", "answer": "run", "message": ""},
             "orch_message": {**agent, "text": "line\nline"},
             "orch_stop_agent": agent,
@@ -433,8 +434,8 @@ class ProtocolTests(unittest.TestCase):
             )
             for category in factory_result.categories(mode, path)
         }
-        # The describe step adds these two itself.
-        flagged |= {"ignore-rules", "not-shown", "ignored"}
+        # The describe step adds these itself.
+        flagged |= {"ignore-rules", "not-shown", "ignored", "required-check"}
         self.assertEqual(flagged, set(protocol.FLAG_CATEGORIES))
         for code in (
             "orch-unsupported orch-limit orch-models plan-changed request-gone "

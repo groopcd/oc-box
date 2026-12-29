@@ -28,6 +28,7 @@ import base64
 import contextlib
 import errno
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -1824,6 +1825,7 @@ def _keep(engine, agent, head):
 # ---- what the user sees ---------------------------------------------------------------
 # Most severe first: the order of the listed flags.
 _SEVERITY = (
+    "required-check",
     "opencode",
     "git-hook",
     "ignored",
@@ -1871,9 +1873,15 @@ def _summed_up(entries, folder_of):
         _, category, _, urgent = entry
         groups.setdefault((urgent, category, folder_of(entry)), []).append(entry)
     spare, result = len(entries) - _FLAG_LIMIT, []
-    # Not what runs by itself first, then the largest.
+    # Not what the user protects, then not what runs by itself, then the largest.
     for key, members in sorted(
-        groups.items(), key=lambda item: (item[0][0], -len(item[1]), item[0])
+        groups.items(),
+        key=lambda item: (
+            item[0][1] == "required-check",
+            item[0][0],
+            -len(item[1]),
+            item[0],
+        ),
     ):
         urgent, category, folder = key
         if spare > 0 and len(members) > 1 and folder:
@@ -1900,7 +1908,7 @@ def _listed(flags):
     def order(entry):
         path, category, _, urgent = entry
         rank = _SEVERITY.index(category) if category in _SEVERITY else len(_SEVERITY)
-        return not urgent, rank, path
+        return category != "required-check", not urgent, rank, path
 
     entries = [(p, c, 1, _runs_by_itself(p, c)) for p, c in flags]
     entries = _summed_up(entries, lambda entry: os.path.dirname(entry[0]))
@@ -2200,8 +2208,13 @@ def _fixed(engine, args):
 
 
 def _describe(engine, args):
+    """``protect`` are the globs of the user's required checks: a change to a
+    matching path is flagged ``required-check``."""
     _select(engine, args)
     base = args["base"]
+    protect = args.get("protect", [])
+    if not (isinstance(protect, list) and all(isinstance(g, str) for g in protect)):
+        raise StageError("engine")
     project = os.path.realpath(engine.project)
     excludes, hooks, excludes_file = _local_rules(project)
     state, changes, report = _derive(engine, base, excludes)
@@ -2227,6 +2240,8 @@ def _describe(engine, args):
             {"path": shown, "status": status, "added": added, "removed": removed}
         )
         found = set(factory_result.categories((new or old)[0], path))
+        if any(fnmatch.fnmatchcase(path, glob) for glob in protect):
+            found.add("required-check")
         if path.split("/")[-1] == ".gitignore":
             found.add("ignore-rules")  # can hide new files from status
         if hidden:
@@ -2359,6 +2374,13 @@ def _checks_open(engine, args):
     return {"prepared": all(step.returncode == 0 for step in steps)}
 
 
+# Ends the output of a check that did not pass where agents have no Unix sockets.
+_NO_SOCKETS = (
+    "[oc-box] This computer's kernel denies checks new Unix sockets. If this check "
+    "needs one, that is why it did not pass."
+)
+
+
 def _check(engine, args):
     agent = _CHECK_COPIES.get((engine.run_dir, args["side"]))
     if agent is None:
@@ -2371,12 +2393,13 @@ def _check(engine, args):
         if error.code != "step":
             raise
         return {"state": "failed", "exit": None, "output": str(error)}
+    state = "timeout" if status is None else "failed" if status else "passed"
     tail = output.decode("utf-8", "replace")
-    return {
-        "state": "timeout" if status is None else "failed" if status else "passed",
-        "exit": status,
-        "output": "\n".join(visible(line, raw=True) for line in tail.split("\n")),
-    }
+    lines = [visible(line, raw=True) for line in tail.split("\n")]
+    abi = factory_sandbox.landlock_abi()
+    if state != "passed" and not factory_sandbox.unix_sockets(abi):
+        lines.append(_NO_SOCKETS)
+    return {"state": state, "exit": status, "output": "\n".join(lines)}
 
 
 def _apply_stored(engine, args):

@@ -395,8 +395,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   anything but `1`: an unrecognised value must turn it off. See
   [the design](plans/factory-native-ui.md).
   - Any process in the container can use it. By decision, that includes starting
-    runs, retrying a failed agent, starting a fix round, approving plans and
-    answering permission, package and service requests. Apply
+    runs, also with a second reviewer model or web access for reviewer 2
+    (`START_FIELDS`; never `system_installs`), retrying a failed agent, starting a fix round, approving plans, asking
+    for changes to them and answering permission, package and service requests
+    and the planner's questions. Apply
     is the exception: only the host's own screen may send `orch_apply`. Never
     forward it, or accept `ack_flags`/`ack_findings`, from the channel.
   - The relay is not a security boundary. The gateway treats every byte as
@@ -424,12 +426,25 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   file name, not an edit in place.
 - **Factory agent sandbox (`factory_sandbox.py`, `factory_agent.py`,
   `factory_result.py`):** An agent runs stock OpenCode in private user, mount,
-  network, IPC, UTS and PID namespaces, with Landlock ABI 9 (Linux 7.1) and a
-  seccomp filter. Every step must succeed or nothing runs; never add a weaker
-  fallback, and never let `auto` permissions or start-right-away widen it. The
+  network, IPC, UTS and PID namespaces, with Landlock ABI 6 (Linux 6.12) or
+  later and a seccomp filter, on x86_64 or arm64 with 64-bit pointers. Every step
+  must succeed or nothing runs; never add a weaker fallback, and never let `auto` permissions or start-right-away widen it. The
   project, the workspace home (except toolchain folders and, read only, the
   folders of the OpenCode setup that `factory_setup` names), added volumes and
   private system files are hidden, and only the agent's folder is writable.
+  - Only Landlock ABI 9 (Linux 7.1) judges `connect()` to a socket file. Below
+    it the command and the launch's first process create no Unix socket: no
+    `socket(AF_UNIX)` and only stream and seqpacket `socketpair`. Standard
+    streams there must be pipes, files or `/dev/null`, as a socket handed in
+    would get around the filter. Never give a socket back by another route (a
+    descriptor handed in, a newer system call) without something that keeps it
+    inside. The forwarder alone keeps the full filter. A run on such a kernel
+    says so to the user and to its agents.
+  - No kernel gets `io_uring`: its three system calls are unavailable, and an
+    anonymous file, which a ring is, is refused as a standard stream. A ring's
+    operations pass the filter and can run as whoever made it.
+  - Another architecture needs its own system call numbers, checked against the
+    kernel's headers and run on a real or emulated kernel.
   - Never grant a tree that holds `/etc`, `/opt` or `/usr/local`. A mask is
     dropped when its file is replaced from outside, so only files public at
     launch get a rule, each checked on the descriptor the rule is made from.
@@ -553,7 +568,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     with the TLS server name checked. Preparation's registry route is closed
     before the agent first starts.
   - Open network access (`OpenProxy`) is for the planner, builders and the
-    resolver only, never reviewers, preparation or checks: `CONNECT` to any
+    resolver only, never preparation or checks. The one exception among
+    reviewers is the second one of a run started with `reviewer_web`, which gets
+    `webfetch` and open access, or the website gate, and none of the run's local
+    services (`local` false); it never gets project configuration, setup, MCP,
+    a shell or `websearch`, and the user's refusals of pages stay. Otherwise:
+    `CONNECT` to any
     port, and plain HTTP with one request per connection.
     - Look a name up once per connection, dial only a judged address and judge
       `getpeername()` again. Never dial a name.
@@ -738,7 +758,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     language server, which load executable project configuration unasked. Check
     this against stock OpenCode when the image moves to a new one.
   - A note's sender is the socket it arrived on. Reviewers and the planner get
-    no notes, and reviewers no network. The planner, builders and the resolver
+    no notes, and reviewers no network but the second one's `reviewer_web`,
+    whose review says so. The planner, builders and the resolver
     get open network access; with `ask_websites`, builders and the resolver
     instead get a gate that asks about each website, enforced outside the agent,
     and the planner none.
@@ -756,6 +777,25 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     deletes or clears it. Making room never drops it, and it holds no lease and
     counts against no unfinished-run limit. Its summary ends with
     `KEPT_SUFFIX`, which surfaces use to offer and word removal honestly.
+  - The user's required checks (`required-checks.json`) are changed only by the
+    host CLI, which nothing in the workspace can run: the container mounts no
+    oc-box state. A run reads them at start and an unreadable or invalid file
+    refuses it, never counting as none. The coordinator puts them first in every
+    plan and so in every check copy, so that no other check can rewrite what one
+    runs; the planner, its retry and a revision see only their own.
+    `--protect` globs go to `stage-describe` (every path where the file cannot be
+    read on reload) and flag `required-check`, listed first. Apply rereads the
+    file and refuses (`checks-changed`, or `orch-checks` when unreadable) unless
+    every check required now is one the result on this head passed
+    (`required-verified.json`); removing one blocks nothing. They fix which
+    command runs, not what project code does when it runs.
+    A coordinator that does not report `required-checks` would ignore the file:
+    `checks --add` refuses while one runs.
+  - Known, accepted limit: check verdicts, of required checks too, are what the
+    workspace's engine reports, so a hostile workspace could report a pass, and
+    the apply gate compares definitions with reported passes. Never describe it
+    as protection against the workspace. Having the host run required checks
+    itself is wanted later and is not built.
   - The planner's checks are tried on the unchanged code, in the same kind of
     copy as the base side of verification, before the plan is offered or any
     agent starts. The planner hears each failure, its output clipped and given
@@ -806,9 +846,17 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A fix round is started only by the user (`orch_fix`, which names the result's
     `head` and the round, so a repeated request starts no other), for any result
     still in memory and not applied, `ROUNDS` times. Without a failed check or
-    requested changes it needs a message (`needs_message`). The fixer's result
+    requested changes it needs a message (`needs_message`), comments or picked
+    findings. A comment must name a file and line of the result's own diff and a
+    finding one of its reviews; with either, the fixer gets only the picked
+    findings, and the quoted diff lines as data. The fixer's result
     must descend from the previous head; only its tree is committed on the base
     (`stage-fixed`). Checks and both reviewers run again.
+  - A waiting plan is revised only at the user's comment (`orch_revise`), which
+    leaves `awaiting_plan` at once so that the old revision cannot be approved.
+    Nothing there fails the run, except losing the engine; what cannot be done
+    keeps the plan. A revision may drop the planner's own checks, each listed in
+    `dropped`, never a required one, and keeps a replaced check's `replaced`.
   - Reviewers of a fix round, and of every later round, are given the messages of
     the adopted fix rounds as the user's instruction. Since any program in the
     workspace can send one, every result and apply screen lists them
@@ -882,10 +930,18 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     code is checked out: wheels only, no npm scripts, and outside the checkout
     (`{venv}`, `{box}`).
 - **Factory goals, plans and notes stay in memory:** Persist only run facts
-  (`factory/orch-v1.json`): never goals, titles, plans, task text, notes,
-  questions, requests, package names or reasons, commands, grants, transcripts,
-  findings, output or keys, there or in
-  logs, argv or project files. An agent's own database holds its prompts only in
+  (`factory/orch-v1.json`, which takes no new key: add a file instead, as
+  `rounds-v1.json` for the round count, kind and outcome): never
+  goals, titles, plans, task text, notes, questions, requests, package names or
+  reasons, commands, grants, transcripts, findings, output or keys, there or in
+  logs, argv or project files. The one exception is a saved run report
+  (`factory_reports.py`): only the host CLI turns reports on, per workspace. A
+  report holds goal, plan, the user's comments, check output and review results
+  in `factory/reports/`, and nothing else above. Never write these anywhere
+  else, never read a report back to decide anything, never send a report itself
+  over the channel or log one; a failed write never marks run storage broken.
+  Free text in a report is saved as written and not scrubbed: never claim a
+  report holds no secret or key. An agent's own database holds its prompts only in
   its sandbox folder, which goes when the agent finishes. The combined bundle and
   diff stay in the workspace home until apply or discard; after a restart `ready`
   and kept results are derived from them again, and what was only in memory is
@@ -898,6 +954,21 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   last. Only their absence fails the run; anything else keeps it `ready` to be
   tried again. The old folder is kept, for a rollback, until the user removes the
   run (discard, delete or clear-finished); then it is removed, through no link.
+  - While reports are on, a reload may read one back to show its own result
+    (`_reopened`): same run, base and head, only where its checks, replaced marks
+    and review decisions agree with the saved verdicts, and only after the view
+    validators. It fills what is read, marked `from_report`; `apply` needs and
+    blockers stay as derived from the saved facts and the engine's describe, the
+    run stays `restored` (no round), and a report that is off, damaged, of another
+    result or in disagreement leaves `details_lost`. Never let a saved file grant
+    or unblock anything, or withdraw an acknowledgement.
+  - What a result says of its rounds in words is saved with it (`_history`) and
+    shown again, so a round a workspace program started stays visible. Keep it
+    in `run.history`, never in `fix_messages` or the other fields a round reads;
+    a new line on a result belongs in both `_round_result` and this history.
+  - The round count is a saved fact, never read from a report: a reload restores
+    `run.rounds`, so `view.round` and `apply --round N` stay as before and an
+    apply naming another number is refused. No round is offered after it.
 - **Factory coordinator ownership and lifecycle (`factory_orch_daemon.py`,
   `factory_orch_host.py`, `factory_service.py`):** One coordinator per workspace,
   detached (`factory serve --detached`: own session, no terminal, no secret in
@@ -930,8 +1001,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     results came from: a coordinator that could not save may be followed by one
     that loads older state.
   - Nothing resumes after a restart: `applying` becomes `uncertain`, other active
-    runs `failed/interrupted`. A reopened result is marked `details_lost`; say so
-    rather than show it as complete. Saved results not read yet are
+    runs `failed/interrupted`. A reopened result is marked `details_lost`, or
+    `from_report` where its saved report gave the details back; say so rather
+    than show it as complete. Saved results not read yet are
     `results-loading`, never missing. Listing saved runs without a coordinator reads private state
     and starts nothing.
   - A run that may still need recovery (`uncertain`, or `ready` and blocked by
@@ -1033,11 +1105,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Remote writes are the list `_REMOTE_WRITES`: approve a plan, answer, message,
     stop an agent, pause, resume, stop a run. Never apply, recover, discard,
     delete, clear, shut down, start a run or anything else that starts agent work
-    (retry, fix, move, verify), and never start the coordinator. A new action is
-    refused until it is listed.
+    (retry, fix, move, verify, ask for changes to a plan), and never start the
+    coordinator. A new action is refused until it is listed. Required checks and
+    saved run reports are host commands: give Studio no action for them.
   - A remote answer is checked against the question as the coordinator holds it:
     `once` only for a permission or a Python or npm package (whose approval
     covers the rest of the run, as everywhere), `deny` for anything, never `run`.
+    A planner's question can only be skipped: its answer joins the goal.
   - The profile limits this view, not full Studio, and a hand-made tunnel to a
     local launch is not limited: never document it as access control.
   - `--ssh --port N` without `--ssh-host`'s port hints binds N and N+1 or

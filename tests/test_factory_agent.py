@@ -14,7 +14,7 @@ import unittest.mock
 from pathlib import Path
 
 from oc_box import factory_agent, factory_relay, factory_result, factory_sandbox
-from test_factory_sandbox import HOME, namespaces_available
+from test_factory_sandbox import HOME, SYS_EXIT, namespaces_available
 
 
 GIT_ENV = {
@@ -239,7 +239,7 @@ class TeardownTests(unittest.TestCase):
             "open('/proc/self/setgroups', 'w').write('deny')\n"
             f"open('/proc/self/gid_map', 'w').write(f'{group} {{gid}} 1')\n"
             "threading.Thread(target=time.sleep, args=(20,)).start()\n"
-            "libc.syscall(60, 0)\n"
+            f"libc.syscall({SYS_EXIT}, 0)\n"
         )
         process = subprocess.Popen([sys.executable, "-c", code])
         self.addCleanup(process.wait)

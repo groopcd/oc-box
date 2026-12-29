@@ -23,6 +23,17 @@ else:
 
 # ---- transport ----------------------------------------------------------------
 CAPABILITY = "orchestrate"  # in the snapshot's capabilities
+# What else the snapshot's capabilities name, for options an older coordinator
+# would ignore rather than refuse.
+FEATURES = (
+    "required-checks",
+    "reviewer2",
+    "reviewer-web",
+    "reports",
+    "ask-first",
+    "revise",
+    "fix",
+)
 REQUEST_LIMIT = 16384
 REPLY_LIMIT = 64 * 1024
 LARGE_REPLY_LIMIT = 256 * 1024
@@ -39,6 +50,7 @@ READ_ACTIONS = (
 WRITE_ACTIONS = (
     "orch_start",
     "orch_approve",
+    "orch_revise",
     "orch_answer",
     "orch_message",
     "orch_stop_agent",
@@ -67,13 +79,19 @@ UNFINISHED_RUNS = 4
 ATTEMPTS = 3  # of a builder's or the resolver's task, the first included
 ROUNDS = 2  # fix rounds a run may have
 RUN_ROUNDS = 6  # rounds of every kind, fix rounds included
+COMMENTS = 12  # on diff lines and files, in one fix round
+PICKED = 10  # reviewer findings a fix round may be limited to
 EARLIER = 6  # earlier results whose objections are kept to be read
+REPLIES = 10  # final answers of a result's builders, resolver and fixers
 ROUND_REQUESTS, ROUND_TOKENS = 150, 4_000_000  # each round's own allowance
 KEPT_RUNS = 12
 RUN_AGENTS = 10
 TASKS = 6
 TASK_PATHS = 16
 CHECKS = 4
+REVISIONS = 5  # of a plan, at the user's comments
+DROPPED = 16  # commands of the planner's checks that revisions removed
+QUESTIONS = 4  # the planner may ask before its plan, shown as pending requests
 ARGS = 16
 PREPARE_COMMANDS = 4
 PENDING_REQUESTS = 4  # shown at once; more wait their turn
@@ -112,6 +130,9 @@ LATEST_BYTES = 120
 DETAIL_BYTES = 80
 FINDING_BYTES = 400
 REVIEW_NOTES_BYTES = 1000
+REPLY_SHOWN_BYTES = 2000  # of an agent's final answer in a result
+COMMENT_BYTES = 500  # of one comment on a diff line or file
+INSTRUCTION_BYTES = 16 * 1024  # what a fix round was asked, comments included
 LABEL_BYTES = 80
 FAILURE_BYTES = 200  # why an agent failed, or cannot be retried
 USAGE_BYTES = 100  # what an agent or a run used, in words
@@ -132,7 +153,13 @@ VARIABLE_BYTES, PROGRAM_BYTES, LEFT_OUT_BYTES = 64, 100, 300
 SERVICES_FILE = "services.json"
 # The runs whose checks the planner replaced, which ``STATE_FILE`` cannot say.
 REPLACED_FILE = "replaced-v1.json"
+ROUNDS_FILE = "rounds-v1.json"
 SERVICES = 32
+# Checks the user requires of every run; only the CLI changes it.
+REQUIRED_FILE = "required-checks.json"
+# Which of them each run's result passed, on which commit.
+VERIFIED_FILE = "required-verified.json"
+PROTECT = 8  # path globs of one required check
 STATE_LIMIT = 64 * 1024
 INLINE_DIFF_LIMIT = 128 * 1024
 OUTPUT_TAIL = 64 * 1024
@@ -209,7 +236,7 @@ REASONS = (
 )
 STAGES = ("plan", "build", "combine", "verify", "apply")
 STAGE_STATES = ("waiting", "active", "done", "failed")
-WARNINGS = ("uncommitted", "prepare", "skipped", "tools")
+WARNINGS = ("uncommitted", "prepare", "skipped", "tools", "sockets")
 _RULES, _RULE_BYTES = 500, 1000
 # The codes of factory_sandbox.REASONS, which also holds their text.
 UNAVAILABLE = (
@@ -223,7 +250,7 @@ UNAVAILABLE = (
     "layout",
     "setup",
 )
-REQUEST_KINDS = ("permission", "network", "package", "service")
+REQUEST_KINDS = ("permission", "network", "package", "service", "question")
 ASKED_KINDS = ("package", "service")  # what an agent asked for with its tool
 NOTE_KINDS = ("finding", "interface", "blocker", "question")  # from an agent
 MESSAGE_KIND = "message"  # from the user
@@ -245,6 +272,7 @@ FLAG_CATEGORIES = (
     "ignore-rules",
     "not-shown",
     "ignored",
+    "required-check",
 )
 CHECK_STATES = ("waiting", "running", "passed", "failed", "timeout")
 BASELINES = ("not-run", "passed", "failed")
@@ -281,6 +309,8 @@ WARNING_TEXT = {
     "prepare": "Installing dependencies failed; packages may be missing.",
     "skipped": "A task was skipped because its agent was stopped.",
     "tools": "Agents lack some of your tools; their timelines say which.",
+    "sockets": "Linux here is older than 7.1: agents and checks cannot listen or "
+    "connect on Unix sockets, so what needs that fails, even if the code is right.",
 }
 BLOCKER_TEXT = {
     "checks": "A check failed.",
@@ -311,6 +341,19 @@ REQUEST_WARNINGS = {
     "service": "Opens it to the whole run. A service that runs commands lets agents "
     "leave their sandbox.",
 }
+# What the form for a second reviewer model says.
+REVIEWER2_TEXT = "Its provider receives the changes and the project files it reads."
+# What the form and the run say where reviewer 2 has web access.
+REVIEWER_WEB_TEXT = (
+    "Reviewer 2 can fetch web pages. A page can mislead it, and it can send out "
+    "what it reads."
+)
+# The plan stage's detail while there is nothing else to say about the plan.
+PLAN_WAITS_TEXT = "Your approval"
+# Said where runs are removed from the list.
+REPORTS_KEPT_TEXT = "Saved run reports are kept."
+# How the notes of a review that had it start.
+HAD_WEB_TEXT = "Had web access."
 # Shown where the run was started with it.
 SYSTEM_INSTALLS_TEXT = "The supervisor may install system packages."
 KEPT_SUFFIX = "; changes kept"  # ends the summary of a run keeping failed work
@@ -324,6 +367,8 @@ UNWRITTEN_TEXT = (
 )
 # Said wherever a result without a single check is shown or applied.
 NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
+# Over what the agents that wrote the changes said when they finished.
+REPLIES_TEXT = "Final replies of the agents: their own claims, not checked"
 # Over the messages of fix rounds, which the reviewers were given too.
 ASKED_TEXT = "Instructions given to the fixer and reviewers"
 # Over the message of a fix round that was not adopted, to be sent again.
@@ -336,8 +381,17 @@ BASELINE_TEXT = {
 # For a check the planner changed or tried to drop after seeing it fail there.
 CHECK_REPLACED_TEXT = "The planner replaced"
 CHECK_RESTORED_TEXT = "The planner tried to drop this check, so it stays."
+# Before each check of an earlier plan that a revision removed.
+CHECK_DROPPED_TEXT = "Removed by a revision"
 # For a result's replaced check whose commands a restart lost.
 CHECK_LOST_TEXT = "The planner replaced a check; its commands were not kept."
+# Marks a check the user requires of every run.
+REQUIRED_TEXT = "yours"
+# Under one of those in a plan that fails on the unchanged code.
+REQUIRED_FAILS_TEXT = (
+    "The result can only be applied if the agents make your check pass, so the "
+    "run waits for your approval."
+)
 # A plan's list of the MCP servers builders get (``setup``).
 SERVERS_TITLE = "MCP servers for builders"
 SERVERS_WARNING = (
@@ -351,8 +405,14 @@ PROJECT_LOCAL_TEXT = ", from the project's config"
 LEFT_OUT_TITLE = "Not given to agents (a change needs a new run)"
 # For a result with ``details_lost``, reopened after a restart.
 DETAILS_LOST_TEXT = (
-    "Review and check details were not kept after a restart, and nothing can be "
-    "fixed, moved or verified again; read the diff."
+    "Review and check details, and any fix instructions, were not kept after a "
+    "restart, and nothing can be fixed, moved or verified again; read the diff."
+)
+# For a reopened result whose details its saved run report still held.
+FROM_REPORT_TEXT = (
+    "Review notes, findings, check output and fix instructions are from this run's "
+    "report, saved before Factory restarted. Agents' final replies were not kept, "
+    "and nothing can be fixed, moved or verified again."
 )
 # A builder or resolver that failed with one of these waits for the user; any
 # other reason ends the run.
@@ -604,6 +664,12 @@ def round_text(kind, fixes, outcome, why=""):
     return f"{text} {why}" if why else text
 
 
+def check_name(check):
+    """A check's name as screens show it, marking the user's own."""
+    mark = f" ({REQUIRED_TEXT})" if check.get("required") else ""
+    return check["name"] + mark
+
+
 def offered(run, kind):
     """The offer of a round of ``kind`` in a run view, or None."""
     return next((o for o in run.get("offers", ()) if o["action"] == kind), None)
@@ -704,6 +770,25 @@ def _base(value):
 
 
 _ARGV = _list(_text(ARG_BYTES), ARGS, least=1)
+_SIDES = ("new", "old")  # of a diff: "old" names a line that was removed
+_COMMENTS = _list(
+    _object(
+        {
+            "path": _text(PATH_BYTES, empty=False),
+            "side": _choice(_SIDES),
+            "line": _null_or(_int(1, 10**9)),  # None: about the whole file
+            "text": _text(COMMENT_BYTES, empty=False),
+        },
+        lambda comment: comment["line"] is not None or comment["side"] == "new",
+    ),
+    COMMENTS,
+    least=1,
+)
+# One finding of the result's reviews, numbered from 1 as shown.
+_FINDING_PICK = _object(
+    {"agent_id": _choice(REVIEWER_IDS), "number": _int(1, FINDINGS)}
+)
+_PICKS = _list(_FINDING_PICK, PICKED, least=1)
 _RUN_REQUEST = {"run_id": _match(RUN_ID)}
 _AGENT_REQUEST = {**_RUN_REQUEST, "agent_id": _choice(AGENT_IDS)}
 _OFFSET = {"offset": _int()}
@@ -732,6 +817,11 @@ _REQUESTS = {
         "source": _choice(SOURCES),
     },
     "orch_approve": {**_RUN_REQUEST, "plan_revision": _int(1)},
+    "orch_revise": {
+        **_RUN_REQUEST,
+        "plan_revision": _int(1),
+        "comment": _text(MESSAGE_BYTES, lines=True, empty=False),
+    },
     "orch_answer": {
         **_RUN_REQUEST,
         "request_id": _match(PENDING_ID),
@@ -786,23 +876,34 @@ _REQUESTS = {
 }
 
 
+# (action, key, check) of the keys a request may leave out, so that older clients
+# need not send them.
+OPTIONAL = (
+    ("orch_start", "system_installs", _bool),
+    # Sent only for another model than the first reviewer's.
+    ("orch_start", "reviewer2_model", _match(MODEL)),
+    ("orch_start", "reviewer_web", _yes),
+    ("orch_start", "ask_first", _yes),
+    ("orch_fix", "comments", _COMMENTS),
+    ("orch_fix", "findings", _PICKS),
+    ("orch_apply", "ack_replaced", _bool),
+    # The rounds the result was read with, once the run has had any.
+    ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
+    # Ask for newer keys of a run view, which an older client would refuse.
+    ("orch_run", "extras", _yes),
+    ("orch_run", "rounds", _yes),
+    ("orch_run", "replies", _yes),
+)
+
+
 def valid_request(action, payload):
     if not isinstance(action, str) or action not in _REQUESTS:
         return False
     fields = _REQUESTS[action]
     if action == "orch_models" and type(payload) is dict and "model" in payload:
         fields = {"model": _match(MODEL)}  # one model's entries, variants included
-    # Optional, so that older clients need not send them.
     if type(payload) is dict:
-        for name, key, check in (
-            ("orch_start", "system_installs", _bool),
-            ("orch_apply", "ack_replaced", _bool),
-            # The rounds the result was read with, once the run has had any.
-            ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
-            # Ask for newer keys of a run view, which an older client would refuse.
-            ("orch_run", "extras", _yes),
-            ("orch_run", "rounds", _yes),
-        ):
+        for name, key, check in OPTIONAL:
             if action == name and key in payload:
                 fields = {**fields, key: check}
     return _object(fields)(payload)
@@ -878,14 +979,30 @@ def _has_command(check):
 _PLAN_CHECKS = _list(_object(_CHECK_FIELDS, _has_command), CHECKS, unique=("name",))
 
 
+_REQUIRED = _object(
+    {**_CHECK_FIELDS, "protect": _list(_PATH, PROTECT, unique=True)}, _has_command
+)
+
+
+def required_check(value):
+    """Whether ``value`` is a check the user requires, as saved. It is shown as
+    written: nothing in it may need an escape."""
+    return _REQUIRED(value) and all(
+        visible(text, raw=True) == text
+        for text in (value["name"], *value["argv"], *value["protect"])
+    )
+
+
 def _viewed_check(value):
     # ``baseline`` says how it did on the unchanged code; an older coordinator
-    # sends none. ``replaced`` is the command the planner changed, and
-    # ``restored`` marks one it left out of its revision.
+    # sends none. ``replaced`` is the command the planner changed,
+    # ``restored`` marks one it left out of its revision and ``required`` one of
+    # the user's own.
     optional = {
         "baseline": _choice(BASELINES),
         "replaced": _ARGV,
         "restored": _bool,
+        "required": _yes,
     }
     fields = _CHECK_FIELDS
     if type(value) is dict:
@@ -920,9 +1037,14 @@ _PLAN_FIELDS = {
 
 def _PLAN_VIEW(value):
     # ``setup`` lists the builders' MCP servers; an older coordinator sends none.
+    # ``dropped`` are checks that a revision removed, sent once there are any.
     fields = _PLAN_FIELDS
-    if type(value) is dict and "setup" in value:
-        fields = {**fields, "setup": _SETUP}
+    if type(value) is dict:
+        optional = {
+            "setup": _SETUP,
+            "dropped": _list(_object(_CHECK_FIELDS, _has_command), DROPPED, least=1),
+        }
+        fields = fields | {key: optional[key] for key in optional if key in value}
     return _object(fields)(value)
 
 
@@ -994,7 +1116,8 @@ _NOTE = _object(
 
 
 def _result_check(value):
-    # ``replaced`` is the command the planner changed; empty once a restart lost it.
+    # ``replaced`` is the command the planner changed; empty once a restart lost
+    # it. ``required`` marks one of the user's own.
     fields = {
         "name": _text(NAME_BYTES, empty=False),
         "argv": _list(_text(ARG_BYTES), ARGS),
@@ -1002,66 +1125,65 @@ def _result_check(value):
         "baseline": _choice(BASELINES),
         "exit": _null_or(_int(-255, 255)),
     }
-    if type(value) is dict and "replaced" in value:
-        fields = {**fields, "replaced": _list(_text(ARG_BYTES), ARGS)}
+    if type(value) is dict:
+        optional = {"replaced": _list(_text(ARG_BYTES), ARGS), "required": _yes}
+        fields |= {key: optional[key] for key in optional if key in value}
     return _object(fields)(value)
 
 
-_RESULT_FIELDS = (
-    {
-        "head": _match(OBJECT_ID),
-        "files": _list(
-            _object(
-                {
-                    "path": _PATH,
-                    "status": _choice(FILE_STATUSES),
-                    "added": _COUNT,
-                    "removed": _COUNT,
-                }
-            ),
-            FILES,
-        ),
-        "files_total": _int(),
-        "flags": _list(
-            _object({"path": _PATH, "category": _choice(FLAG_CATEGORIES)}), FLAGS
-        ),
-        "flags_total": _int(),
-        "conflicts": _list(_PATH, CONFLICTS),
-        "checks": _list(_result_check, CHECKS, unique=("name",)),
-        "reviews": _list(
-            _object(
-                {
-                    "agent_id": _choice(REVIEWER_IDS),
-                    "decision": _choice(DECISIONS),
-                    "findings": _list(
-                        _object(
-                            {
-                                "path": _text(PATH_BYTES),
-                                "line": _null_or(_int()),  # None or 0: no line
-                                "text": _text(FINDING_BYTES, lines=True),
-                            }
-                        ),
-                        FINDINGS,
-                    ),
-                    "notes": _text(REVIEW_NOTES_BYTES, lines=True),
-                }
-            ),
-            len(REVIEWER_IDS),
-            unique=("agent_id",),
-        ),
-        # Findings, notes and what the checks ran and printed are only in memory.
-        "details_lost": _bool,
-        "apply": _object(
+_RESULT_FIELDS = {
+    "head": _match(OBJECT_ID),
+    "files": _list(
+        _object(
             {
-                "allowed": _bool,
-                "needs": _list(_choice(APPLY_NEEDS), len(APPLY_NEEDS), unique=True),
-                "blockers": _list(
-                    _choice(APPLY_BLOCKERS), len(APPLY_BLOCKERS), unique=True
-                ),
+                "path": _PATH,
+                "status": _choice(FILE_STATUSES),
+                "added": _COUNT,
+                "removed": _COUNT,
             }
         ),
-    }
-)
+        FILES,
+    ),
+    "files_total": _int(),
+    "flags": _list(
+        _object({"path": _PATH, "category": _choice(FLAG_CATEGORIES)}), FLAGS
+    ),
+    "flags_total": _int(),
+    "conflicts": _list(_PATH, CONFLICTS),
+    "checks": _list(_result_check, CHECKS, unique=("name",)),
+    "reviews": _list(
+        _object(
+            {
+                "agent_id": _choice(REVIEWER_IDS),
+                "decision": _choice(DECISIONS),
+                "findings": _list(
+                    _object(
+                        {
+                            "path": _text(PATH_BYTES),
+                            "line": _null_or(_int()),  # None or 0: no line
+                            "text": _text(FINDING_BYTES, lines=True),
+                        }
+                    ),
+                    FINDINGS,
+                ),
+                "notes": _text(REVIEW_NOTES_BYTES, lines=True),
+            }
+        ),
+        len(REVIEWER_IDS),
+        unique=("agent_id",),
+    ),
+    # Findings, notes and what the checks ran and printed are only in memory.
+    "details_lost": _bool,
+    "apply": _object(
+        {
+            "allowed": _bool,
+            "needs": _list(_choice(APPLY_NEEDS), len(APPLY_NEEDS), unique=True),
+            "blockers": _list(
+                _choice(APPLY_BLOCKERS), len(APPLY_BLOCKERS), unique=True
+            ),
+        }
+    ),
+}
 _RESULT = _object(_RESULT_FIELDS)
 
 
@@ -1074,29 +1196,54 @@ def _offer(value):
     elif type(value) is dict and value.get("action") not in ROUND_KINDS:
         fields = {"action": _choice(OFFERS), "agent_id": _choice(AGENT_IDS)}
     return _object(fields, optional=optional)(value)
+
+
+# Reviews of results a round replaced, and of rounds not adopted.
+_EARLIER = _list(
+    _object({"round": _int(0, RUN_ROUNDS), "reviews": _RESULT_FIELDS["reviews"]}),
+    EARLIER,
+)
+_WARNING_CODES = _list(_choice(WARNINGS), len(WARNINGS), unique=True)
+# What a result says about its rounds besides its reviews. After a restart
+# these come from the run's saved report.
+_HISTORY_FIELDS = {
+    # The commit the agents started from, once the result was moved.
+    "moved_from": _null_or(_match(OBJECT_ID)),
+    # What the fix rounds behind this result were asked, in order.
+    "asked": _list(_text(INSTRUCTION_BYTES, lines=True), ROUNDS),
+    # Of the last fix round, where it was not adopted: "" otherwise, and
+    # its comments and picked findings only where it had them.
+    "unused_message": _text(MESSAGE_BYTES, lines=True),
+    "unused_comments": _COMMENTS,
+    "unused_findings": _PICKS,
+    # What the last adopted fix round changed.
+    "round_files": _list(_PATH, FILES),
+    "round_files_total": _int(),
+}
+_HISTORY = _object(
+    # Why the latest round kept the previous result, and the run's warnings.
+    {"why": _text(FAILURE_BYTES), "warnings": _WARNING_CODES},
+    optional=_HISTORY_FIELDS,
+)
 _VIEWED_RESULT = _object(
     _RESULT_FIELDS,
     optional={
-        # Reviews of results a round replaced, and of rounds not adopted.
-        "earlier": _list(
+        "earlier": _EARLIER,
+        # Details read back from the run's saved report, after a restart.
+        "from_report": _yes,
+        **_HISTORY_FIELDS,
+        "replies": _list(
             _object(
-                {"round": _int(0, RUN_ROUNDS), "reviews": _RESULT_FIELDS["reviews"]}
+                {
+                    "agent_id": _choice(AGENT_IDS),
+                    "name": _text(NAME_BYTES, empty=False),
+                    "text": _text(REPLY_SHOWN_BYTES, lines=True, empty=False),
+                }
             ),
-            EARLIER,
+            REPLIES,
         ),
-        # The commit the agents started from, once the result was moved.
-        "moved_from": _null_or(_match(OBJECT_ID)),
-        # What the fix rounds behind this result were asked, in order.
-        "asked": _list(_text(MESSAGE_BYTES, lines=True), ROUNDS),
-        # Of the last fix round, where it was not adopted: "" otherwise.
-        "unused_message": _text(MESSAGE_BYTES, lines=True),
-        # What the last adopted fix round changed.
-        "round_files": _list(_PATH, FILES),
-        "round_files_total": _int(),
         "dropped": _list(
-            _object(
-                {"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}
-            ),
+            _object({"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}),
             TASKS,
             unique=("id",),
         ),
@@ -1110,8 +1257,12 @@ _RUN_FIELDS = {
     "approval": _choice(APPROVALS),
     "permissions": _choice(PERMISSIONS),
     "max_agents": _int(MIN_AGENTS, MAX_AGENTS),
-    "models": _object({role: _match(MODEL) for role in ROLES}),
-    "warnings": _list(_choice(WARNINGS), len(WARNINGS), unique=True),
+    # ``reviewer2`` only where the second reviewer has a model of its own.
+    "models": _object(
+        {role: _match(MODEL) for role in ROLES},
+        optional={"reviewer2": _match(MODEL)},
+    ),
+    "warnings": _WARNING_CODES,
     "truncated": _bool,
     "stages": _list(
         _object(
@@ -1137,6 +1288,7 @@ _viewed_run = _object(
     optional={
         # Present only in a run started with it.
         "system_installs": _bool,
+        "reviewer_web": _yes,
         "usage": _null_or(
             _object({**_USED, "max_requests": _int(), "max_tokens": _int()})
         ),
@@ -1233,9 +1385,16 @@ def valid_result(result):
     return _RESULT(result)
 
 
+def valid_restored(result, earlier, history):
+    """A result, its earlier objections and what it says of its rounds, as read
+    back from a saved report."""
+    return _RESULT(result) and _EARLIER(earlier) and _HISTORY(history)
+
+
 def request_answers(request):
-    """The answers a pending request view can take."""
-    if request["kind"] in ASKED_KINDS:
+    """The answers a pending request view can take. A planner's question is
+    answered with text (``once``) or skipped (``deny``)."""
+    if request["kind"] in (*ASKED_KINDS, "question"):
         return ("once", "deny")
     message = request["message"] if request["kind"] == "permission" else ""
     if message == HIDDEN_NOTICE:
@@ -1252,6 +1411,55 @@ def valid_note(to, kind, text):
         and _choice(NOTE_KINDS)(kind)
         and is_text(text, NOTE_BYTES, lines=True, empty=False)
     )
+
+
+# ---- comments on a result ------------------------------------------------------
+_LINE_COMMENT = re.compile(r"(.+?):(old:)?([1-9][0-9]{0,8}): (.*\S.*)")
+_FILE_COMMENT = re.compile(r"([^:]+): (.*\S.*)")
+_PICK = re.compile(r"(r[12]):([1-9][0-9]?)")
+COMMENT_FORMAT = "path:12: text, path:old:12: text (a removed line) or path: text"
+
+
+def parse_comments(text):
+    """``(comments, "")`` from lines as ``COMMENT_FORMAT`` shows, blank ones
+    skipped, or ``(None, problem)``."""
+    comments = []
+    for line in filter(str.strip, text.split("\n")):
+        if match := _LINE_COMMENT.fullmatch(line):
+            path, old, number, said = match.groups()
+            side, number = "old" if old else "new", int(number)
+        elif match := _FILE_COMMENT.fullmatch(line):
+            path, said = match.groups()
+            side, number = "new", None
+        else:
+            return None, f"Write each comment as {COMMENT_FORMAT}."
+        comments.append(
+            {"path": path, "side": side, "line": number, "text": said.strip()}
+        )
+    if not _COMMENTS(comments):
+        return None, (
+            f"Give 1 to {COMMENTS} comments, each of at most {COMMENT_BYTES} bytes "
+            f"on a path of at most {PATH_BYTES}."
+        )
+    return comments, ""
+
+
+def parse_finding(text):
+    """``r1:2`` as a picked finding, or None."""
+    match = _PICK.fullmatch(text)
+    if not match:
+        return None
+    pick = {"agent_id": match[1], "number": int(match[2])}
+    return pick if _FINDING_PICK(pick) else None
+
+
+def comment_line(comment):
+    """A comment as ``parse_comments`` reads it."""
+    where = comment["path"]
+    if comment["line"] is not None:
+        old = "old:" if comment["side"] == "old" else ""
+        where += f":{old}{comment['line']}"
+    return f"{where}: {comment['text']}"
 
 
 # ---- the planner's reply ------------------------------------------------------
@@ -1298,6 +1506,9 @@ def shown_plan(plan):
             for task in plan["tasks"]
         ],
         "checks": _shown_checks(plan["checks"]),
+        **(
+            {"dropped": _shown_checks(plan["dropped"])} if "dropped" in plan else {}
+        ),
     }
 
 
@@ -1428,9 +1639,7 @@ def permission_rules(value):
             for word in (action, resource)
         ):
             return None
-        rules.append(
-            {"action": action, "resource": resource, "effect": item["effect"]}
-        )
+        rules.append({"action": action, "resource": resource, "effect": item["effect"]})
     return rules
 
 
@@ -1439,6 +1648,14 @@ def plan_problem(reply):
     value = _plan_value(reply)
     if value is None:
         return "There is no readable JSON object in it, or the reply is too long."
+    if type(value) is dict and "questions" in value:
+        if parse_questions(reply) is not None:
+            return "Ask no questions now; reply with the plan."
+        return (
+            f"Ask 1 to {QUESTIONS} questions of at most {PROMPT_BYTES} bytes each in "
+            "an object with exactly the keys version and questions, or reply with "
+            "the plan."
+        )
     keys = ("version", "title", "summary", "tasks", "checks")
     if type(value) is not dict or set(value) != set(keys):
         return f"The object needs exactly the keys {', '.join(keys)}."
@@ -1515,6 +1732,25 @@ def parse_checks(reply):
     return checks
 
 
+_QUESTION = _text(PROMPT_BYTES, empty=False)
+
+
+def parse_questions(reply):
+    """The planner's questions, in place of its plan, or None."""
+    value = _plan_value(reply)
+    if not (
+        type(value) is dict
+        and value.keys() == {"version", "questions"}
+        and type(value["version"]) is int
+        and value["version"] == 1
+        and _list(_QUESTION, QUESTIONS, least=1)(value["questions"])
+        # Each is shown whole.
+        and all(_QUESTION(visible(q, prose=True, raw=True)) for q in value["questions"])
+    ):
+        return None
+    return value["questions"]
+
+
 _VERDICT = _object(
     {
         "decision": _choice(("approve", "refuse", "suggest")),
@@ -1584,6 +1820,8 @@ def fit_run(run):
     for check in result.get("checks", []):
         replace(check, "argv", [])  # the plan holds the same commands
     trim(result.get("round_files", []))
+    for reply in result.get("replies", []):
+        replace(reply, "text", clip(reply["text"], 200, lines=True, shown=True))
     for entry in result.get("earlier", []):
         for review in entry["reviews"]:
             trim(review["findings"])

@@ -151,15 +151,16 @@ class OwnerMenu:
             print(
                 "oc-box: Factory changes still wait for you and are saved. Their "
                 "review notes and check output are kept only while the workspace "
-                "runs, so apply or discard them (or read those) before stopping "
-                "it. After a stop, open the workspace again to apply or discard.",
+                "runs, unless saved run reports are on, so apply or discard them "
+                "(or read those) before stopping it. After a stop, open the "
+                "workspace again to apply or discard.",
                 flush=True,
             )
         if any(protocol.keeps_work(run) for run in rows):
             print(
                 "oc-box: A Factory run whose checks failed keeps its work until you "
                 "discard it. Its review notes and check output are kept only while "
-                "the workspace runs.",
+                "the workspace runs, unless saved run reports are on.",
                 flush=True,
             )
         if started:

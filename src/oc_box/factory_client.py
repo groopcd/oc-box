@@ -23,6 +23,12 @@ REQUEST_LIMIT = 4096
 REPLY_LIMIT = 64 * 1024
 STATUS_REPLY_LIMIT = 96 * 1024
 VERSION = 1
+# Options of a request that a coordinator from before them calls invalid.
+NEWER_OPTIONS = {
+    "orch_start": ("reviewer2_model", "reviewer_web", "ask_first"),
+    "orch_fix": ("comments", "findings"),
+}
+NEWER_ACTIONS = ("orch_revise",)
 
 ERRORS = {
     "unavailable": "Factory is not available for this workspace.",
@@ -44,6 +50,8 @@ ERRORS = {
     "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
     "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
     "request-gone": "That question no longer waits for an answer.",
+    "answer-required": "Type your answer, or deny to skip the question.",
+    "revisions-used": "This plan has had all 5 revisions. Approve it or stop the run.",
     "request-hidden": "'run' is not offered for this request, so nothing was allowed. Answer once, or deny.",
     "request-unreadable": "Not all of this request can be shown, so nothing was allowed. It can only be denied.",
     "request-later": "That question is not shown yet. Answer the ones shown first.",
@@ -55,6 +63,7 @@ ERRORS = {
     "message-required": "No check failed and no reviewer asked for changes, so say "
     "what to change.",
     "rounds-used": "This run has had both of its fix rounds.",
+    "bad-comment": "A comment names a file or line that is not in this result's diff, or a finding that is not in its reviews. Read the result again.",
     "no-rounds-left": "This run has had all 6 rounds, so no more can be started.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
     "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
@@ -70,6 +79,9 @@ ERRORS = {
     "workspace-stopped": "The workspace container is not running.",
     "owner-required": "Open the workspace with 'oc-box start' first.",
     "ack-required": "Confirm the flagged files, replaced checks and review objections before applying.",
+    "orch-checks": "The workspace's required checks cannot be read, so nothing was started or applied. See 'oc-box factory checks' on the host.",
+    "required-limit": "A workspace requires at most 4 checks. Remove one first.",
+    "checks-changed": "The required checks changed since this run verified its changes, so they cannot be applied. Start a new run, or restore the checks.",
 }
 
 
@@ -229,7 +241,9 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
     except FactoryError as error:
         # One from before these keys calls the request invalid; reading again
         # without the newest of them changes nothing.
-        newer = next((key for key in ("rounds", "extras") if key in payload), None)
+        newer = next(
+            (key for key in ("replies", "rounds", "extras") if key in payload), None
+        )
         if error.code == "invalid" and action == "orch_run" and newer:
             fewer = {key: value for key, value in payload.items() if key != newer}
             return orch(
@@ -242,6 +256,15 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
         # An older coordinator calls every action it does not know invalid.
         if error.code == "invalid" and _lacks_orchestrator(workspace_id, state_root):
             raise FactoryError("orch-unsupported") from None
+        if (
+            error.code == "invalid"
+            and _sent(payload)  # not one too large to send at all
+            and (
+                action in NEWER_ACTIONS
+                or any(key in payload for key in NEWER_OPTIONS.get(action, ()))
+            )
+        ):
+            raise FactoryError("orch-outdated") from None
         # It takes a newer action for a legacy one, refused without its window.
         if action in ("orch_delete", "orch_clear") and error.code in (
             "invalid",
@@ -258,6 +281,12 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
     ):
         raise FactoryError("unverified")
     return data
+
+
+def _sent(payload):
+    """Whether a request with ``payload`` fits what is sent, its envelope included."""
+    size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+    return size < factory_orch_protocol.REQUEST_LIMIT - 512
 
 
 def _lacks_orchestrator(workspace_id, state_root):

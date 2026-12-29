@@ -1050,15 +1050,15 @@ class Engine:
             # Keeps the folder while agents' own folders come and go.
             with open(os.path.join(self.run_dir, "run"), "a"):
                 pass
-        sandbox = None
+        sandbox, sockets = None, True
         try:
-            factory_sandbox.check_host()
+            sockets = factory_sandbox.unix_sockets(factory_sandbox.check_host())
             factory_sandbox.check_layout(
                 os.path.join(self.run_dir, "agent", "box"), self.project, self.home
             )
         except factory_sandbox.Refused as refused:
             sandbox = refused.code
-        return {"home": self.home, "sandbox": sandbox}
+        return {"home": self.home, "sandbox": sandbox, "unix_sockets": sockets}
 
     def _catalog(self, wanted=()):
         if self.workspace is None:
@@ -1229,6 +1229,7 @@ class Engine:
         ``network`` true gives open network access, plus the ``services``
         (``[host, port]``) enabled for the run; ``"ask"`` gives HTTPS to the
         approved ``hosts`` and asks about others; otherwise there is none.
+        ``local`` false gives no local service, also none enabled for the run.
         ``setup`` true gives the workspace's OpenCode setup, with the local MCP
         servers named in ``keyed`` allowed their environment variables, or with
         ``mcp`` false none of its MCP servers.
@@ -1307,7 +1308,7 @@ class Engine:
             route,
             home=self.home,
             network="open" if network is True else None,
-            services=self.services,
+            services=self.services if args.get("local", True) else (),
             public=self.host_networks.public,
             config_extra=config,
             env_extra=env,

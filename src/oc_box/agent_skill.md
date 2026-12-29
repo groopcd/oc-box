@@ -101,6 +101,7 @@ type part of the workspace ID; never suggest `--yes` to skip that.
 
 Factory has more pages: references/commands/factory-the-factory-screens.md,
 references/commands/factory-requirements.md,
+references/commands/factory-linux-6-12-to-7-0.md,
 references/commands/factory-starting-a-run.md,
 references/commands/factory-plan-approval-and-permissions.md,
 references/commands/factory-network-and-notes.md,
@@ -110,6 +111,8 @@ references/commands/factory-following-and-steering-a-run.md,
 references/commands/factory-alerts.md,
 references/commands/factory-over-ssh-and-from-a-phone.md,
 references/commands/factory-checks-reviews-and-apply.md,
+references/commands/factory-required-checks.md,
+references/commands/factory-saved-run-reports.md,
 references/commands/factory-fix-rounds.md,
 references/commands/factory-moving-and-verifying-again.md,
 references/commands/factory-closing-quitting-and-stopping.md,
@@ -177,6 +180,26 @@ AGENT_ID` (at most three attempts per task), `stop-agent RUN_ID AGENT_ID` to dro
 the task, or `stop-run`, which loses the finished tasks' work:
 references/commands/factory-following-and-steering-a-run.md.
 
+**Require checks of every Factory run.** `oc-box factory checks --add NAME --
+CMD [ARG]...`, on the host: without a reported pass nothing is applied. Say that
+the workspace container reports the verdicts, so a hostile workspace could report
+a pass: references/commands/factory-required-checks.md.
+
+**Review or steer a Factory run differently.** `factory goal` takes `--reviewer2
+MODEL` (that provider receives the code too), `--reviewer-web` (that reviewer
+alone may fetch pages, and can send out what it reads) and `--ask-first`
+(questions before the plan, answered with `factory answer`). `revise-plan
+RUN_ID` changes a waiting plan; `fix` takes `--comments --head` for lines of the
+diff or `--finding` for single objections. The screens offer the same:
+references/commands/factory-starting-a-run.md,
+references/commands/factory-plan-approval-and-permissions.md and
+references/commands/factory-fix-rounds.md.
+
+**Keep Factory review notes, check output and fix instructions across a
+restart.** They end with the coordinator, which a stop or quit ends, unless `oc-box factory reports --on`
+was run on the host before the result became ready. Reports are saved
+unencrypted, as written: references/commands/factory-saved-run-reports.md.
+
 **Move to another computer.** Exit OpenCode, then:
 
 1. `oc-box backup --host --project PATH --output FILE.ocbox`
@@ -218,7 +241,9 @@ holds a one-use token.
   `oc-box preferences --factory-alerts off` turns it off.
 - In Studio over SSH (`oc-box web --ssh` or `--ssh-host`), also from a phone,
   Factory follows and steers runs. Starting, applying, recovering, discarding and
-  anything that starts more agent work are done on the computer itself. For a
+  anything that starts more agent work are done on the computer itself, as are
+  answering a planner's question, which can only be skipped there, and comments
+  on a plan or diff. For a
   tunnel to save, `oc-box web --ssh --port N` uses ports N and N+1.
 
 **Timing**

@@ -25,7 +25,7 @@ _PAGES = ("orch_models", "orch_diff", "orch_output", "orch_transcript")
 # Studio never shuts the coordinator down, and has no control to remove runs.
 _HOST_ONLY = ("orch_shutdown", "orch_delete", "orch_clear")
 _WRITES = tuple(a for a in protocol.WRITE_ACTIONS if a not in _HOST_ONLY)
-_TYPED = ("goal", "message", "text")
+_TYPED = ("goal", "message", "text", "comment")
 # The writes of a remote launch. Everything else, and starting the coordinator,
 # is refused: a list of its own, so that a new action is not offered by itself.
 _REMOTE_WRITES = (
@@ -41,12 +41,17 @@ HOST_ONLY_TEXT = "Over SSH, do this on the computer that runs oc-box."
 DENY_ONLY_TEXT = (
     "Over SSH this can only be denied. Approve it on the computer that runs oc-box."
 )
+SKIP_ONLY_TEXT = (
+    "Over SSH this question can only be skipped. Answer it on the computer that "
+    "runs oc-box."
+)
 
 
 def remote_answers(kind, action):
     """What a remote launch may answer a question with: never "for this run",
     and no root install, local service or website. A Python or npm package may be
-    approved, which as everywhere covers the rest of the run."""
+    approved, which as everywhere covers the rest of the run. A planner's
+    question, whose answer becomes part of the goal, can only be skipped."""
     if kind == "permission" or (kind == "package" and action in ("python", "npm")):
         return ("once", "deny")
     return ("deny",)
@@ -62,6 +67,20 @@ def _answers(request, remote):
 
 def _host_only():
     return {"status": "refused", "code": "host-only", "message": HOST_ONLY_TEXT}
+
+
+def _typed(key, value):
+    """Typed text, tidied before it is validated."""
+    if key in _TYPED and isinstance(value, str):
+        return protocol.normalize(value)
+    if key == "comments" and isinstance(value, list):
+        return [
+            {**item, "text": protocol.normalize(item["text"])}
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+            else item
+            for item in value
+        ]
+    return value
 
 
 def _request(text, workspace_id):
@@ -98,6 +117,10 @@ def _words(run, remote=False):
     kept = protocol.keeps_work(run)
     setup = (run.get("plan") or {}).get("setup")
     option = [protocol.SYSTEM_INSTALLS_TEXT] if run.get("system_installs") else []
+    if second := (run.get("models") or {}).get("reviewer2"):
+        option.append(f"Second reviewer: {second}. {protocol.REVIEWER2_TEXT}")
+    if run.get("reviewer_web"):
+        option.append(protocol.REVIEWER_WEB_TEXT)
     return {
         "reason": reason,
         # Set only for a failed run whose work stays until it is discarded.
@@ -117,14 +140,23 @@ def _words(run, remote=False):
         "check_replaced": protocol.CHECK_REPLACED_TEXT,
         "check_restored": protocol.CHECK_RESTORED_TEXT,
         "check_lost": protocol.CHECK_LOST_TEXT,
+        "check_dropped": protocol.CHECK_DROPPED_TEXT,
+        "required": protocol.REQUIRED_TEXT,
+        "required_fails": protocol.REQUIRED_FAILS_TEXT,
+        "replies": protocol.REPLIES_TEXT,
         "conflicts": (
             f"Conflicts, {protocol.conflict_outcome(run)}"
             if result.get("conflicts")
             else ""
         ),
         "setup": protocol.setup_sections(setup) if setup else [],
+        # Where the details are not those of the run: gone, or read from a report.
         "details_lost": (
-            protocol.DETAILS_LOST_TEXT if result.get("details_lost") else ""
+            protocol.DETAILS_LOST_TEXT
+            if result.get("details_lost")
+            else protocol.FROM_REPORT_TEXT
+            if result.get("from_report")
+            else ""
         ),
         # Which answers each question can take: not all of it may be showable.
         "answers": {
@@ -132,7 +164,9 @@ def _words(run, remote=False):
         },
         # Why a remote launch is offered fewer.
         "deny_only": {
-            request["id"]: DENY_ONLY_TEXT
+            request["id"]: (
+                SKIP_ONLY_TEXT if request["kind"] == "question" else DENY_ONLY_TEXT
+            )
             for request in run["requests"]
             if remote
             and "once" in protocol.request_answers(request)
@@ -190,6 +224,11 @@ def _view(client, state_root, path, workspace_id, generation, payload, remote):
         "run": None,
         "unchanged": False,
         "words": None,
+        # Wording of the start form, which shows before any run.
+        "form": {
+            "reviewer2": protocol.REVIEWER2_TEXT,
+            "reviewer_web": protocol.REVIEWER_WEB_TEXT,
+        },
     }
     row = next((row for row in snapshot["runs"] if row["id"] == run_id), None)
     if row is None:
@@ -200,7 +239,7 @@ def _view(client, state_root, path, workspace_id, generation, payload, remote):
         run = client.orch(
             workspace_id,
             "orch_run",
-            {"run_id": run_id, "extras": True, "rounds": True},
+            {"run_id": run_id, "extras": True, "rounds": True, "replies": True},
             state_root=state_root,
             generation=snapshot["generation"],
         )["run"]
@@ -273,12 +312,7 @@ def write(client, box, path, data, workspace_id, text, *, access):
         return {"status": "refused"}
     if remote and action not in _REMOTE_WRITES:
         return _host_only()
-    payload = {
-        key: protocol.normalize(value)
-        if key in _TYPED and isinstance(value, str)
-        else value
-        for key, value in payload.items()
-    }
+    payload = {key: _typed(key, value) for key, value in payload.items()}
     if __package__:
         from . import factory_orch_daemon
     else:

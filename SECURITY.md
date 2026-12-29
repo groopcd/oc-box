@@ -60,7 +60,17 @@ builders the command lines and environment variables of the local MCP servers yo
 list. They can reach any public website or server, so anything they can read can be sent there as well as
 to the model provider, and web searches go to Exa unless you name another
 provider. Model keys, uncommitted and ignored files and the rest of your home,
-except language toolchains, stay outside. Known gaps are listed in the
+except language toolchains, stay outside. An optional second reviewer can be let
+fetch web pages, and can then send out what it reads. Saved run reports, off
+unless you turn them on from the host, keep goals, plans, your comments, check
+output and review results unencrypted in oc-box's private state on your
+computer. That text is saved as written, so a report holds any secret it quotes.
+While reports are on, one also brings a result's review notes, check output and
+fix instructions back to the screens after a restart, to be read only: it never changes what may
+be applied.
+Check verdicts, those of your required checks too, are reported by Factory inside
+the workspace container: a hostile program there could report a pass, a known,
+accepted limit. Known gaps are listed in the
 [CLI reference](docs/cli.md#factory--sandbox-limits-and-what-is-not-protected).
 
 A Factory alert is one of four fixed sentences, with nothing from a run. In

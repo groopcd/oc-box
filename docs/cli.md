@@ -2117,18 +2117,50 @@ The orchestrator needs:
 * An OpenCode 2.x workspace, opened with `oc-box start` or `oc-box web`.
 * A project folder that is the top folder of a Git repository with at least one
   commit.
-* On the host, Linux 7.1 or later on x86_64, with Landlock enabled (ABI 9 or
-  later). The container uses the host kernel; check with `uname -r`.
+* On the host, Linux 6.12 or later on x86_64 or arm64, with Landlock enabled.
+  The container uses the host kernel; check with `uname -r`. Before Linux 7.1
+  agents cannot listen or connect on Unix sockets; see
+  `factory — Linux 6.12 to 7.0`.
 * A rootless Podman workspace container that allows its user to create
   unprivileged user namespaces, private mounts and networks, and a system call
   filter.
 * A model agents can use; see `factory — models, sign-ins and spending`.
 
 There is no weaker fallback. If any part of the sandbox cannot be set up, the run
-fails with a fixed reason, for example that the agent sandbox needs Linux 7.1 or
+fails with a fixed reason, for example that the agent sandbox needs Linux 6.12 or
 later, and no agent runs. `auto` permissions and starting right away change
-nothing about this. The orchestrator has been exercised with rootless Podman on
-openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+nothing about this. Whole runs have been exercised with rootless Podman on
+openSUSE Tumbleweed only. The agent sandbox was also checked inside workspaces
+on Debian 13 and Ubuntu 26.04 hosts. Other systems may restrict user namespaces.
+
+Ubuntu restricts them for ordinary programs through AppArmor. On 26.04 that does
+not stop a rootless Podman workspace, whose runtime `crun` is allowed to use
+them. Where such a restriction does apply to the workspace, the run fails saying
+that the sandbox needs unprivileged user namespaces.
+
+### factory — Linux 6.12 to 7.0
+
+Before Linux 7.1 the kernel cannot keep an agent away from a socket file in a
+system folder, such as the socket of a database or another service. So on these
+kernels agents and checks cannot create a Unix socket to listen or connect with:
+`socket(AF_UNIX)` fails with "Operation not permitted". Pipes, TCP on the
+sandbox's own loopback and stream or sequenced-packet socket pairs still work,
+which covers ordinary subprocesses.
+
+These do not work there:
+
+* Python's `multiprocessing` with `forkserver`, which is the default on Linux
+  from Python 3.14, also for `ProcessPoolExecutor`; and
+  `multiprocessing.Manager`.
+* A server that listens on a socket path, and a client that connects to one,
+  such as a local database reached that way.
+* Other tools that need such a socket, for example some test daemons and
+  headless browsers.
+
+A check that needs one fails there even when the code is right, and a failed
+check blocks apply. The run shows a warning before you approve its plan, its
+agents are told not to work around the limit, and the output of a check that did
+not pass says that sockets may be why. On Linux 7.1 or later nothing is limited.
 
 ### factory — starting a run
 
@@ -2154,6 +2186,19 @@ Options of `goal`:
 * `--model` sets the model for all roles. `--planner`, `--builder` and
   `--reviewer` override one role. Without `--model`, give all three. A model is
   `provider/model` or `provider/model#variant`.
+* `--reviewer2 MODEL` gives the second reviewer another model; by default both
+  use the first one's. Its provider receives the changes and the project files it
+  reads. If it cannot be used, its review is missing, which blocks apply; the
+  first model is never used instead.
+* `--reviewer-web` lets the second reviewer, and no other, fetch web pages to
+  check facts; see `factory — checks, reviews and apply`.
+* `--ask-first` lets the planner ask you up to four questions, once, before its
+  plan. Answer each with `answer RUN_ID REQUEST_ID once --reply`, or skip it with
+  `answer RUN_ID REQUEST_ID deny`. The planner holds no agent slot and no time
+  counts while it waits; `stop-run` ends a waiting run, and a restart of Factory
+  interrupts it. Your answers go to the planner and, as part of the goal, to the
+  builders and reviewers. Any program in the workspace can answer, as it can
+  approve. With `--approval start` the run still starts after the plan.
 * `--approval ask` (default) waits for you to approve the plan; `start` does not.
 * `--permissions ask` (default) or `auto`; see
   `factory — plan approval and permissions`.
@@ -2187,9 +2232,14 @@ With plan approval `ask`, the run waits after planning. The plan lists the tasks
 the paths each expects to change, the checks that will run, the commands that
 install dependencies and the MCP servers builders get (see
 `factory — MCP servers and their keys`). Start the agents with `approve-plan` or
-with the approve action in the screens. A plan cannot be edited: stop the run and
-start again with a clearer goal. With `start`, agents start as soon as the plan
-is made.
+with the approve action in the screens. To change a waiting plan, comment on it
+with `revise-plan RUN_ID` (read from stdin) or **Ask for changes** in the
+screens; the planner sends a new revision, and the old one can no longer be
+approved. A plan can be revised five times. A revision may remove the planner's
+own checks, and the plan lists each command removed; your required checks stay.
+Where the planner cannot revise it (an unreadable reply twice, a spent budget, a
+time limit or a lost planner), the plan stays as it was. With `start`, agents
+start as soon as the plan is made.
 
 The planner is told that a check copy holds only the system's tools and what the
 dependency files in the project's top folder install. Before the plan is offered,
@@ -2594,7 +2644,7 @@ already described, the run keeps them to be verified again (see
 `factory — moving and verifying again`).
 
 `delete-run RUN_ID --confirm` removes an applied, discarded, failed or stopped run
-from the list, and `clear-finished --confirm` removes all of those at once. A run
+from the list (a saved run report stays), and `clear-finished --confirm` removes all of those at once. A run
 whose checks failed or whose verification did not finish loses the work it keeps.
 Without `--confirm` they only say
 what would go. A run that is unfinished, waits
@@ -2623,9 +2673,10 @@ of the running OpenCode terminal. `esc` goes back.
 | Screen | Keys |
 | --- | --- |
 | Runs, grouped by what they need | arrows and `enter` open a run; `n` new goal; `o` models; `c` clear finished runs; `s` start Factory when it is not running |
-| New goal, several lines of text | `ctrl+s`, then a model and variant for the planner, builders and reviewers, agents at once, plan approval and permissions |
-| One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `e` retry a failed agent; `s` stop an agent, the run or a round, or drop a failed task; `f` start a fix round; `m` move onto your newer commit; `v` verify again; `y` apply; `x` discard; `X` remove |
-| A question | `o` allow once (approve a package or service), `R` allow for this run, `d` deny, with an optional reply |
+| New goal, several lines of text | `ctrl+s`, then a model and variant for the planner, builders and reviewers, agents at once, plan approval, permissions and more options: a second reviewer model, web access for reviewer 2 and questions first |
+| One run | read `p` plan, `r` results, `d` changes, `w` waiting questions, `t` transcripts, `o` check output, `n` notes; `z` pause or resume; `g` message an agent; `e` retry a failed agent; `s` stop an agent, the run or a round, or drop a failed task; `f` start a fix round, ticking reviewer findings and adding line comments as `path:12: text`; `m` move onto your newer commit; `v` verify again; `y` apply; `x` discard; `X` remove |
+| A question | `o` allow once (approve a package or service), `R` allow for this run, `d` deny, with an optional reply; a planner's question takes `a` to answer and `d` to skip |
+| A waiting plan | `c` ask for changes, `a` approve |
 
 A plan or a question is approved or allowed only after all of it has been on
 screen, a second after the last row. Jumping to the end does not count, nor do
@@ -2643,8 +2694,9 @@ terminal, not for 30 seconds after you leave it without applying, and not at all
 in that window after three times. It closes after ten minutes without input, or
 when the workspace or OpenCode is stopping, and then says why and waits for an
 Enter on an empty line, discarding what is typed meanwhile. After a Factory
-restart the reviewers' notes and check output are gone; it says so and offers the
-whole diff there.
+restart the reviewers' notes and check output are gone, unless saved run reports
+are on (see `factory — saved run reports`); where they are gone, it says so and
+offers the whole diff there.
 
 An apply that did not finish is recovered on your computer. The run's screen
 shows the command, `oc-box factory recover RUN_ID`, to run in the project folder.
@@ -2652,7 +2704,8 @@ shows the command, `oc-box factory recover RUN_ID`, to run in the project folder
 **This is on by default, even if you never use Factory.** While a window that
 offers `/factory` is open, any program in the workspace, outside the agents'
 sandboxes, can use what these screens use. It can start Factory and paid runs on
-your host, read runs, **approve plans and answer permission questions and
+your host, also with a second reviewer model or web access for reviewer 2, read
+runs, **approve plans and answer permission questions and
 package and service requests, those for system packages included**, message,
 stop, retry, start fix rounds, moves and verifications, discard and remove
 finished runs.
@@ -2722,11 +2775,13 @@ reduced Factory view:
 | Allow a command once; approve a Python or npm package; deny anything | Discard or remove |
 | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website |
 | Pause, resume or stop a run | Retry a failed task, fix, move or verify |
+| Skip a planner's question | Answer it, or ask for changes to a plan |
 
 The host checks this for every request, not only the page, and never starts
 Factory for one. An approved Python or npm package is for the rest of the run,
-as everywhere. For a run's apply, recovery, discarding and further agent work
-the page shows the command to run on the computer.
+as everywhere. For a run's apply, recovery, discarding and further agent work, a
+change to its plan and a planner's question, the page shows the command to run on
+the computer.
 
 **This limits Factory's view, not the phone.** Full Studio also has Chat and a
 terminal in the workspace, where your project is writable. While a window
@@ -2809,18 +2864,43 @@ pass is only as good as those tests. A plan may have no check at all; the run
 list, the results and the apply confirmation then say `Not tested: no check ran on
 these changes.` and only the reviewers have read them.
 
+Check verdicts have a known, accepted limit. Factory inside the workspace
+container runs the checks and reports how each did; your computer does not run
+them. A hostile program in that container, such as one the workspace's own
+OpenCode session runs, which is not sandboxed, could report a pass for a check
+that failed or never ran, required checks included, and apply would accept it.
+
 A failed check fails the run, which names it, and those changes can never be
 applied; a fix round can make new ones (see `factory — fix rounds`). The run
 keeps its work until you discard it: `diff` and `show` still
 give the diff, the changed and flagged files and the reviews, and
 `output RUN_ID CHECK` what the checks printed. As for changes waiting to be
-applied, review findings and check output last only while the coordinator runs.
+applied, review findings and check output last only while the coordinator runs,
+unless saved run reports are on.
 An earlier release shows such a run as waiting to be applied, with apply blocked
 by the failed check.
 
 Two reviewer agents then read the project as it was before the changes, together
 with the diff. They get no notes and do not load the project's OpenCode
-configuration. When a review requests changes, applying needs `--ack-findings`.
+configuration. They decide nothing about claims the repository cannot settle,
+such as a latest version or how an outside service behaves, do not take a
+builder's word for them, and list them in their notes after `Not checked:`; this
+needs no confirmation, and a model may not follow it.
+
+Reviewers have no network. With `--reviewer-web`, the second one alone may fetch
+web pages (`webfetch`), with open network access, or a question per website where
+Factory asks about each; it gets no web search, shell, setup, MCP server or local
+service, and your rules that refuse pages stay. A page can mislead it, and it can
+send out what it reads, which includes the changes and project files. The first
+reviewer stays without network, and any reviewer's requested changes need your
+confirmation, so the second one cannot lift the first one's objection. The run
+says that reviewer 2 has web access, and its notes start `Had web access.`
+
+Results also show the final replies of the builders, the resolver and fixers,
+where bugs they found and did not fix are said first. They are the agents' own
+claims, not checked, and are kept only while the coordinator runs.
+
+When a review requests changes, applying needs `--ack-findings`.
 When the planner replaced a check, applying needs `--ack-replaced`.
 A missing or unreadable review blocks apply.
 
@@ -2872,6 +2952,98 @@ cannot be discarded until it is recovered.
 original files are still in `oc-box-apply` inside the Git folder: take another run
 as far as `apply`, which then reports the unfinished apply and offers `recover`.
 
+### factory — required checks
+
+You can require your own checks of every run of a workspace. Only this host
+command changes them; nothing in the workspace, the screens or a run can.
+
+```sh
+oc-box factory checks
+oc-box factory checks --add unit --protect 'tests/*' -- python -m unittest
+oc-box factory checks --remove unit
+```
+
+`--add NAME` requires the command after `--`, run without a shell, and replaces a
+check of that name. A workspace requires at most four checks, and they share the
+limit of four with the checks the planner proposes: the planner is told yours and
+how many it may add, and it cannot change or drop them. Screens and results mark
+them `yours`. They run first in every check copy, so that a check the planner
+wrote cannot rewrite what yours runs.
+
+Required checks are also tried on the unchanged code. Where one fails there, the
+plan says so and the result can only be applied if the agents make it pass; a run
+started with `--approval start` then waits for your approval instead. Builders are
+given the commands, and reviewers are told to look for changes that make such a
+check pass without doing the work.
+
+This fixes which command runs, not what the project's code does when it runs: a
+`Makefile`, `conftest.py` or a module the agents wrote, which shadows the tool,
+can make a check pass. `--protect GLOB` helps: a change to a matching path, added,
+changed, deleted or renamed, is flagged `required-check`, listed first and needs
+`--ack-flags` before apply. `*` also matches `/`, and each check takes at most
+eight globs. The reviewers and the other flags help too.
+
+Applying reads your checks again. Every check required now, with the command and
+globs it has now, must be among those the run passed on the result being applied,
+or apply refuses with a message naming the change. Removing a check does not
+block. A list that cannot be read refuses to start and to apply.
+
+That a run passed them is what Factory inside the workspace container reported.
+Requiring a check keeps agents from changing it, not a hostile workspace from
+reporting a pass; see the limit under `factory — checks, reviews and apply`.
+
+`--add` refuses while a coordinator of an earlier release runs, which would not
+enforce it; run `oc-box factory shutdown` or `oc-box stop` first. An earlier
+oc-box release ignores the required checks, so they do not protect a workspace
+after a downgrade. A restored workspace keeps them.
+
+### factory — saved run reports
+
+Off by default. Only this host command turns reports on, reads and removes them:
+
+```sh
+oc-box factory reports                  # the setting and the saved reports
+oc-box factory reports --on             # or --off
+oc-box factory reports --show RUN_ID
+oc-box factory reports --remove RUN_ID  # or --clear
+```
+
+While they are on for a workspace, the coordinator writes one report per run in
+the private `factory/reports/` folder of the workspace's state, when a plan is
+offered, when a run becomes ready, failed or stopped, and on apply and discard.
+A report holds the run's ID, times, base and head, models and options, goal,
+plan, check results with the last 16 KiB of each output, reviews, changed and
+flagged paths, conflicts, outcome, the confirmations given at apply, your plan
+and fix comments, and what the result says of its rounds and warnings. Factory does not copy the diff, transcripts, final replies,
+agent notes, permission questions or commands, package or service requests,
+grants or its model and tool keys into a report. It saves free text as written,
+without looking for secrets in it: your goal and comments, the planner's text,
+check commands and output, and review notes and findings. A key or other secret
+that any of those quotes is in the report.
+
+Turning reports off keeps what exists. The newest 50 are kept. `delete-run`,
+`clear-finished` and making room for new runs keep them; `purge` and uninstall
+remove them. Full backups include them, encrypted, and a restore does not bring
+them back. Nothing inside the workspace can turn reports on, read them or remove
+them. A report that cannot be written adds a line to the run's notes and stops
+nothing.
+
+While reports are on, a result that was ready, or kept work, when Factory
+restarted shows its review notes, findings, earlier objections and check output
+again, from its report: in `show` and `output`, in the screens (those inside the
+workspace too, as before the restart) and in the apply confirmation, which all
+say that they come from the report. What fix rounds were asked, adopted or not,
+the files they changed, the commit a move started from, why the latest round kept
+the previous result and the run's warnings are shown again too; the agents' final
+replies are not kept.
+A report is used only for that very result,
+and only where its verdicts agree with those Factory saved; otherwise the details
+stay lost, as without reports. It is read to be shown and never to decide: what
+applying needs and what blocks it come from the saved verdicts, and no fix, move
+or verification is offered after a restart. Check output is then its last 16 KiB.
+A file on your computer is all a report is, so treat what it shows as you treat
+the rest of an agent's text.
+
 ### factory — fix rounds
 
 For any result not yet applied, you can have Factory try to fix it: `f` in the
@@ -2883,13 +3055,34 @@ oc-box factory fix RUN_ID --confirm
 printf '%s\n' 'Greet by name.' | oc-box factory fix RUN_ID -m --confirm
 ```
 
+To say what to change on particular lines, comment on the diff, or pick the
+reviewer findings the fixer settles, as `show` numbers them:
+
+```sh
+printf '%s\n' 'app.py:12: Keep the old name.' 'app.py:old:30: This was needed.' \
+  'docs/usage.md: Say how to run it.' |
+  oc-box factory fix RUN_ID --comments --head HEAD_COMMIT --confirm
+oc-box factory fix RUN_ID --finding r1:2 --finding r2:1 --confirm
+```
+
+`--comments` reads one comment per line: `path:12:` for a line of the new file,
+`path:old:12:` for a removed or unchanged line of the old one and `path:` for a
+whole file, at most 12 of 500 bytes each, on the result named by `--head`. A line
+or file that is not in the result's diff is refused. The fixer gets your comments
+as instructions, each with the diff line it is about as data, and with comments
+or `--finding` (at most 10) it is given only the findings you picked, not every
+requested change. The reviewers get your comments as part of the goal. In the
+screens, tick the findings; in Studio, select a line of the diff to comment on
+it, and in the dashboard and `/factory` screens type comments as above. Drafts
+stay in the screen until the round starts.
+
 `-m` sends a message read from stdin. It is optional when a check failed or a
 reviewer asked for changes. Otherwise it is required: reviewers can approve a
 result that is still wrong, and then only you can say what to change. The fixer
 gets your message, and so do the reviewers of this and later rounds, as your
 instruction, so that they do not object to what you asked for. Every result and
 apply screen lists those messages, since a program in the workspace can start
-rounds too. A run can have two fix rounds, and each has an allowance of its own:
+rounds too; after a Factory restart only with saved run reports on. A run can have two fix rounds, and each has an allowance of its own:
 150 model requests and 4 million tokens. Only you start a round; nothing starts
 one by itself.
 
@@ -2914,8 +3107,8 @@ MCP tools or installed system packages, is not undone.
 
 A reviewer's requested changes still need `--ack-findings` after a fix, even
 when the new review approves. `show` lists the files the fix changed and the
-earlier objections, and after a round its apply command carries `--round N`: an
-apply naming another number of rounds is refused and says so, so what you apply
+earlier objections, and after a round its apply command carries `--round N`, also
+after Factory restarts: an apply naming another number of rounds is refused and says so, so what you apply
 is what you read. Rounds are offered only while the run's results are in memory, so not
 after Factory restarts, and not while an apply is unfinished.
 
@@ -2988,12 +3181,14 @@ Logging out of the host may end the coordinator or the container; this depends o
 the system and has not been tested.
 
 The coordinator saves only run facts, such as state, models, commits and check
-and review verdicts, in `orch-v1.json`, and which runs had a check replaced, in
-`replaced-v1.json`. An earlier release reads such a run as one whose checks
-failed, so it cannot apply it. Goals, titles, plans, notes, questions,
-transcripts, check output and review findings are held in memory only. Changes
-waiting to be applied, and those of runs whose checks failed, are kept in the
-workspace's private home.
+and review verdicts, in `orch-v1.json`, which runs had a check replaced, in
+`replaced-v1.json`, and which required checks each result passed, in
+`required-verified.json`. An earlier release reads a run with a replaced check as
+one whose checks failed, so it cannot apply it. Goals, titles, plans, notes,
+questions, transcripts, check output and review findings are held in memory only,
+except in a saved run report that you turned on (see
+`factory — saved run reports`). Changes waiting to be applied, and those of runs
+whose checks failed, are kept in the workspace's private home.
 
 While the container keeps running, the coordinator stays as long as a run is
 unfinished or keeps work after failed checks, including one whose changes wait
@@ -3010,7 +3205,8 @@ starting, `reset` or `backup`. It exits:
   has asked it anything for a minute.
 
 So read the plan, findings and check output you care about before you quit
-OpenCode. The changes are kept, but those details end with the coordinator.
+OpenCode. The changes are kept, but those details end with the coordinator,
+unless saved run reports are on for the workspace.
 
 If it ends while the apply confirmation waits for you to read or type, as one
 from before an upgrade can, nothing is sent: the confirmation says that Factory
@@ -3036,9 +3232,13 @@ Once the coordinator has ended, `runs` lists the saved runs, by ID, without
 starting anything. With the workspace open, `show RUN_ID` starts a coordinator
 again, which first rereads the saved changes. You can still read the diff and
 apply, or for a run whose checks failed only read and discard. The file list, flagged files and the verdicts of checks and reviews are
-kept; the plan, notes, check commands and output and review findings are not, and
-the result says so. That the planner replaced a check is kept too, without its
-commands, and apply still needs `--ack-replaced`. Runs that were working are marked interrupted, and nothing
+kept, and so are the number of rounds and how the latest ended, so apply still
+takes `--round N`. The plan, notes, check commands and output, review findings and
+what fix rounds were asked are not, and the result says so. With saved run reports on, the
+checks, their output, the reviewers' notes and findings and what was asked of fix
+rounds are shown again from the report (see `factory — saved run reports`). That the planner replaced a check is kept too,
+without its commands where there is no report, and apply still needs
+`--ack-replaced`. Runs that were working are marked interrupted, and nothing
 resumes by itself.
 
 The screens list saved runs while Factory is stopped, and start it only when you
@@ -3109,6 +3309,9 @@ Inside an agent's sandbox:
 * `ps`, `pkill` and libraries such as `psutil` fail, so tests that use them fail.
 * There are no new pseudo-terminals, no `/dev/tty` and no GPU, KVM or other
   special devices, and no mounting, new namespaces or containers.
+* There is no `io_uring`, so software that requires it fails.
+* Before Linux 7.1 nothing can listen or connect on a Unix socket; see
+  `factory — Linux 6.12 to 7.0`.
 * System folders are read-only, so an agent cannot install system packages
   itself; it can ask for them.
 * Of your workspace home, agents see language toolchain folders such as

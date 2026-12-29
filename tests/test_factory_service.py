@@ -55,7 +55,10 @@ class CoordinatorTests(unittest.TestCase):
                 "generation": GENERATION,
                 "ready": True,
                 "paused": False,
-                "capabilities": [factory_orch_protocol.CAPABILITY],
+                "capabilities": [
+                    factory_orch_protocol.CAPABILITY,
+                    *factory_orch_protocol.FEATURES,
+                ],
                 "workflows": [],
                 "runs": [],
             },

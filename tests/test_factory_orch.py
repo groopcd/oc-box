@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -22,7 +23,8 @@ from unittest.mock import patch
 
 from oc_box import activity_log, factory_cli, factory_client
 from oc_box import factory_orch
-from oc_box import factory_orch_daemon, factory_orch_host
+from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
+from oc_box import factory_terminal_orch
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
 from oc_box import oc_box, workspace_control, workspace_service
@@ -101,6 +103,7 @@ class Engines:
         self.override = {}
         self.replies = {}  # agent: its final answer, if not "done"
         self.plan = plan()
+        self.plans = []  # the planner's replies before ``plan``, one a prompt
         self.base_fails = set()  # commands that do not pass on the unchanged code
         self.revised = None  # what a planner replies when its checks did not pass
         self.prompts = {}  # (run, agent): what it was asked
@@ -191,7 +194,8 @@ class Engines:
             sent = self.agents[key][2]
         reply = self.replies.get(agent, "done")
         if agent == "planner":
-            reply = f"```json\n{json.dumps(self.plan)}\n```"
+            planned = self.plans.pop(0) if self.plans else self.plan
+            reply = f"```json\n{json.dumps(planned)}\n```"
             asked = self.prompts.get(key, [""])[-1]
             if self.revised is not None and "revise the checks" in asked:
                 reply = self.revised
@@ -1948,6 +1952,30 @@ class PlannedCheckTests(OrchestratorCase):
         ):
             self.assertIn(expected, factory_orch._copy_contents(files))
 
+    def test_a_kernel_without_unix_sockets_is_told_before_the_plan_is_approved(self):
+        def older(link, args):
+            link.run = args["run_id"]
+            return {"home": "/home", "sandbox": None, "unix_sockets": False}
+
+        note = factory_orch.factory_orch_stages.SOCKETS_NOTE
+        for limited in (False, True):
+            with self.subTest(limited=limited):
+                if limited:
+                    self.engines.override["init"] = older
+                run_id, run = self.planned([])
+                self.assertEqual(run["warnings"], ["sockets"] if limited else [])
+                self.call("orch_approve", run_id=run_id, plan_revision=1)
+                self.in_state(run_id, "ready")
+                planner = self.engines.prompts[run_id, "planner"][0]
+                builder = self.engines.prompts[run_id, "t1"][0]
+                self.assertEqual(note in planner, limited)
+                self.assertEqual("needs one." in planner, limited)
+                between = note if limited else ""
+                self.assertIn(
+                    f"{factory_orch._OPEN_NETWORK}{between} A command you leave",
+                    builder,
+                )
+
     def test_the_planner_may_replace_failing_checks_once(self):
         pytest, nose = ("python", "-m", "pytest"), ("python", "-m", "nose")
         self.engines.base_fails = {pytest, nose}
@@ -2064,6 +2092,578 @@ class PlannedCheckTests(OrchestratorCase):
         run = self.in_state(run_id, "failed")
         self.assertEqual(run["reason"], "sandbox")
         self.assertEqual(self.engines.called("open", "t1"), [])
+
+
+class AskFirstTests(OrchestratorCase):
+    """The planner may ask questions before its plan, once."""
+
+    def asking(self, *questions, **changes):
+        self.engines.plans = [{"version": 1, "questions": list(questions)}]
+        run_id = self.start(ask_first=True, **changes)
+        run = self.until(lambda: (r := self.view(run_id))["requests"] and r)
+        return run_id, run
+
+    def answer(self, run_id, request, answer="once", message=""):
+        self.call(
+            "orch_answer",
+            run_id=run_id,
+            request_id=request["id"],
+            answer=answer,
+            message=message,
+        )
+
+    def test_the_answers_go_back_once_and_reach_those_that_build(self):
+        run_id, run = self.asking("One?", "Two?", "Three?", "Four?", approval="ask")
+        self.assertEqual(run["state"], "planning")
+        self.assertEqual(run["group"], "needs_you")
+        self.assertEqual(run["summary"], "4 questions waiting")
+        self.assertEqual(
+            [(r["kind"], r["agent_id"], r["message"]) for r in run["requests"]],
+            [("question", "planner", q) for q in ("One?", "Two?", "Three?", "Four?")],
+        )
+        (planner,) = run["agents"]
+        self.assertEqual(planner["state"], "queued")  # it holds no slot
+        self.assertEqual(self.call("orch_snapshot")["slots"]["used"], 0)
+        first, second, third, fourth = run["requests"]
+        self.assertEqual(protocol.request_answers(first), ("once", "deny"))
+        for code, answer, message in (
+            ("invalid", "run", "x"),
+            ("answer-required", "once", " "),
+        ):
+            self.refused(
+                code,
+                "orch_answer",
+                run_id=run_id,
+                request_id=first["id"],
+                answer=answer,
+                message=message,
+            )
+        self.answer(run_id, first, message="Uno.")
+        self.answer(run_id, second, "deny")
+        self.answer(run_id, third, message="Tres.")
+        self.assertEqual(len(self.engines.called("prompt", "planner")), 1)
+        self.answer(run_id, fourth, "deny")
+        run = self.in_state(run_id, "awaiting_plan")
+        prompts = self.engines.prompts[run_id, "planner"]
+        self.assertIn("ask only what you cannot settle", prompts[0].lower())
+        told = json.loads(prompts[1].split("\n")[1])
+        self.assertEqual(
+            [item["answer"] for item in told], ["Uno.", None, "Tres.", None]
+        )
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.in_state(run_id, "ready")
+        built = self.engines.prompts[run_id, "t1"][0]
+        self.assertIn('- "One?": "Uno."', built)
+        self.assertNotIn("Two?", built)
+
+    def test_a_question_keeps_right_to_left_prose_and_is_shown_whole(self):
+        question = "\u05d0" * 150  # 300 bytes, which escaped would not fit
+        run_id, run = self.asking(question)
+        self.assertEqual(run["requests"][0]["message"], question)
+        self.call("orch_stop", run_id=run_id)
+
+    def test_zero_or_too_many_questions_are_asked_again_once(self):
+        for questions in ([], ["?"] * 5, ["x" * 301]):
+            with self.subTest(count=len(questions)):
+                self.engines.plans = [{"version": 1, "questions": questions}]
+                run_id = self.start(ask_first=True)
+                run = self.in_state(run_id, "ready")
+                self.assertEqual(run["requests"], [])
+                again = self.engines.prompts[run_id, "planner"][1]
+                self.assertIn("Ask 1 to 4 questions", again)
+
+    def test_questions_are_taken_only_once_and_only_when_asked_for(self):
+        more = {"version": 1, "questions": ["Again?"]}
+        run_id, run = self.asking("One?")
+        self.engines.plans = [more]
+        self.answer(run_id, run["requests"][0], "deny")
+        run = self.in_state(run_id, "ready")
+        self.assertIn(
+            "Ask no questions now", self.engines.prompts[run_id, "planner"][2]
+        )
+        # Without the option they are not a plan.
+        self.engines.plans = [more, more]
+        run_id = self.start()
+        self.assertEqual(self.in_state(run_id, "failed")["reason"], "plan")
+
+    def test_stopping_ends_a_waiting_run_and_a_restart_interrupts_it(self):
+        run_id, _ = self.asking("One?")
+        self.call("orch_stop", run_id=run_id)
+        self.assertEqual(self.view(run_id)["requests"], [])
+        run_id, _ = self.asking("One?")
+        self.shut_down()
+        self.start_coordinator()
+        run = self.view(run_id)
+        self.assertEqual((run["state"], run["reason"]), ("failed", "interrupted"))
+
+    def test_the_command_line_says_how_to_answer(self):
+        run_id, run = self.asking("Which greeting?")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        shown = output.getvalue()
+        self.assertIn("from the planner:\n  Which greeting?\n", shown)
+        self.assertIn(f"answer {run_id} q1 once --reply", shown)
+
+
+class RevisePlanTests(OrchestratorCase):
+    """A comment on a waiting plan; nothing it leads to fails the run."""
+
+    def waiting(self, checks=None, **changes):
+        if checks is not None:
+            self.engines.plan = {**plan(), "checks": checks}
+        run_id = self.start(approval="ask", **changes)
+        return run_id, self.in_state(run_id, "awaiting_plan")
+
+    def revise(self, run_id, revision=1, comment="Use one task."):
+        self.call("orch_revise", run_id=run_id, plan_revision=revision, comment=comment)
+        return self.until(
+            lambda: (r := self.view(run_id))["state"] == "awaiting_plan" and r
+        )
+
+    def test_a_new_revision_is_offered_and_the_old_one_refused(self):
+        run_id, run = self.waiting()
+        self.engines.plan = plan(tasks=1)
+        self.engines.hold.add("planner")
+        self.call("orch_revise", run_id=run_id, plan_revision=1, comment="One\ntask.")
+        self.assertEqual(self.view(run_id)["state"], "planning")
+        self.refused("plan-changed", "orch_approve", run_id=run_id, plan_revision=1)
+        self.refused(
+            "plan-changed",
+            "orch_revise",
+            run_id=run_id,
+            plan_revision=1,
+            comment="x",
+        )
+        self.until(lambda: len(self.engines.called("prompt", "planner")) == 2)
+        self.assertIn("> One\n> task.", self.engines.prompts[run_id, "planner"][1])
+        self.engines.idle("planner", run=run_id)
+        run = self.in_state(run_id, "awaiting_plan")
+        self.assertEqual((run["plan"]["revision"], len(run["plan"]["tasks"])), (2, 1))
+        self.assertNotIn("dropped", run["plan"])
+        # The command of the check is known, so it is not tried again.
+        self.assertEqual(len(self.engines.called("stage-check")), 1)
+        self.refused("plan-changed", "orch_approve", run_id=run_id, plan_revision=1)
+        self.engines.hold.clear()
+        self.call("orch_approve", run_id=run_id, plan_revision=2)
+        self.in_state(run_id, "ready")
+        built = self.engines.prompts[run_id, "t1"][0]
+        self.assertIn('The user\'s comments on the plan:\n- "One\\ntask."', built)
+
+    def test_removed_checks_are_shown_and_replaced_marks_stay(self):
+        broken, fixed = ["make", "broken"], ["make", "fixed"]
+        self.engines.base_fails = {("make", "broken")}
+        self.engines.revised = [{"name": "A", "argv": fixed}]
+        checks = [{"name": "A", "argv": broken}, {"name": "B", "argv": ["true"]}]
+        run_id, run = self.waiting(checks)
+        self.assertEqual(run["plan"]["checks"][0]["replaced"], broken)
+
+        self.engines.revised = None
+        self.engines.plan = {
+            **plan(),
+            "checks": [
+                {"name": "A", "argv": fixed},
+                {"name": "C", "argv": ["false"]},
+            ],
+        }
+        run = self.revise(run_id)
+        self.assertEqual(
+            run["plan"]["checks"],
+            [
+                {"name": "A", "argv": fixed, "baseline": "passed", "replaced": broken},
+                {"name": "C", "argv": ["false"], "baseline": "passed"},
+            ],
+        )
+        self.assertEqual(run["plan"]["dropped"], [{"name": "B", "argv": ["true"]}])
+        # Back again, it is no longer listed as removed.
+        self.engines.plan = {**plan(), "checks": checks[1:]}
+        run = self.revise(run_id, 2)
+        self.assertEqual([c["name"] for c in run["plan"]["dropped"]], ["A", "C"])
+
+    def test_required_checks_cannot_be_removed(self):
+        check = {"name": "mine", "argv": ["make", "mine"], "protect": []}
+        factory_orch_daemon.required_checks(self.registration, add=check)
+        run_id, _ = self.waiting()
+        self.engines.plan = {**plan(), "checks": []}
+        run = self.revise(run_id, comment="Drop all checks.")
+        self.assertEqual([c["name"] for c in run["plan"]["checks"]], ["mine"])
+        self.assertEqual([c["name"] for c in run["plan"]["dropped"]], ["Unit"])
+        self.assertIn('"mine"', self.engines.prompts[run_id, "planner"][1])
+
+    def test_a_revision_that_fails_keeps_the_plan(self):
+        run_id, before = self.waiting()
+        self.engines.plans = [{"nothing": True}] * 2
+        run = self.revise(run_id)
+        self.assertEqual(run["plan"], before["plan"])
+        self.assertIn("plan is unchanged", run["stages"][0]["detail"])
+        self.engines.hold.add("planner")
+        self.call("orch_revise", run_id=run_id, plan_revision=1, comment="Again.")
+        self.until(lambda: len(self.engines.called("prompt", "planner")) == 4)
+        self.engines.idle("planner", run=run_id, outcome="failed", spent="requests")
+        run = self.in_state(run_id, "awaiting_plan")
+        self.assertIn("used up", run["stages"][0]["detail"])
+        self.assertEqual(run["plan"]["revision"], 1)
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.in_state(run_id, "ready")
+        self.assertNotIn("comments on the plan", self.engines.prompts[run_id, "t1"][0])
+
+    def test_a_lost_engine_still_fails_the_run(self):
+        run_id, _ = self.waiting()
+        self.engines.hold.add("planner")
+        self.call("orch_revise", run_id=run_id, plan_revision=1, comment="x")
+        self.until(lambda: len(self.engines.called("prompt", "planner")) == 2)
+        link = self.engines.agents[run_id, "planner"][0]
+        link.on_exit(link)
+        self.assertEqual(self.in_state(run_id, "failed")["reason"], "engine")
+
+    def test_a_plan_can_be_revised_five_times(self):
+        run_id, _ = self.waiting()
+        for revision in range(1, protocol.REVISIONS + 1):
+            self.revise(run_id, revision)
+        self.refused(
+            "revisions-used",
+            "orch_revise",
+            run_id=run_id,
+            plan_revision=protocol.REVISIONS + 1,
+            comment="x",
+        )
+        self.call("orch_stop", run_id=run_id)
+
+
+class RequiredCheckTests(OrchestratorCase):
+    """The user's own checks, which no agent can change."""
+
+    UNIT = {"name": "Unit", "argv": ["true"]}
+
+    def require(self, name="mine", *argv, protect=()):
+        check = {"name": name, "argv": list(argv or ("make", "mine"))}
+        check["protect"] = list(protect)
+        factory_orch_daemon.required_checks(self.registration, add=check)
+
+    def planned(self, *checks, **changes):
+        self.engines.plan = {**plan(), "checks": list(checks)}
+        run_id = self.start(approval="ask", **changes)
+        return run_id, self.in_state(run_id, "awaiting_plan")
+
+    def prompted(self, run_id, agent):
+        return self.engines.prompts[run_id, agent]
+
+    def shown(self, run):
+        return [
+            (c["name"], c["argv"], c.get("required", False), c["baseline"])
+            for c in run["plan"]["checks"]
+        ]
+
+    def test_they_run_first_and_are_marked_for_every_surface(self):
+        self.require()
+        run_id, run = self.planned(self.UNIT)
+        self.assertEqual(
+            self.shown(run),
+            [
+                ("mine", ["make", "mine"], True, "passed"),
+                ("Unit", ["true"], False, "passed"),
+            ],
+        )
+        tried = [args["argv"] for args in self.engines.called("stage-check")]
+        self.assertEqual(tried, [["make", "mine"], ["true"]])
+        asked = self.prompted(run_id, "planner")[0]
+        self.assertIn('"mine": ["make", "mine"]', asked)
+        self.assertIn("at most 3 more", asked)
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.in_state(run_id, "ready")
+        built = self.prompted(run_id, "t1")[0]
+        self.assertIn('"mine": ["make", "mine"] (passes on the unchanged code)', built)
+
+    def test_the_planner_cannot_drop_rename_or_crowd_them_out(self):
+        self.require()
+        # The same command under another name is a duplicate, and dropped.
+        run_id, run = self.planned({"name": "Same", "argv": ["make", "mine"]})
+        self.assertEqual([c["name"] for c in run["plan"]["checks"]], ["mine"])
+        self.assertEqual(len(self.prompted(run_id, "planner")), 1)
+        self.call("orch_stop", run_id=run_id)
+
+        taken = {**plan(), "checks": [{"name": "mine", "argv": ["true"]}]}
+        self.engines.plans = [taken]
+        run_id, run = self.planned(self.UNIT)
+        self.assertEqual([c["name"] for c in run["plan"]["checks"]], ["mine", "Unit"])
+        self.assertIn("is named mine", self.prompted(run_id, "planner")[1])
+        self.call("orch_stop", run_id=run_id)
+
+        for name in ("b", "c"):
+            self.require(name, "make", name)
+        three = [self.UNIT, {"name": "Two", "argv": ["false"]}]
+        self.engines.plan = {**plan(), "checks": three}
+        run_id = self.start(approval="ask")
+        self.assertEqual(self.in_state(run_id, "failed")["reason"], "plan")
+        self.assertIn("at most 1", self.prompted(run_id, "planner")[1])
+
+    def test_a_revision_cannot_touch_them(self):
+        self.require()
+        self.engines.base_fails = {("make", "nope")}
+        self.engines.revised = [
+            {"name": "mine", "argv": ["true"]},
+            {"name": "Other", "argv": ["make", "mine"]},
+            {"name": "Unit", "argv": ["true"]},
+        ]
+        run_id, run = self.planned({"name": "Unit", "argv": ["make", "nope"]})
+        self.assertEqual(
+            self.shown(run),
+            [
+                ("mine", ["make", "mine"], True, "passed"),
+                ("Unit", ["true"], False, "passed"),
+            ],
+        )
+        again = self.prompted(run_id, "planner")[1]
+        self.assertNotIn('"name": "mine"', again)
+        self.assertIn("at most 3 checks", again)
+
+    def test_one_that_fails_already_holds_a_run_that_would_start_at_once(self):
+        self.require()
+        self.engines.base_fails = {("make", "mine")}
+        self.engines.plan = plan(checks=0)
+        run_id = self.start(approval="start")
+        run = self.in_state(run_id, "awaiting_plan")
+        self.assertEqual(run["plan"]["checks"][0]["baseline"], "failed")
+        # The planner is asked about its own checks only.
+        self.assertEqual(len(self.prompted(run_id, "planner")), 1)
+        self.assertEqual(self.engines.called("open", "t1"), [])
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.in_state(run_id, "ready")
+
+    def test_a_damaged_list_refuses_the_start(self):
+        self.require()
+        saved = self.registration.parent / "factory" / protocol.REQUIRED_FILE
+        saved.write_text("{}")
+        self.refused("orch-checks", "orch_start", **self.start_arguments())
+        saved.chmod(0o644)
+        self.refused("orch-checks", "orch_start", **self.start_arguments())
+        self.assertEqual(self.call("orch_snapshot")["runs"], [])
+        saved.unlink()
+        self.in_state(self.start(), "ready")
+
+
+class ReviewedCase(OrchestratorCase):
+    """A run whose combine stage opens both reviewers."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(
+            factory_orch.factory_orch_stages,
+            "run_combine_and_verify",
+            self.reviewed,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def reviewed(self, ctx):
+        self.failed = []
+        for agent in ("r1", "r2"):
+            try:
+                ctx.run_agent(
+                    agent, "reviewer", "Review.", source="combined", access="read-only"
+                )
+            except Exception:
+                self.failed.append(agent)
+        return self.combine(ctx)
+
+    def opened(self):
+        return [self.engines.called("open", agent)[-1] for agent in ("r1", "r2")]
+
+
+class ReplyTests(OrchestratorCase):
+    """What builders and the resolver said when they finished, bugs they left
+    among it, is part of the result."""
+
+    def replies(self, run_id):
+        run = self.call("orch_run", run_id=run_id, replies=True)["run"]
+        return [(r["agent_id"], r["name"], r["text"]) for r in run["result"]["replies"]]
+
+    def test_their_final_replies_are_in_the_result(self):
+        def combine(ctx):
+            ctx.run_agent(
+                "resolver", "builder", "Resolve.", source="combined", access="build"
+            )
+            return self.combine(ctx)
+
+        patcher = patch.object(
+            factory_orch.factory_orch_stages, "run_combine_and_verify", combine
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.engines.replies = {
+            "t1": "Bug: app.py divides by zero.\nDone.",
+            "t2": "  ",
+            "resolver": "Settled \u202e" + "x" * 3000,
+        }
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        first, resolver = self.replies(run_id)
+        self.assertEqual(first, ("t1", "Task 1", "Bug: app.py divides by zero.\nDone."))
+        self.assertEqual(resolver[:2], ("resolver", "Resolver"))
+        self.assertTrue(resolver[2].startswith("Settled \u27e6U+202E\u27e7xxx"))
+        self.assertLessEqual(len(resolver[2].encode()), protocol.REPLY_SHOWN_BYTES)
+        # A client from before them is not sent them.
+        self.assertNotIn("replies", self.view(run_id)["result"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            run = self.call("orch_run", run_id=run_id, replies=True)["run"]
+            factory_cli._print_run(protocol, run)
+        shown = output.getvalue()
+        self.assertIn(protocol.REPLIES_TEXT, shown)
+        self.assertIn("  t1 Task 1\n  | Bug: app.py divides by zero.\n", shown)
+
+    def test_the_builders_replies_are_never_crowded_out(self):
+        replies = [(f"t{n}", "Task", "a") for n in range(1, 7)]
+        for number in range(8):
+            replies = factory_orch._with_reply(
+                replies, ("resolver", "Fixer", str(number))
+            )
+        self.assertEqual(len(replies), protocol.REPLIES)
+        self.assertEqual([r[0] for r in replies[:6]], list(protocol.TASK_IDS))
+        self.assertEqual(replies[-1][2], "7")
+        self.assertEqual(replies[6][2], "4")
+
+
+class SecondReviewerTests(ReviewedCase):
+    def test_the_second_reviewer_runs_the_chosen_model(self):
+        run_id = self.start(reviewer2_model="x/m#high")
+        run = self.in_state(run_id, "ready")
+        self.assertEqual([a["ref"] for a in self.opened()], ["x/m", "x/m#high"])
+        self.assertEqual(run["models"]["reviewer2"], "x/m#high")
+        self.assertIn("x/m#high", self.engines.called("resolve")[0]["models"])
+        # The saved run keeps the shape every release reads.
+        saved = self.registration.parent / "factory" / protocol.STATE_FILE
+        (facts,) = json.loads(saved.read_text())["runs"]
+        self.assertEqual(set(facts["models"]), set(protocol.ROLES))
+        self.assertEqual(
+            {a["id"]: a["model"] for a in facts["agents"]}["r2"], "x/m#high"
+        )
+        self.shut_down()
+        self.start_coordinator()
+        self.assertEqual(self.view(run_id)["state"], "ready")
+
+    def test_the_same_model_is_left_out_and_an_unusable_one_refused(self):
+        run_id = self.start(reviewer2_model="x/m")
+        run = self.in_state(run_id, "ready")
+        self.assertNotIn("reviewer2", run["models"])
+        self.assertEqual([a["ref"] for a in self.opened()], ["x/m", "x/m"])
+        self.call("orch_models")
+        self.until(lambda: self.call("orch_models")["state"] == "ready")
+        self.refused(
+            "orch-models", "orch_start", **self.start_arguments(reviewer2_model="x/o")
+        )
+
+    def test_the_command_line_names_it_and_leaves_out_the_same(self):
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=ValueError
+        )
+        for second, sent in (("x/m#high", "x/m#high"), ("x/m", None)):
+            args = factory_cli.parser().parse_args(
+                ["goal", "--model", "x/m", "--reviewer2", second, "--approval", "start"]
+            )
+            with (
+                patch.object(factory_cli, "_read_text", return_value="Do it."),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                factory_cli._orchestrate(
+                    box, factory_client, self.registration, {"id": WORKSPACE}, args
+                )
+            run_id = output.getvalue().split()[3]
+            run = self.in_state(run_id, "ready")
+            self.assertEqual(run["models"].get("reviewer2"), sent)
+
+    def test_a_request_too_large_to_send_does_not_blame_the_release(self):
+        comment = {"path": "a", "side": "new", "line": 1, "text": '"' * 500}
+        self.refused(
+            "invalid",
+            "orch_fix",
+            run_id="F-" + "0" * 16,
+            head=HEAD,
+            round=1,
+            message='"' * 2000,
+            comments=[comment] * 12,
+        )
+
+    def test_an_older_coordinator_is_named_as_such(self):
+        real = factory_client._exchange
+
+        def older(workspace_id, action, payload, *args):
+            if "reviewer2_model" in (payload or ()):
+                raise factory_client.FactoryError("invalid")
+            return real(workspace_id, action, payload, *args)
+
+        with patch.object(factory_client, "_exchange", older):
+            self.refused(
+                "orch-outdated",
+                "orch_start",
+                **self.start_arguments(reviewer2_model="x/m#high"),
+            )
+
+
+class ReviewerWebTests(ReviewedCase):
+    """Reviewer 2 alone may fetch pages, and only when the run says so."""
+
+    def test_only_the_second_reviewer_is_given_the_web(self):
+        for web in (False, True):
+            with self.subTest(web=web):
+                run_id = self.start(**({"reviewer_web": True} if web else {}))
+                run = self.in_state(run_id, "ready")
+                first, second = self.opened()
+                closed = (factory_orch.session_rules("read-only"), None, None)
+                self.assertEqual(
+                    (first["rules"], first.get("network"), first.get("local")),
+                    closed,
+                )
+                self.assertEqual(run.get("reviewer_web", False), web)
+                if not web:
+                    self.assertEqual(
+                        (second["rules"], second.get("network"), second.get("local")),
+                        closed,
+                    )
+                    continue
+                self.assertEqual((second["network"], second["local"]), (True, False))
+                self.assertFalse(second["project_config"])
+                for key in ("setup", "notes", "requests", "prepare"):
+                    self.assertNotIn(key, second)
+                for action, effect in (
+                    ("webfetch", "allow"),
+                    ("read", "allow"),
+                    ("websearch", "deny"),
+                    ("shell", "deny"),
+                    ("edit", "deny"),
+                    ("factory_note", "deny"),
+                ):
+                    matching = [
+                        rule["effect"]
+                        for rule in second["rules"]
+                        if factory_orch.wildcard(action, rule["action"])
+                    ]
+                    self.assertEqual(matching[-1], effect, action)
+
+    def test_with_websites_asked_it_gets_the_gate(self):
+        self.orchestrator.ask_websites = True
+        run_id = self.start(reviewer_web=True)
+        self.in_state(run_id, "ready")
+        first, second = self.opened()
+        self.assertEqual((first.get("network"), second["network"]), (None, "ask"))
+
+    def test_the_users_refusals_of_pages_stay(self):
+        def rule(effect, resource="*"):
+            return {"action": "webfetch", "resource": resource, "effect": effect}
+
+        general = [rule("ask"), rule("deny", "https://blocked.example/*")]
+        rules = factory_orch.session_rules("read-only-web", general)
+        for url, effect in (
+            ("https://docs.example/a", "allow"),
+            ("https://blocked.example/a", "deny"),
+        ):
+            matching = [
+                r["effect"]
+                for r in rules
+                if factory_orch.wildcard("webfetch", r["action"])
+                and factory_orch.wildcard(url, r["resource"])
+            ]
+            self.assertEqual(matching[-1], effect, url)
 
 
 class PlannedSetupTests(OrchestratorCase):
@@ -3438,7 +4038,8 @@ class RoundCase(OrchestratorCase):
         )
 
         def cli(action, **options):
-            options = {"again": False, **options}
+            fix = {"finding": [], "comments": False, "head": None}
+            options = {"again": False, **fix, **options}
             args = argparse.Namespace(action=action, run_id=run_id, **options)
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
@@ -3776,7 +4377,7 @@ class RoundRaceTests(RoundCase):
         )
 
 
-class FixRoundTests(RoundCase):
+class FixRoundCase(RoundCase):
     """Fix rounds through the real stage code, on the scripted engine."""
 
     def setUp(self):
@@ -3806,13 +4407,14 @@ class FixRoundTests(RoundCase):
         for reviewer in ("r1", "r2"):
             self.engines.replies[reviewer] = f"```json\n{json.dumps(reply)}\n```"
 
-    def fix(self, run_id, number=1, message="", head=HEAD):
+    def fix(self, run_id, number=1, message="", head=HEAD, **said):
         return self.call(
             "orch_fix",
             run_id=run_id,
             head=head,
             round=number,
             message=message,
+            **said,
         )
 
     def fixed_run(self, run_id, number=1, **options):
@@ -3821,6 +4423,8 @@ class FixRoundTests(RoundCase):
         self.until(lambda: not run.driving)
         return self.viewed(run_id)
 
+
+class FixRoundTests(FixRoundCase):
     def test_a_failing_check_becomes_appliable_after_one_fix_the_user_starts(self):
         run_id = self.done(check="failed")
         self.assertIn("fix", self.offered(run_id))
@@ -3892,13 +4496,13 @@ class FixRoundTests(RoundCase):
         apply = {"run_id": run_id, "head": HEAD2, "result_round": 1}
         apply |= {"ack_flags": False, "ack_findings": False}
         self.refused("ack-required", "orch_apply", **apply)
-        # A new coordinator knows of no round, and still asks.
+        # A new coordinator still asks, counts the round and offers none.
         self.shut_down()
         self.start_coordinator()
         self.until(lambda: self.view(run_id)["result"] is not None)
         run = self.viewed(run_id)
         self.assertIn("findings", run["result"]["apply"]["needs"])
-        self.assertIsNone(run["round"])
+        self.assertEqual(run["round"]["number"], 1)
         self.assertEqual(run["offers"], [])
         self.refused(
             "not-offered", "orch_fix", run_id=run_id, head=HEAD2, round=1, message=""
@@ -4124,6 +4728,163 @@ class FixRoundTests(RoundCase):
             run = self.viewed(run_id)
         self.assertNotIn("round", run)
         self.assertIn("offers", run)
+
+
+class FixCommentTests(FixRoundCase):
+    """Comments on the result's diff and findings picked for a fix round."""
+
+    TEXT = (
+        "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n"
+        "@@ -1,3 +1,3 @@\n keep\n-old line\n+new line\n tail\n"
+        "diff --git a/logo.bin b/logo.bin\nContent not shown (binary or large)\n"
+    )
+    FINDING = {"path": "app.py", "line": 2, "text": "Wrong name."}
+
+    def combine(self, ctx):
+        view = result(findings=True)
+        view["reviews"][1]["findings"] = [self.FINDING, {**self.FINDING, "line": 1}]
+        ctx.publish(view, self.TEXT)
+        ctx.check_output("Unit", "ok\n")
+        return protocol.Outcome("ready", None, HEAD)
+
+    def comment(self, line=2, side="new", path="app.py", text="Use the old one."):
+        return {"path": path, "side": side, "line": line, "text": text}
+
+    def test_the_fixer_and_reviewers_get_what_was_said_and_picked(self):
+        run_id = self.done()
+        comments = [
+            self.comment(),
+            self.comment(2, "old", text="Keep this."),
+            self.comment(None, path="logo.bin", text="Smaller."),
+        ]
+        picks = [{"agent_id": "r2", "number": 2}]
+        run = self.fixed_run(
+            run_id, message="Please.", comments=comments, findings=picks
+        )
+        self.assertEqual(run["round"]["outcome"], "adopted")
+        said = (
+            "Please.\napp.py:2: Use the old one.\napp.py:old:2: Keep this.\n"
+            "logo.bin: Smaller.\nSettle the reviewers' findings r2:2."
+        )
+        self.assertEqual(run["result"]["asked"], [said])
+        prompt = next(
+            text
+            for text in self.engines.prompts[run_id, "resolver"]
+            if "You are the fixer" in text
+        )
+        material = json.loads(prompt.split("\n")[-1])
+        self.assertEqual(
+            material["commented_lines"],
+            [
+                {"path": "app.py", "side": "new", "line": 2, "quoted_line": "new line"},
+                {"path": "app.py", "side": "old", "line": 2, "quoted_line": "old line"},
+                {"path": "logo.bin", "side": "new", "line": None},
+            ],
+        )
+        (picked,) = material["requested_changes"]
+        self.assertEqual(
+            (picked["reviewer"], picked["findings"]),
+            ("r2", [{**self.FINDING, "line": 1}]),
+        )
+        judged = self.engines.prompts[run_id, "r1"][-1]
+        self.assertIn(json.dumps([said]), judged)
+        self.assertIn('"line": 1, "text": "Wrong name."}', judged)
+        self.assertNotIn('"line": 2, "text": "Wrong name."}', judged)
+
+    def test_what_is_not_in_the_result_is_refused(self):
+        run_id = self.done()
+        for said in (
+            {"comments": [self.comment(9)]},
+            {"comments": [self.comment(3, "old", text="x"), self.comment(4)]},
+            {"comments": [self.comment(path="other.py")]},
+            {"comments": [self.comment(1, path="logo.bin")]},
+            {"findings": [{"agent_id": "r2", "number": 3}]},
+            {"findings": [{"agent_id": "r1", "number": 1}]},
+        ):
+            with self.subTest(said=said):
+                self.refused(
+                    "bad-comment",
+                    "orch_fix",
+                    run_id=run_id,
+                    head=HEAD,
+                    round=1,
+                    message="",
+                    **said,
+                )
+        for said in (
+            {"comments": [self.comment()] * 13},
+            {"comments": [self.comment(text="x" * 501)]},
+            {"comments": [self.comment(None, "old")]},
+            {"findings": [{"agent_id": "r2", "number": 0}]},
+        ):
+            with self.subTest(said=str(said)[:40]):
+                with self.assertRaises(factory_client.FactoryError) as raised:
+                    self.fix(run_id, **said)
+                self.assertEqual(raised.exception.code, "invalid")
+        self.refused(
+            "head-mismatch",
+            "orch_fix",
+            run_id=run_id,
+            head=HEAD2,
+            round=1,
+            message="",
+            comments=[self.comment()],
+        )
+        self.assertEqual(self.viewed(run_id)["round"], None)
+
+    def test_a_round_not_adopted_keeps_the_result_and_what_was_asked(self):
+        run_id = self.done()
+        self.fixed = {"unchanged": True}
+        said = {
+            "comments": [self.comment()],
+            "findings": [{"agent_id": "r2", "number": 1}],
+        }
+        run = self.fixed_run(run_id, **said)
+        self.assertEqual(run["result"]["head"], HEAD)
+        self.assertEqual(run["result"]["unused_message"], "")
+        self.assertEqual(run["result"]["unused_comments"], said["comments"])
+        self.assertEqual(run["result"]["unused_findings"], said["findings"])
+        cli = self.command_line(run_id)
+        shown = cli("show", json=False)
+        self.assertIn("app.py:2: Use the old one.", shown)
+        self.assertIn("[r2:1] app.py:2 Wrong name.", shown)
+        self.fixed = {"head": HEAD2, "changed": ["a"], "changed_total": 1}
+        cli("fix", message=False, again=True, confirm=True)
+        run = self.ran(run_id)
+        self.assertIn("app.py:2: Use the old one.", run["result"]["asked"][0])
+        self.assertNotIn("unused_comments", run["result"])
+        # The old result is not applied once a new one is adopted.
+        apply = {"run_id": run_id, "head": HEAD, "result_round": 2}
+        apply |= {"ack_flags": False, "ack_findings": True}
+        self.refused("head-mismatch", "orch_apply", **apply)
+
+    def test_the_command_line_reads_comments_on_the_shown_head(self):
+        run_id = self.done()
+        cli = self.command_line(run_id)
+        lines = "app.py:2: Use the old one.\n\nlogo.bin: Smaller."
+        options = {"message": False, "comments": True, "confirm": True}
+        with patch.object(factory_cli, "_read_text", return_value=lines):
+            with self.assertRaisesRegex(RuntimeError, "--head"):
+                cli("fix", **options)
+            with self.assertRaisesRegex(RuntimeError, "not this run's result"):
+                cli("fix", head=HEAD2, **options)
+            cli("fix", head=HEAD, finding=["r2:1"], **options)
+        run = self.ran(run_id)
+        self.assertEqual(
+            run["result"]["asked"],
+            [
+                "app.py:2: Use the old one.\nlogo.bin: Smaller.\n"
+                "Settle the reviewers' findings r2:1."
+            ],
+        )
+        self.assertEqual(
+            protocol.parse_comments("a.py:old:3: gone"),
+            (
+                [{"path": "a.py", "side": "old", "line": 3, "text": "gone"}],
+                "",
+            ),
+        )
+        self.assertEqual(protocol.parse_comments("no colon here")[0], None)
 
 
 class VerifyRoundTests(RoundCase):
@@ -4565,6 +5326,677 @@ class StoredResultsCase(OrchestratorCase):
         run_id = self.start()
         self.in_state(run_id, "ready")
         return run_id
+
+
+class ReportTests(StoredResultsCase):
+    """Saved run reports: off unless the host user turns them on, and never more
+    than the run's goal, plan, comments, check output and reviews."""
+
+    def combine(self, ctx):
+        view = result(findings=True)
+        view["reviews"][1]["notes"] = "Reviewed."
+        view["reviews"][1]["findings"] = [{"path": "a", "line": 1, "text": "Odd."}]
+        ctx.publish(view, "diff --git a/a b/a\n+CANARY-DIFF\n")
+        ctx.check_output("Unit", "CHECK-OUTPUT\n")
+        return protocol.Outcome("ready", None, HEAD)
+
+    @property
+    def folder(self):
+        return self.registration.parent / "factory"
+
+    def turn(self, on=True):
+        with factory_orch_daemon.state_folder(self.registration, create=True) as fd:
+            factory_reports.set_enabled(fd, on)
+
+    def report(self, run_id):
+        path = self.folder / "reports" / f"{run_id}.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def busy_run(self):
+        """A run whose builder says, asks and notes things no report may hold."""
+        run_id = self.building(approval="ask")
+        self.engines.replies["t1"] = "CANARY-REPLY"
+        self.engines.emit(
+            "update",
+            "t1",
+            latest="CANARY-LATEST",
+            entries=[{"kind": "tool", "text": "CANARY-TRANSCRIPT"}],
+        )
+        self.engines.emit(
+            "note", "t1", to="coordinator", kind="finding", text="CANARY-NOTE"
+        )
+        self.request("per_1", "echo CANARY-COMMAND")
+        asked = self.until(lambda: self.view(run_id)["requests"])[0]
+        self.call(
+            "orch_answer",
+            run_id=run_id,
+            request_id=asked["id"],
+            answer="deny",
+            message="CANARY-ANSWER",
+        )
+        self.finish_builders(run_id)
+        return run_id
+
+    def building(self, **changes):
+        self.engines.hold |= {"t1", "t2"}
+        run_id = self.start(**changes)
+        self.in_state(run_id, "awaiting_plan")
+        self.call("orch_approve", run_id=run_id, plan_revision=1)
+        self.until(lambda: len(self.engines.called("prompt", "t2")))
+        self.until(lambda: len(self.engines.called("prompt", "t1")))
+        return run_id
+
+    def test_nothing_is_written_while_they_are_off(self):
+        run_id = self.busy_run()
+        self.in_state(run_id, "ready")
+        self.assertFalse((self.folder / "reports").exists())
+        saved = b"".join(p.read_bytes() for p in self.folder.iterdir() if p.is_file())
+        for text in (b"SECRET-GOAL-WORDS", b"CHECK-OUTPUT", b"CANARY"):
+            self.assertNotIn(text, saved)
+
+    def test_one_report_of_the_listed_facts_is_kept_and_updated(self):
+        self.turn()
+        self.engines.hold |= {"t1", "t2"}
+        run_id = self.start(approval="ask")
+        self.in_state(run_id, "awaiting_plan")
+        report = self.until(lambda: self.report(run_id))
+        self.assertEqual(report["state"], "awaiting_plan")
+        self.assertEqual(report["plan"]["tasks"][0]["goal"], "Part 1.")
+        self.assertNotIn("result", report)
+        self.call("orch_stop", run_id=run_id)
+        self.assertEqual(self.report(run_id)["state"], "stopped")
+
+        run_id = self.busy_run()
+        self.in_state(run_id, "ready")
+        path = self.folder / "reports" / f"{run_id}.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        report = self.report(run_id)
+        self.assertEqual(report["goal"], "Add the thing.\nSECRET-GOAL-WORDS")
+        self.assertEqual(report["models"]["builder"], "x/m")
+        (check,) = report["result"]["checks"]
+        self.assertEqual(check["output"], "CHECK-OUTPUT\n")
+        self.assertEqual(report["result"]["reviews"][1]["findings"][0]["text"], "Odd.")
+        self.assertNotIn(b"CANARY", path.read_bytes())
+
+        self.call(
+            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=True
+        )
+        self.in_state(run_id, "applied")
+        applied = self.until(
+            lambda: (r := self.report(run_id))["state"] == "applied" and r
+        )
+        self.assertEqual(applied["acknowledged"], ["findings"])
+        self.assertEqual(applied["result"], report["result"])
+        self.assertEqual(applied["head"], HEAD)
+
+        # Runs removed from the list keep their reports.
+        self.call("orch_delete", run_id=run_id)
+        self.assertEqual(self.report(run_id), applied)
+        self.assertEqual(len(list((self.folder / "reports").iterdir())), 2)
+
+    def test_discarding_keeps_what_was_reported_also_after_a_restart(self):
+        self.turn()
+        run_id = self.ready()
+        before = self.report(run_id)
+        self.shut_down()
+        self.start_coordinator()
+        self.until(lambda: self.view(run_id)["result"])
+        self.call("orch_discard", run_id=run_id)
+        after = self.report(run_id)
+        self.assertEqual(after["state"], "discarded")
+        for key in ("goal", "plan", "result"):
+            self.assertEqual(after[key], before[key], key)
+
+    def test_turned_off_it_writes_no_more_and_keeps_what_exists(self):
+        self.turn()
+        run_id = self.ready()
+        before = self.report(run_id)
+        self.turn(False)
+        self.call("orch_discard", run_id=run_id)
+        self.assertEqual(self.report(run_id), before)
+
+    def test_a_failed_write_says_so_and_stops_nothing(self):
+        self.turn()
+        (self.folder / "reports").write_text("in the way")
+        run_id = self.start()
+        run = self.in_state(run_id, "ready")
+        notes = [note["text"] for note in run["notes"]]
+        self.assertIn("The run report could not be saved.", notes)
+        self.assertFalse(self.orchestrator.broken)
+
+    def test_the_command_line_lists_shows_and_removes_them(self):
+        def cli(*arguments):
+            args = factory_cli.parser().parse_args(["reports", *arguments])
+            output = io.StringIO()
+            box = SimpleNamespace(
+                state_root=lambda: self.root / "state", BoxError=ValueError
+            )
+            with contextlib.redirect_stdout(output):
+                factory_cli._reports(
+                    box,
+                    protocol,
+                    factory_orch_daemon,
+                    self.registration,
+                    {"id": WORKSPACE},
+                    args,
+                )
+            return output.getvalue()
+
+        self.assertEqual(cli(), "Saved run reports are off.\n")
+        self.assertIn("are on", cli("--on"))
+        run_id = self.ready()
+        self.assertIn(f"{run_id}  ready  Add the thing.", cli())
+        shown = cli("--show", run_id)
+        for text in ("  | SECRET-GOAL-WORDS", "  | CHECK-OUTPUT", "  | Odd."):
+            self.assertIn(text, shown)
+        self.assertNotIn("CANARY", shown)
+        self.assertIn("are off", cli("--off"))
+        self.assertIn("Report removed", cli("--remove", run_id))
+        with self.assertRaisesRegex(ValueError, "No report"):
+            cli("--show", run_id)
+        self.assertEqual(cli("--clear"), "Removed 0 reports.\n")
+
+    def test_the_newest_are_kept_and_large_ones_are_cut(self):
+        check = {"name": "c", "argv": ["x"], "state": "passed", "output": "\n" * 16384}
+        with factory_orch_daemon.state_folder(self.registration, create=True) as fd:
+            for n in range(factory_reports.KEPT + 3):
+                factory_reports.write(fd, {"run_id": f"F-{n:016x}", "n": n})
+                os.utime(self.folder / "reports" / f"F-{n:016x}.json", ns=(n, n))
+            kept = [run_id for run_id, _ in factory_reports.listing(fd)]
+            self.assertEqual(len(kept), factory_reports.KEPT)
+            self.assertNotIn(f"F-{0:016x}", kept)
+            large = {
+                "run_id": "F-" + "f" * 16,
+                "result": {
+                    "checks": [check] * 20,
+                    "earlier": [],
+                    "files": [],
+                },
+            }
+            factory_reports.write(fd, large)
+            saved = factory_reports.read(fd, large["run_id"])
+        path = self.folder / "reports" / (large["run_id"] + ".json")
+        self.assertLessEqual(path.stat().st_size, factory_reports.LIMIT)
+        self.assertEqual(len(saved["result"]["checks"][0]["output"]), 4096)
+        self.assertEqual(len(large["result"]["checks"][0]["output"]), 16384)
+
+
+class RestoredDetailTests(StoredResultsCase):
+    """With reports on, a result reopened after a restart shows its review and
+    check details again; they change nothing about what may be done with it."""
+
+    FINDING = {"path": "a", "line": 1, "text": "Odd."}
+
+    def setUp(self):
+        super().setUp()
+        self.turn(True)
+
+    def turn(self, on):
+        with factory_orch_daemon.state_folder(self.registration, create=True) as fd:
+            factory_reports.set_enabled(fd, on)
+
+    def combine(self, ctx):
+        view = result(**self.result_options)
+        view["reviews"][1].update(notes="Look at it.", findings=[self.FINDING])
+        ctx.publish(view, DIFF)
+        ctx.check_output("Unit", "CHECK-OUTPUT\n")
+        state = "failed" if view["apply"]["blockers"] else "ready"
+        return protocol.Outcome(state, "checks" if state == "failed" else None, HEAD)
+
+    def done(self, **options):
+        self.result_options = options
+        run_id = self.start()
+        self.in_state(run_id, "ready", "failed")
+        return run_id
+
+    def viewed(self, run_id):
+        return self.call("orch_run", run_id=run_id, extras=True, rounds=True)["run"]
+
+    def restart(self, run_id):
+        self.shut_down()
+        self.start_coordinator()
+        return self.until(lambda: (r := self.viewed(run_id))["result"] and r)
+
+    def output(self, run_id):
+        return self.call("orch_output", run_id=run_id, check="Unit", offset=0)["text"]
+
+    def apply_args(self, run_id, **ack):
+        given = {"ack_flags": False, "ack_findings": False, **ack}
+        return {"run_id": run_id, "head": HEAD, **given}
+
+    def test_they_are_shown_again_and_apply_takes_what_it_did(self):
+        run_id = self.done(findings=True)
+        before = self.viewed(run_id)["result"]
+        self.assertNotIn("from_report", before)
+        run = self.restart(run_id)
+        after = run["result"]
+        self.assertEqual((after["from_report"], after["details_lost"]), (True, False))
+        for key in ("checks", "reviews", "apply"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertEqual(self.output(run_id), "CHECK-OUTPUT\n")
+        # Nothing comes back with them: no round, and the same confirmations.
+        self.assertEqual(run["offers"], [])
+        self.refused(
+            "not-offered",
+            "orch_fix",
+            run_id=run_id,
+            head=HEAD,
+            round=1,
+            message="x",
+        )
+        self.refused("ack-required", "orch_apply", **self.apply_args(run_id))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._print_run(protocol, run)
+        for shown in (output.getvalue(), factory_terminal_orch._result_text(run)):
+            self.assertIn(protocol.FROM_REPORT_TEXT, shown)
+            self.assertIn("Look at it.", shown)
+            self.assertIn("Odd.", shown)
+        self.call("orch_apply", **self.apply_args(run_id, ack_findings=True))
+        self.in_state(run_id, "applied")
+
+    def test_every_reason_to_stop_and_look_is_still_there(self):
+        described = self.engines.override["stage-describe"]
+        # What the engine says of the same result, then and after the restart.
+        flags = {"flags": [{"path": "a", "category": "script"}], "flags_total": 1}
+        cases = {
+            "flags": ({"flags": ("a",)}, protocol.NEEDS_TEXT["flags"]),
+            "replaced": ({"replaced": True}, protocol.CHECK_REPLACED_TEXT),
+            "findings": ({"findings": True}, protocol.NEEDS_TEXT["findings"]),
+            "untested": ({"checks": False}, protocol.NOT_TESTED_TEXT),
+        }
+        for reports in (True, False):
+            self.turn(reports)
+            for name, (options, words) in cases.items():
+                with self.subTest(name, reports=reports):
+                    self.engines.override["stage-describe"] = lambda link, args: {
+                        **described(link, args),
+                        **(flags if name == "flags" else {}),
+                    }
+                    run_id = self.done(**options)
+                    before = self.viewed(run_id)
+                    after = self.restart(run_id)
+                    self.assertEqual(
+                        after["result"]["apply"]["needs"],
+                        before["result"]["apply"]["needs"],
+                    )
+                    for run in (before, after):
+                        said = io.StringIO()
+                        with contextlib.redirect_stdout(said):
+                            factory_cli._print_result(protocol, run, run["result"])
+                        host = factory_terminal_orch._result_text(run)
+                        wanted = words
+                        # Without a report only that it was replaced is known.
+                        if name == "replaced" and run is after and not reports:
+                            wanted = protocol.CHECK_LOST_TEXT
+                        self.assertIn(wanted, said.getvalue())
+                        self.assertIn(wanted, host)
+                    self.call("orch_discard", run_id=run_id)
+
+    def test_work_kept_after_a_failed_check_shows_it_again_and_stays_blocked(self):
+        run_id = self.done(check="failed")
+        run = self.restart(run_id)
+        self.assertEqual((run["state"], run["reason"]), ("failed", "checks"))
+        self.assertEqual(run["summary"], "Check failed: Unit; changes kept")
+        self.assertTrue(run["result"]["from_report"])
+        self.assertEqual(run["result"]["checks"][0]["state"], "failed")
+        self.assertEqual(run["result"]["apply"]["blockers"], ["checks"])
+        self.assertEqual(self.output(run_id), "CHECK-OUTPUT\n")
+        self.refused("not-appliable", "orch_apply", **self.apply_args(run_id))
+
+    def test_output_is_waited_for_and_without_reports_they_stay_lost(self):
+        run_id = self.done()
+        self.gate.clear()
+        self.shut_down()
+        self.start_coordinator()
+        self.refused(
+            "results-loading", "orch_output", run_id=run_id, check="Unit", offset=0
+        )
+        self.gate.set()
+        self.until(lambda: self.view(run_id)["result"])
+        self.assertEqual(self.output(run_id), "CHECK-OUTPUT\n")
+        self.turn(False)
+        run = self.restart(run_id)
+        self.assertTrue(run["result"]["details_lost"])
+        self.assertNotIn("from_report", run["result"])
+        self.refused(
+            "output-lost", "orch_output", run_id=run_id, check="Unit", offset=0
+        )
+
+    def test_a_report_that_disagrees_or_is_of_another_result_is_not_used(self):
+        run_id = self.done(findings=True, check="failed")
+        path = self.registration.parent / "factory" / "reports" / f"{run_id}.json"
+        saved = path.read_text()
+
+        def changed(edit):
+            report = json.loads(saved)
+            edit(report, report["result"])
+            return json.dumps(report)
+
+        def passed(report, result_):
+            result_["checks"][0].update(state="passed", exit=0)
+
+        def approved(report, result_):
+            result_["reviews"][1]["decision"] = "approve"
+
+        cases = {
+            "another head": changed(lambda r, _: r.update(head="c" * 40)),
+            "another base": changed(lambda r, _: r.update(base="c" * 40)),
+            "a passed check": changed(passed),
+            "a withdrawn objection": changed(approved),
+            "a missing review": changed(lambda _, x: x["reviews"].pop()),
+            "a replaced check": changed(
+                lambda _, x: x["checks"][0].update(replaced=["make"])
+            ),
+            "a control character": changed(
+                lambda _, x: x["reviews"][1].update(notes="\x1b[2J")
+            ),
+            "an added key": changed(lambda _, x: x["checks"][0].update(extra=1)),
+            "lost details": changed(lambda _, x: x.update(details_lost=True)),
+            "not a report": "[1]",
+            "not JSON": "{",
+        }
+        for name, content in cases.items():
+            with self.subTest(name):
+                path.write_text(content)
+                run = self.restart(run_id)
+                self.assertNotIn("from_report", run["result"])
+                self.assertTrue(run["result"]["details_lost"])
+                apply = run["result"]["apply"]
+                self.assertIn("checks", apply["blockers"])
+                self.assertIn("findings", apply["needs"])
+        path.write_text(saved)
+        self.assertTrue(self.restart(run_id)["result"]["from_report"])
+
+
+class RestoredRoundTests(FixRoundCase):
+    """With reports on, a result reopened after a restart still says that fix
+    rounds ran, what they were asked and what they changed."""
+
+    DIFF = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n"
+    FINDING = {"path": "a", "line": 1, "text": "Odd."}
+    ROUNDS_KEYS = (
+        "asked",
+        "unused_message",
+        "unused_comments",
+        "round_files",
+        "round_files_total",
+        "moved_from",
+        "earlier",
+        "checks",
+        "reviews",
+        "flags",
+        "apply",
+    )
+
+    def setUp(self):
+        super().setUp()
+        with factory_orch_daemon.state_folder(self.registration, create=True) as fd:
+            factory_reports.set_enabled(fd, True)
+        self.engines.override["stage-diff"] = lambda link, args: {
+            "text": self.DIFF,
+            "next": None,
+        }
+        flags = {"flags": [{"path": "a", "category": "ci"}], "flags_total": 1}
+        described = self.engines.override["stage-describe"]
+        self.engines.override["stage-describe"] = lambda link, args: {
+            **described(link, args),
+            **flags,
+        }
+
+    def combine(self, ctx):
+        view = result(findings=True, flags=("ci",))
+        view["reviews"][1]["findings"] = [self.FINDING]
+        ctx.publish(view, self.DIFF)
+        ctx.check_output("Unit", "ok\n")
+        return protocol.Outcome("ready", None, HEAD)
+
+    def shown(self, run):
+        """The result of ``run`` on the command line and the host's own screen."""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            factory_cli._print_result(protocol, run, run["result"])
+        return said.getvalue(), factory_terminal_orch._result_text(run)
+
+    def two_rounds(self):
+        """One adopted fix round, then one that is not."""
+        run_id = self.done()
+        comment = {"path": "a", "side": "new", "line": 1, "text": "Use the old one."}
+        pick = {"agent_id": "r2", "number": 1}
+        run = self.fixed_run(
+            run_id, message="First ask.", comments=[comment], findings=[pick]
+        )
+        self.assertEqual(run["round"]["outcome"], "adopted")
+        for reviewer in ("r1", "r2"):
+            self.engines.replies[reviewer] = "no verdict"
+        later = {**comment, "text": "And this."}
+        run = self.fixed_run(
+            run_id, 2, head=HEAD2, message="Second ask.", comments=[later]
+        )
+        self.assertNotEqual(run["round"]["outcome"], "adopted")
+        return run_id
+
+    def restart(self, run_id):
+        self.shut_down()
+        self.start_coordinator()
+        return self.until(lambda: (r := self.viewed(run_id))["result"] and r)
+
+    def suggested(self, run_id):
+        """The ``apply`` command ``show`` prints."""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            factory_cli._print_run(protocol, self.viewed(run_id))
+        rows = said.getvalue().splitlines()
+        (command,) = [row.split("Apply: ")[1] for row in rows if "Apply: " in row]
+        return command
+
+    def typed(self, command):
+        """Run ``command`` as the user's shell would hand it to oc-box."""
+        program, group, *arguments = shlex.split(command)
+        self.assertEqual((program, group), ("oc-box", "factory"))
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+        args = factory_cli.parser().parse_args(arguments)
+        with contextlib.redirect_stdout(io.StringIO()):
+            factory_cli._orchestrate(
+                box, factory_client, self.registration, {"id": WORKSPACE}, args
+            )
+
+    def test_nothing_the_confirmation_showed_of_the_rounds_is_missing(self):
+        run_id = self.two_rounds()
+        before = self.viewed(run_id)
+        said, command = self.shown(before), self.suggested(run_id)
+        self.assertIn(" --round 2 ", command)
+        after = self.restart(run_id)
+        for key in self.ROUNDS_KEYS:
+            self.assertEqual(after["result"].get(key), before["result"].get(key), key)
+        self.assertEqual(after["round"], before["round"])
+        for old, new in zip(said, self.shown(after)):
+            self.assertEqual([x for x in old.splitlines() if x not in new], [])
+            for words in ("First ask.", "Second ask.", "Use the old one.", "Odd."):
+                self.assertIn(words, new)
+            for words in ("And this.", protocol.FROM_REPORT_TEXT):
+                self.assertIn(words, new)
+        self.assertEqual(self.suggested(run_id), command)
+        given = {"run_id": run_id, "head": HEAD2, "ack_flags": True}
+        for other in ({}, {"result_round": 1}):
+            self.refused(
+                "round-mismatch", "orch_apply", ack_findings=True, **given, **other
+            )
+        self.typed(command)
+        self.in_state(run_id, "applied")
+
+    def test_the_suggested_command_keeps_its_round_without_a_report(self):
+        with factory_orch_daemon.state_folder(self.registration) as fd:
+            factory_reports.set_enabled(fd, False)
+        run_id = self.done()
+        self.fixed_run(run_id, message="Ask.")
+        before, command = self.viewed(run_id), self.suggested(run_id)
+        after = self.restart(run_id)
+        self.assertTrue(after["result"]["details_lost"])
+        self.assertEqual(after["round"], before["round"])
+        self.assertEqual(after["offers"], [])
+        self.assertIn(" --round 1 ", command)
+        self.assertEqual(self.suggested(run_id), command)
+        self.typed(command)
+        self.in_state(run_id, "applied")
+
+    def test_a_round_cut_off_by_a_restart_still_counts(self):
+        run_id = self.done()
+        release = threading.Event()
+
+        def body(ctx):
+            release.wait(10)
+            return protocol.Outcome("unchanged")
+
+        self.round(run_id, body, wait=False)
+        self.until(lambda: self.view(run_id)["state"] == "building")
+        folder = self.registration.parent / "factory"
+        during = {path: path.read_bytes() for path in folder.glob("*-v1.json")}
+        release.set()
+        self.shut_down()
+        for path, data in during.items():  # as a crash in the round leaves them
+            path.write_bytes(data)
+        described = self.engines.override["stage-describe"]
+        self.engines.override["stage-describe"] = lambda link, args: {
+            **described(link, args),
+            "head": HEAD,  # the round adopted nothing
+        }
+        self.start_coordinator()
+        run = self.until(lambda: (r := self.viewed(run_id))["result"] and r)
+        self.assertEqual(
+            (run["round"]["number"], run["round"]["outcome"]), (1, "stopped")
+        )
+        command = self.suggested(run_id)
+        self.assertIn(" --round 1 ", command)
+        self.typed(command)
+        self.in_state(run_id, "applied")
+
+    def test_a_damaged_round_count_stops_writes(self):
+        run_id = self.done()
+        self.fixed_run(run_id, message="Ask.")
+        self.shut_down()
+        path = self.registration.parent / "factory" / protocol.ROUNDS_FILE
+        saved = json.loads(path.read_text())
+        saved["runs"][run_id]["rounds"] = 99
+        path.write_text(json.dumps(saved))
+        self.start_coordinator()
+        self.refused("storage", "orch_discard", run_id=run_id)
+
+    def test_a_round_history_that_is_not_one_is_not_used(self):
+        run_id = self.two_rounds()
+        path = self.registration.parent / "factory" / "reports" / f"{run_id}.json"
+        saved = path.read_text()
+
+        def changed(edit):
+            report = json.loads(saved)
+            edit(report["result"])
+            return json.dumps(report)
+
+        cases = {
+            "no history": changed(lambda x: x.pop("history")),
+            "not a mapping": changed(lambda x: x.update(history=[])),
+            "another key": changed(lambda x: x["history"].update(apply={})),
+            "earlier in it": changed(lambda x: x["history"].update(earlier=[])),
+            "a control character": changed(
+                lambda x: x["history"].update(asked=["\x1b[2J"])
+            ),
+            "an unknown warning": changed(
+                lambda x: x["history"].update(warnings=["allow"])
+            ),
+        }
+        for name, content in cases.items():
+            with self.subTest(name):
+                path.write_text(content)
+                result_ = self.restart(run_id)["result"]
+                self.assertTrue(result_["details_lost"])
+                self.assertNotIn("round_before", result_)
+
+
+class RequiredGateTests(StoredResultsCase):
+    """Apply takes only results that passed the checks required now."""
+
+    def combine(self, ctx):
+        self.protected = ctx.protect
+        view = result()
+        view["checks"] = [
+            {
+                "name": check["name"],
+                "argv": check["argv"],
+                "state": "passed",
+                "baseline": "passed",
+                "exit": 0,
+                **({"required": True} if check.get("required") else {}),
+            }
+            for check in ctx.checks
+        ]
+        ctx.publish(view, DIFF)
+        return protocol.Outcome("ready", None, HEAD)
+
+    def require(self, name="mine", argv=("make", "mine"), protect=()):
+        check = {"name": name, "argv": list(argv), "protect": list(protect)}
+        factory_orch_daemon.required_checks(self.registration, add=check)
+
+    def remove(self, name):
+        factory_orch_daemon.required_checks(self.registration, remove=name)
+
+    def apply_it(self, run_id):
+        self.call(
+            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+        )
+
+    def blocked(self, run_id, code="checks-changed"):
+        with self.assertRaises(factory_client.FactoryError) as raised:
+            self.apply_it(run_id)
+        self.assertEqual(raised.exception.code, code)
+        self.assertEqual(self.applied, [])
+
+    def test_a_changed_list_blocks_apply_also_after_a_restart(self):
+        self.require(protect=["b/*", "a/*"])
+        run_id = self.ready()
+        self.assertEqual(self.protected, ["a/*", "b/*"])
+        for name, change in (
+            ("mine", lambda: self.require(argv=("true",), protect=["b/*", "a/*"])),
+            ("mine", lambda: self.require(protect=["a/*"])),
+            ("new", lambda: self.require("new")),
+        ):
+            change()
+            self.blocked(run_id)
+            detail = self.view(run_id)["stages"][-1]["detail"]
+            self.assertEqual(detail, f"Required checks changed: {name}")
+            self.remove("new")
+            self.require(protect=["a/*", "b/*"])  # the same, in another order
+
+        self.require("new")
+        self.shut_down()
+        self.start_coordinator()
+        self.until(lambda: self.view(run_id)["result"])
+        read = self.engines.called("stage-describe")[-1]
+        self.assertEqual(read["protect"], ["a/*", "b/*"])
+        self.blocked(run_id)
+        self.remove("new")
+        self.remove("mine")  # removing never blocks
+        self.apply_it(run_id)
+        self.in_state(run_id, "applied")
+
+    def test_a_run_that_never_passed_them_and_an_unreadable_list_block(self):
+        run_id = self.ready()  # before any check was required
+        self.require()
+        self.blocked(run_id)
+        saved = self.registration.parent / "factory" / protocol.REQUIRED_FILE
+        saved.write_text("[]")
+        self.blocked(run_id, "orch-checks")
+        # Its reload cannot tell which paths are protected: all of them.
+        self.shut_down()
+        self.start_coordinator()
+        self.until(lambda: self.view(run_id)["result"])
+        read = self.engines.called("stage-describe")[-1]
+        self.assertEqual(read["protect"], ["*"])
+        saved.unlink()
+        self.apply_it(run_id)
+        self.in_state(run_id, "applied")
 
 
 class KeptWorkTests(StoredResultsCase):
