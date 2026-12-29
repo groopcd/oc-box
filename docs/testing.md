@@ -859,6 +859,19 @@ stand-ins. Repeat both with `--browser firefox`. None of them is rootless-Podman
 acceptance. The first ends with Studio over SSH at 360x740, which `--phone-only`
 runs alone; it emulates a phone and is not a check on one.
 
+Screenshot checks have unit tests in `tests/test_factory_screenshot.py`. A stage
+test in `test_factory_orch_stages.py` and a scenario of `smoke_factory_orch.py`
+run the real driver and Chromium in the agent sandbox, and skip without a
+Chromium that starts there. At `eef8be35`, in an openSUSE Tumbleweed workspace
+container on Linux 7.3 with the distribution's Chromium 159, the full suite (6151
+tests, 13 skipped) and the orchestrator, orchestrator on Copilot, agent MCP,
+screens, actions and sandbox smokes had no failures. The filter of kernels before
+7.1 was imitated with a stricter copy of the sandbox: full Chromium does not
+start and the check says why. A headless shell build did start under it, in a
+trial of an earlier form of the driver. Not checked: a virtual machine, a real
+older kernel, another distribution's Chromium or a real model reading the
+pictures.
+
 Recorded results, each for the source named. Among the source changes after
 `c9d658d`, holding back Studio's older-workflows section until the orchestrator
 view is drawn, so that a press is not lost to a moving layout, was checked with
