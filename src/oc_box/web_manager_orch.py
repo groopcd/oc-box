@@ -137,6 +137,12 @@ def _words(run, remote=False):
             if run.get("state") == "ready" and result and "write_set" not in result
             else []
         ),
+        # Above the box that accepts it, only where apply asks for that.
+        "unprotected": (
+            protocol.NEEDS_TEXT["unprotected"]
+            if "unprotected" in apply.get("needs", ())
+            else ""
+        ),
         "network": protocol.NETWORK_WARNING,
         "attempts": protocol.ATTEMPTS,
         "retry_warning": protocol.RETRY_WARNING,

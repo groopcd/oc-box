@@ -124,7 +124,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "agent-failure", "agent-retry", "dropped-box", "dropped-title", "dropped",
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts-title", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
-    "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
+    "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "unprotected", "ack-unprotected", "blockers", "diff", "apply-button",
     "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files", "moved",
     "said-box", "said-title", "said", "asked-box", "asked-title", "asked", "untested", "unused-box", "unused-title", "unused",
     "earlier-box", "earlier", "remote", "host", "host-commands",
@@ -1624,12 +1624,16 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     ui["ack-flags"].hidden = !applicable || !result.apply.needs.includes("flags");
     ui["ack-replaced"].hidden = !applicable || !result.apply.needs.includes("replaced");
     ui["ack-findings"].hidden = !applicable || !result.apply.needs.includes("findings");
+    ui["ack-unprotected"].hidden = !applicable || !result.apply.needs.includes("unprotected");
+    ui.unprotected.hidden = ui["ack-unprotected"].hidden;
+    setText(ui.unprotected, view.words.unprotected);
     list(ui.blockers, applicable || current.state === "failed" ? view.words.blockers : []);
     ui.diff.disabled = !ready();
     ui["apply-button"].hidden = remote || !applicable;
     ui["apply-button"].disabled = !mayApply();
     ui["apply-hint"].hidden = remote;
-    if (remote) for (const name of ["ack-flags", "ack-replaced", "ack-findings"]) ui[name].hidden = true;
+    const boxes = ["ack-flags", "ack-replaced", "ack-findings", "ack-unprotected", "unprotected"];
+    if (remote) for (const name of boxes) ui[name].hidden = true;
   }
 
   function renderHost() {
@@ -1653,7 +1657,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       typeof current.result.write_set === "string" &&
       (!apply.needs.includes("flags") || ui.apply.elements.ack_flags.checked) &&
       (!apply.needs.includes("replaced") || ui.apply.elements.ack_replaced.checked) &&
-      (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked);
+      (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked) &&
+      (!apply.needs.includes("unprotected") || ui.apply.elements.ack_unprotected.checked);
   }
 
   function render() {
@@ -1713,9 +1718,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       // The confirmations follow what they confirm, which must have been read.
       const from = needs.includes("flags") ? ui["flags-box"] : needs.includes("replaced") ? ui["checks-box"] :
         needs.includes("findings") ? ui["reviews-box"] : null;
-      const { ack_flags, ack_replaced, ack_findings } = ui.apply.elements;
+      const { ack_flags, ack_replaced, ack_findings, ack_unprotected } = ui.apply.elements;
       add(`apply/${current.id}/${current.result.head}/${current.result.write_set}/${needs}`,
-        [ui["apply-button"], ack_flags, ack_replaced, ack_findings],
+        [ui["apply-button"], ack_flags, ack_replaced, ack_findings, ack_unprotected],
         { box: ui.results, from, to: ui.apply, hint: ui["apply-hint"],
           text: [ui["flags-box"], ui["checks-box"], ui["reviews-box"]].map(box => box.textContent).join("") });
     }
@@ -2080,6 +2085,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       run_id: current.id, head: current.result.head, write_set: current.result.write_set,
       ack_flags: needs.includes("flags"), ack_findings: needs.includes("findings"),
       ...(needs.includes("replaced") ? { ack_replaced: true } : {}),
+      ...(needs.includes("unprotected") ? { ack_unprotected: true } : {}),
       // The rounds the results were shown with.
       ...(current.round ? { result_round: current.round.number } : {}),
     }, "Applying to your checkout.");

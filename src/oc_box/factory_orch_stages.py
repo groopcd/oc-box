@@ -34,6 +34,7 @@ _REVIEWERS = ("r1", "r2")
 _DONE = ("passed", "failed", "timeout")  # a check with a result
 _VERDICTS = ("approve", "changes-requested")
 _STEP_SECONDS = 2400  # merging, reading back, applying
+WRITE_SECONDS = _STEP_SECONDS  # an apply the workspace writes
 _REPLY_LIMIT = 64 * 1024
 _REPORT_BYTES = 4000  # of each builder's final answer shown to reviewers
 # What reviewers are told about claims the repository cannot settle.
@@ -88,6 +89,8 @@ _REFUSALS = {
     "index": "A split Git index cannot be checked",
     "repository": "This checkout cannot be changed here",
 }
+# What a writer can say went wrong.
+WRITE_CODES = frozenset(_REFUSALS) | {"incomplete", "kept"}
 # Refusals that mean the checkout no longer fits. The surfaces explain these as a
 # moved HEAD, a merge or rebase, or changed files, so no other refusal may be one.
 _CHECKOUT_REFUSALS = frozenset(

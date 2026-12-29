@@ -200,7 +200,10 @@ taken, and rounds are not offered after Factory restarts, as after `oc-box stop`
 After a round, apply with the command `show` prints, `--round` included.
 A result also lists the plan comments, answers and builder messages the agents
 took as the user's, which the workspace or Studio over SSH could have sent: have
-the user check them before applying: references/commands/factory-fix-rounds.md and
+the user check them before applying. Where `show` or a screen warns that the
+workspace itself must write the files (a filesystem such as a network share),
+tell the user what is lost and let them decide; never add `--ack-unprotected`
+for them: references/commands/factory-fix-rounds.md and
 references/commands/factory-moving-and-verifying-again.md.
 
 **See how a web page looks after a Factory run.** A plan's check that starts

@@ -86,6 +86,11 @@ a scripted model at `af82b1de`; this is not a release host acceptance.
 Answering a planner's question over SSH came later and passed a virtual machine
 check at `348713f8`, also not a release host acceptance.
 
+Apply written by your computer, and the [accepted
+fallback](cli.md#factory--checks-reviews-and-apply) where its filesystem cannot
+take that, have not been checked in a virtual machine. No filesystem without
+`O_TMPFILE` has been tried: the tests simulate its error.
+
 Factory on Linux 6.12 to 7.0 and on arm64 was checked in Debian 13 and Ubuntu
 26.04 virtual machines and on an emulated arm64 machine, not on arm64 hardware;
 see the [testing record](testing.md#factory-orchestrator-and-agent-sandbox).

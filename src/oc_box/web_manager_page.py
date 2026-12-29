@@ -291,6 +291,8 @@ _FACTORY = b"""\
           <label data-orch-ack-flags><input type="checkbox" name="ack_flags" data-orch-guard aria-disabled="true"> I checked the flagged files</label>
           <label data-orch-ack-replaced><input type="checkbox" name="ack_replaced" data-orch-guard aria-disabled="true"> I compared the replaced checks</label>
           <label data-orch-ack-findings><input type="checkbox" name="ack_findings" data-orch-guard aria-disabled="true"> Apply despite the reviewers' objections</label>
+          <p class="studio-orch-warning" data-orch-unprotected hidden></p>
+          <label data-orch-ack-unprotected><input type="checkbox" name="ack_unprotected" data-orch-guard aria-disabled="true"> Apply without your computer's protection</label>
           <ul class="studio-orch-warnings" data-orch-blockers></ul>
           <p class="studio-orch-warning" data-orch-untested hidden></p>
           <div class="studio-orch-buttons">

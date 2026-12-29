@@ -1052,7 +1052,7 @@ Each Git and helper process that reads what agents wrote, in their sandboxes or 
 .PP
 Reading back and applying the largest results takes a few minutes and up to about 650 MiB of the workspace's memory.
 .PP
-Your computer writes the result, not the workspace. The workspace only hands over the changed files as data; your computer checks them against the commit the run started from, makes the file list, flags and diff itself, keeps that exact set and writes it when you confirm. What \fBdiff\fR, the screens and Studio show is what is written. \fBapply\fR names that set as well as the commit, with the command \fBshow\fR prints:
+Your computer writes the result, not the workspace, on any filesystem that lets it do so safely (see below for one that does not). The workspace only hands over the changed files as data; your computer checks them against the commit the run started from, makes the file list, flags and diff itself, keeps that exact set and writes it when you confirm. What \fBdiff\fR, the screens and Studio show is what is written. \fBapply\fR names that set as well as the commit, with the command \fBshow\fR prints:
 .PP
 .nf
 .fam C
@@ -1061,6 +1061,8 @@ oc\-box factory apply RUN_ID \-\-head HEAD_COMMIT \-\-write\-set DIGEST
 .fi
 .PP
 A Factory still running from before an upgrade cannot do this, and apply says to stop the workspace and start it again.
+.PP
+Your computer's writer needs a filesystem that lets a file be written before it has a name (\fBO_TMPFILE\fR). Many network shares cannot, and Windows drives in WSL likely cannot. There, apply is offered the way earlier releases made it: the workspace writes the files. You then lose this protection. Your computer no longer ensures that only the changes shown are written: a program in the workspace can write other content or other files, or report an apply it did not make. \fBshow\fR, the screens and Studio say so and ask you to accept it, apart from the other confirmations; on the command line it is \fB\-\-ack\-unprotected\fR, which the command \fBshow\fR prints then includes. Without it apply is refused and nothing is written. It is asked for each apply and never remembered. Nothing else leads there: any other refusal, and any failure of either writer, is final for that attempt, and the other writer is not tried. The diff shown is still derived and checked on your computer, so compare \fBgit diff\fR with it afterwards.
 .PP
 The check results and reviewers' verdicts are what the workspace reports: a program in the workspace could forge them, so judge the diff. The workspace can also still change your project folder and its \fB\&.git\fR before and after an apply, as it always could; review with \fBgit diff\fR before you commit.
 .PP
@@ -1076,7 +1078,7 @@ An untracked or ignored file is in the way.
 .IP "\(bu" 2
 A file it would change is over 256 MiB in your checkout.
 .IP "\(bu" 2
-A file cannot be replaced safely, for example because of its access rules, or because the workspace has a volume mounted over it. The filesystem must let a file be written before it has a name (\fBO_TMPFILE\fR) and take hard links: network shares and Windows drives in WSL usually do not.
+A file cannot be replaced safely, for example because of its access rules, because the workspace has a volume mounted over it, or because the filesystem takes no hard links, which neither writer can do without.
 .IP "\(bu" 2
 A folder the changes would empty has access rules or other attributes of its own.
 .IP "\(bu" 2
@@ -1086,7 +1088,7 @@ Where your checkout holds a file with CRLF line endings, the new content is writ
 .PP
 Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label, or an IMA or EVM signature, on it is not kept. Apply refuses a file with any other \fBsecurity.\fR attribute, such as Samba or Smack access rules or file capabilities.
 .PP
-If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Your computer keeps its own record of the apply, out of the workspace's reach, and follows only that. An apply left unfinished by an earlier release is recovered in the workspace, as it was made there. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. A file that apply or recovery cannot show to be its own, one saved over a set\-aside original for example, is moved there too rather than deleted. One narrow race remains: a program that writes into Factory's \fBoc\-box\-apply\fR folder inside the Git folder while it is being cleaned up can have what it put there deleted. The files set aside for recovery are inside the checkout, so one is put back only while it still has the committed content. Where an original is missing or was altered, recovery stops and names the file: restore it with \fBgit checkout HEAD \-\- FILE\fR, then recover again, and the altered copy is saved in \fBoc\-box\-saved\fR\&. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
+If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Your computer keeps its own record of the apply, out of the workspace's reach, and follows only that. An apply the workspace made, or one an earlier release left unfinished, is recovered in the workspace. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. A file that apply or recovery cannot show to be its own, one saved over a set\-aside original for example, is moved there too rather than deleted. One narrow race remains: a program that writes into Factory's \fBoc\-box\-apply\fR folder inside the Git folder while it is being cleaned up can have what it put there deleted. The files set aside for recovery are inside the checkout, so one is put back only while it still has the committed content. Where an original is missing or was altered, recovery stops and names the file: restore it with \fBgit checkout HEAD \-\- FILE\fR, then recover again, and the altered copy is saved in \fBoc\-box\-saved\fR\&. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
 .PP
 \fBv2.1.338.dev0\fR could discard such a run, which took away its \fBrecover\fR\&. Your original files are still in \fBoc\-box\-apply\fR inside the Git folder: take another run as far as \fBapply\fR, which then reports the unfinished apply and offers \fBrecover\fR\&.
 .SS factory — required checks
@@ -1311,7 +1313,7 @@ Anything an agent can read can reach its model provider: your committed files an
 .IP "\(bu" 2
 A plugin, or an agent that writes one, can start a local MCP server you have not listed; see \fBfactory — MCP servers and their keys\fR\&.
 .IP "\(bu" 2
-Apply writes exactly the confirmed files from your computer, but the workspace can change your project folder and its \fB\&.git\fR before and after, as it always could, and check results and reviews are what it reports. Review with \fBgit diff\fR before you commit.
+Apply writes exactly the confirmed files from your computer, except on a filesystem where you accepted that the workspace writes them. The workspace can change your project folder and its \fB\&.git\fR before and after, as it always could, and check results and reviews are what it reports. Review with \fBgit diff\fR before you commit.
 .IP "\(bu" 2
 Your own plugins run inside agents and can answer their permission questions.
 .IP "\(bu" 2

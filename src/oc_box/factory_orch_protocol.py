@@ -294,7 +294,7 @@ FLAG_CATEGORIES = (
 CHECK_STATES = ("waiting", "running", "passed", "failed", "timeout")
 BASELINES = ("not-run", "passed", "failed")
 DECISIONS = ("pending", "approve", "changes-requested", "invalid")
-APPLY_NEEDS = ("flags", "replaced", "findings")
+APPLY_NEEDS = ("flags", "replaced", "findings", "unprotected")
 APPLY_BLOCKERS = ("checks", "review", "state", "checkout")
 CATALOG_STATES = ("loading", "ready", "failed")
 TRANSCRIPT_KINDS = ("prompt", "reply", "tool", "note", "status")
@@ -358,6 +358,9 @@ NEEDS_TEXT = {
     "flags": "Confirm the flagged files.",
     "replaced": "Confirm the replaced checks.",
     "findings": "Confirm the reviewers' objections.",
+    "unprotected": "Warning: this folder's filesystem cannot take the protected "
+    "apply. The workspace writes the files itself, so your computer cannot "
+    "ensure that only the changes shown are written.",
 }
 # Said where a result is confirmed, above the files it is true of.
 CRLF_TEXT = (
@@ -944,6 +947,7 @@ OPTIONAL = (
     ("orch_fix", "comments", _COMMENTS),
     ("orch_fix", "findings", _PICKS),
     ("orch_apply", "ack_replaced", _bool),
+    ("orch_apply", "ack_unprotected", _bool),
     # The rounds the result was read with, once the run has had any.
     ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
     # Names the exact changes confirmed. Required to apply, optional here so

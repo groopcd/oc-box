@@ -434,10 +434,30 @@ class WorkspaceHost:
             writeset, before, reported=reported, bare=bare, protect=protect
         )
 
-    def line_endings(self, writeset):
-        """The paths ``apply`` would write with CRLF, as the checkout is now."""
+    def unprotected(self):
+        """Whether ``apply`` cannot write here, because the checkout's filesystem
+        lacks what it needs: only the workspace can then, if the user accepts."""
         project = os.path.realpath(self.data["project"])
-        return factory_checkout.line_endings(project, writeset)
+        return factory_checkout.lacks_unnamed_files(project)
+
+    def line_endings(self, writeset, unprotected=False):
+        """The paths an apply would write with CRLF, as the checkout is now."""
+        project = os.path.realpath(self.data["project"])
+        # Such filesystems often make up modes, which Git is told to ignore.
+        return factory_checkout.line_endings(
+            project, writeset, filemode=not unprotected
+        )
+
+    def before_workspace_write(self, state):
+        """The mounts the workspace's writer must leave alone; ApplyError while
+        an apply of the host's own is unfinished."""
+        record = factory_checkout.Journal(state).read()
+        if record is not None and record["state"] != "committed":
+            raise factory_checkout.ApplyError("interrupted")
+        try:
+            return sorted(self.mounted())
+        except FactoryError:  # nothing has been written
+            raise factory_checkout.ApplyError("failed") from None
 
     def apply(self, writeset, head, state, crlf):
         """Write ``writeset`` into the project, with the confirmed ``crlf``

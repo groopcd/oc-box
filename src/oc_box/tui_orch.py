@@ -1037,6 +1037,13 @@ class _ApplyReview(_OrchModal):
                         "Apply despite the reviewers' objections",
                         id="orch-ack-findings",
                     )
+                if "unprotected" in self.needs:
+                    warning = protocol.NEEDS_TEXT["unprotected"]
+                    yield Static(Content.styled(warning, "$warning"))
+                    yield Checkbox(
+                        "Apply without your computer's protection",
+                        id="orch-ack-unprotected",
+                    )
             yield Static("", classes="orch-modal-status", markup=False)
             with Horizontal(classes="orch-modal-buttons"):
                 yield Button(
@@ -1090,8 +1097,9 @@ class _ApplyReview(_OrchModal):
             "ack_flags": self._ack("flags"),
             "ack_findings": self._ack("findings"),
         }
-        if "replaced" in self.needs:  # an older coordinator takes no such key
-            payload["ack_replaced"] = self._ack("replaced")
+        for need in ("replaced", "unprotected"):  # an older one takes neither
+            if need in self.needs:
+                payload[f"ack_{need}"] = self._ack(need)
         if latest := self.run.get("round"):  # the rounds that were read here
             payload["result_round"] = latest["number"]
         self.write("orch_apply", payload, "Apply requested.")

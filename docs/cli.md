@@ -3041,7 +3041,8 @@ that needs more fails, and the run says which it was.
 Reading back and applying the largest results takes a few minutes and up to about
 650 MiB of the workspace's memory.
 
-Your computer writes the result, not the workspace. The workspace only hands
+Your computer writes the result, not the workspace, on any filesystem that lets
+it do so safely (see below for one that does not). The workspace only hands
 over the changed files as data; your computer checks them against the commit the
 run started from, makes the file list, flags and diff itself, keeps that exact
 set and writes it when you confirm. What `diff`, the screens and Studio show is
@@ -3054,6 +3055,20 @@ oc-box factory apply RUN_ID --head HEAD_COMMIT --write-set DIGEST
 
 A Factory still running from before an upgrade cannot do this, and apply says to
 stop the workspace and start it again.
+
+Your computer's writer needs a filesystem that lets a file be written before it
+has a name (`O_TMPFILE`). Many network shares cannot, and Windows drives in WSL
+likely cannot. There, apply is offered the way earlier releases made it: the
+workspace writes the files. You then lose this protection. Your computer no
+longer ensures that only the changes shown are written: a program in the
+workspace can write other content or other files, or report an apply it did not
+make. `show`, the screens and Studio say so and ask you to accept it, apart from
+the other confirmations; on the command line it is `--ack-unprotected`, which
+the command `show` prints then includes. Without it apply is refused and nothing
+is written. It is asked for each apply and never remembered. Nothing else leads
+there: any other refusal, and any failure of either writer, is final for that
+attempt, and the other writer is not tried. The diff shown is still derived and
+checked on your computer, so compare `git diff` with it afterwards.
 
 The check results and reviewers' verdicts are what the workspace reports: a
 program in the workspace could forge them, so judge the diff. The workspace can
@@ -3072,10 +3087,9 @@ refuses and leaves your files unchanged when:
   (`core.filemode=false`).
 * An untracked or ignored file is in the way.
 * A file it would change is over 256 MiB in your checkout.
-* A file cannot be replaced safely, for example because of its access rules, or
-  because the workspace has a volume mounted over it. The filesystem must let a
-  file be written before it has a name (`O_TMPFILE`) and take hard links:
-  network shares and Windows drives in WSL usually do not.
+* A file cannot be replaced safely, for example because of its access rules,
+  because the workspace has a volume mounted over it, or because the filesystem
+  takes no hard links, which neither writer can do without.
 * A folder the changes would empty has access rules or other attributes of its
   own.
 * `.git` is not a folder in the project, as in a linked worktree or a submodule,
@@ -3094,8 +3108,8 @@ an IMA or EVM signature, on it is not kept. Apply refuses a file with any other
 If an apply was interrupted, `show` offers `recover RUN_ID`. It puts your
 original files back, or confirms that the apply had finished. Your computer keeps
 its own record of the apply, out of the workspace's reach, and follows only that.
-An apply left unfinished by an earlier release is recovered in the workspace, as
-it was made there. Files you changed since are kept, and an original that cannot
+An apply the workspace made, or one an earlier release left unfinished, is
+recovered in the workspace. Files you changed since are kept, and an original that cannot
 return to its place is saved in `oc-box-saved` inside the Git folder. A file
 that apply or recovery cannot show to be its own, one saved over a set-aside
 original for example, is moved there too rather than deleted. One narrow race
@@ -3596,7 +3610,8 @@ Not protected:
   and writes through links made after an agent started need no approval.
 * A plugin, or an agent that writes one, can start a local MCP server you have
   not listed; see `factory — MCP servers and their keys`.
-* Apply writes exactly the confirmed files from your computer, but the workspace
+* Apply writes exactly the confirmed files from your computer, except on a
+  filesystem where you accepted that the workspace writes them. The workspace
   can change your project folder and its `.git` before and after, as it always
   could, and check results and reviews are what it reports. Review with
   `git diff` before you commit.

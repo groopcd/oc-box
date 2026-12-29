@@ -83,7 +83,7 @@ ERRORS = {
     "not-appliable": "These changes cannot be applied now. Read the run's results.",
     "workspace-stopped": "The workspace container is not running.",
     "owner-required": "Open the workspace with 'oc-box start' first.",
-    "ack-required": "Confirm the flagged files, replaced checks and review objections before applying.",
+    "ack-required": "Confirm everything this apply asks you to before applying.",
     "orch-checks": "The workspace's required checks cannot be read, so nothing was started or applied. See 'oc-box factory checks' on the host.",
     "required-limit": "A workspace requires at most 4 checks. Remove one first.",
     "servers-limit": "A workspace gives agents at most 32 local MCP servers. "

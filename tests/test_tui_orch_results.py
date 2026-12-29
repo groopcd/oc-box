@@ -316,6 +316,26 @@ class OrchestratorResultTests(OrchestratorViewCase):
             ((_, payload),) = self.writes(fake)
             self.assertIs(payload["ack_replaced"], True)
 
+    async def test_an_unprotected_apply_is_warned_of_and_needs_accepting(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            fake.unprotected = True
+            run = fake._runs[-1]
+            run.view["result"]["apply"].update(needs=[], blockers=[])
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "a")
+            await self.page_through(app, pilot)
+            apply = app.screen.query_one("#orch-apply-confirm", Button)
+            self.assertTrue(apply.disabled)
+            said = [str(part.content) for part in app.screen.query(Static)]
+            self.assertIn(protocol.NEEDS_TEXT["unprotected"], said)
+            app.screen.query_one("#orch-ack-unprotected", Checkbox).value = True
+            await pilot.pause()
+            self.assertFalse(apply.disabled)
+            await self.click(app, pilot, "#orch-apply-confirm")
+            ((_, payload),) = self.writes(fake)
+            self.assertIs(payload["ack_unprotected"], True)
+
     @needs_recovery
     async def test_a_refused_checkout_can_be_applied_again(self):
         async with self.dashboard("ready") as (app, pilot, fake, panel):

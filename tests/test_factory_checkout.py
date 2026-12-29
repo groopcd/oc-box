@@ -1823,5 +1823,150 @@ class HostileWorkspaceTests(CheckoutFixture):
         self.assertEqual(self.apply(payload)["state"], "applied")
 
 
+def no_unnamed_files(code=errno.EOPNOTSUPP):
+    """A filesystem that cannot make a file without a name."""
+    real = os.open
+
+    def opening(path, flags, *args, **kwargs):
+        if flags & os.O_TMPFILE == os.O_TMPFILE:
+            raise OSError(code, os.strerror(code))
+        return real(path, flags, *args, **kwargs)
+
+    return unittest.mock.patch.object(os, "open", opening)
+
+
+class WorkspaceApplyTests(CheckoutFixture):
+    """The earlier method, for a checkout the host cannot write."""
+
+    def write_here(self, payload, **options):
+        writeset = self.writeset(payload)
+        options.setdefault("crlf", checkout.line_endings(str(self.project), writeset))
+        return checkout.apply_in_workspace(str(self.project), writeset, **options)
+
+    def outcome(self, call):
+        try:
+            return call()["state"]
+        except checkout.ApplyError as error:
+            return error.code
+
+    def content(self):
+        return {
+            name: found[-1] if len(found) == 4 else found[:2]
+            for name, found in snapshot(self.project).items()
+        }
+
+    def killed(self, payload, number, before=""):
+        """Apply from the workspace in a child killed at the given hard link."""
+        script = self.child(
+            "real, seen = os.link, []\n"
+            "def link(*a, **k):\n"
+            "    seen.append(1)\n"
+            f"    if len(seen) == {number}:\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    return real(*a, **k)\n"
+            "os.link = link\n"
+        ) + (f"checkout.apply_in_workspace({str(self.project)!r}, writeset)\n")
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", before + script],
+            input=payload.encode(),
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+
+    def test_only_a_filesystem_that_cannot_do_it_reads_as_lacking(self):
+        project, before = str(self.project), snapshot(self.project)
+        listed = sorted(os.listdir(self.project / ".git"))
+        self.assertFalse(checkout.lacks_unnamed_files(project))
+        for code, lacking in (
+            (errno.EOPNOTSUPP, True),
+            (errno.EISDIR, True),
+            (errno.EACCES, False),
+            (errno.EROFS, False),
+            (errno.ENOSPC, False),
+            (errno.EIO, False),
+        ):
+            with self.subTest(errno.errorcode[code]), no_unnamed_files(code):
+                self.assertIs(checkout.lacks_unnamed_files(project), lacking)
+        self.assertFalse(checkout.lacks_unnamed_files(str(self.root / "nowhere")))
+        self.assertEqual(snapshot(self.project), before)
+        self.assertEqual(sorted(os.listdir(self.project / ".git")), listed)
+
+    def test_the_host_still_refuses_to_write_such_a_checkout(self):
+        with no_unnamed_files():
+            self.assert_refused("filesystem", self.everything())
+        self.assert_no_leftovers()
+
+    def test_it_writes_what_the_host_would(self):
+        payload = self.everything()
+        self.apply(payload)
+        written = self.content()
+        git(self.project, "reset", "-q", "--hard")
+        git(self.project, "clean", "-qfd")
+        with no_unnamed_files():
+            reply = self.write_here(payload)
+        self.assertEqual(reply["state"], "applied")
+        self.assertIn("gone/deep/only.txt", reply["removed"])
+        self.assertEqual(self.content(), written)
+        self.assert_no_leftovers()
+
+    def test_a_killed_run_is_undone_without_a_record_of_the_hosts(self):
+        payload = self.everything()
+        before = snapshot(self.project)
+        for number in (1, 3, 6):  # the probe's two links, then publications
+            with self.subTest(link=number):
+                self.killed(payload, number)
+                # Nothing of the host's: it is the workspace's to recover.
+                if number > 2:
+                    self.assertIsNone(self.recover())
+                    with self.assertRaises(checkout.ApplyError) as raised:
+                        self.apply(payload)
+                    self.assertEqual(raised.exception.code, "interrupted")
+                    self.assertEqual(
+                        self.outcome(lambda: self.write_here(payload)), "interrupted"
+                    )
+                checkout.recover(str(self.project))
+                self.assertEqual(snapshot(self.project), before)
+                self.assert_no_leftovers()
+
+    def test_a_failed_write_is_undone(self):
+        payload = self.everything()
+        before = snapshot(self.project)
+        real = os.link
+
+        def full(source, target, **kwargs):
+            if target == "tool.sh" and not source.startswith("/proc/"):
+                raise OSError(errno.ENOSPC, "full")  # publishing, not restoring
+            return real(source, target, **kwargs)
+
+        with unittest.mock.patch.object(os, "link", full):
+            self.assertEqual(self.outcome(lambda: self.write_here(payload)), "failed")
+        self.assertEqual(snapshot(self.project), before)
+        self.assert_no_leftovers()
+
+    def test_it_refuses_what_the_host_refuses(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        self.write("app.py", b"my edit\n")
+        before = snapshot(self.project)
+        self.assertEqual(self.outcome(lambda: self.write_here(payload)), "dirty")
+        git(self.project, "checkout", "-q", "app.py")
+        before = snapshot(self.project)
+        self.assertEqual(
+            self.outcome(lambda: self.write_here(payload, mounts={"app.py"})),
+            "filesystem",
+        )
+        self.assertEqual(snapshot(self.project), before)
+        self.assert_no_leftovers()
+
+    def test_modes_are_judged_as_gits_filemode_says(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        (self.project / "app.py").chmod(0o755)  # as on a Windows drive
+        self.assertEqual(self.outcome(lambda: self.write_here(payload)), "dirty")
+        self.assertEqual(
+            self.outcome(lambda: self.write_here(payload, filemode=False)), "applied"
+        )
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
+
+
 if __name__ == "__main__":
     unittest.main()

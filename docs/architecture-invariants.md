@@ -1232,9 +1232,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     through links, into `.git`, or into submodules.
   - Never publish from the checkout: a file is written while unnamed
     (`O_TMPFILE`), recorded in host state, and only then linked without
-    replacing. Refuse a filesystem that cannot do this; add no named-file
-    fallback. A set-aside file is restored only from a pinned descriptor, and
+    replacing. A set-aside file is restored only from a pinned descriptor, and
     only if it is the committed content or the file the running apply moved.
+  - Where, and only where, the filesystem lacks `O_TMPFILE` (`EOPNOTSUPP` or
+    `EISDIR` from a probe that writes nothing) may the workspace write instead
+    (`stage-write`), and only with `ack_unprotected` for that request. Choose the
+    writer before anything is written; never try the other after a refusal or a
+    failure, and add no other fallback or named-file write on the host. Every
+    surface offering apply must warn and ask for it, and none may remember it.
   - Take no hint from the workspace into a comparison: modes are strict, and
     CRLF conversion is decided from the files, named by the digest and shown.
   - Refuse, changing nothing, when HEAD moved, a merge, rebase, cherry-pick or

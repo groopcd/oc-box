@@ -672,11 +672,12 @@ class _Confirm:
         if result["details_lost"] and not self.offer_diff(run):
             self.note("Nothing was applied.")
             return False
-        acknowledged = {"flags": False, "replaced": False, "findings": False}
+        acknowledged = dict.fromkeys(protocol.APPLY_NEEDS, False)
         for need, prompt in (
             ("flags", "confirm you checked the flagged files"),
             ("replaced", "apply although the planner replaced checks"),
             ("findings", "apply despite the reviewers' objections"),
+            ("unprotected", "apply without your computer's protection"),
         ):
             if need in apply["needs"]:
                 if not (self.evidence(run, need) and self.yes(prompt)):
@@ -704,8 +705,9 @@ class _Confirm:
             "ack_flags": acknowledged["flags"],
             "ack_findings": acknowledged["findings"],
         }
-        if acknowledged["replaced"]:  # an older coordinator takes no such key
-            payload["ack_replaced"] = True
+        for need in ("replaced", "unprotected"):  # an older coordinator takes neither
+            if acknowledged[need]:
+                payload[f"ack_{need}"] = True
         if latest := run.get("round"):  # the rounds that were shown here
             payload["result_round"] = latest["number"]
         return self.change(
@@ -746,6 +748,8 @@ class _Confirm:
 
     def evidence(self, run, need):
         """What an acknowledgement is about, read through."""
+        if need == "unprotected":
+            return self.read_through(protocol.NEEDS_TEXT[need])
         if need == "replaced":
             return self.read_through(_replaced_text(run["result"]))
         if need == "findings":

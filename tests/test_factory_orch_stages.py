@@ -1898,6 +1898,28 @@ class ApplyOutcomeTests(SeamFixture):
             self.assertEqual(stages.run_apply(self.ctx), ("ready", "checkout", None))
         self.assertIn("too large to compare: app.py", self.ctx.details[-1][1])
 
+    def test_the_workspace_writes_only_what_was_confirmed(self):
+        writeset = self.ctx.writeset
+        endings = self.ctx.host.line_endings(writeset, True)
+        args = {
+            "base": self.ctx.base,
+            "head": self.ctx.head,
+            "mounts": [],
+            "write_set": writeset.digest(endings),
+        }
+        other = {**args, "write_set": "0" * 64}
+        reply = self.ctx.engine("stage-write", other, 60)
+        self.assertEqual((reply["state"], reply["code"]), ("refused", "failed"))
+        self.assert_checkout_untouched()
+        reply = self.ctx.engine("stage-write", {**args, "mounts": ["app.py"]}, 60)
+        self.assertEqual((reply["state"], reply["code"]), ("refused", "filesystem"))
+        self.assert_checkout_untouched()
+        reply = self.ctx.engine("stage-write", args, 60)
+        self.assertEqual(reply, {"state": "applied"})
+        self.assertEqual((self.project / "one.txt").read_text(), "one\n")
+        self.assertEqual((self.project / "app.py").read_text(), FIRST["app.py"])
+        self.assertEqual(list((self.project / ".git").glob("oc-box-apply*")), [])
+
     def test_what_the_workspace_stores_afterwards_changes_nothing(self):
         for name in ("combined.bundle", "combined.json", "combined.diff"):
             Path(self.box.run_dir, name).write_text("something else")

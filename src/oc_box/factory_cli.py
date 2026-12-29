@@ -385,6 +385,11 @@ def _orchestrator_commands(command, run_command):
         "--ack-findings", action="store_true", help="confirm the reviewers' objections"
     )
     apply.add_argument(
+        "--ack-unprotected",
+        action="store_true",
+        help="accept an apply your computer cannot protect, where 'show' warns of it",
+    )
+    apply.add_argument(
         "--round",
         type=int,
         metavar="N",
@@ -1283,8 +1288,9 @@ def _orchestrate(box, client, path, data, args):
                 "ack_flags": args.ack_flags,
                 "ack_findings": args.ack_findings,
             }
-            if args.ack_replaced:  # an older coordinator takes no such key
-                payload["ack_replaced"] = True
+            for need in ("replaced", "unprotected"):  # older ones take neither
+                if getattr(args, f"ack_{need}"):
+                    payload[f"ack_{need}"] = True
             if args.round is not None:
                 payload["result_round"] = args.round
             write("orch_apply", payload, view)

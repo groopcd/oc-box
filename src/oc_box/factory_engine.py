@@ -72,7 +72,7 @@ _NEUTRAL = ".local/state/oc-box-factory/neutral"
 # _SETTLE_SECONDS what a loaded one may still get from a provider's server.
 _LOAD_SECONDS, _SETTLE_SECONDS, _SETTLE_POLL = 90, 10, 0.3
 _PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
-_WRITERS = ("stage-recover",)  # it changes the user's checkout
+_WRITERS = ("stage-recover", "stage-write")  # they change the user's checkout
 # They change a run's stored results, so "end" answers only once they are over.
 _RESULT_WRITERS = (
     "stage-combine",

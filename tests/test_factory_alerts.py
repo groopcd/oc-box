@@ -265,6 +265,7 @@ class CoordinatorAlertTests(OrchestratorCase):
         self.call(
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=False,
             ack_findings=False,

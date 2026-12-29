@@ -3364,17 +3364,35 @@ it was.
 Reading back and applying the largest results takes a few minutes and up
 to about 650 MiB of the workspace's memory.
 
-Your computer writes the result, not the workspace.  The workspace only
-hands over the changed files as data; your computer checks them against
-the commit the run started from, makes the file list, flags and diff
-itself, keeps that exact set and writes it when you confirm.  What
-‘diff’, the screens and Studio show is what is written.  ‘apply’ names
-that set as well as the commit, with the command ‘show’ prints:
+Your computer writes the result, not the workspace, on any filesystem
+that lets it do so safely (see below for one that does not).  The
+workspace only hands over the changed files as data; your computer
+checks them against the commit the run started from, makes the file
+list, flags and diff itself, keeps that exact set and writes it when you
+confirm.  What ‘diff’, the screens and Studio show is what is written.
+‘apply’ names that set as well as the commit, with the command ‘show’
+prints:
 
      oc-box factory apply RUN_ID --head HEAD_COMMIT --write-set DIGEST
 
 A Factory still running from before an upgrade cannot do this, and apply
 says to stop the workspace and start it again.
+
+Your computer's writer needs a filesystem that lets a file be written
+before it has a name (‘O_TMPFILE’).  Many network shares cannot, and
+Windows drives in WSL likely cannot.  There, apply is offered the way
+earlier releases made it: the workspace writes the files.  You then lose
+this protection.  Your computer no longer ensures that only the changes
+shown are written: a program in the workspace can write other content or
+other files, or report an apply it did not make.  ‘show’, the screens
+and Studio say so and ask you to accept it, apart from the other
+confirmations; on the command line it is ‘--ack-unprotected’, which the
+command ‘show’ prints then includes.  Without it apply is refused and
+nothing is written.  It is asked for each apply and never remembered.
+Nothing else leads there: any other refusal, and any failure of either
+writer, is final for that attempt, and the other writer is not tried.
+The diff shown is still derived and checked on your computer, so compare
+‘git diff’ with it afterwards.
 
 The check results and reviewers' verdicts are what the workspace
 reports: a program in the workspace could forge them, so judge the diff.
@@ -3395,10 +3413,9 @@ be open.  Apply refuses and leaves your files unchanged when:
    • An untracked or ignored file is in the way.
    • A file it would change is over 256 MiB in your checkout.
    • A file cannot be replaced safely, for example because of its access
-     rules, or because the workspace has a volume mounted over it.  The
-     filesystem must let a file be written before it has a name
-     (‘O_TMPFILE’) and take hard links: network shares and Windows
-     drives in WSL usually do not.
+     rules, because the workspace has a volume mounted over it, or
+     because the filesystem takes no hard links, which neither writer
+     can do without.
    • A folder the changes would empty has access rules or other
      attributes of its own.
    • ‘.git’ is not a folder in the project, as in a linked worktree or a
@@ -3420,15 +3437,15 @@ or Smack access rules or file capabilities.
 If an apply was interrupted, ‘show’ offers ‘recover RUN_ID’.  It puts
 your original files back, or confirms that the apply had finished.  Your
 computer keeps its own record of the apply, out of the workspace's
-reach, and follows only that.  An apply left unfinished by an earlier
-release is recovered in the workspace, as it was made there.  Files you
-changed since are kept, and an original that cannot return to its place
-is saved in ‘oc-box-saved’ inside the Git folder.  A file that apply or
-recovery cannot show to be its own, one saved over a set-aside original
-for example, is moved there too rather than deleted.  One narrow race
-remains: a program that writes into Factory's ‘oc-box-apply’ folder
-inside the Git folder while it is being cleaned up can have what it put
-there deleted.  The files set aside for recovery are inside the
+reach, and follows only that.  An apply the workspace made, or one an
+earlier release left unfinished, is recovered in the workspace.  Files
+you changed since are kept, and an original that cannot return to its
+place is saved in ‘oc-box-saved’ inside the Git folder.  A file that
+apply or recovery cannot show to be its own, one saved over a set-aside
+original for example, is moved there too rather than deleted.  One
+narrow race remains: a program that writes into Factory's ‘oc-box-apply’
+folder inside the Git folder while it is being cleaned up can have what
+it put there deleted.  The files set aside for recovery are inside the
 checkout, so one is put back only while it still has the committed
 content.  Where an original is missing or was altered, recovery stops
 and names the file: restore it with ‘git checkout HEAD -- FILE’, then
@@ -3970,8 +3987,9 @@ Not protected:
      agent started need no approval.
    • A plugin, or an agent that writes one, can start a local MCP server
      you have not listed; see ‘factory — MCP servers and their keys’.
-   • Apply writes exactly the confirmed files from your computer, but
-     the workspace can change your project folder and its ‘.git’ before
+   • Apply writes exactly the confirmed files from your computer, except
+     on a filesystem where you accepted that the workspace writes them.
+     The workspace can change your project folder and its ‘.git’ before
      and after, as it always could, and check results and reviews are
      what it reports.  Review with ‘git diff’ before you commit.
    • Your own plugins run inside agents and can answer their permission
@@ -9314,20 +9332,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options318051
-Node: Lifecycle and persistence428208
-Node: Distribution images431889
-Node: Sessions and recovery437548
-Node: Devices and host permissions445218
-Node: Resource reports447575
-Node: Configuration and environment450555
-Node: Files471746
-Node: Exit status482744
-Node: Examples484152
-Node: Troubleshooting486320
-Node: Installation and manuals501983
-Node: Authors and license512774
-Node: See also513381
+Node: Options319163
+Node: Lifecycle and persistence429320
+Node: Distribution images433001
+Node: Sessions and recovery438660
+Node: Devices and host permissions446330
+Node: Resource reports448687
+Node: Configuration and environment451667
+Node: Files472858
+Node: Exit status483856
+Node: Examples485264
+Node: Troubleshooting487432
+Node: Installation and manuals503095
+Node: Authors and license513886
+Node: See also514493
 
 End Tag Table
 

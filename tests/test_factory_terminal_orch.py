@@ -232,6 +232,47 @@ class ConfirmationTests(unittest.TestCase):
             self.assertIs(reply, True)
             self.assertIs(self.applied(fake)[0]["ack_replaced"], True)
 
+    def test_an_unprotected_apply_is_warned_of_and_accepted_apart(self):
+        with self.fake() as fake:
+            fake.unprotected = True
+            run = fake._runs[0].view
+            run["result"]["apply"] = {"allowed": True, "needs": [], "blockers": []}
+            self.shown, asked = [], []
+
+            def ask(prompt, **options):
+                asked.append((prompt, self.said()))
+                if "APPLY " in prompt:
+                    return "APPLY " + prompt.split("APPLY ")[1][:6]
+                if prompt.startswith("Type yes"):
+                    return self.answer
+                return ""
+
+            for self.answer, sent in (("y", 0), ("yes", 1)):
+                with self.subTest(answer=self.answer):
+                    asked.clear()
+                    self.shown.clear()
+                    factory_terminal_orch.confirm(
+                        self.box,
+                        Path("workspace.json"),
+                        {"id": WORKSPACE},
+                        run["id"],
+                        run["result"]["head"],
+                        fake.generation,
+                        show=self.shown.append,
+                        ask=ask,
+                        size=lambda: (80, 24),
+                        clear=lambda: None,
+                        checked=lambda: True,
+                    )
+                    self.assertEqual(len(self.applied(fake)), sent)
+                    prompt, before = next(x for x in asked if "protection" in x[0])
+                    self.assertIn(
+                        "apply without your computer's protection", prompt
+                    )
+                    words = protocol.NEEDS_TEXT["unprotected"].split()
+                    self.assertIn(" ".join(words), before)
+            self.assertIs(self.applied(fake)[0]["ack_unprotected"], True)
+
     def test_nothing_is_sent_once_the_owner_no_longer_verifies(self):
         with self.fake() as fake:
             self.assertEqual(self.confirm(fake, checked=lambda: False), "unavailable")

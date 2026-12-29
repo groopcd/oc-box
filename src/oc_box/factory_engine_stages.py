@@ -28,13 +28,20 @@ import tempfile
 if __package__:
     from . import factory_agent, factory_result, factory_sandbox, factory_screenshot
     from . import file_preview_png
-    from .factory_checkout import ApplyError, recover
+    from .factory_checkout import (
+        ApplyError,
+        apply_in_workspace,
+        line_endings,
+        recover,
+    )
     from .factory_text import visible
     from .factory_writeset import (
         FILE_SHOWN,
         MAX_CONTENT,
         MAX_ENTRIES,
         OBJECT as _OBJECT,
+        ResultError,
+        read_export,
         blocked_reason,
         listed_flags,
         parents,
@@ -47,13 +54,20 @@ else:
     import factory_sandbox
     import factory_screenshot
     import file_preview_png
-    from factory_checkout import ApplyError, recover
+    from factory_checkout import (
+        ApplyError,
+        apply_in_workspace,
+        line_endings,
+        recover,
+    )
     from factory_text import visible
     from factory_writeset import (
         FILE_SHOWN,
         MAX_CONTENT,
         MAX_ENTRIES,
         OBJECT as _OBJECT,
+        ResultError,
+        read_export,
         blocked_reason,
         listed_flags,
         parents,
@@ -1519,6 +1533,47 @@ def _recover_apply(engine, args):
     }
 
 
+def _write_result(engine, args):
+    """Write the confirmed result from inside the workspace, only where the host
+    cannot write the checkout safely and the user accepted that. ``write_set``
+    is the confirmed digest. Reply: ``{"state": "applied"}`` or ``{"state":
+    "refused" | "uncertain", "code", "paths"}``."""
+    _select(engine, args)
+    base = args["base"]
+    project = os.path.realpath(engine.project)
+    with _derive(engine, base) as (state, changes, _):
+        if state["head"] != args["head"]:
+            raise StageError("artifact")
+        changes = list(changes())
+    try:
+        exported = _export(project, base, changes).encode("utf-8")
+        writeset, _ = read_export(exported, base)
+    except ResultError:
+        raise StageError("artifact") from None
+    try:
+        filemode = _config(project, "core.filemode", "bool") != "false"
+        crlf = line_endings(project, writeset, filemode=False)  # as the host asked
+        if writeset.digest(crlf) != args["write_set"]:
+            raise ApplyError("failed")  # not what was confirmed
+        apply_in_workspace(
+            project,
+            writeset,
+            head=state["head"],
+            mounts=frozenset(args["mounts"]),
+            crlf=crlf,
+            filemode=filemode,
+        )
+    except ApplyError as error:
+        return {
+            "state": "uncertain"
+            if error.code in ("incomplete", "kept")
+            else "refused",
+            "code": error.code,
+            "paths": [visible(path, raw=True)[:200] for path in error.paths[:20]],
+        }
+    return {"state": "applied"}
+
+
 # ---- rounds: a candidate beside the result, adopted only when the coordinator says --
 def _files(engine):
     """The result's files, the state last: it is what makes them one."""
@@ -1634,6 +1689,7 @@ HANDLERS = {
     "stage-shot": _handler(_shot),
     "stage-browser": _handler(_browser),
     "stage-recover": _handler(_recover_apply),
+    "stage-write": _handler(_write_result),
     "stage-round": _handler(_round_open),
     "stage-keep": _handler(_slot_keep),
     "stage-adopt": _handler(_slot_adopt),

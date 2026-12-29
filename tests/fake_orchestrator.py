@@ -243,6 +243,7 @@ class FakeOrchestrator:
         self.available, self.unavailable = True, None
         self.owner = True
         self.line_endings = []  # paths the host would write with CRLF
+        self.unprotected = False  # whether only the workspace could write them
         self.models_state, self.models = "ready", list(MODELS)
         self.calls = []
         self.closed = False
@@ -874,6 +875,10 @@ class FakeOrchestrator:
             if self.line_endings:
                 view["result"]["crlf"] = list(self.line_endings)
                 view["result"]["crlf_total"] = len(self.line_endings)
+            if self.unprotected:
+                apply = view["result"]["apply"]
+                needs = [*apply["needs"], "unprotected"]
+                view["result"]["apply"] = {**apply, "needs": needs}
         if extras:
             view.setdefault("usage", None)
             view["offers"] = self._offers(view)
@@ -1153,6 +1158,7 @@ class FakeOrchestrator:
         ack_replaced=False,
         result_round=0,
         write_set=None,
+        ack_unprotected=False,
     ):
         run = self._find(run_id)
         view = run.view
@@ -1172,8 +1178,10 @@ class FakeOrchestrator:
             "flags": ack_flags,
             "replaced": ack_replaced,
             "findings": ack_findings,
+            "unprotected": ack_unprotected,
         }
-        if not all(acknowledged[need] for need in apply["needs"]):
+        needs = [*apply["needs"], *(["unprotected"] if self.unprotected else [])]
+        if not all(acknowledged[need] for need in needs):
             raise FactoryError("ack-required")
         view["state"] = "applying"
         apply["blockers"] = []

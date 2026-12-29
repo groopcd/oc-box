@@ -113,7 +113,7 @@ the checkout's staging folder**, which the workspace can change:
 - A new file is created without a name (`O_TMPFILE`) in its destination folder,
   written, given its attributes, and only then linked to its name, which fails
   rather than replace. Nothing else can reach it before that. A filesystem that
-  cannot do this is refused before anything moves.
+  cannot do this gets no host write (see below).
 - A symbolic link is created directly at its name, which also fails rather than
   replace.
 - Before a file gets its name, the host records its inode in its own state.
@@ -240,6 +240,30 @@ impossible from the container.
   refuse to apply and say to stop and start the workspace.
 - Screens of an older release send no digest: refused by the new coordinator.
 
+## Filesystems the host cannot write
+
+Refusing them would take apply away where it worked before. By the user's
+decision the earlier method is offered there, the workspace writing the files,
+behind a warning that must be acknowledged.
+
+- The host probes for `O_TMPFILE` before anything is written, on each view and on
+  each apply. Only `EOPNOTSUPP` and `EISDIR` count; any other trouble leaves the
+  host writer to refuse for what it is.
+- The need is `unprotected` in the run view's apply needs, sent as
+  `ack_unprotected`. It is not stored with the result. The probe of the apply
+  request chooses the writer, and nothing switches afterwards: a refusal or a
+  failure of either writer is never tried the other way.
+- The engine's `stage-write` rebuilds the export from the stored result and
+  writes only if its digest, with the CRLF paths, is the confirmed one. That
+  guards against mistakes, not against a hostile workspace, which runs this code.
+- What is lost: the host no longer ensures that only the changes shown are
+  written, and takes the workspace's word that they were.
+- The workspace writer prepares files under names in the staging folder, as
+  earlier releases did, and its journal has no host copy, so recovery is the
+  engine's (`stage-recover`). An unfinished host journal refuses this writer.
+- Line endings are chosen ignoring modes, which such filesystems often make up;
+  the writer itself follows `core.filemode`.
+
 ## What stays trusted, and what this does not fix
 
 - The container keeps write access to the project and `.git`. It can edit files
@@ -257,8 +281,8 @@ impossible from the container.
 - `factory apply` needs `--write-set`.
 - A split index, a linked worktree or submodule checkout (`.git` as a file) and
   paths under a container mount are refused.
-- A filesystem without `O_TMPFILE` is refused (network shares, and likely
-  Windows drives in WSL, where apply may have worked before).
+- On a filesystem without `O_TMPFILE` (network shares, and likely Windows drives
+  in WSL) the host does not write; see below.
 - An executable bit that differs counts as a change even with
   `core.filemode=false`. A folder with ACLs or other attributes is not removed.
 - While a coordinator from before an upgrade runs, apply is refused.

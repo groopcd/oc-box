@@ -281,11 +281,11 @@ def _inside_repository_layouts(root_fd, entries, gone):
     return sorted(path for path in new if found.intersection(parents(path)))
 
 
-def line_endings(project, writeset):
+def line_endings(project, writeset, *, filemode=True):
     """The paths apply would write with CRLF line endings, as the checkout is
     now: their bytes then differ from what the diff shows. They hold the
     committed content with CRLF, among those the workspace says Git checks out
-    so."""
+    so. Without ``filemode``, an executable bit that differs does not matter."""
     found = set()
     algorithm = "sha1" if len(writeset.base) == 40 else "sha256"
     with contextlib.suppress(OSError), _open(project) as root_fd:
@@ -294,9 +294,9 @@ def line_endings(project, writeset):
             if not old or mode in (None, "120000") or not _converts(data):
                 continue
             with contextlib.suppress(OSError), _parent(root_fd, path) as (folder, name):
-                if not _matches(folder, name, *old, algorithm) and _matches(
-                    folder, name, *old, algorithm, crlf=True
-                ):
+                if not _matches(
+                    folder, name, *old, algorithm, filemode
+                ) and _matches(folder, name, *old, algorithm, filemode, crlf=True):
                     found.add(path)
     return frozenset(found)
 
@@ -402,7 +402,9 @@ class _Plan:
     folders: dict  # removed folder: [mode, group] to make it again with
 
 
-def _plan(root_fd, git_fd, forbidden, writeset, index, mounts, confirmed):
+def _plan(
+    root_fd, git_fd, forbidden, writeset, index, mounts, confirmed, filemode=True
+):
     """Check every precondition. Writes nothing. ``confirmed`` are the paths
     that were said to be written with CRLF."""
     base, entries = writeset.base, writeset.entries
@@ -453,7 +455,7 @@ def _plan(root_fd, git_fd, forbidden, writeset, index, mounts, confirmed):
         with _parent(root_fd, path) as (folder, name):
             if info.st_uid != os.geteuid() or os.fstat(folder).st_dev != device:
                 problems.append(("filesystem", path))
-            elif not _matches(folder, name, *old, algorithm):
+            elif not _matches(folder, name, *old, algorithm, filemode):
                 differing.append(path)
         existing[path] = info
 
@@ -463,7 +465,7 @@ def _plan(root_fd, git_fd, forbidden, writeset, index, mounts, confirmed):
         old = entries[path][0]
         with _parent(root_fd, path) as (folder, name):
             if path in writeset.crlf and _matches(
-                folder, name, *old, algorithm, crlf=True
+                folder, name, *old, algorithm, filemode, crlf=True
             ):
                 crlf.add(path)
             else:
@@ -1128,15 +1130,19 @@ def _stage(root_fd, git_fd, entries, plan):
         before = plan.existing.get(path)
         if mode in (None, "120000") or not (before and stat.S_ISREG(before.st_mode)):
             continue
-        with _parent(root_fd, path) as (folder, name):
-            source = os.open(name, _READ, dir_fd=folder)
-        try:
-            kept[path] = _kept_attributes(source)
-        except ApplyError as error:
-            raise ApplyError(error.code, [path]) from None
-        finally:
-            os.close(source)
+        kept[path] = _attributes_to_keep(root_fd, path)
     return kept
+
+
+def _attributes_to_keep(root_fd, path):
+    with _parent(root_fd, path) as (folder, name):
+        source = os.open(name, _READ, dir_fd=folder)
+    try:
+        return _kept_attributes(source)
+    except ApplyError as error:
+        raise ApplyError(error.code, [path]) from None
+    finally:
+        os.close(source)
 
 
 def _unnamed(folder, mode):
@@ -1179,27 +1185,32 @@ def _publish(folder, name, mode, data, note, *, kept=None, group=None):
     executable = mode == "100755"
     descriptor = _unnamed(folder, 0o777 if executable else 0o666)
     try:
-        with os.fdopen(descriptor, "wb", closefd=False) as handle:
-            handle.write(data)
-        if kept is not None:
-            _keep_attributes(kept, descriptor)
-            # Keep the user's permissions; change only execution.
-            permissions = kept[1] & 0o777
-            if executable:
-                permissions |= (permissions & 0o444) >> 2
-            else:
-                permissions &= ~0o111
-            os.fchmod(descriptor, permissions)
-        elif group is not None and not _set_group(descriptor, group):
-            # The shared group cannot be given: grant the other group no more
-            # than everyone gets.
-            current = stat.S_IMODE(os.fstat(descriptor).st_mode)
-            os.fchmod(descriptor, current & ~0o070 | current & (current & 7) << 3)
-        os.fsync(descriptor)
+        _fill(descriptor, data, executable, kept, group)
         note(_identity(os.fstat(descriptor)))
         _name(descriptor, folder, name)
     finally:
         os.close(descriptor)
+
+
+def _fill(descriptor, data, executable, kept, group):
+    """Write a new file's content and give it its attributes."""
+    with os.fdopen(descriptor, "wb", closefd=False) as handle:
+        handle.write(data)
+    if kept is not None:
+        _keep_attributes(kept, descriptor)
+        # Keep the user's permissions; change only execution.
+        permissions = kept[1] & 0o777
+        if executable:
+            permissions |= (permissions & 0o444) >> 2
+        else:
+            permissions &= ~0o111
+        os.fchmod(descriptor, permissions)
+    elif group is not None and not _set_group(descriptor, group):
+        # The shared group cannot be given: grant the other group no more
+        # than everyone gets.
+        current = stat.S_IMODE(os.fstat(descriptor).st_mode)
+        os.fchmod(descriptor, current & ~0o070 | current & (current & 7) << 3)
+    os.fsync(descriptor)
 
 
 def _require_base(git_fd, base):
@@ -1325,14 +1336,7 @@ def apply(
     ``incomplete`` when ``recover`` is needed.
     """
     base, entries = writeset.base, writeset.entries
-    blocked = []
-    for path, (old, mode, data) in sorted(entries.items()):
-        if code := blocked_reason(path, old and old[0], mode, data):
-            blocked.append((code, path))
-    if blocked:
-        code = blocked[0][0]
-        raise ApplyError(code, [path for found, path in blocked if found == code])
-
+    _refuse_blocked(entries)
     with _locked(project, check_root) as (root_fd, git_fd, forbidden):
         for found in (journal.read(), _read_journal(git_fd)):
             if found is not None and found["state"] != "committed":
@@ -1341,44 +1345,11 @@ def apply(
         if not _discard(git_fd, journal.read(), journal.made()):
             raise ApplyError("failed")  # and their record stays
         journal.remove()
-        _require_base(git_fd, base)
-        if any(gitstate.exists(git_fd, name) for name in _OPERATIONS):
-            raise ApplyError("operation")
-        if os.fstat(git_fd).st_dev != os.fstat(root_fd).st_dev:
-            raise ApplyError("filesystem")
-        try:
-            index = gitstate.index(git_fd, len(base))
-        except gitstate.GitStateError as error:
-            raise ApplyError("index" if error.split else "repository") from None
-        plan = _plan(
-            root_fd,
-            git_fd,
-            forbidden,
-            writeset,
-            index,
-            frozenset(mounts),
-            frozenset(crlf),
+        plan, record = _preflight(
+            root_fd, git_fd, forbidden, writeset, mounts, crlf, head, True
         )
-        record = {
-            "state": "applying",
-            "id": secrets.token_hex(16),  # tells this staging folder from others
-            "head": head,
-            "filemode": True,  # read by an older release
-            "ops": [
-                {
-                    "path": path,
-                    "old": old and list(old),
-                    "crlf": path in plan.crlf,
-                    "new": [mode, hashlib.sha256(plan.writes[path]).hexdigest()]
-                    if mode
-                    else None,
-                }
-                for path, (old, mode, _) in sorted(entries.items())
-            ],
-            "make": plan.make,
-            "remove": plan.remove,
-            "folders": plan.folders,
-        }
+        record["id"] = secrets.token_hex(16)  # tells this staging folder from others
+        record["folders"] = plan.folders
         committed = {**record, "state": "committed"}
         # A journal that could not be read back would block recovery.
         if len(json.dumps(committed)) > _JOURNAL_LIMIT:
@@ -1415,11 +1386,7 @@ def apply(
                     if not undone.cleared:  # its record stays: not finished
                         raise ApplyError("incomplete")
                     journal.remove()
-                    kept = undone.edited + [path for path, _ in undone.saved]
-                    if isinstance(error, ApplyError) and error.code == "kept":
-                        kept += error.paths
-                    if kept:
-                        raise ApplyError("kept", sorted(set(kept))) from None
+                    _refuse_kept(error, undone)
             if isinstance(error, ApplyError) or not isinstance(error, Exception):
                 raise
             raise ApplyError("failed") from None
@@ -1430,11 +1397,273 @@ def apply(
         # The record stays until the leftovers are confirmed gone.
         if _discard(git_fd, committed, made):
             journal.remove()
+    return _applied(entries)
+
+
+def _applied(entries):
     return {
         "state": "applied",
         "written": sorted(p for p, (_, mode, _) in entries.items() if mode),
         "removed": sorted(p for p, (_, mode, _) in entries.items() if not mode),
     }
+
+
+def _refuse_blocked(entries):
+    blocked = []
+    for path, (old, mode, data) in sorted(entries.items()):
+        if code := blocked_reason(path, old and old[0], mode, data):
+            blocked.append((code, path))
+    if blocked:
+        code = blocked[0][0]
+        raise ApplyError(code, [path for found, path in blocked if found == code])
+
+
+def _refuse_kept(error, undone):
+    """Raise ``kept`` where the rollback after ``error`` left someone's changes."""
+    kept = undone.edited + [path for path, _ in undone.saved]
+    if isinstance(error, ApplyError) and error.code == "kept":
+        kept += error.paths
+    if kept:
+        raise ApplyError("kept", sorted(set(kept))) from None
+
+
+def _preflight(root_fd, git_fd, forbidden, writeset, mounts, crlf, head, filemode):
+    """``(plan, journal record)`` of an apply. Writes nothing."""
+    base, entries = writeset.base, writeset.entries
+    _require_base(git_fd, base)
+    if any(gitstate.exists(git_fd, name) for name in _OPERATIONS):
+        raise ApplyError("operation")
+    if os.fstat(git_fd).st_dev != os.fstat(root_fd).st_dev:
+        raise ApplyError("filesystem")
+    try:
+        index = gitstate.index(git_fd, len(base))
+    except gitstate.GitStateError as error:
+        raise ApplyError("index" if error.split else "repository") from None
+    plan = _plan(
+        root_fd,
+        git_fd,
+        forbidden,
+        writeset,
+        index,
+        frozenset(mounts),
+        frozenset(crlf),
+        filemode,
+    )
+    record = {
+        "state": "applying",
+        "head": head,
+        "filemode": filemode,  # an older release reads it
+        "ops": [
+            {
+                "path": path,
+                "old": old and list(old),
+                "crlf": path in plan.crlf,
+                "new": [mode, hashlib.sha256(plan.writes[path]).hexdigest()]
+                if mode
+                else None,
+            }
+            for path, (old, mode, _) in sorted(entries.items())
+        ],
+        "make": plan.make,
+        "remove": plan.remove,
+    }
+    return plan, record
+
+
+# ---- the earlier method, run inside the workspace --------------------------------
+def lacks_unnamed_files(project):
+    """Whether the checkout is on a filesystem that cannot make files without a
+    name, which ``apply`` needs. Writes nothing. Any other trouble reads as no:
+    ``apply`` then refuses for what it is, and there is no other way for it."""
+    try:
+        with _open(project) as root_fd, _open(".git", root_fd) as git_fd:
+            os.close(_unnamed(git_fd, 0o600))
+    except OSError as error:
+        return error.errno in (errno.EOPNOTSUPP, errno.EISDIR)
+    return False
+
+
+def apply_in_workspace(
+    project, writeset, *, head=None, mounts=(), crlf=frozenset(), filemode=True
+):
+    """Write ``writeset`` from inside the workspace, as releases before the
+    host's writer did.
+
+    For the engine only, on a checkout ``lacks_unnamed_files`` says the host
+    cannot write, after the user accepted that the workspace then writes it. New
+    files are prepared under names in the staging folder and linked from there;
+    ``recover`` without a host journal undoes it. ``filemode`` is Git's
+    ``core.filemode``. Raises as ``apply`` does.
+    """
+    base, entries = writeset.base, writeset.entries
+    _refuse_blocked(entries)
+    with _locked(project) as (root_fd, git_fd, forbidden):
+        found = _read_journal(git_fd)
+        if found is not None and found["state"] != "committed":
+            raise ApplyError("interrupted")
+        if not _discard(git_fd, found, {}):
+            raise ApplyError("failed")
+        plan, record = _preflight(
+            root_fd, git_fd, forbidden, writeset, mounts, crlf, head, filemode
+        )
+        committed = {**record, "state": "committed"}
+        if len(json.dumps(committed)) > _JOURNAL_LIMIT:
+            raise ApplyError("limit")
+
+        def journal(value):
+            with _open(_STAGE, git_fd) as stage_fd:
+                _write_journal(stage_fd, value)
+
+        touching, moved = False, {}
+        try:
+            _stage_named(root_fd, git_fd, entries, plan, record["ops"])
+            journal(record)
+            touching = True  # from here the checkout may differ
+            _write_named(root_fd, git_fd, base, record, plan, moved)
+            journal(committed)
+        except BaseException as error:
+            with _uninterrupted():
+                if not touching:
+                    _discard(git_fd, record, {})
+                else:
+                    # As in ``apply``: undo only what is recorded as unfinished.
+                    try:
+                        journal(record)
+                    except OSError:
+                        raise ApplyError("incomplete") from None
+                    undone = _undo(root_fd, git_fd, record, {}, moved)
+                    if not undone.cleared:
+                        raise ApplyError("incomplete")
+                    _refuse_kept(error, undone)
+            if isinstance(error, ApplyError) or not isinstance(error, Exception):
+                raise
+            raise ApplyError("failed") from None
+        _discard(git_fd, committed, {})
+    return _applied(entries)
+
+
+def _stage_named(root_fd, git_fd, entries, plan, ops):
+    """Prepare every new file in ``new``, named by its number."""
+    os.mkdir(_STAGE, 0o700, dir_fd=git_fd)
+    with _open(_STAGE, git_fd) as stage_fd:
+        for part in ("new", "old", "dirs"):
+            os.mkdir(part, 0o700, dir_fd=stage_fd)
+        with _open("new", stage_fd) as new_fd:
+            for number, op in enumerate(ops):
+                path = op["path"]
+                mode = entries[path][1]
+                if not mode:
+                    continue
+                data = plan.writes[path]
+                if mode == "120000":
+                    os.symlink(data, str(number), dir_fd=new_fd)
+                    continue
+                before, kept = plan.existing.get(path), None
+                if before is not None and stat.S_ISREG(before.st_mode):
+                    kept = _attributes_to_keep(root_fd, path)
+                executable = mode == "100755"
+                descriptor = os.open(
+                    str(number), _NEW, 0o777 if executable else 0o666, dir_fd=new_fd
+                )
+                try:
+                    _fill(descriptor, data, executable, kept, plan.groups.get(path))
+                except ApplyError as error:
+                    raise ApplyError(error.code, [path]) from None
+                finally:
+                    os.close(descriptor)
+            os.fsync(new_fd)
+        _require_hard_links(stage_fd)
+
+
+def _require_hard_links(stage_fd):
+    """Without them a new file could not be added without risking an overwrite,
+    nor an original put back."""
+    probe = "probe-" + secrets.token_hex(8)
+    linked = probe + "-linked"
+    try:
+        os.close(os.open(probe, _NEW, 0o600, dir_fd=stage_fd))
+        pin = os.open(probe, os.O_PATH | os.O_CLOEXEC, dir_fd=stage_fd)
+        try:
+            os.link(probe, linked, src_dir_fd=stage_fd, dst_dir_fd=stage_fd)
+            os.unlink(linked, dir_fd=stage_fd)
+            _name(pin, stage_fd, linked)  # as a rollback does
+            os.unlink(linked, dir_fd=stage_fd)
+        finally:
+            os.close(pin)
+        os.unlink(probe, dir_fd=stage_fd)
+    except OSError:
+        raise ApplyError("filesystem") from None
+
+
+def _write_named(root_fd, git_fd, base, record, plan, moved):
+    """Move originals and emptied folders aside, then link the new files in."""
+    ops = list(enumerate(record["ops"]))
+    filemode = record["filemode"]
+    algorithm = "sha1" if len(base) == 40 else "sha256"
+    with (
+        _open(_STAGE, git_fd) as stage_fd,
+        _open("new", stage_fd) as new_fd,
+        _open("old", stage_fd) as old_fd,
+        _open("dirs", stage_fd) as dirs_fd,
+    ):
+
+        def nothing_changed():
+            changed = [
+                op["path"]
+                for number, op in ops
+                if op["old"]
+                and not _matches(
+                    old_fd,
+                    str(number),
+                    *op["old"],
+                    algorithm,
+                    filemode,
+                    crlf=op["crlf"],
+                )
+            ]
+            if changed:
+                raise ApplyError("dirty", changed)
+            for number, path in enumerate(record["remove"]):
+                if _lstat(dirs_fd, str(number)) is not None:
+                    with _open(str(number), dirs_fd) as emptied:
+                        if os.listdir(emptied):
+                            raise ApplyError("untracked", [path])
+
+        for number, op in ops:
+            if op["old"]:
+                with _parent(root_fd, op["path"]) as (folder, name):
+                    if (info := _lstat(folder, name)) is not None:
+                        moved[number] = _identity(info)
+                    os.rename(name, str(number), src_dir_fd=folder, dst_dir_fd=old_fd)
+        nothing_changed()  # an edit may have landed since the check
+        # Moved rather than removed, so rolling back restores them exactly.
+        for number, path in sorted(
+            enumerate(record["remove"]), key=lambda item: -item[1].count("/")
+        ):
+            with _parent(root_fd, path) as (above, name):
+                os.rename(name, str(number), src_dir_fd=above, dst_dir_fd=dirs_fd)
+        nothing_changed()
+        for path in record["make"]:
+            with _parent(root_fd, path) as (above, name):
+                os.mkdir(name, dir_fd=above)
+        for number, op in ops:
+            if not op["new"]:
+                continue
+            with _parent(root_fd, op["path"]) as (folder, name):
+                try:
+                    # Fails instead of overwriting a file that just appeared.
+                    os.link(
+                        str(number),
+                        name,
+                        src_dir_fd=new_fd,
+                        dst_dir_fd=folder,
+                        follow_symlinks=False,
+                    )
+                except FileExistsError:
+                    raise ApplyError("untracked", [op["path"]]) from None
+                os.fsync(folder)
+        _require_base(git_fd, base)
+        nothing_changed()
 
 
 def recover(project, *, journal=None, check_root=None):
