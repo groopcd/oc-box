@@ -930,7 +930,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     code is checked out: wheels only, no npm scripts, and outside the checkout
     (`{venv}`, `{box}`).
 - **Factory goals, plans and notes stay in memory:** Persist only run facts
-  (`factory/orch-v1.json`, which takes no new key: add a file instead): never
+  (`factory/orch-v1.json`, which takes no new key: add a file instead, as
+  `rounds-v1.json` for the round count, kind and outcome): never
   goals, titles, plans, task text, notes, questions, requests, package names or
   reasons, commands, grants, transcripts, findings, output or keys, there or in
   logs, argv or project files. The one exception is a saved run report
@@ -961,12 +962,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     run stays `restored` (no round), and a report that is off, damaged, of another
     result or in disagreement leaves `details_lost`. Never let a saved file grant
     or unblock anything, or withdraw an acknowledgement.
-  - Everything the confirmation showed of rounds is saved with the result
-    (`_history`) and shown again, so a round a workspace program started stays
-    visible. Keep it in `run.history`, never in `run.rounds`, `fix_messages` or
-    the other fields rounds and apply read; its line is `result.round_before`,
-    because clients send `result_round` whenever a view has `round`. A new line
-    on a result belongs in both `_round_result` and this history.
+  - What a result says of its rounds in words is saved with it (`_history`) and
+    shown again, so a round a workspace program started stays visible. Keep it
+    in `run.history`, never in `fix_messages` or the other fields a round reads;
+    a new line on a result belongs in both `_round_result` and this history.
+  - The round count is a saved fact, never read from a report: a reload restores
+    `run.rounds`, so `view.round` and `apply --round N` stay as before and an
+    apply naming another number is refused. No round is offered after it.
 - **Factory coordinator ownership and lifecycle (`factory_orch_daemon.py`,
   `factory_orch_host.py`, `factory_service.py`):** One coordinator per workspace,
   detached (`factory serve --detached`: own session, no terminal, no secret in

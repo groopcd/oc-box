@@ -410,8 +410,6 @@ def result_content(run, width=40):
         if total > shown:
             parts.append((f"  … {total - shown} more not shown\n", "$text-muted"))
 
-    if line := result.get("round_before"):
-        parts.append((f"{_line(line)}\n", "$warning"))
     head(f"Changes · {_count(result['files_total'], 'file')}")
     if old := result.get("moved_from"):
         parts.append((f"  {protocol.moved_text(old, run['base'])}\n", "$text-muted"))

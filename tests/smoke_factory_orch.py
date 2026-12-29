@@ -1603,14 +1603,14 @@ def drive_steer(box, config, project, reviewer):
         "and what the fix round was asked and that it ran",
         "Say changed." in "".join(after["asked"])
         and all(after.get(key) == before.get(key) for key in keys)
-        and after.get("round_before") == f"Before the restart: {run['round']['text']}"
-        and again["round"] is None
+        and again["round"] == run["round"]
         and "Say changed." in shown
         and run["round"]["text"] in shown,
         (status, shown, after),
     )
-    apply = ("apply", run_id, "--head", after["head"], "--ack-flags")
-    status, output = cli(box, *apply)
+    suggested = shown.split("Apply: oc-box factory ")[1].splitlines()[0]
+    check("the suggested command names the round", " --round 1 " in suggested, shown)
+    status, output = cli(box, *suggested.split())
     check(
         "the fixed result is applied",
         status == 0 and (project / "steer.txt").read_text() == "changed\n",

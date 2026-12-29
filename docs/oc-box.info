@@ -3359,16 +3359,17 @@ Factory restarted shows its review notes, findings, earlier objections
 and check output again, from its report: in ‘show’ and ‘output’, in the
 screens (those inside the workspace too, as before the restart) and in
 the apply confirmation, which all say that they come from the report.
-The latest round's line, what fix rounds were asked, adopted or not, the
-files they changed, the commit a move started from and the run's
-warnings are shown again too; the agents' final replies are not kept.  A
-report is used only for that very result, and only where its verdicts
-agree with those Factory saved; otherwise the details stay lost, as
-without reports.  It is read to be shown and never to decide: what
-applying needs and what blocks it come from the saved verdicts, and no
-fix, move or verification is offered after a restart.  Check output is
-then its last 16 KiB. A file on your computer is all a report is, so
-treat what it shows as you treat the rest of an agent's text.
+What fix rounds were asked, adopted or not, the files they changed, the
+commit a move started from, why the latest round kept the previous
+result and the run's warnings are shown again too; the agents' final
+replies are not kept.  A report is used only for that very result, and
+only where its verdicts agree with those Factory saved; otherwise the
+details stay lost, as without reports.  It is read to be shown and never
+to decide: what applying needs and what blocks it come from the saved
+verdicts, and no fix, move or verification is offered after a restart.
+Check output is then its last 16 KiB. A file on your computer is all a
+report is, so treat what it shows as you treat the rest of an agent's
+text.
 
 4.30 factory — fix rounds
 =========================
@@ -3436,10 +3437,11 @@ posts through MCP tools or installed system packages, is not undone.
 A reviewer's requested changes still need ‘--ack-findings’ after a fix,
 even when the new review approves.  ‘show’ lists the files the fix
 changed and the earlier objections, and after a round its apply command
-carries ‘--round N’: an apply naming another number of rounds is refused
-and says so, so what you apply is what you read.  Rounds are offered
-only while the run's results are in memory, so not after Factory
-restarts, and not while an apply is unfinished.
+carries ‘--round N’, also after Factory restarts: an apply naming
+another number of rounds is refused and says so, so what you apply is
+what you read.  Rounds are offered only while the run's results are in
+memory, so not after Factory restarts, and not while an apply is
+unfinished.
 
 4.31 factory — moving and verifying again
 =========================================
@@ -3571,14 +3573,16 @@ without starting anything.  With the workspace open, ‘show RUN_ID’
 starts a coordinator again, which first rereads the saved changes.  You
 can still read the diff and apply, or for a run whose checks failed only
 read and discard.  The file list, flagged files and the verdicts of
-checks and reviews are kept; the plan, notes, check commands and output,
-review findings and what fix rounds were asked are not, and the result
-says so.  With saved run reports on, the checks, their output, the
-reviewers' notes and findings and what was asked of fix rounds are shown
-again from the report (see ‘factory — saved run reports’).  That the
-planner replaced a check is kept too, without its commands where there
-is no report, and apply still needs ‘--ack-replaced’.  Runs that were
-working are marked interrupted, and nothing resumes by itself.
+checks and reviews are kept, and so are the number of rounds and how the
+latest ended, so apply still takes ‘--round N’.  The plan, notes, check
+commands and output, review findings and what fix rounds were asked are
+not, and the result says so.  With saved run reports on, the checks,
+their output, the reviewers' notes and findings and what was asked of
+fix rounds are shown again from the report (see ‘factory — saved run
+reports’).  That the planner replaced a check is kept too, without its
+commands where there is no report, and apply still needs
+‘--ack-replaced’.  Runs that were working are marked interrupted, and
+nothing resumes by itself.
 
 The screens list saved runs while Factory is stopped, and start it only
 when you ask: ‘g’ or a new goal in the dashboard, ‘n’ or ‘s’ on the
@@ -8843,20 +8847,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options298304
-Node: Lifecycle and persistence403401
-Node: Distribution images406840
-Node: Sessions and recovery412499
-Node: Devices and host permissions419587
-Node: Resource reports421944
-Node: Configuration and environment424306
-Node: Files445497
-Node: Exit status456495
-Node: Examples457903
-Node: Troubleshooting460071
-Node: Installation and manuals473573
-Node: Authors and license484364
-Node: See also484971
+Node: Options298451
+Node: Lifecycle and persistence403548
+Node: Distribution images406987
+Node: Sessions and recovery412646
+Node: Devices and host permissions419734
+Node: Resource reports422091
+Node: Configuration and environment424453
+Node: Files445644
+Node: Exit status456642
+Node: Examples458050
+Node: Troubleshooting460218
+Node: Installation and manuals473720
+Node: Authors and license484511
+Node: See also485118
 
 End Tag Table
 

@@ -424,8 +424,6 @@ def _print_run(protocol, run):
         print(protocol.SYSTEM_INSTALLS_TEXT)
     if latest := run.get("round"):
         print(latest["text"])
-    elif line := (run.get("result") or {}).get("round_before"):
-        print(line)
     if usage := run.get("usage"):
         print("Used: " + usage["text"])
     print(

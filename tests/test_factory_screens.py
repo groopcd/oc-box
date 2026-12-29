@@ -158,28 +158,6 @@ class ScreenRuleTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout[-4000:])
 
-    def test_rounds_from_a_saved_report_are_said_on_both_screens(self):
-        run = next(view for view in runs() if view.get("result"))
-        line = "Before the restart: Fix round 1 of 2: updated the result."
-        added = {
-            "from_report": True,
-            "round_before": line,
-            "asked": ["Greet by name."],
-            "round_files": ["a.py"],
-            "round_files_total": 1,
-        }
-        run = {**run, "round": None, "result": {**run["result"], **added}}
-        result, screen = node(
-            "console.log(JSON.stringify([rules.resultText(input), "
-            "rules.runLines(input).map((row) => row.text)]))",
-            run,
-        )
-        self.assertIn(line, screen)
-        host = factory_terminal_orch._result_text(run)
-        self.assertEqual([x for x in lines(host) if x not in lines(result)], [])
-        for words in (line, "Greet by name.", "  a.py", protocol.FROM_REPORT_TEXT):
-            self.assertIn(words, result)
-
     def test_wording_and_limits_are_the_hosts(self):
         names = (
             "REASON_TEXT WARNING_TEXT BLOCKER_TEXT NEEDS_TEXT FLAG_WORDS DECISIONS "

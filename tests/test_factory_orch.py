@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -4492,13 +4493,13 @@ class FixRoundTests(FixRoundCase):
         apply = {"run_id": run_id, "head": HEAD2, "result_round": 1}
         apply |= {"ack_flags": False, "ack_findings": False}
         self.refused("ack-required", "orch_apply", **apply)
-        # A new coordinator knows of no round, and still asks.
+        # A new coordinator still asks, counts the round and offers none.
         self.shut_down()
         self.start_coordinator()
         self.until(lambda: self.view(run_id)["result"] is not None)
         run = self.viewed(run_id)
         self.assertIn("findings", run["result"]["apply"]["needs"])
-        self.assertIsNone(run["round"])
+        self.assertEqual(run["round"]["number"], 1)
         self.assertEqual(run["offers"], [])
         self.refused(
             "not-offered", "orch_fix", run_id=run_id, head=HEAD2, round=1, message=""
@@ -5778,45 +5779,108 @@ class RestoredRoundTests(FixRoundCase):
         self.start_coordinator()
         return self.until(lambda: (r := self.viewed(run_id))["result"] and r)
 
+    def suggested(self, run_id):
+        """The ``apply`` command ``show`` prints."""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            factory_cli._print_run(protocol, self.viewed(run_id))
+        rows = said.getvalue().splitlines()
+        (command,) = [row.split("Apply: ")[1] for row in rows if "Apply: " in row]
+        return command
+
+    def typed(self, command):
+        """Run ``command`` as the user's shell would hand it to oc-box."""
+        program, group, *arguments = shlex.split(command)
+        self.assertEqual((program, group), ("oc-box", "factory"))
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+        args = factory_cli.parser().parse_args(arguments)
+        with contextlib.redirect_stdout(io.StringIO()):
+            factory_cli._orchestrate(
+                box, factory_client, self.registration, {"id": WORKSPACE}, args
+            )
+
     def test_nothing_the_confirmation_showed_of_the_rounds_is_missing(self):
         run_id = self.two_rounds()
         before = self.viewed(run_id)
-        said = self.shown(before)
+        said, command = self.shown(before), self.suggested(run_id)
+        self.assertIn(" --round 2 ", command)
         after = self.restart(run_id)
         for key in self.ROUNDS_KEYS:
             self.assertEqual(after["result"].get(key), before["result"].get(key), key)
-        line = before["round"]["text"]
-        self.assertIsNone(after["round"])
-        self.assertEqual(after["result"]["round_before"], f"Before the restart: {line}")
-        whole = io.StringIO()
-        with contextlib.redirect_stdout(whole):
-            factory_cli._print_run(protocol, after)
-        self.assertIn(f"Before the restart: {line}\n", whole.getvalue())
+        self.assertEqual(after["round"], before["round"])
         for old, new in zip(said, self.shown(after)):
-            # The apply command there names the rounds, which are gone.
-            missing = [
-                row
-                for row in old.splitlines()
-                if row not in new and "factory apply" not in row and row != line
-            ]
-            self.assertEqual(missing, [])
+            self.assertEqual([x for x in old.splitlines() if x not in new], [])
             for words in ("First ask.", "Second ask.", "Use the old one.", "Odd."):
                 self.assertIn(words, new)
             for words in ("And this.", protocol.FROM_REPORT_TEXT):
                 self.assertIn(words, new)
-        # The rounds are only shown: apply names none, and still needs its flags.
-        given = {"run_id": run_id, "head": HEAD2, "ack_flags": False}
-        self.refused("ack-required", "orch_apply", ack_findings=True, **given)
-        given["ack_flags"] = True
-        self.refused(
-            "round-mismatch",
-            "orch_apply",
-            ack_findings=True,
-            result_round=2,
-            **given,
-        )
-        self.call("orch_apply", ack_findings=True, **given)
+        self.assertEqual(self.suggested(run_id), command)
+        given = {"run_id": run_id, "head": HEAD2, "ack_flags": True}
+        for other in ({}, {"result_round": 1}):
+            self.refused(
+                "round-mismatch", "orch_apply", ack_findings=True, **given, **other
+            )
+        self.typed(command)
         self.in_state(run_id, "applied")
+
+    def test_the_suggested_command_keeps_its_round_without_a_report(self):
+        with factory_orch_daemon.state_folder(self.registration) as fd:
+            factory_reports.set_enabled(fd, False)
+        run_id = self.done()
+        self.fixed_run(run_id, message="Ask.")
+        before, command = self.viewed(run_id), self.suggested(run_id)
+        after = self.restart(run_id)
+        self.assertTrue(after["result"]["details_lost"])
+        self.assertEqual(after["round"], before["round"])
+        self.assertEqual(after["offers"], [])
+        self.assertIn(" --round 1 ", command)
+        self.assertEqual(self.suggested(run_id), command)
+        self.typed(command)
+        self.in_state(run_id, "applied")
+
+    def test_a_round_cut_off_by_a_restart_still_counts(self):
+        run_id = self.done()
+        release = threading.Event()
+
+        def body(ctx):
+            release.wait(10)
+            return protocol.Outcome("unchanged")
+
+        self.round(run_id, body, wait=False)
+        self.until(lambda: self.view(run_id)["state"] == "building")
+        folder = self.registration.parent / "factory"
+        during = {path: path.read_bytes() for path in folder.glob("*-v1.json")}
+        release.set()
+        self.shut_down()
+        for path, data in during.items():  # as a crash in the round leaves them
+            path.write_bytes(data)
+        described = self.engines.override["stage-describe"]
+        self.engines.override["stage-describe"] = lambda link, args: {
+            **described(link, args),
+            "head": HEAD,  # the round adopted nothing
+        }
+        self.start_coordinator()
+        run = self.until(lambda: (r := self.viewed(run_id))["result"] and r)
+        self.assertEqual(
+            (run["round"]["number"], run["round"]["outcome"]), (1, "stopped")
+        )
+        command = self.suggested(run_id)
+        self.assertIn(" --round 1 ", command)
+        self.typed(command)
+        self.in_state(run_id, "applied")
+
+    def test_a_damaged_round_count_stops_writes(self):
+        run_id = self.done()
+        self.fixed_run(run_id, message="Ask.")
+        self.shut_down()
+        path = self.registration.parent / "factory" / protocol.ROUNDS_FILE
+        saved = json.loads(path.read_text())
+        saved["runs"][run_id]["rounds"] = 99
+        path.write_text(json.dumps(saved))
+        self.start_coordinator()
+        self.refused("storage", "orch_discard", run_id=run_id)
 
     def test_a_round_history_that_is_not_one_is_not_used(self):
         run_id = self.two_rounds()

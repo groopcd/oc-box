@@ -3030,9 +3030,10 @@ While reports are on, a result that was ready, or kept work, when Factory
 restarted shows its review notes, findings, earlier objections and check output
 again, from its report: in `show` and `output`, in the screens (those inside the
 workspace too, as before the restart) and in the apply confirmation, which all
-say that they come from the report. The latest round's line, what fix rounds were
-asked, adopted or not, the files they changed, the commit a move started from and
-the run's warnings are shown again too; the agents' final replies are not kept.
+say that they come from the report. What fix rounds were asked, adopted or not,
+the files they changed, the commit a move started from, why the latest round kept
+the previous result and the run's warnings are shown again too; the agents' final
+replies are not kept.
 A report is used only for that very result,
 and only where its verdicts agree with those Factory saved; otherwise the details
 stay lost, as without reports. It is read to be shown and never to decide: what
@@ -3104,8 +3105,8 @@ MCP tools or installed system packages, is not undone.
 
 A reviewer's requested changes still need `--ack-findings` after a fix, even
 when the new review approves. `show` lists the files the fix changed and the
-earlier objections, and after a round its apply command carries `--round N`: an
-apply naming another number of rounds is refused and says so, so what you apply
+earlier objections, and after a round its apply command carries `--round N`, also
+after Factory restarts: an apply naming another number of rounds is refused and says so, so what you apply
 is what you read. Rounds are offered only while the run's results are in memory, so not
 after Factory restarts, and not while an apply is unfinished.
 
@@ -3229,8 +3230,9 @@ Once the coordinator has ended, `runs` lists the saved runs, by ID, without
 starting anything. With the workspace open, `show RUN_ID` starts a coordinator
 again, which first rereads the saved changes. You can still read the diff and
 apply, or for a run whose checks failed only read and discard. The file list, flagged files and the verdicts of checks and reviews are
-kept; the plan, notes, check commands and output, review findings and what fix
-rounds were asked are not, and the result says so. With saved run reports on, the
+kept, and so are the number of rounds and how the latest ended, so apply still
+takes `--round N`. The plan, notes, check commands and output, review findings and
+what fix rounds were asked are not, and the result says so. With saved run reports on, the
 checks, their output, the reviewers' notes and findings and what was asked of fix
 rounds are shown again from the report (see `factory — saved run reports`). That the planner replaced a check is kept too,
 without its commands where there is no report, and apply still needs

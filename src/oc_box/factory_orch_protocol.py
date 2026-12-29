@@ -153,6 +153,7 @@ VARIABLE_BYTES, PROGRAM_BYTES, LEFT_OUT_BYTES = 64, 100, 300
 SERVICES_FILE = "services.json"
 # The runs whose checks the planner replaced, which ``STATE_FILE`` cannot say.
 REPLACED_FILE = "replaced-v1.json"
+ROUNDS_FILE = "rounds-v1.json"
 SERVICES = 32
 # Checks the user requires of every run; only the CLI changes it.
 REQUIRED_FILE = "required-checks.json"
@@ -1218,10 +1219,12 @@ _HISTORY_FIELDS = {
     # What the last adopted fix round changed.
     "round_files": _list(_PATH, FILES),
     "round_files_total": _int(),
-    # The latest round's line, where that round ran before a restart.
-    "round_before": _text(FAILURE_BYTES * 3, empty=False),
 }
-_HISTORY = _object({}, optional=_HISTORY_FIELDS)
+_HISTORY = _object(
+    # Why the latest round kept the previous result, and the run's warnings.
+    {"why": _text(FAILURE_BYTES), "warnings": _WARNING_CODES},
+    optional=_HISTORY_FIELDS,
+)
 _VIEWED_RESULT = _object(
     _RESULT_FIELDS,
     optional={
@@ -1382,15 +1385,10 @@ def valid_result(result):
     return _RESULT(result)
 
 
-def valid_restored(result, earlier, history, warnings):
-    """A result, its earlier objections, what it says of its rounds and the run's
-    warnings, as read back from a saved report."""
-    return (
-        _RESULT(result)
-        and _EARLIER(earlier)
-        and _HISTORY(history)
-        and _WARNING_CODES(warnings)
-    )
+def valid_restored(result, earlier, history):
+    """A result, its earlier objections and what it says of its rounds, as read
+    back from a saved report."""
+    return _RESULT(result) and _EARLIER(earlier) and _HISTORY(history)
 
 
 def request_answers(request):

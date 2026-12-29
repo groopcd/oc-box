@@ -982,9 +982,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     setText(ui["run-summary"], summary.trim());
     ui["run-usage"].hidden = !current.usage;
     setText(ui["run-usage"], current.usage ? `Used: ${current.usage.text}` : "");
-    const round = current.round?.text ?? current.result?.round_before ?? "";
-    ui["run-round"].hidden = !round;
-    setText(ui["run-round"], round);
+    ui["run-round"].hidden = !current.round;
+    setText(ui["run-round"], current.round?.text ?? "");
     const finished = FINISHED.includes(current.state);
     // A write into the checkout cannot be paused or stopped.
     const active = !finished && !["ready", "applying"].includes(current.state);

@@ -326,8 +326,8 @@ def _result_text(run):
     result = run["result"]
     plural = "" if result["files_total"] == 1 else "s"
     lines = [f"\nChanges · {result['files_total']} file{plural}"]
-    if line := (run.get("round") or {}).get("text") or result.get("round_before"):
-        lines.insert(0, f"\n{line}")
+    if latest := run.get("round"):
+        lines.insert(0, f"\n{latest['text']}")
     if old := result.get("moved_from"):
         lines.append(protocol.moved_text(old, run["base"]))
     for item in result["files"]:

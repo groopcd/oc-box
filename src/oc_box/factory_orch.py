@@ -6,8 +6,9 @@ untrusted. Every decision is made here.
 
 Goals, titles, plans, notes, commands, grants, output and keys stay in memory
 (model keys never leave the engine). Only the run facts in ``_SAVED`` are
-written to ``factory/orch-v1.json``, and which of the runs had a check replaced
-to ``factory/replaced-v1.json``. A saved run report (``factory_reports``), only
+written to ``factory/orch-v1.json``, which of the runs had a check replaced to
+``factory/replaced-v1.json`` and how many rounds each had, and how the latest
+ended, to ``factory/rounds-v1.json``. A saved run report (``factory_reports``), only
 where the host user turned them on, is the one exception; it is read back only to
 show a reopened result's review and check details.
 """
@@ -949,6 +950,7 @@ class Orchestrator:
         self._saved = None
         self._saved_replaced = {"passed": [], "failed": []}
         self._saved_verified = {}
+        self._saved_rounds = {}
         self._touched = time.monotonic()
         self._closed = threading.Event()
         self._ticker = None
@@ -1074,6 +1076,11 @@ class Orchestrator:
             for run in map(_before, self.runs.values())
             if run.verified
         }
+        rounds = {
+            run.id: {key: getattr(run, key) for key in _ROUND_FACTS}
+            for run in map(_before, self.runs.values())
+            if run.rounds
+        }
         try:
             # First: without it a run saved as failed here stays one.
             if replaced != self._saved_replaced:
@@ -1091,6 +1098,14 @@ class Orchestrator:
                     json.dumps({"version": 1, "runs": verified}).encode(),
                 )
                 self._saved_verified = verified
+            # Also first: a saved result is never newer than its count.
+            if rounds != self._saved_rounds:
+                _write_private(
+                    self._directory,
+                    protocol.ROUNDS_FILE,
+                    json.dumps({"version": 1, "runs": rounds}).encode(),
+                )
+                self._saved_rounds = rounds
             if data != self._saved:
                 _write_private(self._directory, protocol.STATE_FILE, data)
                 self._saved = data
@@ -1101,19 +1116,20 @@ class Orchestrator:
         try:
             saved = _read_state(self._directory)
             replaced = _read_replaced(self._directory)
+            rounds = _read_rounds(self._directory)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             self.broken = True
             return
         if saved is None:
             return
-        self._saved_replaced = replaced
+        self._saved_replaced, self._saved_rounds = replaced, rounds
         try:  # without it, required checks only block more
             self._saved_verified = _read_verified(self._directory)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             self._saved_verified = {}
         for facts in saved:
             self._order += 1
-            run = _restored(facts, self._order, replaced)
+            run = _restored(facts, self._order, replaced, rounds)
             run.verified = self._saved_verified.get(run.id)
             self.runs[run.id] = run
             if run.state != facts["state"] and not run.keeps_work:
@@ -4296,7 +4312,9 @@ class Orchestrator:
             run.result, run.diff = result, protocol.visible(diff)
             run.from_report = detail is not None
             if detail is not None:  # to read; apply still follows the saved facts
-                run.result, outputs, run.earlier, run.history, warnings = detail
+                run.result, outputs, run.earlier, run.history = detail
+                run.why = run.history.pop("why")
+                warnings = run.history.pop("warnings")
                 run.warnings = list(dict.fromkeys([*warnings, *run.warnings]))
                 for name, output in outputs.items():
                     self._output(run, name, output)
@@ -4775,6 +4793,37 @@ def _read_replaced(directory):
     return value
 
 
+_ROUND_FACTS = ("rounds", "fixes", "kind", "outcome")
+
+
+def _read_rounds(directory):
+    """``{run: facts}``: the rounds each run had, and how the latest ended."""
+    value = _read_private(directory, protocol.ROUNDS_FILE)
+    if value is None:
+        return {}
+    if not (
+        isinstance(value, dict)
+        and set(value) == {"version", "runs"}
+        and value["version"] == 1
+        and isinstance(value["runs"], dict)
+        and len(value["runs"]) <= protocol.KEPT_RUNS
+        and all(
+            protocol.RUN_ID.fullmatch(run_id)
+            and isinstance(run, dict)
+            and set(run) == set(_ROUND_FACTS)
+            and type(run["rounds"]) is int
+            and 1 <= run["rounds"] <= protocol.RUN_ROUNDS
+            and type(run["fixes"]) is int
+            and 0 <= run["fixes"] <= protocol.ROUNDS
+            and run["kind"] in protocol.ROUND_KINDS
+            and run["outcome"] in (None, *protocol.ROUND_OUTCOMES)
+            for run_id, run in value["runs"].items()
+        )
+    ):
+        raise ValueError
+    return value["runs"]
+
+
 def _read_verified(directory):
     """``{run: {head, checks}}``: the required checks each run's result passed."""
     value = _read_private(directory, protocol.VERIFIED_FILE)
@@ -4802,7 +4851,7 @@ def _read_verified(directory):
     return runs
 
 
-def _restored(saved, order, replaced):
+def _restored(saved, order, replaced, rounds):
     """A run as a new coordinator sees it."""
     run = Run(
         saved["id"],
@@ -4833,6 +4882,10 @@ def _restored(saved, order, replaced):
             state=item["state"],
         )
         run.agents[agent.id] = agent
+    if counted := rounds.get(run.id):  # apply names them, as before
+        for key in _ROUND_FACTS:
+            setattr(run, key, counted[key])
+        run.outcome = run.outcome or "stopped"  # the restart cut it off
     if run.id in replaced["passed"]:  # saved as failed (``_facts``)
         run.checks_replaced, run.checks_passed = True, True
     elif run.id in replaced["failed"]:
@@ -4976,7 +5029,7 @@ def saved_rows(directory):
     """Snapshot rows, newest first, for the saved runs of a stopped coordinator."""
     replaced = _read_replaced(directory)
     runs = [
-        _restored(facts, order, replaced)
+        _restored(facts, order, replaced, {})  # a row says nothing of rounds
         for order, facts in enumerate(_read_state(directory) or ())
     ]
     return [
@@ -5270,12 +5323,7 @@ def _round_result(run):
 
 def _history(run):
     """For the run's saved report, to be shown again after a restart."""
-    latest = _round_view(run)
-    return {
-        **_round_result(run),
-        "round_before": f"Before the restart: {latest['text']}" if latest else "",
-        "warnings": list(run.warnings),
-    }
+    return {**_round_result(run), "why": run.why, "warnings": list(run.warnings)}
 
 
 def _round_view(run):
@@ -5558,10 +5606,10 @@ def _stored_result(run, summary):
 
 
 def _reopened(run, result, report):
-    """``(result, outputs, earlier, history, warnings)``: ``result`` with the
-    checks and reviews of the run's saved report, their output, the earlier
-    objections, what it says of its rounds and the run's warnings. None where
-    the report is of another result or does not agree with the saved verdicts.
+    """``(result, outputs, earlier, history)``: ``result`` with the checks and
+    reviews of the run's saved report, their output, the earlier objections and
+    what it says of its rounds. None where the report is of another result or
+    does not agree with the saved verdicts.
 
     For reading only. Whether it may be applied and what that takes stays as
     ``result`` says, from the saved facts and the engine."""
@@ -5569,12 +5617,6 @@ def _reopened(run, result, report):
     if detail is None:
         return None
     checks, outputs, reviews, earlier, conflicts, history = detail
-    if not isinstance(history, dict):
-        return None
-    history = dict(history)
-    warnings = history.pop("warnings", None)
-    if history.get("round_before") == "":
-        del history["round_before"]  # no round had run
     result = {
         **result,
         "conflicts": conflicts,
@@ -5582,11 +5624,11 @@ def _reopened(run, result, report):
         "reviews": reviews,
         "details_lost": False,
     }
-    if not protocol.valid_restored(result, earlier, history, warnings):
+    if not protocol.valid_restored(result, earlier, history):
         return None
     if not _same_verdicts(run, checks, reviews, earlier):
         return None
-    return result, outputs, earlier, history, warnings
+    return result, outputs, earlier, dict(history)
 
 
 def _same_verdicts(run, checks, reviews, earlier):

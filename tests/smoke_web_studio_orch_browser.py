@@ -309,16 +309,6 @@ with tempfile.TemporaryDirectory(
                         for review in result["reviews"]
                     ]
                     fake._touch(run)
-                elif op == "reported":  # read back, with the run's saved report
-                    run = fake._runs[-1]
-                    run.view["round"] = None
-                    run.view["result"].update(
-                        from_report=True,
-                        round_before="Before the restart: Fix round 1 of 2: "
-                        "updated the result.",
-                        asked=["Greet by name."],
-                    )
-                    fake._touch(run)
                 elif op == "state":
                     run = fake._runs[-1]
                     run.view["state"] = body["state"]
@@ -1155,18 +1145,6 @@ class Flow:
         self.allow(self.button("Apply to my checkout"))
         sent = self.studio.last_call("orch_apply", before)
         assert (sent["head"], sent["result_round"]) == ("c" * 40, 1), sent
-        self.scenario("ready")
-        expect(self.at("[data-orch-results]")).to_be_visible(timeout=10_000)
-        self.studio("reported")
-        self.text("[data-orch-run-round]", "Before the restart: Fix round 1 of 2")
-        self.text("[data-orch-asked]", "Greet by name.")
-        self.text("[data-orch-details-lost]", protocol.FROM_REPORT_TEXT)
-        self.read(self.at("[data-orch-results]"))
-        for box in boxes.all():
-            self.allow(box)
-        before = self.count()
-        self.allow(self.button("Apply to my checkout"))
-        assert "result_round" not in self.studio.last_call("orch_apply", before)
         self.checked.append("fix_round_confirmed_and_applied")
 
     def a_move_a_verification_and_a_message_are_confirmed(self):

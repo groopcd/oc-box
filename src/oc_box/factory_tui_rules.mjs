@@ -786,8 +786,7 @@ export function runLines(run) {
   add(run.stages.map((stage) => word(STAGE_NAMES, stage.id) + (STAGE_MARKS[stage.state] ?? "")).join(" → "), "muted")
   add(stateText(run), run.recoverable ? "warn" : "base")
   if (run.recoverable) add(`  oc-box factory recover ${name(run.id)}`, "warn")
-  const round = run.round?.text ?? run.result?.round_before
-  if (round) add(one(round), "warn")
+  if (run.round) add(one(run.round.text), "warn")
   const detail = stageDetail(run)
   if (detail) add(detail, "muted")
   if (run.usage) add(`Used: ${one(run.usage.text)}`, "muted")
@@ -924,8 +923,7 @@ export function earlierLines(result) {
 
 export function resultText(run) {
   const result = run.result
-  const round = run.round?.text ?? result.round_before
-  const lines = round ? [one(round), ""] : []
+  const lines = run.round ? [one(run.round.text), ""] : []
   lines.push(`Changes · ${counted(result.files_total, "file")}`)
   if (result.moved_from) lines.push(movedText(result.moved_from, run.base))
   for (const file of result.files) {
