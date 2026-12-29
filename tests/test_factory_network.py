@@ -133,7 +133,10 @@ class ProxyCase(unittest.TestCase):
         client.connect(self.path)
         self.addCleanup(client.close)
         if data:
-            client.sendall(data)
+            # A proxy at its limit answers and closes without reading; its
+            # reply is still there to read.
+            with contextlib.suppress(BrokenPipeError):
+                client.sendall(data)
         return client
 
     def tunnel(self, target, early=b""):

@@ -51,7 +51,11 @@ class OrchestratorSizeTests(OrchestratorViewCase):
                             await self.press(app, pilot, "enter")
                             self.assertFalse(app.query_one("#orch-runs").region.area)
                         self.assertTrue(app.query_one("#orch-main").region.area)
-                        if panel.run_view(panel._selected)["requests"]:
+                        view = panel.run_view(panel._selected)
+                        self.assertIsNotNone(
+                            view, f"run not loaded: {panel._run_error}"
+                        )
+                        if view["requests"]:
                             card = app.query_one("#orch-card")
                             if width >= 80:
                                 self.assertGreater(card.region.area, 0)

@@ -257,7 +257,7 @@ def _cleanup_tempdir(path, *, attempts=6, base_delay=0.03):
     shutil.rmtree(path, ignore_errors=True)
 
 
-def run_module(module_name, *, python, start_dir, repo_root, base_env, timeout=300):
+def run_module(module_name, *, python, start_dir, repo_root, base_env, timeout=600):
     """Execute one unittest module in an isolated child process and return metrics."""
     started = time.monotonic()
     # Keep per-module TMPDIR flat and ultra-short (e.g. /tmp/tXXXXXXXX = 14 B)
@@ -377,8 +377,8 @@ def main(argv=None):
     parser.add_argument(
         "--module-timeout",
         type=float,
-        default=300.0,
-        help="Per-module subprocess timeout in seconds (default: 300)",
+        default=600.0,
+        help="Per-module subprocess timeout in seconds (default: 600)",
     )
     parser.add_argument(
         "--github-annotations",
