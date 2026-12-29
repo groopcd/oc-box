@@ -1040,10 +1040,19 @@ ID.json`), then delete it with `opencode session delete ID` and sync again. A
 conversation that
 cannot be checked is left the same way: sync again, and if it keeps failing, look
 at it on the host and delete it there if you do not need it. Background sync never replaces such a
-copy; the sync at exit decides. On OpenCode 1.x, records written by earlier
-`oc-box` releases are trusted as they are. Also on 1.x, if the host copy could not
+copy; the sync at exit decides. On OpenCode 1.x, if the host copy could not
 be read, new messages may already have been added to it; its old title and text
 are kept.
+
+A conversation `oc-box` did record is left alone too once its host copy holds a
+message written on the host, for example because you continued it there. Sync
+and background sync keep the copy, sync names it, and it stops following the
+workspace until you save it if you need it, delete it and sync again. Until then
+`purge` without `--delete-sessions` or `--all` refuses, since it would discard
+what the workspace added. Messages
+you remove in the workspace are still removed from the copy. Other changes made
+on the host, such as a new title, are overwritten, and `purge --delete-sessions`
+deletes a continued copy that no sync has looked at since.
 
 Treat generated host conversations as archive mirrors, not bidirectional working
 copies. Do not edit them or create native children while sync runs: the child

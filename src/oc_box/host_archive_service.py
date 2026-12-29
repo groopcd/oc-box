@@ -35,10 +35,11 @@ import time
 from urllib.parse import quote
 
 if __package__:
-    from . import history_reader, runtime_safeguard
+    from . import history_reader, opencode_compat, runtime_safeguard
     from .web_named_native_profile import named_native_json, named_native_port
 else:
     import history_reader
+    import opencode_compat
     import runtime_safeguard
     from web_named_native_profile import named_native_json, named_native_port
 
@@ -79,6 +80,7 @@ CATEGORIES = frozenset(
         "identity",
         "conflict",
         "child-sessions",
+        "host-content",
         "request",
         "cleanup",
         "deadline",
@@ -938,6 +940,26 @@ def _run_write(
                         raise DirectArchiveError("request", operation=operation)
                     if children["data"]:
                         raise DirectArchiveError("child-sessions", operation=operation)
+                    # Look at what deleting would discard. A copy that cannot be
+                    # read here is left to the command-line path, which decides.
+                    try:
+                        code, _, current = exchange.get(
+                            _EXPORT.format(target=quoted),
+                            max_body=direct_archive_limit(),
+                        )
+                        written = code == 200 and opencode_compat.written_on_host(
+                            current["data"]["messages"], archive_id, native=True
+                        )
+                    except DirectArchiveError as exc:
+                        if exc.category != "request":
+                            raise
+                        code, written = None, False
+                    except (AttributeError, KeyError, TypeError):
+                        code, written = None, False
+                    if code not in (200, 404):
+                        raise DirectArchiveError("unsupported", operation=operation)
+                    if written:
+                        raise DirectArchiveError("host-content", operation=operation)
                     category = "admission"
                     with gate():
                         child.check(

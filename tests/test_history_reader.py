@@ -2958,6 +2958,8 @@ class PinnedDestinationVersionTests(unittest.TestCase):
             "--standalone",
         )
         delete_call = ("session", "delete", host_id, "--standalone")
+        # A copy with a record is read before it is deleted.
+        look_call = ("api", "get", "/api/session/" + host_id, "--standalone")
         with (
             self.scope(),
             patch.object(
@@ -2975,13 +2977,20 @@ class PinnedDestinationVersionTests(unittest.TestCase):
                 ("--version",),
                 *self.calls_for(import_call, export_call),
                 ("--version",),  # A separate pass on the same Reader probes again.
-                *self.calls_for(get_call, delete_call, import_call, export_call),
+                *self.calls_for(
+                    get_call,
+                    look_call,
+                    export_call,
+                    delete_call,
+                    import_call,
+                    export_call,
+                ),
             ],
         )
         # Every native call has its own admission. Each pass also admits its
         # inventory, private archive publication and verified checkpoint write.
-        self.assertEqual(self.admissions, [0, 0, *range(5), 5, 5, 5, *range(5, 14), 14])
-        self.assertEqual(self.system.call_count, 6)
+        self.assertEqual(self.admissions, [0, 0, *range(5), 5, 5, 5, *range(5, 18), 18])
+        self.assertEqual(self.system.call_count, 8)
         self.assertEqual(
             self.archives[host_id]["info"]["title"], "[oc-box project] changed"
         )

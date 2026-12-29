@@ -4776,6 +4776,73 @@ class StockOpenCodeQuitFastSyncTests(unittest.TestCase):
                 self.assertEqual(c4["unchanged"], 6)
                 self.assertEqual(c4["updated"], 0)
 
+    def test_cli_fallback_never_deletes_a_copy_it_cannot_clear(self):
+        from oc_box import host_archive_service
+
+        with tempfile.TemporaryDirectory(prefix="oc-box-cli-keep-") as tmp:
+            root = Path(tmp)
+            workspace = root / "ws" / "workspace.json"
+            workspace.parent.mkdir()
+            data = {
+                "id": "a" * 32,
+                "project": str(root / "proj"),
+                "opencode_version": "2.5.1",
+            }
+            archive_id = "ses_" + "a" * 12 + "_test"
+            typed = json.dumps({"messages": [{"id": "msg_typed", "type": "user"}]})
+            sync = lhs.LiveBackgroundSync(
+                box,
+                workspace,
+                data,
+                {
+                    "url": "http://127.0.0.1:1",
+                    "password": "x" * 40,
+                    "workspace": data["id"],
+                },
+                expected_version="2.5.1",
+                executable="/usr/bin/true",
+                host_env={"PATH": "/usr/bin"},
+            )
+            for case, code, output in (
+                ("written-on-host", 0, typed),
+                ("unreadable", 0, "not JSON"),
+                ("failed", 1, ""),
+            ):
+                commands = []
+
+                def run(cmd, **_kwargs):
+                    commands.append(cmd)
+                    if "api" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd, 0, '{"data":[],"cursor":{"next":null}}', ""
+                        )
+                    return subprocess.CompletedProcess(cmd, code, output, "")
+
+                with (
+                    self.subTest(case=case),
+                    patch.object(box, "run", side_effect=run),
+                    self.assertRaises(host_archive_service.DirectArchiveError) as kept,
+                ):
+                    sync._archive_via_cli_fallback(
+                        "/usr/bin/true",
+                        {"PATH": "/usr/bin"},
+                        root,
+                        workspace.parent / "archive.json",
+                        {"info": {"id": archive_id}, "messages": []},
+                        archive_id,
+                        replace=True,
+                        latest_state={},
+                        sid="ses_orig",
+                        deadline=time.monotonic() + 30.0,
+                    )
+                self.assertEqual(
+                    (kept.exception.category, kept.exception.mutated),
+                    ("host-content", False),
+                )
+                self.assertFalse(
+                    [cmd for cmd in commands if {"delete", "import"} & set(cmd)]
+                )
+
     def test_cli_fallback_abort_after_delete_or_import_marks_mutated_true(self):
         from oc_box import host_archive_service
 
@@ -4818,6 +4885,8 @@ class StockOpenCodeQuitFastSyncTests(unittest.TestCase):
                 if "delete" in cmd:
                     sync._stop_event.set()
                     return subprocess.CompletedProcess(cmd, 0, "", "")
+                if "export" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, '{"messages":[]}', "")
                 raise AssertionError(f"unexpected cmd: {cmd}")
 
             with patch.object(box, "run", side_effect=fake_run_replace):
