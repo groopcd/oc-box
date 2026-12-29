@@ -1133,6 +1133,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   exact patch on both sides; a shared series is not a patch-mismatch waiver or
   untested-future-native acceptance. Prereleases, modified/malformed identities,
   and unknown minor/major series refuse.
+- A new native table goes into the reader's `_AUDITED_2X_TABLES` and the
+  change-detection worker's `known_non_history` only after an audit of what it
+  holds (secrets included), whether native export and import carry it, and what
+  fork, move and delete do with it. Until then `sync --persisted`, recovery and
+  guarded purge refuse the store (plain `sync` reads a private copy), and a new
+  table with a session or message column turns change detection off, so every
+  sync exports every conversation.
+  `tool_state`/`tool_blob` (2.7.0) cache offered tool definitions; export
+  carries none of it, so change detection ignores them.
 - Only inside one post-stop Reader export pass, a positive destination version
   probe may be reused for the same current runtime admission and rechecked
   pinned host descriptor/identity/digest, exact patch, and fenced environment.

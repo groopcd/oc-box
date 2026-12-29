@@ -252,6 +252,11 @@ holds a one-use token.
   starts the workspace, not to a running one. Preferences saved with
   `oc-box preferences` apply to clients that connect afterwards.
 - `oc-box sync` stops the container afterwards, even if it was running.
+- A new OpenCode release can change its database. `oc-box sync --persisted` and
+  recovery after a disconnect then refuse with `database-schema` until `oc-box`
+  knows the new layout: run `oc-box upgrade`. Plain `oc-box sync` reads a private
+  copy meanwhile, and the workspace keeps its history. OpenCode 2.7.0 is such a
+  release.
 - When a stop, crash or restart cut work off, `oc-box sync` copies what had
   finished. A conversation too large to copy is skipped and named while the
   others are copied, and `purge` refuses while it cannot be; `oc-box backup`

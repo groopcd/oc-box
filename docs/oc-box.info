@@ -1196,11 +1196,12 @@ and final stop verification.  The lease checks the exact native process
 and verifies the closed-world SQLite schema and startup capabilities
 (audited table inventory, virtual/shadow table rejection, migration
 journal structure, ‘space’ epoch and ‘blob_v2’ safety, audited
-‘artifact’ and ‘codemode_repl_*’ schemas, ‘blobs/’ integrity, and
-absence of persisted push, workspace, video, machine, scheduler, job,
-inbox, or active execution state).  Every active non-global project's
-canonical checkout must be the existing verified project bind, so native
-startup cannot sweep an unrelated checkout.
+‘artifact’, ‘codemode_repl_*’ and ‘tool_state’/‘tool_blob’ schemas,
+‘blobs/’ integrity, and absence of persisted push, workspace, video,
+machine, scheduler, job, inbox, or active execution state).  Every
+active non-global project's canonical checkout must be the existing
+verified project bind, so native startup cannot sweep an unrelated
+checkout.
 
 A store that does not pass those checks, for example because it holds
 queued or scheduled work, is read from a private copy instead.  A native
@@ -1691,7 +1692,14 @@ For supported native owners, an eligible live-sync failure can trigger
      profile with the same shell/subagent recovery and the 2.5.x checks.
      This selects the checks; it does not certify untested releases.
      Prereleases, build suffixes and ‘3.x’ do not inherit these
-     contracts.
+     contracts.  OpenCode 2.7.0 adds the ‘tool_state’ and ‘tool_blob’
+     tables, which record the tool definitions a model was offered.
+     They are accepted when both have their audited columns, and are not
+     part of conversation history.  Until ‘oc-box’ knows the tables of a
+     newer release, ‘sync --persisted’, recovery after a disconnect and
+     guarded purge refuse its store with ‘database-schema’, while plain
+     ‘sync’ reads a private copy instead.  The workspace keeps its
+     history.
 
 Other native integrations retain their independently documented version
 limits.
@@ -8848,20 +8856,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options298571
-Node: Lifecycle and persistence403668
-Node: Distribution images407107
-Node: Sessions and recovery412766
-Node: Devices and host permissions419854
-Node: Resource reports422211
-Node: Configuration and environment424573
-Node: Files445764
-Node: Exit status456762
-Node: Examples458170
-Node: Troubleshooting460338
-Node: Installation and manuals473840
-Node: Authors and license484631
-Node: See also485238
+Node: Options299122
+Node: Lifecycle and persistence404219
+Node: Distribution images407658
+Node: Sessions and recovery413317
+Node: Devices and host permissions420405
+Node: Resource reports422762
+Node: Configuration and environment425124
+Node: Files446315
+Node: Exit status457313
+Node: Examples458721
+Node: Troubleshooting460889
+Node: Installation and manuals474391
+Node: Authors and license485182
+Node: See also485789
 
 End Tag Table
 
