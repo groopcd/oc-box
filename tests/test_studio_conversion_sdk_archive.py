@@ -25,7 +25,7 @@ _VERSIONS = {
     "node_modules/cross-spawn": "7.1.1",
     _NESTED + "/minimatch": "11.0.10",
     _NESTED + "/glob": "14.0.6",
-    _NESTED + "/tar": "8.0.2",
+    _NESTED + "/tar": "8.1.6",
 }
 
 
