@@ -1192,8 +1192,8 @@ it and sync again.  Until then ‘purge’ without ‘--delete-sessions’ or
 ‘--all’ refuses, since it would discard what the workspace added.
 Messages you remove in the workspace are still removed from the copy.
 Other changes made on the host, such as a new title, are overwritten,
-and ‘purge --delete-sessions’ deletes a continued copy that no sync has
-looked at since.
+and ‘purge --delete-sessions’ or ‘--all’ deletes a continued copy that
+no sync has looked at since.
 
 Treat generated host conversations as archive mirrors, not bidirectional
 working copies.  Do not edit them or create native children while sync
@@ -9093,20 +9093,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options308525
-Node: Lifecycle and persistence414881
-Node: Distribution images418384
-Node: Sessions and recovery424043
-Node: Devices and host permissions431680
-Node: Resource reports434037
-Node: Configuration and environment437017
-Node: Files458208
-Node: Exit status469206
-Node: Examples470614
-Node: Troubleshooting472782
-Node: Installation and manuals488445
-Node: Authors and license499236
-Node: See also499843
+Node: Options308540
+Node: Lifecycle and persistence414896
+Node: Distribution images418399
+Node: Sessions and recovery424058
+Node: Devices and host permissions431695
+Node: Resource reports434052
+Node: Configuration and environment437032
+Node: Files458223
+Node: Exit status469221
+Node: Examples470629
+Node: Troubleshooting472797
+Node: Installation and manuals488460
+Node: Authors and license499251
+Node: See also499858
 
 End Tag Table
 
