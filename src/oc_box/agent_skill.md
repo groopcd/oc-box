@@ -272,7 +272,8 @@ holds a one-use token.
   save it with `opencode session export ID` if needed, delete it on the host with
   `opencode session delete ID`, then run `oc-box sync`. OpenCode 1.x copies are
   not checked this way.
-  `purge --delete-sessions` also keeps host copies it never verified.
+  `purge --delete-sessions` also keeps host copies whose last write it did not
+  verify.
 - Quitting OpenCode 2.x while turns, background commands or subagents (yours
   included) are running makes `oc-box` ask whether to wait (Enter) or stop (`s`).
   Closing the terminal window skips that question and the history sync, and

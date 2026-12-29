@@ -4108,7 +4108,7 @@ for a volume's filesystem identity.
 
 ‘--delete-sessions’ additionally deletes the recorded host archive
 copies, not an original host conversation imported into oc-box.  A copy
-whose write ‘oc-box’ never verified is kept, not deleted.  ‘--all’
+whose last write ‘oc-box’ did not verify is kept, not deleted.  ‘--all’
 additionally deletes the entire project directory.  Project deletion
 requires the original directory identity and matching marker; if either
 belongs to another workspace, ‘--all’ is rejected before deleting any
@@ -7263,17 +7263,18 @@ environment resources.  Project files remain unless ‘--all’ is used.  It
 never deletes an original host source conversation merely because that
 conversation was imported into this workspace.  Refused for standalone
 workspaces, which have no host archives, and for runtime-guarded
-workspaces.  A host copy whose write was never verified is kept.
-Example: ‘oc-box purge --workspace WORKSPACE_ID --delete-sessions’.
+workspaces.  A host copy whose last write ‘oc-box’ did not verify is
+kept.  Example: ‘oc-box purge --workspace WORKSPACE_ID
+--delete-sessions’.
 
 5.122 -all
 ==========
 
-Purge-only.  Remove environment resources, recorded host session
-archives, metadata, and the entire original project directory, including
-untracked files.  The directory identity and marker must still match.
-Refused for runtime-guarded workspaces.  Example: ‘oc-box purge
---project ~/devel/disposable --all’.
+Purge-only.  Remove environment resources, verified host session
+archives (other recorded copies are kept), metadata, and the entire
+original project directory, including untracked files.  The directory
+identity and marker must still match.  Refused for runtime-guarded
+workspaces.  Example: ‘oc-box purge --project ~/devel/disposable --all’.
 
 5.123 -y, -yes
 ==============
@@ -7325,7 +7326,8 @@ File: oc-box.info,  Node: Lifecycle and persistence,  Next: Distribution images,
      purge --all            deleted   deleted                deleted
 
 Default purge retains host archive copies; ‘--delete-sessions’ and
-‘--all’ remove recorded host archive copies.  Imported source host
+‘--all’ remove the recorded host archive copies whose last write
+‘oc-box’ verified, and keep the others.  Imported source host
 conversations remain.  Shared base images are retained by all
 operations.  Stop/reset do not checkpoint running processes.  Packages
 installed in the private home survive reset; system-wide packages do
@@ -8881,20 +8883,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options300879
-Node: Lifecycle and persistence406028
-Node: Distribution images409467
-Node: Sessions and recovery415126
-Node: Devices and host permissions422214
-Node: Resource reports424571
-Node: Configuration and environment426933
-Node: Files448124
-Node: Exit status459122
-Node: Examples460530
-Node: Troubleshooting462698
-Node: Installation and manuals476200
-Node: Authors and license486991
-Node: See also487598
+Node: Options300884
+Node: Lifecycle and persistence406082
+Node: Distribution images409585
+Node: Sessions and recovery415244
+Node: Devices and host permissions422332
+Node: Resource reports424689
+Node: Configuration and environment427051
+Node: Files448242
+Node: Exit status459240
+Node: Examples460648
+Node: Troubleshooting462816
+Node: Installation and manuals476318
+Node: Authors and license487109
+Node: See also487716
 
 End Tag Table
 

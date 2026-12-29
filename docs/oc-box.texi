@@ -1447,7 +1447,7 @@ The whole-home check refuses alternate or unaccounted native stores, out-of-proj
 
 Do not change the workspace or its storage with direct Podman or filesystem commands during guarded purge. Launcher locks serialize oc-box operations; Podman does not offer an atomic compare-and-remove for a volume's filesystem identity.
 
-@code{--delete-sessions} additionally deletes the recorded host archive copies, not an original host conversation imported into oc-box. A copy whose write @code{oc-box} never verified is kept, not deleted. @code{--all} additionally deletes the entire project directory. Project deletion requires the original directory identity and matching marker; if either belongs to another workspace, @code{--all} is rejected before deleting any history or resources. Extra externally supplied mounts/volumes are not owned resources unless they bear this workspace's ownership label.
+@code{--delete-sessions} additionally deletes the recorded host archive copies, not an original host conversation imported into oc-box. A copy whose last write @code{oc-box} did not verify is kept, not deleted. @code{--all} additionally deletes the entire project directory. Project deletion requires the original directory identity and matching marker; if either belongs to another workspace, @code{--all} is rejected before deleting any history or resources. Extra externally supplied mounts/volumes are not owned resources unless they bear this workspace's ownership label.
 
 Because @code{--all} recursively deletes project files, it first verifies the selected registry as a whole (up to 128 workspace entries). An unverifiable registry or any retained managed Studio guest record in it refuses the entire operation before backend work, even if the entry appears to be unrelated. @code{--yes} does not bypass this check.
 
@@ -2626,11 +2626,11 @@ oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
 
 @section --delete-sessions
 
-Purge-only. Delete recorded host archive session copies as well as environment resources. Project files remain unless @code{--all} is used. It never deletes an original host source conversation merely because that conversation was imported into this workspace. Refused for standalone workspaces, which have no host archives, and for runtime-guarded workspaces. A host copy whose write was never verified is kept. Example: @code{oc-box purge --workspace WORKSPACE_ID --delete-sessions}.
+Purge-only. Delete recorded host archive session copies as well as environment resources. Project files remain unless @code{--all} is used. It never deletes an original host source conversation merely because that conversation was imported into this workspace. Refused for standalone workspaces, which have no host archives, and for runtime-guarded workspaces. A host copy whose last write @code{oc-box} did not verify is kept. Example: @code{oc-box purge --workspace WORKSPACE_ID --delete-sessions}.
 
 @section --all
 
-Purge-only. Remove environment resources, recorded host session archives, metadata, and the entire original project directory, including untracked files. The directory identity and marker must still match. Refused for runtime-guarded workspaces. Example: @code{oc-box purge --project ~/devel/disposable --all}.
+Purge-only. Remove environment resources, verified host session archives (other recorded copies are kept), metadata, and the entire original project directory, including untracked files. The directory identity and marker must still match. Refused for runtime-guarded workspaces. Example: @code{oc-box purge --project ~/devel/disposable --all}.
 
 @section -y, --yes
 
@@ -2664,7 +2664,7 @@ purge --delete-sessions kept      deleted                deleted
 purge --all            deleted   deleted                deleted
 @end example
 
-Default purge retains host archive copies; @code{--delete-sessions} and @code{--all} remove recorded host archive copies. Imported source host conversations remain. Shared base images are retained by all operations. Stop/reset do not checkpoint running processes. Packages installed in the private home survive reset; system-wide packages do not. No command currently manages Btrfs snapshots. Standalone workspaces have no host archives: exit does not export, @code{sync} is refused, and @code{purge} removes their conversations with the private volume.
+Default purge retains host archive copies; @code{--delete-sessions} and @code{--all} remove the recorded host archive copies whose last write @code{oc-box} verified, and keep the others. Imported source host conversations remain. Shared base images are retained by all operations. Stop/reset do not checkpoint running processes. Packages installed in the private home survive reset; system-wide packages do not. No command currently manages Btrfs snapshots. Standalone workspaces have no host archives: exit does not export, @code{sync} is refused, and @code{purge} removes their conversations with the private volume.
 
 CPU, RAM, swap and task limit changes can be saved on a verified stopped container in place. Distro and mapping changes require @code{reset --recreate}. A stop/start alone reuses the container's current settings; a Podman-only change does not update the saved workspace baseline. An active launcher holds a nonblocking workspace lock; sync, reset (other than @code{--plan} or only saving preferences or automatic ceilings), repair, maintenance terminals, and purge require that launcher to exit. V1 start also requires that launcher to exit. V2 TUI/terminal/web attach clients use same-user leases and can coexist without refreshing credentials or taking the exclusive lock. Read-only list/status and explicit stop can run from a second terminal. A crash releases the lock when its process exits; an orphan still running can retain it.
 

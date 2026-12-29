@@ -3697,8 +3697,8 @@ Podman does not offer an atomic compare-and-remove for a volume's filesystem
 identity.
 
 `--delete-sessions` additionally deletes the recorded host archive copies, not
-an original host conversation imported into oc-box. A copy whose write `oc-box`
-never verified is kept, not deleted. `--all` additionally deletes
+an original host conversation imported into oc-box. A copy whose last write
+`oc-box` did not verify is kept, not deleted. `--all` additionally deletes
 the entire project directory. Project deletion requires the original directory
 identity and matching marker; if either belongs to another workspace, `--all`
 is rejected before deleting any history or resources. Extra externally supplied
@@ -6588,13 +6588,15 @@ resources. Project files remain unless `--all` is used. It never deletes an
 original host source conversation merely because that conversation was imported
 into this workspace. Refused for standalone workspaces, which have no host
 archives, and for runtime-guarded workspaces.
-A host copy whose write was never verified is kept.
+A host copy whose last write
+`oc-box` did not verify is kept.
 Example: `oc-box purge --workspace WORKSPACE_ID --delete-sessions`.
 
 ### --all
 
-Purge-only. Remove environment resources, recorded host session archives,
-metadata, and the entire original project directory, including untracked files.
+Purge-only. Remove environment resources, verified host session archives (other
+recorded copies are kept), metadata, and the entire original project directory,
+including untracked files.
 The directory identity and marker must still match. Refused for runtime-guarded
 workspaces. Example:
 `oc-box purge --project ~/devel/disposable --all`.
@@ -6642,7 +6644,8 @@ purge --all            deleted   deleted                deleted
 ```
 
 Default purge retains host archive copies; `--delete-sessions` and `--all`
-remove recorded host archive copies. Imported source host conversations remain.
+remove the recorded host archive copies whose last write `oc-box` verified, and
+keep the others. Imported source host conversations remain.
 Shared base images are retained by all operations. Stop/reset do not checkpoint
 running processes. Packages installed in the private home survive reset;
 system-wide packages do not. No command currently manages Btrfs snapshots.

@@ -1141,7 +1141,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   incompatible schemas refuse. Actual binary versions must match the captured
   exact patch on both sides; a shared series is not a patch-mismatch waiver or
   untested-future-native acceptance. Prereleases, modified/malformed identities,
-  and unknown minor/major series refuse.
+  unaudited releases before 2.4 and other major versions refuse; 2.6 and later
+  share the `2.x` profile.
 - A new native table goes into the reader's `_AUDITED_2X_TABLES` and the
   change-detection worker's `known_non_history` only after an audit of what it
   holds (secrets included), whether native export and import carry it, and what
