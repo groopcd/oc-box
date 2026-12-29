@@ -78,6 +78,12 @@ def is_headless_shell(browser):
     return os.path.basename(browser) in _SHELLS
 
 
+def usable(browser, sockets):
+    """Whether ``browser``, if any, starts in a sandbox where the kernel does or,
+    with ``sockets`` false, does not allow new Unix sockets."""
+    return bool(browser) and (sockets or is_headless_shell(browser))
+
+
 def parse(args):
     """``(url, host, port, sizes, selector, timeout, command)`` of the arguments
     after the program name, or ``ValueError`` with what is wrong."""

@@ -1064,9 +1064,7 @@ class Engine:
         info = {"home": self.home, "sandbox": sandbox, "unix_sockets": sockets}
         if self.mode == "run":  # for the planner: whether to offer screenshot checks
             browser = factory_screenshot.find_browser()
-            info["screenshots"] = bool(browser) and (
-                sockets or factory_screenshot.is_headless_shell(browser)
-            )
+            info["screenshots"] = factory_screenshot.usable(browser, sockets)
         return info
 
     def _catalog(self, wanted=()):
