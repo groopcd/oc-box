@@ -568,6 +568,9 @@ class Host:
     def server(self, connection):
         return connection["port"], connection["password"]
 
+    def local_limits(self):
+        return 1
+
     def engine_command(self, connection, script):
         # The real command without its "podman exec": what runs in the container
         # starts with "env -i", so it gets nothing from this process.

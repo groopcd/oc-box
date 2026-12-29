@@ -255,6 +255,9 @@ holds a one-use token.
   that.
 - A Factory run that needs the user raises a desktop and terminal alert;
   `oc-box preferences --factory-alerts off` turns it off.
+- Factory's request and token limits can be raised for models on this computer
+  only: `oc-box preferences --factory-local-limits 5` (1-100, or `off`). A run
+  with any model elsewhere, and the time limits, keep the usual values.
 - In Studio over SSH (`oc-box web --ssh` or `--ssh-host`), also from a phone,
   Factory follows and steers runs. A planner's question can be answered there
   too, and the answer becomes part of the goal, so whoever can use that view can

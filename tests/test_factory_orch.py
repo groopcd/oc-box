@@ -295,6 +295,9 @@ class Host:
     def server(self, connection):
         return 1, "synthetic-password"
 
+    def local_limits(self):
+        return 1
+
     def engine_command(self, connection, script):
         return []
 

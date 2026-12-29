@@ -93,6 +93,7 @@ _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
 # deliberately low; the coordinator can set others.
 AGENT_REQUESTS, AGENT_TOKENS = 100, 3_000_000
 RUN_REQUESTS, RUN_TOKENS = 300, 8_000_000
+UNLIMITED = 10**15  # a ceiling no run reaches, still exact in JSON
 _OUTPUT_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 
 # Request parsing memory is bounded: by size, by the number of JSON values a body
@@ -365,6 +366,14 @@ def copilot_credential(entries):
     if not isinstance(token, str) or not isinstance(metadata, dict):
         raise RouteError("signin")
     return token, metadata
+
+
+def is_local(route):
+    """Whether ``route`` stays on this computer, as far as its address says."""
+    return (
+        not isinstance(route, CopilotRoute)
+        and urlsplit(route.base_url).hostname in _LOCAL_HOSTS
+    )
 
 
 @dataclass(frozen=True)
@@ -726,6 +735,14 @@ class Budget:
         self.requests, self.tokens = requests, tokens
         self.used_requests = self.used_tokens = self.reserved = 0
         self.exhausted = None
+
+    def limit(self, requests, tokens, factor):
+        """Set the ceilings to ``factor`` times these; "off" removes them."""
+        with _SPENDING:
+            if factor == "off":
+                self.requests = self.tokens = UNLIMITED
+            else:
+                self.requests, self.tokens = requests * factor, tokens * factor
 
     def snapshot(self):
         with _SPENDING:

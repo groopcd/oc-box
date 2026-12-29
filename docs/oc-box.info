@@ -62,7 +62,7 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
      oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
      oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
      oc-box attach --broker --session ID [--project PATH | --workspace ID]
-     oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--factory-alerts on|off] [--startup-logo ascii|graphics] [--json | --table]
+     oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--factory-alerts on|off] [--factory-local-limits N|off] [--startup-logo ascii|graphics] [--json | --table]
      oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
      oc-box purge --workspace ID --discard-guarded
      oc-box purge --cleanup
@@ -769,6 +769,7 @@ refreshing native configuration or unlocking credentials:
      oc-box preferences --project ~/devel/demo --features-sidebar off
      oc-box preferences --project ~/devel/demo --factory off
      oc-box preferences --project ~/devel/demo --factory-alerts off
+     oc-box preferences --project ~/devel/demo --factory-local-limits 5
      oc-box preferences --project ~/devel/demo --startup-logo graphics
      oc-box preferences --project ~/devel/demo --json
      oc-box preferences --project ~/devel/demo --table
@@ -839,7 +840,9 @@ history sync status in the right sidebar when live sync is enabled | |
 sidebar on native V2 TUI clients | | ‘--factory’ | ‘on’: offer
 ‘/factory’ on launches that start the workspace | | ‘--factory-alerts’ |
 ‘on’: [alert](#factory-alerts) when a Factory run needs you; applies at
-once | | ‘--startup-logo ascii\|graphics’ | ‘graphics’: cube PNG where
+once | | ‘--factory-local-limits N\|off’ | ‘1’: usual [Factory
+limits](#-factory-local-limits-noff) also for models on this computer |
+| ‘--startup-logo ascii\|graphics’ | ‘graphics’: cube PNG where
 supported; otherwise ‘[/]’ |
 
 The symlink preference can be saved independently, even while clipboard
@@ -3793,10 +3796,12 @@ counts as what was reserved for it.  They are not prices.  They are kept
 only while the coordinator runs; after a restart nothing is shown.
 Builders, the resolver and reviewers are told these numbers.  Each fix
 round, move or verification you start adds its own 150 requests and 4
-million tokens to the run's limit.  The limits are fixed and are not a
-money limit: there is no daily or per-workspace cap, several runs can be
-unfinished at once, and your provider bills or counts every request.
-Watch your provider's usage page.
+million tokens to the run's limit.  The limits are fixed, except that
+you can raise or remove them for [models on this
+computer](#-factory-local-limits-noff), and are not a money limit: there
+is no daily or per-workspace cap, several runs can be unfinished at
+once, and your provider bills or counts every request.  Watch your
+provider's usage page.
 
 4.35 factory — sandbox limits and what is not protected
 =======================================================
@@ -7043,7 +7048,30 @@ already going.  See [factory alerts](#factory-alerts).
 
      oc-box preferences --project ~/devel/demo --factory-alerts off
 
-5.93 -features-sidebar
+5.93 -factory-local-limits N|off
+================================
+
+‘preferences’ only.  A Factory run has [fixed
+limits](#factory-models-sign-ins-and-spending) on model requests and
+tokens, set low because providers bill by use.  For models on this
+computer you can save ‘N’, a whole number from 1 to 100, to multiply
+every one of them (each agent's, the run's, and those of fix rounds,
+moves and verifications), or ‘off’ to remove them.  The default is ‘1’.
+
+It applies only while every model the run has loaded is addressed as
+‘localhost’, ‘127.0.0.1’, ‘::1’ or ‘host.containers.internal’.  One
+model elsewhere, including any GitHub Copilot model, keeps the usual
+limits.  A local address can still forward to a paid service, for
+example through a proxy, so turn this on only when you know what answers
+there.  The time limits do not change, and agents are still told the
+usual numbers.  A change applies from the next engine Factory starts,
+such as that of a new run or fix round.
+
+     oc-box preferences --project ~/devel/demo --factory-local-limits 5
+     oc-box preferences --project ~/devel/demo --factory-local-limits off
+     oc-box preferences --project ~/devel/demo --factory-local-limits 1
+
+5.94 -features-sidebar
 ======================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -7062,7 +7090,7 @@ startup flags.
      oc-box preferences --project ~/devel/demo --features-sidebar on
      oc-box start --project ~/devel/demo --features-sidebar
 
-5.94 -no-features-sidebar
+5.95 -no-features-sidebar
 =========================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -7076,7 +7104,7 @@ launching a workspace, use ‘oc-box preferences --features-sidebar off’.
      oc-box start --project ~/devel/demo --no-features-sidebar
      oc-box reset --project ~/devel/demo --no-features-sidebar
 
-5.95 -env-secret NAME
+5.96 -env-secret NAME
 =====================
 
 With ‘credentials’, append an uppercase environment credential name to
@@ -7089,7 +7117,7 @@ per-name selections are refused in vault mode; choose an explicit
 env/selected mode to use them.  Example: ‘oc-box credentials
 --credential-mode selected --env-secret PERSONAL_GITHUB_TOKEN’.
 
-5.96 -vault-secret NAME
+5.97 -vault-secret NAME
 =======================
 
 With ‘credentials’, select an existing encrypted vault entry name to
@@ -7101,7 +7129,7 @@ selected with -env-secret.  Example: ‘oc-box credentials
 --credential-mode selected --vault-secret BRAVE_API_KEY’.  Vault mode
 instead uses every current entry and refuses nonempty per-name lists.
 
-5.97 -clear-credentials
+5.98 -clear-credentials
 =======================
 
 With ‘credentials’, clear both saved env-name and vault-name lists
@@ -7113,7 +7141,7 @@ workflow without deleting encrypted vault entries.  Use
 ‘--credential-mode vault --clear-credentials’ to replace selections with
 dynamic global V2 use.  Clearing alone does not change the mode.
 
-5.98 -output FILE
+5.99 -output FILE
 =================
 
 Backup-only.  Required new encrypted backup output pathname.  Its parent
@@ -7123,8 +7151,8 @@ destination created during capture.  Example: ‘oc-box backup --project
 ~/devel/demo --output /backup/demo.ocbox’.  The archive suffix is
 conventional; the versioned format is checked on restore.
 
-5.99 -portable
-==============
+5.100 -portable
+===============
 
 Backup-only.  Omit the container OS image while retaining project,
 complete private home, sessions, registry evidence, and
@@ -7134,7 +7162,7 @@ packages and native-cache compatibility are the user's responsibility.
 Example: ‘oc-box backup --project ~/devel/demo --portable --output
 /backup/demo.ocbox’.
 
-5.100 -recipient AGE_KEY
+5.101 -recipient AGE_KEY
 ========================
 
 Backup-only, repeatable (up to 16).  Encrypt the backup key envelope to
@@ -7145,7 +7173,7 @@ recipients are not secret; private identities must be stored
 independently of the archive and project.  Example: ‘oc-box backup
 --recipient age1PUBLIC_KEY --output /backup/demo.ocbox’.
 
-5.101 -host
+5.102 -host
 ===========
 
 For ‘backup’, include the [host migration
@@ -7156,14 +7184,14 @@ vault; omit ‘--project’ for a host-only restore from either type of
 host-containing archive.  A host-only archive cannot be used with
 ‘--project’.
 
-5.102 -opencode-auth-export FILE
+5.103 -opencode-auth-export FILE
 ================================
 
 For ‘backup --host’, include a native V2 credential export from a
 private file, or use ‘-’ for a binary stdin stream.  The export is
 encrypted separately and is never printed by ‘oc-box backup-info’.
 
-5.103 -include-opencode
+5.104 -include-opencode
 =======================
 
 For ‘restore --host’, additionally install the native OpenCode profile
@@ -7171,7 +7199,7 @@ and saved credentials when present.  Requires separate typed
 confirmation and fresh destination paths.  It does not activate or start
 OpenCode.
 
-5.104 -identity FILE
+5.105 -identity FILE
 ====================
 
 Restore/backup-info only, repeatable.  Read a native age X25519 private
@@ -7182,7 +7210,7 @@ backups instead use age's terminal prompt.  No identity text or
 passphrase is accepted through argv/environment.  Example: ‘oc-box
 backup-info /backup/demo.ocbox --identity ~/.config/backup-age-key.txt’.
 
-5.105 -persisted
+5.106 -persisted
 ================
 
 With ‘sync’ only, attempt a guarded snapshot from an existing, verified
@@ -7192,7 +7220,7 @@ are not admitted.  This option does not fall back to ordinary ‘sync’ if
 the snapshot is refused.  It cannot declare earlier unfinished work
 complete.
 
-5.106 -repair-interrupted
+5.107 -repair-interrupted
 =========================
 
 With ‘sync’ only, review eligible interrupted subagent sessions through
@@ -7209,7 +7237,7 @@ be combined with ‘--persisted’ or other sync options.  See [Guided
 repair of an interrupted
 subagent](#guided-repair-of-an-interrupted-subagent).
 
-5.107 -plan
+5.108 -plan
 ===========
 
 With ‘reset’ only, preview the action for the registered workspace and
@@ -7217,7 +7245,7 @@ the requested options, including ‘--recreate’ if supplied.  The preview
 validates the registration and options without inspecting Podman,
 unlocking credentials, or writing state.
 
-5.108 -recreate
+5.109 -recreate
 ===============
 
 With ‘reset’ only, explicitly rebuild the container OS and launch
@@ -7226,7 +7254,7 @@ additional Podman create options, or to apply fixed limits as part of a
 rebuild.  The project, private home, and session history are retained;
 OS-layer changes are discarded.
 
-5.109 -cpus NUMBER
+5.110 -cpus NUMBER
 ==================
 
 Set the CPU quota in core units; fractions such as ‘2.5’ are accepted by
@@ -7238,7 +7266,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --cpus 8
 
-5.110 -memory SIZE
+5.111 -memory SIZE
 ==================
 
 Set the memory limit using Podman size syntax, such as ‘512m’, ‘8g’, or
@@ -7252,7 +7280,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --memory 16g
 
-5.111 -pids-limit NUMBER
+5.112 -pids-limit NUMBER
 ========================
 
 Set the container's task limit (threads included); default ‘2048’.
@@ -7262,7 +7290,7 @@ new value when recreating a missing container for a registered
 workspace.  Example: ‘oc-box reset --project ~/devel/demo --pids-limit
 4096’.
 
-5.112 -swap SIZE
+5.113 -swap SIZE
 ================
 
 Reset-only.  Set the swap allowance independently of RAM. Use a
@@ -7271,7 +7299,7 @@ workspace needs a finite RAM limit, and the host must already support
 swap accounting.  Use ‘--auto-swap-max SIZE|off’ to control automatic
 increases separately.
 
-5.113 -auto-pids-max N|off
+5.114 -auto-pids-max N|off
 ==========================
 
 With ‘reset’ only, save a host-side ceiling for automatic task
@@ -7280,21 +7308,21 @@ threads), or ‘off’ to disable automatic task increases.  Automatic
 ceilings can be saved together, separately from other reset changes,
 without starting a client or changing the container.
 
-5.114 -auto-cpus-max N|off
+5.115 -auto-cpus-max N|off
 ==========================
 
 With ‘reset’ only, save a host-side ceiling for automatic CPU quota
 increases.  Use a positive number of cores up to 1024, with up to three
 decimal places, or ‘off’ to disable automatic CPU increases.
 
-5.115 -auto-memory-max SIZE|off
+5.116 -auto-memory-max SIZE|off
 ===============================
 
 With ‘reset’ only, save a host-side ceiling for automatic RAM increases.
 Use a positive binary size such as ‘16g’ that resolves to whole bytes,
 up to 1 PiB, or ‘off’ to disable automatic RAM increases.
 
-5.116 -auto-swap-max SIZE|off
+5.117 -auto-swap-max SIZE|off
 =============================
 
 With ‘reset’ only, save a host-side ceiling for automatic swap increases
@@ -7302,7 +7330,7 @@ independently of RAM. Use a positive binary size such as ‘4g’ that
 resolves to whole bytes, up to 1 PiB, or ‘off’ to disable automatic swap
 increases.
 
-5.117 -device MAPPING
+5.118 -device MAPPING
 =====================
 
 Add a persistent Podman mapping, repeatable.  Supports
@@ -7316,7 +7344,7 @@ does not install an NPU/GPU SDK.
      oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
      oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 
-5.118 -podman-arg=-OPTION[=VALUE]
+5.119 -podman-arg=-OPTION[=VALUE]
 =================================
 
 Append one literal long-option token to the Podman create command before
@@ -7352,7 +7380,7 @@ options extend the default boundary as requested by the host operator.
 Podman and the host's rootless permissions determine which settings are
 available.
 
-5.119 -clear-devices
+5.120 -clear-devices
 ====================
 
 Clear all saved ‘--device’ mappings before adding any new ones on this
@@ -7363,7 +7391,7 @@ does not remove a device passed as a raw Podman option; use
      oc-box reset --project ~/devel/demo --recreate --clear-devices
      oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 
-5.120 -clear-podman-args
+5.121 -clear-podman-args
 ========================
 
 Clear saved additional Podman options before appending replacements.
@@ -7373,7 +7401,7 @@ dedicated device list unchanged.
      oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
        --podman-arg=--shm-size=2g
 
-5.121 -delete-sessions
+5.122 -delete-sessions
 ======================
 
 Purge-only.  Delete recorded host archive session copies as well as
@@ -7385,7 +7413,7 @@ workspaces.  A host copy whose last write ‘oc-box’ did not verify is
 kept.  Example: ‘oc-box purge --workspace WORKSPACE_ID
 --delete-sessions’.
 
-5.122 -all
+5.123 -all
 ==========
 
 Purge-only.  Remove environment resources, verified host session
@@ -7394,14 +7422,14 @@ original project directory, including untracked files.  The directory
 identity and marker must still match.  Refused for runtime-guarded
 workspaces.  Example: ‘oc-box purge --project ~/devel/disposable --all’.
 
-5.123 -y, -yes
+5.124 -y, -yes
 ==============
 
 Skip purge's ID-prefix confirmation.  Purge-only; it does not answer
 OpenCode questions or bypass permissions on other commands.  Example:
 ‘oc-box purge --workspace WORKSPACE_ID --all --yes’.
 
-5.124 -discard-guarded
+5.125 -discard-guarded
 ======================
 
 Purge-only.  With ‘--workspace WORKSPACE_ID’ and no other options,
@@ -7412,7 +7440,7 @@ may contain unsynced conversations; the project, host archives,
 registration and original fence are preserved.  See [purge](#purge) for
 the supported host profile and refusal conditions.
 
-5.125 -cleanup
+5.126 -cleanup
 ==============
 
 Purge-only.  Review all registered workspaces with missing project
@@ -9018,22 +9046,22 @@ Tag Table:
 Node: Top210
 Node: Name769
 Node: Synopsis930
-Node: Description7187
-Node: Commands13364
-Node: Options307513
-Node: Lifecycle and persistence412758
-Node: Distribution images416261
-Node: Sessions and recovery421920
-Node: Devices and host permissions429557
-Node: Resource reports431914
-Node: Configuration and environment434894
-Node: Files456085
-Node: Exit status467083
-Node: Examples468491
-Node: Troubleshooting470659
-Node: Installation and manuals484161
-Node: Authors and license494952
-Node: See also495559
+Node: Description7218
+Node: Commands13395
+Node: Options307855
+Node: Lifecycle and persistence414338
+Node: Distribution images417841
+Node: Sessions and recovery423500
+Node: Devices and host permissions431137
+Node: Resource reports433494
+Node: Configuration and environment436474
+Node: Files457665
+Node: Exit status468663
+Node: Examples470071
+Node: Troubleshooting472239
+Node: Installation and manuals485741
+Node: Authors and license496532
+Node: See also497139
 
 End Tag Table
 
