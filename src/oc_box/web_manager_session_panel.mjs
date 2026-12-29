@@ -21,6 +21,12 @@ const messages = new Map([
   ["n", "No session archive write was admitted. Refresh for a new selection."],
   ["u", "The session archive change could not be verified. Do not retry; check on the host."],
 ]);
+const deleteMessages = new Map([
+  ...messages,
+  ["s", "The session tree was deleted. Refresh to see the new catalog."],
+  ["n", "No session delete was admitted. Refresh for a new selection."],
+  ["u", "The session delete is unconfirmed. Check the session list before trying again."],
+]);
 const unknown = "No verified result is available. Do not resend this proposal; check on the host.";
 const treeMessages = new Map([
   ["s", "The read-only tree was shown on the host. No change was made."],
@@ -267,7 +273,7 @@ export function renderSessions(document, raw, {
   const buttons = [];
   const displayed = [];
   const favoriteButtons = [];
-  let spent = false, pending = false, inspection = null;
+  let spent = false, pending = false, inspection = null, deleting = false;
   const cancelTree = () => {
     if (!inspection) return;
     inspection.controller.abort();
@@ -282,6 +288,7 @@ export function renderSessions(document, raw, {
     pending = status.disabled = true;
     if (choice !== null) {
       spent = true;
+      deleting = choice.deleteTree === true;
       for (const button of buttons) button.disabled = true;
       actionNotice.textContent = "Requesting original foreground review…";
     }
@@ -290,7 +297,7 @@ export function renderSessions(document, raw, {
       if (!visible(panel)) return;
       actionNotice.textContent = code === null
         ? "Proposal acknowledged. This does not confirm a change. Review the exact action on the host."
-        : messages.get(code);
+        : (deleting ? deleteMessages : messages).get(code);
       if (code !== null && code !== "p") status.hidden = true;
     } catch {
       if (visible(panel)) actionNotice.textContent = unknown;

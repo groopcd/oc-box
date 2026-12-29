@@ -1127,6 +1127,27 @@ test("Document Favorites are bounded and clear on expiry, disconnect or lost doc
   }
 });
 
+test("A delete review reports its own outcome, not an archive one", { timeout: 3000 }, async () => {
+  const view = Buffer.alloc(32, 0x67).toString("base64url");
+  for (const [code, expected] of [
+    ["n", /^No session delete was admitted\./],
+    ["u", /delete is unconfirmed\. Check the session list before trying again\./],
+    ["s", /^The session tree was deleted\./],
+  ]) {
+    const f = fixture({ attach: false, window: followClock().window });
+    const panel = sessionPanel.renderSessions(f.document, {
+      sessions: [{ id: "ses_delete_0", title: "Fixture", child: false, archived: false, parent: null }],
+      page: 0, total: 1, view, archiveReview: view, deleteReview: view,
+    }, { actions: async (_, choice) => choice === null ? code : null, visible: () => true });
+    const button = text => panel.tree.find(node => node.localName === "button" && node.textContent === text);
+    button("Review delete").emit("click");
+    await setImmediate();
+    button("Check archive status").emit("click");
+    await setImmediate();
+    assert.match(panel.tree.filter(node => node.attributes.get("role") === "status").at(-1).textContent, expected);
+  }
+});
+
 test("Inspect tree signs one exact displayed row and cancels on observed view loss", { timeout: 3000 }, async () => {
   const chooser = Buffer.alloc(32, 0x45);
   const catalog = Buffer.alloc(32, 0x67);

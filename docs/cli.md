@@ -1280,8 +1280,9 @@ and panels after cryptographic enrollment completes:
   Attachments need the default full mode, not `--read-only` or `--send-only`.
 - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
   unarchive, tree inspection, and session-tree delete with host-TTY
-  confirmation), **Logs** (private activity and preparation rings), and
-  **Storage** (with explicit measurement).
+  confirmation; a delete that fails after its request was sent is reported as
+  unconfirmed, so check the session list before trying again), **Logs** (private
+  activity and preparation rings), and **Storage** (with explicit measurement).
 - **Terminals** (persistent native session shell PTY with resize, pop-out,
   docking, detach, and reconnect).
 - **Settings** (saves of Studio display choices and future-client workspace
@@ -2009,9 +2010,11 @@ commands remain supported; these new live manager APIs are V2-only.
 Failed or refused deletion shows a reason-specific notification and a persistent
 notice. These distinguish active work, running shells, managed copies with native
 children, stale reviews, unknown ownership, incomplete inventories and read-only
-mode. Transport/protocol failures after submission leave the outcome unverified:
-inspect the source before retrying. A completed deletion followed by a failed
-inventory refresh is not reported as though the deletion itself was refused.
+mode. A failure before the delete request is sent is a refusal: nothing was
+deleted. Transport/protocol failures after submission leave the outcome
+unverified: inspect the source before retrying. A completed deletion followed by
+a failed inventory refresh is not reported as though the deletion itself was
+refused.
 
 Storage and Backup/restore offer three **separate scopes**: host OpenCode,
 selected workspace, and all registered workspaces. Host actions operate only on

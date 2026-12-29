@@ -45,11 +45,13 @@ class NativeStore:
         self.active, self.jobs, self.terminals = {}, [], []
         self.delete_count = self.patch_count = 0
         self.delete_reply = "success"
-        self.refresh_fails = False
+        self.refresh_fails = self.reads_fail = False
 
     def request(self, method, target, body=None):
         self.calls.append((method, target, body))
         route = urlparse(target).path
+        if self.reads_fail and method == "GET":
+            raise TimeoutError("PRIVATE_READ_ERROR synthetic-secret")
         if route == "/api/session/active":
             return {"data": copy.deepcopy(self.active)}
         if route == "/api/experimental/job":
@@ -360,6 +362,15 @@ class DeleteNotificationTests(FastAsyncioTestCase):
                 notify.assert_not_called()
             self.assert_no_mutations(store)
 
+    async def test_failed_revalidation_before_dispatch_is_a_refusal(self):
+        async with self.dashboard() as (app, pilot, catalog, store):
+            preview = catalog.prepare_delete("ses_notice_0")
+            store.reads_fail = True
+            app.mutate_session(catalog, "ses_notice_0", preview=preview)
+            await self.settle(app, pilot)
+            self.assert_notice(app, "Deletion refused", "verification could not finish")
+            self.assert_no_mutations(store)
+
     async def test_lost_or_malformed_delete_acknowledgement_is_outcome_unverified(self):
         for reply in ("lost", "malformed"):
             with self.subTest(reply=reply):
@@ -455,9 +466,12 @@ class DeleteNotificationTests(FastAsyncioTestCase):
             self.assert_notice(
                 app, "Backup file deletion refused", "required file or destination path"
             )
-            with patch.object(
-                catalog, "delete", side_effect=SecretError("synthetic-secret")
-            ):
+
+            def lost_after_dispatch(preview, *, dispatching):
+                dispatching()
+                raise SecretError("synthetic-secret")
+
+            with patch.object(catalog, "delete", side_effect=lost_after_dispatch):
                 app.mutate_session(catalog, "ses_notice_0", preview={})
                 await self.settle(app, pilot)
             self.assert_notice(

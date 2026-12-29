@@ -415,6 +415,11 @@ class SessionProposals:
         result = b"n"
         owner = self._document._owner
         session_id = review.target.session_id
+
+        def dispatching():
+            nonlocal result
+            result = b"u"
+
         try:
             if not getattr(terminal, "interactive", True) or not owners._is_attached(
                 owner
@@ -440,10 +445,10 @@ class SessionProposals:
             expected = f"DELETE {session_id}".encode("ascii")
             if answer not in (expected + b"\n", expected + b"\r\n") or not held():
                 return
-            catalog.delete(preview)
+            catalog.delete(preview, dispatching=dispatching)
             result = b"s"
         except Exception:
-            result = b"n"
+            pass
         finally:
             with self._lock:
                 if self._review is review:
@@ -451,11 +456,12 @@ class SessionProposals:
         if held():
             terminal.write(
                 "\n"
-                + (
-                    f"Deleted session tree {session_id}."
-                    if result == b"s"
-                    else "No session delete was admitted."
-                )
+                + {
+                    b"s": f"Deleted session tree {session_id}.",
+                    b"n": "No session delete was admitted.",
+                    b"u": f"Deletion of session tree {session_id} is unconfirmed. "
+                    "Check the session list before trying again.",
+                }[result]
                 + "\n",
                 deadline=monotonic() + 3,
             )

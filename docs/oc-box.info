@@ -1440,16 +1440,18 @@ message (PNG, JPEG, GIF or WebP images, PDF, or text files), at most 20
 MiB each and 25 MiB in total.  Attachments need the default full mode,
 not ‘--read-only’ or ‘--send-only’.  - **Status**, **Sessions**
 (paginated workspace catalog, favorites, archive, unarchive, tree
-inspection, and session-tree delete with host-TTY confirmation),
-**Logs** (private activity and preparation rings), and **Storage** (with
-explicit measurement).  - **Terminals** (persistent native session shell
-PTY with resize, pop-out, docking, detach, and reconnect).  -
-**Settings** (saves of Studio display choices and future-client
-workspace preferences in ‘ui-preferences.json’, host logging settings
-and automatic resource ceilings).  - **Factory** (a view next to Chat,
-with a session open): orchestrator runs.  With ‘--ssh’ and ‘--ssh-host’
-it follows and steers them only.  See [factory](#factory) and [over SSH
-and from a phone](#factory-over-ssh-and-from-a-phone).
+inspection, and session-tree delete with host-TTY confirmation; a delete
+that fails after its request was sent is reported as unconfirmed, so
+check the session list before trying again), **Logs** (private activity
+and preparation rings), and **Storage** (with explicit measurement).  -
+**Terminals** (persistent native session shell PTY with resize, pop-out,
+docking, detach, and reconnect).  - **Settings** (saves of Studio
+display choices and future-client workspace preferences in
+‘ui-preferences.json’, host logging settings and automatic resource
+ceilings).  - **Factory** (a view next to Chat, with a session open):
+orchestrator runs.  With ‘--ssh’ and ‘--ssh-host’ it follows and steers
+them only.  See [factory](#factory) and [over SSH and from a
+phone](#factory-over-ssh-and-from-a-phone).
 
 In the **Terminals** view, type as in a terminal: dead keys, input
 methods and Alt, Control and Shift combinations work.  Paste with
@@ -2223,10 +2225,12 @@ live manager APIs are V2-only.
 Failed or refused deletion shows a reason-specific notification and a
 persistent notice.  These distinguish active work, running shells,
 managed copies with native children, stale reviews, unknown ownership,
-incomplete inventories and read-only mode.  Transport/protocol failures
-after submission leave the outcome unverified: inspect the source before
-retrying.  A completed deletion followed by a failed inventory refresh
-is not reported as though the deletion itself was refused.
+incomplete inventories and read-only mode.  A failure before the delete
+request is sent is a refusal: nothing was deleted.  Transport/protocol
+failures after submission leave the outcome unverified: inspect the
+source before retrying.  A completed deletion followed by a failed
+inventory refresh is not reported as though the deletion itself was
+refused.
 
 Storage and Backup/restore offer three **separate scopes**: host
 OpenCode, selected workspace, and all registered workspaces.  Host
@@ -8883,20 +8887,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options300884
-Node: Lifecycle and persistence406082
-Node: Distribution images409585
-Node: Sessions and recovery415244
-Node: Devices and host permissions422332
-Node: Resource reports424689
-Node: Configuration and environment427051
-Node: Files448242
-Node: Exit status459240
-Node: Examples460648
-Node: Troubleshooting462816
-Node: Installation and manuals476318
-Node: Authors and license487109
-Node: See also487716
+Node: Options301086
+Node: Lifecycle and persistence406284
+Node: Distribution images409787
+Node: Sessions and recovery415446
+Node: Devices and host permissions422534
+Node: Resource reports424891
+Node: Configuration and environment427253
+Node: Files448444
+Node: Exit status459442
+Node: Examples460850
+Node: Troubleshooting463018
+Node: Installation and manuals476520
+Node: Authors and license487311
+Node: See also487918
 
 End Tag Table
 
