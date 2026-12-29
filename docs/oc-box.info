@@ -3353,6 +3353,7 @@ Inside an agent's sandbox:
    • There are no new pseudo-terminals, no ‘/dev/tty’ and no GPU, KVM or
      other special devices, and no mounting, new namespaces or
      containers.
+   • There is no ‘io_uring’, so software that requires it fails.
    • Before Linux 7.1 nothing can listen or connect on a Unix socket;
      see ‘factory — Linux 6.12 to 7.0’.
    • System folders are read-only, so an agent cannot install system
@@ -8522,20 +8523,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options281237
-Node: Lifecycle and persistence385543
-Node: Distribution images388982
-Node: Sessions and recovery394641
-Node: Devices and host permissions401729
-Node: Resource reports404086
-Node: Configuration and environment406448
-Node: Files427639
-Node: Exit status438637
-Node: Examples440045
-Node: Troubleshooting442213
-Node: Installation and manuals455715
-Node: Authors and license466506
-Node: See also467113
+Node: Options281308
+Node: Lifecycle and persistence385614
+Node: Distribution images389053
+Node: Sessions and recovery394712
+Node: Devices and host permissions401800
+Node: Resource reports404157
+Node: Configuration and environment406519
+Node: Files427710
+Node: Exit status438708
+Node: Examples440116
+Node: Troubleshooting442284
+Node: Installation and manuals455786
+Node: Authors and license466577
+Node: See also467184
 
 End Tag Table
 

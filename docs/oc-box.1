@@ -1079,6 +1079,8 @@ Inside an agent's sandbox:
 .IP "\(bu" 2
 There are no new pseudo\-terminals, no \fB/\:dev/\:tty\fR and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
 .IP "\(bu" 2
+There is no \fBio_uring\fR, so software that requires it fails.
+.IP "\(bu" 2
 Before Linux 7.1 nothing can listen or connect on a Unix socket; see \fBfactory — Linux 6.12 to 7.0\fR\&.
 .IP "\(bu" 2
 System folders are read\-only, so an agent cannot install system packages itself; it can ask for them.
