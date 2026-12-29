@@ -29,7 +29,8 @@ from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
 from oc_box import factory_terminal_orch
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
-from oc_box import file_preview_png, oc_box, workspace_control, workspace_service
+from oc_box import factory_screenshot, file_preview_png, oc_box, workspace_control
+from oc_box import workspace_service
 from test_factory_screenshot import png
 
 WORKSPACE = "3" * 32
@@ -2945,6 +2946,77 @@ class ScreenshotTests(OrchestratorCase):
                 self.in_state(run_id, "awaiting_plan")
                 asked = self.engines.prompts[run_id, "planner"][0]
                 self.assertEqual("oc-box-screenshot" in asked, offered)
+
+
+class Refused(Exception):
+    """What the command stops with, apart from the coordinator's own refusals."""
+
+
+def no_pictures(case, run_id, check):
+    """What ``factory screenshots`` says where there is nothing to save."""
+    box = SimpleNamespace(BoxError=Refused, state_root=lambda: case.root / "state")
+    args = argparse.Namespace(
+        action="screenshots",
+        run_id=run_id,
+        check=check,
+        output=case.root / "none",
+        json=False,
+        round=None,
+    )
+    with case.assertRaises(Refused) as refused:
+        factory_cli._orchestrate(
+            box, factory_client, case.registration, {"id": WORKSPACE}, args
+        )
+    case.assertFalse((case.root / "none").exists())
+    return str(refused.exception)
+
+
+class NoPicturesTests(OrchestratorCase):
+    """Where there is nothing to save, the command says that the run or the check
+    has no pictures, and why where that is known."""
+
+    PAGE = [factory_screenshot.NAME, "http://127.0.0.1:8000/", "--", "serve"]
+
+    def combine(self, ctx):
+        view = result()
+        for name, state in (
+            ("Fontless", "failed"),
+            ("Quiet", "passed"),
+            ("Later", "waiting"),
+        ):
+            check = {**view["checks"][0], "name": name, "state": state}
+            view["checks"].append({**check, "argv": self.PAGE})
+        ctx.publish(view, DIFF)
+        ctx.check_output("Unit", "ok\n")
+        ctx.check_output("Fontless", f"{factory_screenshot.NO_TEXT}\n")
+        # The server's lines are the agents' own words: never taken as a reason.
+        ctx.check_output("Quiet", f"server: {factory_screenshot.NO_TEXT}\n")
+        return protocol.Outcome("ready", None, HEAD)
+
+    def test_each_case_is_named(self):
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        listed = "Its checks: Unit, Fontless, Quiet, Later."
+        for check, words in (
+            ("Nope", f"has no check of that name, so no pictures. {listed}"),
+            ("Unit", "it is not a screenshot check"),
+            ("Fontless", factory_screenshot.NO_TEXT),
+            ("Quiet", "none were taken or kept. 'oc-box factory output'"),
+            ("Later", "it has not finished"),
+        ):
+            with self.subTest(check):
+                said = no_pictures(self, run_id, check)
+                self.assertIn("no pictures", said)
+                self.assertIn(words, said)
+        self.assertNotIn(factory_screenshot.NO_TEXT, no_pictures(self, run_id, "Quiet"))
+        with self.assertRaises(factory_client.FactoryError) as missing:
+            no_pictures(self, "F-" + "0" * 16, "Unit")
+        self.assertEqual(missing.exception.code, "not-found")
+        self.call("orch_discard", run_id=run_id)
+        self.assertEqual(
+            no_pictures(self, run_id, "Unit"),
+            "This run has no pictures: it was discarded.",
+        )
 
 
 class PlannedSetupTests(OrchestratorCase):
@@ -5886,6 +5958,7 @@ class RestoredDetailTests(StoredResultsCase):
         self.assertEqual(self.output(run_id), "CHECK-OUTPUT\n")
         payload = {"run_id": run_id, "check": "Unit", "number": 0, "offset": 0}
         self.refused("output-lost", "orch_shot", **payload)
+        self.assertIn("not kept after Factory", no_pictures(self, run_id, "Unit"))
 
     def test_every_reason_to_stop_and_look_is_still_there(self):
         described = self.engines.override["stage-describe"]

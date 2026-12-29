@@ -1226,7 +1226,14 @@ def _orchestrate(box, client, path, data, args):
         for chunk in pages("orch_output", {**run, "check": args.check}):
             sys.stdout.write(chunk)
     elif action == "screenshots":
-        _save_screenshots(box, ask, {**run, "check": args.check}, args.output)
+        selected = {**run, "check": args.check}
+        try:
+            _save_screenshots(box, ask, selected, args.output)
+        except client.FactoryError as error:
+            # Both also mean that a run which is there has no such picture.
+            if error.code not in ("not-found", "output-lost"):
+                raise
+            raise box.BoxError(_no_pictures(client, ask, selected, error)) from None
     elif action == "transcript":
         payload = {**run, "agent_id": args.agent_id}
         for entries in pages("orch_transcript", payload):
@@ -1423,6 +1430,57 @@ def _open_folder(path):
         os.close(descriptor)
         raise
     return descriptor
+
+
+def _no_pictures(client, ask, selected, error):
+    """Why there are no pictures to save of ``selected``'s check. A run that is
+    not there raises that instead."""
+    if __package__:
+        from . import factory_orch_protocol as protocol, factory_screenshot
+        from .factory_text import visible
+    else:
+        import factory_orch_protocol as protocol
+        import factory_screenshot
+        from factory_text import visible
+
+    run = ask("orch_run", {"run_id": selected["run_id"], "extras": True})["run"]
+    if error.code == "output-lost":
+        return "This run has no pictures: they are not kept after Factory restarts."
+    result = run.get("result")
+    if not result:
+        if run["state"] in ("applied", "discarded", "stopped"):
+            return f"This run has no pictures: it was {run['state']}."
+        return "This run has no pictures: it has no checked result."
+    checks = {check["name"]: check for check in result["checks"]}
+    if (check := checks.get(selected["check"])) is None:
+        names = ", ".join(visible(name, prose=True) for name in checks)
+        listed = f" Its checks: {names}." if names else ""
+        return f"This run has no check of that name, so no pictures.{listed}"
+    # A large view names the commands in the plan only.
+    planned = (run.get("plan") or {}).get("checks", ())
+    argv = check.get("argv") or next(
+        (c.get("argv") for c in planned if c["name"] == check["name"]), None
+    )
+    if argv and not factory_screenshot.is_screenshot(argv):
+        return "That check has no pictures: it is not a screenshot check."
+    if check["state"] in ("waiting", "running"):
+        return "That check has no pictures yet: it has not finished."
+    try:
+        said = ask("orch_output", {**selected, "offset": 0})["text"].splitlines()
+    except client.FactoryError:
+        said = []
+    # Only the driver's own fixed reasons are repeated, never other output.
+    for reason in (
+        factory_screenshot.NO_BROWSER,
+        factory_screenshot.NO_TEXT,
+        factory_screenshot.NEEDS_SOCKETS,
+    ):
+        if reason in said:
+            return f"That check has no pictures. {reason}"
+    return (
+        "That check has no pictures: none were taken or kept. "
+        "'oc-box factory output' shows what it said."
+    )
 
 
 def _save_screenshots(box, ask, selected, folder):
