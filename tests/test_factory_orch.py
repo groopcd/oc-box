@@ -3295,10 +3295,13 @@ class RemovingRunsTests(OrchestratorCase):
         run_id = self.ready()
         self.shut_down()
         self.start_coordinator()
-        for action, options in (("runs", {}), ("show", {"run_id": run_id})):
-            with self.subTest(action=action):
-                first = self.command(action, **options).splitlines()[0]
-                self.assertEqual(first.count(run_id), 1, first)
+        # The fake engine cannot read saved results back, so ``show`` would wait
+        # its whole limit for them; only the first line matters here.
+        with patch.object(factory_cli, "_LOAD_WAIT", 0):
+            for action, options in (("runs", {}), ("show", {"run_id": run_id})):
+                with self.subTest(action=action):
+                    first = self.command(action, **options).splitlines()[0]
+                    self.assertEqual(first.count(run_id), 1, first)
 
     def test_the_advice_about_an_older_coordinator_works_while_runs_wait(self):
         self.ready()
