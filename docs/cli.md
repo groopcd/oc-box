@@ -6944,6 +6944,13 @@ the latest saved session and archive IDs. Device mappings and saved Podman
 option names (values are omitted) are included. No container commands run during
 collection.
 
+For a stopped container, `limits` and `effective_limits` are what its next start
+will use, read from Podman's stored container configuration
+(`podman generate spec`). They therefore include `oc-box reset` changes, as well
+as live or external changes that Podman kept, which can differ from the saved
+`configured_limits`. If that configuration cannot be read, a note says so,
+`effective_limits` values are `null`, and `limits` shows the saved values.
+
 It also checks the project's regular marker and recorded filesystem identity,
 identifies
 multiple registered workspaces for the same project in an all-workspace report,

@@ -357,6 +357,43 @@ def inspect_resource(podman, kind, name, owner, notes, *, size=False):
     return value
 
 
+def stopped_limits(podman, ident, name, owner):
+    """Read the HostConfig-style limits a stopped container will start with.
+
+    Its inspect keeps the previous run's values after `podman update`, so use the
+    persisted spec instead. Return None when that cannot be verified.
+    """
+    try:
+        result = podman(
+            "generate",
+            "spec",
+            "--compact",
+            "--name=false",
+            "--",
+            ident,
+            capture=True,
+            check=False,
+            timeout=20,
+        )
+        if result.returncode:
+            return None
+        spec = json.loads(result.stdout)
+        if spec["name"] != name or spec["labels"][LABEL] != owner:
+            return None
+        cpu, memory, pids = (
+            spec["resource_limits"].get(key, {}) for key in ("cpu", "memory", "pids")
+        )
+        limits = {
+            "CpuQuota": cpu.get("quota", 0),
+            "CpuPeriod": cpu.get("period") or 100_000,
+            "Memory": memory.get("limit", 0),
+            "PidsLimit": pids.get("limit", 0),
+        }
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return limits if all(type(value) is int for value in limits.values()) else None
+
+
 def collect_workspace(
     path,
     data,
@@ -477,6 +514,18 @@ def collect_workspace(
         if info:
             current = info.get("State", {})
             limits = info.get("HostConfig", {})
+            if current.get("Status") in ("configured", "created", "exited", "stopped"):
+                limits = stopped_limits(
+                    podman,
+                    info.get("Id", info.get("ID")),
+                    data["container"],
+                    data["id"],
+                )
+                if limits is None:
+                    limits = {}
+                    notes.append(
+                        "Next-start limits could not be read; any limits shown are the saved ones."
+                    )
             report["effective_limits"] = {
                 "cpu_cores": observed_cpu_limit(limits),
                 "memory_bytes": number(limits.get("Memory")),

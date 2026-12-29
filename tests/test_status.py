@@ -65,12 +65,23 @@ class StatusTests(unittest.TestCase):
             "Labels": {box.LABEL: self.data["id"]},
             "Mountpoint": str(self.root / "private-home"),
         }
+        self.spec = {
+            "name": self.data["container"],
+            "labels": {box.LABEL: self.data["id"]},
+            "resource_limits": {
+                "cpu": {"quota": 400_000, "period": 100_000},
+                "memory": {"limit": 8 * 1024**3},
+                "pids": {"limit": 2048},
+            },
+        }
         self.calls = []
 
     def podman(self, *args, **kwargs):
         self.calls.append(args)
         if args[:2] == ("container", "inspect"):
             return subprocess.CompletedProcess(args, 0, json.dumps([self.info]), "")
+        if args == ("generate", "spec", "--compact", "--name=false", "--", "c" * 64):
+            return subprocess.CompletedProcess(args, 0, json.dumps(self.spec), "")
         if args[:2] == ("volume", "inspect"):
             return subprocess.CompletedProcess(args, 0, json.dumps([self.volume]), "")
         if args[0] == "stats":
@@ -172,6 +183,90 @@ class StatusTests(unittest.TestCase):
         self.assertTrue(item["oom_killed"])
         self.assertEqual(item["storage"]["private_home_bytes"], 4096)
         self.assertFalse(any(call[0] == "stats" for call in self.calls))
+
+    def stop(self, status="exited"):
+        self.info["State"].update(Running=False, Status=status)
+
+    def test_stopped_container_reports_the_limits_of_its_next_start(self):
+        # Inspect keeps the last run's limits after `update` on a stopped one.
+        self.spec["resource_limits"] = {
+            "cpu": {"quota": 200_000, "period": 100_000},
+            "memory": {"limit": 3 * 1024**3},
+            "pids": {"limit": 512},
+        }
+        expected = {"cpu_cores": 2, "memory_bytes": 3 * 1024**3, "pids": 512}
+        for state in ("created", "configured", "exited", "stopped"):
+            with self.subTest(state):
+                self.stop(state)
+                report = self.collect()
+                item = report["workspaces"][0]
+                self.assertEqual(item["limits"], expected)
+                self.assertEqual(item["effective_limits"], expected)
+                # The saved record is reported separately and left as it is.
+                self.assertEqual(item["configured_limits"]["cpu_cores"], "4")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    status.print_report(report)
+                self.assertIn("Limits: 2.0 CPUs | 512 processes", out.getvalue())
+                self.assertIn("/ 3.0 GiB", out.getvalue())
+        self.assertFalse(
+            any({"start", "stop", "update", "exec"} & set(c) for c in self.calls)
+        )
+
+    def test_stopped_container_reports_unlimited_values(self):
+        self.stop()
+        self.spec["resource_limits"] = {"pids": {"limit": -1}}
+        report = self.collect()
+        item = report["workspaces"][0]
+        self.assertEqual(
+            item["effective_limits"], {"cpu_cores": 0, "memory_bytes": 0, "pids": 0}
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status.print_report(report)
+        self.assertIn("Limits: unlimited CPUs | unlimited processes", out.getvalue())
+        self.assertIn("/ unlimited", out.getvalue())
+
+    def test_unreadable_stopped_limits_are_not_taken_from_inspect(self):
+        self.stop()
+        self.info["HostConfig"]["NanoCpus"] = 2_000_000_000
+        real = self.podman
+
+        def failing(*args, **kwargs):
+            if args[0] == "generate":
+                return subprocess.CompletedProcess(args, 125, "", "unknown command")
+            return real(*args, **kwargs)
+
+        other = {**self.spec, "labels": {box.LABEL: "someone-else"}}
+        bare = {k: v for k, v in self.spec.items() if k != "resource_limits"}
+        for name, podman, spec in (
+            ("command", failing, self.spec),
+            ("owner", real, other),
+            ("no resources", real, bare),
+        ):
+            with self.subTest(name):
+                self.spec = spec
+                item = status.collect_reports(
+                    [(self.path, self.data)],
+                    podman=podman,
+                    session_state=box.session_state,
+                    scan_storage=False,
+                )["workspaces"][0]
+                self.assertEqual(item["state"], "exited")
+                self.assertEqual(
+                    item["effective_limits"],
+                    {"cpu_cores": None, "memory_bytes": None, "pids": None},
+                )
+                self.assertEqual(item["limits"]["cpu_cores"], "4")
+                self.assertIn("saved ones", " ".join(item["notes"]))
+
+    def test_running_and_paused_limits_still_come_from_inspect(self):
+        self.spec["resource_limits"]["memory"]["limit"] = 3 * 1024**3
+        for paused in (False, True):
+            self.info["State"].update(Paused=paused)
+            item = self.collect()["workspaces"][0]
+            self.assertEqual(item["effective_limits"]["memory_bytes"], 8 * 1024**3)
+        self.assertFalse(any(call[0] == "generate" for call in self.calls))
 
     def test_owner_mismatch_does_not_measure_unrelated_volume(self):
         self.info["Config"]["Labels"][box.LABEL] = "someone-else"
