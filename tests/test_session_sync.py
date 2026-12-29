@@ -6,6 +6,7 @@ import errno
 import hashlib
 from http.client import RemoteDisconnected
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from urllib.error import HTTPError, URLError
 from oc_box import (
     activity_log,
     history_overlap_writer,
+    history_sync_engine,
     history_sync_reporting,
     host_archive_service,
     lifecycle_output,
@@ -1477,6 +1479,203 @@ class SessionSyncTests(unittest.TestCase):
                     box.sync_sessions(self.path, self.data)
                 self.assertIs(raised.exception, refusal)
                 self.assertEqual(box.session_state(self.path).get("synced", {}), {})
+
+    def test_held_back_host_copy_is_named_on_screen_with_its_remedy(self):
+        kept, good = self.session("ses_held", 2), self.session("ses_good")
+        infos = [kept, good]
+        archived = box.archive_session({"info": kept, "messages": []}, self.data)[
+            "info"
+        ]["id"]
+        state = box.session_state(self.path)
+        state["host_sessions"] = {"ses_held": archived}
+        cases = {
+            "kept": "holds content the workspace copy lacks",
+            "unchecked": "could not be checked",
+        }
+        for command, (case, expected) in itertools.product(
+            ("sync", "start"), cases.items()
+        ):
+            box.atomic_json(box.session_file(self.path), state)
+            host = {
+                archived: {
+                    "info": {**self.session(archived), "title": "private-host-title"},
+                    "messages": [],
+                }
+            }
+
+            def host_run(argv, **_kwargs):
+                if "import" in argv:
+                    copied = box.read_json(Path(argv[-2]))
+                    copied["info"]["location"] = {
+                        "directory": str(self.path.parent / "controller")
+                    }
+                    host.setdefault(copied["info"]["id"], copied)
+                elif "export" in argv:
+                    return self.result(host[argv[-2]])
+                elif "api" in argv:
+                    if case == "unchecked" and any(archived in word for word in argv):
+                        return subprocess.CompletedProcess(
+                            argv, 1, "{}", "private-lookup-error"
+                        )
+                    return self.result({"data": {}})
+                else:
+                    self.fail("The held host copy must not be changed.")
+                return self.result(None)
+
+            owner = SimpleNamespace(
+                connection={"url": "http://127.0.0.1:7777"},
+                publish=Mock(),
+                wait_clients=Mock(),
+                clients=0,
+                child=SimpleNamespace(returncode=0),
+            )
+
+            @contextlib.contextmanager
+            def source(*_args, **_kwargs):
+                token = workspace_service.CONNECTION.set(owner.connection)
+                try:
+                    yield owner
+                finally:
+                    workspace_service.CONNECTION.reset(token)
+
+            args = SimpleNamespace(
+                command=command,
+                import_session=None,
+                _opencode_release="2.2.6",
+                resume=True,
+                new=False,
+                model=None,
+            )
+            with self.subTest(command=command, case=case), contextlib.ExitStack() as fx:
+                fx.enter_context(
+                    lifecycle_output.invocation(command, self.root / "state")
+                )
+                stdout = fx.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                stderr = fx.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                for mock in (
+                    patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "host")}),
+                    patch.object(
+                        box, "loading_stage", return_value=contextlib.nullcontext()
+                    ),
+                    patch.object(box, "check_private_output"),
+                    patch.object(box, "start_container"),
+                    patch.object(box, "stop_container"),
+                    patch.object(box, "prepare_runtime"),
+                    patch.object(box, "run_native_tui", return_value=0),
+                    patch.object(workspace_service, "Owner", side_effect=source),
+                    patch.object(workspace_service, "client_command", return_value=[]),
+                    patch.object(
+                        workspace_service, "history_source", side_effect=source
+                    ),
+                    patch.object(workspace_service, "wait_history"),
+                    patch.object(box, "list_container_sessions", return_value=infos),
+                    patch.object(
+                        box,
+                        "export_container_session",
+                        side_effect=lambda _data, ident: {
+                            "info": copy.deepcopy(
+                                good if ident == "ses_good" else kept
+                            ),
+                            "messages": [],
+                        },
+                    ),
+                    patch.object(box, "run", side_effect=host_run),
+                ):
+                    fx.enter_context(mock)
+                # A second run must report it again, not call the history synced.
+                for _ in range(2):
+                    stderr.seek(0)
+                    stderr.truncate()
+                    try:
+                        code = box.launch_environment(self.path, self.data, args)
+                    except box.BoxError as error:
+                        # Nothing else is printed for a reported outcome.
+                        self.assertTrue(error.history_outcome_reported)
+                    else:
+                        self.assertNotEqual(code, 0)
+                    (named,) = [
+                        line
+                        for line in stderr.getvalue().splitlines()
+                        if archived in line
+                    ]
+                    self.assertIn(expected, named)
+                    self.assertIn("'oc-box sync'", named)
+                    if case == "kept":
+                        self.assertIn("'opencode session export ID'", named)
+                        self.assertIn("'opencode session delete ID'", named)
+                    self.assertNotIn("private-", stdout.getvalue() + stderr.getvalue())
+                    self.assertNotIn("History synced.", stdout.getvalue())
+
+    def test_held_back_host_copies_survive_recovery_and_unsafe_outcomes(self):
+        idents = [f"ses_held_{number}" for number in range(7)]
+        report = box.history_recovery.Report(
+            manual=True,
+            recovery_attempted=True,
+            reason="snapshot-failed",
+            kept_host_copies=(*idents, idents[0], "not a session private-text"),
+        )
+        with (
+            lifecycle_output.invocation("sync", self.root / "state", verbose=True),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            box._report_history_result(report, recovered=False, error=None)
+        self.assertIn(", ".join(idents[:5]) + " and 2 more.", stderr.getvalue())
+        self.assertNotIn("private-text", stderr.getvalue())
+        for reason in ("cleanup-unverified", "destination-unverified"):
+            report.reason = reason
+            with (
+                self.subTest(reason=reason),
+                lifecycle_output.invocation("sync", self.root / "state"),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                box._report_history_result(report, recovered=False, error=None)
+                self.assertNotIn("ses_held_0", stderr.getvalue())
+
+    def test_a_held_host_copy_is_recorded_before_the_pass_stops(self):
+        info = self.session("ses_held")
+        archived = box.archive_session({"info": info, "messages": []}, self.data)[
+            "info"
+        ]["id"]
+        for flag, field in (
+            ("history_host_kept", "kept_host_copies"),
+            ("history_host_unchecked", "unchecked_host_copies"),
+        ):
+            error = box.BoxError("private-error")
+            setattr(error, flag, True)
+            # A recovery pass stops at the first held copy; so does this flag.
+            error.history_local_cleanup_failed = True
+            report = box.history_recovery.Report()
+            token = box.history_recovery.REPORT.set(report)
+            try:
+                with (
+                    self.subTest(flag=flag),
+                    patch.object(box, "list_container_sessions", return_value=[info]),
+                    patch.object(
+                        box,
+                        "export_container_session",
+                        return_value={"info": info, "messages": []},
+                    ),
+                    patch.object(
+                        history_sync_engine, "_archive_to_host", side_effect=error
+                    ),
+                    self.assertRaises(box.BoxError),
+                ):
+                    box.sync_sessions(self.path, self.data)
+            finally:
+                box.history_recovery.REPORT.reset(token)
+            self.assertEqual(getattr(report, field), (archived,))
+
+    def test_a_later_successful_pass_holds_nothing_back(self):
+        report = box.history_recovery.Report(
+            kept_host_copies=("ses_held",), unchecked_host_copies=("ses_other",)
+        )
+        token = box.history_recovery.REPORT.set(report)
+        try:
+            with patch.object(box, "list_container_sessions", return_value=[]):
+                box.sync_sessions(self.path, self.data, announce=False)
+        finally:
+            box.history_recovery.REPORT.reset(token)
+        self.assertEqual(report.kept_host_copies + report.unchecked_host_copies, ())
 
     def test_kept_host_copy_drops_the_claim_that_named_it(self):
         info = self.session("ses_claimed")
