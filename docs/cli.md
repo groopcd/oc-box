@@ -6795,6 +6795,14 @@ New work in a host archive is not merged back automatically. Container/home
 storage normally survives a client crash or reboot; the last uncommitted turn
 can still be lost. Retry missed archival with `oc-box sync`.
 
+A host archive is a copy of what the workspace reports, not a tamper-proof
+record. Anything running in the workspace can change its conversations before
+the next sync, and reusing a conversation's ID replaces that workspace's host
+copy of it. On OpenCode 1.x, reusing a message ID can also add text to the host
+copy of another conversation from the same workspace. Each workspace gets its
+own archive IDs, so it cannot reach another workspace's copies this way. Keep
+this in mind when reading archives from a workspace that ran untrusted code.
+
 OpenCode 2.x history exports are checked for unsettled messages. A running direct
 shell or compaction and an unfinished assistant message at the end of a session
 are refused; that session keeps its last good archives, every other session is
