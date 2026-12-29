@@ -32,6 +32,10 @@ if AVAILABLE:
     )
 
 
+# Only a guard against a hang: a loaded machine can take many seconds for one step.
+HANG_SECONDS = 60
+
+
 class RequestGate:
     def __init__(self, *, fail=False):
         self.entered, self.release = threading.Event(), threading.Event()
@@ -39,7 +43,7 @@ class RequestGate:
 
     def wait(self):
         self.entered.set()
-        if not self.release.wait(10):
+        if not self.release.wait(HANG_SECONDS):
             raise AssertionError("Synthetic inventory gate timed out")
         if self.fail:
             raise RuntimeError("PRIVATE_NATIVE_ERROR synthetic-secret")
@@ -96,7 +100,8 @@ class LoadingBackend(DemoBackend):
 # marshaling end-to-end.
 class SessionLoadingTests(unittest.IsolatedAsyncioTestCase):
     async def wait_event(self, event):
-        self.assertTrue(await asyncio.wait_for(asyncio.to_thread(event.wait, 6), 7))
+        started = asyncio.to_thread(event.wait, HANG_SECONDS)
+        self.assertTrue(await asyncio.wait_for(started, HANG_SECONDS + 1))
 
     async def settle(self, app, pilot):
         await app.workers.wait_for_complete()
