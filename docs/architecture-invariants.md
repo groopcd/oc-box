@@ -554,6 +554,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     folder only root writes, on the way down to the home folder: neither agents
     nor the project can make one. Never follow a link below the home folder.
     Nothing opens the pictures on its own.
+  - Only the host's command reads a picture. Neither Studio view, local or over
+    SSH, nor the screens inside OpenCode offer that read. After a restart there
+    is none, whatever a saved run report brings back.
 
 - **Factory model relay and keys (`factory_relay.py`, `factory_engine.py`):**
   The relay holds the model key outside every sandbox; an agent holds only its

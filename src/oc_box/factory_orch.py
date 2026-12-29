@@ -3526,8 +3526,8 @@ class Orchestrator:
     def _orch_shot(self, run_id, check, number, offset):
         with self.lock:
             run = self._find(run_id)
-            if run.restored and check not in run.outputs:
-                raise FactoryError("output-lost")  # never saved
+            if run.restored and check not in run.shots:
+                raise FactoryError("output-lost")  # pictures are never saved
             self._results(run)
             shots = run.shots.get(check, ())
             if number >= len(shots):
