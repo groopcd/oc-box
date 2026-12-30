@@ -737,9 +737,9 @@ def serve_stock(env, project):
 
 
 def connect_key(config, project, integration, key, providers=()):
-    """Store a synthetic key once the integration's own provider is loaded."""
+    """Store a synthetic key once ``providers``, or the integration's own, are loaded."""
     query = urlencode({"location[directory]": str(project)})
-    wanted = {integration, *providers}
+    wanted = set(providers) or {integration}
     for _ in range(120):
         _, listing = api(config, "GET", f"/api/model?{query}")
         if wanted <= {m["providerID"] for m in (listing or {}).get("data") or []}:
@@ -756,7 +756,8 @@ def connect_key(config, project, integration, key, providers=()):
 
 def connect_keys(config, project):
     for integration, key in (("fake", CHOSEN), ("openai", OTHERS[0])):
-        connect_key(config, project, integration, key, ("fake", "openai", "groq"))
+        # Not "openai": it is listed only once it has a key, so that wait ran out.
+        connect_key(config, project, integration, key, ("fake", "groq"))
     query = urlencode({"location[directory]": str(project)})
     _, listing = api(config, "GET", f"/api/model?{query}")
     return next(
@@ -2325,6 +2326,9 @@ def main(argv=None):
     parser.add_argument(
         "--steer-only", action="store_true", help="run only the steering scenario"
     )
+    parser.add_argument(
+        "--part", type=int, choices=(1, 2), help="one half of the scenarios; CI runs both"
+    )
     args = parser.parse_args(argv)
     Model.internet = args.internet
     if args.serve:
@@ -2375,21 +2379,23 @@ def main(argv=None):
         if args.steer_only:
             drive_steer(box, config, project, reviewer)
         else:
-            drive(box, config, project, reviewer)
-            drive_conflict(box, config, project, reviewer)
-            drive_planted(box, project)
-            drive_planted(box, project, retried=True)
-            drive_screenshots(box, project)
-            drive_fix(box, project)
-            drive_move(box, project)
-            drive_steer(box, config, project, reviewer)
-            drive_subagent(box, config, project)
-            drive_package(box, config, project, open_network=False)
-            drive_stop(box, config, project)
-            drive_reopen(box, config, project)
-            drive_upgrade(box, config, project)
-            restart_coordinator(box, config, work, open_network=True)
-            drive_package(box, config, project, open_network=True)
+            if args.part in (None, 1):
+                drive(box, config, project, reviewer)
+                drive_conflict(box, config, project, reviewer)
+                drive_planted(box, project)
+                drive_planted(box, project, retried=True)
+                drive_screenshots(box, project)
+                drive_fix(box, project)
+                drive_move(box, project)
+                drive_steer(box, config, project, reviewer)
+            if args.part in (None, 2):
+                drive_subagent(box, config, project)
+                drive_package(box, config, project, open_network=False)
+                drive_stop(box, config, project)
+                drive_reopen(box, config, project)
+                drive_upgrade(box, config, project)
+                restart_coordinator(box, config, work, open_network=True)
+                drive_package(box, config, project, open_network=True)
     finally:
         with contextlib.suppress(Exception):
             cli(box, "shutdown")

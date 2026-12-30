@@ -1153,6 +1153,11 @@ def main(argv=None):
     parser.add_argument("--opencode", default=real.OPENCODE, help="the TUI under test")
     parser.add_argument("--captures", type=Path, help="save the screens here")
     parser.add_argument("--keep", action="store_true", help="keep the work folder")
+    parser.add_argument(
+        "--size",
+        choices=[f"{columns}x{rows}" for columns, rows in screens.SIZES],
+        help="only this screen size; CI runs each",
+    )
     args = parser.parse_args(argv)
     if args.serve:
         return real.serve(json.loads(Path(args.serve).read_text()))
@@ -1207,6 +1212,8 @@ def main(argv=None):
         reviewer = real.connect_keys(config, project)
         for size in screens.SIZES:
             label = "x".join(map(str, size))
+            if args.size not in (None, label):
+                continue
             term = Window(
                 str(work / "config.json"),
                 args.opencode,
