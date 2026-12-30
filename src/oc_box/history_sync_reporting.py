@@ -150,7 +150,7 @@ def _name_held_host_copies(box, report):
         (
             report.kept_host_copies,
             "holds content the workspace copy lacks",
-            f"To replace it, save it first with '{export} ID' if "
+            f"To replace it, save it first with '{export} ID > ID.json' if "
             "you need it, delete it with 'opencode session delete ID', then run "
             "'oc-box sync' again.",
         ),
