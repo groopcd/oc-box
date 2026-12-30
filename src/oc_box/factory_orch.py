@@ -4469,6 +4469,7 @@ class Orchestrator:
                 and run.identity is not None
             ]
         identity = unchecked = object()
+        gone = []
         for run, seen, baseline in watched:
             changed = not self._host.stop_unchanged(baseline)
             if not changed and count % every == 0:
@@ -4479,13 +4480,16 @@ class Orchestrator:
                         identity = None
                 changed = identity != seen
             if changed:
-                with self.lock:
-                    if run.identity != seen:
-                        continue  # a new run moved the coordinator on meanwhile
-                    self.lost = True
-                    run.identity = None
-                    if run.state in _ACTIVE:
-                        self._end(run, "failed", "container")
+                gone.append((run, seen))
+        # All at once: the service closes as soon as it sees the container lost.
+        with self.lock:
+            for run, seen in gone:
+                if run.identity != seen:
+                    continue  # a new run moved the coordinator on meanwhile
+                self.lost = True
+                run.identity = None
+                if run.state in _ACTIVE:
+                    self._end(run, "failed", "container")
 
 
 class _Stages:

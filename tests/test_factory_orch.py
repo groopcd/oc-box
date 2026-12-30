@@ -1448,6 +1448,24 @@ class RunTests(OrchestratorCase):
         self.assertEqual(run["agents"][1]["failure"]["reason"], "blocked")
         self.assertIn({"action": "retry", "agent_id": "t1"}, run["offers"])
 
+    def test_a_lost_container_is_the_reason_of_every_run_it_took(self):
+        old = self.start()
+        self.in_state(old, "ready")  # its results are watched too
+        new = self.building()
+        self.until(lambda: self.orchestrator.runs[old].identity is not None)
+        unchanged = self.host.stop_unchanged
+
+        def slow(baseline):
+            if self.orchestrator.lost:
+                time.sleep(1.5)  # long enough for the service to close meanwhile
+            return unchanged(baseline)
+
+        self.host.stop_unchanged = slow
+        self.host.container = ("d" * 64, "again", 2)
+        self.serving.join(20)
+        run = self.orchestrator.runs[new]
+        self.assertEqual((run.state, run.reason), ("failed", "container"))
+
     def test_a_changed_container_or_stop_request_fails_runs(self):
         run_id = self.building()
         self.host.container = ("d" * 64, "again", 2)
