@@ -15,7 +15,13 @@ Module names below refer to `src/oc_box/` unless a path prefix is given.
   acquire locks, consult the vault, call Podman, or touch launcher state.
 - **`bootstrap.py`**: Baseline tools installed inside the container.
 - **`sync_config.py`**: Container-only config refresh with dependency-cache
-  reuse.
+  reuse. V2 plugin dependencies install in place, where npm and its scripts see
+  the whole config folder. Before a reinstall, rename a verified `node_modules`
+  into `.oc-box-previous-sdk` and copy the small files; restore on any failure,
+  drop them only once the new set is marked, and never accept an unmarked one.
+  Stop a leftover npm, found by its environment marker, before restoring. Where
+  the rename fails, change nothing. The registry check never cancels an install:
+  read only npm's error code, and do not retry a failed install within a launch.
 - **`terminal_ui.py`**: Native TUI relay and startup loading indicator. Keep
   native OpenCode output/UI unchanged, except for clipboard control sequences:
   only bounded OSC 52 writes reach the host terminal. OSC 52 reads and every

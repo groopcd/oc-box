@@ -7945,6 +7945,40 @@ dependency state. Host SDK manifests older than runtime are normalized inside
 the copied config, not by modifying host configuration. Preserve the environment
 when diagnosing a wait; reset discards the OS cache and can repeat cold setup.
 
+### Plugin dependencies need the network
+
+Each OpenCode 2.x workspace installs its plugin dependencies from the npm
+registry: on first use, and again when an oc-box release raises a security floor
+for them, when the OpenCode version changes, or when you change them in your
+OpenCode configuration.
+
+Before installing, oc-box runs `npm ping` with your npm registry, proxy and
+certificate settings. The answer never cancels an install; npm decides whether it
+succeeds. If the registry's host cannot be resolved or connected to, and no
+scoped registry is configured, npm uses what it has cached first and waits less
+between attempts, so an install that needs more fails within a few minutes
+instead of running to the time limit. A registry that is slow, or only fails to
+answer the check, gets npm's usual waiting times. When an install fails after the
+check got no reply, the message says that network access is needed. Conversations
+and files are not affected. Connect, or correct the proxy or registry settings,
+then start again.
+
+A reinstall runs in the configuration folder, with the installed `node_modules`
+kept in `.oc-box-previous-sdk` there until the new set passes the safety check, so
+both take space for a moment. If the install or the check fails, or you press
+Ctrl+C, the installed `node_modules`, `package.json` and lock are put back. The
+workspace still does not start with a set that fails the check. If an oc-box
+upgrade caused the reinstall and you have no network, `oc-box upgrade --rollback`
+(GitHub installations) goes back to the previous release, which can use the
+restored set. Once the new set is in place, an older release may have to install
+its own again.
+
+If a start is killed during the install (a closed terminal, a crash, a power
+cut), the next start restores the set. Let one start do that before rolling back,
+because an older release does not know where the set is. What install scripts
+changed elsewhere, and the `node_modules` of local path plugins, are not put back.
+Where `node_modules` is a link or a mount, nothing is kept aside.
+
 ### Active workspace lock or failed import
 
 Exit the active launcher before sync/reset/repair/maintenance/purge. Ordinary V2

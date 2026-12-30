@@ -4977,6 +4977,49 @@ def ensure_opencode_version(data, version, *, path=None, container_id=None):
             )
 
 
+@contextlib.contextmanager
+def _plugin_install(data, helper):
+    """Yield extra npm options; after a failed install, restore the previous one."""
+
+    def run_helper(*arguments):
+        with _exec_workdir("/"):
+            command = exec_command(
+                data, [*runtime_safeguard.SYSTEM_HELPER, "-c", helper, *arguments]
+            )
+        return run(command, check=False, capture=True, private=True, timeout=120)
+
+    registry = None
+    try:
+        config = data["home"] + "/.config/opencode"
+        registry = run_helper("check-registry", config).returncode
+        # npm still decides. Without these it asks an unreachable host about
+        # every cached package in turn, for longer than its time limit.
+        yield (
+            [
+                "--prefer-offline",
+                "--fetch-retry-mintimeout=5000",
+                "--fetch-retry-maxtimeout=10000",
+            ]
+            if registry == sync_config.REGISTRY_DOWN
+            else []
+        )
+    except BaseException as exc:
+        # If this fails too, the next start restores.
+        with contextlib.suppress(Exception):
+            run_helper("restore-sdk")
+        if not isinstance(exc, BoxError) or registry not in (
+            sync_config.REGISTRY_DOWN,
+            sync_config.REGISTRY_SILENT,
+        ):
+            raise
+        raise BoxError(
+            f"{exc} The npm registry did not answer a check. Installing OpenCode "
+            "plugin dependencies needs network access: connect, or check your npm "
+            "registry and proxy settings, then try again. Conversations and files "
+            "are not affected."
+        ) from exc
+
+
 def prepare_runtime(
     path,
     data,
@@ -5094,14 +5137,19 @@ def prepare_runtime(
     if v2 and not reused:
         # V2 can supply its SDK to local plugins, but unlike V1 it does not
         # automatically install a copied config directory's custom manifest.
-        with loading_stage(
-            "Installing OpenCode 2.x plugin dependencies", stage="dependencies"
+        with (
+            loading_stage(
+                "Installing OpenCode 2.x plugin dependencies", stage="dependencies"
+            ),
+            _plugin_install(data, unpack) as network_options,
         ):
+            npm = ["env", sync_config.INSTALL_MARKER, "npm"]
             npm_options = [
                 "--prefix",
                 data["home"] + "/.config/opencode",
                 "--no-audit",
                 "--no-fund",
+                *network_options,
             ]
             managed = bool(sync_config.sdk_security_overrides(version))
             if managed:
@@ -5115,7 +5163,7 @@ def prepare_runtime(
                     exec_command(
                         data,
                         [
-                            "npm",
+                            *npm,
                             "install",
                             *npm_options,
                             "--package-lock-only",
@@ -5163,7 +5211,7 @@ def prepare_runtime(
             run(
                 exec_command(
                     data,
-                    ["npm", "ci" if managed else "install", *npm_options],
+                    [*npm, "ci" if managed else "install", *npm_options],
                 ),
                 timeout=600,
                 preparation="plugin-dependencies",

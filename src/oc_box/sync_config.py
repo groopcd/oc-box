@@ -1,5 +1,6 @@
 """Container-only config refresh; retain installed dependencies when unchanged."""
 
+import contextlib
 import io
 import hashlib
 import json
@@ -7,7 +8,9 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -32,6 +35,38 @@ _SYNC_STAMP_KEYS = frozenset(
         "absent_managed",
         "source_hash",
         "files",
+    )
+)
+# The verified plugin install, kept aside while its replacement is installed.
+PREVIOUS_SDK = ".oc-box-previous-sdk"
+SDK_STATE_NAME = ".oc-box-dependencies.json"
+# Set on every npm of an install, and inherited by the scripts it runs.
+INSTALL_MARKER = "OC_BOX_PLUGIN_INSTALL=1"
+REGISTRY_DOWN = 3
+REGISTRY_SILENT = 4
+# No name, no route or nobody listening: true for every request to that host.
+_DOWN_ERRORS = frozenset(
+    (
+        "EAI_AGAIN",
+        "ECONNREFUSED",
+        "EHOSTUNREACH",
+        "ENETDOWN",
+        "ENETUNREACH",
+        "ENOTFOUND",
+    )
+)
+# Slow, filtered or broken off: other requests may still be answered.
+_SILENT_ERRORS = frozenset(
+    (
+        "ECONNABORTED",
+        "ECONNRESET",
+        "ECONNECTIONTIMEOUT",
+        "EIDLETIMEOUT",
+        "ERESPONSETIMEOUT",
+        "ERR_SOCKET_TIMEOUT",
+        "ETIMEDOUT",
+        "ETRANSFERTIMEOUT",
+        "FETCH_ERROR",  # npm's request timeout
     )
 )
 _MANAGED_OPTIONAL_PATHS = (
@@ -123,11 +158,21 @@ def runtime_manifest(manifest, package, version, security_overrides):
     return effective
 
 
+def _shallow(value, levels=64):
+    """False for nesting that walking or re-encoding could overflow on."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if not isinstance(value, list):
+        return True
+    return levels > 0 and all(_shallow(item, levels - 1) for item in value)
+
+
 def read_json(path):
     try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError):
+        value = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError):
         return None
+    return value if _shallow(value) else None
 
 
 def sdk_lock_packages(lockfile, version):
@@ -443,7 +488,7 @@ def _read_sync_stamp(config, euid):
                 return None
             chunks.append(chunk)
         return _validate_sync_stamp(json.loads(b"".join(chunks).decode("utf-8")))
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return None
     finally:
         _close_fd(fd)
@@ -716,6 +761,167 @@ def _refresh_stamp_after_sdk_install(config, version, source_hash):
     )
 
 
+def _remove(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def set_aside_sdk(config, state, security_overrides):
+    """Keep a verified install out of npm's way until its replacement is marked.
+
+    node_modules is renamed; the small files are copied, so that npm finds them
+    as before. Where it cannot be renamed, nothing is kept and the install
+    behaves as it always did.
+    """
+    modules = config / "node_modules"
+    if not (
+        security_overrides
+        and isinstance(state, dict)
+        and state.get("sdk_installed") is True
+        and not config.is_symlink()
+        and modules.is_dir()
+        and not modules.is_symlink()
+    ):
+        return
+    previous = config / PREVIOUS_SDK
+    copies = config / f"{PREVIOUS_SDK}.new"
+    copies.mkdir(mode=0o700)
+    for name in DEPENDENCY_FILES:
+        if (config / name).is_file():
+            shutil.copy2(config / name, copies / name)
+    shutil.copy2(config.parent / SDK_STATE_NAME, copies / SDK_STATE_NAME)
+    copies.rename(previous)
+    try:
+        modules.rename(previous / "node_modules")
+    except OSError:  # a mount point, or another file system
+        discard_previous_sdk(config)
+
+
+def discard_previous_sdk(config):
+    """Forget the set-aside install. The rename is what makes this final."""
+    done = config / f"{PREVIOUS_SDK}.done"
+    _remove(done)
+    with contextlib.suppress(FileNotFoundError):
+        (config / PREVIOUS_SDK).rename(done)
+    _remove(done)
+
+
+def _stop_install():
+    """Kill an npm that outlived its start, so it cannot write into a restore."""
+    marker = INSTALL_MARKER.encode()
+    for _attempt in range(3):  # its scripts may start more while we look
+        for process in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError):
+                if marker in (process / "environ").read_bytes().split(b"\0"):
+                    os.kill(int(process.name), signal.SIGKILL)
+
+
+def restore_previous_sdk(config):
+    """Put the set-aside install back. Safe to run again after an interruption."""
+    previous = config / PREVIOUS_SDK
+    if previous.is_symlink() or not (previous / SDK_STATE_NAME).is_file():
+        return
+    _stop_install()
+    if (previous / "node_modules").is_dir():
+        _remove(config / "node_modules")
+        (previous / "node_modules").rename(config / "node_modules")
+    for name in DEPENDENCY_FILES:
+        _remove(config / name)
+        if (previous / name).is_file():
+            shutil.copy2(previous / name, config / name)
+    _unlink_sync_stamp(config)
+    # Last: until then a new start sees an unfinished install and restores again.
+    shutil.copy2(previous / SDK_STATE_NAME, config.parent / SDK_STATE_NAME)
+    discard_previous_sdk(config)
+
+
+def recover_previous_sdk(config):
+    """After an interrupted start: a marked new install wins, else restore."""
+    if config.is_symlink() or not config.is_dir():
+        return
+    for suffix in (".new", ".done"):
+        _remove(config / (PREVIOUS_SDK + suffix))
+    previous = config / PREVIOUS_SDK
+    if previous.is_symlink() or not (previous / SDK_STATE_NAME).is_file():
+        return
+    state = read_json(config.parent / SDK_STATE_NAME)
+    if (
+        isinstance(state, dict)
+        and state.get("sdk_installed") is True
+        and sdk_modules_match(config, state.get("runtime_version"))
+    ):
+        discard_previous_sdk(config)
+    else:
+        restore_previous_sdk(config)
+
+
+def _has_scoped_registry(prefix):
+    """True unless npm's settings show that it asks one registry only."""
+    try:
+        listed = subprocess.run(
+            ["npm", "config", "list", "--json", "--prefix", prefix],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        return any(
+            re.fullmatch(r"@[^:]+:registry", key) for key in json.loads(listed.stdout)
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
+
+
+def check_registry(prefix, timeout=60):
+    """0, or why npm got no answer from its configured registry.
+
+    This only changes how npm uses its cache and waits, and what a failure says;
+    npm still decides whether the install can succeed. Its output can name URLs
+    that carry credentials, so only the error code is read, in memory.
+    """
+    command = [
+        "npm",
+        "ping",
+        "--prefix",
+        prefix,
+        "--loglevel=error",
+        "--fetch-retries=1",
+        "--fetch-retry-mintimeout=2000",
+        "--fetch-retry-maxtimeout=2000",
+        "--fetch-timeout=25000",
+    ]
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError:
+        return 0
+    try:
+        _, errors = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        return REGISTRY_SILENT
+    codes = {
+        code.decode()
+        for code in re.findall(
+            rb"^npm (?:ERR!|error) code (\w+)\s*$", errors, re.MULTILINE
+        )
+    }
+    if process.returncode and codes & _DOWN_ERRORS:
+        # Another registry may still answer, so then leave npm's behaviour alone.
+        return REGISTRY_SILENT if _has_scoped_registry(prefix) else REGISTRY_DOWN
+    if process.returncode and codes & _SILENT_ERRORS:
+        return REGISTRY_SILENT
+    return 0
+
+
 def mark_sdk_installed(home, version):
     config = Path(home) / ".config/opencode"
     state_file = config.parent / ".oc-box-dependencies.json"
@@ -728,6 +934,7 @@ def mark_sdk_installed(home, version):
         return False
     write_cache_state(state_file, {**state, "sdk_installed": True})
     _refresh_stamp_after_sdk_install(config, version, state.get("source_hash"))
+    discard_previous_sdk(config)
     return True
 
 
@@ -879,6 +1086,8 @@ def _sync_standalone_config(
                     raise ValueError("Unsafe standalone config path")
                 owned_files_to_remove.append(stale)
 
+    if not preserve:
+        set_aside_sdk(config, state, security_overrides)
     _unlink_sync_stamp(config)
 
     # Replace only oc-box-owned runtime plugin trees and profile; preserve user files.
@@ -990,6 +1199,8 @@ def sync_config(home, payload, runtime_version=None, *, standalone=False):
     config = Path(home) / ".config/opencode"
     if (v2 or standalone) and config.parent.is_symlink():
         raise ValueError("Unsafe native CLI preferences directory")
+    # Before anything reads the installed dependencies.
+    recover_previous_sdk(config)
     security_overrides = sdk_security_overrides(runtime_version)
     archive_sha256 = hashlib.sha256(payload).hexdigest()
     # Native V2 writes the user's terminal settings here. Seed from the host
@@ -1151,14 +1362,20 @@ def sync_config(home, payload, runtime_version=None, *, standalone=False):
             }
             if preserve:
                 modules.rename(cached)
+            else:
+                set_aside_sdk(config, state, security_overrides)
+            aside = config / PREVIOUS_SDK
             try:
-                if preferences is not None:
+                if preferences is not None or (
+                    aside.is_dir() and not config.is_symlink()
+                ):
                     # Leave preferences in place even if refresh fails or is
                     # interrupted. Only the rest of the copied profile expires.
                     config.chmod(0o700)
-                    preferences.chmod(0o600)
+                    if preferences is not None:
+                        preferences.chmod(0o600)
                     for target in config.iterdir():
-                        if target == preferences:
+                        if target in (preferences, aside):
                             continue
                         if target.is_dir() and not target.is_symlink():
                             shutil.rmtree(target)
@@ -1239,6 +1456,11 @@ def sync_config(home, payload, runtime_version=None, *, standalone=False):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "check-registry":
+        sys.exit(check_registry(sys.argv[2]))
+    if len(sys.argv) == 2 and sys.argv[1] == "restore-sdk":
+        restore_previous_sdk(Path(os.environ["HOME"]) / ".config/opencode")
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "check-sdk-lock":
         lockfile = Path(os.environ["HOME"]) / ".config/opencode/package-lock.json"
         sys.exit(0 if sdk_lock_safe(lockfile, sys.argv[2]) else 1)

@@ -558,7 +558,7 @@ class StartupOutputTests(unittest.TestCase):
                         root / "workspace.json", {"home": "/root"}, "2.2.6"
                     )
                 calls = [
-                    call for call in execute.call_args_list if call.args[0][0] == "npm"
+                    call for call in execute.call_args_list if "npm" in call.args[0]
                 ]
                 self.assertEqual(len(calls), 2 * int(install))
                 if install:

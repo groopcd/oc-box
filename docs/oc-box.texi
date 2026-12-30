@@ -3250,6 +3250,16 @@ Resume normally; no session reimport/reset is needed. Device-node labeling is se
 
 Cold creation performs package and plugin downloads. Timed stage output and the temporary TUI loading line indicate progress. Warm starts retain compatible dependency state. Host SDK manifests older than runtime are normalized inside the copied config, not by modifying host configuration. Preserve the environment when diagnosing a wait; reset discards the OS cache and can repeat cold setup.
 
+@section Plugin dependencies need the network
+
+Each OpenCode 2.x workspace installs its plugin dependencies from the npm registry: on first use, and again when an oc-box release raises a security floor for them, when the OpenCode version changes, or when you change them in your OpenCode configuration.
+
+Before installing, oc-box runs @code{npm ping} with your npm registry, proxy and certificate settings. The answer never cancels an install; npm decides whether it succeeds. If the registry's host cannot be resolved or connected to, and no scoped registry is configured, npm uses what it has cached first and waits less between attempts, so an install that needs more fails within a few minutes instead of running to the time limit. A registry that is slow, or only fails to answer the check, gets npm's usual waiting times. When an install fails after the check got no reply, the message says that network access is needed. Conversations and files are not affected. Connect, or correct the proxy or registry settings, then start again.
+
+A reinstall runs in the configuration folder, with the installed @code{node_modules} kept in @code{.oc-box-previous-sdk} there until the new set passes the safety check, so both take space for a moment. If the install or the check fails, or you press Ctrl+C, the installed @code{node_modules}, @code{package.json} and lock are put back. The workspace still does not start with a set that fails the check. If an oc-box upgrade caused the reinstall and you have no network, @code{oc-box upgrade --rollback} (GitHub installations) goes back to the previous release, which can use the restored set. Once the new set is in place, an older release may have to install its own again.
+
+If a start is killed during the install (a closed terminal, a crash, a power cut), the next start restores the set. Let one start do that before rolling back, because an older release does not know where the set is. What install scripts changed elsewhere, and the @code{node_modules} of local path plugins, are not put back. Where @code{node_modules} is a link or a mount, nothing is kept aside.
+
 @section Active workspace lock or failed import
 
 Exit the active launcher before sync/reset/repair/maintenance/purge. Ordinary V2 TUI, session shell terminals and web clients can join the live owner. Status and stop remain available in another terminal. Do not delete the lock file to bypass a live process. For a failed import, retry the same flag with an updated launcher; recovery uses the saved export without overwriting existing container work. For a failed archive sync, use @code{sync}; the original live DB remains in its volume. A deleted private volume cannot be recovered from session metadata alone.

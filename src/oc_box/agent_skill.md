@@ -153,6 +153,14 @@ images only. For a PDF, the user pastes its host path into the prompt (host drop
 up to 8 MiB), attaches it in `oc-box web`, or copies it into the project folder.
 Whatever you read goes to the model provider.
 
+**A plugin install fails and the npm registry did not answer.** The workspace has
+to install OpenCode plugin dependencies, which needs the network. Conversations
+and files are not affected, so do not suggest `reset` or `purge`. The user
+connects, or corrects the proxy or registry settings, and runs `oc-box` again.
+Without a network right after an oc-box upgrade, `oc-box upgrade --rollback` may
+work, because a failed install puts the previous dependencies back. See the plugin
+dependencies part of references/topics/troubleshooting.md.
+
 **Network fails behind a proxy.** New containers do not receive the host's proxy
 variables. Read the Proxies part of
 references/topics/configuration-and-environment.md before suggesting anything:
