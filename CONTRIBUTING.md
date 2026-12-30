@@ -461,6 +461,11 @@ builds), a focused diff review of code/workflows/permissions/secret hygiene,
 and artifact/content inspection. A failed, skipped, stale, or incomplete audit
 blocks publication.
 
+A `publish=true` run may take the source, distro and CodeQL results from a run of
+the same commit made in the last six hours, so preview, fast-forward, tag and
+publish one commit. Dependency audits run again. See
+[reusing validation](docs/release-security.md#reusing-validation-when-publishing).
+
 **A stale skill or stale documentation blocks every release.** At freeze, review
 everything since the last release against the `oc-box-guide` skill
 (`src/oc_box/agent_skill.md`), the project skills, `docs/`, `README.md`, this file

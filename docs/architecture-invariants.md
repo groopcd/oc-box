@@ -1874,6 +1874,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **`pyproject.toml` / `setup.py` / `.github/workflows/publish.yml`**: Python
   distributions with an isolated `oc_box` namespace, resources, public versions,
   source metadata, and selected PyPI releases via Trusted Publishing.
+- **`tools/check_prior_validation.py`**: The only way a publish run skips the
+  source, distro and CodeQL jobs. Keep it fail-closed: same repository, workflow
+  and commit, latest started verdict, every job passed, no unfinished run, first
+  attempt only, six hours, checked again before anything irreversible. Downstream
+  jobs accept a skipped job only when it says `reused`, never rely on the implicit
+  `success()` below one, and every dependency audit in a skippable job runs again.
+  See
+  [reusing validation](release-security.md#reusing-validation-when-publishing).
 - **`tools/migrate_host_plugins.py` / `tools/host_sandbox.js`**: Opt-in
   plain-host V2 profile preparation; never edit originals or reuse container
   sandbox opt-out as host protection. Mocked runtime tests are not real sandbox

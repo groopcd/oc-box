@@ -82,7 +82,10 @@ class ChangelogWorkflowTests(unittest.TestCase):
         self.assertIn("  release:\n    types: [published]\n", refresh)
         self.assertIn("  workflow_call:\n", refresh)
         self.assertIn("needs: github_release", publish)
-        self.assertIn("if: needs.github_release.result == 'success'", publish)
+        self.assertIn(
+            "if: ${{ !cancelled() && needs.github_release.result == 'success' }}",
+            publish,
+        )
         self.assertIn(
             "uses: ./.github/workflows/refresh-release-changelog.yml", publish
         )
@@ -143,7 +146,11 @@ class AnnouncementWorkflowTests(unittest.TestCase):
             "inputs.run_linkedin": False,
             "inputs.skip_linkedin": False,
             "vars.LINKEDIN_ANNOUNCEMENTS": "true",
+            "cancelled()": False,
+            "needs.candidate.result": "success",
+            "needs.build.result": "success",
             "needs.candidate.outputs.route": "legacy",
+            "needs.candidate.outputs.reused": "false",
             "needs.candidate.outputs.release_skip_linkedin": "false",
             "needs.publish.result": "success",
             "needs.build.outputs.publish_validated": "true",
@@ -250,6 +257,8 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                 "needs.source.result": "success",
                 "needs.distros.result": "success",
                 "needs.codeql.result": "success",
+                "needs.sdk_audit.result": "skipped",
+                "needs.candidate.outputs.reused": "false",
                 "needs.build.result": "success",
                 "needs.github_release.result": "success",
                 "needs.candidate.outputs.release_draft": "true",
