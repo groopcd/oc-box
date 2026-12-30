@@ -698,6 +698,8 @@ class WorkspaceTests(unittest.TestCase):
             output = json.dumps(source) if exporting else ""
             if "export" in command and old in command:  # The host's own copy.
                 output = json.dumps({"info": {"id": old}, "messages": []})
+            if "db" in command:  # It has no child conversations.
+                output = "[]"
             return subprocess.CompletedProcess(command, 0, output, "")
 
         with (
