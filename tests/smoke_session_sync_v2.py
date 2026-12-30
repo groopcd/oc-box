@@ -1190,8 +1190,8 @@ def exercise(binary, root):
             flush=True,
         )
 
-        def background(witness):
-            """Run live sync until the witness is copied, then stop it."""
+        def background(witness, reached):
+            """Run live sync until the witness is copied and it has reached a session."""
 
             def worker(abort_event):
                 return live_history_sync.LiveExportWorker(
@@ -1221,7 +1221,10 @@ def exercise(binary, root):
             live.start()
             try:
                 deadline = time.monotonic() + 120
-                while witness not in box.session_state(path).get("synced", {}):
+                while (
+                    witness not in box.session_state(path).get("synced", {})
+                    or reached not in live.touched_sessions()
+                ):
                     require(time.monotonic() < deadline, "Live sync made no progress.")
                     time.sleep(0.2)
                 time.sleep(3)
@@ -1359,7 +1362,7 @@ def unrecorded_host_copies(source, host, data, path, sync, archive_id, backgroun
                 before = foreign(later)
                 if claimed:
                     forget(later, claimed=True)
-                status = background(other)
+                status = background(other, later)
                 unchanged(later, before)
                 require(
                     not claimed
@@ -1387,7 +1390,7 @@ def unrecorded_host_copies(source, host, data, path, sync, archive_id, backgroun
             sync()
             before = continue_on_host(recorded)
             rename(source, recorded, "renamed after a recorded copy continued")
-            status = background(beside)
+            status = background(beside, recorded)
             require(
                 copy_of(recorded) == before,
                 "Background sync replaced a host copy that was continued.",
