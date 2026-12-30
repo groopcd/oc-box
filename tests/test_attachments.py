@@ -1372,9 +1372,12 @@ sys.exit(EXIT_CODE)
                 sys.executable,
                 "-c",
                 (
-                    "import os, subprocess, sys; "
+                    "import os, pathlib, subprocess, sys; "
                     f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-                    f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+                    # Appear only when complete: the test reads it once it exists.
+                    f"draft = pathlib.Path({str(pid_file) + '.draft'!r}); "
+                    "draft.write_text(str(p.pid)); "
+                    f"draft.replace({str(pid_file)!r}); "
                     "sys.stdin.read()"
                 ),
             ],
