@@ -3146,7 +3146,8 @@ wider than the window are listed in its output and do not fail it.
 
 A pass is evidence, not proof, and no security check: code the agents wrote
 serves the page, can tell that it is checked and can draw anything. Reviewers
-get the pictures to look at; only a model that reads images sees them. Save them
+get at most six pictures, 3 MiB in all, to look at; only a model that reads
+images sees them. Save them
 with:
 
 ```sh

@@ -157,8 +157,8 @@ Whatever you read goes to the model provider.
 to install OpenCode plugin dependencies, which needs the network. Conversations
 and files are not affected, so do not suggest `reset` or `purge`. The user
 connects, or corrects the proxy or registry settings, and runs `oc-box` again.
-Without a network right after an oc-box upgrade, `oc-box upgrade --rollback` may
-work, because a failed install puts the previous dependencies back. See the plugin
+Without a network right after an oc-box upgrade, `oc-box upgrade --rollback` (GitHub installations) may work, because a failed
+install puts the previous dependencies back. See the plugin
 dependencies part of references/topics/troubleshooting.md.
 
 **Network fails behind a proxy.** New containers do not receive the host's proxy
@@ -186,7 +186,8 @@ references/commands/factory-moving-and-verifying-again.md.
 **See how a web page looks after a Factory run.** A plan's check that starts
 with `oc-box-screenshot` loads the project's own page offline and takes pictures;
 it needs Chromium and a font installed in the workspace (without a font it fails
-rather than showing blank text). Save them on the host with
+rather than showing blank text). Before Linux 7.1 it needs a Chromium headless
+shell, because full Chromium cannot start there. Save them on the host with
 `oc-box factory screenshots RUN_ID CHECK`. A pass proves nothing about looks or
 safety, and agent code drew the pictures:
 references/commands/factory-screenshot-checks.md.

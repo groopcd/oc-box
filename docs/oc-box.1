@@ -1113,7 +1113,7 @@ oc\-box\-screenshot http://127.0.0.1:8000/ \-\-size=390x844 \-\-wait=#app \-\- p
 .PP
 The planner is told it may propose such a check when the workspace has a browser that can run it. The check runs like any other: offline, on a fresh copy, and tried on the unchanged code first. It passes only when the page itself answered with a status from 200 to 399 and finished loading. It fails when nothing listens on the port, the page does not load, gives no answer or another status, a script throws an uncaught error, or the selector never appears, and a failed check blocks apply. Console errors, failed requests (nothing from the internet loads) and a page wider than the window are listed in its output and do not fail it.
 .PP
-A pass is evidence, not proof, and no security check: code the agents wrote serves the page, can tell that it is checked and can draw anything. Reviewers get the pictures to look at; only a model that reads images sees them. Save them with:
+A pass is evidence, not proof, and no security check: code the agents wrote serves the page, can tell that it is checked and can draw anything. Reviewers get at most six pictures, 3 MiB in all, to look at; only a model that reads images sees them. Save them with:
 .PP
 .nf
 .fam C

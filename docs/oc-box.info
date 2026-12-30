@@ -3481,8 +3481,8 @@ page wider than the window are listed in its output and do not fail it.
 
 A pass is evidence, not proof, and no security check: code the agents
 wrote serves the page, can tell that it is checked and can draw
-anything.  Reviewers get the pictures to look at; only a model that
-reads images sees them.  Save them with:
+anything.  Reviewers get at most six pictures, 3 MiB in all, to look at;
+only a model that reads images sees them.  Save them with:
 
      oc-box factory screenshots RUN_ID CHECK
      oc-box factory screenshots RUN_ID CHECK --output FOLDER
@@ -9083,20 +9083,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options307917
-Node: Lifecycle and persistence414273
-Node: Distribution images417776
-Node: Sessions and recovery423435
-Node: Devices and host permissions431072
-Node: Resource reports433429
-Node: Configuration and environment436409
-Node: Files457600
-Node: Exit status468598
-Node: Examples470006
-Node: Troubleshooting472174
-Node: Installation and manuals487837
-Node: Authors and license498628
-Node: See also499235
+Node: Options307940
+Node: Lifecycle and persistence414296
+Node: Distribution images417799
+Node: Sessions and recovery423458
+Node: Devices and host permissions431095
+Node: Resource reports433452
+Node: Configuration and environment436432
+Node: Files457623
+Node: Exit status468621
+Node: Examples470029
+Node: Troubleshooting472197
+Node: Installation and manuals487860
+Node: Authors and license498651
+Node: See also499258
 
 End Tag Table
 
