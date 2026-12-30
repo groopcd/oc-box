@@ -408,6 +408,10 @@ def _source_payload(*, prepared=False, fixture=False):
                 "import contextlib, os, stat, time\n"
                 "from pathlib import Path\n"
                 "Refusal = ValueError\n"
+                # The workspace keeps the strict rule; only the computer's own
+                # checks look into who is in a group.
+                "def _writable_by_others(info, target):\n"
+                "    return bool(info.st_mode & 0o022)\n"
                 + _project(
                     read("history_reader", source_limit=_HISTORY_READER_SOURCE_LIMIT),
                     _HISTORY_STORE,
