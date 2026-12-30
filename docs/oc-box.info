@@ -1126,8 +1126,10 @@ it and sync again.  Until then ‘purge’ without ‘--delete-sessions’ or
 ‘--all’ refuses, since it would discard what the workspace added.
 Messages you remove in the workspace are still removed from the copy.
 Other changes made on the host, such as a new title, are overwritten,
-and ‘purge --delete-sessions’ or ‘--all’ deletes a continued copy that
-no sync has looked at since.
+and ‘purge --delete-sessions’ or ‘--all’ can still delete a continued
+copy that no sync has looked at since, or one reported only while
+recovering from an interruption or a disconnect.  Save the copies you
+want to keep before using those options.
 
 Treat generated host conversations as archive mirrors, not bidirectional
 working copies.  Do not edit them or create native children while sync
@@ -1404,10 +1406,13 @@ without composer setters, terminals, or manager writes.  These modes
 offer **Chat** and **Original OpenCode** views for the selected session.
 In these modes Chat shows only recent messages as plain text, up to 4
 KiB each, without files, tool activity, questions or earlier history,
-and it does not mark undone messages.  ‘--no-open’ prints the one-use
-Studio link without launching a host browser, and ‘--port N’ selects the
-manager loopback port (‘0’ by default).  Press ‘Ctrl-C’ (or ‘Enter’ on
-an interactive terminal) to disconnect Studio cleanly.
+and it does not mark undone messages.  With ‘--send-only’, Original
+OpenCode cannot change the session's model: a request that would is
+refused, so use Chat if a message cannot be sent from that view.
+‘--no-open’ prints the one-use Studio link without launching a host
+browser, and ‘--port N’ selects the manager loopback port (‘0’ by
+default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to
+disconnect Studio cleanly.
 
 On a slow or busy computer, setting up the link can take too long, and
 ‘oc-box web’ says that Podman or the workspace did not answer in time,
@@ -2546,7 +2551,8 @@ for a volume's filesystem identity.
 
 ‘--delete-sessions’ additionally deletes the recorded host archive
 copies, not an original host conversation imported into oc-box.  A copy
-whose last write ‘oc-box’ did not verify is kept, not deleted.  ‘--all’
+whose last write ‘oc-box’ did not verify is kept, not deleted, and so is
+a copy that sync has held back, without being listed.  ‘--all’
 additionally deletes the entire project directory.  Project deletion
 requires the original directory identity and matching marker; if either
 belongs to another workspace, ‘--all’ is rejected before deleting any
@@ -5098,8 +5104,8 @@ existing selection:
 ===============
 
 Web only.  Open Studio with text Send enabled while keeping composer
-setters, terminals, and manager write panels disabled.  Mutually
-exclusive with ‘--read-only’.
+setters, terminals, and manager write panels disabled.  The session's
+model cannot be changed.  Mutually exclusive with ‘--read-only’.
 
 5.79 -runtime-guard
 ===================
@@ -5783,8 +5789,8 @@ The live database is private container storage.  The normal host
 database is not mounted.  Normal exit and ‘sync’ export root
 conversations using supported mainline commands, then import namespaced
 host archive IDs with titles prefixed ‘[oc-box project-name]’.  Repeated
-sync refreshes the archive copy.  Resume uses the original container
-session, not that archive ID.
+sync refreshes the archive copy, unless you have continued it on the
+host.  Resume uses the original container session, not that archive ID.
 
 This is conversation-history sync, not live replication or a backup
 against disk loss.  Host archives omit snapshot stores, separate
@@ -5797,11 +5803,12 @@ Retry missed archival with ‘oc-box sync’.
 A host archive is a copy of what the workspace reports, not a
 tamper-proof record.  Anything running in the workspace can change its
 conversations before the next sync, and reusing a conversation's ID
-replaces that workspace's host copy of it.  On OpenCode 1.x, reusing a
-message ID can also add text to the host copy of another conversation
-from the same workspace.  Each workspace gets its own archive IDs, so it
-cannot reach another workspace's copies this way.  Keep this in mind
-when reading archives from a workspace that ran untrusted code.
+replaces that workspace's host copy of it, unless the copy holds
+messages written on the host.  On OpenCode 1.x, reusing a message ID can
+also add text to the host copy of another conversation from the same
+workspace.  Each workspace gets its own archive IDs, so it cannot reach
+another workspace's copies this way.  Keep this in mind when reading
+archives from a workspace that ran untrusted code.
 
 OpenCode 2.x history exports are checked for unsettled messages.  A
 running direct shell or compaction and an unfinished assistant message
@@ -7163,20 +7170,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options212317
-Node: Lifecycle and persistence311987
-Node: Distribution images314470
-Node: Sessions and recovery320126
-Node: Devices and host permissions327479
-Node: Resource reports329836
-Node: Configuration and environment332176
-Node: Files351283
-Node: Exit status362193
-Node: Examples363601
-Node: Troubleshooting365769
-Node: Installation and manuals379267
-Node: Authors and license389851
-Node: See also390458
+Node: Options212694
+Node: Lifecycle and persistence312404
+Node: Distribution images314887
+Node: Sessions and recovery320543
+Node: Devices and host permissions327990
+Node: Resource reports330347
+Node: Configuration and environment332687
+Node: Files351794
+Node: Exit status362704
+Node: Examples364112
+Node: Troubleshooting366280
+Node: Installation and manuals379778
+Node: Authors and license390362
+Node: See also390969
 
 End Tag Table
 

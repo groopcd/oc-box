@@ -78,7 +78,8 @@ threads.
 
 Purge asks for an ID-prefix confirmation. **`--delete-sessions` additionally
 deletes recorded host archive copies; `--all` includes that action and deletes
-the project directory.** A copy whose last write was not verified is kept. Shared image caches and unrelated resources remain.
+the project directory.** Copies whose last write was not verified, and copies sync has held back, are
+kept. Shared image caches and unrelated resources remain.
 Take an [encrypted backup](backups.md) before destructive work when needed.
 
 ## Open a clean maintenance shell
