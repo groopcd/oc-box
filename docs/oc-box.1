@@ -1251,7 +1251,7 @@ While a run goes on, \fBshow\fR, Studio, the dashboard and the \fB/\:factory\fR 
 .PP
 Inside an agent's sandbox:
 .IP "\(bu" 2
-\fBps\fR, \fBpkill\fR and libraries such as \fBpsutil\fR fail, so tests that use them fail.
+\fB/\:proc\fR numbers processes as the workspace does, not as the sandbox does. \fBpgrep\fR and \fBpidof\fR work and list the workspace's processes, but \fBpkill\fR, or \fBkill\fR with an ID read there, does not end the process meant. \fBps\fR may fail, and \fBpsutil\fR fails for the sandbox's own processes, so tests that rely on these can fail. A shell's \fB$!\fR and a program's handle on its own child work.
 .IP "\(bu" 2
 There are no new pseudo\-terminals, no \fB/\:dev/\:tty\fR and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
 .IP "\(bu" 2

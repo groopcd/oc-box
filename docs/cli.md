@@ -3497,7 +3497,11 @@ provider's usage page.
 
 Inside an agent's sandbox:
 
-* `ps`, `pkill` and libraries such as `psutil` fail, so tests that use them fail.
+* `/proc` numbers processes as the workspace does, not as the sandbox does.
+  `pgrep` and `pidof` work and list the workspace's processes, but `pkill`, or
+  `kill` with an ID read there, does not end the process meant. `ps` may fail,
+  and `psutil` fails for the sandbox's own processes, so tests that rely on these
+  can fail. A shell's `$!` and a program's handle on its own child work.
 * There are no new pseudo-terminals, no `/dev/tty` and no GPU, KVM or other
   special devices, and no mounting, new namespaces or containers.
 * There is no `io_uring`, so software that requires it fails.
