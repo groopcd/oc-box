@@ -258,8 +258,9 @@ class ActionTests(_GatewayCase):
                 )
         self.assertEqual(len(self.calls), sent)
 
-    def test_the_container_cannot_say_an_answer_came_over_ssh(self):
-        self.refused(written("orch_answer", via="ssh"))
+    def test_the_container_cannot_say_a_write_came_over_ssh(self):
+        for action in ("orch_answer", "orch_message"):
+            self.refused(written(action, via="ssh"))
 
     def test_offered_actions_reach_the_coordinator_as_checked(self):
         for action in gateway_module.READS:

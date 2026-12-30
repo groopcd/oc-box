@@ -777,6 +777,8 @@ class Run:
         self.answers = {}  # request ID: the answer to a question, None where skipped
         self.answered = []  # (question, answer) the user gave
         self.answered_ids = []  # the request of each, in the same order
+        self.told = []  # what builders got with a message, an answer or a retry
+        self.untold = 0  # older of those, no longer kept
         self.ssh_answers = set()  # the requests answered in the SSH view
         self.revise = None  # the user's comment the plan is to be revised at
         self.revisions = 0
@@ -3310,9 +3312,11 @@ class Orchestrator:
     def _row(self, run):
         return _run_row(run, _summary(run, self._unloaded_text()))
 
-    def _view(self, run, extras=False, rounds=False, replies=False, said=False):
-        """``extras``, ``rounds``, ``replies`` and ``said`` add keys that a client
-        from before them would refuse."""
+    def _view(
+        self, run, extras=False, rounds=False, replies=False, said=False, messages=False
+    ):
+        """``extras``, ``rounds``, ``replies``, ``said`` and ``messages`` add keys
+        or entries that a client from before them would refuse."""
         waiting = {request.agent_id for request in run.requests}
         waiting |= {agent.id for agent in _held(run)}
         option = {"system_installs": True} if run.system_installs else {}
@@ -3328,7 +3332,9 @@ class Orchestrator:
             "max_agents": run.max_agents,
             "models": dict(run.models),
             # A client that asks for no ``said`` may not know this one.
-            "warnings": [w for w in run.warnings if said or w != "ssh-answer"],
+            "warnings": [
+                w for w in run.warnings if said or messages or w != "ssh-answer"
+            ],
             "truncated": False,
             "stages": self._stages(run),
             "plan": run.plan and protocol.shown_plan(run.plan),
@@ -3374,8 +3380,9 @@ class Orchestrator:
                 view["result"]["dropped"] = _dropped(run)
         if run.from_report and view["result"] is not None:
             view["result"]["from_report"] = True
-        if said and view["result"] is not None:
-            view["result"]["said"] = [_shown_message(t) for t in _users_words(run)]
+        if (said or messages) and view["result"] is not None:
+            words = _users_words(run, messages)
+            view["result"]["said"] = [_shown_message(t) for t in words]
         if replies and view["result"] is not None:
             view["result"]["replies"] = _reply_views(run.replies)
         if rounds:
@@ -3446,13 +3453,19 @@ class Orchestrator:
             raise FactoryError("results-loading" if self.owner else "owner-required")
 
     def _orch_run(
-        self, run_id, extras=False, rounds=False, replies=False, said=False
+        self,
+        run_id,
+        extras=False,
+        rounds=False,
+        replies=False,
+        said=False,
+        messages=False,
     ):
         with self.lock:
             run = self._find(run_id)
             if _unloaded(run):
                 self._want(run)
-            view = self._view(run, extras, rounds, replies, said)
+            view = self._view(run, extras, rounds, replies, said, messages)
             data = {
                 "workspace_id": self.workspace_id,
                 "generation": self.generation,
@@ -3729,6 +3742,9 @@ class Orchestrator:
                 word = "a question" if answer == "once" else "a question by skipping it"
             who = "The SSH view" if via else "You"
             self._log(run, agent, "status", f"{who} answered {word}. {message}".strip())
+            if not question and message.strip():
+                sent = f"Answer to a request of {request.agent_id}{_via(via)}"
+                _told(run, f"{sent}: {message}")
             if question:
                 run.requests.remove(request)
                 run.answers[request.id] = message if answer == "once" else None
@@ -3794,10 +3810,11 @@ class Orchestrator:
             raise FactoryError("agent-finished")
         return agent
 
-    def _orch_message(self, run_id, agent_id, text):
+    def _orch_message(self, run_id, agent_id, text, via=None):
         with self.lock:
             run = self._find(run_id)
             self._builder(run, agent_id, "invalid")
+            _told(run, f"Message to {agent_id}{_via(via)}: {text}")
             self._add_note(run, "you", agent_id, protocol.MESSAGE_KIND, text)
         return {"ok": True}
 
@@ -3847,6 +3864,7 @@ class Orchestrator:
             )
             if message:
                 agent.again += f"\nMessage from the user:\n{message}"
+                _told(run, f"Message with the retry of {agent_id}: {message}")
             agent.again += "\n\n"
             run.agents[agent.id] = agent
             run.details.pop("combine" if agent.id == "resolver" else "build", None)
@@ -5366,10 +5384,29 @@ def _unused_view(request):
 
 def _from(run, request_id):
     """Where an answer that is not the computer's came from."""
-    return " from the SSH view" if request_id in run.ssh_answers else ""
+    return _via(request_id in run.ssh_answers)
 
 
-def _users_words(run):
+def _via(ssh):
+    return " from the SSH view" if ssh else ""
+
+
+def _told(run, text):
+    """Keep what a builder was given in the user's name, to list it with a result."""
+    run.told.append(protocol.clip(text, protocol.TOLD_BYTES, lines=True, prose=True))
+    if len(run.told) > protocol.MESSAGES:
+        del run.told[0]
+        run.untold += 1
+
+
+def _left_out(run):
+    if not run.untold:
+        return ()
+    many = f"{run.untold} earlier message{'s are' if run.untold > 1 else ' is'}"
+    return (f"{many} not listed here; the agents' timelines have them.",)
+
+
+def _users_words(run, messages=False):
     """The user's words that builders and reviewers were given, for a result's
     screens to show: the workspace and the SSH view can send them too. Not kept
     over a restart."""
@@ -5379,6 +5416,8 @@ def _users_words(run):
             for ident, (question, answer) in zip(run.answered_ids, run.answered)
         ),
         *(f"Comment on the plan: {comment}" for comment in run.revised_at),
+        *(_left_out(run) if messages else ()),
+        *(run.told if messages else ()),
     ]
 
 

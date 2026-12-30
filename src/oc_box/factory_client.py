@@ -27,6 +27,7 @@ VERSION = 1
 NEWER_OPTIONS = {
     "orch_start": ("reviewer2_model", "reviewer_web", "ask_first"),
     "orch_answer": ("via",),
+    "orch_message": ("via",),
     "orch_fix": ("comments", "findings"),
 }
 NEWER_ACTIONS = ("orch_revise",)
@@ -243,7 +244,12 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
         # One from before these keys calls the request invalid; reading again
         # without the newest of them changes nothing.
         newer = next(
-            (key for key in ("said", "replies", "rounds", "extras") if key in payload), None
+            (
+                key
+                for key in ("messages", "said", "replies", "rounds", "extras")
+                if key in payload
+            ),
+            None,
         )
         if error.code == "invalid" and action == "orch_run" and newer:
             fewer = {key: value for key, value in payload.items() if key != newer}

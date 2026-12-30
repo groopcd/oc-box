@@ -243,6 +243,7 @@ def _view(client, state_root, path, workspace_id, generation, payload, remote):
                 "rounds": True,
                 "replies": True,
                 "said": True,
+                "messages": True,
             },
             state_root=state_root,
             generation=snapshot["generation"],
@@ -343,7 +344,7 @@ def write(client, box, path, data, workspace_id, text, *, access):
         return _refusal(error)  # nothing was asked to change a run
     if action == "orch_start":
         payload["source"] = "studio"
-    if remote and action == "orch_answer":
+    if remote and action in ("orch_answer", "orch_message"):
         payload["via"] = "ssh"
     try:
         reply = client.orch(
