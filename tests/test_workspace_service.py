@@ -1694,7 +1694,7 @@ class WorkspaceServiceTests(unittest.TestCase):
                 patch.object(box, "detect_opencode_release", return_value="2.2.6"),
                 patch.object(box, "find_workspace") as lookup,
                 patch.object(vault, "hidden") as prompt,
-                self.assertRaises(OSError),
+                self.assertRaisesRegex(box.BoxError, "is in use"),
             ):
                 box.main(["web", "--port", str(listener.getsockname()[1])])
             lookup.assert_not_called()

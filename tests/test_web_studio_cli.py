@@ -162,6 +162,21 @@ class DefaultWebStudioCliTests(unittest.TestCase):
             box.main(["web", "--ssh", "--port", "18080"])
         self.assertEqual(checked, [18080, 18081])
 
+    def test_a_port_in_use_is_said_in_words_before_anything_changes(self):
+        for error, words in (
+            (OSError(98, "Address already in use"), "18080 on 127.0.0.1 is in use"),
+            (PermissionError(13, "denied"), "18080 is privileged"),
+        ):
+            with self.subTest(words), patch.dict(os.environ), patch.object(
+                Path, "cwd", return_value=self.project
+            ), patch.object(box, "check_backend"), patch.object(
+                service, "preflight_port", side_effect=error
+            ), patch.object(
+                box, "workspace_lock", side_effect=AssertionError("lock")
+            ), self.assertRaisesRegex(box.BoxError, words):
+                os.environ.pop("OC_BOX_CONTAINER", None)
+                box.main(["web", "--port", "18080"])
+
     def test_web_refuses_inside_container_and_validates_port_and_session(self):
         with patch.dict(os.environ, {"OC_BOX_CONTAINER": "1"}):
             with self.assertRaises(box.BoxError):

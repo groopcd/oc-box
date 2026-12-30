@@ -5,6 +5,7 @@ alias, acceptor, or permission to serve. A host owner verifier must separately
 establish and retain the original lease, and fence this allocation on loss.
 """
 
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
 import secrets
@@ -22,6 +23,20 @@ else:
 _LOOPBACK = "127.0.0.1"
 _ACTIVATION_SECONDS = 5.0
 _BACKLOG = 64  # Bound kernel backlog while admitting parallel browser asset bursts.
+
+
+def _reusing(stream, call, argument):
+    """Bind or listen on a port that only ended connections may still hold.
+
+    Linux refuses a port with a listener all the same. The option is off again at
+    once: the socket is checked to be without it, and meanwhile nothing else can
+    bind the port.
+    """
+    stream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        call(argument)
+    finally:
+        stream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
 
 
 class Role(Enum):
@@ -215,10 +230,10 @@ class DualReservations:
                 identity = service._gateway_socket_identity(stream)
                 opened[role] = stream, identity
                 if strict_port:
-                    stream.bind((_LOOPBACK, strict_port))
+                    _reusing(stream, stream.bind, (_LOOPBACK, strict_port))
                 elif hint_port:
                     try:
-                        stream.bind((_LOOPBACK, hint_port))
+                        _reusing(stream, stream.bind, (_LOOPBACK, hint_port))
                     except OSError:
                         # Fall back cleanly to a kernel-chosen ephemeral port
                         # on a fresh socket so the identity snapshot stays exact.
@@ -363,9 +378,11 @@ class DualReservations:
                 raise _ActivationRefused()
             with self._lock:
                 self._require_activation(deadline)
-                pair.native._socket.listen(_BACKLOG)
+                native = pair.native._socket
+                _reusing(native, native.listen, _BACKLOG)
                 self._require_activation(deadline, native_listening=True)
-                pair.manager._socket.listen(_BACKLOG)
+                manager = pair.manager._socket
+                _reusing(manager, manager.listen, _BACKLOG)
                 self._require_activation(
                     deadline, native_listening=True, manager_listening=True
                 )
@@ -442,7 +459,12 @@ class DualReservations:
             ):
                 raise ActivationError()
             site._socket.setblocking(False)
-            return site._socket.accept()
+            stream, peer = site._socket.accept()
+        # A connection this side closes first holds the port for a minute. With
+        # this, the next launch can still take it (see ``_reusing``).
+        with suppress(OSError):
+            stream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        return stream, peer
 
     def fence(self) -> None:
         """Permanently revoke the pair; call on owner/stop loss before teardown."""
