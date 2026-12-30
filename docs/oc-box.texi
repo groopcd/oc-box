@@ -919,7 +919,7 @@ Through the relay, the agent gets only a loopback address and a token of its own
 
 @itemize @bullet
 @item
-The address must be HTTPS, or HTTP to the workspace or host (@code{127.0.0.1}, @code{localhost}, @code{host.containers.internal}). A private address you configured is allowed. Redirects are not followed, so configure the final address.
+The address must be HTTPS, or HTTP to the workspace or host (@code{127.0.0.1}, @code{[::1]}, @code{localhost}, @code{host.containers.internal}). A private address you configured is allowed. Redirects are not followed, so configure the final address.
 @item
 The agent chooses neither the address nor your headers. Of its own request headers only those of the MCP protocol are passed on.
 @item

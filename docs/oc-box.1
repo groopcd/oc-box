@@ -852,7 +852,7 @@ If OpenCode cannot load the block, the agent is stopped, but only after its Open
 .PP
 Through the relay, the agent gets only a loopback address and a token of its own. The relay, inside the workspace and outside the sandbox, adds your headers (and \fBAuthorization: Basic\fR for a user name and password in the address) and connects to the address you configured:
 .IP "\(bu" 2
-The address must be HTTPS, or HTTP to the workspace or host (\fB127.0.0.1\fR, \fBlocalhost\fR, \fBhost.containers.internal\fR). A private address you configured is allowed. Redirects are not followed, so configure the final address.
+The address must be HTTPS, or HTTP to the workspace or host (\fB127.0.0.1\fR, \fB[::1]\fR, \fBlocalhost\fR, \fBhost.containers.internal\fR). A private address you configured is allowed. Redirects are not followed, so configure the final address.
 .IP "\(bu" 2
 The agent chooses neither the address nor your headers. Of its own request headers only those of the MCP protocol are passed on.
 .IP "\(bu" 2

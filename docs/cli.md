@@ -2528,7 +2528,8 @@ The relay, inside the workspace and outside the sandbox, adds your headers (and
 to the address you configured:
 
 * The address must be HTTPS, or HTTP to the workspace or host (`127.0.0.1`,
-  `localhost`, `host.containers.internal`). A private address you configured is
+  `[::1]`, `localhost`, `host.containers.internal`). A private address you
+  configured is
   allowed. Redirects are not followed, so configure the final address.
 * The agent chooses neither the address nor your headers. Of its own request
   headers only those of the MCP protocol are passed on.

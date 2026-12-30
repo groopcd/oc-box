@@ -949,12 +949,19 @@ class _Server:
             os.unlink(self.path)
 
 
+def _port(url):
+    # Always given: http.client would read the last group of "::1" as the port.
+    if url.port is not None:
+        return url.port
+    return 443 if url.scheme == "https" else 80
+
+
 def _connect(url):
     if url.scheme == "https":
         return http.client.HTTPSConnection(
-            url.hostname, url.port, timeout=600, context=ssl.create_default_context()
+            url.hostname, _port(url), timeout=600, context=ssl.create_default_context()
         )
-    return http.client.HTTPConnection(url.hostname, url.port, timeout=600)
+    return http.client.HTTPConnection(url.hostname, _port(url), timeout=600)
 
 
 def _gone(connection):
@@ -2509,7 +2516,7 @@ def _mcp_connection(url):
     if url.scheme == "https":
         kind = http.client.HTTPSConnection
         options["context"] = ssl.create_default_context()
-    return kind(url.hostname, url.port, **options)
+    return kind(url.hostname, _port(url), **options)
 
 
 def _answer_head(handler, status, headers, length=None):

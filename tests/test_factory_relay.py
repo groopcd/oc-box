@@ -11,6 +11,7 @@ import time
 import unittest
 import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from oc_box import factory_relay as relay
 
@@ -112,6 +113,18 @@ class RouteTests(unittest.TestCase):
                 with self.assertRaises(relay.RouteError) as raised:
                     route(variants=(variant,))
                 self.assertEqual(raised.exception.code, code)
+
+    def test_an_ipv6_address_without_a_port_connects_on_the_scheme_port(self):
+        for url, expected in (
+            ("http://[::1]/v1", ("::1", 80)),
+            ("https://[::1]/v1", ("::1", 443)),
+            ("http://[::1]:8080/v1", ("::1", 8080)),
+            ("http://localhost/v1", ("localhost", 80)),
+        ):
+            for connect in (relay._connect, relay._mcp_connection):
+                with self.subTest(url=url, connect=connect.__name__):
+                    connection = connect(urlsplit(url))
+                    self.assertEqual((connection.host, connection.port), expected)
 
 
 def copilot(api="openai-responses", model="gpt-5.4", **changes):
