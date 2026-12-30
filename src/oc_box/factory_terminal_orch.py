@@ -678,7 +678,7 @@ class _Confirm:
         """True once applied; a refusal code where the request no longer holds or
         the change was refused; None where the user did not go through with it."""
         read = {"run_id": run_id, "extras": True, "rounds": True, "replies": True}
-        read["said"] = True
+        read["said"] = read["messages"] = True
         reply = self.read("orch_run", read)
         if problem := apply_problem(reply, head, generation):
             return problem

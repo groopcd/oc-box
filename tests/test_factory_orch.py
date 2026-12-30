@@ -1643,6 +1643,14 @@ class RetryTests(OrchestratorCase):
         )
         self.assertEqual(self.in_state(run_id, "ready")["warnings"], [])
         self.assertEqual(self.combined, [["t1", "t2"]])
+        result = self.call("orch_run", run_id=run_id, messages=True)["run"]["result"]
+        self.assertEqual(
+            result["said"],
+            [
+                "Message to t1: Use tabs.",
+                "Message with the retry of t1: Try again, smaller.",
+            ],
+        )
 
     def test_a_repeated_retry_starts_nothing(self):
         run_id = self.failed()
@@ -2326,15 +2334,14 @@ class PlannedCheckTests(OrchestratorCase):
         self.assertEqual(self.engines.called("open", "t1"), [])
 
 
-def answered_over_ssh(case, run_id, request, message="", answer="once"):
-    """Answer as the Studio view of ``web --ssh`` does."""
+def over_ssh(case, action, payload):
+    """Send a write as the Studio view of ``web --ssh`` does."""
     box = SimpleNamespace(state_root=lambda: case.root / "state")
-    payload = {"run_id": run_id, "request_id": request["id"], "answer": answer}
     envelope = {
         "workspace_id": WORKSPACE,
-        "action": "orch_answer",
+        "action": action,
         "generation": case.orchestrator.generation,
-        "payload": {**payload, "message": message},
+        "payload": payload,
     }
     reply = web_manager_orch.write(
         factory_client,
@@ -2346,6 +2353,11 @@ def answered_over_ssh(case, run_id, request, message="", answer="once"):
         access="remote",
     )
     case.assertEqual(reply["status"], "ok", reply)
+
+
+def answered_over_ssh(case, run_id, request, message="", answer="once"):
+    payload = {"run_id": run_id, "request_id": request["id"], "answer": answer}
+    over_ssh(case, "orch_answer", {**payload, "message": message})
 
 
 class AskFirstTests(OrchestratorCase):
@@ -4094,6 +4106,66 @@ class SafetyTests(OrchestratorCase):
             answer=choice,
             message="",
         )
+
+    def refuse(self, run_id, request, message):
+        payload = {"run_id": run_id, "request_id": request["id"], "answer": "deny"}
+        self.call("orch_answer", **payload, message=message)
+
+    def said(self, run_id, **newest):
+        run = self.call("orch_run", run_id=run_id, **newest)["run"]
+        return run["result"].get("said")
+
+    def test_what_builders_were_told_as_the_users_is_listed_with_the_result(self):
+        run_id = self.building()
+        self.call("orch_message", run_id=run_id, agent_id="t1", text="Be brief.")
+        self.ask("per_1", ["rm -rf build"])
+        first = self.question(run_id)
+        self.refuse(run_id, first, "Keep it.")
+        self.ask("per_2", ["ls -R /"])
+        second = self.question(run_id, {first["id"]})
+        answered_over_ssh(self, run_id, second, "Only here.", answer="deny")
+        self.ask("per_3", ["env"])
+        third = self.question(run_id, {first["id"], second["id"]})
+        self.refuse(run_id, third, "")  # no words of the user's
+        payload = {"run_id": run_id, "agent_id": "t2", "text": "Use tabs."}
+        over_ssh(self, "orch_message", payload)
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        self.assertEqual(
+            self.said(run_id, said=True, messages=True),
+            [
+                "Message to t1: Be brief.",
+                "Answer to a request of t1: Keep it.",
+                "Answer to a request of t1 from the SSH view: Only here.",
+                "Message to t2 from the SSH view: Use tabs.",
+            ],
+        )
+        # One from before messages were listed gets none, and at most nine.
+        self.assertEqual(self.said(run_id, said=True), [])
+        self.assertIsNone(self.said(run_id))
+
+    def test_only_the_newest_messages_are_listed_and_the_rest_counted(self):
+        run_id = self.building()
+        for number in range(protocol.MESSAGES + 8):
+            text = f"Note {number}."
+            self.call("orch_message", run_id=run_id, agent_id="t1", text=text)
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        said = self.said(run_id, messages=True)
+        self.assertEqual(len(said), protocol.MESSAGES + 1)
+        self.assertIn("8 earlier messages are not listed", said[0])
+        self.assertEqual(said[1], "Message to t1: Note 8.")
+
+    def test_what_was_said_never_makes_a_reply_too_large_to_send(self):
+        run_id = self.building()
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        run = self.call("orch_run", run_id=run_id, messages=True)["run"]
+        run["result"]["said"] = ["x" * protocol.INSTRUCTION_BYTES] * 40
+        fitted = protocol.fit_run(run)
+        size = len(json.dumps(fitted, ensure_ascii=False).encode())
+        self.assertLess(size, protocol.LARGE_REPLY_LIMIT)
+        self.assertTrue(fitted["truncated"])  # so the screens refuse to apply
 
     def test_a_run_grant_allows_only_the_configuration_files_it_names(self):
         run_id = self.building()
