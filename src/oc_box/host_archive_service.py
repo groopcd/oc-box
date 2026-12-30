@@ -959,13 +959,7 @@ def _run_write(
                         if exc.category not in ("request", "deadline"):
                             raise
                         code, written = None, False
-                    except (
-                        AttributeError,
-                        KeyError,
-                        TypeError,
-                        TimeoutError,
-                        socket.timeout,
-                    ):
+                    except (AttributeError, KeyError, TypeError, OSError):
                         code, written = None, False
                     if code not in (200, 404):
                         raise DirectArchiveError("unsupported", operation=operation)

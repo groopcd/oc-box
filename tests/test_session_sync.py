@@ -1255,6 +1255,75 @@ class SessionSyncTests(unittest.TestCase):
             )
         self.assertTrue(raised.exception.history_local_cleanup_failed)
 
+    def test_a_direct_write_refused_for_host_content_keeps_that_copy(self):
+        refused = host_archive_service.DirectArchiveError("host-content")
+        archived = {"info": self.session("ses_root"), "messages": []}
+        with (
+            patch.object(box, "host_command", return_value=["/synthetic/opencode"]),
+            patch.object(box, "private_host_env", return_value={}),
+            patch.object(
+                host_archive_service, "archive_session_direct", side_effect=refused
+            ),
+            self.assertRaisesRegex(box.BoxError, "content the workspace copy") as raised,
+        ):
+            box._archive_host_session_direct(
+                self.path, self.data, archived, replace=True
+            )
+        self.assertTrue(raised.exception.history_host_kept)
+
+    def test_a_recovery_pass_goes_on_past_a_kept_copy(self):
+        infos = [self.session("ses_held", 2), self.session("ses_other")]
+        for flag, others_copied in (
+            ("history_host_kept", True),
+            ("history_host_unchecked", False),  # The recovery host may be failing.
+        ):
+            written = []
+
+            def write(_box, _path, _data, archived, _target, ident, *args, **kwargs):
+                if ident == "ses_held":
+                    error = box.BoxError("private-error")
+                    setattr(error, flag, True)
+                    raise error
+                written.append(ident)
+
+            box.atomic_json(box.session_file(self.path), {"sessions": []})
+            with (
+                self.subTest(flag=flag),
+                patch.object(
+                    history_sync_engine.history_reader,
+                    "current",
+                    return_value=SimpleNamespace(
+                        audited_host=object(), remaining=lambda: 100
+                    ),
+                ),
+                patch.object(
+                    history_sync_engine.history_reader,
+                    "export_pass",
+                    return_value=contextlib.nullcontext(),
+                ),
+                patch.object(
+                    box, "_live_export_pass", return_value=contextlib.nullcontext()
+                ),
+                patch.object(history_sync_engine.history_reader, "assert_host_safe"),
+                patch.object(box, "_require_resolved_history_write"),
+                patch.object(box, "list_container_sessions", return_value=infos),
+                patch.object(
+                    box,
+                    "export_container_session",
+                    side_effect=lambda _data, ident: {
+                        "info": next(i for i in infos if i["id"] == ident),
+                        "messages": [],
+                    },
+                ),
+                patch.object(
+                    history_sync_engine, "_archive_to_host", side_effect=write
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(box.BoxError),
+            ):
+                box.sync_sessions(self.path, self.data)
+            self.assertEqual(written, ["ses_other"] if others_copied else [])
+
     def test_blocked_archive_with_unverified_cleanup_stops_the_sync(self):
         sources = {
             ident: {"info": self.session(ident, updated), "messages": []}
