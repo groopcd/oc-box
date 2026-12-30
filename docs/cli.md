@@ -6330,8 +6330,9 @@ registration. Background writes can be deferred
 and automatic history recovery can be unavailable while this condition holds.
 The warning does not prevent launch or change the host service.
 
-History sync also stops when someone other than you can write to the computer's
-OpenCode folders or database. Write access for your own group counts only if
+Live history sync and history recovery stop when someone other than you can
+write to the computer's OpenCode folders or database; the sync when you quit
+still runs. Write access for your own group counts only if
 that group could hold someone else, so the personal group and `002` umask that
 Ubuntu gives each user are fine. It still counts when the group has another
 member, when accounts come from a directory service such as LDAP or SSSD, or

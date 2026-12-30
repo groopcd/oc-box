@@ -4351,7 +4351,11 @@ class CopiedSourceTests(unittest.TestCase):
                 spoil()
                 self.root = self.root.parent / name.replace(" ", "-")
                 self.root.mkdir()
-                with self.assertRaisesRegex(history_reader.Refusal, category):
+                with (
+                    # A group that others are in.
+                    patch.object(history_reader, "_group_is_own", return_value=False),
+                    self.assertRaisesRegex(history_reader.Refusal, category),
+                ):
                     self.copy()
                 for path in (sidecar, journal, link, self.data / "blobs"):
                     path.unlink(missing_ok=True)

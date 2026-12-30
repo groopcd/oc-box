@@ -30,7 +30,7 @@ def _open_folder_hint():
         return ""
     names = " ".join(shlex.quote(str(folder)) for folder in folders)
     return (
-        f"Others can write to {names}, which stops history sync. "
+        f"Others can write to {names}, which stops live history sync and recovery. "
         f"If that is not intended, run: chmod go-w {names}"
     )
 
