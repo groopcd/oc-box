@@ -1163,9 +1163,10 @@ field.  Native parent links, fork state, permissions, and revert
 controls are not reactivated.  Replacing an archive refuses observed
 native host child links, because native deletion would recursively
 remove those conversations.  Only that archive is left as it was; the
-other sessions still synchronize, and the command reports how many were
-not updated.  Successful V2 imports are re-exported to verify transcript
-and metadata before marking them synchronized.
+other sessions still synchronize, and the command names it, so you can
+remove those child conversations on the host and sync again.  Successful
+V2 imports are re-exported to verify transcript and metadata before
+marking them synchronized.
 
 A host conversation that ‘oc-box’ has no verified record of, because the
 record was lost or a write was cut off, is replaced only if nothing in
@@ -9030,20 +9031,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options308113
-Node: Lifecycle and persistence413358
-Node: Distribution images416861
-Node: Sessions and recovery422520
-Node: Devices and host permissions430157
-Node: Resource reports432514
-Node: Configuration and environment435494
-Node: Files456685
-Node: Exit status467683
-Node: Examples469091
-Node: Troubleshooting471259
-Node: Installation and manuals484761
-Node: Authors and license495552
-Node: See also496159
+Node: Options308160
+Node: Lifecycle and persistence413405
+Node: Distribution images416908
+Node: Sessions and recovery422567
+Node: Devices and host permissions430204
+Node: Resource reports432561
+Node: Configuration and environment435541
+Node: Files456732
+Node: Exit status467730
+Node: Examples469138
+Node: Troubleshooting471306
+Node: Installation and manuals484808
+Node: Authors and license495599
+Node: See also496206
 
 End Tag Table
 
