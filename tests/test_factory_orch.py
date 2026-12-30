@@ -3592,6 +3592,21 @@ class UnrecoveredRunTests(OrchestratorCase):
                 self.assertEqual(self.view(run_id)["state"], "discarded")
                 self.until(lambda: self.engines.called("remove") != removals)
 
+    def test_recovering_after_a_restart_keeps_the_coordinator(self):
+        for name in ("a restarted container", "a stop since"):
+            with self.subTest(name):
+                run_id = self.unconfirmed()
+                # The workspace was stopped and opened again meanwhile.
+                if name == "a stop since":
+                    self.host.stop_token = name
+                else:
+                    self.host.container = ("d" * 64, "later", 2)
+                self.recovered(run_id)
+                self.orchestrator._watch_container(0, 30)
+                self.assertFalse(self.orchestrator.lost)
+                self.assertEqual(self.view(run_id)["state"], "ready")
+                self.call("orch_discard", run_id=run_id)
+
     def test_the_command_line_says_to_recover_without_asking(self):
         run_id = self.unconfirmed()
         box = SimpleNamespace(
