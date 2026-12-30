@@ -492,16 +492,9 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
         hdr = ingress._CHAT_HEADER
         body_sz = hdr + 10
 
-        # read_only_chat: ONLY kinds 1 and 3
-        for kind in (1, 3):
-            check(
-                kind,
-                hdr,
-                read_only_chat=True,
-                manager_settings=True,
-                live_attach_chat=True,
-            )
-        for kind in (0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
+        # read_only_chat: ONLY kind 1
+        check(1, hdr, read_only_chat=True, manager_settings=True, live_attach_chat=True)
+        for kind in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
             with self.subTest(mode="read_only", kind=kind):
                 with self.assertRaises(ingress.IngressError):
                     check(
@@ -512,7 +505,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                         live_attach_chat=True,
                     )
 
-        # send_only_chat: ONLY kinds 1, 2, 3
+        # send_only_chat: ONLY kinds 1 and 2
         check(1, hdr, send_only_chat=True, manager_settings=True, live_attach_chat=True)
         check(
             2,
@@ -521,8 +514,9 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             manager_settings=True,
             live_attach_chat=True,
         )
-        check(3, hdr, send_only_chat=True, manager_settings=True, live_attach_chat=True)
-        for kind in (0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
+        with self.assertRaises(ingress.IngressError):
+            check(3, hdr)  # Retired in every mode.
+        for kind in (0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
             with self.subTest(mode="send_only", kind=kind):
                 with self.assertRaises(ingress.IngressError):
                     check(
@@ -593,7 +587,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 replies = self._dispatch(
                     state, _sign_chat(key, ordinal, kind, body), relay
                 )
-                if kind in (1, 3):
+                if kind == 1:
                     self.assertEqual(len(replies), 1, f"kind={kind} should succeed")
                 else:
                     self.assertEqual(replies, [], f"read_only must block kind={kind}")
@@ -611,7 +605,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 replies = self._dispatch(
                     state, _sign_chat(key, ordinal, kind, body), relay
                 )
-                if kind in (1, 2, 3):
+                if kind in (1, 2):
                     self.assertEqual(len(replies), 1, f"kind={kind} should succeed")
                 else:
                     self.assertEqual(replies, [], f"send_only must block kind={kind}")

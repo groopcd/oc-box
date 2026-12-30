@@ -2486,11 +2486,7 @@ def run_live_studio(
 
             state = transport.bind(
                 before_mount=True,
-                stock_mount=not full_mode,
-                stock_events=not full_mode,
                 stock_session=selected_root,
-                stock_send=(has_session and send_only),
-                stock_composer=False,
                 manager_page=True,
                 manager_workspace_reads=True,
                 manager_settings=full_mode,

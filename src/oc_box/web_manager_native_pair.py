@@ -606,9 +606,9 @@ class OriginalPairTransport:
         ``stock_send`` explicitly enables the bounded stock text prompt on it.
         ``stock_composer`` enables its projected catalogs and two checked setters.
         ``read_only_chat`` requires the host-reviewed document for transcripts,
-        the deferred stock mount, and its projected catalogs, without setters.
-        ``send_only_chat`` requires an attached owner.
-        Its stock model request can acknowledge an already-selected no-op only.
+        without setters. ``send_only_chat`` requires an attached owner and adds
+        Chat's text Send. Studio passes neither with ``stock_mount``, so those
+        modes serve no native page, asset or API route.
         ``workspace_only`` combines that lane with separate manager proposals.
         No option starts the listeners.
         ``manager_page`` selects the fixed manager and pre-native documents and
@@ -629,7 +629,7 @@ class OriginalPairTransport:
             or (
                 stock_session is not None
                 and (
-                    not (stock_events or (auto_panels and chat))
+                    not (stock_events or chat)
                     or not session_view.valid_session(stock_session)
                 )
             )
@@ -685,7 +685,7 @@ class OriginalPairTransport:
                     or read_only_chat
                     or auto_panels
                     or not chat
-                    or not stock_send
+                    or stock_send is not stock_mount
                     or not manager_workspace_reads
                     or stock_composer
                     or manager_settings
@@ -707,7 +707,8 @@ class OriginalPairTransport:
                 and not (
                     attached
                     and manager_page
-                    and (stock_mount or auto_panels)
+                    and before_mount
+                    and (stock_mount or auto_panels or read_only_chat or send_only_chat)
                     and stock_session is not None
                 )
             )
@@ -723,7 +724,7 @@ class OriginalPairTransport:
             or (stock_mount and not before_mount)
             or (
                 (manager_status or manager_workspace_reads)
-                and (not (stock_mount or auto_panels) or manager_read is not None)
+                and (not before_mount or manager_read is not None)
             )
             or (native_return and before_mount)
             or (

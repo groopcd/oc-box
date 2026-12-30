@@ -161,7 +161,11 @@ button[aria-pressed="true"] {
   color: #09212a;
 }
 
-/* View switcher bar (Chat / Original OpenCode) */
+/* Conversation header bar; restricted modes leave it empty. */
+#studio-chat-choice:empty {
+  display: none;
+}
+
 #studio-chat-choice {
   display: flex;
   flex-wrap: wrap;
@@ -171,19 +175,6 @@ button[aria-pressed="true"] {
   border: 1px solid var(--workspace-line);
   border-radius: 10px;
   background: var(--workspace-panel);
-}
-
-#studio-open-chat,
-#studio-open-stock {
-  padding: 6px 13px;
-  font-weight: 600;
-  font-size: 13px;
-}
-
-#studio-view-status {
-  margin-left: auto;
-  color: var(--workspace-muted);
-  font-size: 12.5px;
 }
 
 /* Primary Chat workspace card */

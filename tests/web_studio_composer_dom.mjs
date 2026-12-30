@@ -502,36 +502,12 @@ async function managerChat({ readOnly = false, sendOnly = false } = {}) {
   const host = append(document.body, "div", "studio-frame");
   const choice = append(document.body, "div", "studio-chat-choice");
   choice.dataset = { session: chatRoot };
-  const chat = append(choice, "button", "studio-open-chat");
-  const stock = append(choice, "button", "studio-open-stock");
-  chat.focus = stock.focus = function () {
-    if (!this.disabled) document.activeElement = this;
-  };
-  append(choice, "p", "studio-view-status");
   const mount = append(document.body, "section", "studio-chat");
   const refresh = append(mount, "button", "studio-refresh-chat");
   const notice = append(mount, "p", "studio-chat-status");
   const transcript = append(mount, "div", "workspace-studio-transcript");
   const composer = readOnly ? null : append(mount, "div", "workspace-studio-composer");
   const draft = readOnly ? append(mount, "textarea", "studio-chat-draft") : null;
-
-  // Model only the lazy frame handshake. Its unsent draft belongs to that
-  // fixture document, not the manager DOM.
-  const appendFrame = host.append.bind(host);
-  host.append = frame => {
-    frame.contentWindow = {
-      draft: "unsent in Original OpenCode",
-      postMessage(_, origin) {
-        assert.equal(origin, nativeOrigin);
-        frame.fire("load", true);
-      },
-    };
-    appendFrame(frame);
-    window.fire("message", true, {
-      origin: nativeOrigin, source: frame.contentWindow, data: { originalNonce: "A".repeat(43) },
-    });
-    frame.fire("load", true);
-  };
 
   const key = Buffer.alloc(32, 1);
   const mac = (privateKey, data) => createHmac("sha256", privateKey).update(data).digest();
@@ -581,46 +557,35 @@ async function managerChat({ readOnly = false, sendOnly = false } = {}) {
     timer, id => timers.delete(id), fetch);
   const modules = [{ createStudioTranscriptView }];
   if (!readOnly) modules.push({ createStudioComposerView });
-  offer(modules, key, chatRoot, nativeOrigin, () => live, readOnly, sendOnly);
+  offer(modules, key, chatRoot, () => live, readOnly, sendOnly);
   await setImmediate();
   assert.match(transcript.textContent, /verified before Send/);
   const editor = draft ?? composer.tree.find(node => node.localName === "textarea");
   const send = composer?.tree.find(node => node.localName === "button");
   const sendStatus = composer?.tree.find(node => node.attrs.get("role") === "status");
   return {
-    advance, reply, hold, calls, document, host, chat, stock, refresh, transcript, notice, editor, send, sendStatus,
+    advance, reply, hold, calls, document, host, refresh, transcript, notice, editor, send, sendStatus,
     kinds: () => calls.map(({ kind }) => kind),
     loseDocument: () => { live = false; window.fire("popstate", true); },
     pagehide: () => window.fire("pagehide", true),
     type(text) { editor.value = text; editor.fire("input", true); },
-    async openOriginal() { reply({ mounted: true }); await stock.fire("click", true); },
   };
 }
 
-test("read-only Chat makes only signed reads and keeps two independent drafts", async () => {
+test("read-only Chat makes only signed reads and keeps its local draft", async () => {
   const f = await managerChat({ readOnly: true });
   assert.equal(f.send, undefined);
   assert.equal(f.host.children.length, 0);
   f.type("unsent in Chat");
   f.editor.fire("keydown", true, { key: "Enter" });
-  await f.stock.fire("click", false);
   assert.deepEqual(f.kinds(), [1]);
-
-  await f.openOriginal();
-  assert.equal(f.document.activeElement?.id, f.chat.id);
-  const frame = f.host.children[0];
-  frame.contentWindow.draft = "unsent in Original";
-  await f.chat.fire("click", true);
-  assert.equal(f.document.activeElement?.id, f.stock.id);
   f.reply(projection("refreshed read-only transcript"));
   await f.refresh.fire("click", true);
   await setImmediate();
   assert.match(f.transcript.textContent, /refreshed read-only transcript/);
   assert.equal(f.editor.value, "unsent in Chat");
-  await f.stock.fire("click", true);
-  assert.equal(f.host.children[0], frame);
-  assert.equal(frame.contentWindow.draft, "unsent in Original");
-  assert.deepEqual(f.kinds(), [1, 3, 1]);
+  assert.equal(f.host.children.length, 0);
+  assert.deepEqual(f.kinds(), [1, 1]);
   assert(f.calls.every(({ text }) => text === ""));
   f.pagehide();
   assert.equal(f.editor.value, "");
@@ -698,11 +663,8 @@ test("manager Chat takes one signed snapshot after queued, without attributing a
   assert.equal(f.editor.value, "new unsent draft");
 });
 
-test("manager Chat cancels a held check on view switch without overlapping reads or moving either draft", async () => {
+test("manager Chat never overlaps a held check with a manual refresh and ignores its late reply", async () => {
   const f = await managerChat();
-  await f.openOriginal();
-  const frame = f.host.children[0];
-  f.chat.fire("click", true);
   f.type("send from Chat");
   f.reply({ status: "queued" });
   await f.send.fire("click", true);
@@ -712,17 +674,12 @@ test("manager Chat cancels a held check on view switch without overlapping reads
   await setImmediate();
   f.refresh.fire("click", true);
   await setImmediate();
-  assert.deepEqual(f.kinds(), [1, 3, 2, 1]);
-  assert(!f.stock.disabled);
-  await f.stock.fire("click", true);
-  assert(f.calls.at(-1).signal.aborted);
-  late(projection("must not be shown after switching"));
-  await setImmediate();
-  f.chat.fire("click", true);
+  assert.deepEqual(f.kinds(), [1, 2, 1]);
   f.advance(6000);
-  assert.deepEqual(f.kinds(), [1, 3, 2, 1]);
-  assert.equal(f.host.children[0], frame);
-  assert.equal(frame.contentWindow.draft, "unsent in Original OpenCode");
+  assert(f.calls.at(-1).signal.aborted);
+  late(projection("must not be shown after expiry"));
+  await setImmediate();
+  assert.deepEqual(f.kinds(), [1, 2, 1]);
   assert.equal(f.editor.value, "kept in Chat");
   assert.match(f.transcript.textContent, /verified before Send/);
 });
@@ -784,7 +741,7 @@ test("manager Chat stops following on visibility loss, expiry, owner refusal and
   }
 });
 
-test("manager Chat leaves manual refresh and the cross-view uncertain-Send fence intact", async () => {
+test("manager Chat leaves manual refresh and the uncertain-Send fence intact", async () => {
   for (const result of [{ status: "refused" }, { status: "unconfirmed" }, '{"status":"refused","status":"queued"}']) {
     const f = await managerChat();
     f.type("possible original action");
@@ -792,18 +749,16 @@ test("manager Chat leaves manual refresh and the cross-view uncertain-Send fence
     await f.send.fire("click", true);
     f.advance(750);
     assert.deepEqual(f.kinds(), [1, 2]);
-    await f.openOriginal();
-    f.chat.fire("click", true);
     f.reply(projection("manual observation after Send"));
     f.refresh.fire("click", true);
     await setImmediate();
-    assert.deepEqual(f.kinds(), [1, 2, 3, 1]);
+    assert.deepEqual(f.kinds(), [1, 2, 1]);
     assert.match(f.transcript.textContent, /manual observation after Send/);
     assert.equal(f.editor.value, "possible original action");
     assert.equal(f.send.disabled, result.status !== "refused");
     if (f.send.disabled) {
       await f.send.fire("click", true);
-      assert.deepEqual(f.kinds(), [1, 2, 3, 1]);
+      assert.deepEqual(f.kinds(), [1, 2, 1]);
     }
   }
 });

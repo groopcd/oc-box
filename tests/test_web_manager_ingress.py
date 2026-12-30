@@ -231,7 +231,7 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             chat=True,
             send_only_chat=True,
         )
-        self.assertIn(b"Studio browser: Send-only milestone.", page.html)
+        self.assertIn(b"Studio browser: send-only.", page.html)
         self.assertIn(b'data-send-only="true"', page.html)
         self.assertIn(b'id="workspace-studio-composer"', page.html)
         self.assertNotIn(b'id="studio-workspace-actions"', page.html)

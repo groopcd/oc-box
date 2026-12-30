@@ -1096,9 +1096,9 @@ class _Possession:
             body_view = view[37:]
             ordinal = int.from_bytes(prefix[:4], "big")
             kind = prefix[4]
-            if self._read_only_chat and kind not in (1, 3):
+            if self._read_only_chat and kind != 1:
                 return
-            if self._send_only_chat and kind not in (1, 2, 3):
+            if self._send_only_chat and kind not in (1, 2):
                 return
             attached_full = (
                 owners._is_attached(self._owner)
@@ -1135,13 +1135,13 @@ class _Possession:
             if len(body_view) > max_body:
                 return
             if (
-                (kind in (1, 3, 5, 6, 8, 10, 12, 17) and len(body_view) != 0)
+                (kind in (1, 5, 6, 8, 10, 12, 17) and len(body_view) != 0)
                 or (
                     kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 24, 25)
                     and len(body_view) == 0
                 )
                 or (
-                    kind not in (1, 2, 3)
+                    kind not in (1, 2)
                     and not live_switch
                     and not live_rail
                     and not live_read_op
@@ -1327,9 +1327,6 @@ class _Possession:
                     if kind in (13, 14)
                     else {"status": "refused"}
                 )
-            elif kind == 3:
-                with self._lock:
-                    value = {"mounted": self._stock_entry is not None}
             else:
                 value = relay(attempt, deadline=deadline, current=current)
             if kind == 2:
@@ -1431,6 +1428,7 @@ class _Possession:
         self._phase(
             ingress.Phase.DOCUMENT_PROVED
             if self._stock_mount
+            or self._manager_page
             or self._auto_panels_enabled
             or (self._observe_return is not None and self._match_mount_cookie is None)
             else ingress.Phase.CLOSED
@@ -2042,7 +2040,7 @@ class _Possession:
                 self._clear()
                 return None
             key = self._read_key
-            if self._stock_mount or self._auto_panels_enabled:
+            if self._stock_mount or self._manager_page or self._auto_panels_enabled:
                 # Spend both review records while the independently bounded
                 # browser role remains tied to the same pairing and owner.
                 self._mount_receipt = self._document = self._read_key = None
@@ -2214,8 +2212,7 @@ def bind_possession(
             and (
                 type(_stock_session) is not SelectedSession
                 or not (
-                    (_stock_mount and _observe_events is not None)
-                    or (_auto_panels and _chat is not None)
+                    (_stock_mount and _observe_events is not None) or _chat is not None
                 )
             )
         )
@@ -2249,7 +2246,7 @@ def bind_possession(
                 or _auto_panels
                 or _live_operations
                 or not _manager_workspace_reads
-                or _stock_send is not _send_only_chat
+                or _stock_send is not (_send_only_chat and _stock_mount)
                 or _stock_composer
                 or (not attached and _manager_settings is not _workspace_only)
                 or (attached and _manager_settings)
@@ -2261,7 +2258,10 @@ def bind_possession(
                 callable(_chat)
                 and attached
                 and _manager_page
-                and (_stock_mount or _auto_panels)
+                and _match_mount_cookie is not None
+                and (
+                    _stock_mount or _auto_panels or _read_only_chat or _send_only_chat
+                )
                 and _stock_session is not None
             )
         )
@@ -2277,7 +2277,7 @@ def bind_possession(
         or (_stock_mount and _match_mount_cookie is None)
         or (
             (_manager_status or _manager_workspace_reads)
-            and (not (_stock_mount or _auto_panels) or _manager_read is not None)
+            and (_match_mount_cookie is None or _manager_read is not None)
         )
         or (
             _manager_read is not None

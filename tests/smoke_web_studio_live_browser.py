@@ -17,7 +17,8 @@ optional `pyte`, verifying:
   - Right-pane Sidebar <-> Inspector toggle with zero duplicate sidebars
   - Attached Terminal zero-scroll viewport fit, Set exact size placement & dynamic
     PTY row adaptation on toggle at both 1600x900 and 1440x900 viewports
-  - Read-only and send-only: the transcript takes the free height and scrolls
+  - Read-only and send-only: Chat only, with no embedded native app and no
+    native app route answered; the transcript takes the free height and scrolls
   - Zero uncaught browser page errors
 
 Usage:
@@ -27,6 +28,7 @@ Usage:
 """
 
 import argparse
+import base64
 import fcntl
 import json
 import os
@@ -35,6 +37,7 @@ import pty
 import re
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -402,32 +405,51 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
 """
 
 
-# Ask for the current model, another model and, without Send, a prompt.
-_ORIGINAL_SETTERS = """async sendOnly => {
-  const session = `/api/session/${location.pathname.split('/').pop()}`;
-  const post = async (suffix, body) => {
-    try {
-      const reply = await fetch(session + suffix, {
-        method: 'POST', headers: {'content-type': 'application/json'},
-        body: JSON.stringify(body)});
-      return [reply.status, await reply.text()];
-    } catch { return null; }
-  };
-  const model = id => ({model: {id, providerID: 'mockprov'}});
-  // Selection needs the view's one event stream; the native app may hold it.
-  const events = new AbortController();
-  fetch('/api/event', {signal: events.signal})
-    .then(reply => reply.body.getReader().read()).catch(() => {});
-  let same = null;
-  for (let attempt = 0; attempt < (sendOnly ? 20 : 1) && same === null; attempt++) {
-    await new Promise(resolve => setTimeout(resolve, 500));
-    same = await post('/model', model('mock-model'));
-  }
-  const replies = [same, await post('/model', model('mock-other'))];
-  if (!sendOnly) replies.push(await post('/prompt', {text: 'refused', delivery: 'queue'}));
-  events.abort();
-  return replies;
-}"""
+def _native_app_replies(native_origin: str, cookies: list, session: str) -> dict:
+    """Ask the native origin, with its own cookie, for what the native app needs."""
+    host, port = native_origin.split("//", 1)[1].rsplit(":", 1)
+    cookie = "; ".join(
+        f"{item['name']}={item['value']}" for item in cookies if item["domain"] == host
+    )
+    assert cookie, "The native origin issued no cookie"
+    server = base64.urlsafe_b64encode(native_origin.encode()).rstrip(b"=").decode()
+    root = f"/api/session/{session}"
+    routes = [
+        ("GET", path)
+        for path in (
+            "/",
+            "/oc-box/studio/original-frame",
+            "/oc-box/studio/original-bootstrap.mjs",
+            "/api/info",
+            "/api/event",
+            "/api/project",
+            root,
+            root + "/message?limit=40&order=desc",
+        )
+    ] + [
+        ("POST", path)
+        for path in (
+            "/",
+            f"/server/{server}/session/{session}",
+            root + "/prompt",
+            root + "/model",
+        )
+    ]
+    replies = {}
+    for method, path in routes:
+        body = b"{}" if method == "POST" else b""
+        head = [
+            f"{method} {path} HTTP/1.1",
+            f"Host: {host}:{port}",
+            f"Origin: {native_origin}",
+            f"Cookie: {cookie}",
+        ]
+        if body:
+            head += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=30) as peer:
+            peer.sendall("\r\n".join([*head, "", ""]).encode("ascii") + body)
+            replies[f"{method} {path}"] = peer.recv(64)
+    return replies
 
 
 def _measure_terminal(page) -> dict:
@@ -612,6 +634,22 @@ def run_browser_smoke(
                     ).to_be_visible()
                     expect(transcript.locator("time, a, script")).to_have_count(0)
                     expect(page.locator("#studio-factory")).to_have_count(0)
+                    # Chat only: no view switcher and no native app, anywhere.
+                    for selector in (
+                        "#studio-open-chat",
+                        "#studio-open-stock",
+                        "#studio-view-status",
+                        "iframe",
+                    ):
+                        expect(page.locator(selector)).to_have_count(0)
+                    assert len(page.frames) == 1, [item.url for item in page.frames]
+                    expect(page.locator("#studio-chat-choice")).to_be_hidden()
+                    replies = _native_app_replies(
+                        page.locator("#studio-frame").get_attribute("data-native-origin"),
+                        context.cookies(),
+                        page.locator("#studio-chat-choice").get_attribute("data-session"),
+                    )
+                    assert set(replies.values()) == {b""}, replies
                     if send_only:
                         page.locator("#workspace-studio-composer textarea").fill("BUTTON_SEND_PROBE")
                         page.locator("#workspace-studio-composer button.send").click()
@@ -626,8 +664,13 @@ def run_browser_smoke(
                         expect(reply).to_be_visible()
                     else:
                         expect(page.locator("#workspace-studio-composer")).to_have_count(0)
-                    # The conversation, not the view buttons, gets the free height,
-                    # and a long transcript scrolls inside it.
+                        page.locator("#studio-refresh-chat").click()
+                        expect(page.locator("#studio-refresh-chat")).to_be_enabled()
+                        expect(
+                            transcript.get_by_text("Unified Assessment", exact=False)
+                        ).to_be_visible()
+                    # The conversation gets the free height, and a long transcript
+                    # scrolls inside it.
                     layout = transcript.evaluate(
                         """el => ({ height: el.clientHeight, content: el.scrollHeight,
                           cardBottom: el.closest("section").getBoundingClientRect().bottom })"""
@@ -637,22 +680,20 @@ def run_browser_smoke(
                     )
                     assert layout["cardBottom"] <= 900, layout
                     assert not page_errors, page_errors
-                    # Requests from the Original view's own origin get no setters.
-                    # This holds even where the native app itself cannot render.
-                    stock = page.locator("#studio-open-stock")
-                    stock.click()
-                    expect(stock).to_have_attribute("aria-pressed", "true", timeout=60_000)
-                    frame = page.locator(
-                        'iframe[title="Original OpenCode"]'
-                    ).element_handle().content_frame()
-                    replies = frame.evaluate(_ORIGINAL_SETTERS, send_only)
-                    if send_only:
-                        same, other = replies
-                        assert same == [204, ""], replies
-                        assert other and other[0] == 400, replies
-                        assert "did not forward" in other[1], replies
-                    else:
-                        assert replies == [None, None, None], replies
+                    # Only the gap between the columns resizes them.
+                    column = page.locator("#studio-chat").bounding_box()
+                    cursor = "document.querySelector('main').style.cursor"
+                    page.mouse.move(
+                        column["x"] + column["width"] / 2,
+                        column["y"] + column["height"] / 2,
+                    )
+                    assert page.evaluate(cursor) == ""
+                    page.mouse.move(
+                        column["x"] + column["width"] + 8,
+                        column["y"] + column["height"] / 2,
+                    )
+                    assert page.evaluate(cursor) == "col-resize"
+                    assert not page_errors, page_errors
                     return {
                         "browser": browser_name,
                         "version": browser_version,
@@ -760,7 +801,7 @@ def run_browser_smoke(
                     timeout=30_000,
                 )
 
-                # The default header never mounts the Original OpenCode view.
+                # The default header has no view switcher and embeds no native app.
                 for selector in (
                     "#studio-open-chat",
                     "#studio-open-stock",

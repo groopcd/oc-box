@@ -466,20 +466,12 @@ def load(
         return script(name, limit=limit, mime=b"text/css; charset=utf-8")
 
     draft = (
-        b'<p id="studio-draft-note">This draft stays in Chat. '
-        b"Original OpenCode keeps a separate draft.</p>"
+        b'<p id="studio-draft-note">This draft stays on this page and is not sent.</p>'
         b'<label for="studio-chat-draft">Local Chat draft</label>'
         b'<textarea id="studio-chat-draft" autocomplete="off" maxlength="4096" '
         b'aria-describedby="studio-draft-note"></textarea>'
         if read_only_chat
         else b'<div id="workspace-studio-composer"></div>'
-    )
-    view_switcher = (
-        b""
-        if auto_panels
-        else b'<button type="button" id="studio-open-chat" aria-pressed="true">Chat</button> '
-        b'<button type="button" id="studio-open-stock" aria-pressed="false">Original OpenCode</button>'
-        + b'<p id="studio-view-status" role="status"></p>'
     )
     chat_html = (
         b'<div id="studio-chat-choice" data-session="'
@@ -487,9 +479,7 @@ def load(
         + b'"'
         + (b' data-read-only="true"' if read_only_chat else b"")
         + (b' data-send-only="true"' if send_only_chat else b"")
-        + b" hidden>"
-        + view_switcher
-        + b"</div>"
+        + b" hidden></div>"
         b'<section id="studio-chat" aria-label="Chat" hidden>'
         b'<button type="button" id="studio-refresh-chat">Refresh transcript</button>'
         b'<p id="studio-chat-status" role="status"></p>'
@@ -505,16 +495,19 @@ def load(
         )
     elif workspace_only:
         mode_label = (
-            b"<p>Studio browser: reviewed workspace. Chat and Original OpenCode "
-            b"keep separate drafts and can send text to the same reviewed session. "
-            b"Manager writes require separate host approval.</p>"
+            b"<p>Studio browser: reviewed workspace. Chat can send text to the "
+            b"reviewed session. Manager writes require separate host approval.</p>"
         )
     elif send_only_chat:
         mode_label = (
-            b"<p>Studio browser: Send-only milestone. Chat and Original OpenCode "
-            b"can send text to this session using its reviewed provider and model. "
-            b"Agent/model changes, Settings, Terminal, and session or workspace "
-            b"actions are unavailable here.</p>"
+            b"<p>Studio browser: send-only. Chat can send text to this session using "
+            b"its reviewed provider and model. Agent/model changes, Settings, "
+            b"Terminal, and session or workspace actions are unavailable here.</p>"
+        )
+    elif not chat and not auto_panels:
+        mode_label = (
+            b"<p>Studio browser: there is no conversation to show in this workspace. "
+            b"Only the approved panels are available here.</p>"
         )
     approval_tag = (
         b'<button id="studio-approval-check" type="button" data-auto-panels="true" hidden>'

@@ -218,13 +218,10 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   return { showSessions, syncTab, orchestrator };
 }
 
-function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null, slashMod = null) {
+function offerChat(modules, key, sessionID, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null, slashMod = null) {
   const mount = document.getElementById("studio-chat");
   const refresh = document.getElementById("studio-refresh-chat");
   const notice = document.getElementById("studio-chat-status");
-  const chat = liveRail ? null : document.getElementById("studio-open-chat");
-  const stock = liveRail ? null : document.getElementById("studio-open-stock");
-  const viewStatus = liveRail ? null : document.getElementById("studio-view-status");
   const transcriptMount = document.getElementById("workspace-studio-transcript");
   const draft = readOnly ? document.getElementById("studio-chat-draft") : null;
   if (readOnly && (draft?.localName !== "textarea" || !mount.contains(draft) || draft.closest("form"))) {
@@ -244,13 +241,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   ));
   const selection = () => alive() ? root : null;
   const endpoint = `${location.origin}/oc-box/studio/chat`;
-  const originalFrameURL = `${nativeOrigin}/oc-box/studio/original-frame`;
   const encoder = new TextEncoder();
   const checking = "Checking the original transcript once. Queueing does not confirm execution.";
   const manual = liveRail
     ? "Message queued; transcript updates automatically."
     : "Queueing does not confirm execution or a reply. Use Refresh transcript to check again.";
-  let ordinal = 0, pending = null, opening = false, attempted = false;
+  let ordinal = 0, pending = null;
   let priorityOps = 0, switchSeq = 0;
   let pendingWaiters = [];
   const reads = new Map();
@@ -270,7 +266,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const independentRead = (kind, sample = null) => liveRail && sample === null && liveReadKinds.has(kind);
   const readReady = kind => {
     if (!alive()) return false;
-    if (sessionReadKinds.has(kind) && (switching || opening || changesSelection(pending?.kind))) return false;
+    if (sessionReadKinds.has(kind) && (switching || changesSelection(pending?.kind))) return false;
     if (kind === 1) return active();
     if (kind === 24) return factory?.orchestrator.mayRead() === true;
     if (kind === 19) return liveRail && active() && !mount.inert && root.sessionID !== NEW_DRAFT_ID &&
@@ -338,7 +334,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     const run = async () => {
       try {
         const dl = performance.now() + 10000;
-        while ((pending || opening) && alive() && performance.now() < dl) {
+        while (pending && alive() && performance.now() < dl) {
           await waitForIdle(Math.max(50, dl - performance.now()));
         }
         return await fn();
@@ -350,7 +346,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     priorityChain = next.then(() => {}, () => {});
     return next;
   }
-  let stockFrame = null, stockMounted = false;
   let follow = null, viewEpoch = {};
 
   const followVisible = () => active() && !document.hidden && !mount.inert &&
@@ -360,7 +355,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     followVisible() && selection() === sample.root;
   const currentFollow = sample => ownsFollow(sample) && !sample.abort.signal.aborted &&
     performance.now() < sample.deadline;
-  const followingRead = () => follow !== null && pending === follow;
 
   function stopFollow() {
     viewEpoch = {}; // Also disqualify an outstanding Send receipt from starting a read.
@@ -393,15 +387,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   function controls() {
-    refresh.disabled = pending !== null || opening || reads.has(1);
+    refresh.disabled = pending !== null || reads.has(1);
     if (liveRail) {
       factory?.syncTab();
       transcript.updateEarlier?.();
-      return;
     }
-    chat.disabled = pending !== null || opening || !mount.hidden;
-    stock.disabled = (pending !== null && !(stockMounted && followingRead())) ||
-      opening || (!stockMounted && attempted) || !frameHost.hidden;
   }
 
   async function action(kind, text = "", sample = null, onProgress = null) {
@@ -419,7 +409,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (!current() || (kind === 19 && !reading) ||
         (reading ? reads.has(kind) : pending !== null) || ordinal >= 0xffffffff ||
         (sample !== null && (kind !== 1 || text !== ""))) throw new TypeError();
-    if (readOnly && ((kind !== 1 && kind !== 3) || text !== "")) throw new TypeError();
+    if (readOnly && (kind !== 1 || text !== "")) throw new TypeError();
     if (liveRail && !canSend() && [2, 11, 13, 16, 18].includes(kind)) {
       return { status: "refused", message: "Select a session and wait for confirmation before sending." };
     }
@@ -461,7 +451,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
             !response.body) throw new TypeError();
         const sizeText = response.headers.get("content-length");
         const size = Number(sizeText);
-        const maxReply = kind === 15 ? 6 * 1024 * 1024 : (kind === 1 || kind >= 4) ? 512 * 1024 : kind === 2 ? 512 : 64;
+        const maxReply = kind === 15 ? 6 * 1024 * 1024 : kind === 2 ? 512 : 512 * 1024;
         if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 ||
             size > maxReply) throw new TypeError();
         buffer = new Uint8Array(size);
@@ -556,7 +546,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     factory?.showSessions();
     slashApi?.hideAll();
     const ok = await withPriority(async () => {
-      if (!alive() || pending || opening) return false;
+      if (!alive() || pending) return false;
       const created = await action(14, JSON.stringify({ action: "create" }));
       if (!alive() || !created?.ok || typeof created.switchSession !== "string") return false;
       reportTuiSync(created.tuiSynced);
@@ -637,7 +627,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const composerMount = document.getElementById("workspace-studio-composer");
   const composerSend = async ({ sessionID, generation, text, files = [], onProgress = null }) => {
     const run = async () => {
-      if (!active() || !canSend() || pending || opening || sessionID !== root.sessionID ||
+      if (!active() || !canSend() || pending || sessionID !== root.sessionID ||
           generation !== root.generation) return "refused";
       stopFollow();
       const epoch = viewEpoch;
@@ -727,14 +717,14 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   if (liveRail && composer && livePanelsMod?.mountLiveQuestions) {
     questions = livePanelsMod.mountLiveQuestions(composerMount, (scope, payload, current) =>
       withPriority(async () => {
-        if (!active() || !canSend() || !current() || root !== scope || pending || opening) return { status: "refused" };
+        if (!active() || !canSend() || !current() || root !== scope || pending) return { status: "refused" };
         const body = JSON.stringify(payload);
         if (encoder.encode(body).length > 4096) return { status: "too-large" };
         try { return await action(16, body); }
         finally { if (alive()) scheduleChatPoll(200); }
       }));
   }
-  const canWriteQueue = scope => active() && canSend() && scope === root && !pending && !opening;
+  const canWriteQueue = scope => active() && canSend() && scope === root && !pending;
   if (liveRail && composer && livePanelsMod?.mountLiveQueue) {
     queue = livePanelsMod.mountLiveQueue(composerMount, {
       canWrite: canWriteQueue,
@@ -782,7 +772,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     const generation = readGeneration;
     const current = () => reading ? readReady(1) && generation === readGeneration
       : sample === null ? active() : currentFollow(sample);
-    if (!current() || switching || opening || (reading ? reads.has(1) : pending !== null)) return;
+    if (!current() || switching || (reading ? reads.has(1) : pending !== null)) return;
     const scope = root;
     const ticket = first ? transcript.begin() : transcript.beginRefresh() ?? transcript.begin();
     if (ticket === null) return;
@@ -918,75 +908,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     }, wait);
   }
 
-  function show(original) {
-    stopFollow();
-    // Neither view is moved, reloaded, or given the other's draft.
-    mount.hidden = mount.inert = original;
-    frameHost.hidden = frameHost.inert = !original;
-    chat.setAttribute("aria-pressed", String(!original));
-    stock.setAttribute("aria-pressed", String(original));
-    viewStatus.textContent = original
-      ? "Original OpenCode is visible. Your Chat draft stays in Chat."
-      : stockMounted
-        ? "Chat is visible. The hidden Original OpenCode frame keeps its own draft."
-        : "Chat is visible. Original OpenCode has not been opened.";
-    controls();
-    (original ? chat : stock).focus();
-  }
-
-  chat?.addEventListener("click", event => {
-    if (event.isTrusted && alive() && !pending &&
-        !opening && stockMounted && mount.hidden) show(false);
-  });
-  stock?.addEventListener("click", async event => {
-    if (!event.isTrusted || !active() || opening ||
-        (pending && !(stockMounted && followingRead()))) return;
-    if (stockMounted) {
-      if (stockFrame.parentNode === frameHost && stockFrame.contentWindow) show(true);
-      return;
-    }
-    if (attempted) return;
-    stopFollow(); // Do not race an automatic read with the first stock mount.
-    attempted = opening = true;
-    controls();
-    viewStatus.textContent = "Opening Original OpenCode for this same session…";
-    const wait = new AbortController();
-    const cancel = () => wait.abort();
-    controller.signal.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(cancel, 60000);
-    try {
-      const frame = stockFrame = document.createElement("iframe");
-      frame.title = "Original OpenCode";
-      frame.width = "100%";
-      frame.height = "460";
-      const ready = once(window, "message", e =>
-        e.origin === nativeOrigin && e.source === frame.contentWindow &&
-        typeof e.data?.originalNonce === "string" && word32.exec(e.data.originalNonce)?.[0] === e.data.originalNonce,
-        wait.signal);
-      const loaded = once(frame, "load", () => true, wait.signal);
-      frame.src = originalFrameURL;
-      frameHost.append(frame);
-      const [{ data: { originalNonce } }] = await Promise.all([ready, loaded]);
-      const proof = encode(await sign(key, "oc-box/studio-manager/original-mount/v1\0", decode(originalNonce)));
-      const owns = () => active() && !wait.signal.aborted && frame.parentNode === frameHost && frame.contentWindow;
-      if (!owns()) throw new TypeError();
-      const mounted = once(frame, "load", () => true, wait.signal);
-      frame.contentWindow.postMessage({ originalNonce, originalProof: proof }, nativeOrigin);
-      await mounted;
-      // Load is just a scheduling hint, not proof the checked entry was sent.
-      if (!owns() || (await action(3))?.mounted !== true || !owns()) throw new TypeError();
-      stockMounted = true;
-    } catch {
-      if (alive()) viewStatus.textContent = "Original OpenCode could not be confirmed. Chat remains available.";
-    } finally {
-      cancel();
-      clearTimeout(timer);
-      controller.signal.removeEventListener("abort", cancel);
-      opening = false;
-      if (stockMounted) show(true);
-      else controls();
-    }
-  });
   const listenerOptions = { signal: controller.signal };
   window.addEventListener("popstate", stopFollow, listenerOptions);
   window.addEventListener("hashchange", stopFollow, listenerOptions);
@@ -1020,7 +941,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     mount.hidden = true;
   }, { once: true });
   refresh.addEventListener("click", event => {
-    if (!event.isTrusted || !active() || pending || opening) return;
+    if (!event.isTrusted || !active() || pending) return;
     stopFollow();
     void load(false);
   });
@@ -1043,16 +964,16 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       return action(kind, text);
     }
     if (priority) {
-      return withPriority(() => (!alive() || pending || opening) ? null : action(kind, text));
+      return withPriority(() => (!alive() || pending) ? null : action(kind, text));
     }
     if (priorityOps > 0) return null;
     if (wait) {
       const dl = performance.now() + 3000;
-      while ((pending || opening) && alive() && priorityOps === 0 && performance.now() < dl) {
+      while (pending && alive() && priorityOps === 0 && performance.now() < dl) {
         await waitForIdle(Math.max(50, dl - performance.now()));
       }
     }
-    if (!alive() || priorityOps > 0 || pending || opening) return null;
+    if (!alive() || priorityOps > 0 || pending) return null;
     return action(kind, text);
   }
 
@@ -1074,7 +995,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       stopFollow();
       const prev = root;
       try {
-        if (pending || opening) throw new TypeError();
+        if (pending) throw new TypeError();
         const value = await action(4, nextID);
         if (!alive() || seq !== switchSeq) return;
         if (value?.sessionID !== nextID) throw new TypeError();
@@ -1155,7 +1076,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           }
         },
         openLayout: () => { if (mainEl.dataset.layout === "manager") applyStudioLayout("studio"); },
-        canOpen: () => !pending && !opening && !switching,
+        canOpen: () => !pending && !switching,
       });
     }
   }
@@ -1199,7 +1120,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   chatChoice.hidden = false;
   mount.hidden = mount.inert = false;
   frameHost.hidden = frameHost.inert = true;
-  if (viewStatus) viewStatus.textContent = "Chat is visible. Original OpenCode has not been opened.";
   controls();
   composer?.refresh();
   scheduleQueuePoll(0);
@@ -1307,12 +1227,8 @@ async function enroll() {
     const approvalRequired = readOnly || sendOnly;
     let chatKey;
     const autoPanels = approval.dataset.autoPanels === "true";
-    const confirmOnly = chatMode || autoPanels;
     const session = chatChoice?.dataset.session;
-    if (chatChoice) {
-      if (/^ses[A-Za-z0-9_-]{1,125}$/u.exec(session)?.[0] !== session ||
-          (!autoPanels && ["studio-open-chat", "studio-open-stock", "studio-view-status"].some(id => !document.getElementById(id)))) throw new TypeError();
-    }
+    if (chatChoice && /^ses[A-Za-z0-9_-]{1,125}$/u.exec(session)?.[0] !== session) throw new TypeError();
     if (autoPanels && launch) launch.textContent = "Loading Studio modules…";
     const [chatModules, settings, livePanelsMod, slashMod, terminal] = await Promise.all([
       chatChoice
@@ -1363,8 +1279,8 @@ async function enroll() {
       current();
     }
     const frame = document.createElement("iframe");
-    frame.title = "Original Studio workspace";
-    frame.hidden = confirmOnly;
+    frame.title = "Studio workspace link";
+    frame.hidden = true;
     const tlsRetryAbort = new AbortController();
     let committedValue = null;
     let navLoadDone = false;
@@ -1467,11 +1383,10 @@ async function enroll() {
       await post(endpoint, `slot=${slot}&commitment=${commitment}&proof=${pin}`), endpoint, current);
     current();
     if (frame.parentNode !== frameHost || !frame.contentWindow) throw new TypeError();
-    const nextLoad = confirmOnly ? once(window, "message", event =>
+    const nextLoad = once(window, "message", event =>
       event.origin === nativeOrigin && event.source === frame.contentWindow &&
-      event.data?.slot === slot && event.data?.chatReady === true, controller.signal)
-      : once(frame, "load", () => true, controller.signal);
-    frame.contentWindow.postMessage({ slot, binding, view: confirmOnly ? "chat" : "stock" }, nativeOrigin);
+      event.data?.slot === slot && event.data?.chatReady === true, controller.signal);
+    frame.contentWindow.postMessage({ slot, binding, view: "chat" }, nativeOrigin);
     await nextLoad;
     current();
     if (frame.parentNode !== frameHost) throw new TypeError();
@@ -1490,17 +1405,17 @@ async function enroll() {
         reply.headers.get("cache-control") !== "no-store" || reply.headers.has("content-length") ||
         reply.headers.has("content-type") || reply.headers.has("content-encoding")) throw new TypeError();
     proofSent = true;
-    if (confirmOnly) frame.remove();
+    frame.remove();
     if (chatMode) {
-      if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, false, false, autoPanels, livePanelsMod, slashMod);
+      if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, currentPage, false, false, autoPanels, livePanelsMod, slashMod);
     }
     const mainEl = document.querySelector("main");
     if (mainEl && mainEl.dataset.studioRail !== "true" && typeof PointerEvent === "function") {
       const gutterAt = x => {
         if (window.innerWidth < 1120) return null;
-        const mid = document.getElementById("studio-chat-choice")?.getBoundingClientRect();
+        const mid = document.getElementById("studio-chat")?.getBoundingClientRect();
         const right = tabs.getBoundingClientRect();
-        if (mid && right.width > 0 && x >= mid.right - 5 && x <= right.left + 5) return "right";
+        if (mid && mid.width > 0 && right.width > 0 && x >= mid.right - 5 && x <= right.left + 5) return "right";
         return null;
       };
       mainEl.addEventListener("pointermove", ev => {
@@ -1534,7 +1449,7 @@ async function enroll() {
       ? "Studio workspace verified. Loading panels…"
       : "Manager document verified. Type APPROVE in the launcher terminal, then select Show approved panels here.";
     offerApprovedPanels(view, currentPage, settingsView, approvalRequired
-      ? () => { chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, readOnly, sendOnly); }
+      ? () => { chatApi = offerChat(chatModules, chatKey, session, currentPage, readOnly, sendOnly); }
       : null, autoPanels, navActions => chatApi?.syncManagerNav?.(navActions),
     kind => chatApi?.handleLivePanel?.(kind) === true);
   } finally {

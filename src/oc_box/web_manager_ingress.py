@@ -983,11 +983,11 @@ def _validate_chat_prefix(
     live_attach_chat,
     factory=False,
 ):
-    if not 1 <= kind <= 25 or 20 <= kind <= 23:  # 20-23 are retired
+    if not 1 <= kind <= 25 or kind == 3 or 20 <= kind <= 23:  # retired numbers
         raise IngressError()
-    if read_only_chat and kind not in (1, 3):
+    if read_only_chat and kind != 1:
         raise IngressError()
-    if send_only_chat and kind not in (1, 2, 3):
+    if send_only_chat and kind not in (1, 2):
         raise IngressError()
     if kind in (7, 9) and (not manager_settings or read_only_chat or send_only_chat):
         raise IngressError()
@@ -1012,7 +1012,7 @@ def _validate_chat_prefix(
         raise IngressError()
     if kind in (24, 25) and not factory:
         raise IngressError()
-    if kind in (1, 3, 5, 6, 8, 10, 12, 17) and size != _CHAT_HEADER:
+    if kind in (1, 5, 6, 8, 10, 12, 17) and size != _CHAT_HEADER:
         raise IngressError()
     if (
         kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 24, 25)
