@@ -1102,11 +1102,12 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
             ):
                 expect_command_refusal(lambda: reader.command(command))
 
-            expected_ids = child_ids | {parent, independent}
+            # Agents' conversations stay untouched in the source and are not copied.
+            expected_ids = {parent, independent}
             if foreground:
                 expected_ids.add(foreground_ident)
             exports, pending_ids = {}, set()
-            for ident in expected_ids:
+            for ident in child_ids | expected_ids:
                 try:
                     exports[ident] = bridge.checked_export(fresh, ident)
                 except bridge.FixedError as error:
@@ -1188,6 +1189,14 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
             for ident, exported in exports.items():
                 expected = box.archive_session(exported, data)
                 saved = path.parent / "history" / (expected["info"]["id"] + ".json")
+                if ident in child_ids:
+                    require(
+                        not saved.exists()
+                        and ident not in state["host_sessions"]
+                        and bridge.checked_export(fresh, ident) == exported,
+                        "Reader copied or changed a retained agent transcript.",
+                    )
+                    continue
                 require(
                     box.read_json(saved) == expected
                     and bridge.checked_export(fresh, ident) == exported,
