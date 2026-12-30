@@ -221,7 +221,7 @@ export const APPLY_TEXT = {
   "write-mismatch": "The changes are not the ones you read. Read the results again.",
   "round-mismatch": "A round has run since you read these results. Read them again.",
   "not-appliable": "These changes cannot be applied now. Read the run's results.",
-  "ack-required": "Confirm everything this apply asks you to before applying.",
+  "ack-required": "Confirm the flagged files, replaced checks, review objections and warnings before applying.",
 }
 // The host answers an apply once its confirmation is gone, so the next key may
 // act. With no answer it may still be up.
