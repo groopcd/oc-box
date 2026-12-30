@@ -1236,7 +1236,7 @@ class EmbeddedCodeTests(unittest.TestCase):
                 ("glob", (("10.5.0", False), ("14.0.5", False), ("14.0.6", True))),
                 (
                     "minimatch",
-                    (("11.0.1", False), ("11.0.9", False), ("11.0.10", True)),
+                    (("11.0.1", False), ("11.0.24", False), ("11.0.25", True)),
                 ),
                 (
                     "cross-spawn",

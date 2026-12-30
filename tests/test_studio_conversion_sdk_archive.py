@@ -23,7 +23,7 @@ _VERSIONS = {
     _PLUGIN: "2.4.1",
     _NESTED + "/cross-spawn": "6.0.8",
     "node_modules/cross-spawn": "7.1.1",
-    _NESTED + "/minimatch": "11.0.10",
+    _NESTED + "/minimatch": "11.0.25",
     _NESTED + "/glob": "14.0.6",
     _NESTED + "/tar": "8.2.3",
 }
