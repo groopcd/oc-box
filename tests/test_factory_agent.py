@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock
 import unittest.mock
 from pathlib import Path
 
@@ -1263,6 +1264,18 @@ class AgentStepTests(AgentFixture):
         self.assertEqual(home.output, b"/nonexistent\n")
         cut = agent.run_step(["sh", "-c", "seq 1000"], limit=100)
         self.assertEqual((cut.output, cut.truncated), (b"", True))
+        with tempfile.TemporaryFile() as sink:
+            sunk = agent.run_step(["echo", "to disk"], sink=sink)
+            self.assertEqual(sunk, (0, b"", False))
+            sink.seek(0)
+            self.assertEqual(sink.read(), b"to disk\n")
+        with tempfile.TemporaryFile() as sink:
+            over = agent.run_step(["yes"], sink=sink, limit=100_000, timeout=30)
+            self.assertTrue(over.truncated)
+            self.assertLessEqual(sink.tell(), 100_000)
+        full = Mock(write=Mock(side_effect=OSError(28, "No space left on device")))
+        with self.assertRaises(OSError):
+            agent.run_step(["yes"], sink=full, timeout=30)
         tail = agent.run_step(
             ["sh", "-c", "seq 1000; echo oops >&2"], limit=100, tail=True
         )

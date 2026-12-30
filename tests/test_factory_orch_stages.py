@@ -93,6 +93,7 @@ class PlainAgent:
         limit=64 * 1024,
         tail=False,
         system=False,
+        sink=None,
     ):
         try:
             done = subprocess.run(
@@ -108,6 +109,9 @@ class PlainAgent:
             return factory_agent.StepResult(None, b"", False)
         cut = len(done.stdout) > limit
         output = done.stdout[-limit:] if tail else b"" if cut else done.stdout
+        if sink is not None and not cut:
+            sink.write(output)
+            output = b""
         return factory_agent.StepResult(done.returncode, output, cut)
 
     def prepare(self, commands, *, timeout):
@@ -183,6 +187,7 @@ class Context:
         self.results, self.behaviour = [], agents or {}
         self.reports = {}
         self.published, self.prompts, self.outputs, self.warnings = [], {}, {}, []
+        self.over = []  # the limits results were said to be over
         self.details, self.stop = [], False
 
     def engine(self, op, args, timeout):
@@ -225,6 +230,9 @@ class Context:
 
     def warn(self, code):
         self.warnings.append(code)
+
+    def over_limit(self, text):
+        self.over.append(text)
 
     def check_output(self, name, text):
         assert protocol.is_text(text, protocol.OUTPUT_TAIL, lines=True)
@@ -1690,6 +1698,35 @@ class OldResultTests(unittest.TestCase):
         # The state goes last, and a failed write leaves nothing behind.
         self.assertEqual(self.names(self.run_dir), ["combined.bundle"])
         self.assertEqual(engine_stages._state(self.engine), {"head": "old"})
+
+
+class LimitTests(SeamFixture):
+    def test_the_limit_a_result_is_over_is_named(self):
+        ctx = self.context(FIRST)  # two files, more than twenty bytes each way
+        for name, constant, low in (
+            ("files", "MAX_ENTRIES", 1),
+            ("content", "MAX_CONTENT", 8),
+            ("diff", "_DIFF_LIMIT", 20),  # the hunks alone, in the sandbox
+            ("diff", "_DIFF_LIMIT", 120),  # with the headers, in the engine
+            ("bundle", "_BUNDLE_LIMIT", 20),
+        ):
+            with self.subTest(name, low=low), patch.object(
+                engine_stages, constant, low
+            ):
+                outcome = stages.run_combine_and_verify(ctx)
+                self.assertEqual(outcome, ("failed", "artifact", None))
+                self.assertEqual(ctx.over[-1], protocol.RESULT_LIMITS[name])
+        self.assert_checkout_untouched()
+
+    def test_the_sentences_name_the_numbers_in_use(self):
+        texts = protocol.RESULT_LIMITS
+        self.assertIn(f"{engine_stages.MAX_ENTRIES:,} files", texts["files"])
+        for name, size in (
+            ("content", engine_stages.MAX_CONTENT),
+            ("diff", engine_stages._DIFF_LIMIT),
+            ("bundle", engine_stages._BUNDLE_LIMIT),
+        ):
+            self.assertIn(f"{size >> 20} MiB", texts[name])
 
 
 class ApplyOutcomeTests(SeamFixture):

@@ -300,6 +300,13 @@ CATALOG_STATES = ("loading", "ready", "failed")
 TRANSCRIPT_KINDS = ("prompt", "reply", "tool", "note", "status")
 
 # ---- fixed wording shared by the surfaces -------------------------------------
+# Which limit a result is over, by the engine's word for it.
+RESULT_LIMITS = {
+    "files": "The changes touch more than 20,000 files.",
+    "content": "The changed files hold more than 128 MiB, before or after.",
+    "diff": "The diff of the changes is over 8 MiB, too large to show.",
+    "bundle": "The builders' commits are over 256 MiB as Git data.",
+}
 REASON_TEXT = {
     "plan": "The planner did not return a usable plan.",
     "model": "The chosen model could not be used.",

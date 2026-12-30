@@ -997,6 +997,7 @@ class Agent:
         tail=False,
         stdin=None,
         stops=None,
+        sink=None,
         **spec,
     ):
         """Run one command to completion inside the sandbox.
@@ -1016,11 +1017,25 @@ class Agent:
                 stderr=subprocess.STDOUT if tail else subprocess.DEVNULL,
             )
             self._steps.add(process)
-        output, cut = bytearray(), []
+        output, cut, failed = bytearray(), [], []
 
         def drain():
+            written = 0
             with process.stdout:  # only this thread ever touches the stream
                 for chunk in iter(lambda: process.stdout.read1(65536), b""):
+                    if sink is not None:
+                        written += len(chunk)
+                        if written > limit or failed:
+                            if written > limit:
+                                cut.append(True)
+                            process.terminate()
+                            continue
+                        try:
+                            sink.write(chunk)
+                        except OSError as error:  # a full disk
+                            failed.append(error)
+                            process.terminate()
+                        continue
                     output.extend(chunk)
                     if len(output) > limit:
                         cut.append(True)
@@ -1042,6 +1057,8 @@ class Agent:
             self._reap(spec["gid"])
             reader.join(30)
         self._check_stopped(stops)
+        if failed:
+            raise failed[0]
         return status, bytes(output), bool(cut)
 
     def _check_opencode(self):
@@ -1224,6 +1241,7 @@ class Agent:
         limit=_OUTPUT_LIMIT,
         tail=False,
         system=False,
+        sink=None,
     ):
         """Run one offline command in the agent's copy, inside its sandbox.
 
@@ -1231,7 +1249,8 @@ class Agent:
         ``stdin`` is bytes or a file. With ``tail`` the last ``limit`` bytes are
         kept, errors included. Otherwise more than ``limit`` bytes kills the
         command and drops the output: check ``truncated`` before the status,
-        which can still be 0. The output is untrusted.
+        which can still be 0. The output is untrusted. With ``sink``, a binary
+        file, it goes there instead and is not returned.
         """
         self._require("ready", "stopped")
         if not (
@@ -1251,6 +1270,7 @@ class Agent:
                 timeout=timeout,
                 limit=limit,
                 tail=tail,
+                sink=sink,
             )
         return StepResult(status, output if tail or not cut else b"", cut)
 
