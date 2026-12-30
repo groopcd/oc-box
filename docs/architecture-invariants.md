@@ -1667,6 +1667,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   view. For native releases returning a JSON pairing token, keep the
   native token server-side and issue a listener-local HttpOnly cookie. Keep the
   selected root, asset bounds, and owner checks in place for restricted Studio.
+  Restricted Studio never forwards a selection change. The native view's model
+  request before Send is answered locally, and only when it would change nothing
+  (same provider and model, default variant).
 - **Saved tab membership (`native_tabs.py`, `workspace_service.py`)**: No private
   native-store seeding, asset patches, or nested wrappers. Preserve
   authenticated `/auth/` routing and native cookie/Origin checks.

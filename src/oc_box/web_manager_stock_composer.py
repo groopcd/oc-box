@@ -368,6 +368,19 @@ def request(site, profile, cookie, choice, *, auth_header=None):
     return head.encode("ascii") + choice.raw
 
 
+UNCHANGED = (
+    b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+)
+
+
+def already_selected(choice, detail):
+    # The setter takes no variant here, so it would reset any other one.
+    return choice.kind == "model" and detail.get("model") in (
+        choice.value,
+        {**choice.value, "variant": "default"},
+    )
+
+
 def check_ack(raw, site):
     status, headers, body = native._reply(raw, max_body=0)
     optional = {

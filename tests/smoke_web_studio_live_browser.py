@@ -184,7 +184,8 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "Mock",
                 "options": {{"baseURL": f"http://127.0.0.1:{{prov_port}}/v1", "apiKey": "test-key"}},
-                "models": {{"mock-model": {{"name": "Mock Model"}}}},
+                "models": {{"mock-model": {{"name": "Mock Model"}},
+                           "mock-other": {{"name": "Mock Other"}}}},
             }}
         }},
         "model": "mockprov/mock-model",
@@ -401,6 +402,34 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
 """
 
 
+# Ask for the current model, another model and, without Send, a prompt.
+_ORIGINAL_SETTERS = """async sendOnly => {
+  const session = `/api/session/${location.pathname.split('/').pop()}`;
+  const post = async (suffix, body) => {
+    try {
+      const reply = await fetch(session + suffix, {
+        method: 'POST', headers: {'content-type': 'application/json'},
+        body: JSON.stringify(body)});
+      return [reply.status, await reply.text()];
+    } catch { return null; }
+  };
+  const model = id => ({model: {id, providerID: 'mockprov'}});
+  // Selection needs the view's one event stream; the native app may hold it.
+  const events = new AbortController();
+  fetch('/api/event', {signal: events.signal})
+    .then(reply => reply.body.getReader().read()).catch(() => {});
+  let same = null;
+  for (let attempt = 0; attempt < (sendOnly ? 20 : 1) && same === null; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    same = await post('/model', model('mock-model'));
+  }
+  const replies = [same, await post('/model', model('mock-other'))];
+  if (!sendOnly) replies.push(await post('/prompt', {text: 'refused', delivery: 'queue'}));
+  events.abort();
+  return replies;
+}"""
+
+
 def _measure_terminal(page) -> dict:
     return page.evaluate(
         """() => {
@@ -608,6 +637,22 @@ def run_browser_smoke(
                     )
                     assert layout["cardBottom"] <= 900, layout
                     assert not page_errors, page_errors
+                    # Requests from the Original view's own origin get no setters.
+                    # This holds even where the native app itself cannot render.
+                    stock = page.locator("#studio-open-stock")
+                    stock.click()
+                    expect(stock).to_have_attribute("aria-pressed", "true", timeout=60_000)
+                    frame = page.locator(
+                        'iframe[title="Original OpenCode"]'
+                    ).element_handle().content_frame()
+                    replies = frame.evaluate(_ORIGINAL_SETTERS, send_only)
+                    if send_only:
+                        same, other = replies
+                        assert same == [204, ""], replies
+                        assert other and other[0] == 400, replies
+                        assert "did not forward" in other[1], replies
+                    else:
+                        assert replies == [None, None, None], replies
                     return {
                         "browser": browser_name,
                         "version": browser_version,
