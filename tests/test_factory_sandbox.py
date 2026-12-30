@@ -1367,8 +1367,9 @@ class KernelSandboxTests(SandboxCase):
         )
         output, errors = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 0, errors.decode())
-        # /proc still numbers processes as outside: tools that look up their own
-        # or a child's ID there (ps, pkill, psutil) do not work in the sandbox.
+        # /proc still numbers processes as outside: what looks up the launch's own
+        # or a child's ID there (psutil, sometimes ps) fails, and what pgrep finds
+        # is not what a signal reaches.
         self.assertEqual(output.decode().split(), ["143", "-15", "unknown", "False"])
 
     def test_a_failed_launch_says_which_step_and_why(self):

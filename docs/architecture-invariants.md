@@ -549,7 +549,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     and killing processes; it also ends when the coordinator or launcher dies.
     Confirm that no thread is left before collecting or removing its folder, and
     keep the folder if that cannot be confirmed. `/proc` keeps outer process IDs
-    (a new one cannot be mounted), so `ps`, `pkill` and `psutil` fail inside.
+    (a new one cannot be mounted): `pgrep` lists them, while `pkill`, `psutil`
+    on the launch's own processes and sometimes `ps` fail inside.
   - `stop` may come from another thread: every launch takes the same lock, and a
     command it kills makes its operation raise instead of returning a result.
   - An agent whose copy holds other agents' work (any `source`: reviewers, the

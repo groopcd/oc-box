@@ -3857,8 +3857,12 @@ provider's usage page.
 
 Inside an agent's sandbox:
 
-   • ‘ps’, ‘pkill’ and libraries such as ‘psutil’ fail, so tests that
-     use them fail.
+   • ‘/proc’ numbers processes as the workspace does, not as the sandbox
+     does.  ‘pgrep’ and ‘pidof’ work and list the workspace's processes,
+     but ‘pkill’, or ‘kill’ with an ID read there, does not end the
+     process meant.  ‘ps’ may fail, and ‘psutil’ fails for the sandbox's
+     own processes, so tests that rely on these can fail.  A shell's
+     ‘$!’ and a program's handle on its own child work.
    • There are no new pseudo-terminals, no ‘/dev/tty’ and no GPU, KVM or
      other special devices, and no mounting, new namespaces or
      containers.
@@ -9208,20 +9212,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options312602
-Node: Lifecycle and persistence421831
-Node: Distribution images425512
-Node: Sessions and recovery431171
-Node: Devices and host permissions438841
-Node: Resource reports441198
-Node: Configuration and environment444178
-Node: Files465369
-Node: Exit status476367
-Node: Examples477775
-Node: Troubleshooting479943
-Node: Installation and manuals495606
-Node: Authors and license506397
-Node: See also507004
+Node: Options312944
+Node: Lifecycle and persistence422173
+Node: Distribution images425854
+Node: Sessions and recovery431513
+Node: Devices and host permissions439183
+Node: Resource reports441540
+Node: Configuration and environment444520
+Node: Files465711
+Node: Exit status476709
+Node: Examples478117
+Node: Troubleshooting480285
+Node: Installation and manuals495948
+Node: Authors and license506739
+Node: See also507346
 
 End Tag Table
 
