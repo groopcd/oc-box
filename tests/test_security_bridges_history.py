@@ -1444,7 +1444,11 @@ class TestL05HistoryReaderDatabaseHardening(unittest.TestCase):
             # Group-writable parent directory must refuse.
             real_dir.chmod(0o770)
             try:
-                with self.assertRaises(history_reader.Refusal) as raised:
+                with (
+                    # A group that others are in.
+                    patch.object(history_reader, "_group_is_own", return_value=False),
+                    self.assertRaises(history_reader.Refusal) as raised,
+                ):
                     history_reader._check_database(db)
                 self.assertEqual(raised.exception.category, "database-unsafe")
             finally:
@@ -1487,6 +1491,7 @@ class TestL05HistoryReaderDatabaseHardening(unittest.TestCase):
                 sidecar.chmod(0o660)
                 with (
                     self.subTest(suffix=suffix, kind="group-writable"),
+                    patch.object(history_reader, "_group_is_own", return_value=False),
                     self.assertRaises(history_reader.Refusal) as raised,
                 ):
                     history_reader._check_database(db)

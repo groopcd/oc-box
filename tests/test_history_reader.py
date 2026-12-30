@@ -1217,11 +1217,14 @@ class JobMetadataGuardTests(unittest.TestCase):
         external.unlink()
         reader._check_24_blobs(root, deadline)
 
-        # Group/world-writable 64-hex blob must refuse.
+        # Write for everyone, or for a group others are in, must refuse.
         for mode in (0o660, 0o602):
             with self.subTest(mode=oct(mode)):
                 hashed.chmod(mode)
-                with self.assertRaisesRegex(reader.Refusal, "blob-state"):
+                with (
+                    patch.object(reader, "_group_is_own", return_value=False),
+                    self.assertRaisesRegex(reader.Refusal, "blob-state"),
+                ):
                     reader._check_24_blobs(root, deadline)
         hashed.chmod(0o600)
 

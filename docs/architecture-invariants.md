@@ -280,6 +280,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## OpenCode runtime, service, history sync, and recovery
 
+- **Group write on history storage** counts only when someone else could use it
+  (`history_reader._writable_by_others`). Accept it only for the account's own
+  primary group, with no other member or account in it, names listed by local
+  sources alone, and no access list. Anything unsure refuses; write for
+  everyone always refuses. Checks on the private runtime, system configuration
+  and purge markers stay strict.
+
 - **`opencode_compat.py` / `opencode_v2_io.py`**: Version-specific 1.x/2.x CLI,
   native transcripts, private V2 service leases, and credential refresh.
   Preserve V1 database/history; never save forwarded vault env in service config
