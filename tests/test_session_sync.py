@@ -2062,6 +2062,7 @@ class SessionSyncTests(unittest.TestCase):
             if "delete" in words:
                 self.assertIn(ident, copies, "deleted a copy that is not there")
                 deleted.append(ident)
+                copies.pop(ident)
                 return self.result(None)
             if ident in broken:
                 missing.stderr = "private-host-failure"
@@ -2116,21 +2117,25 @@ class SessionSyncTests(unittest.TestCase):
                 self.assertIn(f"`{export} ID > ID.json`", written)
                 (parent,) = [l for l in lines if host.idents["parent"] in l]
                 self.assertIn("child conversations", parent)
-                # 2.x says for certain that a copy is gone; 1.x cannot.
-                self.assertEqual(
-                    host.idents["gone"] in shown, version.startswith("1.")
-                )
+                # A copy that is not there is said so, not silently passed over.
+                self.assertIn(host.idents["gone"], shown)
                 self.assertNotIn(host.idents["clean"], shown)
 
-    def test_purge_deletes_nothing_when_a_host_copy_cannot_be_checked(self):
+    def test_purge_stops_at_a_host_copy_it_cannot_check_and_can_be_run_again(self):
         host = self.purge_host("2.2.6")
         host.broken.add(host.idents["written"])
-        with self.assertRaisesRegex(box.BoxError, "Nothing was deleted") as raised:
+        with self.assertRaisesRegex(box.BoxError, "kept the workspace") as raised:
             host.purge()
         self.assertIn(host.idents["written"], str(raised.exception))
         self.assertNotIn("private-", str(raised.exception))
-        self.assertEqual(host.deleted, [])
+        # Only the copy checked before it was deleted.
+        self.assertEqual(host.deleted, [host.idents["clean"]])
         self.assertTrue(self.path.exists())
+        host.broken.clear()
+        shown = host.purge()
+        self.assertEqual(host.deleted, [host.idents["clean"]])
+        self.assertIn(host.idents["clean"], shown)
+        self.assertFalse(self.path.exists())
 
     def test_v1_stale_unrecorded_copy_is_replaced_whole(self):
         host = self.v1_host()

@@ -2670,7 +2670,7 @@ oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
 
 @section --delete-sessions
 
-Purge-only. Delete recorded host archive session copies as well as environment resources. Project files remain unless @code{--all} is used. It never deletes an original host source conversation merely because that conversation was imported into this workspace. Refused for standalone workspaces, which have no host archives, and for runtime-guarded workspaces. A host copy whose last write @code{oc-box} did not verify is kept. So is one holding messages written on the host, or with child conversations there; they are named. Every copy is checked before any is deleted, and if one cannot be checked, nothing is deleted and the workspace is kept. Example: @code{oc-box purge --workspace WORKSPACE_ID --delete-sessions}.
+Purge-only. Delete recorded host archive session copies as well as environment resources. Project files remain unless @code{--all} is used. It never deletes an original host source conversation merely because that conversation was imported into this workspace. Refused for standalone workspaces, which have no host archives, and for runtime-guarded workspaces. A host copy whose last write @code{oc-box} did not verify is kept. So is one holding messages written on the host, or with child conversations there; they are named. Each copy is checked just before it is deleted, and if one cannot be checked, purge stops there and keeps the workspace. Example: @code{oc-box purge --workspace WORKSPACE_ID --delete-sessions}.
 
 @section --all
 
