@@ -195,11 +195,12 @@ host commands; oc-box never changes host policy automatically.
 ## Understand V2 conversation archives
 
 Standalone workspaces do not sync history to the host. For host-linked
-workspaces, history synchronization includes paginated root, fork, archived, and child/subagent
-conversations at the workspace's exact internal project directory. Each remains
-a separate host archive; parent/fork provenance is informational metadata, not
-restored permissions or native parent links. Missing sources retain their last
-archives without blocking later conversations. Automatic resume stays root-only.
+workspaces, history synchronization copies the project's main conversations, including forked
+and archived ones, but not the conversations subagents ran. In a git project it also finds those
+moved to other folders of the repository, such as worktrees. Each remains a separate host
+archive; fork provenance is informational metadata, not restored permissions or native parent
+links. Missing sources retain their last archives without blocking later conversations.
+Automatic resume stays with conversations in the project folder.
 
 Incomplete inventories, unsettled exports, and unverifiable imports leave sync
 pending rather than claiming success. Final owner shutdown checks native activity

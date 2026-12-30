@@ -44,6 +44,10 @@ If that says *a source checkout*, oc-box runs straight from a git checkout:
 | `oc-box purge --delete-sessions` | **Deleted** | **Deleted**, and the verified host copies of its conversations (others are kept) | Kept |
 | `oc-box purge --all` | **Deleted** | **Deleted**, and the verified host copies of its conversations (others are kept) | **Deleted** |
 
+Host copies hold main conversations only, not the ones subagents ran (their
+reports are part of the main conversation). On OpenCode 2.x in a git project,
+main conversations moved to other folders, such as worktrees, are copied too.
+
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to
 type part of the workspace ID; never suggest `--yes` to skip that.

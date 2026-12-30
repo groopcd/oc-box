@@ -563,14 +563,16 @@ def stage_3_background_sync_and_quit_handoff(binary, version):
                 assert parent_id not in mid_state["synced"]
                 assert child_id not in mid_state["synced"]
 
-                # Release the child job -> both parent and child settle & sync cleanly!
+                # Release the child job -> the parent settles; agents are not copied.
                 child_job_active.clear()
                 deadline = time.monotonic() + 20.0
                 while time.monotonic() < deadline:
-                    if sync.metrics()["synced_count"] >= 4:
+                    if sync.metrics()["synced_count"] >= 3:
                         break
                     time.sleep(0.05)
-                assert sync.metrics()["synced_count"] == 4, f"metrics={sync.metrics()}"
+                assert sync.metrics()["synced_count"] == 3, f"metrics={sync.metrics()}"
+                time.sleep(0.35)
+                assert child_id not in box.session_state(ws_path)["synced"]
 
                 metrics = sync.stop(timeout=15.0)
             elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -582,18 +584,18 @@ def stage_3_background_sync_and_quit_handoff(binary, version):
                 f"unexpected stderr: {err_buf.getvalue()!r}"
             )
             assert metrics["clean_stop"] is True
-            assert metrics["synced_count"] == 4
+            assert metrics["synced_count"] == 3
             assert metrics["errors"] == 0
 
             # Confirm Quit handoff sees 0 updated sessions left to write!
             final_state = box.session_state(ws_path)
-            assert set(final_state["synced"]) == {s1, s2, parent_id, child_id}
+            assert set(final_state["synced"]) == {s1, s2, parent_id}
             quit_updates_needed = 0
             t_quit0 = time.monotonic()
             with lhs.LiveExportWorker(
                 endpoint, str(project), local=True, version=version
             ) as quit_worker:
-                for sid in (s1, s2, parent_id, child_id):
+                for sid in (s1, s2, parent_id):
                     exp = quit_worker.export(sid)
                     archived = box.archive_session(exp, data, copy_payload=True)
                     aid = archived["info"]["id"]

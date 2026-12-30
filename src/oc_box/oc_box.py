@@ -5657,6 +5657,12 @@ def _validated_v2_inventory(values, data):
             or not valid_session_id(item.get("id"))
             or not isinstance(item.get("location"), dict)
             or opencode_compat.directory({"info": item}) != container_project(data)
+            # Another folder is accepted only as part of the git project.
+            and not (
+                isinstance(item.get("projectID"), str)
+                and item["projectID"]
+                and isinstance(opencode_compat.directory({"info": item}), str)
+            )
             or not isinstance(item.get("time"), dict)
             or not isinstance(item["time"].get("updated"), (int, float))
             or (
@@ -5720,9 +5726,26 @@ def refresh_sessions(path, data, *, inventory=None, _inventory_out=None):
             _inventory_out.extend(values)
         # A complete, successful inventory is authoritative. Retain the last
         # good archives/host associations for deleted or moved-away sources.
-        current = [item["id"] for item in values]
-        present = set(current)
+        # Agents' conversations are not copied; their reports are in the main
+        # one. A checked purge inventory still covers every session.
+        tracked = [
+            item
+            for item in values
+            if inventory is not None or not item.get("parentID")
+        ]
+        current = [item["id"] for item in tracked]
+        covered = set(current)
+        present = {item["id"] for item in values}
         previous = state.get("sessions", [])
+        elsewhere = [
+            item["id"]
+            for item in tracked
+            if opencode_compat.directory({"info": item}) != container_project(data)
+        ]
+        if elsewhere:
+            state["elsewhere"] = elsewhere
+        else:
+            state.pop("elsewhere", None)
         state["missing"] = list(
             dict.fromkeys(
                 [
@@ -5733,19 +5756,19 @@ def refresh_sessions(path, data, *, inventory=None, _inventory_out=None):
             )
         )
         state["sessions"] = list(
-            dict.fromkeys([ident for ident in previous if ident in present] + current)
+            dict.fromkeys([ident for ident in previous if ident in covered] + current)
         )
         if isinstance(state.get("export_digests"), dict):
             state["export_digests"] = {
                 ident: entry
                 for ident, entry in state["export_digests"].items()
-                if ident in present
+                if ident in covered
             }
         if isinstance(state.get("db_hashes"), dict):
             state["db_hashes"] = {
                 ident: entry
                 for ident, entry in state["db_hashes"].items()
-                if ident in present
+                if ident in covered
             }
         state["last"] = roots[0]["id"] if roots else None
     else:
@@ -6068,7 +6091,9 @@ def _eligible_db_hash(
     )
 
 
-def export_container_session(data, ident, *, if_not_match=None, digest_out=None):
+def export_container_session(
+    data, ident, *, if_not_match=None, digest_out=None, moved=False
+):
     if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2:
         kwargs = {"session": ident}
         if if_not_match is not None:
@@ -6096,7 +6121,7 @@ def export_container_session(data, ident, *, if_not_match=None, digest_out=None)
                 raise BoxError("Invalid OpenCode 2.x session export envelope.")
             exported = exported["data"]
         validate_session_export(exported, ident)
-        if opencode_compat.directory(exported) != container_project(data):
+        if not moved and opencode_compat.directory(exported) != container_project(data):
             raise BoxError(
                 "OpenCode 2.x session moved outside this workspace directory."
             )

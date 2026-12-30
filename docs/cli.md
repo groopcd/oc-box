@@ -1008,14 +1008,20 @@ This mode does not finish earlier interrupted work. It leaves unfinished entries
 out in the same way as ordinary `sync`. Use encrypted workspace backup to
 preserve pending private state.
 
-On V2, discovery reads every native API page at the workspace's internal project
-directory, including archived conversations, forks, and linked child/subagent
-sessions. Separate conversations are never merged. Sessions at other locations,
-including nested directories, are outside this exact-directory scope. Automatic
-resume still selects a top-level conversation, not a recently active child.
-A successful complete inventory removes missing/deleted or moved-away sources
-from active export tracking while retaining their last private and host archives.
-An unavailable or invalid inventory is an error, never evidence of deletion.
+On V2, sync copies the project's main conversations, including archived and
+forked ones. Conversations that subagents ran are not copied: what a subagent
+reported back is part of the main conversation. When the project folder is the
+top of a git repository, a main conversation is copied from any folder of that
+repository, so one that moved to a subfolder or a worktree stays covered, even
+after the worktree is removed. Otherwise only conversations in the project folder
+itself are found. Separate conversations are never merged. Automatic resume still
+selects a top-level conversation in the project folder. A successful complete
+inventory removes missing/deleted or moved-away sources from active export
+tracking while retaining their last private and host archives. An unavailable or
+invalid inventory is an error, never evidence of deletion. Subagent copies made
+by earlier versions stay on the host and are no longer updated. Guarded
+`purge --discard-guarded` still copies every conversation, subagents included,
+and refuses while one is outside the project folder.
 
 V2 archives remain independent top-level host conversations. Parent and fork
 provenance is retained in versioned `info.metadata["oc-box.archive"]` annotations,
@@ -3759,7 +3765,9 @@ resume metadata, private recovery exports, and matching project marker.
 Exit its active launcher first. Shared base-image caches and unrelated Podman
 resources are retained; cleanup does not use a global prune.
 
-Default purge retains project files and host archive conversations. It attempts
+Default purge retains project files and host archive conversations. Host
+archives hold main conversations only, so subagent transcripts are deleted with
+the private volume. It attempts
 a final history sync while the project and container exist. If that sync fails,
 the private volume is retained for recovery. If the project was already deleted,
 there is no final sync; the last host archives remain. For a **standalone**
@@ -6967,15 +6975,15 @@ automatically refreshed to a newer remote tag on every launch.
 The live database is private container storage. The normal host database is
 not mounted. For host-linked workspaces, normal exit and `sync` export
 conversations using supported mainline commands, then import namespaced host
-archive IDs with titles prefixed `[oc-box project-name]`. OpenCode 1.x exports
-root conversations; 2.x also exports archived, forked and subagent sessions at
-the project directory, each as a separate archive. Repeated sync refreshes the
-archive copy. Resume uses the original container session, not that archive ID.
+archive IDs with titles prefixed `[oc-box project-name]`. Both versions copy
+main conversations, not the conversations subagents ran. 2.x includes archived
+and forked ones, each as a separate archive, and finds those moved to other
+folders of the project's git repository. Repeated sync refreshes the archive
+copy. Resume uses the original container session, not that archive ID.
 
 This is conversation-history sync, not live replication or a backup against
 disk loss. Host archives omit snapshot stores, running processes, installed
-packages, and files outside the exported transcript; 1.x archives also omit
-separate subagent transcripts.
+packages, files outside the exported transcript, and subagent transcripts.
 New work in a host archive is not merged back automatically. Container/home
 storage normally survives a client crash or reboot; the last uncommitted turn
 can still be lost. Retry missed archival with `oc-box sync`.

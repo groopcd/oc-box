@@ -1143,16 +1143,22 @@ restarted by this mode.  A refusal does not fall back to ordinary
 unfinished entries out in the same way as ordinary ‘sync’.  Use
 encrypted workspace backup to preserve pending private state.
 
-On V2, discovery reads every native API page at the workspace's internal
-project directory, including archived conversations, forks, and linked
-child/subagent sessions.  Separate conversations are never merged.
-Sessions at other locations, including nested directories, are outside
-this exact-directory scope.  Automatic resume still selects a top-level
-conversation, not a recently active child.  A successful complete
-inventory removes missing/deleted or moved-away sources from active
-export tracking while retaining their last private and host archives.
-An unavailable or invalid inventory is an error, never evidence of
-deletion.
+On V2, sync copies the project's main conversations, including archived
+and forked ones.  Conversations that subagents ran are not copied: what
+a subagent reported back is part of the main conversation.  When the
+project folder is the top of a git repository, a main conversation is
+copied from any folder of that repository, so one that moved to a
+subfolder or a worktree stays covered, even after the worktree is
+removed.  Otherwise only conversations in the project folder itself are
+found.  Separate conversations are never merged.  Automatic resume still
+selects a top-level conversation in the project folder.  A successful
+complete inventory removes missing/deleted or moved-away sources from
+active export tracking while retaining their last private and host
+archives.  An unavailable or invalid inventory is an error, never
+evidence of deletion.  Subagent copies made by earlier versions stay on
+the host and are no longer updated.  Guarded ‘purge --discard-guarded’
+still copies every conversation, subagents included, and refuses while
+one is outside the project folder.
 
 V2 archives remain independent top-level host conversations.  Parent and
 fork provenance is retained in versioned
@@ -4173,17 +4179,19 @@ project marker.  Exit its active launcher first.  Shared base-image
 caches and unrelated Podman resources are retained; cleanup does not use
 a global prune.
 
-Default purge retains project files and host archive conversations.  It
-attempts a final history sync while the project and container exist.  If
-that sync fails, the private volume is retained for recovery.  If the
-project was already deleted, there is no final sync; the last host
-archives remain.  For a **standalone** workspace, conversations,
-configuration, and authentication live only in the container's private
-home volume and are not mirrored to host OpenCode: purge skips host
-history sync and permanently deletes that container-local state while
-retaining host project files (unless ‘--all’ is given).  Back up a
-standalone workspace with ‘oc-box backup’ before purging it if you want
-to preserve its conversations, configuration, or auth.
+Default purge retains project files and host archive conversations.
+Host archives hold main conversations only, so subagent transcripts are
+deleted with the private volume.  It attempts a final history sync while
+the project and container exist.  If that sync fails, the private volume
+is retained for recovery.  If the project was already deleted, there is
+no final sync; the last host archives remain.  For a **standalone**
+workspace, conversations, configuration, and authentication live only in
+the container's private home volume and are not mirrored to host
+OpenCode: purge skips host history sync and permanently deletes that
+container-local state while retaining host project files (unless ‘--all’
+is given).  Back up a standalone workspace with ‘oc-box backup’ before
+purging it if you want to preserve its conversations, configuration, or
+auth.
 
 Before removing the active registry, plain purge also retains its
 verified archive JSON files and minimal workspace/project provenance
@@ -7690,18 +7698,19 @@ The live database is private container storage.  The normal host
 database is not mounted.  For host-linked workspaces, normal exit and
 ‘sync’ export conversations using supported mainline commands, then
 import namespaced host archive IDs with titles prefixed ‘[oc-box
-project-name]’.  OpenCode 1.x exports root conversations; 2.x also
-exports archived, forked and subagent sessions at the project directory,
-each as a separate archive.  Repeated sync refreshes the archive copy.
+project-name]’.  Both versions copy main conversations, not the
+conversations subagents ran.  2.x includes archived and forked ones,
+each as a separate archive, and finds those moved to other folders of
+the project's git repository.  Repeated sync refreshes the archive copy.
 Resume uses the original container session, not that archive ID.
 
 This is conversation-history sync, not live replication or a backup
 against disk loss.  Host archives omit snapshot stores, running
-processes, installed packages, and files outside the exported
-transcript; 1.x archives also omit separate subagent transcripts.  New
-work in a host archive is not merged back automatically.  Container/home
-storage normally survives a client crash or reboot; the last uncommitted
-turn can still be lost.  Retry missed archival with ‘oc-box sync’.
+processes, installed packages, files outside the exported transcript,
+and subagent transcripts.  New work in a host archive is not merged back
+automatically.  Container/home storage normally survives a client crash
+or reboot; the last uncommitted turn can still be lost.  Retry missed
+archival with ‘oc-box sync’.
 
 A host archive is a copy of what the workspace reports, not a
 tamper-proof record.  Anything running in the workspace can change its
@@ -9159,20 +9168,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options310047
-Node: Lifecycle and persistence418942
-Node: Distribution images422445
-Node: Sessions and recovery428104
-Node: Devices and host permissions435741
-Node: Resource reports438098
-Node: Configuration and environment441078
-Node: Files462269
-Node: Exit status473267
-Node: Examples474675
-Node: Troubleshooting476843
-Node: Installation and manuals492506
-Node: Authors and license503297
-Node: See also503904
+Node: Options310603
+Node: Lifecycle and persistence419498
+Node: Distribution images423001
+Node: Sessions and recovery428660
+Node: Devices and host permissions436330
+Node: Resource reports438687
+Node: Configuration and environment441667
+Node: Files462858
+Node: Exit status473856
+Node: Examples475264
+Node: Troubleshooting477432
+Node: Installation and manuals493095
+Node: Authors and license503886
+Node: See also504493
 
 End Tag Table
 

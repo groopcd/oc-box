@@ -50,6 +50,8 @@ class Handler(BaseHTTPRequestHandler):
             }
         elif route.path == "/api/session/active":
             value = {"data": {}}
+        elif route.path == "/api/project":
+            value = []
         elif route.path.endswith("/message"):
             messages = (
                 self.server.projected_prefix
@@ -370,7 +372,7 @@ class HistoryExportsTests(unittest.TestCase):
         self.assertNotIn(
             "Session history synced to your normal host", output.getvalue()
         )
-        self.assertEqual(len(self.server.calls), 3 * 7)
+        self.assertEqual(len(self.server.calls), 3 * 8)
 
     def test_only_a_sync_the_user_ran_skips_unfinished_entries_after_a_stop(self):
         self.server.sessions = {"ses_one": self.export("ses_one")}

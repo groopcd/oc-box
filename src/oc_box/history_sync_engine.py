@@ -1369,6 +1369,7 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
         )
         inventory_seconds = time.monotonic() - phase
         counts["sessions"] = len(state.get("sessions", []))
+        moved = frozenset(state.get("elsewhere", ()))
         archives = path.parent / "history"
         archives.mkdir(exist_ok=True, mode=0o700)
         pending = []
@@ -1608,7 +1609,8 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
             ed_map = state.get("export_digests")
             host_map = state.get("host_sessions", {})
             for sid in state.get("sessions", []):
-                if not box.valid_session_id(sid):
+                # Moved conversations are exported one at a time, below.
+                if not box.valid_session_id(sid) or sid in moved:
                     continue
                 if db_snapshot is not None and box._eligible_db_hash(
                     data,
@@ -1705,6 +1707,7 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                     if use_digest_fastpath and ident not in force_reimport
                     else None
                 )
+                elsewhere = {"moved": True} if ident in moved else {}
                 try:
                     if use_digest_fastpath:
                         exported = box.export_container_session(
@@ -1712,9 +1715,12 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                             ident,
                             if_not_match=if_not_match,
                             digest_out=digest_out,
+                            **elsewhere,
                         )
                     else:
-                        exported = box.export_container_session(data, ident)
+                        exported = box.export_container_session(
+                            data, ident, **elsewhere
+                        )
                 except box.HistoryPending as exc:
                     # Keep this session's last good archives and continue with the rest.
                     if (
