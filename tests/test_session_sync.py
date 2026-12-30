@@ -2114,7 +2114,7 @@ class SessionSyncTests(unittest.TestCase):
                 lines = shown.splitlines()
                 (written,) = [l for l in lines if host.idents["written"] in l]
                 self.assertIn("written there", written)
-                self.assertIn(f"`{export} ID`", written)
+                self.assertIn(f"`{export} ID > ID.json`", written)
                 (parent,) = [l for l in lines if host.idents["parent"] in l]
                 self.assertIn("child conversations", parent)
                 # A copy that is not there is said so, not silently passed over.

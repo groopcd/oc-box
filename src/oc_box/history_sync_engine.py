@@ -1107,7 +1107,7 @@ def delete_host_copies(box, path, data):
         (
             written,
             kept + "they hold messages written there",
-            f"Save them with `{export} ID` if needed, then delete them with "
+            f"Save them with `{export} ID > ID.json` if needed, then delete them with "
             "`opencode session delete ID`.",
         ),
         (
