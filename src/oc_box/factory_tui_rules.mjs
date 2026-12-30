@@ -540,6 +540,7 @@ export const WARNING_TEXT = {
   prepare: "Installing dependencies failed; packages may be missing.",
   skipped: "A task was skipped because its agent was stopped.",
   tools: "Agents lack some of your tools; their timelines say which.",
+  "ssh-answer": "A planner's question was answered in the SSH view; the answer is part of the goal.",
   sockets: "Linux here is older than 7.1: agents and checks cannot listen or " +
     "connect on Unix sockets, so what needs that fails, even if the code is right.",
   web: "Reviewer 2 has no web access: your rules refuse webfetch, or this OpenCode has no " +
@@ -929,6 +930,7 @@ export function resultText(run) {
   const lines = run.round ? [one(run.round.text), ""] : []
   lines.push(`Changes · ${counted(result.files_total, "file")}`)
   if (result.moved_from) lines.push(movedText(result.moved_from, run.base))
+  if (run.warnings.includes("ssh-answer")) lines.push(WARNING_TEXT["ssh-answer"])
   for (const file of result.files) {
     const delta = file.added === null || file.removed === null ? "binary" : `+${file.added} -${file.removed}`
     lines.push(`  ${name(file.status)} ${name(file.path)}  ${delta}`)

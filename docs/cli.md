@@ -2871,6 +2871,10 @@ can approve that plan. An answer holds up to 1,000 bytes and reaches only the
 question it was written for. Sent again, after that question was answered or
 skipped or after Factory restarted, it is refused.
 
+Such an answer is marked: the run, its timeline and the apply confirmation say
+that the SSH view answered, and show the question with the answer. After Factory
+restarts they say only that a question was answered there.
+
 **This limits Factory's view, not the phone.** Full Studio also has Chat and a
 terminal in the workspace, where your project is writable. While a window
 offers `/factory`, a program in that terminal can also use the window's channel
@@ -3359,7 +3363,8 @@ the system and has not been tested.
 
 The coordinator saves only run facts, such as state, models, commits and check
 and review verdicts, in `orch-v1.json`, which runs had a check replaced, in
-`replaced-v1.json`, which required checks each result passed, in
+`replaced-v1.json`, which had a planner's question answered over SSH, in
+`ssh-answered-v1.json`, which required checks each result passed, in
 `required-verified.json`, and how many rounds each run had and how the latest
 ended, in `rounds-v1.json`. An earlier release reads a run with a replaced check as
 one whose checks failed, so it cannot apply it. Goals, titles, plans, notes,

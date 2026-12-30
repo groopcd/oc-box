@@ -1503,9 +1503,9 @@ def _save_screenshots(box, ask, selected, folder):
     names chosen here. Nothing is printed to the terminal but the paths: agent
     code drew the pictures."""
     if __package__:
-        from .file_preview_png import normalize
+        from .file_preview_png import validate_canonical
     else:
-        from file_preview_png import normalize
+        from file_preview_png import validate_canonical
 
     pictures, number, count = [], 0, 1
     while number < count:
@@ -1515,7 +1515,8 @@ def _save_screenshots(box, ask, selected, folder):
             pages.append(reply["data"])
             offset, count, size = reply["next"], reply["count"], reply["size"]
         try:
-            png, _ = normalize(base64.b64decode("".join(pages), validate=True))
+            png = base64.b64decode("".join(pages), validate=True)
+            validate_canonical(png)
         except (ValueError, binascii.Error):
             raise box.BoxError("A screenshot is not a safe PNG image.") from None
         number += 1

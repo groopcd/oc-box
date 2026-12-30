@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import tracemalloc
 import unittest
 import zlib
@@ -20,7 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oc_box import factory_cli, factory_engine, factory_engine_stages
+from oc_box import factory_cli, factory_engine, factory_engine_stages, file_preview_png
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_orch_stages as stages
 from oc_box import factory_screenshot as screenshot
@@ -63,14 +64,42 @@ def browser_here(sockets, search=screenshot._SEARCH):
     return False
 
 
-def report(**changes):
+def canonical():
+    """A picture as the sandbox hands it on."""
+    return file_preview_png.normalize(png())[0]
+
+
+def costly_png(side=2048):
+    """A few KiB that take seconds of Python to read: every row asks for the
+    slowest filter."""
+
+    def chunk(kind, body):
+        crc = zlib.crc32(kind + body)
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", crc)
+
+    header = struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0)
+    rows = (b"\x04" + bytes(4 * side)) * side
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(rows, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def report(shots=None, **changes):
+    """The driver's output: a line for each picture, then the report."""
+    if shots is None:
+        shots = [{"size": "200x200", "png": base64.b64encode(png()).decode()}]
     value = {
         "oc_box_screenshot": 1,
         "passed": True,
         "lines": ["HTTP 200"],
-        "shots": [{"size": "200x200", "png": base64.b64encode(png()).decode()}],
+        "sizes": [s["size"] if isinstance(s, dict) else s for s in shots],
+        **changes,
     }
-    return b"noise\n" + json.dumps({**value, **changes}).encode() + b"\n"
+    pictures = [s.get("png", "!") for s in shots if isinstance(s, dict)]
+    return b"noise\n" + "\n".join([*pictures, json.dumps(value)]).encode() + b"\n"
 
 
 class ArgumentTests(unittest.TestCase):
@@ -178,6 +207,78 @@ class ProbeTests(unittest.TestCase):
         passed, lines, _ = screenshot.read_report(output.getvalue().encode())
         self.assertEqual((status, passed), (1, False))
         self.assertEqual(lines, [screenshot.NO_BROWSER[:300]])
+
+
+class UntrustedSizeTests(unittest.TestCase):
+    """What leaves the sandbox costs the engine and the coordinator little memory
+    and time, whatever the page or its server made of it."""
+
+    def test_a_huge_last_line_is_refused_without_being_built(self):
+        output = b"[" + b"{}," * 700_000 + b"{}]\n"
+        tracemalloc.start()
+        try:
+            self.assertIsNone(screenshot.read_report(output))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 3 * len(output))
+
+    def test_the_driver_keeps_pictures_canonical_and_reads_them_itself(self):
+        class Silent:
+            def __init__(self, path, profile, deadline):
+                self.pid = 0
+
+            def call(self, *args):
+                return {}
+
+        taken = base64.b64encode(costly_png(64)).decode()
+
+        def capture(browser, url, width, height, selector, found):
+            found.shots.append(("200x200", taken))
+
+        with open(file_preview_png.__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        for normalizer, kept in (([screenshot.NORMALIZER, source], 2), ([], 0)):
+            output = io.StringIO()
+            with (
+                self.subTest(kept=kept),
+                patch.object(screenshot, "find_browser", lambda *a: "/x/chromium"),
+                patch.object(screenshot, "_Browser", Silent),
+                patch.object(screenshot, "_draws_text", lambda browser: True),
+                patch.object(screenshot, "_start_server", lambda *a: Silent(0, 0, 0)),
+                patch.object(screenshot, "_capture", capture),
+                patch.object(screenshot, "_end", lambda group: None),
+                contextlib.redirect_stdout(output),
+            ):
+                screenshot.main([*normalizer, URL, *SERVER])
+                read = screenshot.read_report(output.getvalue().encode())
+                self.assertEqual(len(read[2]), kept)
+                for _, picture in read[2]:
+                    file_preview_png.validate_canonical(picture)
+
+    def test_the_engine_spends_no_time_reading_a_costly_picture(self):
+        picture = costly_png()
+        self.assertLess(len(picture), 32 * 1024)
+        shot = {"size": "2048x2048", "png": base64.b64encode(picture).decode()}
+        agent = SimpleNamespace(
+            run_step=lambda argv, **options: (0, report(shots=[shot] * 3), False)
+        )
+        argv = [screenshot.NAME, URL, *SERVER]
+        started = time.process_time()
+        reply = factory_engine_stages._screenshot_check(
+            None, agent, {"side": "base", "argv": argv}
+        )
+        self.assertLess(time.process_time() - started, 1.5)
+        self.assertEqual(reply["output"].count("could not be kept"), 3)
+
+    def test_the_coordinator_spends_no_time_reading_one_either(self):
+        data = base64.b64encode(costly_png()).decode()
+        page = {"size": "2048x2048", "data": data, "next": None}
+        ctx = SimpleNamespace(engine=lambda *args, **options: page)
+        started = time.process_time()
+        shots = stages._screenshots(ctx, [screenshot.NAME, URL, *SERVER], {"shots": 3})
+        self.assertLess(time.process_time() - started, 1.5)
+        self.assertEqual(shots, [])
 
 
 class BrowserHereTests(unittest.TestCase):
@@ -408,7 +509,7 @@ class OutputFolderTests(unittest.TestCase):
 
     def save(self, folder):
         def ask(name, payload):
-            data = base64.b64encode(png()).decode()
+            data = base64.b64encode(canonical()).decode()
             return {"size": "200x200", "count": 2, "data": data, "next": None}
 
         box = SimpleNamespace(BoxError=ValueError)
@@ -759,18 +860,18 @@ class FetchTests(unittest.TestCase):
 
         return page
 
-    def test_pages_are_joined_and_the_picture_normalized(self):
-        shots, asked = self.fetch(self.pages(png()), count=99)
-        self.assertEqual(len(shots), protocol.SHOTS)
-        self.assertEqual(shots[0][0], "200x200")
-        self.assertNotIn(b"private", shots[0][1])
+    def test_pages_are_joined_and_only_a_canonical_picture_is_kept(self):
+        shots, asked = self.fetch(self.pages(canonical()), count=99)
+        self.assertEqual(shots, [("200x200", canonical())] * protocol.SHOTS)
         self.assertEqual({args["number"] for args in asked}, {0, 1, 2})
+        # One with metadata, or anything else to decode, is not the sandbox's.
+        self.assertEqual(self.fetch(self.pages(png()))[0], [])
 
     def test_bad_replies_are_dropped(self):
         endless = {"size": "200x200", "data": "AAAA", "next": 1}
         for page in (
             self.pages(b"<svg/>"),
-            self.pages(png(), size="200x200; rm"),
+            self.pages(canonical(), size="200x200; rm"),
             self.pages(png(5000, 1), step=10**6),
             lambda args: {"error": "artifact"},
             lambda args: endless,
@@ -780,7 +881,7 @@ class FetchTests(unittest.TestCase):
             self.assertEqual(self.fetch(page)[0], [])
 
     def test_only_a_screenshot_check_has_pictures(self):
-        shots, asked = self.fetch(self.pages(png()), argv=["make", "test"])
+        shots, asked = self.fetch(self.pages(canonical()), argv=["make", "test"])
         self.assertEqual((shots, asked), ([], []))
 
 

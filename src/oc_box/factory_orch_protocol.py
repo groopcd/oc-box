@@ -155,6 +155,8 @@ SERVICES_FILE = "services.json"
 # The runs whose checks the planner replaced, which ``STATE_FILE`` cannot say.
 REPLACED_FILE = "replaced-v1.json"
 ROUNDS_FILE = "rounds-v1.json"
+# The runs a planner's question of which was answered in the SSH view.
+SSH_ANSWERED_FILE = "ssh-answered-v1.json"
 SERVICES = 32
 # Checks the user requires of every run; only the CLI changes it.
 REQUIRED_FILE = "required-checks.json"
@@ -241,7 +243,15 @@ REASONS = (
 )
 STAGES = ("plan", "build", "combine", "verify", "apply")
 STAGE_STATES = ("waiting", "active", "done", "failed")
-WARNINGS = ("uncommitted", "prepare", "skipped", "tools", "sockets", "web")
+WARNINGS = (
+    "uncommitted",
+    "prepare",
+    "skipped",
+    "tools",
+    "sockets",
+    "web",
+    "ssh-answer",
+)
 _RULES, _RULE_BYTES = 500, 1000
 # The codes of factory_sandbox.REASONS, which also holds their text.
 UNAVAILABLE = (
@@ -318,6 +328,8 @@ WARNING_TEXT = {
     "connect on Unix sockets, so what needs that fails, even if the code is right.",
     "web": "Reviewer 2 has no web access: your rules refuse webfetch, or this "
     "OpenCode has no webfetch tool.",
+    "ssh-answer": "A planner's question was answered in the SSH view; the answer "
+    "is part of the goal.",
 }
 BLOCKER_TEXT = {
     "checks": "A check failed.",

@@ -1200,7 +1200,6 @@ _COMBINED, _SHOWN, _STATE = "combined.bundle", "combined.diff", "combined.json"
 _ROUND, _SLOTS = "round", "results"
 # Screenshots are kept in memory, as they can show secrets; only a reviewer's own
 # copy gets them, and they go with it.
-_SHOT_BYTES = 1024 * 1024  # of one, normalized
 _SHOT_PAGE = 512 * 1024  # base64 characters of one reply
 _SHOWN_SHOTS, _SHOWN_SHOT_BYTES = 6, 3 * 1024 * 1024  # that reviewers get
 
@@ -2461,12 +2460,14 @@ def _browser(engine, args):
 
 def _screenshot_check(engine, agent, args):
     """Run a screenshot check. Its pictures are kept for the combined result
-    only, normalized, and never written to disk."""
+    only, canonical, and never written to disk."""
     argv = list(args["argv"])
     head = _state(engine).get("head") if args["side"] == "head" else None
+    with open(file_preview_png.__file__, encoding="utf-8") as handle:
+        normalizer = handle.read()
     try:
         status, output, _ = agent.run_step(
-            _screenshot_argv(*argv[1:]),
+            _screenshot_argv(factory_screenshot.NORMALIZER, normalizer, *argv[1:]),
             timeout=_WORK_TIMEOUT,
             limit=factory_screenshot.REPORT_LIMIT,
         )
@@ -2483,14 +2484,12 @@ def _screenshot_check(engine, agent, args):
     lines = [visible(line, raw=True) for line in lines]
     shots = []
     for size, data in pictures:
-        try:
-            clean, _ = file_preview_png.normalize(data)
+        try:  # made canonical in the sandbox: reading it here costs little
+            file_preview_png.validate_canonical(data)
         except file_preview_png.InvalidPNG:
-            clean = None
-        if clean is None or len(clean) > _SHOT_BYTES:
             lines.append(f"The screenshot at {size} could not be kept.")
         else:
-            shots.append((size, clean))
+            shots.append((size, data))
     if shots and head:
         engine.shots[head, tuple(argv)] = shots
         lines.append(

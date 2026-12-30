@@ -225,6 +225,8 @@ class ScreenRuleTests(unittest.TestCase):
         )
         self.assertIn(protocol.SAID_TEXT, factory_terminal_orch._result_text(views[-1]))
         self.assertIn(protocol.DROPPED_TEXT, factory_terminal_orch._result_text(views[-1]))
+        # Said over SSH, also once a restart has lost the words.
+        views.append({**done, "warnings": ["ssh-answer"]})
         finding = {"path": "a.py", "line": 3, "text": "No test."}
         objection = {"agent_id": "r2", "decision": "changes-requested"}
         objection |= {"findings": [finding], "notes": "Add one."}

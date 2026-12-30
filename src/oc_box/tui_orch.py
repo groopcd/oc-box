@@ -1019,6 +1019,9 @@ class _ApplyReview(_OrchModal):
                     yield Static(Content.styled(protocol.DETAILS_LOST_TEXT, "$warning"))
                 if not self.run["result"]["checks"]:
                     yield Static(Content.styled(protocol.NOT_TESTED_TEXT, "$warning"))
+                if "ssh-answer" in self.run["warnings"]:
+                    said = protocol.WARNING_TEXT["ssh-answer"]
+                    yield Static(Content.styled(said, "$warning"))
                 if "flags" in self.needs:
                     yield Checkbox("I checked the flagged files", id="orch-ack-flags")
                 if "replaced" in self.needs:
