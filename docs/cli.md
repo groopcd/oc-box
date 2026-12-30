@@ -4984,7 +4984,9 @@ interactive terminal. It is not live host acceptance.
 
 Web only. Select the host-loopback Studio manager port: 0 (default) chooses a
 free port; explicit ports are 1..65535. Binding failure is reported without
-replacing an existing listener. The sibling native origin and container service
+replacing an existing listener. A port that only the connections of an ended
+Studio still hold can be used again at once, so Studio can be restarted on the
+same port. The sibling native origin and container service
 loopback ports stay ephemeral and private, except that `--ssh --port N` puts the
 native origin on `N+1`, so that a saved tunnel keeps working; Studio refuses to
 start unless both are free. `--ssh-host` forwards whatever ports the two ends
