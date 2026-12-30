@@ -126,6 +126,56 @@ class DualReservationsTests(unittest.TestCase):
                 with suppress(OSError):
                     os.close(fd)
 
+    def serving(self, **ports):
+        """A listening pair, and the accept its workers use."""
+        allocation = reservations.DualReservations(**ports)
+        self.addCleanup(allocation.close)
+        scope, workers = object(), object()
+        listening = allocation.activate(
+            allocation.take(),
+            expected_scope=scope,
+            recheck=lambda pair, deadline: scope,
+        )
+        self.assertTrue(allocation._claim_acceptors(listening, workers))
+
+        def accept(site):
+            return allocation._accept_for(listening, workers, site)
+
+        return allocation, listening.prelisten, accept
+
+    def test_the_port_of_an_ended_session_is_taken_again_but_not_from_a_listener(self):
+        first, pair, accept = self.serving()
+        ports = {}
+        for site, name in ((pair.manager, "manager_port"), (pair.native, "native_port")):
+            ports[name] = site.address[1]
+            client = socket.create_connection(site.address)
+            self.addCleanup(client.close)
+            stream, _ = accept(site)
+            stream.close()  # the server closes first, which holds the port a minute
+        # While it serves, the port is nobody else's.
+        with self.assertRaises(reservations.ReservationError):
+            reservations.DualReservations(**ports)
+        self.assertTrue(first.close().confirmed)
+        service.preflight_port(ports["manager_port"])
+        again, pair, _ = self.serving(**ports)
+        with self.assertRaises(OSError):
+            service.preflight_port(ports["manager_port"])
+        self.assertEqual(pair.manager.address[1], ports["manager_port"])
+        self.assertEqual(pair.native.address[1], ports["native_port"])
+        self.assertTrue(again.close().confirmed)
+        # A port that moves rather than refuses is kept too.
+        hinted, pair, _ = self.serving(manager_port_hint=ports["manager_port"])
+        self.assertEqual(pair.manager.address[1], ports["manager_port"])
+
+    def test_a_reserved_port_is_not_shared_before_it_listens(self):
+        first = self.allocate()
+        port = first.take().manager.address[1]
+        with self.assertRaises(reservations.ReservationError):
+            reservations.DualReservations(manager_port=port)
+        with socket.socket() as other, self.assertRaises(OSError):
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            other.bind(("127.0.0.1", port))
+
     def test_partial_reservation_refuses_and_closes_every_original_socket(self):
         snapshot = service._gateway_listener_snapshot
         for already_closed in (False, True):

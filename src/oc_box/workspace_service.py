@@ -4072,6 +4072,8 @@ def preflight_port(port):
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("Port must be an integer between 0 and 65535.")
     with socket.socket() as probe:
+        # As Studio binds it: an ended session's connections do not take the port.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", port & 0xFFFF))
 
 

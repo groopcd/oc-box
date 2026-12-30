@@ -9826,7 +9826,17 @@ def main(argv=None):
                 )
             except web_ssl.WebSSLError as error:
                 raise BoxError(str(error)) from None
-        workspace_service.preflight_port(web.port)
+        try:
+            workspace_service.preflight_port(web.port)
+        except PermissionError:
+            raise BoxError(
+                f"Port {web.port} is privileged; choose one from 1024, or omit --port."
+            ) from None
+        except OSError:
+            raise BoxError(
+                f"Port {web.port} on 127.0.0.1 is in use. Choose another --port, "
+                "or omit it."
+            ) from None
         # ``--ssh --port N`` also takes N+1, unless ``--ssh-host`` forwards its own.
         if web.ssh and web.port and port_hints is None:
             refusal = (

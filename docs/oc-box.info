@@ -5527,11 +5527,13 @@ acceptance.
 
 Web only.  Select the host-loopback Studio manager port: 0 (default)
 chooses a free port; explicit ports are 1..65535.  Binding failure is
-reported without replacing an existing listener.  The sibling native
-origin and container service loopback ports stay ephemeral and private,
-except that ‘--ssh --port N’ puts the native origin on ‘N+1’, so that a
-saved tunnel keeps working; Studio refuses to start unless both are
-free.  ‘--ssh-host’ forwards whatever ports the two ends agreed on.
+reported without replacing an existing listener.  A port that only the
+connections of an ended Studio still hold can be used again at once, so
+Studio can be restarted on the same port.  The sibling native origin and
+container service loopback ports stay ephemeral and private, except that
+‘--ssh --port N’ puts the native origin on ‘N+1’, so that a saved tunnel
+keeps working; Studio refuses to start unless both are free.
+‘--ssh-host’ forwards whatever ports the two ends agreed on.
 
 5.8 -no-open
 ============
@@ -9230,19 +9232,19 @@ Node: Synopsis930
 Node: Description7239
 Node: Commands13416
 Node: Options313109
-Node: Lifecycle and persistence422710
-Node: Distribution images426391
-Node: Sessions and recovery432050
-Node: Devices and host permissions439720
-Node: Resource reports442077
-Node: Configuration and environment445057
-Node: Files466248
-Node: Exit status477246
-Node: Examples478654
-Node: Troubleshooting480822
-Node: Installation and manuals496485
-Node: Authors and license507276
-Node: See also507883
+Node: Lifecycle and persistence422845
+Node: Distribution images426526
+Node: Sessions and recovery432185
+Node: Devices and host permissions439855
+Node: Resource reports442212
+Node: Configuration and environment445192
+Node: Files466383
+Node: Exit status477381
+Node: Examples478789
+Node: Troubleshooting480957
+Node: Installation and manuals496620
+Node: Authors and license507411
+Node: See also508018
 
 End Tag Table
 

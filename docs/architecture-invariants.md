@@ -1789,6 +1789,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   replayed. A recent page, even one reporting no earlier rows, does not prove a
   complete cascade across native session locations and cannot authorize
   deletion.
+- **Studio loopback ports**: owned sockets have `SO_REUSEADDR` off, which is
+  checked, except inside the `bind` and `listen` calls (`_reusing`), so nothing
+  can share a reserved port and a port with a listener is refused. Accepted
+  connections have it on, so that an ended session's `TIME_WAIT` does not keep
+  `--port N` from the next one; `preflight_port` binds the same way.
+
 
 ## Vault, credentials, and secret prompts
 
