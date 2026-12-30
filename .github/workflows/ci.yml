@@ -12,6 +12,17 @@ on:
 permissions:
   contents: read
 
+# A newer push to a working branch replaces that branch's running checks. Every
+# other run has a group of its own, so devel, master, pull requests, the schedule
+# and publishing, which calls this workflow, are never cancelled.
+concurrency:
+  group: >-
+    ci-${{ github.event_name == 'push' && github.ref != 'refs/heads/devel'
+    && github.ref != 'refs/heads/master' && github.ref || github.run_id }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'push' && github.ref != 'refs/heads/devel'
+    && github.ref != 'refs/heads/master' }}
+
 env:
   PYTHONPATH: ${{ github.workspace }}/src
 
@@ -295,31 +306,73 @@ jobs:
     # Whole Factory runs with a fake model, inside a real workspace that oc-box
     # creates on the runner, so sandboxed agents run that workspace's own
     # OpenCode, the current 2.x. Ubuntu 24.04's pasta is too old for one.
+    name: factory (${{ matrix.suite }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 35
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        # Legs run side by side; together they run every smoke, screen size and
+        # scenario. The Node of Tumbleweed reads the proxy variables that agents
+        # are given; that of the Ubuntu 24.04 and Debian images does not. Debian
+        # packages a Chromium headless shell, the only browser that starts for
+        # screenshot checks below Linux 7.1.
         include:
-          # Debian packages a Chromium headless shell, the only browser that
-          # starts for screenshot checks below Linux 7.1.
-          - suite: orchestrator
+          - suite: actions-80x24
+            distro: tumbleweed
+            smokes: |
+              uv run --no-project --with 'pyte>=0.8.2,<0.9' python3 -B tests/smoke_factory_actions.py --size 80x24
+          - suite: actions-160x50
+            distro: tumbleweed
+            smokes: |
+              uv run --no-project --with 'pyte>=0.8.2,<0.9' python3 -B tests/smoke_factory_actions.py --size 160x50
+          - suite: screens
+            distro: tumbleweed
+            smokes: |
+              uv run --no-project --with 'pyte>=0.8.2,<0.9' python3 -B tests/smoke_factory_screens.py
+          - suite: agents
+            distro: tumbleweed
+            smokes: |
+              python3 -B tests/smoke_factory_sandbox.py
+              python3 -B tests/smoke_factory_agent_mcp.py
+              python3 -B tests/smoke_factory_copilot.py
+              uv run --no-project --with 'pyte>=0.8.2,<0.9' python3 -B tests/smoke_factory_tui_v2.py --opencode /opt/oc-box/runtime/bin/opencode
+          - suite: orchestrator-1
             distro: debian
-          # The Node of Tumbleweed reads the proxy variables that agents are
-          # given; that of the Ubuntu 24.04 and Debian images does not.
-          - suite: actions
-            distro: tumbleweed
-          - suite: agents-and-screens
-            distro: tumbleweed
+            browser: true
+            required: a screenshot check runs and passes
+            smokes: |
+              python3 -B tests/smoke_factory_orch.py --part 1
+          - suite: orchestrator-2
+            distro: debian
+            smokes: |
+              python3 -B tests/smoke_factory_orch.py --part 2
+              uv run --no-project --with-editable . --with cryptography python -B tests/smoke_factory_orch_copilot.py
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
+      # On a push to a working branch, see whether this branch can affect the
+      # smokes; every other step runs unless the answer is a certain "no". A
+      # leg left out still succeeds: publishing reuses a validation only when
+      # every job of this workflow did, and it never gets here with "no".
+      - id: changes
+        name: Can this branch affect Factory?
+        if: >-
+          github.event_name == 'push'
+          && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/'))
+        continue-on-error: true
+        run: python3 -B tools/ci_factory_changes.py
+      - if: steps.changes.outputs.run == 'false'
+        run: |
+          echo '::notice::Factory smokes left out: nothing on this branch can affect them'
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: steps.changes.outputs.run != 'false'
         with:
           python-version: '3.13'
       - name: Create a real workspace with current stable OpenCode 2.x
+        if: steps.changes.outputs.run != 'false'
         env:
           DISTRO: ${{ matrix.distro }}
         run: |
@@ -346,7 +399,7 @@ jobs:
           podman exec "$name" sh -c 'uname -r; node --version; /opt/oc-box/runtime/bin/opencode --version'
           echo "WORKSPACE_CONTAINER=$name" >> "$GITHUB_ENV"
       - name: Add a browser and a font for the screenshot checks
-        if: matrix.suite == 'orchestrator'
+        if: matrix.browser && steps.changes.outputs.run != 'false'
         run: |
           for attempt in 1 2 3; do
             podman exec "$WORKSPACE_CONTAINER" sh -c 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends chromium-headless-shell fonts-dejavu-core' \
@@ -356,36 +409,33 @@ jobs:
             sleep $(( attempt * 30 ))
           done
           podman exec "$WORKSPACE_CONTAINER" chromium-headless-shell --version
-      - name: Orchestrator runs from the command line
-        if: matrix.suite == 'orchestrator'
+      - name: Run this leg's smokes in the workspace
+        if: steps.changes.outputs.run != 'false'
+        env:
+          SMOKES: ${{ matrix.smokes }}
         run: |
           set -o pipefail
-          python3 -B tools/run_smokes.py --workers 1 --github-annotations <<'EOF' | tee "$RUNNER_TEMP/orchestrator.log"
-          timeout 1500 podman exec --workdir "$GITHUB_WORKSPACE" "$WORKSPACE_CONTAINER" python3 -B tests/smoke_factory_orch.py
-          timeout 600 podman exec --workdir "$GITHUB_WORKSPACE" "$WORKSPACE_CONTAINER" uv run --no-project --with-editable . --with cryptography python -B tests/smoke_factory_orch_copilot.py
-          EOF
-          # The smoke still passes when it skips for want of a browser or a font.
-          if grep '^SKIP ' "$RUNNER_TEMP/orchestrator.log" \
-              || ! grep -qx 'PASS  a screenshot check runs and passes' "$RUNNER_TEMP/orchestrator.log"; then
-            echo "::error::The screenshot checks did not run"
+          while IFS= read -r smoke; do
+            # run_smokes.py expands the two variables itself.
+            # shellcheck disable=SC2016
+            [[ -z "$smoke" ]] || printf 'timeout 1500 podman exec --workdir "$GITHUB_WORKSPACE" "$WORKSPACE_CONTAINER" %s\n' "$smoke"
+          done <<< "$SMOKES" \
+            | python3 -B tools/run_smokes.py --workers 1 --github-annotations \
+            | tee "$RUNNER_TEMP/smokes.log"
+      - name: Fail if a check was skipped
+        if: steps.changes.outputs.run != 'false'
+        env:
+          REQUIRED: ${{ matrix.required }}
+        run: |
+          # A smoke still passes when it skips for want of a browser or a font.
+          if grep '^SKIP ' "$RUNNER_TEMP/smokes.log"; then
+            echo "::error::A check was skipped"
             exit 1
           fi
-      - name: Whole runs driven from the screens inside OpenCode
-        if: matrix.suite == 'actions'
-        run: |
-          python3 -B tools/run_smokes.py --workers 1 --github-annotations <<'EOF'
-          timeout 1500 podman exec --workdir "$GITHUB_WORKSPACE" "$WORKSPACE_CONTAINER" uv run --no-project --with 'pyte>=0.8.2,<0.9' python3 -B tests/smoke_factory_actions.py
-          EOF
-      - name: Sandboxed agents and the screens reading real runs
-        if: matrix.suite == 'agents-and-screens'
-        run: |
-          python3 -B tools/run_smokes.py --workers 1 --github-annotations <<'EOF'
-          timeout 600 podman exec --workdir "$GITHUB_WORKSPACE" "$WORKSPACE_CONTAINER" python3 -B tests/smoke_factory_sandbox.py
-          timeout 600 podman exec --workdir "$GITHUB_WORKSPACE" "$WORKSPACE_CONTAINER" python3 -B tests/smoke_factory_agent_mcp.py
-          timeout 600 podman exec --workdir "$GITHUB_WORKSPACE" "$WORKSPACE_CONTAINER" python3 -B tests/smoke_factory_copilot.py
-          timeout 600 podman exec --workdir "$GITHUB_WORKSPACE" "$WORKSPACE_CONTAINER" uv run --no-project --with 'pyte>=0.8.2,<0.9' python3 -B tests/smoke_factory_tui_v2.py --opencode /opt/oc-box/runtime/bin/opencode
-          timeout 1200 podman exec --workdir "$GITHUB_WORKSPACE" "$WORKSPACE_CONTAINER" uv run --no-project --with 'pyte>=0.8.2,<0.9' python3 -B tests/smoke_factory_screens.py
-          EOF
+          if [[ -n "$REQUIRED" ]] && ! grep -qx "PASS  $REQUIRED" "$RUNNER_TEMP/smokes.log"; then
+            echo "::error::A required check did not run"
+            exit 1
+          fi
 
   studio-browser-e2e:
     runs-on: ubuntu-latest

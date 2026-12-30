@@ -883,12 +883,25 @@ not stop a piped `core_pattern`. An experiment that may crash a process needs
 that limit set to exactly 1, inside the sandbox too.
 
 The `factory` job in `.github/workflows/ci.yml`, which publishing also requires,
-runs every `tests/smoke_factory_*.py` with the current OpenCode 2.x. It
-creates a real standalone workspace with `oc-box create` on an `ubuntu-26.04`
-runner and runs the smokes inside it, so sandboxed agents use the OpenCode that
-oc-box installed. The orchestrator smokes run in a Debian workspace with its
-Chromium headless shell and DejaVu fonts, and the job fails if the screenshot
-checks skip; the other smokes run in a Tumbleweed workspace. It does not cover:
+runs every `tests/smoke_factory_*.py` with the current OpenCode 2.x. Each of its
+parallel legs creates a real standalone workspace with `oc-box create` on an
+`ubuntu-26.04` runner and runs its smokes inside it, so sandboxed agents use the
+OpenCode that oc-box installed. The legs divide the screen-driven runs by screen
+size (`smoke_factory_actions.py --size`) and the orchestrator's scenarios into
+two halves (`smoke_factory_orch.py --part`). The orchestrator legs run in Debian
+workspaces, the one with the screenshot checks with its Chromium headless shell
+and DejaVu fonts; the other legs run in Tumbleweed workspaces. A skipped check
+fails its leg.
+
+On a push to a `feature/` or `fix/` branch, each leg stops after its first step
+when nothing on the branch can affect it: `tools/ci_factory_changes.py` compares
+the branch with the nearest commit that `devel` or `master` has and passes over
+documentation, the website, ordinary unit tests and unrelated tools and
+workflows. The legs run on any doubt, on every `devel` and `master` push and for
+every release. A newer push to a working branch also cancels that branch's
+running checks.
+
+It does not cover:
 
 * Linux 7.1 and later: the runner has Linux 7.0, so agents get no Unix sockets.
 * Screenshot checks with full Chromium, which does not start on such a kernel.

@@ -10,6 +10,16 @@ on:
 permissions:
   contents: read
 
+# As in ci.yml: a newer push to a working branch replaces the running check, and
+# nothing else is ever cancelled.
+concurrency:
+  group: >-
+    distros-${{ github.event_name == 'push' && github.ref != 'refs/heads/devel'
+    && github.ref != 'refs/heads/master' && github.ref || github.run_id }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'push' && github.ref != 'refs/heads/devel'
+    && github.ref != 'refs/heads/master' }}
+
 jobs:
   packages:
     runs-on: ubuntu-latest
