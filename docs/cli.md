@@ -2561,7 +2561,8 @@ configuration's `agents`, `plugins`, `skills` and `tools` folders.
 
 `oc-box factory tool-keys [--allow SERVER] [--remove SERVER]` lists, or changes,
 the local servers agents get. Both options can be repeated; `SERVER` is the name
-in the configuration, yours or the project's, and at most 32 are kept.
+in the configuration, yours or the project's, and at most 32 are kept; one more
+is refused.
 
 ```sh
 oc-box factory tool-keys
@@ -2657,7 +2658,8 @@ Whatever a model says, these limits hold:
 
 `oc-box factory services [--allow HOST:PORT] [--remove HOST:PORT]` lists, or
 changes, the local services the supervisor may open. Both options can be
-repeated, an IPv6 address is written `[ADDRESS]:PORT`, and at most 32 are kept.
+repeated, an IPv6 address is written `[ADDRESS]:PORT`, and at most 32 are kept;
+one more is refused.
 
 ```sh
 oc-box factory services

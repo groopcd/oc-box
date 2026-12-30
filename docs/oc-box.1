@@ -864,7 +864,7 @@ The relay does not apply your permission rules. A shell command in the sandbox c
 .PP
 An allowed local server's command line and environment are copied as they are, so a key written there is inside the sandbox. So is anything in the configuration's \fBagents\fR, \fBplugins\fR, \fBskills\fR and \fBtools\fR folders.
 .PP
-\fBoc\-box factory tool\-keys [\-\-allow SERVER] [\-\-remove SERVER]\fR lists, or changes, the local servers agents get. Both options can be repeated; \fBSERVER\fR is the name in the configuration, yours or the project's, and at most 32 are kept.
+\fBoc\-box factory tool\-keys [\-\-allow SERVER] [\-\-remove SERVER]\fR lists, or changes, the local servers agents get. Both options can be repeated; \fBSERVER\fR is the name in the configuration, yours or the project's, and at most 32 are kept; one more is refused.
 .PP
 .nf
 .fam C
@@ -905,7 +905,7 @@ The check copies take Python packages as prebuilt wheels only, and run no npm in
 .IP "\(bu" 2
 System packages need \fBzypper\fR, \fBdnf\fR or \fBapt\-get\fR in the workspace container. Their scripts run as root there, outside the agents' sandbox. An installation whose outcome could not be confirmed is not tried again.
 .PP
-\fBoc\-box factory services [\-\-allow HOST:PORT] [\-\-remove HOST:PORT]\fR lists, or changes, the local services the supervisor may open. Both options can be repeated, an IPv6 address is written \fB[ADDRESS]:PORT\fR, and at most 32 are kept.
+\fBoc\-box factory services [\-\-allow HOST:PORT] [\-\-remove HOST:PORT]\fR lists, or changes, the local services the supervisor may open. Both options can be repeated, an IPv6 address is written \fB[ADDRESS]:PORT\fR, and at most 32 are kept; one more is refused.
 .PP
 .nf
 .fam C
