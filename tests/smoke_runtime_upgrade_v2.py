@@ -471,14 +471,20 @@ def smoke(version, parent, network, *, initial=OLD, canary=False):
             args = [
                 str(prefix) if item == "/opt/oc-box/runtime" else item for item in args
             ]
-            if args[0] == "npm" and "--package-lock-only" not in args:
-                kind = "cli" if "--global" in args else "sdk"
+            # An install's npm carries a marker: ["env", MARKER, "npm", ...].
+            program = (
+                args[2:] if args[:2] == ["env", sync_config.INSTALL_MARKER] else args
+            )
+            # An npm call in any other shape would skip the audit unnoticed.
+            assert "npm" not in args or program[0] == "npm", args
+            if program[0] == "npm" and "--package-lock-only" not in program:
+                kind = "cli" if "--global" in program else "sdk"
                 installs.append(kind)
                 if kind == "sdk":
                     flags = ("--prefix", str(config), "--no-fund")
                     # Check the generated, public SDK-only graph before
                     # installing it. A registry/audit failure is not a pass.
-                    if args[1] == "install":
+                    if program[1] == "install":
                         npm(
                             "install",
                             *flags,
@@ -504,6 +510,10 @@ def smoke(version, parent, network, *, initial=OLD, canary=False):
         def verify_audited_lock(release):
             assert audited[release]
             assert json.loads(lockfile.read_text())["packages"] == audited[release]
+            sdk = config / "node_modules/@opencode/plugin/package.json"
+            assert json.loads(sdk.read_text())["version"] == release
+            # The set-aside SDK of the previous release is gone once this one is.
+            assert not list(config.glob(sync_config.PREVIOUS_SDK + "*"))
 
         def verify_lease():
             command = execute_inside(
