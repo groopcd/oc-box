@@ -3125,21 +3125,28 @@ class OriginalPairTransport:
                 providers = get_catalog("provider") if kind == "model" else None
                 if not composer.advertises(choice, catalog, providers):
                     native._refuse()
-                get_detail()
-                raw = exchange_one(
-                    composer.request(
-                        site,
-                        profile,
-                        cookie,
-                        choice,
-                        **_token_auth_option(self),
-                    ),
-                    0,
-                    mark_dispatch,
-                )
-                composer.check_ack(raw, site)
-                if get_detail().get(kind) != choice.value:
-                    native._refuse()
+                detail = get_detail()
+                if state._chat_requires_read_grant:
+                    # Restricted Studio has no setters. The stock app asks for
+                    # its model before Send, so answer only when nothing changes.
+                    if not composer.already_selected(choice, detail):
+                        native._refuse()
+                    raw = composer.UNCHANGED
+                else:
+                    raw = exchange_one(
+                        composer.request(
+                            site,
+                            profile,
+                            cookie,
+                            choice,
+                            **_token_auth_option(self),
+                        ),
+                        0,
+                        mark_dispatch,
+                    )
+                    composer.check_ack(raw, site)
+                    if get_detail().get(kind) != choice.value:
+                        native._refuse()
             else:
                 raw = composer.catalog_reply(catalog)
             if any(

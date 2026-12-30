@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 import json
 import socket
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import quote_plus
@@ -269,6 +270,42 @@ class ComposerTests(fixture.GuestOwnerFixture, unittest.TestCase):
                         composer.REFUSED,
                     )
                     self.assertEqual(used, [])
+                    # Restricted Studio has no setters: the app's model request
+                    # before Send is answered here only when it changes nothing.
+                    reviewed = SimpleNamespace(
+                        proof=SimpleNamespace(
+                            profile=state._selected_session,
+                            project=state._session_project,
+                            cookie=cookie,
+                        )
+                    )
+                    bare = {key: value for key, value in root.items() if key != "model"}
+                    with (
+                        patch.object(state, "_send_only_chat", True),
+                        patch.object(state, "_chat_requires_read_grant", True),
+                        patch.object(state, "_chat", reviewed),
+                        patch.object(state, "_chat_reads_current", lambda: True),
+                    ):
+                        for stored, unchanged in (
+                            (old_model, True),
+                            ({**old_model, "variant": "default"}, True),
+                            ({**old_model, "variant": "high"}, False),
+                            ({**old_model, "id": "previous"}, False),
+                            (None, False),
+                        ):
+                            with self.subTest(stored=stored):
+                                row = {**bare, "model": stored} if stored else bare
+                                give(detail, {"data": row})
+                                raw = post(detail + "/model", {"model": old_model})
+                                if unchanged:
+                                    self.assertTrue(
+                                        raw.startswith(b"HTTP/1.1 204 No Content\r\n")
+                                    )
+                                else:
+                                    self.assertEqual(raw, composer.REFUSED)
+                                self.assertEqual(used, [])
+                                self.assertFalse(state._composer_gate.uncertain)
+                    give(detail, {"data": root})
                     self.assertEqual(post(detail + "/agent", {"agent": "plan"}), ack)
                     self.assertEqual(post(detail + "/model", {"model": new_model}), ack)
                     self.assertEqual(
