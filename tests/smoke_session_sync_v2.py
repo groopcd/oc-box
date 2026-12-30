@@ -1401,7 +1401,7 @@ def unrecorded_host_copies(source, host, data, path, sync, archive_id, backgroun
             sync()
             before = continue_on_host(recorded)
             rename(source, recorded, "renamed after a recorded copy continued")
-            status = background(beside)
+            status = background(beside, recorded)
             require(
                 copy_of(recorded) == before,
                 "Background sync replaced a host copy that was continued.",
