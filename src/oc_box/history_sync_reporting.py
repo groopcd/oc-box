@@ -1,6 +1,7 @@
 """Classify history failures and report final outcomes after cleanup."""
 
 import contextlib
+import shlex
 import sys
 import time
 
@@ -22,9 +23,28 @@ else:
     import startup_output
 
 
+def _open_folder_hint():
+    """Say which folder permissions stop history sync, and how to mend them."""
+    folders = history_reader.folders_writable_by_others()
+    if not folders:
+        return ""
+    names = " ".join(shlex.quote(str(folder)) for folder in folders)
+    return (
+        f"Others can write to {names}, which stops history sync. "
+        f"If that is not intended, run: chmod go-w {names}"
+    )
+
+
 def warn_host_service(version):
     """Give an advisory about registrations without using the service."""
     if opencode_compat.major(version) != 2:
+        return
+    hint = _open_folder_hint()
+    if hint:
+        lifecycle_output.record(
+            "lifecycle.notice", level="warn", reason="host-service-state"
+        )
+        startup_output.line(f"oc-box: {hint}", file=sys.stderr, flush=True)
         return
     try:
         if not history_reader.host_service_registration_present(time.monotonic() + 0.1):
@@ -89,6 +109,10 @@ def _history_failure_reason(box, error):
     if getattr(error, "history_session_oversized", False):
         return "session-size"
     return "sync-failed"
+
+
+# Refusals that open folder permissions can cause.
+_FOLDER_REASONS = frozenset(("blob-state", "database-unsafe", "host-service-state"))
 
 
 _HISTORY_FAILURE_DETAILS = {
@@ -225,6 +249,9 @@ def _report_history_result(box, report, *, recovered, error):
         status = "History partially synced" if report.verified else "History not synced"
         detail = _HISTORY_FAILURE_DETAILS.get(reason, "verification did not finish")
         guidance = interruption
+        if {reason, source_refusal} & _FOLDER_REASONS:
+            hint = _open_folder_hint()
+            guidance += f" {hint}." if hint else ""
         quiet_refused = (
             reason == "sync-failed"
             and report.manual

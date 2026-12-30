@@ -6975,6 +6975,15 @@ registration.  Background writes can be deferred and automatic history
 recovery can be unavailable while this condition holds.  The warning
 does not prevent launch or change the host service.
 
+History sync also stops when someone other than you can write to the
+computer's OpenCode folders or database.  Write access for your own
+group counts only if that group could hold someone else, so the personal
+group and ‘002’ umask that Ubuntu gives each user are fine.  It still
+counts when the group has another member, when accounts come from a
+directory service such as LDAP or SSSD, or when the item has an access
+list.  In that case ‘oc-box’ names the folder and prints the ‘chmod
+go-w’ command; it never changes permissions itself.
+
 Mutually exclusive with ‘--no-live-history-sync’.  Attached TUI and web
 clients reject both flags; a running owner is never live-toggled.  V1
 workspaces ignore any saved preference and refuse explicit
@@ -9138,19 +9147,19 @@ Node: Synopsis930
 Node: Description7218
 Node: Commands13395
 Node: Options309367
-Node: Lifecycle and persistence417602
-Node: Distribution images421105
-Node: Sessions and recovery426764
-Node: Devices and host permissions434401
-Node: Resource reports436758
-Node: Configuration and environment439738
-Node: Files460929
-Node: Exit status471927
-Node: Examples473335
-Node: Troubleshooting475503
-Node: Installation and manuals491166
-Node: Authors and license501957
-Node: See also502564
+Node: Lifecycle and persistence418154
+Node: Distribution images421657
+Node: Sessions and recovery427316
+Node: Devices and host permissions434953
+Node: Resource reports437310
+Node: Configuration and environment440290
+Node: Files461481
+Node: Exit status472479
+Node: Examples473887
+Node: Troubleshooting476055
+Node: Installation and manuals491718
+Node: Authors and license502509
+Node: See also503116
 
 End Tag Table
 

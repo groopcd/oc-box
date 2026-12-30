@@ -8,12 +8,16 @@ It is also copied verbatim to ``python -c``; keep module imports stdlib-only.
 
 import contextlib
 import contextvars
+import errno
 import fcntl
+import functools
+import grp
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import pwd
 import re
 import select
 import shutil
@@ -1823,7 +1827,7 @@ def _native_directory(root, deadline, category, *, owner=True):
                 os.close(fd)
                 fd = child
             if owner:
-                _native_directory_identity(os.fstat(fd), category)
+                _native_directory_identity(os.fstat(fd), category, fd)
             yield fd
         finally:
             os.close(fd)
@@ -1831,11 +1835,117 @@ def _native_directory(root, deadline, category, *, owner=True):
         raise Refusal(category) from None
 
 
-def _native_directory_identity(info, category):
+# Name services whose every account and group member can be listed. A directory
+# service can answer for people it never lists.
+_LOCAL_NAME_SOURCES = frozenset(("files", "altfiles", "systemd"))
+_NSSWITCH = "/etc/nsswitch.conf"
+_SSSD_SOCKET = "/var/lib/sss/pipes/nss"
+
+
+def _names_are_local():
+    try:
+        with open(_NSSWITCH, encoding="utf-8") as stream:
+            text = stream.read(65536)
+    except (OSError, UnicodeError):
+        return False
+    listed = set()
+    for line in text.splitlines():
+        database, _colon, sources = line.split("#", 1)[0].partition(":")
+        database = database.strip()
+        if database not in ("passwd", "group", "initgroups"):
+            continue
+        listed.add(database)
+        for source in re.sub(r"\[[^\]]*\]", " ", sources).split():
+            # Some systems list sss although no directory service runs.
+            if source == "sss" and not os.path.exists(_SSSD_SOCKET):
+                continue
+            if source not in _LOCAL_NAME_SOURCES:
+                return False
+    return {"passwd", "group"} <= listed
+
+
+@functools.lru_cache(maxsize=4)
+def _group_is_own_at(gid, _tick):
+    try:
+        uid = os.getuid()
+        account = pwd.getpwuid(uid)
+        if gid != account.pw_gid or not _names_are_local():
+            return False
+        groups = [group for group in grp.getgrall() if group.gr_gid == gid]
+        return (
+            bool(groups)
+            and all(
+                member == account.pw_name
+                for group in groups
+                for member in group.gr_mem
+            )
+            and all(
+                other.pw_uid == uid for other in pwd.getpwall() if other.pw_gid == gid
+            )
+        )
+    except (KeyError, OSError):
+        return False
+
+
+def _group_is_own(gid):
+    """Only this account can act as ``gid``; anything unsure is False."""
+    # A blob store asks once per file; membership is re-read every few seconds.
+    return _group_is_own_at(gid, int(time.monotonic() // 5))
+
+
+def _has_access_list(target):
+    try:
+        os.getxattr(
+            target,
+            "system.posix_acl_access",
+            follow_symlinks=isinstance(target, int),
+        )
+    except OSError as error:
+        return error.errno not in (errno.ENODATA, errno.EOPNOTSUPP)
+    return True
+
+
+def _writable_by_others(info, target):
+    """Whether someone besides this user can write what ``info`` describes.
+
+    Ubuntu and others give each user a group of their own and let it write what
+    the user creates, so group write alone need not mean anyone else can. An
+    access list grants others through those same bits, so it still counts.
+    ``target`` is the open descriptor, or the path, that ``info`` came from.
+    """
+    if info.st_mode & stat.S_IWOTH:
+        return True
+    if not info.st_mode & stat.S_IWGRP:
+        return False
+    return not _group_is_own(info.st_gid) or _has_access_list(target)
+
+
+def folders_writable_by_others():
+    """The computer's OpenCode folders whose permissions stop history sync."""
+    found = []
+    for variable, fallback in (
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_DATA_HOME", ".local/share"),
+    ):
+        folder = Path(os.environ.get(variable) or Path.home() / fallback) / "opencode"
+        try:
+            with _native_directory(
+                folder, time.monotonic() + 1.0, "host-service-state", owner=False
+            ) as fd:
+                if fd is not None:
+                    info = os.fstat(fd)
+                    if info.st_uid == os.getuid() and _writable_by_others(info, fd):
+                        found.append(folder)
+        except (Refusal, OSError):
+            continue
+    return found
+
+
+def _native_directory_identity(info, category, target):
     if (
         not stat.S_ISDIR(info.st_mode)
         or info.st_uid != os.getuid()
-        or info.st_mode & 0o022
+        or _writable_by_others(info, target)
     ):
         raise Refusal(category)
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
@@ -1844,8 +1954,8 @@ def _native_directory_identity(info, category):
 def _check_24_blobs(root, deadline, *, allow_legacy=True):
     """Do not let native's automatic retention sweep clean up live data."""
 
-    def check(info):
-        return _native_directory_identity(info, "blob-state")
+    def check(info, target):
+        return _native_directory_identity(info, "blob-state", target)
 
     def check_budget():
         if time.monotonic() >= deadline:
@@ -1853,7 +1963,11 @@ def _check_24_blobs(root, deadline, *, allow_legacy=True):
 
     def recheck(identity):
         with _native_directory(root, deadline, "blob-state") as current_fd:
-            current = None if current_fd is None else check(os.fstat(current_fd))
+            current = (
+                None
+                if current_fd is None
+                else check(os.fstat(current_fd), current_fd)
+            )
             if current != identity:
                 raise Refusal("blob-state")
 
@@ -1866,7 +1980,7 @@ def _check_24_blobs(root, deadline, *, allow_legacy=True):
                 # A fresh host destination need not have a native data root.
                 recheck(None)
                 return
-            data_identity = check(os.fstat(data_fd))
+            data_identity = check(os.fstat(data_fd), data_fd)
             try:
                 blob_fd = os.open(
                     "blobs",
@@ -1878,7 +1992,7 @@ def _check_24_blobs(root, deadline, *, allow_legacy=True):
                 check_budget()
                 return
             stack.callback(os.close, blob_fd)
-            blob_identity = check(os.fstat(blob_fd))
+            blob_identity = check(os.fstat(blob_fd), blob_fd)
             cutoff = time.time() - BLOB_MAX_AGE
             with os.scandir(blob_fd) as entries:
                 for count, entry in enumerate(entries, 1):
@@ -1896,13 +2010,18 @@ def _check_24_blobs(root, deadline, *, allow_legacy=True):
                         not stat.S_ISREG(info.st_mode)
                         or info.st_uid != os.getuid()
                         or info.st_nlink != 1
-                        or info.st_mode & 0o022
+                        or _writable_by_others(
+                            info, f"/proc/self/fd/{blob_fd}/{name}"
+                        )
                         or (legacy and info.st_mtime <= cutoff)
                     ):
                         raise Refusal("blob-state")
             check_budget()
             if (
-                check(os.stat("blobs", dir_fd=data_fd, follow_symlinks=False))
+                check(
+                    os.stat("blobs", dir_fd=data_fd, follow_symlinks=False),
+                    f"/proc/self/fd/{data_fd}/blobs",
+                )
                 != blob_identity
             ):
                 raise Refusal("blob-state")
@@ -1919,7 +2038,9 @@ def host_service_registration_present(deadline, *, root=None):
     category = "host-service-state"
     with _native_directory(root, deadline, category) as fd:
         identity = (
-            None if fd is None else _native_directory_identity(os.fstat(fd), category)
+            None
+            if fd is None
+            else _native_directory_identity(os.fstat(fd), category, fd)
         )
         if fd is not None:
             with os.scandir(fd) as entries:
@@ -1932,7 +2053,9 @@ def host_service_registration_present(deadline, *, root=None):
                         return True
     with _native_directory(root, deadline, category) as fd:
         current = (
-            None if fd is None else _native_directory_identity(os.fstat(fd), category)
+            None
+            if fd is None
+            else _native_directory_identity(os.fstat(fd), category, fd)
         )
         if current != identity:
             raise Refusal(category)
@@ -2011,7 +2134,7 @@ def _check_database(
         not stat.S_ISREG(before.st_mode)
         or before.st_uid != uid
         or before.st_nlink != 1
-        or before.st_mode & 0o022
+        or _writable_by_others(before, os.fspath(path))
     ):
         raise Refusal("database-unsafe")
     sp = startup_projects is not None
@@ -2038,7 +2161,9 @@ def _check_database(
                     not stat.S_ISREG(info.st_mode)
                     or info.st_uid != uid
                     or info.st_nlink != 1
-                    or info.st_mode & 0o022
+                    or _writable_by_others(
+                        info, f"/proc/self/fd/{parent}/{path.name + sfx}"
+                    )
                     or (
                         sp
                         and (sfx == "-journal" or stat.S_IMODE(info.st_mode) != 0o600)
@@ -2501,7 +2626,9 @@ def copy_history_source(home, root, deadline):
                     or not stat.S_ISREG(info.st_mode)
                     or info.st_uid != os.getuid()
                     or info.st_nlink != 1
-                    or info.st_mode & 0o022
+                    or _writable_by_others(
+                        info, os.fspath(database.with_name(database.name + suffix))
+                    )
                 ):
                     raise Refusal("database-unsafe")
         _discard_stale_copies(Path(root).parent)

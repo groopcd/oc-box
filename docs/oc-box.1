@@ -2355,6 +2355,8 @@ V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \
 .PP
 Host\-linked V2 launches warn when they find a host OpenCode service registration. Background writes can be deferred and automatic history recovery can be unavailable while this condition holds. The warning does not prevent launch or change the host service.
 .PP
+History sync also stops when someone other than you can write to the computer's OpenCode folders or database. Write access for your own group counts only if that group could hold someone else, so the personal group and \fB002\fR umask that Ubuntu gives each user are fine. It still counts when the group has another member, when accounts come from a directory service such as LDAP or SSSD, or when the item has an access list. In that case \fBoc\-box\fR names the folder and prints the \fBchmod go\-w\fR command; it never changes permissions itself.
+.PP
 Mutually exclusive with \fB\-\-no\-live\-history\-sync\fR\&. Attached TUI and web clients reject both flags; a running owner is never live\-toggled. V1 workspaces ignore any saved preference and refuse explicit \fB\-\-live\-history\-sync\fR or \fB\-\-no\-live\-history\-sync\fR flags. Non\-owning and informational commands (\fBstop\fR, \fBsync\fR, \fBterminal\fR, \fBtui\fR, \fBstatus\fR, \fBlist\fR, etc.) reject both flags. Like other host\-only \fBui\-preferences.json\fR settings, this preference never modifies \fBworkspace.json\fR and is not transported as archive authority on backup/restore.
 .PP
 .nf

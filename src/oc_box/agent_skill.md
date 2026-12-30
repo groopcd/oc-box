@@ -286,6 +286,13 @@ holds a one-use token.
   This limits Factory's view, not Studio's terminal. For a tunnel to save,
   `oc-box web --ssh --port N` uses ports N and N+1.
 
+**Permissions that stop history sync**
+
+- If `oc-box` says others can write to an OpenCode folder, history sync stays off
+  until that is fixed with the `chmod go-w` command it prints. A personal group
+  (Ubuntu's default) is accepted; a shared group, network accounts or an access
+  list are not.
+
 **Timing**
 
 - Changes to host OpenCode config and vault values apply at the next launch that

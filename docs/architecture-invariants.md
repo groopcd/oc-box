@@ -301,6 +301,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## OpenCode runtime, service, history sync, and recovery
 
+- **Group write on history storage** counts only when someone else could use it
+  (`history_reader._writable_by_others`). Accept it only for the account's own
+  primary group, with no other member or account in it, names listed by local
+  sources alone, and no access list. Anything unsure refuses; write for
+  everyone always refuses. Checks on the private runtime, system configuration
+  and purge markers stay strict.
 - **A closed window does not stop the container** (maintainer decision): the 2.x
   `oc-box` command that owns a session, and `oc-box web`, leave `SIGHUP` at its
   default. Closing their window ends the host process and the container keeps
