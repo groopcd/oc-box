@@ -3185,6 +3185,11 @@ to 1,000 bytes and reaches only the question it was written for.  Sent
 again, after that question was answered or skipped or after Factory
 restarted, it is refused.
 
+Such an answer is marked: the run, its timeline and the apply
+confirmation say that the SSH view answered, and show the question with
+the answer.  After Factory restarts they say only that a question was
+answered there.
+
 **This limits Factory's view, not the phone.** Full Studio also has Chat
 and a terminal in the workspace, where your project is writable.  While
 a window offers ‘/factory’, a program in that terminal can also use the
@@ -3707,7 +3712,8 @@ depends on the system and has not been tested.
 
 The coordinator saves only run facts, such as state, models, commits and
 check and review verdicts, in ‘orch-v1.json’, which runs had a check
-replaced, in ‘replaced-v1.json’, which required checks each result
+replaced, in ‘replaced-v1.json’, which had a planner's question answered
+over SSH, in ‘ssh-answered-v1.json’, which required checks each result
 passed, in ‘required-verified.json’, and how many rounds each run had
 and how the latest ended, in ‘rounds-v1.json’.  An earlier release reads
 a run with a replaced check as one whose checks failed, so it cannot
@@ -9195,20 +9201,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options311916
-Node: Lifecycle and persistence421010
-Node: Distribution images424691
-Node: Sessions and recovery430350
-Node: Devices and host permissions438020
-Node: Resource reports440377
-Node: Configuration and environment443357
-Node: Files464548
-Node: Exit status475546
-Node: Examples476954
-Node: Troubleshooting479122
-Node: Installation and manuals494785
-Node: Authors and license505576
-Node: See also506183
+Node: Options312218
+Node: Lifecycle and persistence421312
+Node: Distribution images424993
+Node: Sessions and recovery430652
+Node: Devices and host permissions438322
+Node: Resource reports440679
+Node: Configuration and environment443659
+Node: Files464850
+Node: Exit status475848
+Node: Examples477256
+Node: Troubleshooting479424
+Node: Installation and manuals495087
+Node: Authors and license505878
+Node: See also506485
 
 End Tag Table
 

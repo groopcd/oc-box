@@ -300,7 +300,7 @@ holds a one-use token.
 - In Studio over SSH (`oc-box web --ssh` or `--ssh-host`), also from a phone,
   Factory follows and steers runs. A planner's question can be answered there
   too, and the answer becomes part of the goal, so whoever can use that view can
-  steer planning. Starting, applying, recovering, discarding, comments on a plan
+  steer planning; the run and the apply confirmation mark such answers. Starting, applying, recovering, discarding, comments on a plan
   or diff and anything that starts more agent work are done on the computer
   itself. System packages, local services and websites can only be denied there.
   This limits Factory's view, not Studio's terminal. For a tunnel to save,

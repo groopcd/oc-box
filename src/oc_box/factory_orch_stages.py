@@ -620,7 +620,7 @@ def _screenshots(ctx, argv, reply):
                     raise ValueError
                 offset = after
             png = base64.b64decode("".join(pages), validate=True)
-            png, _ = file_preview_png.normalize(png)
+            file_preview_png.validate_canonical(png)  # never decoded pixel by pixel
             if (
                 offset is None
                 and len(png) <= protocol.SHOT_BYTES

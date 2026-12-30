@@ -333,6 +333,8 @@ def _result_text(run):
         lines.insert(0, f"\n{latest['text']}")
     if old := result.get("moved_from"):
         lines.append(protocol.moved_text(old, run["base"]))
+    if "ssh-answer" in run.get("warnings", ()):  # read before anything is applied
+        lines.append(protocol.WARNING_TEXT["ssh-answer"])
     for item in result["files"]:
         delta = (
             "binary"
