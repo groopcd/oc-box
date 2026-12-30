@@ -312,9 +312,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   command-line paths, and background sync, which leaves a kept copy to exit sync.
   Messages removed in the workspace keep their namespace and are still removed.
   Native delete takes child conversations with it, on 1.x (found with `db`) and
-  2.x alike, so no copy with children is deleted. Purge checks every recorded
-  copy before deleting any: one written on the host or with children is kept and
-  named, and one that cannot be checked stops purge with nothing deleted. Background sync leaves
+  2.x alike, so no copy with children is deleted. Purge looks at each recorded
+  copy just before deleting it: one written on the host or with children is kept
+  and named, and one that cannot be checked stops purge, keeping the workspace. Background sync leaves
   unverified copies to the exit sync.
   Container exports are untrusted: before any archive or host import, require
   unique message/part IDs and parts that belong to their message and session,
