@@ -1241,6 +1241,11 @@ one-use Studio link without launching a host browser, and `--port N` selects the
 loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
 terminal) to disconnect Studio cleanly.
 
+On a slow or busy computer, setting up the link can take too long, and
+`oc-box web` says that Podman or the workspace did not answer in time, or
+answered too slowly. Run the command again when the computer is less busy; if it
+keeps happening on an idle one, the workspace itself may not be responding.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on `127.0.0.1` (`manager` and

@@ -474,6 +474,8 @@ Stopped-only mutations remain strictly enforced: **Workspace backup** (@code{ful
 
 Optional restriction flags @code{--read-only} and @code{--send-only} (mutually exclusive) limit Studio to read-only browsing or text-Send-only access without composer setters, terminals, or manager writes. These modes offer **Chat** and **Original OpenCode** views for the selected session. In these modes Chat shows only recent messages as plain text, up to 4 KiB each, without files, tool activity, questions or earlier history, and it does not mark undone messages. @code{--no-open} prints the one-use Studio link without launching a host browser, and @code{--port N} selects the manager loopback port (@code{0} by default). Press @code{Ctrl-C} (or @code{Enter} on an interactive terminal) to disconnect Studio cleanly.
 
+On a slow or busy computer, setting up the link can take too long, and @code{oc-box web} says that Podman or the workspace did not answer in time, or answered too slowly. Run the command again when the computer is less busy; if it keeps happening on an idle one, the workspace itself may not be responding.
+
 **Accessing Studio over SSH**
 
 Because Studio binds two loopback origins on @code{127.0.0.1} (@code{manager} and @code{native}) with exact @code{Host}/@code{Origin} port checks, both ports must be forwarded 1:1. Two workflows are supported.

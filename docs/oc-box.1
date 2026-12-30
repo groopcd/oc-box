@@ -436,6 +436,8 @@ Stopped\-only mutations remain strictly enforced: **Workspace backup** (\fBfull\
 .PP
 Optional restriction flags \fB\-\-read\-only\fR and \fB\-\-send\-only\fR (mutually exclusive) limit Studio to read\-only browsing or text\-Send\-only access without composer setters, terminals, or manager writes. These modes offer **Chat** and **Original OpenCode** views for the selected session. In these modes Chat shows only recent messages as plain text, up to 4 KiB each, without files, tool activity, questions or earlier history, and it does not mark undone messages. \fB\-\-no\-open\fR prints the one\-use Studio link without launching a host browser, and \fB\-\-port N\fR selects the manager loopback port (\fB0\fR by default). Press \fBCtrl\-C\fR (or \fBEnter\fR on an interactive terminal) to disconnect Studio cleanly.
 .PP
+On a slow or busy computer, setting up the link can take too long, and \fBoc\-box web\fR says that Podman or the workspace did not answer in time, or answered too slowly. Run the command again when the computer is less busy; if it keeps happening on an idle one, the workspace itself may not be responding.
+.PP
 **Accessing Studio over SSH**
 .PP
 Because Studio binds two loopback origins on \fB127.0.0.1\fR (\fBmanager\fR and \fBnative\fR) with exact \fBHost\fR/\fBOrigin\fR port checks, both ports must be forwarded 1:1. Two workflows are supported.
