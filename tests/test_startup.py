@@ -198,6 +198,22 @@ class ConfigCacheTests(unittest.TestCase):
             self.assertFalse(sync.sync_config(root, payload, "2.4.0"))
             self.assertFalse((modules / "cached").exists())
 
+    def test_a_floor_raised_since_the_last_start_replaces_the_old_pin(self):
+        selector = f"{sync.V2_PLUGIN_PACKAGE}@2.7.0"
+        old, new = "tar@>=0.0.0 <=8.0.2", "tar@>=0.0.0 <=8.1.6"
+        own = {"left-pad": "1.3.0", "tar@<1": "0.9.0"}
+        fixes = sync.sdk_security_overrides("2.7.0")
+        self.assertEqual(fixes[selector][new], "8.1.6")
+        for previous in ({old: "8.0.2"}, {old: "8.0.2", new: "8.1.6"}):
+            manifest = {"overrides": {selector: {**previous, **own}}}
+            written = sync.runtime_manifest(
+                manifest, sync.V2_PLUGIN_PACKAGE, "2.7.0", fixes
+            )["overrides"][selector]
+            with self.subTest(previous=previous):
+                self.assertNotIn(old, written)
+                self.assertEqual(written[new], "8.1.6")
+                self.assertEqual(written, {**written, **own})
+
     def test_sdk_lock_refuses_nested_and_aliased_affected_packages(self):
         with tempfile.TemporaryDirectory() as name:
             path = Path(name) / "package-lock.json"
