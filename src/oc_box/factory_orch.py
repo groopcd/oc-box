@@ -775,7 +775,8 @@ class Run:
         self.ask_first = False  # the planner may ask questions before its plan
         self.answers = {}  # request ID: the answer to a question, None where skipped
         self.answered = []  # (question, answer) the user gave
-        self.ssh_answers = []  # those of them given in the SSH view
+        self.answered_ids = []  # the request of each, in the same order
+        self.ssh_answers = set()  # the requests answered in the SSH view
         self.revise = None  # the user's comment the plan is to be revised at
         self.revisions = 0
         self.revised_at = []  # comments the plan was revised at
@@ -1896,11 +1897,13 @@ class Orchestrator:
         with self.lock:
             run.details.pop("plan", None)
             answers = [run.answers.get(request.id) for request in asked]
-            run.answered = [
-                (request.message, answer)
+            given = [
+                (request, answer)
                 for request, answer in zip(asked, answers)
                 if answer is not None
             ]
+            run.answered = [(request.message, answer) for request, answer in given]
+            run.answered_ids = [request.id for request, _ in given]
         self._take_slot(run, planner)
         told = [
             {"question": question, "answer": answer}
@@ -3712,7 +3715,7 @@ class Orchestrator:
                 run.requests.remove(request)
                 run.answers[request.id] = message if answer == "once" else None
                 if via and answer == "once":
-                    run.ssh_answers.append((request.message, message))
+                    run.ssh_answers.add(request.id)
                 self.changed.notify_all()
             elif request.kind == "network":
                 self._answer_network(run, agent, request, answer, message)
@@ -5325,9 +5328,9 @@ def _unused_view(request):
     return view
 
 
-def _from(run, question, answer):
+def _from(run, request_id):
     """Where an answer that is not the computer's came from."""
-    return " from the SSH view" if (question, answer) in run.ssh_answers else ""
+    return " from the SSH view" if request_id in run.ssh_answers else ""
 
 
 def _users_words(run):
@@ -5336,8 +5339,8 @@ def _users_words(run):
     over a restart."""
     return [
         *(
-            f"{question}\nAnswer{_from(run, question, answer)}: {answer}"
-            for question, answer in run.answered
+            f"{question}\nAnswer{_from(run, ident)}: {answer}"
+            for ident, (question, answer) in zip(run.answered_ids, run.answered)
         ),
         *(f"Comment on the plan: {comment}" for comment in run.revised_at),
     ]

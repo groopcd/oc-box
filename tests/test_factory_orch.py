@@ -2351,6 +2351,23 @@ def answered_over_ssh(case, run_id, request, message):
 class AskFirstTests(OrchestratorCase):
     """The planner may ask questions before its plan, once."""
 
+    def test_only_the_request_answered_over_ssh_says_so(self):
+        here, there = "Same?\nAnswer: Yes.", "Same?\nAnswer from the SSH view: Yes."
+        for over_ssh, expected in ((0, [there, here]), (1, [here, there])):
+            with self.subTest(over_ssh=over_ssh):
+                # Two questions that read alike, answered alike, after a skipped one.
+                run_id, run = self.asking("Other?", "Same?", "Same?", approval="start")
+                skipped, *alike = run["requests"]
+                self.answer(run_id, skipped, "deny")
+                for number, request in enumerate(alike):
+                    if number == over_ssh:
+                        answered_over_ssh(self, run_id, request, "Yes.")
+                    else:
+                        self.answer(run_id, request, message="Yes.")
+                self.in_state(run_id, "ready")
+                run = self.call("orch_run", run_id=run_id, said=True)["run"]
+                self.assertEqual(run["result"]["said"], expected)
+
     def test_an_answer_from_the_ssh_view_says_so_where_it_is_read(self):
         run_id, run = self.asking("One?", "Two?", approval="start")
         first, second = run["requests"]
