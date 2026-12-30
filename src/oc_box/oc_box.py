@@ -6449,23 +6449,29 @@ _DEFAULT_RUN_HOST_ARCHIVE = _run_host_archive
 
 def guard_host_archive_children(path, data, ident):
     """Native delete is recursive, even across children not owned by oc-box."""
-    result = _run_host_archive(
-        path,
-        data,
-        "api",
-        "get",
-        "/api/session?parentID=" + ident + "&limit=1",
-        private=True,
-    )
-    response = json.loads(result.stdout)
-    if (
-        not isinstance(response, dict)
-        or not isinstance(response.get("data"), list)
-        or not isinstance(response.get("cursor"), dict)
-        or (not response["data"] and response["cursor"].get("next") is not None)
-    ):
-        raise BoxError("Invalid host archive child inventory; no archive was replaced.")
-    if response["data"]:
+    if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 1:
+        children = _legacy_host_children(path, data, ident)
+    else:
+        result = _run_host_archive(
+            path,
+            data,
+            "api",
+            "get",
+            "/api/session?parentID=" + ident + "&limit=1",
+            private=True,
+        )
+        response = json.loads(result.stdout)
+        if (
+            not isinstance(response, dict)
+            or not isinstance(response.get("data"), list)
+            or not isinstance(response.get("cursor"), dict)
+            or (not response["data"] and response["cursor"].get("next") is not None)
+        ):
+            raise BoxError(
+                "Invalid host archive child inventory; no archive was replaced."
+            )
+        children = response["data"]
+    if children:
         error = BoxError(
             "Host archive has linked child sessions; refusing recursive replacement. "
             "Container history and host conversations are retained."
@@ -6475,6 +6481,35 @@ def guard_host_archive_children(path, data, ident):
 
 
 _DEFAULT_GUARD_HOST_ARCHIVE_CHILDREN = guard_host_archive_children
+
+
+def _legacy_host_children(path, data, ident):
+    """1.x has no API command and lists no child conversations; `db` finds them."""
+    if not valid_session_id(ident):  # It goes into the query as a literal.
+        raise BoxError("Invalid stored session ID.")
+    result = _run_host_archive(
+        path,
+        data,
+        "--pure",
+        "db",
+        f"select id from session where parent_id = '{ident}' limit 1",
+        "--format",
+        "json",
+        private=True,
+        check=False,
+    )
+    rows = None
+    if not result.returncode:
+        with contextlib.suppress(ValueError, RecursionError):
+            rows = json.loads(result.stdout)
+    if not isinstance(rows, list):
+        error = BoxError(
+            f"Could not check the conversation {ident} on the host; it was left as "
+            "it is and history sync remains pending."
+        )
+        error.history_host_unchecked = True
+        raise error
+    return rows
 
 
 def verify_host_archive(path, data, archived, *, timeout=60):
@@ -8539,30 +8574,7 @@ def purge(path, data, args, *, before_effects=None):
         stop_container(data)
     if not standalone:
         if args.delete_sessions or args.all:
-            recorded = session_state(path)
-            unverified = []
-            for source, ident in recorded.get("host_sessions", {}).items():
-                if not re.fullmatch(r"ses[A-Za-z0-9_-]+", ident):
-                    raise BoxError("Invalid stored session ID.")
-                # A claim without a verified record may name a conversation
-                # that oc-box did not write.
-                if source not in recorded.get("synced", {}):
-                    unverified.append(ident)
-                    continue
-                run(
-                    host_command(data, "--pure", "session", "delete", ident),
-                    env=private_host_env(path, data),
-                    cwd=path.parent / "controller",
-                    timeout=60,
-                )
-            if unverified:
-                startup_output.line(
-                    "oc-box: Kept on the host because oc-box never verified writing "
-                    f"them: {', '.join(unverified)}. Delete them with `opencode "
-                    "session delete ID` if you do not want them.",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            history_sync_engine.delete_host_copies(sys.modules[__name__], path, data)
         else:
             retain_archive_provenance(path, data)
     remove_resources(data)

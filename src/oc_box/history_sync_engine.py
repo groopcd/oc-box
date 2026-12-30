@@ -1044,6 +1044,87 @@ def _check_host_copy(box, path, data, archived, target, *, recorded=False):
     return True
 
 
+def delete_host_copies(box, path, data):
+    """Delete a purged workspace's host copies, and only what is oc-box's own.
+
+    A copy with messages written on the host, or with child conversations, is
+    kept and named. Everything is checked before anything is deleted.
+    """
+    recorded = box.session_state(path)
+    native = opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
+    unverified, written, parents, unread, doomed = [], [], [], [], []
+    for source, ident in recorded.get("host_sessions", {}).items():
+        if not box.valid_session_id(ident):
+            raise box.BoxError("Invalid stored session ID.")
+        # A claim without a verified record may name a conversation that
+        # oc-box did not write.
+        if source not in recorded.get("synced", {}):
+            unverified.append(ident)
+            continue
+        # With a record, only the copy's ID and format are compared.
+        info = {"id": ident, **({"location": {}} if native else {})}
+        try:
+            if not _check_host_copy(
+                box,
+                path,
+                data,
+                {"info": info, "messages": []},
+                path.parent / "history" / (ident + ".json"),
+                recorded=True,
+            ):
+                # 2.x says for certain that it is gone; 1.x cannot.
+                if not native:
+                    unread.append(ident)
+                continue
+            box.guard_host_archive_children(path, data, ident)
+        except box.BoxError as exc:
+            if getattr(exc, "history_host_kept", False):
+                written.append(ident)
+            elif getattr(exc, "history_host_children", False):
+                parents.append(ident)
+            elif getattr(exc, "history_host_unchecked", False):
+                raise box.BoxError(
+                    f"Could not check the host conversation {ident} before deleting "
+                    "it. Nothing was deleted and the workspace was not removed. Run "
+                    "purge again, or delete that conversation on the host first."
+                ) from None
+            else:
+                raise
+        else:
+            doomed.append(ident)
+    for ident in doomed:
+        box.run(
+            box.host_command(data, "--pure", "session", "delete", ident),
+            env=box.private_host_env(path, data),
+            cwd=path.parent / "controller",
+            timeout=60,
+        )
+    export = "opencode session export" if native else "opencode export"
+    delete = "Delete them with `opencode session delete ID` if you do not want them."
+    kept = "Kept on the host because "
+    for idents, what, advice in (
+        (unverified, kept + "oc-box never verified writing them", delete),
+        (
+            written,
+            kept + "they hold messages written there",
+            f"Save them with `{export} ID` if needed, then delete them with "
+            "`opencode session delete ID`.",
+        ),
+        (
+            parents,
+            kept + "deleting them would delete their child conversations",
+            delete,
+        ),
+        (unread, "Not deleted on the host, being gone or unreadable there", delete),
+    ):
+        if idents:
+            startup_output.line(
+                f"oc-box: {what}: {', '.join(idents)}. {advice}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
 def _archive_to_host(
     box,
     path,
@@ -1156,11 +1237,12 @@ def _archive_to_host(
                 if replace:
                     if guarded_purge is not None:
                         guarded_purge.attest_delete(ident, archived["info"]["id"])
-                    elif opencode_compat.native(archived):
+                    else:
                         box.guard_host_archive_children(
                             path, data, archived["info"]["id"]
                         )
-                        if recorded:
+                        # 1.x was looked up above, before choosing to replace.
+                        if recorded and native:
                             _check_host_copy(
                                 box, path, data, archived, target, recorded=True
                             )

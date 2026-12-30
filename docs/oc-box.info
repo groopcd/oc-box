@@ -1192,9 +1192,8 @@ stops following the workspace until you save it if you need it, delete
 it and sync again.  Until then ‘purge’ without ‘--delete-sessions’ or
 ‘--all’ refuses, since it would discard what the workspace added.
 Messages you remove in the workspace are still removed from the copy.
-Other changes made on the host, such as a new title, are overwritten,
-and ‘purge --delete-sessions’ or ‘--all’ deletes a continued copy that
-no sync has looked at since.
+Other changes made on the host, such as a new title, are overwritten.
+‘purge --delete-sessions’ and ‘--all’ keep a continued copy too.
 
 Treat generated host conversations as archive mirrors, not bidirectional
 working copies.  Do not edit them or create native children while sync
@@ -4243,7 +4242,8 @@ for a volume's filesystem identity.
 
 ‘--delete-sessions’ additionally deletes the recorded host archive
 copies, not an original host conversation imported into oc-box.  A copy
-whose last write ‘oc-box’ did not verify is kept, not deleted.  ‘--all’
+whose last write ‘oc-box’ did not verify is kept, not deleted, and so is
+one written on the host or with child conversations there.  ‘--all’
 additionally deletes the entire project directory.  Project deletion
 requires the original directory identity and matching marker; if either
 belongs to another workspace, ‘--all’ is rejected before deleting any
@@ -7418,17 +7418,21 @@ never deletes an original host source conversation merely because that
 conversation was imported into this workspace.  Refused for standalone
 workspaces, which have no host archives, and for runtime-guarded
 workspaces.  A host copy whose last write ‘oc-box’ did not verify is
-kept.  Example: ‘oc-box purge --workspace WORKSPACE_ID
+kept.  So is one holding messages written on the host, or with child
+conversations there; they are named.  Every copy is checked before any
+is deleted, and if one cannot be checked, nothing is deleted and the
+workspace is kept.  Example: ‘oc-box purge --workspace WORKSPACE_ID
 --delete-sessions’.
 
 5.122 -all
 ==========
 
-Purge-only.  Remove environment resources, verified host session
-archives (other recorded copies are kept), metadata, and the entire
-original project directory, including untracked files.  The directory
-identity and marker must still match.  Refused for runtime-guarded
-workspaces.  Example: ‘oc-box purge --project ~/devel/disposable --all’.
+Purge-only.  Remove environment resources, host session copies that hold
+only what ‘oc-box’ wrote (others are kept, as with ‘--delete-sessions’),
+metadata, and the entire original project directory, including untracked
+files.  The directory identity and marker must still match.  Refused for
+runtime-guarded workspaces.  Example: ‘oc-box purge --project
+~/devel/disposable --all’.
 
 5.123 -y, -yes
 ==============
@@ -9094,20 +9098,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options308587
-Node: Lifecycle and persistence414943
-Node: Distribution images418446
-Node: Sessions and recovery424105
-Node: Devices and host permissions431742
-Node: Resource reports434099
-Node: Configuration and environment437079
-Node: Files458270
-Node: Exit status469268
-Node: Examples470676
-Node: Troubleshooting472844
-Node: Installation and manuals488507
-Node: Authors and license499298
-Node: See also499905
+Node: Options308621
+Node: Lifecycle and persistence415245
+Node: Distribution images418748
+Node: Sessions and recovery424407
+Node: Devices and host permissions432044
+Node: Resource reports434401
+Node: Configuration and environment437381
+Node: Files458572
+Node: Exit status469570
+Node: Examples470978
+Node: Troubleshooting473146
+Node: Installation and manuals488809
+Node: Authors and license499600
+Node: See also500207
 
 End Tag Table
 

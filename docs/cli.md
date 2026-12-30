@@ -1051,8 +1051,7 @@ workspace until you save it if you need it, delete it and sync again. Until then
 `purge` without `--delete-sessions` or `--all` refuses, since it would discard
 what the workspace added. Messages
 you remove in the workspace are still removed from the copy. Other changes made
-on the host, such as a new title, are overwritten, and `purge --delete-sessions` or
-`--all` deletes a continued copy that no sync has looked at since.
+on the host, such as a new title, are overwritten. `purge --delete-sessions` and `--all` keep a continued copy too.
 
 Treat generated host conversations as archive mirrors, not bidirectional working
 copies. Do not edit them or create native children while sync runs: the child
@@ -3822,7 +3821,8 @@ identity.
 
 `--delete-sessions` additionally deletes the recorded host archive copies, not
 an original host conversation imported into oc-box. A copy whose last write
-`oc-box` did not verify is kept, not deleted. `--all` additionally deletes
+`oc-box` did not verify is kept, not deleted, and so is one written on the host
+or with child conversations there. `--all` additionally deletes
 the entire project directory. Project deletion requires the original directory
 identity and matching marker; if either belongs to another workspace, `--all`
 is rejected before deleting any history or resources. Extra externally supplied
@@ -6731,13 +6731,17 @@ original host source conversation merely because that conversation was imported
 into this workspace. Refused for standalone workspaces, which have no host
 archives, and for runtime-guarded workspaces.
 A host copy whose last write
-`oc-box` did not verify is kept.
+`oc-box` did not verify is kept. So is one holding messages written on the host,
+or with child conversations there; they are named. Every copy is checked before
+any is deleted, and if one cannot be checked, nothing is deleted and the
+workspace is kept.
 Example: `oc-box purge --workspace WORKSPACE_ID --delete-sessions`.
 
 ### --all
 
-Purge-only. Remove environment resources, verified host session archives (other
-recorded copies are kept), metadata, and the entire original project directory,
+Purge-only. Remove environment resources, host session copies that hold only
+what `oc-box` wrote (others are kept, as with `--delete-sessions`), metadata, and
+the entire original project directory,
 including untracked files.
 The directory identity and marker must still match. Refused for runtime-guarded
 workspaces. Example:
