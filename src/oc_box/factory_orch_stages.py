@@ -132,6 +132,10 @@ def _call(ctx, op, args, timeout=_STEP_SECONDS):
     reply = ctx.engine(op, args, timeout=timeout)
     _stop_if_cancelled(ctx)
     if error := reply.get("error"):
+        if error == "artifact":  # over a limit, or nothing to say
+            name = reply.get("limit")
+            name = name if isinstance(name, str) else ""
+            _extra(ctx, "over_limit", protocol.RESULT_LIMITS.get(name, ""))
         raise _End(Outcome("failed", error))
     return reply
 

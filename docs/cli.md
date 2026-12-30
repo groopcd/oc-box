@@ -3019,8 +3019,19 @@ ignore rules, files your ignore rules hide, and content that is binary or too
 large to show. Read them; applying then needs `--ack-flags`. At most 100 flagged
 entries are listed, most pressing first, with folders of many files summed up.
 You can still apply when there are more, and the diff shows every changed file,
-binary and very large ones by size and hash. A submodule change,
-an unsafe path, a link leaving the project or a diff over 8 MiB fails the run.
+binary and very large ones by size and hash. A submodule change, an unsafe path
+or a link leaving the project fails the run. So does a result over one of these
+limits, and the run says which:
+
+* more than 20,000 changed files;
+* more than 128 MiB of content in the changed files, counted before the changes
+  and apart from that after them;
+* a diff over 8 MiB. Text files up to 1 MiB are shown in full, so a large change
+  of ordinary source reaches this first;
+* builders' commits over 256 MiB as Git data.
+
+Reading back and applying the largest results takes a few minutes and up to about
+650 MiB of the workspace's memory.
 
 `apply RUN_ID --head HEAD_COMMIT`, with the head that `show` prints, writes the
 result into your working tree. Nothing is staged or committed; new files appear
