@@ -1921,14 +1921,15 @@ class LiveBackgroundSync:
                 if response["data"]:
                     raise host_archive_service.DirectArchiveError("child-sessions")
                 # Anything but a clean look at the copy is for Quit's sync.
-                current = run_cli("--pure", "export", archive_id, check=False)
                 try:
+                    current = run_cli("--pure", "export", archive_id, check=False)
                     keep = bool(current.returncode) or opencode_compat.written_on_host(
                         json.loads(current.stdout)["messages"],
                         archive_id,
                         native=True,
                     )
                 except (
+                    self._box.BoxError,
                     AttributeError,
                     KeyError,
                     TypeError,

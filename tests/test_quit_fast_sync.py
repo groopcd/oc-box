@@ -4807,6 +4807,7 @@ class StockOpenCodeQuitFastSyncTests(unittest.TestCase):
                 ("written-on-host", 0, typed),
                 ("unreadable", 0, "not JSON"),
                 ("failed", 1, ""),
+                ("timed-out", None, ""),
             ):
                 commands = []
 
@@ -4816,6 +4817,8 @@ class StockOpenCodeQuitFastSyncTests(unittest.TestCase):
                         return subprocess.CompletedProcess(
                             cmd, 0, '{"data":[],"cursor":{"next":null}}', ""
                         )
+                    if code is None:
+                        raise box.BoxError("the command exceeded its timeout")
                     return subprocess.CompletedProcess(cmd, code, output, "")
 
                 with (
