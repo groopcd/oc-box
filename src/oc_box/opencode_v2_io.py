@@ -450,37 +450,10 @@ def live_history_request(request, method, path, **options):
 
 
 def session_inventory(request, directory):
-    """List the folder's sessions, plus its git project's from any other folder."""
-    values = _session_pages(
-        request, "directory=" + quote(directory, safe=""), directory
-    )
-    try:
-        projects = request("GET", "/api/project")
-    except HTTPError as error:
-        if error.code != 404:
-            raise
-        return values
-    for project in projects if isinstance(projects, list) else ():
-        if (
-            isinstance(project, dict)
-            and project.get("vcs") == "git"
-            and project.get("canonical") == directory
-            and isinstance(project.get("id"), str)
-            and project["id"]
-        ):
-            seen = {item["id"] for item in values}
-            query = "project=" + quote(project["id"], safe="")
-            values += [
-                item
-                for item in _session_pages(request, query)
-                if item["id"] not in seen and item.get("projectID") == project["id"]
-            ]
-    return values
-
-
-def _session_pages(request, scope, directory=None):
     """Read every page, including children and archived sessions, or fail closed."""
-    query = "/api/session?" + scope + "&order=asc&limit=100"
+    query = (
+        "/api/session?directory=" + quote(directory, safe="") + "&order=asc&limit=100"
+    )
     values, identities, cursors = [], set(), set()
     cursor = None
     while True:
@@ -501,13 +474,78 @@ def _session_pages(request, scope, directory=None):
                 not isinstance(ident, str)
                 or ident in identities
                 or not isinstance(item.get("location"), dict)
-                or directory is not None
-                and item["location"].get("directory") != directory
-                or not isinstance(item["location"].get("directory"), str)
+                or item.get("location", {}).get("directory") != directory
             ):
                 raise FixedError(INVENTORY_INCONSISTENT)
             identities.add(ident)
             values.append(item)
+        cursor = page["cursor"].get("next")
+        if cursor is None:
+            return values
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            raise FixedError(INVENTORY_CURSOR)
+        cursors.add(cursor)
+
+
+def sync_inventory(request, directory):
+    """The folder's sessions, plus its git project's from any other folder.
+
+    session_inventory stays folder-only for its other callers.
+    """
+    values = session_inventory(request, directory)
+    try:
+        projects = request("GET", "/api/project")
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        return values
+    for project in projects if isinstance(projects, list) else ():
+        if (
+            isinstance(project, dict)
+            and project.get("vcs") == "git"
+            and project.get("canonical") == directory
+            and isinstance(project.get("id"), str)
+            and project["id"]
+        ):
+            seen = {item["id"] for item in values}
+            values += [
+                item
+                for item in _project_sessions(request, project["id"])
+                if item["id"] not in seen
+            ]
+    return values
+
+
+def _project_sessions(request, project):
+    """Read every page of one project's sessions, from any folder, or fail closed."""
+    query = "/api/session?project=" + quote(project, safe="") + "&order=asc&limit=100"
+    values, identities, cursors = [], set(), set()
+    cursor = None
+    while True:
+        page = request(
+            "GET", query + ("&cursor=" + quote(cursor, safe="") if cursor else "")
+        )
+        if (
+            not isinstance(page, dict)
+            or not isinstance(page.get("data"), list)
+            or not isinstance(page.get("cursor"), dict)
+        ):
+            raise FixedError(INVENTORY)
+        for item in page["data"]:
+            if not isinstance(item, dict):
+                raise FixedError(INVENTORY_ENTRY)
+            ident = item.get("id")
+            if (
+                not isinstance(ident, str)
+                or ident in identities
+                or not isinstance(item.get("location"), dict)
+                or not isinstance(item["location"].get("directory"), str)
+            ):
+                raise FixedError(INVENTORY_INCONSISTENT)
+            identities.add(ident)
+            # A server that ignores the filter also returns other projects.
+            if item.get("projectID") == project:
+                values.append(item)
         cursor = page["cursor"].get("next")
         if cursor is None:
             return values
@@ -2307,7 +2345,7 @@ def history_worker():
                 ):
                     raise FixedError(WORKER)
                 value = (
-                    session_inventory(bounded_request, directory)
+                    sync_inventory(bounded_request, directory)
                     if action == "sessions"
                     else checked_export(
                         bounded_request, session, idle="idle" in message
@@ -2475,7 +2513,7 @@ def main(argv):
                 sys.stdout.buffer.flush()
                 return
             value = (
-                session_inventory(request, settings["directory"])
+                sync_inventory(request, settings["directory"])
                 if action == "sessions"
                 else checked_export(request, settings["session"], idle=idle)
             )

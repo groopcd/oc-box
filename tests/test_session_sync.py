@@ -1062,6 +1062,11 @@ class SessionSyncTests(unittest.TestCase):
         return request
 
     def test_inventory_adds_the_git_projects_conversations_from_other_folders(self):
+        # Callers of the folder listing itself never ask about projects.
+        calls = []
+        request = self.listing_routes(calls, folder=[], whole=[], projects=[])
+        self.assertEqual(v2.session_inventory(request, str(self.project)), [])
+        self.assertEqual(len(calls), 1)
         root = self.session("ses_root", project="prj")
         older = self.session("ses_before_git", project="old")
         moved = self.session("ses_moved", directory="/elsewhere", project="prj")
@@ -1090,11 +1095,11 @@ class SessionSyncTests(unittest.TestCase):
                     projects=projects,
                 )
                 self.assertEqual(
-                    v2.session_inventory(request, str(self.project)), expected
+                    v2.sync_inventory(request, str(self.project)), expected
                 )
         failed = HTTPError("/api/project", 500, "failed", {}, None)
         with self.assertRaises(HTTPError):
-            v2.session_inventory(
+            v2.sync_inventory(
                 self.listing_routes([], folder=[root], whole=[], projects=failed),
                 str(self.project),
             )

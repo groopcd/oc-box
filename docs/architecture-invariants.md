@@ -324,9 +324,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   only (no `parentID`); keep agents in the listing, since a running agent marks
   its main conversation busy. Coverage is the project folder plus, when that
   folder is a git project's canonical root, the project's conversations anywhere.
-  Three places decide it and must agree: `session_inventory`, the live worker's
+  Three places decide it and must agree: `sync_inventory`, the live worker's
   `_session_inventory`, and `_db_session_hashes`; bump the disk-state digest
-  version when the checksum scope changes. Guarded purge keeps its strict
+  version when the checksum scope changes. `session_inventory` stays folder-only:
+  it has other callers, and released Studio pins its exact source. Guarded purge keeps its strict
   every-session, project-folder-only rule. Keep host archives independently
   replaceable, with namespaced relationships as metadata, not native parent
   links or revived permissions. Reject unsettled/omitted history and verify
