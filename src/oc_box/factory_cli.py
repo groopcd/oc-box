@@ -1004,6 +1004,8 @@ def _orchestrate(box, client, path, data, args):
             print("No Factory coordinator is running for this workspace.")
             for row in saved:
                 print(f"{row['id']}  {row['state']}  ({row['summary']})")
+                if row["recoverable"]:
+                    print(f"  oc-box factory recover {row['id']}")
             if saved:
                 print(
                     "To open one, have the workspace open with 'oc-box start', then "
@@ -1312,7 +1314,7 @@ def _run_line(protocol, row):
     return f"{'  '.join(filter(None, named))}  ({row['summary']}){recover}"
 
 
-def _print_held(protocol, runs):
+def _print_held(protocol, runs, open_window):
     print(
         "A Factory coordinator is running for this workspace; the window that "
         "started it is closed or not answering."
@@ -1320,17 +1322,26 @@ def _print_held(protocol, runs):
     for row in runs:
         named = (row["id"], row["state"], protocol.own_title(row))
         print(f"  {'  '.join(filter(None, named))}  ({row['summary']})")
+        if row["recoverable"]:
+            print(f"    oc-box factory recover {row['id']}")
     if not runs:
         print("It holds no unfinished run and ends shortly.")
         return
-    ready = [row for row in runs if row["state"] == "ready"]
-    blocked = [row for row in ready if row["recoverable"]]
+    blocked = [row for row in runs if row["recoverable"]]
+    ready = [
+        row for row in runs if row["state"] == "ready" and not row["recoverable"]
+    ]
+    if (ready or blocked) and not open_window:
+        print(
+            "Nothing can be applied or recovered while the workspace is closed: run "
+            "'oc-box start' first."
+        )
     if blocked:
         print(
-            "Recover each unfinished apply first: 'oc-box factory recover RUN_ID'. "
-            "Such a run cannot be discarded until then."
+            "Recover each unfinished apply first, with the command under it. Such a "
+            "run cannot be discarded until then."
         )
-    if len(blocked) < len(ready):
+    if ready:
         print(
             "Apply or discard each ready run; 'oc-box factory show RUN_ID' gives "
             "the command."
@@ -1341,7 +1352,7 @@ def _print_held(protocol, runs):
             "Discard each run whose checks failed once you have read it: "
             "'oc-box factory discard RUN_ID'."
         )
-    if len(ready) + len(kept) < len(runs):
+    if any(row not in ready + blocked + kept for row in runs):
         print(
             "Let the others finish, or end one with 'oc-box factory stop-run RUN_ID'."
         )
@@ -1552,10 +1563,12 @@ def _save_screenshots(box, ask, selected, folder):
         print(folder / name)
 
 
-def _show_status(client, workspace_id, state_root, *, as_json):
+def _show_status(client, workspace_id, state_root, *, as_json, path=None):
     if __package__:
+        from . import factory_orch_daemon
         from . import factory_orch_protocol as protocol
     else:
+        import factory_orch_daemon
         import factory_orch_protocol as protocol
 
     silent = False
@@ -1571,8 +1584,14 @@ def _show_status(client, workspace_id, state_root, *, as_json):
         rows = [
             row
             for row in rows
-            if row["state"] not in protocol.FINISHED_STATES or protocol.keeps_work(row)
+            if row["state"] not in protocol.FINISHED_STATES
+            or protocol.keeps_work(row)
+            or row["recoverable"]
         ]
+    elif view is None and not silent and path is not None:
+        # An unfinished apply keeps no coordinator, and must stay in sight.
+        saved = factory_orch_daemon.saved_runs(path)
+        rows = [row for row in saved if row["recoverable"]]
     if as_json:
         reply = {
             "workspace_id": workspace_id,
@@ -1589,8 +1608,14 @@ def _show_status(client, workspace_id, state_root, *, as_json):
             "Factory is not running for this workspace; a goal starts it. "
             "'oc-box factory runs' lists saved runs."
         )
+        for row in rows:
+            print(
+                f"{row['id']}: an apply to your checkout did not finish. Open the "
+                "workspace with 'oc-box start' first, then run:\n"
+                f"  oc-box factory recover {row['id']}"
+            )
     elif gone:
-        _print_held(protocol, rows)
+        _print_held(protocol, rows, view.get("owner"))
     else:
         print("Factory is running for this workspace.")
         for row in rows:
@@ -1638,7 +1663,11 @@ def cli(box, arguments):
             _orchestrate(box, factory_client, path, data, args)
         elif action == "status":
             _show_status(
-                factory_client, workspace_id, box.state_root(), as_json=args.json
+                factory_client,
+                workspace_id,
+                box.state_root(),
+                as_json=args.json,
+                path=path,
             )
         else:
             if __package__:
