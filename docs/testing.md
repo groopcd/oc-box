@@ -822,10 +822,9 @@ processes and does not replace external-host rootless-Podman acceptance.
 Each CI engine then runs the fixture again with `--read-only` and with
 `--send-only`. Both approve the read review in the terminal and check that the
 transcript appears. `--read-only` must offer no composer; `--send-only` queues
-one message and waits for the reply in the transcript. Both then open
-**Original OpenCode** and make requests from its origin: `--read-only` must
-forward no model change or prompt, and `--send-only` must accept only an
-unchanged model. This does not check that the native app renders or can send.
+one message and waits for the reply in the transcript. Both check that there is
+no view switcher and no embedded OpenCode web app, and that requests to the
+native origin get no reply.
 
 ### Factory orchestrator and agent sandbox
 

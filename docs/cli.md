@@ -623,8 +623,8 @@ not force autoaccept or copy the container's preferences back to the host.
 
 An owner may be ready at native home without a default conversation. Additional
 terminal TUIs preserve that state instead of forcing a historical root. Default
-session shells need an eligible native session. The browser can still pair and
-show native Home, or select an existing session with `web --session ID`.
+session shells need an eligible native session. The browser can still pair, or
+select an existing session with `web --session ID`.
 The browser image-drop adapter has its own target checks; pairing alone does not
 authorize a file upload. Location-scoped sharing and metadata browsing do not
 invent a session.
@@ -1334,8 +1334,9 @@ payloads.
 
 Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
 limit Studio to read-only browsing or text-Send-only access without composer
-setters, terminals, or manager writes. These modes offer **Chat** and
-**Original OpenCode** views for the selected session. In these modes Chat shows
+setters, terminals, or manager writes. These modes show **Chat** for the
+selected session, or only the approved panels when there is no conversation.
+They do not embed the OpenCode web app. In these modes Chat shows
 only recent messages as plain text, up to 4 KiB each, without files, tool
 activity, questions or earlier history, and it does not mark undone messages.
 With `--send-only`, Chat refuses to send while an undo is pending in the session,

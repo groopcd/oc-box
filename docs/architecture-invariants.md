@@ -1679,15 +1679,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   with its own guest owner and replacement runtime, was removed; do not add
   another owner type. `oc-box start` makes no Web Studio conversion offer; live
   Studio borrows the host terminal through `studio_init_offer.terminal()`.
-- **Local Studio pairing and Original OpenCode**: Redeem once under the verified
-  owner lease. Default live Studio confirms the native pairing without mounting
-  or serving Original OpenCode. Restricted Studio keeps the reviewed native
-  view. For native releases returning a JSON pairing token, keep the
-  native token server-side and issue a listener-local HttpOnly cookie. Keep the
-  selected root, asset bounds, and owner checks in place for restricted Studio.
-  Restricted Studio never forwards a selection change. The native view's model
-  request before Send is answered locally, and only when it would change nothing
-  (same provider and model, default variant).
+- **Local Studio pairing**: Redeem once under the verified owner lease. Live
+  Studio confirms the native pairing without mounting or serving the native web
+  app, in every mode: the launcher never asks the server to mount it, so its
+  page, asset, API, send and selection routes stay refused. `--read-only` and
+  `--send-only` once embedded it as Original OpenCode; do not bring that back
+  without a reviewed design. For native releases returning a JSON pairing token,
+  keep the native token server-side and issue a listener-local HttpOnly cookie.
 - **Saved tab membership (`native_tabs.py`, `workspace_service.py`)**: No private
   native-store seeding, asset patches, or nested wrappers. Preserve
   authenticated `/auth/` routing and native cookie/Origin checks.

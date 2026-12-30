@@ -1,5 +1,7 @@
 # Studio Chat: transcript check after Send
 
+> **Changed:** `--send-only` no longer has the Original OpenCode view.
+
 This applies to `--send-only`, where Chat sits beside the Original OpenCode
 view. The full live Studio instead keeps refreshing the transcript itself.
 
