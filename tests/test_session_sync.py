@@ -2080,6 +2080,7 @@ class SessionSyncTests(unittest.TestCase):
         def purge():
             args = argparse.Namespace(yes=True, delete_sessions=True, all=False)
             with (
+                patch.object(box.dependencies, "require"),  # No host OpenCode here.
                 patch.object(box, "detect_opencode_release", return_value=version),
                 patch.object(box, "inspect_owned", return_value=None),
                 patch.object(box, "stop_container"),
