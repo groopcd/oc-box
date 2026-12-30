@@ -16,6 +16,7 @@ from oc_box import (
     attachments,
     backups,
     dependencies,
+    factory_cli,
     installation,
     logs_cli,
     oc_box as box,
@@ -90,6 +91,33 @@ fi
         self.assertIn("--head", self.complete("factory", "apply", "--"))
         self.assertEqual(self.complete("factory", "status", "--j"), ["--json"])
         self.assertEqual(self.complete("factory", "agent-models", "--j"), ["--json"])
+
+    def test_factory_completion_tracks_the_factory_parser(self):
+        actions = next(
+            action.choices
+            for action in factory_cli.parser()._actions
+            if action.dest == "action"
+        )
+        offered = set(self.complete("factory", ""))
+        self.assertEqual({w for w in offered if not w.startswith("-")}, set(actions))
+        for name, sub in actions.items():
+            with self.subTest(action=name):
+                options = {o for a in sub._actions for o in a.option_strings}
+                self.assertEqual(set(self.complete("factory", name, "-")), options)
+                for action in sub._actions:
+                    if not action.option_strings or action.nargs == 0:
+                        continue
+                    option = action.option_strings[-1]
+                    if option in ("--project", "--output"):  # paths
+                        continue
+                    expected = {str(c) for c in action.choices or ()}
+                    self.assertEqual(
+                        set(self.complete("factory", name, option, "")),
+                        expected,
+                        option,
+                    )
+        # A value is not taken for the answer's choice.
+        self.assertIn("once", self.complete("factory", "answer", "F-1", "q1", ""))
 
     def test_commands_options_and_enums_track_all_cli_parsers(self):
         commands = next(
