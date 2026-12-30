@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -391,7 +392,7 @@ class BackgroundProvider:
                         if outer.requests == 3:
                             outer.woken.set()
                             require(
-                                outer.release.wait(30),
+                                outer.release.wait(120),
                                 "Synthetic background wakeup gate timed out.",
                             )
                         delta, finish = (
@@ -545,7 +546,7 @@ def background_jobs(binary, root):
                     )
 
                 def until(predicate):
-                    deadline = time.monotonic() + 15
+                    deadline = time.monotonic() + 60
                     while not predicate():
                         require(
                             provider.errors == 0 and time.monotonic() < deadline,
@@ -559,32 +560,42 @@ def background_jobs(binary, root):
                     )
 
                 def times_out(*, foreground=0, running=0, cancelled=0):
-                    before = len(queries)
-                    try:
-                        wait()
-                    except box.BoxError as error:
-                        require(
-                            isinstance(error, box.HistoryWaitTimeout)
-                            and str(error)
-                            == "OpenCode 2.x history wait failed (activity-timeout).",
-                            "Native background wait returned a different refusal.",
-                        )
-                        observation = (
-                            f"foreground={foreground}, jobs-running={running}, "
-                            "jobs-completed=0, jobs-error=0, "
-                            f"jobs-cancelled={cancelled}."
-                        )
-                        require(
-                            error.diagnostic.endswith(observation),
-                            "Native background wait lost its validated observation counts.",
-                        )
-                    else:
-                        return False
-                    require(
-                        queries[before:].count("/api/experimental/job") >= 2,
-                        "Native background timeout did not poll the actual jobs.",
+                    observation = (
+                        f"foreground={foreground}, jobs-running={running}, "
+                        "jobs-completed=0, jobs-error=0, "
+                        f"jobs-cancelled={cancelled}."
                     )
-                    return True
+                    # Every query starts an OpenCode process, so a loaded runner
+                    # needs longer to observe the held state. What it must
+                    # observe stays the same.
+                    for limit in (3, 10, 30):
+                        before = len(queries)
+                        try:
+                            wait(timeout=limit)
+                        except box.BoxError as error:
+                            timed_out = isinstance(error, box.HistoryWaitTimeout) and (
+                                str(error)
+                                == "OpenCode 2.x history wait failed (activity-timeout)."
+                            )
+                            polled = queries[before:].count("/api/experimental/job") >= 2
+                            seen = timed_out and error.diagnostic.endswith(observation)
+                            if limit < 30 and not (seen and polled):
+                                continue
+                            require(
+                                timed_out,
+                                "Native background wait returned a different refusal.",
+                            )
+                            require(
+                                seen,
+                                "Native background wait lost its validated observation counts.",
+                            )
+                            require(
+                                polled,
+                                "Native background timeout did not poll the actual jobs.",
+                            )
+                            return True
+                        else:
+                            return False
 
                 with patch.object(workspace_service, "client_command", local_client):
                     process = subprocess.Popen(
@@ -632,7 +643,7 @@ def background_jobs(binary, root):
                         require(idle_background(), "Held background shell ended early.")
                         gate.touch()
                         require(
-                            provider.woken.wait(15),
+                            provider.woken.wait(60),
                             "Native job notice did not wake execution.",
                         )
                         active, jobs = inventory()
@@ -647,13 +658,13 @@ def background_jobs(binary, root):
                             "Native history wait waived a foreground wakeup.",
                         )
                         provider.release.set()
-                        wait(timeout=15)
+                        wait(timeout=60)
                         require(
                             inventory() == ({}, []),
                             "Native background wakeup did not settle.",
                         )
                         require(
-                            process.wait(timeout=10) == 0,
+                            process.wait(timeout=60) == 0,
                             "Native background client failed.",
                         )
                         value = bridge.checked_export(source, ident)
@@ -1419,6 +1430,16 @@ def unrecorded_host_copies(source, host, data, path, sync, archive_id, backgroun
         )
 
 
+def failed_at(error):
+    """Repository file and line numbers only: a message may hold native output."""
+    repository = Path(__file__).resolve().parents[1]
+    return " > ".join(
+        f"{Path(frame.filename).name}:{frame.lineno}"
+        for frame in traceback.extract_tb(error.__traceback__)
+        if Path(frame.filename).resolve().is_relative_to(repository)
+    )
+
+
 def main(binary):
     binary = str(Path(binary).resolve())
     try:
@@ -1426,11 +1447,12 @@ def main(binary):
         # data or an inherited OpenCode service registration/environment.
         with tempfile.TemporaryDirectory(prefix="oc-box-session-sync-v2-") as temporary:
             exercise(binary, Path(temporary))
-    except FixtureFailure:
-        raise
-    except Exception:  # noqa: BLE001 -- Keep private native diagnostics out of logs.
+    except FixtureFailure as error:
+        raise FixtureFailure(f"{error} (at {failed_at(error)})") from None
+    except Exception as error:  # noqa: BLE001 -- Keep private native diagnostics out of logs.
         raise FixtureFailure(
-            "Native V2 session-sync fixture failed; private diagnostics were suppressed."
+            f"Native V2 session-sync fixture failed with {type(error).__name__} "
+            f"at {failed_at(error)}; private diagnostics were suppressed."
         ) from None
 
 
