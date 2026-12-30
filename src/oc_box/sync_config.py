@@ -83,6 +83,18 @@ def sdk_security_overrides(runtime_version):
     return {}
 
 
+def superseded_sdk_pin(selector, pin):
+    """An override oc-box wrote for a floor it has since raised."""
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin):
+        return False
+    release = tuple(map(int, pin.split(".")))
+    return any(
+        selector == f"{name}@>={'.'.join(map(str, affected))} <={pin}"
+        and release < fixed
+        for name, affected, fixed in SDK_PATCH_RANGES
+    )
+
+
 def runtime_manifest(manifest, package, version, security_overrides):
     effective = json.loads(json.dumps(manifest)) if manifest is not None else {}
     effective.setdefault("dependencies", {})[package] = version
@@ -93,6 +105,14 @@ def runtime_manifest(manifest, package, version, security_overrides):
         effective["overrides"] = {**security_overrides, **overrides}
         for selector, fixes in security_overrides.items():
             scoped = overrides.get(selector, {})
+            if isinstance(scoped, dict):
+                # npm applies the first matching rule, so an earlier release's
+                # floor left in this manifest would win over the raised one.
+                scoped = {
+                    name: value
+                    for name, value in scoped.items()
+                    if not superseded_sdk_pin(name, value)
+                }
             if not isinstance(scoped, dict) or any(
                 name in scoped and scoped[name] != fixed
                 for name, fixed in fixes.items()
