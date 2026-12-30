@@ -727,7 +727,7 @@ def _snapshot(
                     or entry[2] != item.link
                 ):
                     refusal = OwnershipError
-                    # Same folder and target, but another inode and write time.
+                    # Same folder and target, but another inode or write time.
                     if (
                         path == install / "current"
                         and isinstance(entry, list)

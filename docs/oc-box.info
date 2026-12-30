@@ -6044,16 +6044,16 @@ development release and ‘oc-box upgrade --stable --force’ for a stable
 one.  It installs the latest published release of that kind, not
 necessarily the restored one, and saves that channel.  The channel
 option matters when the saved channel is stable and the restored release
-is a development one: there ‘oc-box upgrade’, ‘--force’ alone and
-‘--devel’ alone all leave it installed and still paused.  ‘--force’ is
-also needed when the restored release is already the latest, as after
-rolling back twice.  A release too old to have ‘upgrade --force’ is
-printed without it.  A build installed from a checkout that is newer
-than every published release can be reported as ahead and left
-installed; run that checkout's ‘python3 install.py’ instead.  Releases
-that include this explanation also repeat the cause and command when
-‘--uninstall’ or an automatic update refuses; older restored releases
-show their own shorter messages.
+is a development one: there ‘oc-box upgrade’ and ‘--force’ alone leave
+it installed and still paused.  ‘--force’ is also needed when the
+restored release is already the latest, as after rolling back twice, so
+‘--devel’ without it can leave that case paused too.  A release too old
+to have ‘upgrade --force’ is printed without it.  A build installed from
+a checkout that is newer than every published release can be left
+installed, or replaced by an older published one; run that checkout's
+‘python3 install.py’ instead.  Releases that include this explanation
+also repeat the cause and command when ‘--uninstall’ or an automatic
+update refuses; older restored releases show their own shorter messages.
 
 Mutually exclusive with ‘--force’, ‘--prune’, ‘--stable’, ‘--devel’,
 ‘--vault’, ‘--without-vault’, ‘--tui’, ‘--without-tui’, ‘--studio’,
@@ -9077,19 +9077,19 @@ Node: Synopsis930
 Node: Description7187
 Node: Commands13364
 Node: Options307513
-Node: Lifecycle and persistence413817
-Node: Distribution images417320
-Node: Sessions and recovery422979
-Node: Devices and host permissions430616
-Node: Resource reports432973
-Node: Configuration and environment435953
-Node: Files457144
-Node: Exit status468142
-Node: Examples469550
-Node: Troubleshooting471718
-Node: Installation and manuals487381
-Node: Authors and license498172
-Node: See also498779
+Node: Lifecycle and persistence413869
+Node: Distribution images417372
+Node: Sessions and recovery423031
+Node: Devices and host permissions430668
+Node: Resource reports433025
+Node: Configuration and environment436005
+Node: Files457196
+Node: Exit status468194
+Node: Examples469602
+Node: Troubleshooting471770
+Node: Installation and manuals487433
+Node: Authors and license498224
+Node: See also498831
 
 End Tag Table
 

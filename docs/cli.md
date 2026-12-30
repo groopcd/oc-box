@@ -5480,13 +5480,13 @@ updates and automated `--uninstall` pause; both refuse rather than act on it.
 `oc-box upgrade --stable --force` for a stable one. It installs the latest
 published release of that kind, not necessarily the restored one, and saves that
 channel. The channel option matters when the saved channel is stable and the
-restored release is a development one: there `oc-box upgrade`, `--force` alone
-and `--devel` alone all leave it installed and still paused. `--force` is also
-needed when the restored release is already the latest, as after rolling back
-twice. A release too old to have `upgrade --force` is printed without it. A
-build installed from a checkout that is newer than every published release can
-be reported as ahead and left installed; run that checkout's `python3 install.py`
-instead. Releases that
+restored release is a development one: there `oc-box upgrade` and `--force`
+alone leave it installed and still paused. `--force` is also needed when the
+restored release is already the latest, as after rolling back twice, so
+`--devel` without it can leave that case paused too. A release too old to have
+`upgrade --force` is printed without it. A build installed from a checkout that
+is newer than every published release can be left installed, or replaced by an
+older published one; run that checkout's `python3 install.py` instead. Releases that
 include this explanation also repeat the cause and command when `--uninstall`
 or an automatic update refuses; older restored releases show their own shorter
 messages.
