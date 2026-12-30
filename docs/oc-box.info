@@ -3749,10 +3749,13 @@ says that Factory restarted.  Check the run and try again.
 If the window closed without a normal quit, a coordinator that still
 holds runs keeps serving them, and ‘factory serve’ is unavailable until
 it ends.  ‘oc-box factory status’ says so, lists the runs it holds and
-how to finish them, and starts nothing: recover any unfinished apply,
-apply or discard each ready run, discard each run whose checks failed
-once read, let the others finish or end one with ‘stop-run’, or end
-everything with ‘oc-box stop’.
+how to finish them, and starts nothing.  Applying and recovering need
+the workspace open again with ‘oc-box start’: recover any unfinished
+apply with the command shown under it, apply or discard each ready run,
+discard each run whose checks failed once read, let the others finish or
+end one with ‘stop-run’, or end everything with ‘oc-box stop’.  An
+unfinished apply keeps no coordinator running; ‘status’ and ‘factory
+runs’ still list it then, with its ‘recover’ command.
 
 Upgrading does not restart a running coordinator, which keeps running
 the old code until it ends.  Before relying on the new version, run
@@ -9224,20 +9227,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options312767
-Node: Lifecycle and persistence422368
-Node: Distribution images426049
-Node: Sessions and recovery431708
-Node: Devices and host permissions439378
-Node: Resource reports441735
-Node: Configuration and environment444715
-Node: Files465906
-Node: Exit status476904
-Node: Examples478312
-Node: Troubleshooting480480
-Node: Installation and manuals496143
-Node: Authors and license506934
-Node: See also507541
+Node: Options313018
+Node: Lifecycle and persistence422619
+Node: Distribution images426300
+Node: Sessions and recovery431959
+Node: Devices and host permissions439629
+Node: Resource reports441986
+Node: Configuration and environment444966
+Node: Files466157
+Node: Exit status477155
+Node: Examples478563
+Node: Troubleshooting480731
+Node: Installation and manuals496394
+Node: Authors and license507185
+Node: See also507792
 
 End Tag Table
 

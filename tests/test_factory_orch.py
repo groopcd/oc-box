@@ -7258,10 +7258,39 @@ class WindowClosedTests(StoredResultsCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             factory_cli._show_status(
-                factory_client, WORKSPACE, self.root / "state", as_json=as_json
+                factory_client,
+                WORKSPACE,
+                self.root / "state",
+                as_json=as_json,
+                path=self.registration,
             )
         return output.getvalue()
 
+    def test_status_shows_an_unfinished_apply_with_the_window_gone(self):
+        run_id = self.ready()
+        self.outcomes = [("uncertain", "uncertain")]
+        self.call(
+            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+        )
+        self.in_state(run_id, "uncertain")
+        command = f"oc-box factory recover {run_id}"
+        self.window = False
+        self.assertNotIn("oc-box start", self.status())  # another window is open
+        self.host.owner = False
+        self.until(lambda: not self.call("orch_snapshot")["owner"])
+
+        def listed():
+            reply = json.loads(self.status(as_json=True))
+            return [(r["id"], r["recoverable"]) for r in reply["orchestrator_runs"]]
+
+        told = self.status()
+        self.assertIn(command, told)
+        self.assertIn("'oc-box start' first", told)
+        self.assertEqual(listed(), [(run_id, True)])
+        # It keeps no coordinator alive, and is still not lost from view.
+        self.shut_down()
+        self.assertIn(command, self.status())
+        self.assertEqual(listed(), [(run_id, True)])
     def test_status_and_refusals_say_why_it_is_still_there(self):
         run_id = self.ready()
         state_root = self.root / "state"
