@@ -2226,6 +2226,7 @@ class OrchPanel(Vertical, can_focus=True):
                             "rounds": True,
                             "replies": True,
                             "said": True,
+                            "messages": True,
                         },
                         **options,
                     )["run"]

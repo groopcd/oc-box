@@ -1235,9 +1235,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     to its question by coordinator generation, run ID and request ID: request
     numbers only count up within a generation. Keep the three together and never
     reuse a number.
-  - The launch, never the page or the container, marks a remote answer (`via`;
-    the `/factory` gateway refuses it). The timeline and the result's `said` list
-    name the SSH view for it. One with words is also the run's `ssh-answer`
+  - The launch, never the page or the container, marks a remote answer or message
+    (`via`; the `/factory` gateway refuses it). The timeline and the result's
+    `said` list name the SSH view for it.
+  - Whatever reaches an agent in the user's name is listed in `said`: a new such
+    path calls `_told`. Its entries are clipped (`TOLD_BYTES`) and only the
+    newest `MESSAGES` kept, so that they always fit one reply. One with words is also the run's `ssh-answer`
     warning, on the run and apply screens, and `ssh-answered-v1.json` keeps that
     fact, not the words, across a restart.
   - The profile limits this view, not full Studio, and a hand-made tunnel to a
