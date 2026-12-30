@@ -714,7 +714,9 @@ class WorkerConversationScopeTests(unittest.TestCase):
 
     FOLDER = "/workspace/project"
 
-    def database(self, root, *, vcs="git", project_column=True):
+    def database(
+        self, root, *, vcs="git", project_column=True, worktree=FOLDER, pid="prj"
+    ):
         path = Path(root) / "opencode.db"
         column = "project_id TEXT," if project_column else ""
         with contextlib.closing(sqlite3.connect(path)) as conn, conn:
@@ -736,15 +738,13 @@ class WorkerConversationScopeTests(unittest.TestCase):
                 );
                 """
             )
-            conn.execute(
-                "INSERT INTO project VALUES ('prj', ?, ?)", (self.FOLDER, vcs)
-            )
+            conn.execute("INSERT INTO project VALUES (?, ?, ?)", (pid, worktree, vcs))
             rows = (
-                ("ses_root", "prj", None, self.FOLDER),
-                ("ses_agent", "prj", "ses_root", self.FOLDER),
+                ("ses_root", pid, None, self.FOLDER),
+                ("ses_agent", pid, "ses_root", self.FOLDER),
                 ("ses_before_git", "old", None, self.FOLDER),
-                ("ses_moved", "prj", None, "/elsewhere"),
-                ("ses_moved_agent", "prj", "ses_moved", "/elsewhere"),
+                ("ses_moved", pid, None, "/elsewhere"),
+                ("ses_moved_agent", pid, "ses_moved", "/elsewhere"),
                 ("ses_other", "oth", None, "/other"),
             )
             for sid, project, parent, directory in rows:
@@ -773,9 +773,16 @@ class WorkerConversationScopeTests(unittest.TestCase):
     def test_checksums_cover_moved_main_conversations_and_no_agents(self):
         self.assertEqual(self.hashed(), {"ses_root", "ses_before_git", "ses_moved"})
 
+    def test_checksums_cover_a_project_recorded_at_another_clone(self):
+        self.assertEqual(
+            self.hashed(worktree="/clone"),
+            {"ses_root", "ses_before_git", "ses_moved"},
+        )
+
     def test_checksums_keep_the_folder_rule_without_a_git_project(self):
         for name, options in (
             ("not git", {"vcs": None}),
+            ("shared id of repositories without commits", {"pid": "global"}),
             ("schema without projects", {"project_column": False}),
         ):
             with self.subTest(name=name):
@@ -818,9 +825,13 @@ class WorkerConversationScopeTests(unittest.TestCase):
 
         self.assertEqual(listed([git]), [root, moved])
         self.assertEqual(listed([{**git, "vcs": None}]), [root])
-        self.assertEqual(listed(failed(404)), [root])
-        with self.assertRaises(failed):
-            listed(failed(500))
+        self.assertEqual(listed([{**git, "canonical": "/clone"}]), [root, moved])
+        for code in (404, 500):
+            with self.assertRaises(failed):
+                listed(failed(code))
+        for reply in ({"data": [git]}, [{"id": "prj", "vcs": "git"}]):
+            with self.assertRaises(functions["FixedError"]):
+                listed(reply)
 
 
 class WorkerDbSessionHashesTests(unittest.TestCase):
