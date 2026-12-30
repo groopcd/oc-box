@@ -941,20 +941,31 @@ def _run_write(
                     if children["data"]:
                         raise DirectArchiveError("child-sessions", operation=operation)
                     # Look at what deleting would discard. A copy that cannot be
-                    # read here is left to the command-line path, which decides.
+                    # read here is left to the command-line path, which decides;
+                    # so is one far larger than its replacement, whose read could
+                    # use up the time the write is given.
                     try:
                         code, _, current = exchange.get(
                             _EXPORT.format(target=quoted),
-                            max_body=direct_archive_limit(),
+                            max_body=min(
+                                direct_archive_limit(),
+                                max(MIN_DYNAMIC_ARCHIVE_BYTES, 2 * len(body)),
+                            ),
                         )
                         written = code == 200 and opencode_compat.written_on_host(
                             current["data"]["messages"], archive_id, native=True
                         )
                     except DirectArchiveError as exc:
-                        if exc.category != "request":
+                        if exc.category not in ("request", "deadline"):
                             raise
                         code, written = None, False
-                    except (AttributeError, KeyError, TypeError):
+                    except (
+                        AttributeError,
+                        KeyError,
+                        TypeError,
+                        TimeoutError,
+                        socket.timeout,
+                    ):
                         code, written = None, False
                     if code not in (200, 404):
                         raise DirectArchiveError("unsupported", operation=operation)

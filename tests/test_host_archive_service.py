@@ -241,6 +241,7 @@ def handle(conn):
                     )
             elif method == "GET" and path.startswith("/api/experimental/session/") and path.endswith("/export"):
                 saw_export = True
+                time.sleep(float(behavior.get("export_delay", 0)))
                 sid = path[len("/api/experimental/session/") : -len("/export")]
                 db = load_db()
                 if sid not in db["sessions"]:
@@ -624,13 +625,65 @@ class DirectArchiveServiceTests(unittest.TestCase):
         self.assertFalse(
             [e for e in self._trace()[before:] if e.get("method") in ("DELETE", "POST")]
         )
-        # A switch marker holds nothing anyone typed.
-        store = self.data_home / "db.json"
-        db = json.loads(store.read_text())
-        db["sessions"][aid]["messages"][-1]["type"] = "model-switched"
-        store.write_text(json.dumps(db))
-        result = write(archive, replace=True)
-        self.assertEqual(result["messages"], archive["messages"])
+        # A switch or end-of-run marker holds nothing anyone typed.
+        for marker in (
+            "agent-switched",
+            "model-switched",
+            "location-switched",
+            "idle",
+        ):
+            with self.subTest(marker=marker):
+                store = self.data_home / "db.json"
+                db = json.loads(store.read_text())
+                db["sessions"][aid]["messages"] = added(marker, "msg_marker")[
+                    "messages"
+                ]
+                store.write_text(json.dumps(db))
+                result = write(archive, replace=True)
+                self.assertEqual(result["messages"], archive["messages"])
+
+    def test_replace_leaves_a_slow_or_far_larger_copy_to_the_command_line(self):
+        aid = "ses_direct_large_001"
+        archive = _sample_payload(aid, self.cwd, title="Mine")
+        larger = json.loads(json.dumps(archive))
+        larger["messages"][0]["text"] = "x" * 20_000
+
+        def write(payload, **options):
+            return has.archive_session_direct(
+                self.server_bin,
+                self.env,
+                self.cwd,
+                aid,
+                json.dumps(payload).encode("utf-8"),
+                **options,
+            )
+
+        write(larger)
+        for case, behavior, floor, seconds in (
+            ("far-larger", {}, 1024, 30),
+            ("slow", {"export_delay": 4}, has.MIN_DYNAMIC_ARCHIVE_BYTES, 3),
+        ):
+            self._set_behavior(**behavior)
+            before = len(self._trace())
+            with (
+                self.subTest(case=case),
+                patch.object(has, "MIN_DYNAMIC_ARCHIVE_BYTES", floor),
+                self.assertRaises(has.DirectArchiveError) as refused,
+            ):
+                write(archive, replace=True, deadline=time.monotonic() + seconds)
+            # "unsupported" sends the caller to the command-line path, which
+            # holds back only this conversation if it cannot read it either.
+            self.assertEqual(
+                (refused.exception.category, refused.exception.mutated),
+                ("unsupported", False),
+            )
+            self.assertFalse(
+                [
+                    event
+                    for event in self._trace()[before:]
+                    if event.get("method") in ("DELETE", "POST")
+                ]
+            )
 
     def test_http_409_conflict_refusal_never_silent_success(self):
         aid = "ses_direct_conflict_001"
