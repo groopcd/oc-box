@@ -1491,14 +1491,19 @@ class SessionSyncTests(unittest.TestCase):
         cases = {
             "kept": "holds content the workspace copy lacks",
             "unchecked": "could not be checked",
+            "children": "has linked child conversations",
         }
         for command, (case, expected) in itertools.product(
             ("sync", "start"), cases.items()
         ):
             box.atomic_json(box.session_file(self.path), state)
+            # Only a copy that could otherwise be replaced gets to the child check.
+            title = "private-host-title"
+            if case == "children":
+                title = "[oc-box project] " + title
             host = {
                 archived: {
-                    "info": {**self.session(archived), "title": "private-host-title"},
+                    "info": {**self.session(archived), "title": title},
                     "messages": [],
                 }
             }
@@ -1517,6 +1522,12 @@ class SessionSyncTests(unittest.TestCase):
                         return subprocess.CompletedProcess(
                             argv, 1, "{}", "private-lookup-error"
                         )
+                    if case == "children" and any(
+                        "parentID=" + archived in word for word in argv
+                    ):
+                        return self.result({"data": [{}], "cursor": {}})
+                    if any("parentID=" in word for word in argv):
+                        return self.result({"data": [], "cursor": {}})
                     return self.result({"data": {}})
                 else:
                     self.fail("The held host copy must not be changed.")
@@ -1639,6 +1650,7 @@ class SessionSyncTests(unittest.TestCase):
         for flag, field in (
             ("history_host_kept", "kept_host_copies"),
             ("history_host_unchecked", "unchecked_host_copies"),
+            ("history_host_children", "children_host_copies"),
         ):
             error = box.BoxError("private-error")
             setattr(error, flag, True)
@@ -1667,7 +1679,9 @@ class SessionSyncTests(unittest.TestCase):
 
     def test_a_later_successful_pass_holds_nothing_back(self):
         report = box.history_recovery.Report(
-            kept_host_copies=("ses_held",), unchecked_host_copies=("ses_other",)
+            kept_host_copies=("ses_held",),
+            unchecked_host_copies=("ses_other",),
+            children_host_copies=("ses_parent",),
         )
         token = box.history_recovery.REPORT.set(report)
         try:
@@ -1675,7 +1689,12 @@ class SessionSyncTests(unittest.TestCase):
                 box.sync_sessions(self.path, self.data, announce=False)
         finally:
             box.history_recovery.REPORT.reset(token)
-        self.assertEqual(report.kept_host_copies + report.unchecked_host_copies, ())
+        self.assertEqual(
+            report.kept_host_copies
+            + report.unchecked_host_copies
+            + report.children_host_copies,
+            (),
+        )
 
     def v1_host(self):
         """A host that behaves like OpenCode 1.3.4 to 1.19.6 did when probed."""

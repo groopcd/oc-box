@@ -130,6 +130,7 @@ class Report:
     # Conversations held back to protect their host copy, named to the user.
     kept_host_copies: tuple[str, ...] = ()
     unchecked_host_copies: tuple[str, ...] = ()
+    children_host_copies: tuple[str, ...] = ()
     legacy_host_copies: bool = False
 
 

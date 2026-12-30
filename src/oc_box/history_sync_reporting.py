@@ -160,6 +160,12 @@ def _name_held_host_copies(box, report):
             "Run 'oc-box sync' again. If this repeats, look at it on the host and "
             "delete it there if you do not need it.",
         ),
+        (
+            report.children_host_copies,
+            "has linked child conversations that replacing it would delete",
+            "Save those child conversations if you need them, delete them on the "
+            "host, then run 'oc-box sync' again.",
+        ),
     ):
         named = [ident for ident in dict.fromkeys(held) if box.valid_session_id(ident)]
         if not named:
