@@ -1072,23 +1072,21 @@ class SessionSyncTests(unittest.TestCase):
         moved = self.session("ses_moved", directory="/elsewhere", project="prj")
         other = self.session("ses_other", directory="/other", project="oth")
         git = {"id": "prj", "canonical": str(self.project), "vcs": "git"}
+        folder, everything = [root, older], [root, older, moved]
         cases = {
-            "git project": ([git], [root, older, moved]),
-            "not git": ([{**git, "vcs": None}], [root, older]),
-            "folder inside a larger repository": (
-                [{**git, "canonical": str(self.project.parent)}],
-                [root, older],
-            ),
-            "release without a project list": (
-                HTTPError("/api/project", 404, "missing", {}, None),
-                [root, older],
+            "git project": ([git], everything),
+            "recorded at another clone": ([{**git, "canonical": "/clone"}], everything),
+            "not git": ([{**git, "vcs": None}], folder),
+            "another repository": ([{**git, "id": "oth", "canonical": "/o"}], folder),
+            "shared id of repositories without commits": (
+                [{**git, "id": "global"}],
+                folder,
             ),
         }
         for name, (projects, expected) in cases.items():
             with self.subTest(name=name):
-                calls = []
                 request = self.listing_routes(
-                    calls,
+                    [],
                     folder=[root, older],
                     # A server that ignores the filter returns other projects too.
                     whole=[root, moved, other],
@@ -1097,12 +1095,21 @@ class SessionSyncTests(unittest.TestCase):
                 self.assertEqual(
                     v2.sync_inventory(request, str(self.project)), expected
                 )
-        failed = HTTPError("/api/project", 500, "failed", {}, None)
-        with self.assertRaises(HTTPError):
-            v2.sync_inventory(
-                self.listing_routes([], folder=[root], whole=[], projects=failed),
-                str(self.project),
-            )
+        nameless = self.session("ses_nameless", directory="/elsewhere")
+        refused = {
+            "missing route": (HTTPError("/api/project", 404, "no", {}, None), []),
+            "server failure": (HTTPError("/api/project", 500, "no", {}, None), []),
+            "wrapped reply": ({"data": [git]}, []),
+            "entry without a folder": ([{"id": "prj", "vcs": "git"}], []),
+            "conversation without a project": ([git], [nameless]),
+        }
+        for name, (projects, whole) in refused.items():
+            with self.subTest(name=name):
+                request = self.listing_routes(
+                    [], folder=[root], whole=whole, projects=projects
+                )
+                with self.assertRaises((HTTPError, ValueError, v2.FixedError)):
+                    v2.sync_inventory(request, str(self.project))
 
     def test_empty_inventory_clears_resume_and_rediscovery_clears_missing(self):
         box.atomic_json(

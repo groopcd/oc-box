@@ -492,29 +492,34 @@ def session_inventory(request, directory):
 def sync_inventory(request, directory):
     """The folder's sessions, plus its git project's from any other folder.
 
-    session_inventory stays folder-only for its other callers.
+    session_inventory stays folder-only for its other callers. An unexpected
+    project reply is an error: carrying on would leave moved conversations out.
     """
     values = session_inventory(request, directory)
-    try:
-        projects = request("GET", "/api/project")
-    except HTTPError as error:
-        if error.code != 404:
-            raise
-        return values
-    for project in projects if isinstance(projects, list) else ():
+    projects = request("GET", "/api/project")
+    if not isinstance(projects, list) or not all(
+        isinstance(project, dict)
+        and isinstance(project.get("id"), str)
+        and project["id"]
+        and isinstance(project.get("canonical"), str)
+        for project in projects
+    ):
+        raise FixedError(INVENTORY)
+    here = {item.get("projectID") for item in values}
+    seen = {item["id"] for item in values}
+    for project in projects:
+        # Some releases file every repository without commits under "global".
         if (
-            isinstance(project, dict)
-            and project.get("vcs") == "git"
-            and project.get("canonical") == directory
-            and isinstance(project.get("id"), str)
-            and project["id"]
+            project.get("vcs") != "git"
+            or project["id"] == "global"
+            or project["canonical"] != directory
+            and project["id"] not in here
         ):
-            seen = {item["id"] for item in values}
-            values += [
-                item
-                for item in _project_sessions(request, project["id"])
-                if item["id"] not in seen
-            ]
+            continue
+        for item in _project_sessions(request, project["id"]):
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                values.append(item)
     return values
 
 
@@ -542,6 +547,7 @@ def _project_sessions(request, project):
                 or ident in identities
                 or not isinstance(item.get("location"), dict)
                 or not isinstance(item["location"].get("directory"), str)
+                or not isinstance(item.get("projectID"), str)
             ):
                 raise FixedError(INVENTORY_INCONSISTENT)
             identities.add(ident)

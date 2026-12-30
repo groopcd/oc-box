@@ -294,8 +294,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   includes paginated child sessions; only a complete valid inventory may retire
   missing source IDs, retaining their archives. Sync copies main conversations
   only (no `parentID`); keep agents in the listing, since a running agent marks
-  its main conversation busy. Coverage is the project folder plus, when that
-  folder is a git project's canonical root, the project's conversations anywhere.
+  its main conversation busy. Coverage is the project folder plus, from
+  anywhere, the conversations of each git project (never the shared `global`
+  one) whose canonical folder is this one or that has sessions here. An
+  unexpected project reply is an error, never folder-only coverage.
   Three places decide it and must agree: `sync_inventory`, the live worker's
   `_session_inventory`, and `_db_session_hashes`; bump the disk-state digest
   version when the checksum scope changes. `session_inventory` stays folder-only:

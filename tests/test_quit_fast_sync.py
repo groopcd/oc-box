@@ -324,6 +324,9 @@ class _SqliteBackedServer:
                     return
                 with srv.lock:
                     srv.requests.append(self.path)
+                if self.path == "/api/project":
+                    self._send(200, [])
+                    return
                 if self.path.startswith("/api/session?"):
                     items = srv._query_sessions()
                     self._send(200, {"data": items, "cursor": {"next": None}})

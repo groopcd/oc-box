@@ -1080,19 +1080,20 @@ encrypted workspace backup to preserve pending private state.
 On V2, sync copies the project's main conversations, including archived
 and forked ones.  Conversations that subagents ran are not copied: what
 a subagent reported back is part of the main conversation.  When the
-project folder is the top of a git repository, a main conversation is
-copied from any folder of that repository, so one that moved to a
-subfolder or a worktree stays covered, even after the worktree is
-removed.  Otherwise only conversations in the project folder itself are
-found.  Separate conversations are never merged.  Automatic resume still
-selects a top-level conversation in the project folder.  A successful
-complete inventory removes missing/deleted or moved-away sources from
-active export tracking while retaining their last private and host
-archives.  An unavailable or invalid inventory is an error, never
-evidence of deletion.  Subagent copies made by earlier versions stay on
-the host and are no longer updated.  Guarded ‘purge --discard-guarded’
-still copies every conversation, subagents included, and refuses while
-one is outside the project folder.
+project folder is a git repository, a main conversation is copied from
+any folder of that repository, so one that moved to a subfolder or a
+worktree stays covered, even after the worktree is removed.  Otherwise
+only conversations in the project folder itself are found.  If
+OpenCode's project list cannot be read, sync stops with an error rather
+than leave moved conversations out.  Separate conversations are never
+merged.  Automatic resume still selects a top-level conversation in the
+project folder.  A successful complete inventory removes missing/deleted
+or moved-away sources from active export tracking while retaining their
+last private and host archives.  An unavailable or invalid inventory is
+an error, never evidence of deletion.  Subagent copies made by earlier
+versions stay on the host and are no longer updated.  Guarded ‘purge
+--discard-guarded’ still copies every conversation, subagents included,
+and refuses while one is outside the project folder.
 
 V2 archives remain independent top-level host conversations.  Parent and
 fork provenance is retained in versioned
@@ -7199,20 +7200,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options213433
-Node: Lifecycle and persistence314162
-Node: Distribution images316645
-Node: Sessions and recovery322301
-Node: Devices and host permissions329929
-Node: Resource reports332286
-Node: Configuration and environment334626
-Node: Files353733
-Node: Exit status364643
-Node: Examples366051
-Node: Troubleshooting368219
-Node: Installation and manuals381717
-Node: Authors and license392301
-Node: See also392908
+Node: Options213534
+Node: Lifecycle and persistence314263
+Node: Distribution images316746
+Node: Sessions and recovery322402
+Node: Devices and host permissions330030
+Node: Resource reports332387
+Node: Configuration and environment334727
+Node: Files353834
+Node: Exit status364744
+Node: Examples366152
+Node: Troubleshooting368320
+Node: Installation and manuals381818
+Node: Authors and license392402
+Node: See also393009
 
 End Tag Table
 

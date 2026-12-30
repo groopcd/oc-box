@@ -200,27 +200,31 @@ class _KeepAlive:
 
 def _session_inventory(client, directory, deadline):
     values = _session_pages(client, "directory=" + quote(directory, safe=""), deadline, directory)
-    try:
-        projects = client.get("/api/project", deadline)
-    except _HTTPStatus as err:
-        if err.code != 404:
-            raise
-        return values
-    for project in projects if isinstance(projects, list) else ():
+    projects = client.get("/api/project", deadline)
+    if not isinstance(projects, list) or not all(
+        isinstance(project, dict)
+        and isinstance(project.get("id"), str)
+        and project["id"]
+        and isinstance(project.get("canonical"), str)
+        for project in projects
+    ):
+        raise FixedError(INVENTORY)
+    here = {item.get("projectID") for item in values}
+    seen = {item["id"] for item in values}
+    for project in projects:
+        # Some releases file every repository without commits under "global".
         if (
-            isinstance(project, dict)
-            and project.get("vcs") == "git"
-            and project.get("canonical") == directory
-            and isinstance(project.get("id"), str)
-            and project["id"]
+            project.get("vcs") != "git"
+            or project["id"] == "global"
+            or project["canonical"] != directory
+            and project["id"] not in here
         ):
-            seen = {item["id"] for item in values}
-            query = "project=" + quote(project["id"], safe="")
-            values += [
-                item
-                for item in _session_pages(client, query, deadline)
-                if item["id"] not in seen and item.get("projectID") == project["id"]
-            ]
+            continue
+        for item in _session_pages(client, "project=" + quote(project["id"], safe=""), deadline):
+            # A server that ignores the filter also returns other projects.
+            if item["id"] not in seen and item["projectID"] == project["id"]:
+                seen.add(item["id"])
+                values.append(item)
     return values
 
 
@@ -243,6 +247,8 @@ def _session_pages(client, scope, deadline, directory=None):
                 or directory is not None
                 and item["location"].get("directory") != directory
                 or not isinstance(item["location"].get("directory"), str)
+                or directory is None
+                and not isinstance(item.get("projectID"), str)
             ):
                 raise FixedError(INVENTORY_INCONSISTENT)
             ids.add(ident)
@@ -922,8 +928,10 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
             projects = {
                 row[0]
                 for row in conn.execute(
-                    "SELECT id FROM main.project WHERE vcs = 'git' AND worktree = ?",
-                    (directory,),
+                    "SELECT id FROM main.project WHERE vcs = 'git' AND id != 'global' "
+                    "AND (worktree = ? OR id IN "
+                    "(SELECT project_id FROM main.session_v2 WHERE directory = ?))",
+                    (directory, directory),
                 )
             }
         all_sids = set()
