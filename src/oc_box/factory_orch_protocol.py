@@ -105,6 +105,7 @@ NOTES_PER_AGENT = 10
 NOTES_PER_RUN = 40
 CHANGES = 20
 FILES = 200
+MAX_UNRESTORED = 20000  # paths a recovery can name; a result has at most 5000
 FLAGS = 100
 CONFLICTS = 20
 FINDINGS = 10
@@ -420,6 +421,12 @@ REPLIES_TEXT = "Final replies of the agents: their own claims, not checked"
 ASKED_TEXT = "Instructions given to the fixer and reviewers"
 # Over what the planner was told and passed on: the workspace can send it too.
 SAID_TEXT = "Comments, answers and messages the agents took as yours"
+# Said above the paths a recovery named, and how to get them back.
+UNRESTORED_TEXT = "Files that do not hold what they held before the apply"
+RESTORE_TEXT = (
+    "Restore each with 'git checkout HEAD -- FILE', then recover again. A copy "
+    "that was set aside is then kept in oc-box-saved in the Git folder."
+)
 # Over the message of a fix round that was not adopted, to be sent again.
 UNUSED_TEXT = "Asked of a fix round that was not adopted, so not in these changes"
 # How a plan's check did when it was tried before the plan was offered.
@@ -658,6 +665,19 @@ def page_entries(entries, offset):
 def removable(run):
     """Whether a run, as a view or row shows it, may be removed from the list."""
     return run["state"] in REMOVABLE_STATES and not run["recoverable"]
+
+
+def unrestored_notes(run):
+    """``(heading, what this page leaves out, what to do)`` for a run view's
+    ``unrestored``; None without one, empty where there is nothing to say."""
+    page = run.get("unrestored")
+    if not page:
+        return None
+    heading = f"{UNRESTORED_TEXT} ({page['total']}):"
+    more = page["total"] - len(page["paths"])
+    command = f"oc-box factory show {run['id']}"
+    left = f"… and {more} more: '{command}' lists them all" if more else ""
+    return heading, left, RESTORE_TEXT if run["recoverable"] else ""
 
 
 def keeps_work(run):
@@ -960,6 +980,8 @@ OPTIONAL = (
     ("orch_run", "said", _yes),
     ("orch_run", "messages", _yes),  # those to builders, in ``said`` too
     ("orch_run", "writes", _yes),
+    # The page of the paths a recovery named, from this one on.
+    ("orch_run", "unrestored", _int(0, MAX_UNRESTORED)),
 )
 
 
@@ -1366,6 +1388,15 @@ _viewed_run = _object(
         # Present only in a run started with it.
         "system_installs": _bool,
         "reviewer_web": _yes,
+        # Where asked with ``writes`` after a recovery: the paths that do not
+        # hold what they held before the apply.
+        "unrestored": _object(
+            {
+                "paths": _list(_PATH, FILES),
+                "total": _int(),
+                "next": _null_or(_int(1)),
+            }
+        ),
         "usage": _null_or(
             _object({**_USED, "max_requests": _int(), "max_tokens": _int()})
         ),

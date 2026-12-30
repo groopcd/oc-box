@@ -143,6 +143,8 @@ def _words(run, remote=False):
             if "unprotected" in apply.get("needs", ())
             else ""
         ),
+        # Over and under the paths a recovery named.
+        "unrestored": list(protocol.unrestored_notes(run) or ("", "", "")),
         "network": protocol.NETWORK_WARNING,
         "attempts": protocol.ATTEMPTS,
         "retry_warning": protocol.RETRY_WARNING,

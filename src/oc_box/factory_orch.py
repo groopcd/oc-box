@@ -775,6 +775,7 @@ class Run:
         self.checks_replaced = False  # the planner changed a check's command
         self.checkout_blocked = False
         self.interrupted = False  # an unfinished apply blocked this one
+        self.unrestored = []  # paths the last recovery named, for the user
         self.grants, self.hosts = set(), set()
         self.system_installs = False  # the supervisor may approve system packages
         self.reviewer_web = False  # the second reviewer may fetch web pages
@@ -3513,6 +3514,7 @@ class Orchestrator:
         said=False,
         messages=False,
         writes=False,
+        unrestored=0,
     ):
         read = self._line_endings(run_id) if writes else None
         with self.lock:
@@ -3524,6 +3526,14 @@ class Orchestrator:
             view = self._view(
                 run, extras, rounds, replies, said, messages, endings, unprotected
             )
+            if writes and run.unrestored:
+                after = unrestored + protocol.FILES
+                total = len(run.unrestored)
+                view["unrestored"] = {
+                    "paths": run.unrestored[unrestored:after],
+                    "total": total,
+                    "next": after if after < total else None,
+                }
             data = {
                 "workspace_id": self.workspace_id,
                 "generation": self.generation,
@@ -4200,6 +4210,7 @@ class Orchestrator:
             run.state, run.checkout_blocked = "applying", False
             run.acknowledged = [need for need, given in acknowledged.items() if given]
             run.details.pop("apply", None)
+            run.unrestored = []
             self._touch(run)
             if self.broken:  # "applying" must be on disk before anything is written
                 run.state = "ready"
@@ -4306,6 +4317,7 @@ class Orchestrator:
 
     def _orch_recover(self, run_id):
         with self.lock:
+            self._find(run_id).unrestored = []
             if not _recoverable(self._find(run_id)):
                 raise FactoryError("not-appliable")
         if not self._host.owner_ready():
@@ -4763,12 +4775,20 @@ class _Stages:
         raise factory_checkout.ApplyError(code, paths)
 
     def restore(self):
-        """Recover an unfinished apply: from the host's journal, or, for one an
-        earlier release ran in the workspace, by the engine."""
-        found = self._orchestrator._host.recover(self._orchestrator._directory)
+        """Recover an unfinished apply: from the host's journal, or, for one the
+        workspace ran, by the engine. Keeps the paths it names for the user."""
+        try:
+            found = self._orchestrator._host.recover(self._orchestrator._directory)
+        except factory_checkout.ApplyError as error:
+            self._name(error.paths)
+            raise
         if found is None:
             self._link, _ = self._orchestrator._engine(self.run_id, "tool")
-            return self.engine("stage-recover", {}, timeout=_RECOVER_SECONDS)
+            reply = self.engine("stage-recover", {}, timeout=_RECOVER_SECONDS)
+            if reply.get("unrestored"):
+                self._name(self._engine_names(), shown=True)
+            return reply
+        self._name([*found["kept"], *(path for path, _ in found["saved"])])
 
         def shown(path):
             return protocol.visible(path, raw=True)[:200]
@@ -4778,6 +4798,28 @@ class _Stages:
             "kept": [shown(path) for path in found["kept"][:20]],
             "saved": [[shown(path), place] for path, place in found["saved"][:20]],
         }
+
+    def _engine_names(self):
+        """The paths the engine's recovery named, read in pages. The engine is
+        the workspace's: what it says is bounded and only ever shown."""
+        names, offset = [], 0
+        while offset is not None and len(names) < protocol.MAX_UNRESTORED:
+            args = {"offset": offset}
+            page = self.engine("stage-unrestored", args, timeout=_RECOVER_SECONDS)
+            paths, after = page.get("paths"), page.get("next")
+            if not (isinstance(paths, list) and all(isinstance(p, str) for p in paths)):
+                raise protocol.EngineError("reply")
+            names += paths
+            offset = after if type(after) is int and after > offset else None
+        return names
+
+    def _name(self, paths, *, shown=False):
+        """What recovery says does not hold what it held before the apply."""
+        clip = functools.partial(protocol.clip, limit=protocol.PATH_BYTES, shown=shown)
+        names = sorted({clip(path) for path in paths})[: protocol.MAX_UNRESTORED]
+        with self._orchestrator.lock:
+            if not self.stale:
+                self._run.unrestored = names
 
     def run_agent(
         self, agent_id, role, prompt, *, source, access, again=None, accept=None

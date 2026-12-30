@@ -396,7 +396,8 @@ def _result_text(run):
     lines.extend(round_lines(result))
     lines.extend(reply_lines(result))
     if run["state"] == "ready":
-        lines.extend(text for _, text in blocker_notes(run))
+        asked = protocol.NEEDS_TEXT["unprotected"]  # said once, at its question
+        lines.extend(text for _, text in blocker_notes(run) if text != asked)
     return "\n".join(lines) + "\n"
 
 

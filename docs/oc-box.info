@@ -3394,6 +3394,12 @@ writer, is final for that attempt, and the other writer is not tried.
 The diff shown is still derived and checked on your computer, so compare
 ‘git diff’ with it afterwards.
 
+That way applies wherever earlier releases could: a folder with access
+rules, as every folder has on NFSv4, can be removed, and a split index
+or a Git folder kept elsewhere in the project is read as Git reads it.
+A filesystem without hard links, such as vfat, is refused, as earlier
+releases refused it.
+
 The check results and reviewers' verdicts are what the workspace
 reports: a program in the workspace could forge them, so judge the diff.
 The workspace can also still change your project folder and its ‘.git’
@@ -3424,11 +3430,10 @@ be open.  Apply refuses and leaves your files unchanged when:
      file, or over the file or ‘.git’.  A bind mount counts, also of the
      same filesystem, so that nothing is written outside your checkout;
      so does a mount that cannot be told apart.
-   • A folder the changes would empty has access rules or other
-     attributes of its own.
-   • ‘.git’ is not a folder in the project, as in a linked worktree or a
-     submodule, or the index is split (‘git update-index
-     --no-split-index’ joins it).
+   • Where your computer writes: a folder the changes would empty has
+     access rules or other attributes of its own; ‘.git’ is not a folder
+     in the project, as in a linked worktree or a submodule; or the
+     index is split (‘git update-index --no-split-index’ joins it).
 
 Where your checkout holds a file with CRLF line endings, the new content
 is written with CRLF, although the diff shows LF. The confirmation and
@@ -3447,22 +3452,26 @@ your original files back, or confirms that the apply had finished.  Your
 computer keeps its own record of the apply, out of the workspace's
 reach, and follows only that.  An apply the workspace made, or one an
 earlier release left unfinished, is recovered in the workspace.  Files
-you changed since are kept, and an original that cannot return to its
-place is saved in ‘oc-box-saved’ inside the Git folder.  A file that
-apply or recovery cannot show to be its own, one saved over a set-aside
-original for example, is moved there too rather than deleted.  One
-narrow race remains: a program that writes into Factory's ‘oc-box-apply’
-folder inside the Git folder while it is being cleaned up can have what
-it put there deleted.  The files set aside for recovery are inside the
-checkout, so one is put back only while it still has the committed
-content.  Where an original is missing or was altered, recovery stops
-and names the file: restore it with ‘git checkout HEAD -- FILE’, then
-recover again, and the altered copy is saved in ‘oc-box-saved’.  Do not
-delete the ‘oc-box-apply’ files there by hand.  An apply whose outcome
-could not be confirmed leaves the run ‘uncertain’: check your checkout,
-then recover.  ‘discard’ removes the results of a finished run or of one
-waiting to be applied; a run that still needs recovery cannot be
-discarded until it is recovered.
+you changed since are kept and named, and an original that cannot return
+to its place is saved in ‘oc-box-saved’ inside the Git folder.  A file
+that apply or recovery cannot show to be its own, one saved over a
+set-aside original for example, is moved there too rather than deleted.
+One narrow race remains: a program that writes into Factory's
+‘oc-box-apply’ folder inside the Git folder while it is being cleaned up
+can have what it put there deleted.  The files set aside for recovery
+are inside the checkout, so one is put back only while it still has the
+committed content.  Where originals are missing or were altered, as
+after a power cut that struck before their content reached the disk,
+recovery stops and names every file that does not hold what it held
+before the apply: ‘recover’ and ‘show’ list them all, the dashboard and
+Studio the first 200.  Restore each with ‘git checkout HEAD -- FILE’,
+then recover again, and the altered copy is saved in ‘oc-box-saved’.
+Git does not bring back access rules, other attributes or narrower
+permissions.  Do not delete the ‘oc-box-apply’ files there by hand.  An
+apply whose outcome could not be confirmed leaves the run ‘uncertain’:
+check your checkout, then recover.  ‘discard’ removes the results of a
+finished run or of one waiting to be applied; a run that still needs
+recovery cannot be discarded until it is recovered.
 
 ‘v2.1.338.dev0’ could discard such a run, which took away its ‘recover’.
 Your original files are still in ‘oc-box-apply’ inside the Git folder:
@@ -9340,20 +9349,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options319729
-Node: Lifecycle and persistence429886
-Node: Distribution images433567
-Node: Sessions and recovery439226
-Node: Devices and host permissions446896
-Node: Resource reports449253
-Node: Configuration and environment452233
-Node: Files473424
-Node: Exit status484422
-Node: Examples485830
-Node: Troubleshooting487998
-Node: Installation and manuals503661
-Node: Authors and license514452
-Node: See also515059
+Node: Options320354
+Node: Lifecycle and persistence430511
+Node: Distribution images434192
+Node: Sessions and recovery439851
+Node: Devices and host permissions447521
+Node: Resource reports449878
+Node: Configuration and environment452858
+Node: Files474049
+Node: Exit status485047
+Node: Examples486455
+Node: Troubleshooting488623
+Node: Installation and manuals504286
+Node: Authors and license515077
+Node: See also515684
 
 End Tag Table
 

@@ -2484,6 +2484,11 @@ class OrchPanel(Vertical, can_focus=True):
             parts.append(Content.styled(_line(latest["text"]), "$warning"))
         if detail := stage_detail(run):
             parts.append(Content.styled(_line(detail), "$warning"))
+        if notes := protocol.unrestored_notes(run):
+            heading, left, remedy = notes
+            paths = [f"  {_line(path)}" for path in run["unrestored"]["paths"]]
+            lines = "\n".join(filter(None, [heading, *paths, left, remedy]))
+            parts.append(Content.styled(lines, "$warning"))
         if waiting:
             parts.append(Content.styled(error_text("owner-required"), "$warning"))
         for warning in run["warnings"]:

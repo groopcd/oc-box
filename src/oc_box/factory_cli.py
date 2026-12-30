@@ -441,6 +441,28 @@ def _indent(text, prefix="      "):
     return text.replace("\n", "\n" + prefix)
 
 
+def _every_unrestored(ask, payload, run):
+    """``run`` with all the paths a recovery named, not only their first page."""
+    if page := run.get("unrestored"):
+        paths, after = list(page["paths"]), page["next"]
+        while after is not None:
+            found = ask("orch_run", {**payload, "unrestored": after})["run"]
+            more = found.get("unrestored") or {"paths": [], "next": None}
+            paths += more["paths"]
+            after = more["next"]
+        run["unrestored"] = {**page, "paths": paths, "next": None}
+    return run
+
+
+def _print_unrestored(protocol, run):
+    if page := run.get("unrestored"):
+        print(f"{protocol.UNRESTORED_TEXT} ({page['total']}):")
+        for path in page["paths"]:
+            print(f"  {path}")
+        if run["recoverable"]:
+            print(protocol.RESTORE_TEXT)
+
+
 def _print_run(protocol, run):
     if __package__:
         from .factory_terminal_orch import command_text  # quoted as the screens do
@@ -588,6 +610,7 @@ def _print_run(protocol, run):
     if protocol.keeps_work(run):
         print(protocol.kept_text(run))
         print(f"Discard them: oc-box factory discard {run['id']}")
+    _print_unrestored(protocol, run)
     if run["recoverable"]:
         print(f"Recover the unfinished apply: oc-box factory recover {run['id']}")
         print("It can be discarded once the apply is recovered.")
@@ -1095,6 +1118,7 @@ def _orchestrate(box, client, path, data, args):
         ):
             time.sleep(0.2)
             shown = ask("orch_run", run)
+        _every_unrestored(ask, run, shown["run"])
         if args.json:
             print(json.dumps(shown, ensure_ascii=True, separators=(",", ":")))
         else:
@@ -1296,6 +1320,7 @@ def _orchestrate(box, client, path, data, args):
             write("orch_apply", payload, view)
         else:
             write("orch_recover", run, view)
+            run = {**run, "writes": True}  # for the paths it names
         deadline = time.monotonic() + _APPLY_WAIT
         shown = ask("orch_run", run)["run"]
         while shown["state"] == "applying" and time.monotonic() < deadline:
@@ -1304,10 +1329,12 @@ def _orchestrate(box, client, path, data, args):
         detail = next(s["detail"] for s in shown["stages"] if s["id"] == "apply")
         if shown["state"] == "applied":
             print("Applied: the changes are in your checkout, uncommitted.")
+            _print_unrestored(protocol, _every_unrestored(ask, run, shown))
         else:
             print(f"Run state: {shown['state']} - {shown['summary']}")
             if detail:
                 print(detail)
+            _print_unrestored(protocol, _every_unrestored(ask, run, shown))
             result = shown["result"]
             if action == "recover":
                 if shown["recoverable"]:

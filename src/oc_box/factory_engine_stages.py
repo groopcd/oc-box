@@ -167,6 +167,7 @@ _FOLDER_LIMIT = factory_result.FOLDER_LIMIT
 _STREAM_LIMIT = 2 * MAX_CONTENT + _DIFF_LIMIT + 64 * 1024 * 1024
 _PAGE = 64 * 1024  # characters; below the 1 MiB protocol line however escaped
 _TAIL = 64 * 1024
+_NAMES_PAGE = 500  # unrestored paths in one reply
 _STEP_TIMEOUT = 1800
 _WORK_TIMEOUT = 900  # each preparation or check
 _COMBINED, _SHOWN, _STATE = "combined.bundle", "combined.diff", "combined.json"
@@ -1511,18 +1512,67 @@ def _check(engine, args):
     return {"state": state, "exit": status, "output": "\n".join(lines)}
 
 
+class _CheckoutGit:
+    """What the workspace's writer asks Git of the checkout, as releases before
+    the host's writer did."""
+
+    def __init__(self, project):
+        def answer(*args):
+            return _git(project, "rev-parse", *args).rstrip("\n")
+
+        self.project = project
+        if os.path.realpath(answer("--show-toplevel")) != project:
+            raise ApplyError("repository")
+        self.folder = answer("--absolute-git-dir")
+        self.common = answer("--path-format=absolute", "--git-common-dir")
+
+    def head(self):
+        return _git(self.project, "rev-parse", "--verify", "HEAD").strip()
+
+    def index(self):
+        """``{path: [[mode, object, stage], ...]}``, a split index included."""
+        found = {}
+        for record in _git(self.project, "ls-files", "--stage", "-z").split("\0"):
+            if record:
+                fields, _, path = record.partition("\t")
+                found.setdefault(path, []).append(fields.split(" "))
+        return found
+
+
+def _shown_paths(paths):
+    return [visible(path, raw=True)[:200] for path in paths]
+
+
+def _unrestored(engine, args):
+    """A page of the paths the last recovery or its refusal named."""
+    offset = args["offset"]
+    paths = getattr(engine, "unrestored", [])
+    after = offset + _NAMES_PAGE
+    return {
+        "paths": paths[offset:after],
+        "next": after if after < len(paths) else None,
+    }
+
+
 def _recover_apply(engine, args):
     """An apply that ran here did not finish. Needs no run data: any engine for
-    the workspace can finish it."""
+    the workspace can finish it. ``unrestored`` counts the paths that do not
+    hold what they held, for ``stage-unrestored``."""
+    project = os.path.realpath(engine.project)
     try:
-        result = recover(os.path.realpath(engine.project))
+        result = recover(project, git=_CheckoutGit(project))
     except ApplyError as error:
+        engine.unrestored = _shown_paths(error.paths)
         return {
             "state": "incomplete",
             "code": error.code,
-            "paths": [visible(path, raw=True)[:200] for path in error.paths[:20]],
+            "paths": engine.unrestored[:20],
+            "unrestored": len(engine.unrestored),
         }
+    saved = [path for path, _ in result["saved"]]
+    engine.unrestored = _shown_paths(sorted({*result["kept"], *saved}))
     return {
+        "unrestored": len(engine.unrestored),
         "state": result["state"],
         "head": result["head"],
         "kept": [visible(path, raw=True)[:200] for path in result["kept"][:20]],
@@ -1555,6 +1605,7 @@ def _write_result(engine, args):
         crlf = line_endings(project, writeset, filemode=False)  # as the host asked
         if writeset.digest(crlf) != args["write_set"]:
             raise ApplyError("failed")  # not what was confirmed
+        git = _CheckoutGit(project)
         apply_in_workspace(
             project,
             writeset,
@@ -1562,6 +1613,7 @@ def _write_result(engine, args):
             mounts=frozenset(args["mounts"]),
             crlf=crlf,
             filemode=filemode,
+            git=git,
         )
     except ApplyError as error:
         return {
@@ -1690,6 +1742,7 @@ HANDLERS = {
     "stage-browser": _handler(_browser),
     "stage-recover": _handler(_recover_apply),
     "stage-write": _handler(_write_result),
+    "stage-unrestored": _handler(_unrestored),
     "stage-round": _handler(_round_open),
     "stage-keep": _handler(_slot_keep),
     "stage-adopt": _handler(_slot_adopt),

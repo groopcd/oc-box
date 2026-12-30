@@ -21,10 +21,12 @@ import unittest
 import unittest.mock
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 from oc_box import factory_agent, factory_result, factory_sandbox
 from oc_box import factory_checkout as checkout
 from oc_box import factory_engine_stages as stages
+from oc_box import factory_orch_host
 from oc_box import factory_writeset
 
 
@@ -292,6 +294,10 @@ class CheckoutFixture(unittest.TestCase):
     def payload(self, *changes):
         """The engine's export of ``(path, data)`` writes, ``(path, None)``
         deletes and ``(path, data, mode)``."""
+        return stages._export(str(self.project), self.base, self.entries(*changes))
+
+    def entries(self, *changes):
+        """``changes`` as the engine reads them back from a stored result."""
         entries = []
         for path, data, *mode in changes:
             mode = mode[0] if mode else "100644"
@@ -300,7 +306,7 @@ class CheckoutFixture(unittest.TestCase):
                 old = (*old, b"" if old[0] == "160000" else self.blob(old[1]))
             new = None if data is None else (mode, None, data)
             entries.append((path, old, new, None))
-        return stages._export(str(self.project), self.base, entries)
+        return entries
 
     def writeset(self, payload):
         return factory_writeset.read_export(payload.encode(), self.base)[0]
@@ -2433,6 +2439,170 @@ class DurabilityTests(CheckoutFixture):
         self.assertEqual(self.recover()["state"], "restored")
         self.assertEqual((self.project / "pair/one").read_bytes(), b"1\n")
         self.assertFalse((self.project / "new").exists())
+
+
+class AcknowledgedPathTests(CheckoutFixture):
+    """Where the user accepted that the workspace writes, everything apply did
+    before the host wrote results works: the engine's own stage is driven, with
+    only the loading of its stored result stood in."""
+
+    def acknowledged(self, *changes):
+        entries = self.entries(*changes)
+        writeset = self.writeset(self.payload(*changes))
+        endings = checkout.line_endings(str(self.project), writeset, filemode=False)
+        args = {
+            "base": self.base,
+            "head": self.base,
+            "mounts": [],
+            "write_set": writeset.digest(endings),
+        }
+        state = ({"head": self.base}, entries, None)
+        engine = SimpleNamespace(project=str(self.project))
+        with unittest.mock.patch.object(stages, "_select"):
+            with unittest.mock.patch.object(stages, "_derive", return_value=state):
+                return stages.HANDLERS["stage-write"](engine, args)
+
+    def recover_there(self):
+        engine = SimpleNamespace(project=str(self.project))
+        return stages.HANDLERS["stage-recover"](engine, {})
+
+    def mark(self, *folders):
+        for folder in folders:  # as every folder on NFSv4 has its access list
+            os.setxattr(self.project / folder, "user.nfs4_acl", b"rules")
+
+    def test_a_folder_with_access_rules_is_removed(self):
+        self.mark("gone", "gone/deep")
+        reply = self.acknowledged(("gone/deep/only.txt", None))
+        self.assertEqual(reply, {"state": "applied"})
+        self.assertFalse((self.project / "gone").exists())
+        self.assert_no_leftovers()
+
+    def test_and_recovery_gives_it_back_with_them(self):
+        self.mark("gone", "gone/deep")
+        payload = self.payload(("gone/deep/only.txt", None), ("added.txt", b"x\n"))
+        script = (
+            self.child(
+                "real, seen = os.link, []\n"
+                "def link(*a, **k):\n"
+                "    seen.append(1)\n"
+                "    if len(seen) == 3:\n"  # two probes, then the new file
+                "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    return real(*a, **k)\n"
+                "os.link = link\n"
+            )
+            + f"checkout.apply_in_workspace({str(self.project)!r}, writeset)\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script],
+            input=payload.encode(),
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        self.assertEqual(self.recover_there()["state"], "restored")
+        for folder in ("gone", "gone/deep"):
+            found = os.getxattr(self.project / folder, "user.nfs4_acl")
+            self.assertEqual(found, b"rules")
+
+    def test_a_folder_of_another_user_is_removed(self):
+        try:
+            os.chown(self.project / "gone/deep", 1000, -1)
+        except OSError:
+            self.skipTest("cannot give a folder another owner here")
+        reply = self.acknowledged(("gone/deep/only.txt", None))
+        self.assertEqual(reply, {"state": "applied"})
+
+    def test_a_split_index_is_read_as_git_reads_it(self):
+        git(self.project, "update-index", "--split-index")
+        reply = self.acknowledged(("app.py", b"value = 2\n"))
+        self.assertEqual(reply, {"state": "applied"})
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
+
+    def test_a_git_folder_elsewhere_in_the_project_is_used(self):
+        aside = self.project / ".repo"
+        (self.project / ".git").rename(aside)
+        (self.project / ".git").write_text(f"gitdir: {aside}\n")
+        reply = self.acknowledged(("app.py", b"value = 2\n"))
+        self.assertEqual(reply, {"state": "applied"})
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
+        self.assertEqual(list(aside.glob("oc-box-apply*")), [])
+        # The host then finds it cannot write there, and leaves recovery alone.
+        with no_unnamed_files():
+            self.assertTrue(checkout.lacks_unnamed_files(str(self.project)))
+        data = {"project": str(self.project)}
+        host = factory_orch_host.WorkspaceHost(None, None, data)
+        self.assertIsNone(host.recover(self.journal.directory))
+
+    def test_a_recovery_there_names_every_file_in_pages(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        script = (
+            self.child(
+                "real, seen = os.link, []\n"
+                "def link(*a, **k):\n"
+                "    seen.append(1)\n"
+                "    if len(seen) == 3:\n"  # two probes, then app.py
+                "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    return real(*a, **k)\n"
+                "os.link = link\n"
+            )
+            + f"checkout.apply_in_workspace({str(self.project)!r}, writeset)\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script],
+            input=payload.encode(),
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        for original in (self.project / ".git/oc-box-apply/old").iterdir():
+            original.write_bytes(b"")
+        engine = SimpleNamespace(project=str(self.project))
+        reply = stages.HANDLERS["stage-recover"](engine, {})
+        self.assertEqual((reply["state"], reply["unrestored"]), ("incomplete", 2))
+        with unittest.mock.patch.object(stages, "_NAMES_PAGE", 1):
+            pages = [
+                stages.HANDLERS["stage-unrestored"](engine, {"offset": offset})
+                for offset in (0, 1)
+            ]
+        self.assertEqual(
+            pages,
+            [{"paths": ["app.py"], "next": 1}, {"paths": ["keep.txt"], "next": None}],
+        )
+
+    def test_without_hard_links_it_is_refused_as_before(self):
+        """vfat: releases before the host's writer refused it too."""
+        before = snapshot(self.project)
+        refused = OSError(errno.EPERM, os.strerror(errno.EPERM))
+        with unittest.mock.patch.object(os, "link", side_effect=refused):
+            reply = self.acknowledged(("app.py", b"value = 2\n"))
+        self.assertEqual((reply["state"], reply["code"]), ("refused", "filesystem"))
+        self.assertEqual(snapshot(self.project), before)
+
+
+class NamedAfterRecoveryTests(CheckoutFixture):
+    """Recovery names every file that does not hold what it held before."""
+
+    FILES = {**CheckoutFixture.FILES, "pair/one": b"1\n", "pair/two": b"2\n"}
+
+    def test_originals_a_power_cut_emptied_are_all_named(self):
+        payload = self.payload(
+            ("aaa.txt", b"new\n"),
+            ("app.py", b"value = 2\n"),
+            ("keep.txt", b"new\n"),
+            ("pair/one", None),
+        )
+        # The probe's link and aaa.txt's are made; app.py's is not.
+        done = self.process(payload, "SIGKILL", 3)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        for original in (self.project / ".git/oc-box-apply/old").iterdir():
+            original.write_bytes(b"")  # set aside before its data reached disk
+        (self.project / "aaa.txt").write_bytes(b"neither\n")
+        with self.assertRaises(checkout.ApplyError) as raised:
+            self.recover()
+        self.assertEqual(raised.exception.code, "incomplete")
+        self.assertEqual(
+            raised.exception.paths, ["aaa.txt", "app.py", "keep.txt", "pair/one"]
+        )
 
 
 if __name__ == "__main__":

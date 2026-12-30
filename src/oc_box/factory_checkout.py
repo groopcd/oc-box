@@ -515,10 +515,19 @@ class _Plan:
 
 
 def _plan(
-    root_fd, git_fd, forbidden, writeset, index, mounts, confirmed, filemode=True
+    root_fd,
+    git_fd,
+    forbidden,
+    writeset,
+    index,
+    mounts,
+    confirmed,
+    filemode=True,
+    moved_whole=False,
 ):
     """Check every precondition. Writes nothing. ``confirmed`` are the paths
-    that were said to be written with CRLF."""
+    that were said to be written with CRLF. ``moved_whole``: removed folders are
+    set aside as they are, so nothing of theirs has to be made again."""
     base, entries = writeset.base, writeset.entries
     gone = {path for path, (_, mode, _) in entries.items() if mode is None}
     algorithm = "sha1" if len(base) == 40 else "sha256"
@@ -607,9 +616,9 @@ def _plan(
                 attributes = set(_attribute_names(descriptor))
         if all(child in gone or child in remove for child in inside):
             # A rollback makes it again, which can give it nothing else.
-            if info.st_uid != os.geteuid():
+            if not moved_whole and info.st_uid != os.geteuid():
                 problems.append(("filesystem", folder))
-            elif attributes - set(_KERNEL_LABELS):
+            elif not moved_whole and attributes - set(_KERNEL_LABELS):
                 problems.append(("attributes", folder))
             remove.append(folder)
             folders[folder] = [stat.S_IMODE(info.st_mode), info.st_gid]
@@ -771,12 +780,14 @@ def _acquire(git_fd):
 
 
 @contextlib.contextmanager
-def _locked(project, check_root=None):
+def _locked(project, check_root=None, git=None):
     """``(root_fd, git_fd, forbidden)``, with no other apply on the checkout.
 
     ``check_root`` says whether the opened folder is the one meant. The Git
     folder must be a real folder inside it: a file or link there would let the
-    workspace choose where this process writes.
+    workspace choose where this process writes. The workspace's own writer
+    passes ``git``, which says where its Git folder is, as releases before the
+    host's writer asked.
     """
     if (
         type(project) is not str
@@ -789,17 +800,23 @@ def _locked(project, check_root=None):
             if check_root is not None and not check_root(root_fd):
                 raise ApplyError("repository")
             try:
-                git_fd = os.open(".git", _DIR, dir_fd=root_fd)
+                if git is None:
+                    git_fd = os.open(".git", _DIR, dir_fd=root_fd)
+                else:
+                    git_fd = os.open(git.folder, _DIR)
             except OSError:
                 raise ApplyError("repository") from None
             try:
-                try:
-                    _same_mount(git_fd, root_fd)
-                except OSError:
-                    raise ApplyError("filesystem") from None
-                if gitstate.exists(git_fd, "commondir"):  # a linked worktree
-                    raise ApplyError("repository")
                 forbidden = {_identity(os.fstat(git_fd))}
+                if git is None:
+                    try:
+                        _same_mount(git_fd, root_fd)
+                    except OSError:
+                        raise ApplyError("filesystem") from None
+                    if gitstate.exists(git_fd, "commondir"):  # a linked worktree
+                        raise ApplyError("repository")
+                else:
+                    forbidden.add(_identity(os.stat(git.common)))
                 lock = _acquire(git_fd)
                 try:
                     yield root_fd, git_fd, forbidden
@@ -1370,11 +1387,14 @@ def _fill(descriptor, data, executable, kept, group):
     os.fsync(descriptor)
 
 
-def _require_base(git_fd, base):
-    try:
-        found = gitstate.head(git_fd, len(base))
-    except gitstate.GitStateError:
-        raise ApplyError("repository") from None
+def _require_base(git_fd, base, git=None):
+    if git is not None:
+        found = git.head()
+    else:
+        try:
+            found = gitstate.head(git_fd, len(base))
+        except gitstate.GitStateError:
+            raise ApplyError("repository") from None
     if found != base:
         raise ApplyError("moved")
 
@@ -1586,18 +1606,32 @@ def _refuse_kept(error, undone):
         raise ApplyError("kept", sorted(set(kept))) from None
 
 
-def _preflight(root_fd, git_fd, forbidden, writeset, mounts, crlf, head, filemode):
+def _preflight(
+    root_fd,
+    git_fd,
+    forbidden,
+    writeset,
+    mounts,
+    crlf,
+    head,
+    filemode,
+    git=None,
+    moved_whole=False,
+):
     """``(plan, journal record)`` of an apply. Writes nothing."""
     base, entries = writeset.base, writeset.entries
-    _require_base(git_fd, base)
+    _require_base(git_fd, base, git)
     if any(gitstate.exists(git_fd, name) for name in _OPERATIONS):
         raise ApplyError("operation")
     if os.fstat(git_fd).st_dev != os.fstat(root_fd).st_dev:
         raise ApplyError("filesystem")
-    try:
-        index = gitstate.index(git_fd, len(base))
-    except gitstate.GitStateError as error:
-        raise ApplyError("index" if error.split else "repository") from None
+    if git is not None:
+        index = git.index()
+    else:
+        try:
+            index = gitstate.index(git_fd, len(base))
+        except gitstate.GitStateError as error:
+            raise ApplyError("index" if error.split else "repository") from None
     plan = _plan(
         root_fd,
         git_fd,
@@ -1607,6 +1641,7 @@ def _preflight(root_fd, git_fd, forbidden, writeset, mounts, crlf, head, filemod
         frozenset(mounts),
         frozenset(crlf),
         filemode,
+        moved_whole=moved_whole,
     )
     record = {
         "state": "applying",
@@ -1635,15 +1670,22 @@ def lacks_unnamed_files(project):
     name, which ``apply`` needs. Writes nothing. Any other trouble reads as no:
     ``apply`` then refuses for what it is, and there is no other way for it."""
     try:
-        with _open(project) as root_fd, _open(".git", root_fd) as git_fd:
-            os.close(_unnamed(git_fd, 0o600))
+        with _open(project) as root_fd:
+            os.close(_unnamed(root_fd, 0o600))
     except OSError as error:
         return error.errno in (errno.EOPNOTSUPP, errno.EISDIR)
     return False
 
 
 def apply_in_workspace(
-    project, writeset, *, head=None, mounts=(), crlf=frozenset(), filemode=True
+    project,
+    writeset,
+    *,
+    head=None,
+    mounts=(),
+    crlf=frozenset(),
+    filemode=True,
+    git=None,
 ):
     """Write ``writeset`` from inside the workspace, as releases before the
     host's writer did.
@@ -1652,18 +1694,29 @@ def apply_in_workspace(
     cannot write, after the user accepted that the workspace then writes it. New
     files are prepared under names in the staging folder and linked from there;
     ``recover`` without a host journal undoes it. ``filemode`` is Git's
-    ``core.filemode``. Raises as ``apply`` does.
+    ``core.filemode``. ``git`` has the Git ``folder``, the ``common`` one, and
+    ``head()`` and ``index()`` as Git answers them, so that a split index or a
+    Git folder elsewhere works as before. Raises as ``apply`` does.
     """
     base, entries = writeset.base, writeset.entries
     _refuse_blocked(entries)
-    with _locked(project) as (root_fd, git_fd, forbidden):
+    with _locked(project, git=git) as (root_fd, git_fd, forbidden):
         found = _read_journal(git_fd)
         if found is not None and found["state"] != "committed":
             raise ApplyError("interrupted")
         if not _discard(git_fd, found, {}, exact=False):
             raise ApplyError("failed")
         plan, record = _preflight(
-            root_fd, git_fd, forbidden, writeset, mounts, crlf, head, filemode
+            root_fd,
+            git_fd,
+            forbidden,
+            writeset,
+            mounts,
+            crlf,
+            head,
+            filemode,
+            git=git,
+            moved_whole=True,
         )
         committed = {**record, "state": "committed"}
         if len(json.dumps(committed)) > _JOURNAL_LIMIT:
@@ -1678,7 +1731,7 @@ def apply_in_workspace(
             _stage_named(root_fd, git_fd, entries, plan, record["ops"])
             journal(record)
             touching = True  # from here the checkout may differ
-            _write_named(root_fd, git_fd, base, record, plan, moved)
+            _write_named(root_fd, git_fd, base, record, plan, moved, git)
             journal(committed)
         except BaseException as error:
             with _uninterrupted():
@@ -1755,7 +1808,7 @@ def _require_hard_links(stage_fd):
         raise ApplyError("filesystem") from None
 
 
-def _write_named(root_fd, git_fd, base, record, plan, moved):
+def _write_named(root_fd, git_fd, base, record, plan, moved, git=None):
     """Move originals and emptied folders aside, then link the new files in."""
     ops = list(enumerate(record["ops"]))
     filemode = record["filemode"]
@@ -1824,22 +1877,30 @@ def _write_named(root_fd, git_fd, base, record, plan, moved):
                     raise ApplyError("untracked", [op["path"]]) from None
                 os.fsync(folder)
         _sync(root_fd, git_fd, record)
-        _require_base(git_fd, base)
+        _require_base(git_fd, base, git)
         nothing_changed()
 
 
-def recover(project, *, journal=None, check_root=None):
+def _named(root_fd, record, error):
+    """``error`` naming also every path of ``record`` that does not hold what it
+    held before the apply, so that each can be restored by hand."""
+    paths = set(error.paths) | set(_differing(root_fd, record))
+    return ApplyError(error.code, sorted(paths))
+
+
+def recover(project, *, journal=None, check_root=None, git=None):
     """Finish an apply that did not: restore the originals, or tidy up.
 
     Only on explicit request, never as part of another call; calling again is
     safe. With ``journal``, the host's, only that record is followed, and None is
     returned when the checkout holds a journal the workspace must act on first:
     there is no record of the host's, or the staging folder is another apply's.
-    Without, the checkout's own is followed: for the engine only. Raises
-    ApplyError.
+    Without, the checkout's own is followed: for the engine only, which may say
+    with ``git`` where the Git folder is. Raises ApplyError; where the originals
+    are not all back, it names every path that does not hold its own.
     """
     exact = journal is not None  # the host's: nothing it moves may replace
-    with _locked(project, check_root) as (root_fd, git_fd, _):
+    with _locked(project, check_root, git) as (root_fd, git_fd, _):
         staged = _staged(git_fd)
         if journal is None:
             record = _read_journal(git_fd)
@@ -1863,10 +1924,13 @@ def recover(project, *, journal=None, check_root=None):
                 undone = _Undone([], [], [], [])
                 # Without it an older release recovered, or it was removed.
                 if staged:
-                    undone = _undo(root_fd, git_fd, record, made, {}, exact=exact)
-                    if not undone.cleared:
-                        saved = sorted({path for path, _ in undone.saved})
-                        raise _unfinished(git_fd, saved, exact=exact)
+                    try:
+                        undone = _undo(root_fd, git_fd, record, made, {}, exact=exact)
+                        if not undone.cleared:
+                            saved = sorted({path for path, _ in undone.saved})
+                            raise _unfinished(git_fd, saved, exact=exact)
+                    except ApplyError as error:
+                        raise _named(root_fd, record, error) from None
                 kept = set(undone.replaced + undone.edited)
                 if journal is not None:
                     if missing := [
@@ -1874,7 +1938,8 @@ def recover(project, *, journal=None, check_root=None):
                         for op in record["ops"]
                         if op["old"] and _vacant(root_fd, op["path"])
                     ]:
-                        raise ApplyError("incomplete", missing)
+                        error = ApplyError("incomplete", missing)
+                        raise _named(root_fd, record, error)
                     kept.update(_differing(root_fd, record))
                     kept.difference_update(path for path, _ in undone.saved)
                 if not staged:  # someone else put it back

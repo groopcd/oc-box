@@ -3686,6 +3686,109 @@ class ApplyTests(OrchestratorCase):
         self.until(lambda: self.engines.called("remove"))
 
 
+class UnrestoredTests(OrchestratorCase):
+    """What does not hold its original after a recovery is named, every file."""
+
+    NAMES = [f"dir/{number:04d}.txt" for number in range(450)]
+
+    def recovered(self, reply):
+        """A run whose apply was unclear, recovered with ``reply`` from the
+        host."""
+
+        def recover(state):
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        self.outcomes = [("uncertain", "uncertain")]
+        self.call(
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
+        )
+        self.in_state(run_id, "uncertain")
+        self.host.recover = recover
+        self.call("orch_recover", run_id=run_id)
+        self.until(lambda: self.view(run_id)["state"] != "applying")
+        return run_id
+
+    def named(self, run_id):
+        found, offset = [], 0
+        while offset is not None:
+            run = self.call(
+                "orch_run", run_id=run_id, writes=True, unrestored=offset
+            )["run"]
+            page = run["unrestored"]
+            found += page["paths"]
+            self.assertEqual(page["total"], len(self.NAMES))
+            offset = page["next"]
+        return found
+
+    def printed(self, run_id, action, fails=""):
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+        args = argparse.Namespace(action=action, run_id=run_id, json=False)
+        output = io.StringIO()
+        expected = (
+            self.assertRaisesRegex(RuntimeError, fails)
+            if fails
+            else contextlib.nullcontext()
+        )
+        with contextlib.redirect_stdout(output), expected:
+            factory_cli._orchestrate(
+                box, factory_client, self.registration, {"id": WORKSPACE}, args
+            )
+        return output.getvalue()
+
+    def test_a_recovery_that_did_not_finish(self):
+        error = factory_checkout.ApplyError("incomplete", self.NAMES)
+        run_id = self.recovered(error)
+        self.assertEqual(self.named(run_id), self.NAMES)
+        shown = self.printed(run_id, "show")
+        for name in self.NAMES:
+            self.assertIn(name, shown)
+        said = self.printed(run_id, "recover", fails="did not finish")
+        self.assertIn(self.NAMES[-1], said)
+        self.assertIn("git checkout HEAD --", said)
+
+    def test_one_the_workspace_ran(self):
+        def page(link, args):
+            after = args["offset"] + 200
+            more = after if after < len(self.NAMES) else None
+            return {"paths": self.NAMES[args["offset"] : after], "next": more}
+
+        self.engines.override["stage-recover"] = lambda link, args: {
+            "state": "incomplete",
+            "code": "incomplete",
+            "paths": self.NAMES[:20],
+            "unrestored": len(self.NAMES),
+        }
+        self.engines.override["stage-unrestored"] = page
+        run_id = self.recovered(None)
+        self.assertEqual(self.named(run_id), self.NAMES)
+        # A workspace that never says it is done is not read for ever.
+        self.engines.override["stage-unrestored"] = lambda link, args: {
+            "paths": ["a"],
+            "next": args["offset"],
+        }
+        self.call("orch_recover", run_id=run_id)
+        self.until(lambda: self.view(run_id)["state"] != "applying")
+        run = self.call("orch_run", run_id=run_id, writes=True)["run"]
+        self.assertEqual(run["unrestored"]["paths"], ["a"])
+
+    def test_one_that_kept_what_was_there(self):
+        kept = {"state": "restored", "head": HEAD, "kept": self.NAMES, "saved": []}
+        run_id = self.recovered(kept)
+        self.assertEqual(self.named(run_id), self.NAMES)
+        self.assertIn(self.NAMES[-1], self.printed(run_id, "show"))
+
+
 class UnprotectedApplyTests(OrchestratorCase):
     """A checkout the host cannot write: the workspace does, if accepted."""
 

@@ -239,6 +239,11 @@ _FACTORY = b"""\
         <h3 id="studio-orch-results-title" tabindex="-1">Results</h3>
         <ul class="studio-orch-rows" data-orch-results-rows></ul>
         <p class="studio-orch-muted" data-orch-apply-detail role="status"></p>
+        <div data-orch-unrestored-box hidden>
+          <p class="studio-orch-warning" data-orch-unrestored-title></p>
+          <ul class="studio-orch-rows" data-orch-unrestored></ul>
+          <p class="studio-orch-muted" data-orch-unrestored-more></p>
+        </div>
         <p class="studio-orch-muted" data-orch-moved hidden></p>
         <div data-orch-said-box hidden>
           <h4 data-orch-said-title></h4>

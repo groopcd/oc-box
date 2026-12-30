@@ -480,9 +480,14 @@ class WorkspaceHost:
     def recover(self, state):
         """Recover from the host's journal; None where only one written in the
         workspace is there."""
+        project = os.path.realpath(self.data["project"])
+        journal = factory_checkout.Journal(state)
+        git = os.path.join(project, ".git")
+        if journal.read() is None and (os.path.islink(git) or not os.path.isdir(git)):
+            return None  # a Git folder elsewhere: only the workspace writes there
         return factory_checkout.recover(
-            os.path.realpath(self.data["project"]),
-            journal=factory_checkout.Journal(state),
+            project,
+            journal=journal,
             check_root=self._registered,
         )
 

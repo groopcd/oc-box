@@ -269,8 +269,9 @@ class ConfirmationTests(unittest.TestCase):
                     self.assertIn(
                         "apply without your computer's protection", prompt
                     )
-                    words = protocol.NEEDS_TEXT["unprotected"].split()
-                    self.assertIn(" ".join(words), before)
+                    words = " ".join(protocol.NEEDS_TEXT["unprotected"].split())
+                    self.assertIn(words, before)
+                    self.assertEqual(before.count(words), 1)
             self.assertIs(self.applied(fake)[0]["ack_unprotected"], True)
 
     def test_nothing_is_sent_once_the_owner_no_longer_verifies(self):

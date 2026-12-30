@@ -128,6 +128,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files", "moved",
     "said-box", "said-title", "said", "asked-box", "asked-title", "asked", "untested", "unused-box", "unused-title", "unused",
     "earlier-box", "earlier", "remote", "host", "host-commands",
+    "unrestored-box", "unrestored-title", "unrestored", "unrestored-more",
   ].map(name => [name, find(name)]));
   const ROUNDS = ["fix", "move", "verify"];
   const actions = Object.fromEntries(["pause", "resume", "stop", ...ROUNDS, "recover", "discard"].map(
@@ -1474,6 +1475,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
     setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
+    const [heading, left, remedy] = view.words.unrestored;
+    ui["unrestored-box"].hidden = !heading;
+    setText(ui["unrestored-title"], heading);
+    list(ui.unrestored, current.unrestored?.paths ?? []);
+    setText(ui["unrestored-more"], [left, remedy].filter(Boolean).join(" "));
     for (const name of ["moved", "replies-box", "said-box", "asked-box", "unused-box", "untested", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
       "reviews-box", "details-lost"]) {
       ui[name].hidden = true;

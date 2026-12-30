@@ -279,6 +279,13 @@ behind a warning that must be acknowledged.
   engine's (`stage-recover`). An unfinished host journal refuses this writer.
 - Line endings are chosen ignoring modes, which such filesystems often make up;
   the writer itself follows `core.filemode`.
+- It refuses nothing the earlier releases' apply did: it moves removed folders
+  aside whole, so their owner and attributes need no check, and it asks Git for
+  the Git folder, `HEAD` and the index. vfat has no hard links, which the
+  earlier apply needed too.
+- A recovery that is not complete, and one that kept what was there, names every
+  path that does not hold its original. The coordinator keeps the list in memory
+  and serves it in pages; recovering again makes it again.
 
 ## What stays trusted, and what this does not fix
 

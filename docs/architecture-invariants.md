@@ -1250,6 +1250,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     writer before anything is written; never try the other after a refusal or a
     failure, and add no other fallback or named-file write on the host. Every
     surface offering apply must warn and ask for it, and none may remember it.
+    The workspace's writer must refuse nothing the earlier releases' apply did.
+  - Recovery names every path that does not hold what it held before, all of
+    them, whether it finished or not.
   - Take no hint from the workspace into a comparison: modes are strict, and
     CRLF conversion is decided from the files, named by the digest and shown.
   - Refuse, changing nothing, when HEAD moved, a merge, rebase, cherry-pick or
