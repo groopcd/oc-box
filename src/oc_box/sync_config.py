@@ -57,9 +57,10 @@ _EXTRA_STAMP_FILES = (
 # (GHSA-g3hv-75wg-m249, GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4).
 # GHSA-7c32-79xj-j3jp has no fix on tar 7.x. GHSA-2h56-6pjq-xv8m,
 # GHSA-5vw7-xqq4-x9hg, GHSA-q6pp-gp3x-fc7h and later reports need tar 8.2.3.
+# GHSA-p9q2-3w37-w9wr needs minimatch 11.0.25.
 SDK_PATCH_RANGES = (
     ("glob", (9, 0, 0), (14, 0, 6)),
-    ("minimatch", (7, 0, 0), (11, 0, 10)),
+    ("minimatch", (7, 0, 0), (11, 0, 25)),
     ("cross-spawn", (0, 0, 0), (6, 0, 8)),
     ("cross-spawn", (7, 0, 0), (7, 1, 1)),
     ("tar", (0, 0, 0), (8, 2, 3)),
