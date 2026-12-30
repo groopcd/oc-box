@@ -71,15 +71,17 @@ class SessionSyncTests(unittest.TestCase):
         self.data["opencode_version"] = "2.2.6"
         box.atomic_json(self.path, self.data)
 
-    def session(self, ident, updated=1, parent=None):
+    def session(self, ident, updated=1, parent=None, *, directory=None, project=None):
         info = {
             "id": ident,
-            "location": {"directory": str(self.project)},
+            "location": {"directory": directory or str(self.project)},
             "time": {"created": 1, "updated": updated},
             "title": ident,
         }
         if parent:
             info["parentID"] = parent
+        if project:
+            info["projectID"] = project
         return info
 
     def result(self, value):
@@ -969,11 +971,133 @@ class SessionSyncTests(unittest.TestCase):
         ]
         with patch.object(box, "run", return_value=self.result(listing)):
             refreshed = box.refresh_sessions(self.path, self.data)
-        self.assertEqual(refreshed["sessions"], ["ses_root", "ses_child"])
+        self.assertEqual(refreshed["sessions"], ["ses_root"])
         self.assertEqual(refreshed["last"], "ses_root")
         self.assertEqual(refreshed["missing"], ["ses_deleted"])
         self.assertEqual(refreshed["host_sessions"], state["host_sessions"])
         self.assertEqual(refreshed["synced"], state["synced"])
+
+    def test_refresh_stops_tracking_agents_but_keeps_their_host_copy_records(self):
+        records = {"ses_root": "a", "ses_child": "b"}
+        box.atomic_json(
+            box.session_file(self.path),
+            {
+                "sessions": ["ses_root", "ses_child"],
+                "last": "ses_root",
+                "host_sessions": {"ses_root": "ses_x", "ses_child": "ses_y"},
+                "synced": dict(records),
+                "export_digests": dict(records),
+                "db_hashes": dict(records),
+            },
+        )
+        listing = [
+            self.session("ses_root", 2),
+            self.session("ses_child", 100, "ses_root"),
+        ]
+        with patch.object(box, "run", return_value=self.result(listing)):
+            state = box.refresh_sessions(self.path, self.data)
+        self.assertEqual(state["sessions"], ["ses_root"])
+        self.assertEqual(state["missing"], [])
+        self.assertEqual(state["export_digests"], {"ses_root": "a"})
+        self.assertEqual(state["db_hashes"], {"ses_root": "a"})
+        self.assertEqual(state["synced"], records)
+        self.assertEqual(state["host_sessions"]["ses_child"], "ses_y")
+
+    def test_refresh_covers_a_main_conversation_moved_outside_the_project_folder(
+        self,
+    ):
+        listing = [
+            self.session("ses_root", 2),
+            self.session("ses_moved", 100, directory="/elsewhere", project="prj"),
+        ]
+        with patch.object(box, "run", return_value=self.result(listing)):
+            state = box.refresh_sessions(self.path, self.data)
+        self.assertEqual(state["sessions"], ["ses_root", "ses_moved"])
+        self.assertEqual(state["elsewhere"], ["ses_moved"])
+        # Resuming stays with conversations in the project folder.
+        self.assertEqual(state["last"], "ses_root")
+        with patch.object(box, "run", return_value=self.result(listing[:1])):
+            state = box.refresh_sessions(self.path, self.data)
+        self.assertNotIn("elsewhere", state)
+        self.assertEqual(state["missing"], ["ses_moved"])
+
+    def test_inventory_from_another_folder_must_name_its_project(self):
+        listing = [self.session("ses_stray", directory="/elsewhere")]
+        with patch.object(box, "run", return_value=self.result(listing)):
+            with self.assertRaisesRegex(box.BoxError, "inventory entry"):
+                box.list_container_sessions(self.data)
+
+    def test_checked_purge_inventory_still_tracks_agents(self):
+        listing = [self.session("ses_root"), self.session("ses_child", 2, "ses_root")]
+        state = box.refresh_sessions(self.path, self.data, inventory=listing)
+        self.assertEqual(state["sessions"], ["ses_root", "ses_child"])
+
+    def test_export_accepts_another_folder_only_for_a_listed_moved_conversation(self):
+        exported = {
+            "info": self.session("ses_moved", directory="/elsewhere", project="prj"),
+            "messages": [],
+        }
+        with patch.object(
+            box, "run_v2_history", return_value=self.result({"data": exported})
+        ) as history:
+            history.return_value.quiet_export_envelope = True
+            with patch.object(box, "validate_session_export"):
+                with self.assertRaisesRegex(box.BoxError, "moved outside"):
+                    box.export_container_session(self.data, "ses_moved")
+                self.assertEqual(
+                    box.export_container_session(self.data, "ses_moved", moved=True),
+                    exported,
+                )
+
+    def listing_routes(self, calls, *, folder, whole, projects):
+        def request(method, target):
+            calls.append(target)
+            if target == "/api/project":
+                if isinstance(projects, Exception):
+                    raise projects
+                return projects
+            rows = whole if target.startswith("/api/session?project=") else folder
+            return {"data": rows, "cursor": {"next": None}}
+
+        return request
+
+    def test_inventory_adds_the_git_projects_conversations_from_other_folders(self):
+        root = self.session("ses_root", project="prj")
+        older = self.session("ses_before_git", project="old")
+        moved = self.session("ses_moved", directory="/elsewhere", project="prj")
+        other = self.session("ses_other", directory="/other", project="oth")
+        git = {"id": "prj", "canonical": str(self.project), "vcs": "git"}
+        cases = {
+            "git project": ([git], [root, older, moved]),
+            "not git": ([{**git, "vcs": None}], [root, older]),
+            "folder inside a larger repository": (
+                [{**git, "canonical": str(self.project.parent)}],
+                [root, older],
+            ),
+            "release without a project list": (
+                HTTPError("/api/project", 404, "missing", {}, None),
+                [root, older],
+            ),
+        }
+        for name, (projects, expected) in cases.items():
+            with self.subTest(name=name):
+                calls = []
+                request = self.listing_routes(
+                    calls,
+                    folder=[root, older],
+                    # A server that ignores the filter returns other projects too.
+                    whole=[root, moved, other],
+                    projects=projects,
+                )
+                self.assertEqual(
+                    v2.session_inventory(request, str(self.project)), expected
+                )
+        failed = HTTPError("/api/project", 500, "failed", {}, None)
+        with self.assertRaises(HTTPError):
+            v2.session_inventory(
+                self.listing_routes([], folder=[root], whole=[], projects=failed),
+                str(self.project),
+            )
 
     def test_empty_inventory_clears_resume_and_rediscovery_clears_missing(self):
         box.atomic_json(
@@ -1003,9 +1127,7 @@ class SessionSyncTests(unittest.TestCase):
         ):
             state = box.refresh_sessions(self.path, self.data)
         self.assertEqual(state["last"], "ses_available")
-        self.assertEqual(
-            set(state["sessions"]), {"ses_archived", "ses_available", "ses_child"}
-        )
+        self.assertEqual(set(state["sessions"]), {"ses_archived", "ses_available"})
         with patch.object(box, "run", return_value=self.result([archived])):
             state = box.refresh_sessions(self.path, self.data)
         self.assertIsNone(state["last"])
@@ -1046,7 +1168,7 @@ class SessionSyncTests(unittest.TestCase):
                 box.sync_sessions(self.path, self.data)
         self.assertEqual(box.session_file(self.path).read_bytes(), before)
 
-    def test_deleted_source_keeps_last_archive_while_live_child_syncs_idempotently(
+    def test_deleted_source_keeps_last_archive_while_a_live_fork_syncs_idempotently(
         self,
     ):
         dead_archive = self.path.parent / "history" / "ses_old_archive.json"
@@ -1060,7 +1182,12 @@ class SessionSyncTests(unittest.TestCase):
                 "host_sessions": {"ses_deleted": "ses_old_archive"},
             },
         )
-        infos = [self.session("ses_root"), self.session("ses_child", 2, "ses_root")]
+        fork = self.session("ses_fork", 2)
+        fork["fork"] = {
+            "sessionID": "ses_root",
+            "boundary": {"type": "before", "messageID": "msg_boundary"},
+        }
+        infos = [self.session("ses_root"), fork]
         exports = {item["id"]: {"info": item, "messages": []} for item in infos}
         host, imports = {}, []
 
@@ -1097,7 +1224,7 @@ class SessionSyncTests(unittest.TestCase):
             self.assertEqual(len(imports), 2)
             box.sync_sessions(self.path, self.data)
             self.assertEqual(len(imports), 2)
-            exports["ses_child"]["info"]["title"] = "Changed child"
+            exports["ses_fork"]["info"]["title"] = "Changed fork"
             box.sync_sessions(self.path, self.data)
         self.assertEqual(inventory.call_count, 3)
         self.assertEqual(export.call_count, 6)
@@ -1124,14 +1251,14 @@ class SessionSyncTests(unittest.TestCase):
             call.args[0] for call in run.call_args_list if "delete" in call.args[0]
         )
         self.assertEqual(
-            deletion[-2], box.archive_id(self.data["id"] + "-v2", "ses_child", "ses")
+            deletion[-2], box.archive_id(self.data["id"] + "-v2", "ses_fork", "ses")
         )
         archived = box.read_json(
             self.path.parent / "history" / (deletion[-2] + ".json")
         )
-        self.assertNotIn("parentID", archived["info"])
+        self.assertNotIn("fork", archived["info"])
         self.assertEqual(
-            archived["info"]["metadata"]["oc-box.archive"]["parentID"],
+            archived["info"]["metadata"]["oc-box.archive"]["fork"]["sessionID"],
             box.archive_id(self.data["id"] + "-v2", "ses_root", "ses"),
         )
 

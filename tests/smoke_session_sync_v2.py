@@ -29,7 +29,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from oc_box import oc_box as box
 from oc_box import opencode_compat as compat
 from oc_box import opencode_v2_io as bridge
-from oc_box import host_archive_service, live_history_sync, workspace_control
+from oc_box import host_archive_service, lifecycle_output, live_history_sync
+from oc_box import workspace_control
 from oc_box import workspace_service
 
 
@@ -756,12 +757,27 @@ def exercise(binary, root):
     nested.mkdir(parents=True)
     foreign.mkdir()
     source_env = private_environment(root / "source")
+    database = Path(source_env["HOME"]) / ".local/share/opencode/oc-box-v2.db"
+    database.parent.mkdir(parents=True)
+    source_env["XDG_DATA_HOME"] = str(database.parent.parent)
     host_env = private_environment(root / "destination")
     release = compat.version(bounded([binary, "--version"], source_env, project))
     require(
         compat.major(release) == 2, "Session-sync fixture requires native OpenCode V2."
     )
     bounded(["git", "init", "--quiet"], source_env, project)
+    (project / "README").write_text("synthetic\n", encoding="utf-8")
+    bounded(["git", "add", "README"], source_env, project)
+    identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
+    bounded(
+        ["git", *identity, "commit", "--quiet", "-m", "fixture"], source_env, project
+    )
+    worktree = root / "worktree"
+    bounded(
+        ["git", "worktree", "add", "--quiet", "-b", "side", str(worktree)],
+        source_env,
+        project,
+    )
     data = {
         "id": "b" * 32,
         "project": str(project),
@@ -821,6 +837,31 @@ def exercise(binary, root):
                     box.sync_sessions(path, data)
             finally:
                 box._QUIT_EXPORT_CONNECTION.reset(wire_token)
+
+        def quit_sync():
+            """Sync as exit does, with the worker that reads database checksums."""
+            live = workspace_service.live_connection()
+            tokens = [
+                (variable, variable.set(live))
+                for variable in (
+                    workspace_service._LIVE_WORKER_CONNECTION,
+                    box._QUIT_EXPORT_CONNECTION,
+                )
+            ]
+            passes = []
+
+            def record(event, **fields):
+                if event == "history.pass":
+                    passes.append(fields["metrics"])
+
+            try:
+                with patch.object(lifecycle_output, "record", side_effect=record):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        box.sync_sessions(path, data)
+            finally:
+                for variable, token in reversed(tokens):
+                    variable.reset(token)
+            return passes[-1]
 
         def archive_id(ident, prefix="ses"):
             return box.archive_id(data["id"] + "-v2", ident, prefix)
@@ -896,21 +937,38 @@ def exercise(binary, root):
         c = seed(source, "ses_fixture_c", project, parent=a)
         d = seed(source, "ses_fixture_d", project, parent=c)
         f = source("POST", "/api/session/" + a + "/fork", {})["data"]["id"]
-        excluded = {
-            seed(source, "ses_fixture_foreign", foreign),
-            seed(source, "ses_fixture_nested", nested),
-        }
+        excluded = {seed(source, "ses_fixture_foreign", foreign)}
+        inside = seed(source, "ses_fixture_nested", nested)
+        moved = seed(source, "ses_fixture_moved", project)
+
+        def move(ident, directory):
+            source(
+                "POST",
+                "/api/session/" + ident + "/move",
+                {"directory": str(directory)},
+            )
+            deadline = time.monotonic() + 30
+            while (
+                source("GET", "/api/session/" + ident)["data"]["location"]["directory"]
+                != str(directory)
+            ):
+                require(time.monotonic() < deadline, "Conversation did not move.")
+                time.sleep(0.1)
+
+        move(moved, worktree)
+        helper = seed(source, "ses_fixture_helper", worktree, parent=moved)
         source(
             "POST",
             "/api/session/" + a + "/revert/stage",
             {"messageID": "msg_fixture_a", "files": False},
         )
         rename(source, d, "Newest child is not the selected root")
-        graph = {a, b, c, d, f}
+        agents = {c, d, helper}
+        mains = {a, b, f, inside, moved}
         inventory = box.list_container_sessions(data)
         require(
-            {item["id"] for item in inventory} == graph,
-            "Production inventory lost children or admitted a foreign directory.",
+            {item["id"] for item in inventory} == mains | agents,
+            "Production inventory lost the project's conversations or admitted others.",
         )
         cli = json.loads(
             bounded(
@@ -955,8 +1013,12 @@ def exercise(binary, root):
         sync()
         state = box.session_state(path)
         require(
-            set(state["sessions"]) == graph and state["last"] in {a, b, f},
-            "Sync selected a child or omitted graph members.",
+            set(state["sessions"]) == mains and state["last"] in {a, b, f},
+            "Sync tracked an agent, omitted a main conversation or resumed elsewhere.",
+        )
+        require(
+            set(state["elsewhere"]) == {inside, moved},
+            "Sync did not record the conversations covered from other folders.",
         )
         require(
             not excluded & set(state["host_sessions"]),
@@ -964,15 +1026,15 @@ def exercise(binary, root):
         )
         require(
             {item.stem for item in (path.parent / "history").glob("*.json")}
-            == {archive_id(ident) for ident in graph},
-            "Private archive set differs from the scoped graph.",
+            == {archive_id(ident) for ident in mains},
+            "Private archive set differs from the main conversations.",
         )
         require(
             {item["id"] for item in host("GET", "/api/session?limit=100")["data"]}
-            == {archive_id(ident) for ident in graph},
-            "Native host archive set differs from the scoped graph.",
+            == {archive_id(ident) for ident in mains},
+            "Native host archive set differs from the main conversations.",
         )
-        for ident in graph:
+        for ident in mains:
             verify_archive(ident)
         require(
             exported(source, c)["info"]["parentID"] == a
@@ -980,10 +1042,20 @@ def exercise(binary, root):
             "Sync modified source parent relationships.",
         )
         print(
-            "PASS: native V2 scoped roots, nested children, fork provenance and per-session archives.",
+            "PASS: native V2 main conversations from every project folder, without agents, with fork provenance.",
             flush=True,
         )
 
+        # Versions before this one copied agents; those copies stay as they are.
+        unlinked = [
+            {key: value for key, value in item.items() if key != "parentID"}
+            for item in box.list_container_sessions(data)
+        ]
+        with patch.object(box, "list_container_sessions", return_value=unlinked):
+            sync()
+        state = box.session_state(path)
+        for ident in (c, d):
+            verify_archive(ident)
         children = {ident: exported(host, archive_id(ident)) for ident in (c, d)}
         child_digests = {ident: state["synced"][ident] for ident in (c, d)}
         rename(source, a, "Parent-only source title change 🧪")
@@ -1003,25 +1075,31 @@ def exercise(binary, root):
             ),
             "Parent-only update changed child sync digests.",
         )
+        require(
+            set(box.session_state(path)["sessions"]) == mains
+            and not agents & set(box.session_state(path)["missing"]),
+            "An earlier agent copy stayed tracked or was reported missing.",
+        )
 
         retained = {ident: archive_path(ident).read_bytes() for ident in (a, c, d)}
         host_retained = {ident: exported(host, archive_id(ident)) for ident in retained}
         source("DELETE", "/api/session/" + a)
         require(
-            {item["id"] for item in box.list_container_sessions(data)} == {b, f},
+            {item["id"] for item in box.list_container_sessions(data)}
+            == {b, f, inside, moved, helper},
             "Native source deletion did not remove the nested child graph.",
         )
         rename(source, b, "Independent root progresses after source deletion")
         e = seed(source, "ses_fixture_e", project)
         sync()
-        current = {b, f, e}
+        current = {b, f, e, inside, moved}
         state = box.session_state(path)
         require(
             set(state["sessions"]) == current and state["last"] in current,
             "Deleted tracked source blocked later sync or remained selected.",
         )
         require(
-            {a, c, d} <= set(state["missing"]),
+            a in state["missing"],
             "Deleted source identities lost their recovery tracking.",
         )
         require(
@@ -1058,6 +1136,61 @@ def exercise(binary, root):
         )
         print(
             "PASS: native V2 parent-only updates, deleted-source retention and idempotent retry.",
+            flush=True,
+        )
+
+        def host_ids():
+            return {item["id"] for item in host("GET", "/api/session?limit=100")["data"]}
+
+        copies = host_ids()
+        for stage, folder in (("moved after copying", worktree), ("removed", None)):
+            if folder is not None:
+                move(e, folder)
+            else:
+                bounded(
+                    ["git", "worktree", "remove", "--force", str(worktree)],
+                    source_env,
+                    project,
+                )
+            rename(source, e, "Title after the worktree " + stage)
+            sync(checked_wire=folder is not None)
+            verify_archive(e)
+            state = box.session_state(path)
+            require(
+                e in state["sessions"] and e in state["elsewhere"],
+                "A conversation in a worktree stopped being covered.",
+            )
+        require(host_ids() == copies, "A moved conversation was copied a second time.")
+        print(
+            "PASS: native V2 keeps copying a conversation moved to a worktree, also after the worktree is removed.",
+            flush=True,
+        )
+
+        quit_sync()
+        second = quit_sync()
+        state = box.session_state(path)
+        hashed = set(state["db_hashes"])
+        # Releases that leave a queued item on the fork read it in full each time.
+        require(
+            current - {f} <= hashed <= current,
+            "Database checksums do not cover exactly the main conversations.",
+        )
+        require(
+            second.get("db_fastpath_hits") == len(hashed)
+            and second["exported"] == len(current - hashed),
+            "Unchanged conversations were not answered by database checksums.",
+        )
+        rename(source, moved, "Changed in a removed worktree")
+        rename(source, helper, "Agent changes are not copied")
+        changed = quit_sync()
+        require(
+            changed.get("db_fastpath_hits") == len(hashed) - 1
+            and changed["updated"] == 1,
+            "A change in a moved conversation was not found by its checksum.",
+        )
+        verify_archive(moved)
+        print(
+            "PASS: native V2 quit checksums cover moved conversations and find their changes.",
             flush=True,
         )
 
@@ -1201,9 +1334,7 @@ def exercise(binary, root):
             flush=True,
         )
 
-        def background(witness, reached):
-            """Run live sync until the witness is copied and it has reached a session."""
-
+        def live_sync():
             def worker(abort_event):
                 return live_history_sync.LiveExportWorker(
                     source.endpoint,
@@ -1212,6 +1343,7 @@ def exercise(binary, root):
                     worker_timeout=None,
                     abort_event=abort_event,
                     version=release,
+                    db_path=str(database),
                 )
 
             live = live_history_sync.LiveBackgroundSync(
@@ -1230,18 +1362,56 @@ def exercise(binary, root):
                 expected_version=release,
             )
             live.start()
+            return live
+
+        def wait_for(condition, message="Live sync made no progress."):
+            deadline = time.monotonic() + 120
+            while not condition():
+                require(time.monotonic() < deadline, message)
+                time.sleep(0.2)
+
+        def background(witness, reached):
+            """Run live sync until the witness is copied and it has reached a session."""
+            live = live_sync()
             try:
-                deadline = time.monotonic() + 120
-                while (
-                    witness not in box.session_state(path).get("synced", {})
-                    or reached not in live.touched_sessions()
-                ):
-                    require(time.monotonic() < deadline, "Live sync made no progress.")
-                    time.sleep(0.2)
+                wait_for(
+                    lambda: witness in box.session_state(path).get("synced", {})
+                    and reached in live.touched_sessions()
+                )
                 time.sleep(3)
             finally:
                 status = live.stop(timeout=60)
             return status
+
+        side = root / "live-worktree"
+        bounded(
+            ["git", "worktree", "add", "--quiet", "-b", "live", str(side)],
+            source_env,
+            project,
+        )
+        live_moved = seed(source, "ses_fixture_live_moved", project)
+        move(live_moved, side)
+        live_agent = seed(source, "ses_fixture_live_agent", side, parent=live_moved)
+        live = live_sync()
+        try:
+            wait_for(lambda: live_moved in box.session_state(path).get("synced", {}))
+            first = box.session_state(path)["synced"][live_moved]
+            rename(source, live_moved, "Changed while live sync runs")
+            wait_for(
+                lambda: box.session_state(path)["synced"][live_moved] != first,
+                "Live sync did not pick up a change in a moved conversation.",
+            )
+        finally:
+            live.stop(timeout=60)
+        verify_archive(live_moved)
+        require(
+            live_agent not in box.session_state(path)["host_sessions"],
+            "Live sync copied an agent.",
+        )
+        print(
+            "PASS: native V2 live sync copies a moved conversation on the fly, without its agent.",
+            flush=True,
+        )
 
         unrecorded_host_copies(source, host, data, path, sync, archive_id, background)
     background_jobs(binary, root / "background-jobs")

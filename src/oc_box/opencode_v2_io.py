@@ -452,10 +452,37 @@ def live_history_request(request, method, path, **options):
 
 
 def session_inventory(request, directory):
-    """Read every page, including children and archived sessions, or fail closed."""
-    query = (
-        "/api/session?directory=" + quote(directory, safe="") + "&order=asc&limit=100"
+    """List the folder's sessions, plus its git project's from any other folder."""
+    values = _session_pages(
+        request, "directory=" + quote(directory, safe=""), directory
     )
+    try:
+        projects = request("GET", "/api/project")
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        return values
+    for project in projects if isinstance(projects, list) else ():
+        if (
+            isinstance(project, dict)
+            and project.get("vcs") == "git"
+            and project.get("canonical") == directory
+            and isinstance(project.get("id"), str)
+            and project["id"]
+        ):
+            seen = {item["id"] for item in values}
+            query = "project=" + quote(project["id"], safe="")
+            values += [
+                item
+                for item in _session_pages(request, query)
+                if item["id"] not in seen and item.get("projectID") == project["id"]
+            ]
+    return values
+
+
+def _session_pages(request, scope, directory=None):
+    """Read every page, including children and archived sessions, or fail closed."""
+    query = "/api/session?" + scope + "&order=asc&limit=100"
     values, identities, cursors = [], set(), set()
     cursor = None
     while True:
@@ -476,7 +503,9 @@ def session_inventory(request, directory):
                 not isinstance(ident, str)
                 or ident in identities
                 or not isinstance(item.get("location"), dict)
-                or item.get("location", {}).get("directory") != directory
+                or directory is not None
+                and item["location"].get("directory") != directory
+                or not isinstance(item["location"].get("directory"), str)
             ):
                 raise FixedError(INVENTORY_INCONSISTENT)
             identities.add(ident)

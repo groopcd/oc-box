@@ -119,6 +119,10 @@ class _MockLoopbackServer:
                 path = parsed.path
                 qs = parse_qs(parsed.query)
 
+                if path == "/api/project":
+                    self._send(200, b"[]")
+                    return
+
                 if path == "/api/session/active":
                     with outer.lock:
                         outer._activity_calls += 1
@@ -667,6 +671,133 @@ class LiveExportWorkerTests(unittest.TestCase):
             self.assertEqual(data3[opencode_v2_io.INTERRUPTED], {"assistant": 2})
 
 
+def _worker_functions():
+    body = lhs.WORKER_SCRIPT.split('if __name__ == "__main__":', 1)[0]
+    for line in (
+        "os.environ.clear()\n",
+        'os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})\n',
+        "os.umask(0o077)\n",
+    ):
+        body = body.replace(line, "")
+    namespace = {}
+    exec(compile(body, "<worker_script>", "exec"), namespace)
+    return namespace
+
+
+class WorkerConversationScopeTests(unittest.TestCase):
+    """Sync covers the project's main conversations from any of its folders."""
+
+    FOLDER = "/workspace/project"
+
+    def database(self, root, *, vcs="git", project_column=True):
+        path = Path(root) / "opencode.db"
+        column = "project_id TEXT," if project_column else ""
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            conn.executescript(
+                f"""
+                CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, vcs TEXT);
+                CREATE TABLE session_v2 (
+                    id TEXT PRIMARY KEY, {column} parent_id TEXT,
+                    directory TEXT NOT NULL, title TEXT
+                );
+                CREATE TABLE session_message (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL, data TEXT NOT NULL
+                );
+                CREATE TABLE session_part (
+                    message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL, data TEXT NOT NULL,
+                    PRIMARY KEY (message_id, ordinal)
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO project VALUES ('prj', ?, ?)", (self.FOLDER, vcs)
+            )
+            rows = (
+                ("ses_root", "prj", None, self.FOLDER),
+                ("ses_agent", "prj", "ses_root", self.FOLDER),
+                ("ses_before_git", "old", None, self.FOLDER),
+                ("ses_moved", "prj", None, "/elsewhere"),
+                ("ses_moved_agent", "prj", "ses_moved", "/elsewhere"),
+                ("ses_other", "oth", None, "/other"),
+            )
+            for sid, project, parent, directory in rows:
+                values = [sid, *([project] if project_column else []), parent]
+                values += [directory, sid]
+                conn.execute(
+                    f"INSERT INTO session_v2 VALUES ({','.join('?' * len(values))})",
+                    values,
+                )
+                conn.execute(
+                    "INSERT INTO session_message VALUES (?, ?, 1, '{}')",
+                    ("msg_" + sid, sid),
+                )
+        return path
+
+    def hashed(self, **options):
+        with tempfile.TemporaryDirectory(prefix="oc-box-scope-hashes-") as tmp:
+            result = _worker_functions()["_db_session_hashes"](
+                str(self.database(tmp, **options)),
+                time.monotonic() + 30,
+                directory=self.FOLDER,
+            )
+        self.assertTrue(result["available"], result)
+        return set(result["hashes"])
+
+    def test_checksums_cover_moved_main_conversations_and_no_agents(self):
+        self.assertEqual(self.hashed(), {"ses_root", "ses_before_git", "ses_moved"})
+
+    def test_checksums_keep_the_folder_rule_without_a_git_project(self):
+        for name, options in (
+            ("not git", {"vcs": None}),
+            ("schema without projects", {"project_column": False}),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.hashed(**options), {"ses_root", "ses_before_git"})
+
+    def test_live_listing_adds_the_git_projects_conversations_from_other_folders(
+        self,
+    ):
+        functions = _worker_functions()
+
+        def item(ident, project, directory=self.FOLDER):
+            return {
+                "id": ident,
+                "projectID": project,
+                "location": {"directory": directory},
+            }
+
+        root = item("ses_root", "prj")
+        moved = item("ses_moved", "prj", "/elsewhere")
+        git = {"id": "prj", "canonical": self.FOLDER, "vcs": "git"}
+        failed = functions["_HTTPStatus"]
+
+        class Client:
+            def __init__(self, projects):
+                self.projects = projects
+
+            def get(self, path, deadline):
+                if path == "/api/project":
+                    if isinstance(self.projects, Exception):
+                        raise self.projects
+                    return self.projects
+                whole = path.startswith("/api/session?project=")
+                rows = [root, moved, item("ses_other", "oth", "/other")]
+                return {"data": rows if whole else [root], "cursor": {"next": None}}
+
+        def listed(projects):
+            return functions["_session_inventory"](
+                Client(projects), self.FOLDER, time.monotonic() + 30
+            )
+
+        self.assertEqual(listed([git]), [root, moved])
+        self.assertEqual(listed([{**git, "vcs": None}]), [root])
+        self.assertEqual(listed(failed(404)), [root])
+        with self.assertRaises(failed):
+            listed(failed(500))
+
+
 class WorkerDbSessionHashesTests(unittest.TestCase):
     def test_worker_known_non_history_covers_audited_fts_and_legacy_tables(self):
         tree = ast.parse(lhs.WORKER_SCRIPT)
@@ -1103,7 +1234,7 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         self.assertNotIn("ses_tree_child", state.get("synced", {}))
 
     def test_active_session_pauses_cycles_completely(self):
-        # Active child excludes itself AND its ancestor root -> ALL sessions busy -> paused.
+        # Active child excludes itself AND its ancestor root -> nothing left to copy -> paused.
         self.srv.add_session("ses_active_root", title="Active Root", updated=200)
         self.srv.add_session(
             "ses_active_child",
@@ -1126,14 +1257,14 @@ class LiveBackgroundSyncTests(unittest.TestCase):
             self.assertEqual(paused["state"], "paused")
             self.assertEqual(paused["reason"], "active")
             self.assertEqual(paused["synced"], 0)
-            self.assertEqual(paused["total"], 2)
+            self.assertEqual(paused["total"], 1)
             self.assertEqual(paused["pending"], 0)
-            self.assertEqual(paused["busy"], 2)
+            self.assertEqual(paused["busy"], 1)
             self.assertEqual(paused["percent"], 0)
-            # Clear active -> both sessions sync cleanly!
+            # Clear active -> the root syncs; its agent is not copied.
             with self.srv.lock:
                 self.srv.active = {}
-            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 2))
+            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 1))
             self.assertTrue(
                 self._wait_for(
                     lambda: (sync.last_status() or {}).get("state") == "synced"
@@ -1141,7 +1272,7 @@ class LiveBackgroundSyncTests(unittest.TestCase):
             )
             metrics = sync.stop(timeout=5.0)
         self.assertTrue(metrics["clean_stop"])
-        self.assertEqual(metrics["synced_count"], 2)
+        self.assertEqual(metrics["synced_count"], 1)
         self.assertGreaterEqual(metrics["skipped_busy"], 2)
 
     def test_unrelated_active_sibling_allows_idle_tree_sync_paced_to_one_write_per_cycle(
@@ -1175,7 +1306,7 @@ class LiveBackgroundSyncTests(unittest.TestCase):
                 self.assertEqual(set(state["synced"]), {"ses_idle_a"})
                 self.assertEqual(sync.last_status()["state"], "syncing")
                 self.assertEqual(sync.last_status()["synced"], 1)
-                self.assertEqual(sync.last_status()["busy"], 2)
+                self.assertEqual(sync.last_status()["busy"], 1)
 
                 # Cycle 2: still active -> max 1 more write (ses_idle_b).
                 sync._cycle()
@@ -1196,10 +1327,10 @@ class LiveBackgroundSyncTests(unittest.TestCase):
                 self.assertEqual(status["state"], "paused")
                 self.assertEqual(status["reason"], "active")
                 self.assertEqual(status["synced"], 3)
-                self.assertEqual(status["total"], 5)
+                self.assertEqual(status["total"], 4)
                 self.assertEqual(status["pending"], 0)
-                self.assertEqual(status["busy"], 2)
-                self.assertEqual(status["percent"], 60)
+                self.assertEqual(status["busy"], 1)
+                self.assertEqual(status["percent"], 75)
 
                 # Cycle 4: no idle candidates left while busy tree stays active -> increments skipped_busy!
                 before_skips = sync.metrics()["skipped_busy"]
@@ -1218,15 +1349,15 @@ class LiveBackgroundSyncTests(unittest.TestCase):
                     )
                 )
 
-                # Now clear active -> remaining 2 sessions sync in 1 idle cycle (write_budget=3)!
+                # Now clear active -> the held root syncs in 1 idle cycle (write_budget=3)!
                 with self.srv.lock:
                     self.srv.active = {}
                 sync._cycle()
-                self.assertEqual(len(self.direct_calls), 5)
+                self.assertEqual(len(self.direct_calls), 4)
                 final = sync.last_status()
                 self.assertEqual(final["state"], "synced")
-                self.assertEqual(final["synced"], 5)
-                self.assertEqual(final["total"], 5)
+                self.assertEqual(final["synced"], 4)
+                self.assertEqual(final["total"], 4)
                 self.assertEqual(final["busy"], 0)
                 self.assertEqual(final["percent"], 100)
             finally:
@@ -2157,29 +2288,22 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         digest = box._write_history_archive(target, archived, checkpoint)
         self.assertEqual(digest, checkpoint)
 
-    def test_finished_sibling_children_under_active_root_sync_while_active_and_job_skip(
-        self,
-    ):
-        # Active root with one running subagent child AND two already-finished sibling
-        # children (one with its own finished grandchild). Finished descendants MUST sync
-        # while the active root and running child stay skipped and never exported!
-        self.srv.add_session("ses_root", title="Active Root", updated=900)
+    def test_agents_are_never_copied_and_their_running_root_is_held_back(self):
+        self.srv.add_session("ses_root", title="Busy Root", updated=900)
         self.srv.add_session(
             "ses_child_run", title="Running Child", updated=850, parent_id="ses_root"
         )
         self.srv.add_session(
-            "ses_child_done1", title="Done Child 1", updated=300, parent_id="ses_root"
-        )
-        self.srv.add_session(
-            "ses_child_done2", title="Done Child 2", updated=200, parent_id="ses_root"
+            "ses_child_done", title="Done Child", updated=300, parent_id="ses_root"
         )
         self.srv.add_session(
             "ses_grand_done",
             title="Done Grandchild",
             updated=100,
-            parent_id="ses_child_done1",
+            parent_id="ses_child_done",
         )
-        self.srv.active = {"ses_root": {"type": "running"}}
+        self.srv.add_session("ses_idle", title="Idle Root", updated=50)
+        # Only the agent's job marks the root busy.
         self.srv.jobs = [
             {
                 "id": "job_sub",
@@ -2197,31 +2321,22 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         ):
             sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=3)
             try:
-                # Active foreground paces writes to 1/cycle; 3 cycles sync all 3 finished descendants.
                 for _ in range(3):
                     sync._cycle()
                 state = box.session_state(self.ws_path)
-                self.assertEqual(
-                    set(state["synced"]),
-                    {"ses_child_done1", "ses_child_done2", "ses_grand_done"},
-                )
-                self.assertNotIn("ses_root", state["synced"])
-                self.assertNotIn("ses_child_run", state["synced"])
+                self.assertEqual(set(state["synced"]), {"ses_idle"})
                 status = sync.last_status()
                 self.assertEqual(status["state"], "paused")
                 self.assertEqual(status["reason"], "active")
-                self.assertEqual(status["synced"], 3)
-                self.assertEqual(status["total"], 5)
-                self.assertEqual(status["busy"], 2)
+                self.assertEqual(status["synced"], 1)
+                self.assertEqual(status["total"], 2)
+                self.assertEqual(status["busy"], 1)
                 self.assertEqual(status["pending"], 0)
-
-                # Confirm neither the active root nor the running child was ever exported.
                 exported = [p for p in self.srv.request_log if p.endswith("/export")]
-                self.assertFalse(
-                    any("ses_root" in p or "ses_child_run" in p for p in exported)
-                )
+                self.assertTrue(exported)
+                self.assertTrue(all("ses_idle" in p for p in exported), exported)
             finally:
-                sync._close_worker()
+                sync.stop(timeout=5.0)
 
     def test_excluded_session_drops_clean_watermark_and_reverifies_without_timestamp_change(
         self,

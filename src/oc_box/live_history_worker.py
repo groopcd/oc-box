@@ -199,7 +199,33 @@ class _KeepAlive:
 
 
 def _session_inventory(client, directory, deadline):
-    query = "/api/session?directory=" + quote(directory, safe="") + "&order=asc&limit=100"
+    values = _session_pages(client, "directory=" + quote(directory, safe=""), deadline, directory)
+    try:
+        projects = client.get("/api/project", deadline)
+    except _HTTPStatus as err:
+        if err.code != 404:
+            raise
+        return values
+    for project in projects if isinstance(projects, list) else ():
+        if (
+            isinstance(project, dict)
+            and project.get("vcs") == "git"
+            and project.get("canonical") == directory
+            and isinstance(project.get("id"), str)
+            and project["id"]
+        ):
+            seen = {item["id"] for item in values}
+            query = "project=" + quote(project["id"], safe="")
+            values += [
+                item
+                for item in _session_pages(client, query, deadline)
+                if item["id"] not in seen and item.get("projectID") == project["id"]
+            ]
+    return values
+
+
+def _session_pages(client, scope, deadline, directory=None):
+    query = "/api/session?" + scope + "&order=asc&limit=100"
     values, ids, cursors = [], set(), set()
     cursor = None
     while True:
@@ -214,7 +240,9 @@ def _session_inventory(client, directory, deadline):
                 not isinstance(ident, str)
                 or ident in ids
                 or not isinstance(item.get("location"), dict)
-                or item.get("location", {}).get("directory") != directory
+                or directory is not None
+                and item["location"].get("directory") != directory
+                or not isinstance(item["location"].get("directory"), str)
             ):
                 raise FixedError(INVENTORY_INCONSISTENT)
             ids.add(ident)
@@ -531,7 +559,7 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
             # Bind exact stable disk identity + change counters + WAL/SHM headers.
             # Exclude shm mtime_ns/ctime_ns and wal ctime_ns (read-only WAL opens
             # update reader read-mark slots without mutating DB content).
-            fp = hashlib.sha256(b"oc-box-db-disk-v1\0")
+            fp = hashlib.sha256(b"oc-box-db-disk-v2\0")
             fp.update(db_path.encode("utf-8"))
             fp.update(b"\0")
             fp.update((directory or "").encode("utf-8"))
@@ -879,6 +907,25 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
         if directory is not None and "directory" not in s_cols:
             return _unavail("schema-invalid")
         s_dir_idx = s_cols.index("directory") if directory is not None else None
+        s_parent_idx = None
+        if directory is not None and "parent_id" in s_cols:
+            s_parent_idx = s_cols.index("parent_id")
+        s_project_idx = None
+        projects = set()
+        if (
+            directory is not None
+            and "project_id" in s_cols
+            and {"id", "worktree", "vcs"}
+            <= {row[1] for row in conn.execute("PRAGMA main.table_xinfo('project')")}
+        ):
+            s_project_idx = s_cols.index("project_id")
+            projects = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM main.project WHERE vcs = 'git' AND worktree = ?",
+                    (directory,),
+                )
+            }
         all_sids = set()
         session_rows = {}
         for row in cur:
@@ -886,7 +933,13 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
             if not isinstance(sid, str) or sid_re.fullmatch(sid) is None or sid in all_sids:
                 return _unavail("data-invalid")
             all_sids.add(sid)
-            if s_dir_idx is not None and row[s_dir_idx] != directory:
+            if s_parent_idx is not None and row[s_parent_idx] is not None:
+                continue
+            if (
+                s_dir_idx is not None
+                and row[s_dir_idx] != directory
+                and (s_project_idx is None or row[s_project_idx] not in projects)
+            ):
                 continue
             session_rows[sid] = _hash_row(row)
 

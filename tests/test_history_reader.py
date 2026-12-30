@@ -3851,6 +3851,7 @@ class RemoteHelperTests(unittest.TestCase):
             return connection
 
         first = connection_for((5, b'{"data":[],"cursor":{}}'))
+        projects = connection_for((5, b"[]"))
         # The second action starts at 5. Its first chunk arrives past the
         # first deadline (6), and the final chunk arrives past its own (11).
         second = connection_for((8, b'{"data":[],'), (12, b'"cursor":{}}'))
@@ -3878,14 +3879,16 @@ class RemoteHelperTests(unittest.TestCase):
                 ),
                 patch.object(bridge, "HISTORY_WORKER_ACTION_TIMEOUT", action_timeout),
                 patch.object(bridge, "HISTORY_WORKER_TIMEOUT", pass_timeout),
-                patch.object(bridge, "HTTPConnection", side_effect=[first, second]),
+                patch.object(
+                    bridge, "HTTPConnection", side_effect=[first, projects, second]
+                ),
                 self.assertRaises(bridge.FixedError) as failure,
             ):
                 bridge.history_worker()
             handshake, header, body = responses.read().split(b"\n", 2)
 
         self.assertEqual(str(failure.exception), bridge.NOT_READY)
-        self.assertEqual(body_budgets, [6, 6, 3])
+        self.assertEqual(body_budgets, [6, 1, 6, 3])
         self.assertEqual(
             json.loads(handshake), {"protocol": bridge.HISTORY_WORKER_PROTOCOL}
         )

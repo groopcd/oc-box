@@ -2079,7 +2079,11 @@ class LiveBackgroundSync:
             if not isinstance(item, dict):
                 continue
             sid = item.get("id")
-            if not self._box.valid_session_id(sid) or sid in excluded:
+            if (
+                not self._box.valid_session_id(sid)
+                or sid in excluded
+                or item.get("parentID")
+            ):
                 continue
             entry = db_hashes.get(sid)
             if not history_sync_cache._valid_db_hash_entry(entry):
@@ -2220,6 +2224,7 @@ class LiveBackgroundSync:
         if active_excluded:
             self._mark_touched(*active_excluded)
         present = set()
+        folders = {}
         busy_sids = set()
         synced_sids = set()
         pending_sids = set()
@@ -2252,9 +2257,11 @@ class LiveBackgroundSync:
             if not isinstance(item, dict):
                 continue
             sid = item.get("id")
-            if not self._box.valid_session_id(sid):
+            # Agents still count as activity above, but are not copied.
+            if not self._box.valid_session_id(sid) or item.get("parentID"):
                 continue
             present.add(sid)
+            folders[sid] = opencode_compat.directory({"info": item})
             updated = item.get("time", {}).get("updated")
             current_digest = synced_map.get(sid)
             if sid in excluded:
@@ -2561,8 +2568,9 @@ class LiveBackgroundSync:
                 continue
 
             self._box.validate_session_export(exported, sid)
-            if opencode_compat.directory(exported) != self._box.container_project(
-                self._data
+            if opencode_compat.directory(exported) not in (
+                self._box.container_project(self._data),
+                folders.get(sid),
             ):
                 needs_summary_publish = True
                 continue
