@@ -2294,7 +2294,9 @@ approved. A plan can be revised five times. A revision may remove the planner's
 own checks, and the plan lists each command removed; your required checks stay.
 Where the planner cannot revise it (an unreadable reply twice, a spent budget, a
 time limit or a lost planner), the plan stays as it was. With `start`, agents
-start as soon as the plan is made.
+start as soon as the plan is made. From the command
+line, approving a revised plan needs its number: `approve-plan RUN_ID --revision N`,
+as `show` prints it, so that nothing you have not read is started.
 
 The planner is told that a check copy holds only the system's tools and what the
 dependency files in the project's top folder install. Before the plan is offered,

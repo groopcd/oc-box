@@ -240,7 +240,13 @@ def _orchestrator_commands(command, run_command):
     runs.add_argument("--json", action="store_true", help="emit one JSON object")
     show = run_command("show", "Show a run's plan, agents, questions and results.")
     show.add_argument("--json", action="store_true", help="emit one JSON object")
-    run_command("approve-plan", "Start the agents on the shown plan.")
+    approve = run_command("approve-plan", "Start the agents on the shown plan.")
+    approve.add_argument(
+        "--revision",
+        type=int,
+        metavar="N",
+        help="the plan revision you read; required once a plan was revised",
+    )
     run_command(
         "revise-plan",
         "Ask the planner to change the waiting plan, with a comment read from "
@@ -564,7 +570,9 @@ def _print_run(protocol, run):
                 again = f"oc-box factory fix {run['id']} --again"
                 print(f"Send that message again: {again}")
     if run["state"] == "awaiting_plan":
-        print(f"Start the agents: oc-box factory approve-plan {run['id']}")
+        revision = (run.get("plan") or {}).get("revision", 1)
+        which = f" --revision {revision}" if revision > 1 else ""
+        print(f"Start the agents: oc-box factory approve-plan {run['id']}{which}")
         print(f"Ask for changes: oc-box factory revise-plan {run['id']}")
     if protocol.keeps_work(run):
         print(protocol.kept_text(run))
@@ -1078,8 +1086,15 @@ def _orchestrate(box, client, path, data, args):
         plan = ask("orch_run", run)["run"]["plan"]
         if plan is None:
             raise client.FactoryError("plan-changed")
-        write("orch_approve", {**run, "plan_revision": plan["revision"]}, view)
-        print("Plan approved.")
+        # A plan can be revised from the workspace after the user read it.
+        if args.revision is None and plan["revision"] > 1:
+            raise box.BoxError(
+                "The plan was revised. Read it with 'oc-box factory show "
+                f"{run['run_id']}', which gives the command to approve it."
+            )
+        revision = plan["revision"] if args.revision is None else args.revision
+        write("orch_approve", {**run, "plan_revision": revision}, view)
+        print(f"Plan revision {revision} approved.")
     elif action == "answer":
         payload = {
             **run,

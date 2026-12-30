@@ -2541,7 +2541,10 @@ times.  A revision may remove the planner's own checks, and the plan
 lists each command removed; your required checks stay.  Where the
 planner cannot revise it (an unreadable reply twice, a spent budget, a
 time limit or a lost planner), the plan stays as it was.  With ‘start’,
-agents start as soon as the plan is made.
+agents start as soon as the plan is made.  From the command line,
+approving a revised plan needs its number: ‘approve-plan RUN_ID
+--revision N’, as ‘show’ prints it, so that nothing you have not read is
+started.
 
 The planner is told that a check copy holds only the system's tools and
 what the dependency files in the project's top folder install.  Before
@@ -9154,20 +9157,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options309711
-Node: Lifecycle and persistence418606
-Node: Distribution images422109
-Node: Sessions and recovery427768
-Node: Devices and host permissions435405
-Node: Resource reports437762
-Node: Configuration and environment440742
-Node: Files461933
-Node: Exit status472931
-Node: Examples474339
-Node: Troubleshooting476507
-Node: Installation and manuals492170
-Node: Authors and license502961
-Node: See also503568
+Node: Options309889
+Node: Lifecycle and persistence418784
+Node: Distribution images422287
+Node: Sessions and recovery427946
+Node: Devices and host permissions435583
+Node: Resource reports437940
+Node: Configuration and environment440920
+Node: Files462111
+Node: Exit status473109
+Node: Examples474517
+Node: Troubleshooting476685
+Node: Installation and manuals492348
+Node: Authors and license503139
+Node: See also503746
 
 End Tag Table
 

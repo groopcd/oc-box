@@ -1829,6 +1829,39 @@ class RetryTests(OrchestratorCase):
                     message="",
                 )
 
+    def test_the_command_line_approves_only_a_plan_revision_the_user_read(self):
+        run_id = self.start(approval="ask")
+        self.in_state(run_id, "awaiting_plan")
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+
+        def cli(action, **options):
+            args = argparse.Namespace(action=action, run_id=run_id, **options)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                factory_cli._orchestrate(
+                    box, factory_client, self.registration, {"id": WORKSPACE}, args
+                )
+            return output.getvalue()
+
+        first = self.view(run_id)["plan"]["revision"]
+        self.assertIn(f"approve-plan {run_id}\n", cli("show", json=False))
+        self.call(
+            "orch_revise", run_id=run_id, plan_revision=first, comment="Also more."
+        )
+        self.until(lambda: self.view(run_id)["state"] == "awaiting_plan")
+        with self.assertRaisesRegex(RuntimeError, "The plan was revised"):
+            cli("approve-plan", revision=None)
+        with self.assertRaises(factory_client.FactoryError):
+            cli("approve-plan", revision=first)
+        self.assertEqual(self.view(run_id)["state"], "awaiting_plan")
+        shown = cli("show", json=False)
+        self.assertIn(f"approve-plan {run_id} --revision {first + 1}", shown)
+        said = cli("approve-plan", revision=first + 1)
+        self.assertIn(f"Plan revision {first + 1} approved.", said)
+        self.assertNotEqual(self.view(run_id)["state"], "awaiting_plan")
+
     def test_a_result_lists_what_the_agents_took_as_the_users_words(self):
         run_id = self.start(approval="ask")
         self.in_state(run_id, "awaiting_plan")

@@ -1654,7 +1654,14 @@ def drive_steer(box, config, project, reviewer):
         lambda run: run["state"] == "awaiting_plan" and run["plan"]["revision"] == 2,
     )
     check("the plan is revised", len(run["plan"]["tasks"]) == 1, run)
-    cli(box, "approve-plan", run_id)
+    status, output = cli(box, "approve-plan", run_id)
+    check("a revised plan is not approved unnamed", "was revised" in str(status), status)
+    status, output = cli(box, "approve-plan", run_id, "--revision", "2")
+    check(
+        "approve-plan --revision approves the one read",
+        status == 0 and "Plan revision 2 approved." in output,
+        (status, output),
+    )
     answer_until_settled(box, run_id)
     run = show(box, run_id)
     result = run["result"] or {}
