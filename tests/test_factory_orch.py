@@ -4797,9 +4797,10 @@ class RoundRaceTests(RoundCase):
     def test_what_a_stopped_round_sends_late_changes_nothing(self):
         run_id = self.done(findings=True)
         before = self.kept(run_id)
-        release, sent = threading.Event(), threading.Event()
+        began, release, sent = (threading.Event() for _ in range(3))
 
         def late(ctx):
+            began.set()
             release.wait(10)
             try:
                 late_result = result()
@@ -4814,7 +4815,9 @@ class RoundRaceTests(RoundCase):
             return protocol.Outcome("unchanged")
 
         self.round(run_id, late, wait=False)
-        self.until(lambda: self.view(run_id)["state"] == "building")
+        # A stop that arrives first keeps the stage from starting at all.
+        self.assertTrue(began.wait(10))
+        self.assertEqual(self.view(run_id)["state"], "building")
         self.call("orch_stop", run_id=run_id)
         stopped = self.view(run_id)
         release.set()
