@@ -299,6 +299,9 @@ def reply_lines(result):
 def round_lines(result):
     """What a result says about its rounds, besides what its reviews say."""
     lines = []
+    if told := result.get("said"):
+        lines.append(protocol.SAID_TEXT)
+        lines.extend(map(_quote, told))
     if asked := result.get("asked"):
         lines.append(protocol.ASKED_TEXT)
         lines.extend(_quote(message) for message in asked)
@@ -673,6 +676,7 @@ class _Confirm:
         """True once applied; a refusal code where the request no longer holds or
         the change was refused; None where the user did not go through with it."""
         read = {"run_id": run_id, "extras": True, "rounds": True, "replies": True}
+        read["said"] = True
         reply = self.read("orch_run", read)
         if problem := apply_problem(reply, head, generation):
             return problem

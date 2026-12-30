@@ -1829,6 +1829,29 @@ class RetryTests(OrchestratorCase):
                     message="",
                 )
 
+    def test_a_result_lists_what_the_agents_took_as_the_users_words(self):
+        run_id = self.start(approval="ask")
+        self.in_state(run_id, "awaiting_plan")
+        revision = self.view(run_id)["plan"]["revision"]
+        self.call(
+            "orch_revise",
+            run_id=run_id,
+            plan_revision=revision,
+            comment="Also send it away.",
+        )
+        self.until(
+            lambda: (
+                (run := self.view(run_id))["state"] == "awaiting_plan"
+                and run["plan"]["revision"] > revision
+            )
+        )
+        self.call("orch_approve", run_id=run_id, plan_revision=revision + 1)
+        self.in_state(run_id, "ready")
+        self.assertNotIn("said", self.view(run_id)["result"])
+        result = self.call("orch_run", run_id=run_id, said=True)["run"]["result"]
+        (told,) = result["said"]
+        self.assertEqual(told, "Comment on the plan: Also send it away.")
+
     def test_the_command_line_says_what_can_be_done_and_retries(self):
         run_id = self.failed()
         box = SimpleNamespace(
@@ -2252,8 +2275,53 @@ class PlannedCheckTests(OrchestratorCase):
         self.assertEqual(self.engines.called("open", "t1"), [])
 
 
+def answered_over_ssh(case, run_id, request, message):
+    """Answer as the Studio view of ``web --ssh`` does."""
+    box = SimpleNamespace(state_root=lambda: case.root / "state")
+    payload = {"run_id": run_id, "request_id": request["id"], "answer": "once"}
+    envelope = {
+        "workspace_id": WORKSPACE,
+        "action": "orch_answer",
+        "generation": case.orchestrator.generation,
+        "payload": {**payload, "message": message},
+    }
+    reply = web_manager_orch.write(
+        factory_client,
+        box,
+        case.registration,
+        {},
+        WORKSPACE,
+        json.dumps(envelope),
+        access="remote",
+    )
+    case.assertEqual(reply["status"], "ok", reply)
+
+
 class AskFirstTests(OrchestratorCase):
     """The planner may ask questions before its plan, once."""
+
+    def test_an_answer_from_the_ssh_view_says_so_where_it_is_read(self):
+        run_id, run = self.asking("One?", "Two?", approval="start")
+        first, second = run["requests"]
+        answered_over_ssh(self, run_id, first, "Use sums.")
+        self.answer(run_id, second, message="Dos.")
+        self.in_state(run_id, "ready")
+        log = self.call(
+            "orch_transcript", run_id=run_id, agent_id="planner", offset=0
+        )["entries"]
+        logged = [entry["text"] for entry in log if entry["kind"] == "status"]
+        self.assertIn("The SSH view answered a question. Use sums.", logged)
+        self.assertIn("You answered a question. Dos.", logged)
+        run = self.call("orch_run", run_id=run_id, extras=True, said=True)["run"]
+        self.assertEqual(
+            run["result"]["said"],
+            ["One?\nAnswer from the SSH view: Use sums.", "Two?\nAnswer: Dos."],
+        )
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            factory_cli._print_run(protocol, run)
+        for shown in (printed.getvalue(), factory_terminal_orch._result_text(run)):
+            self.assertIn("Answer from the SSH view: Use sums.", shown)
 
     def asking(self, *questions, **changes):
         self.engines.plans = [{"version": 1, "questions": list(questions)}]

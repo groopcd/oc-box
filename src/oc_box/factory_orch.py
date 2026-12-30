@@ -775,6 +775,7 @@ class Run:
         self.ask_first = False  # the planner may ask questions before its plan
         self.answers = {}  # request ID: the answer to a question, None where skipped
         self.answered = []  # (question, answer) the user gave
+        self.ssh_answers = []  # those of them given in the SSH view
         self.revise = None  # the user's comment the plan is to be revised at
         self.revisions = 0
         self.revised_at = []  # comments the plan was revised at
@@ -3289,9 +3290,9 @@ class Orchestrator:
     def _row(self, run):
         return _run_row(run, _summary(run, self._unloaded_text()))
 
-    def _view(self, run, extras=False, rounds=False, replies=False):
-        """``extras``, ``rounds`` and ``replies`` add keys that a client from
-        before them would refuse."""
+    def _view(self, run, extras=False, rounds=False, replies=False, said=False):
+        """``extras``, ``rounds``, ``replies`` and ``said`` add keys that a client
+        from before them would refuse."""
         waiting = {request.agent_id for request in run.requests}
         waiting |= {agent.id for agent in _held(run)}
         option = {"system_installs": True} if run.system_installs else {}
@@ -3352,6 +3353,8 @@ class Orchestrator:
                 view["result"]["dropped"] = _dropped(run)
         if run.from_report and view["result"] is not None:
             view["result"]["from_report"] = True
+        if said and view["result"] is not None:
+            view["result"]["said"] = [_shown_message(t) for t in _users_words(run)]
         if replies and view["result"] is not None:
             view["result"]["replies"] = _reply_views(run.replies)
         if rounds:
@@ -3421,12 +3424,14 @@ class Orchestrator:
             )
             raise FactoryError("results-loading" if self.owner else "owner-required")
 
-    def _orch_run(self, run_id, extras=False, rounds=False, replies=False):
+    def _orch_run(
+        self, run_id, extras=False, rounds=False, replies=False, said=False
+    ):
         with self.lock:
             run = self._find(run_id)
             if _unloaded(run):
                 self._want(run)
-            view = self._view(run, extras, rounds, replies)
+            view = self._view(run, extras, rounds, replies, said)
             data = {
                 "workspace_id": self.workspace_id,
                 "generation": self.generation,
@@ -3677,7 +3682,7 @@ class Orchestrator:
             self._touch(run)
         return {"ok": True}
 
-    def _orch_answer(self, run_id, request_id, answer, message):
+    def _orch_answer(self, run_id, request_id, answer, message, via=None):
         with self.lock:
             run = self._find(run_id)
             request = next((r for r in run.requests if r.id == request_id), None)
@@ -3701,10 +3706,13 @@ class Orchestrator:
             word = "approve" if asked and answer == "once" else answer
             if question:
                 word = "a question" if answer == "once" else "a question by skipping it"
-            self._log(run, agent, "status", f"You answered {word}. {message}".strip())
+            who = "The SSH view" if via else "You"
+            self._log(run, agent, "status", f"{who} answered {word}. {message}".strip())
             if question:
                 run.requests.remove(request)
                 run.answers[request.id] = message if answer == "once" else None
+                if via and answer == "once":
+                    run.ssh_answers.append((request.message, message))
                 self.changed.notify_all()
             elif request.kind == "network":
                 self._answer_network(run, agent, request, answer, message)
@@ -5311,6 +5319,24 @@ def _unused_view(request):
     if findings:
         view["unused_findings"] = findings
     return view
+
+
+def _from(run, question, answer):
+    """Where an answer that is not the computer's came from."""
+    return " from the SSH view" if (question, answer) in run.ssh_answers else ""
+
+
+def _users_words(run):
+    """The user's words that builders and reviewers were given, for a result's
+    screens to show: the workspace and the SSH view can send them too. Not kept
+    over a restart."""
+    return [
+        *(
+            f"{question}\nAnswer{_from(run, question, answer)}: {answer}"
+            for question, answer in run.answered
+        ),
+        *(f"Comment on the plan: {comment}" for comment in run.revised_at),
+    ]
 
 
 def _round_result(run):

@@ -1207,6 +1207,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     to its question by coordinator generation, run ID and request ID: request
     numbers only count up within a generation. Keep the three together and never
     reuse a number.
+  - The launch, never the page or the container, marks a remote answer (`via`;
+    the `/factory` gateway refuses it). The timeline and the result's `said` list
+    name the SSH view for it.
   - The profile limits this view, not full Studio, and a hand-made tunnel to a
     local launch is not limited: never document it as access control.
   - `--ssh --port N` without `--ssh-host`'s port hints binds N and N+1 or

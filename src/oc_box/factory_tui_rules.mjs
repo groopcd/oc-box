@@ -612,6 +612,7 @@ export const KEPT_SUFFIX = "; changes kept" // ends the summary of a run keeping
 export const KEPT_TEXT = "They cannot be applied. Discard them when you are done."
 export const UNVERIFIED_TEXT = "They cannot be applied until they are verified."
 export const NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
+export const SAID_TEXT = "Comments and answers the agents took as yours"
 export const ASKED_TEXT = "Instructions given to the fixer and reviewers"
 export const UNUSED_TEXT = "Asked of a fix round that was not adopted, so not in these changes"
 export const REPLIES_TEXT = "Final replies of the agents: their own claims, not checked"
@@ -955,6 +956,7 @@ export function resultText(run) {
   }
   lines.push("", "Reviews")
   for (const review of result.reviews) lines.push(...reviewLines(review))
+  if (result.said?.length) lines.push("", SAID_TEXT, ...result.said.map(quote))
   if (result.asked?.length) lines.push("", ASKED_TEXT, ...result.asked.map(quote))
   const unused = [
     result.unused_message,

@@ -2958,6 +2958,12 @@ unless saved run reports are on.
 An earlier release shows such a run as waiting to be applied, with apply blocked
 by the failed check.
 
+A result also lists the comments on the plan and the answers to the planner's
+questions that builders and reviewers were given as yours. Some can have come
+from inside the workspace, or from Studio over SSH, whose answers are listed as
+from the SSH view. Check that they are yours before you apply. The list is gone
+after a Factory restart.
+
 Two reviewer agents then read the project as it was before the changes, together
 with the diff. They get no notes and do not load the project's OpenCode
 configuration. They decide nothing about claims the repository cannot settle,

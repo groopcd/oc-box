@@ -867,7 +867,8 @@ class RemoteStudioTests(_StudioCase):
             return self.write(text, client=client)["status"]
 
         self.assertEqual(send(), "ok")
-        tidied = [("orch_answer", {**payload, "message": "Use\nsum    up."})]
+        marked = {**payload, "message": "Use\nsum    up.", "via": "ssh"}
+        tidied = [("orch_answer", marked)]
         self.assertEqual(client.sent, tidied)
         limit = protocol.ANSWER_BYTES  # of bytes, not of characters
         for changes in (
@@ -878,6 +879,25 @@ class RemoteStudioTests(_StudioCase):
             with self.subTest(changes=list(changes)):
                 self.assertEqual(send(**changes), "refused")
                 self.assertEqual(client.sent, tidied)
+
+    def test_the_launch_says_where_an_answer_came_from_not_the_page(self):
+        asked = {"id": "q1", "kind": "question", "action": "question", "message": "?"}
+        payload = {"run_id": "F-" + "0" * 16, "request_id": "q1", "message": "No."}
+        for access, via in (("remote", "ssh"), ("local", None)):
+            for claimed in ({}, {"via": "ssh"}, {"via": "here"}):
+                self.access = access
+                client = self.stub([asked])
+                text = self.text(
+                    "orch_answer",
+                    {**payload, "answer": "once", **claimed},
+                    generation="a" * 32,
+                )
+                with (
+                    self.subTest(access=access, claimed=claimed),
+                    patch.object(factory_orch_daemon, "ensure", Mock()),
+                ):
+                    self.assertEqual(self.write(text, client=client)["status"], "ok")
+                    self.assertEqual(client.sent[0][1].get("via"), via)
 
     def test_a_hand_built_apply_reaches_no_coordinator(self):
         fake = self.fake("ready")

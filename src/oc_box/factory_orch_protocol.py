@@ -378,6 +378,8 @@ NOT_TESTED_TEXT = "Not tested: no check ran on these changes."
 REPLIES_TEXT = "Final replies of the agents: their own claims, not checked"
 # Over the messages of fix rounds, which the reviewers were given too.
 ASKED_TEXT = "Instructions given to the fixer and reviewers"
+# Over what the planner was told and passed on: the workspace can send it too.
+SAID_TEXT = "Comments and answers the agents took as yours"
 # Over the message of a fix round that was not adopted, to be sent again.
 UNUSED_TEXT = "Asked of a fix round that was not adopted, so not in these changes"
 # How a plan's check did when it was tried before the plan was offered.
@@ -898,6 +900,8 @@ OPTIONAL = (
     ("orch_start", "reviewer2_model", _match(MODEL)),
     ("orch_start", "reviewer_web", _yes),
     ("orch_start", "ask_first", _yes),
+    # Where an answer came from, set by the launch that sends it on.
+    ("orch_answer", "via", _choice(("ssh",))),
     ("orch_fix", "comments", _COMMENTS),
     ("orch_fix", "findings", _PICKS),
     ("orch_apply", "ack_replaced", _bool),
@@ -907,6 +911,7 @@ OPTIONAL = (
     ("orch_run", "extras", _yes),
     ("orch_run", "rounds", _yes),
     ("orch_run", "replies", _yes),
+    ("orch_run", "said", _yes),
 )
 
 
@@ -1260,6 +1265,10 @@ _VIEWED_RESULT = _object(
             _object({"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}),
             TASKS,
             unique=("id",),
+        ),
+        # What builders and reviewers were told as the user's words.
+        "said": _list(
+            _text(INSTRUCTION_BYTES, lines=True, empty=False), QUESTIONS + REVISIONS
         ),
     },
 )

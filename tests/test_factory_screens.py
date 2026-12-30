@@ -171,7 +171,7 @@ class ScreenRuleTests(unittest.TestCase):
             "PROJECT_LOCAL_TEXT ATTEMPTS RETRY_WARNING DROPPED_TEXT ROUNDS FIX_SHORT "
             "UNVERIFIED_TEXT VERIFY_SHORT NOT_TESTED_TEXT ASKED_TEXT UNUSED_TEXT "
             "REPLIES_TEXT REVIEWER2_TEXT REVIEWER_WEB_TEXT REPORTS_KEPT_TEXT "
-            "REQUIRED_TEXT REQUIRED_FAILS_TEXT CHECK_DROPPED_TEXT COMMENT_FORMAT "
+            "REQUIRED_TEXT REQUIRED_FAILS_TEXT CHECK_DROPPED_TEXT COMMENT_FORMAT SAID_TEXT "
             "PATH_BYTES COMMENTS COMMENT_BYTES PICKED PLAN_WAITS_TEXT FROM_REPORT_TEXT "
             "ALERTS ALERT_TITLE"
         ).split()
@@ -219,7 +219,11 @@ class ScreenRuleTests(unittest.TestCase):
         views = runs()
         done = next(view for view in views if view.get("result"))
         dropped = [{"id": "t2", "name": "Two"}]
-        views.append({**done, "result": {**done["result"], "dropped": dropped}})
+        said = ["Comment on the plan: Also add a flag."]
+        views.append(
+            {**done, "result": {**done["result"], "dropped": dropped, "said": said}}
+        )
+        self.assertIn(protocol.SAID_TEXT, factory_terminal_orch._result_text(views[-1]))
         self.assertIn(protocol.DROPPED_TEXT, factory_terminal_orch._result_text(views[-1]))
         finding = {"path": "a.py", "line": 3, "text": "No test."}
         objection = {"agent_id": "r2", "decision": "changes-requested"}

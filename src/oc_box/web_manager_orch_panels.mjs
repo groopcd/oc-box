@@ -125,7 +125,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "conflicts-box", "conflicts-title", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
     "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files", "moved",
-    "asked-box", "asked-title", "asked", "untested", "unused-box", "unused-title", "unused",
+    "said-box", "said-title", "said", "asked-box", "asked-title", "asked", "untested", "unused-box", "unused-title", "unused",
     "earlier-box", "earlier", "remote", "host", "host-commands",
   ].map(name => [name, find(name)]));
   const ROUNDS = ["fix", "move", "verify"];
@@ -1473,7 +1473,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
     setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
-    for (const name of ["moved", "replies-box", "asked-box", "unused-box", "untested", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
+    for (const name of ["moved", "replies-box", "said-box", "asked-box", "unused-box", "untested", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
       "reviews-box", "details-lost"]) {
       ui[name].hidden = true;
     }
@@ -1491,6 +1491,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const asked = result.asked ?? [];
     const unused = [result.unused_message, ...(result.unused_comments ?? []).map(comment => `${commentPlace(comment)}: ${comment.text}`),
       ...(result.unused_findings ?? []).map(pick => `Finding ${pick.agent_id}:${pick.number}`)].filter(Boolean);
+    const told = result.said ?? [];
+    ui["said-box"].hidden = !told.length;
+    setText(ui["said-title"], view.words.said_title);
+    list(ui.said, told, text => element("li", text));
     ui["asked-box"].hidden = !asked.length;
     setText(ui["asked-title"], view.words.asked_title);
     list(ui.asked, asked, message => element("li", message));

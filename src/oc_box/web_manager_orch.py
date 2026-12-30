@@ -133,6 +133,7 @@ def _words(run, remote=False):
         "move": protocol.MOVE_TEXT,
         "verify": protocol.VERIFY_TEXT,
         "not_tested": protocol.NOT_TESTED_TEXT,
+        "said_title": protocol.SAID_TEXT,
         "asked_title": protocol.ASKED_TEXT,
         "unused": protocol.UNUSED_TEXT,
         "dropped": protocol.DROPPED_TEXT,
@@ -236,7 +237,13 @@ def _view(client, state_root, path, workspace_id, generation, payload, remote):
         run = client.orch(
             workspace_id,
             "orch_run",
-            {"run_id": run_id, "extras": True, "rounds": True, "replies": True},
+            {
+                "run_id": run_id,
+                "extras": True,
+                "rounds": True,
+                "replies": True,
+                "said": True,
+            },
             state_root=state_root,
             generation=snapshot["generation"],
         )["run"]
@@ -310,6 +317,7 @@ def write(client, box, path, data, workspace_id, text, *, access):
     if remote and action not in _REMOTE_WRITES:
         return _host_only()
     payload = {key: _typed(key, value) for key, value in payload.items()}
+    payload.pop("via", None)  # this launch says where it came from, not the page
     if __package__:
         from . import factory_orch_daemon
     else:
@@ -335,6 +343,8 @@ def write(client, box, path, data, workspace_id, text, *, access):
         return _refusal(error)  # nothing was asked to change a run
     if action == "orch_start":
         payload["source"] = "studio"
+    if remote and action == "orch_answer":
+        payload["via"] = "ssh"
     try:
         reply = client.orch(
             workspace_id,

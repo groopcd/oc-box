@@ -1053,7 +1053,7 @@ def _orchestrate(box, client, path, data, args):
             print(f"{item['model']}  {item['label']}{note}")
     elif action == "show":
         deadline = time.monotonic() + _LOAD_WAIT
-        run = {**run, "extras": True, "rounds": True, "replies": True}
+        run = {**run, "extras": True, "rounds": True, "replies": True, "said": True}
         shown = ask("orch_run", run)
         while (  # a ready run without its result is still being read
             view["owner"]

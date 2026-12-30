@@ -240,6 +240,10 @@ _FACTORY = b"""\
         <ul class="studio-orch-rows" data-orch-results-rows></ul>
         <p class="studio-orch-muted" data-orch-apply-detail role="status"></p>
         <p class="studio-orch-muted" data-orch-moved hidden></p>
+        <div data-orch-said-box hidden>
+          <h4 data-orch-said-title></h4>
+          <ul class="studio-orch-tasks" data-orch-said></ul>
+        </div>
         <div data-orch-asked-box hidden>
           <h4 data-orch-asked-title></h4>
           <ul class="studio-orch-tasks" data-orch-asked></ul>

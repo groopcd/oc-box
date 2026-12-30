@@ -816,7 +816,9 @@ class FakeOrchestrator:
             "runs": [{key: view[key] for key in _ROW} for view in views],
         }
 
-    def _orch_run(self, run_id, extras=False, rounds=False, replies=False):
+    def _orch_run(
+        self, run_id, extras=False, rounds=False, replies=False, said=False
+    ):
         view = copy.deepcopy(self._find(run_id).view)
         if view["result"] is not None:
             if replies:

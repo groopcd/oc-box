@@ -3273,6 +3273,12 @@ only while the coordinator runs, unless saved run reports are on.  An
 earlier release shows such a run as waiting to be applied, with apply
 blocked by the failed check.
 
+A result also lists the comments on the plan and the answers to the
+planner's questions that builders and reviewers were given as yours.
+Some can have come from inside the workspace, or from Studio over SSH,
+whose answers are listed as from the SSH view.  Check that they are
+yours before you apply.  The list is gone after a Factory restart.
+
 Two reviewer agents then read the project as it was before the changes,
 together with the diff.  They get no notes and do not load the project's
 OpenCode configuration.  They decide nothing about claims the repository
@@ -9148,20 +9154,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options309367
-Node: Lifecycle and persistence418262
-Node: Distribution images421765
-Node: Sessions and recovery427424
-Node: Devices and host permissions435061
-Node: Resource reports437418
-Node: Configuration and environment440398
-Node: Files461589
-Node: Exit status472587
-Node: Examples473995
-Node: Troubleshooting476163
-Node: Installation and manuals491826
-Node: Authors and license502617
-Node: See also503224
+Node: Options309711
+Node: Lifecycle and persistence418606
+Node: Distribution images422109
+Node: Sessions and recovery427768
+Node: Devices and host permissions435405
+Node: Resource reports437762
+Node: Configuration and environment440742
+Node: Files461933
+Node: Exit status472931
+Node: Examples474339
+Node: Troubleshooting476507
+Node: Installation and manuals492170
+Node: Authors and license502961
+Node: See also503568
 
 End Tag Table
 

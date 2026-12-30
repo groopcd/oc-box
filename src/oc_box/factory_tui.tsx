@@ -23,7 +23,7 @@ const POLL_MS = 1000
 const TICK_MS = 50
 const NOTE_MS = 6000
 // Everything this screen reads of a run; an older coordinator's client leaves out what it lacks.
-const readRun = (app, runID) => app.ask("orch_run", { run_id: runID, extras: true, rounds: true, replies: true })
+const readRun = (app, runID) => app.ask("orch_run", { run_id: runID, extras: true, rounds: true, replies: true, said: true })
 
 // Resolves to `undefined` where the plugin API cannot carry these screens.
 export function install(context, { name }) {
@@ -361,7 +361,7 @@ function Goal(props) {
 
 function Run(props) {
   const { app, color, runID } = props
-  const [reply, error] = live(app, "orch_run", { run_id: runID, extras: true, rounds: true, replies: true })
+  const [reply, error] = live(app, "orch_run", { run_id: runID, extras: true, rounds: true, replies: true, said: true })
   const run = () => reply()?.run
   const body = measured()
   const [top, setTop] = createSignal(0)

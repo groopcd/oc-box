@@ -477,6 +477,10 @@ def result_content(run, width=40):
     head("Reviews")
     for review in result["reviews"]:
         reviewed(review)
+    if told := result.get("said"):
+        head(protocol.SAID_TEXT)
+        for text in told:
+            parts.append((_block(text, "  ") + "\n", "$warning"))
     if asked := result.get("asked"):
         head(protocol.ASKED_TEXT)
         for message in asked:
@@ -2218,6 +2222,7 @@ class OrchPanel(Vertical, can_focus=True):
                             "extras": True,
                             "rounds": True,
                             "replies": True,
+                            "said": True,
                         },
                         **options,
                     )["run"]
