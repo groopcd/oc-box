@@ -548,6 +548,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     keep the folder if that cannot be confirmed. `/proc` keeps outer process IDs
     (a new one cannot be mounted): `pgrep` lists them, while `pkill`, `psutil`
     on the launch's own processes and sometimes `ps` fail inside.
+  - A result can hold `MAX_CONTENT` of new content and as much old. The derive
+    script writes it to a file entry by entry and the stages read it that way:
+    nothing outside the script holds more than one entry, plus the new content
+    for apply. Keep it so. A limit a result is over is named by a key of
+    `protocol.RESULT_LIMITS`, whose sentences state the numbers. Any apply
+    written elsewhere must take `MAX_ENTRIES`, `MAX_CONTENT`, `MODES`, the path
+    limits (`_PATH_BYTES`, `_NAME_BYTES`, `_DEPTH_LIMIT`), `_JOURNAL_LIMIT` and
+    the `digest` format from `factory_engine_stages`.
   - `stop` may come from another thread: every launch takes the same lock, and a
     command it kills makes its operation raise instead of returning a result.
   - An agent whose copy holds other agents' work (any `source`: reviewers, the

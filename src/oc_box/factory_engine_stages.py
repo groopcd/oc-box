@@ -54,12 +54,15 @@ else:
     from factory_text import visible
 
 
-MAX_ENTRIES = 5000
-MAX_CONTENT = 32 * 1024 * 1024  # new file content in one result
+# Of one result. The content limit counts the changed files before the changes,
+# and apart from that after them.
+MAX_ENTRIES = 20000
+MAX_CONTENT = 128 * 1024 * 1024
 MODES = ("100644", "100755", "120000", "160000")
-_JOURNAL_LIMIT = 16 * 1024 * 1024
+_JOURNAL_LIMIT = 64 * 1024 * 1024  # holds MAX_ENTRIES with long paths
 _DEPTH_LIMIT = 64  # folders in one path
 _PATH_BYTES = 2048
+_CHUNK = 1 << 20
 _NAME_BYTES = 255
 _OBJECT = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 # Labels and signatures the kernel makes itself: right to lose with new content.
@@ -171,6 +174,39 @@ def blocked_reason(path, old_mode, new_mode, data):
     return None
 
 
+def _item(item, base):
+    """``(path, old, mode, data)`` of one untrusted entry on the commit ``base``.
+    The new content is base64 text, or bytes where it never was JSON."""
+    if set(item) != {"path", "old", "new"}:
+        raise ValueError
+    path, old, new = item["path"], item["old"], item["new"]
+    mode, data = None, b""
+    if old is not None:
+        old = tuple(old)
+        if old[0] not in MODES or len(old) != 2 or len(old[1]) != len(base):
+            raise ValueError
+        if not _OBJECT.fullmatch(old[1]):
+            raise ValueError
+    if new is not None:
+        mode, data = new
+        if mode not in MODES:
+            raise ValueError
+        if not isinstance(data, bytes):
+            data = base64.b64decode(data, validate=True)
+    if type(path) is not str or old is None and not mode:
+        raise ValueError
+    return path, old, mode, data
+
+
+def _check_whole(entries, total):
+    """What no entry shows by itself; ``entries`` is ``{path: (old, mode, _)}``."""
+    if total > MAX_CONTENT:
+        raise ValueError
+    for path, (_, mode, _) in entries.items():
+        if mode and any(entries.get(p, (0, None))[1] for p in _parents(path)):
+            raise ValueError
+
+
 def _parse(payload):
     """``(base, {path: (old, mode, data)})`` from an untrusted payload."""
     try:
@@ -183,30 +219,12 @@ def _parse(payload):
             raise ValueError
         entries, total = {}, 0
         for item in items:
-            if set(item) != {"path", "old", "new"}:
+            path, old, mode, data = _item(item, base)
+            if path in entries:
                 raise ValueError
-            path, old, new = item["path"], item["old"], item["new"]
-            mode, data = None, b""
-            if old is not None:
-                old = tuple(old)
-                if old[0] not in MODES or len(old) != 2 or len(old[1]) != len(base):
-                    raise ValueError
-                if not _OBJECT.fullmatch(old[1]):
-                    raise ValueError
-            if new is not None:
-                mode, encoded = new
-                if mode not in MODES:
-                    raise ValueError
-                data = base64.b64decode(encoded, validate=True)
-                total += len(data)
-            if type(path) is not str or path in entries or old is None and not mode:
-                raise ValueError
+            total += len(data)
             entries[path] = (old, mode, data)
-        if total > MAX_CONTENT:
-            raise ValueError
-        for path, (_, mode, _) in entries.items():
-            if mode and any(entries.get(p, (0, None))[1] for p in _parents(path)):
-                raise ValueError
+        _check_whole(entries, total)
     except (ValueError, TypeError, KeyError, IndexError):
         raise ApplyError("request") from None
     return base, entries
@@ -215,9 +233,18 @@ def _parse(payload):
 def digest(payload):
     """The identity a user approves: base, paths, modes and exact new content."""
     base, entries = _parse(payload)
+    made = {
+        path: (old, mode, mode and hashlib.sha256(data).hexdigest())
+        for path, (old, mode, data) in entries.items()
+    }
+    return _digest_of(base, made)
+
+
+def _digest_of(base, made):
+    """``digest`` from ``{path: (old, mode, sha256 of the new content)}``."""
     rows = [
-        [path, old, [mode, hashlib.sha256(data).hexdigest()] if mode else None]
-        for path, (old, mode, data) in sorted(entries.items())
+        [path, old, [mode, sha] if mode else None]
+        for path, (old, mode, sha) in sorted(made.items())
     ]
     text = json.dumps(["oc-box-factory-apply-v1", base, rows], separators=(",", ":"))
     return hashlib.sha256(text.encode("ascii")).hexdigest()
@@ -378,16 +405,45 @@ def _fingerprint(dir_fd, name, info, algorithm=None, crlf=False):
         if not stat.S_ISREG(current.st_mode):
             return None
         if crlf:
-            data = handle.read(2 * MAX_CONTENT + 1)
-            if len(data) > 2 * MAX_CONTENT or data.count(b"\n") != data.count(b"\r\n"):
+            if not _hash_as_lf(handle, hasher, algorithm):
                 return None
-            add(data.replace(b"\r\n", b"\n"))
         else:
             if algorithm:
                 hasher.update(b"blob %d\0" % current.st_size)
-            while chunk := handle.read(1 << 20):
+            while chunk := handle.read(_CHUNK):
                 hasher.update(chunk)
     return "100755" if current.st_mode & 0o100 else "100644", hasher.hexdigest()
+
+
+def _without_cr(handle):
+    """The file's pieces with CRLF made LF, and each piece's LFs that had none."""
+    carried = b""
+    handle.seek(0)
+    while chunk := handle.read(_CHUNK):
+        chunk = carried + chunk
+        carried = b"\r" if chunk.endswith(b"\r") else b""
+        chunk = chunk[: len(chunk) - len(carried)]
+        bare = chunk.count(b"\n") - chunk.count(b"\r\n")
+        yield chunk.replace(b"\r\n", b"\n"), bare
+    yield carried, 0
+
+
+def _hash_as_lf(handle, hasher, algorithm):
+    """Hash the content as with LF line endings. False unless every line ends in
+    CRLF. A blob ID starts with the length, so that is counted first."""
+    length = 0
+    for piece, bare in _without_cr(handle):
+        length += len(piece)
+        if bare or length > 2 * MAX_CONTENT:
+            return False
+    if algorithm:
+        hasher.update(b"blob %d\0" % length)
+    for piece, bare in _without_cr(handle):
+        length -= len(piece)
+        if bare:
+            return False
+        hasher.update(piece)
+    return not length  # it changed in between
 
 
 def _matches(dir_fd, name, mode, expected, algorithm, filemode, crlf=False):
@@ -1187,8 +1243,10 @@ def recover(project):
 
 # ---- Git on agent data: only ever inside an agent sandbox --------------------------
 _BUNDLE_LIMIT = 256 * 1024 * 1024  # all bundles of one step together
-_REPORT_LIMIT = 192 * 1024 * 1024
+_REPORT_LIMIT = 64 * 1024 * 1024
 _DIFF_LIMIT = 8 * 1024 * 1024
+# What the derive script writes to disk: both sides, the hunks and a line each.
+_STREAM_LIMIT = 2 * MAX_CONTENT + _DIFF_LIMIT + 64 * 1024 * 1024
 _FILE_SHOWN = 1024 * 1024
 _PAGE = 64 * 1024  # characters; below the 1 MiB protocol line however escaped
 _TAIL = 64 * 1024
@@ -1423,12 +1481,22 @@ done({"head": commit, "changed": [name(path) for path in changed if path]})
 """
 )
 
+# Writes a header line, then for each entry a line and its old content, new content
+# and hunks as they are, so that nothing has to hold them all.
 _DERIVE_SCRIPT = (
     _PRELUDE
     + r"""
-base, limit, shown = args[0], int(args[1]), int(args[2])
+base = args[0]
+most_entries, most_content, shown, most_diff = map(int, args[1:5])
+
+
+def over(limit):
+    done({"error": "artifact", "limit": limit})
+
+
 data, excludes = frames()
 head = fetch(data, "refs/factory/combined")
+del data
 if text("rev-list", "--parents", "-n", "1", head).split() != [head, base]:
     done({"error": "artifact"})
 tokens = git("diff-tree", "-r", "-z", "--no-renames", "--no-abbrev",
@@ -1437,6 +1505,8 @@ entries = []
 for index in range(0, len(tokens) - 1, 2):
     fields = tokens[index].decode("ascii").lstrip(":").split()
     entries.append([name(tokens[index + 1])] + fields[:4])
+if len(entries) > most_entries:
+    over("files")
 
 
 def blob_ids(side):
@@ -1446,33 +1516,8 @@ def blob_ids(side):
 for side in (0, 1):
     asked = "".join(oid + "\n" for oid in blob_ids(side)).encode()
     sizes = git("cat-file", "--batch-check=%(objectsize)", input=asked).split()
-    if sum(map(int, sizes)) > limit:
-        done({"error": "artifact"})
-contents = {}
-for oid in set(blob_ids(0) + blob_ids(1)):
-    contents[oid] = git("cat-file", "blob", oid)
-
-
-def encoded(data):
-    return None if data is None else base64.b64encode(data).decode("ascii")
-
-
-# The diff is Git's: a pure Python one can take minutes on unlucky input.
-empty = git("hash-object", "-w", "--stdin", input=b"").decode("ascii").strip()
-for entry in entries:
-    sides = [contents.get(entry[3]), contents.get(entry[4])]
-    before, after = (side or b"" for side in sides)
-    hunks = b"" if before == after else None
-    if hunks is None and max(len(before), len(after)) <= shown \
-            and b"\0" not in before + after:
-        pair = [entry[3 + n] if sides[n] is not None else empty for n in (0, 1)]
-        out = git("diff", "--no-color", "--no-ext-diff", "--no-textconv",
-                  "--text", "--unified=3", *pair)
-        start = out.find(b"\n@@")
-        hunks = out[start + 1:] if start >= 0 else b""
-        if len(hunks) > 4 * shown:
-            hunks = None
-    entry.extend([encoded(sides[0]), encoded(sides[1]), encoded(hunks)])
+    if sum(map(int, sizes)) > most_content:
+        over("content")
 
 # A folder Git would treat as a repository runs the commands in its config.
 listed = {}
@@ -1497,7 +1542,58 @@ if added:
     if found.returncode not in (0, 1):
         done({"error": "engine"})
     ignored = [name(path) for path in found.stdout.split(b"\0") if path]
-done({"head": head, "entries": entries, "bare": bare, "ignored": ignored})
+
+out = sys.stdout.buffer
+
+
+def put(value):
+    out.write(json.dumps(value).encode() + b"\n")
+
+
+put({"head": head, "count": len(entries), "bare": bare, "ignored": ignored})
+
+# One Git process gives every blob, so that one entry is held at a time.
+blobs = subprocess.Popen(command + ["cat-file", "--batch"], env=env,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+def blob_of(mode, oid):
+    if mode in ("000000", "160000"):
+        return None
+    blobs.stdin.write(oid.encode("ascii") + b"\n")
+    blobs.stdin.flush()
+    size = int(blobs.stdout.readline().split()[2])
+    data = blobs.stdout.read(size)
+    if len(data) != size or blobs.stdout.read(1) != b"\n":
+        done({"error": "engine"})
+    return data
+
+
+# The diff is Git's: a pure Python one can take minutes on unlucky input.
+empty = git("hash-object", "-w", "--stdin", input=b"").decode("ascii").strip()
+diffed = 0
+for path, old_mode, new_mode, old_oid, new_oid in entries:
+    sides = [blob_of(old_mode, old_oid), blob_of(new_mode, new_oid)]
+    before, after = (side or b"" for side in sides)
+    hunks = b"" if before == after else None
+    if hunks is None and max(len(before), len(after)) <= shown \
+            and b"\0" not in before + after:
+        pair = [oid if side is not None else empty
+                for oid, side in zip((old_oid, new_oid), sides)]
+        made = git("diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                   "--text", "--unified=3", *pair)
+        start = made.find(b"\n@@")
+        hunks = made[start + 1:] if start >= 0 else b""
+        if len(hunks) > 4 * shown:
+            hunks = None
+    diffed += len(hunks or b"")
+    if diffed > most_diff:  # what is shown is never shorter
+        over("diff")
+    parts = [*sides, hunks]
+    put([path, old_mode, new_mode, old_oid, new_oid,
+         *[None if part is None else len(part) for part in parts]])
+    for part in parts:
+        out.write(part or b"")
 """
 )
 
@@ -1625,8 +1721,8 @@ done({"head": head})
 class StageError(Exception):
     """A step cannot go on; ``reason`` is one of the run's failure reasons."""
 
-    def __init__(self, reason):
-        self.reason = reason
+    def __init__(self, reason, limit=None):
+        self.reason, self.limit = reason, limit
         super().__init__(reason)
 
 
@@ -1641,21 +1737,29 @@ def _copy(engine, purpose, base, also=()):
         agent.cleanup(keep_result=False)
 
 
-def _scripted(engine, agent, script, args, blobs):
+def _scripted(engine, agent, script, args, blobs, sink=None):
+    """Run one of the scripts on ``blobs``, which it empties, and return its
+    report; with ``sink``, a file, the output goes there unread."""
     with tempfile.TemporaryFile(dir=engine.run_dir) as frames:
         frames.write(json.dumps([len(blob) for blob in blobs]).encode() + b"\n")
         for blob in blobs:
             frames.write(blob)
+        blobs.clear()  # bundles can be large, and the script takes a while
         frames.seek(0)
         status, output, cut = agent.run_step(
             ["/usr/bin/python3", "-I", "-B", "-c", script, agent.clone, *args],
             stdin=frames,
             timeout=_STEP_TIMEOUT,
-            limit=_REPORT_LIMIT,
+            limit=_REPORT_LIMIT if sink is None else _STREAM_LIMIT,
             system=True,  # nothing from the agent's environment
+            **({} if sink is None else {"sink": sink}),
         )
     if cut:
         raise StageError("artifact")
+    if sink is not None:
+        if status != 0:
+            raise StageError("engine")
+        return None
     try:
         report = json.loads(output) if status == 0 else None
     except (ValueError, RecursionError):
@@ -1663,7 +1767,7 @@ def _scripted(engine, agent, script, args, blobs):
     if type(report) is not dict:
         raise StageError("engine")
     if "error" in report:
-        raise StageError(report["error"])
+        raise StageError(report["error"], report.get("limit"))
     return report
 
 
@@ -1808,12 +1912,11 @@ def _bundle(result):
     try:
         with open(result.bundle, "rb") as handle:
             data = handle.read(_BUNDLE_LIMIT + 1)
+        if len(data) > _BUNDLE_LIMIT:
+            raise StageError("artifact", "bundle")
         factory_result.bundle_prerequisites(data)
         header = data[: data.find(b"\n\n") + 2]
-        if (
-            len(data) > _BUNDLE_LIMIT
-            or f"\n{result.head} HEAD\n\n".encode() not in header
-        ):
+        if f"\n{result.head} HEAD\n\n".encode() not in header:
             raise ValueError
     except (OSError, TypeError, ValueError):
         raise StageError("artifact") from None
@@ -1969,27 +2072,45 @@ def _section(path, old, new, hunks, note=""):
     return header + summary, None, None, True
 
 
-def _changes(entries, base):
-    """``(path, old, new, hunks)``; a side is ``(mode, object, content)`` or None."""
+def _line(stream):
+    """The next line the derive script wrote; it ends the step with an error one."""
+    try:
+        value = json.loads(stream.readline())
+    except (ValueError, RecursionError):
+        raise StageError("artifact") from None
+    if type(value) is dict and "error" in value:
+        raise StageError(value["error"], value.get("limit"))
+    return value
+
+
+def _changes(stream, base, count, contents=True):
+    """``(path, old, new, hunks)`` as the derive script wrote them, one at a time;
+    a side is ``(mode, object, content)`` or None. Without ``contents``, none is
+    read and hunks is None."""
     algorithm = "sha1" if len(base) == 40 else "sha256"
-    if not 0 < len(entries) <= MAX_ENTRIES:
-        raise StageError("artifact")
-    changes = []
-    for path, old_mode, new_mode, old_oid, new_oid, *encoded, hunks in entries:
-        sides = []
-        for mode, oid, content in zip(
-            (old_mode, new_mode), (old_oid, new_oid), encoded
+    for _ in range(count):
+        path, old_mode, new_mode, old_oid, new_oid, *sizes = _line(stream)
+        if len(sizes) != 3 or not all(
+            size is None or type(size) is int and 0 <= size <= MAX_CONTENT
+            for size in sizes
         ):
-            data = base64.b64decode(content or "", validate=True)
-            if content is not None:
-                blob = hashlib.new(algorithm, b"blob %d\0" % len(data) + data)
+            raise StageError("artifact")
+        if contents:
+            parts = [None if size is None else stream.read(size) for size in sizes]
+            if any(len(part or b"") != (size or 0) for part, size in zip(parts, sizes)):
+                raise StageError("artifact")
+        else:
+            stream.seek(sum(size or 0 for size in sizes), os.SEEK_CUR)
+            parts = [None, None, None]
+        sides = []
+        for mode, oid, data in zip((old_mode, new_mode), (old_oid, new_oid), parts):
+            if data is not None:
+                blob = hashlib.new(algorithm, b"blob %d\0" % len(data))
+                blob.update(data)
                 if blob.hexdigest() != oid:
                     raise StageError("artifact")
-            sides.append(None if mode == "000000" else (mode, oid, data))
-        if hunks is not None:
-            hunks = base64.b64decode(hunks, validate=True)
-        changes.append((path, *sides, hunks))
-    return changes
+            sides.append(None if mode == "000000" else (mode, oid, data or b""))
+        yield path, *sides, parts[2]
 
 
 def _local_rules(project):
@@ -2049,37 +2170,45 @@ def _ignored_here(project, paths, excludes):
     return found
 
 
+@contextlib.contextmanager
 def _derive(engine, base, excludes=b""):
-    """Read the stored combined bundle again, in a fresh sandbox."""
+    """Read the stored combined bundle again, in a fresh sandbox: ``(state,
+    changes, header)``. ``changes`` reads them from disk, each time it is called."""
     state = _state(engine)
     if state["base"] != base:
         raise StageError("artifact")
-    with _copy(engine, "derive", base) as agent:
-        report = _scripted(
-            engine,
-            agent,
-            _DERIVE_SCRIPT,
-            [base, str(MAX_CONTENT), str(_FILE_SHOWN)],
-            [_load(engine, _COMBINED), excludes],
-        )
-    if report["head"] != state["head"]:
-        raise StageError("artifact")
-    return state, _changes(report["entries"], base), report
+    limits = MAX_ENTRIES, MAX_CONTENT, _FILE_SHOWN, _DIFF_LIMIT
+    with tempfile.TemporaryFile(dir=engine.run_dir) as stream:
+        with _copy(engine, "derive", base) as agent:
+            try:
+                _scripted(
+                    engine,
+                    agent,
+                    _DERIVE_SCRIPT,
+                    [base, *map(str, limits)],
+                    [_load(engine, _COMBINED), excludes],
+                    stream,
+                )
+            except OSError:  # a full disk, for one
+                raise StageError("engine") from None
+        stream.seek(0)
+        header = _line(stream)
+        if header["head"] != state["head"]:
+            raise StageError("artifact")
+        start, count = stream.tell(), header["count"]
+        if not 0 < count <= MAX_ENTRIES:
+            raise StageError("artifact")
+
+        def changes(contents=True):
+            stream.seek(start)
+            return _changes(stream, base, count, contents)
+
+        yield state, changes, header
 
 
-def _payload(base, changes):
-    return {
-        "version": 1,
-        "base": base,
-        "entries": [
-            {
-                "path": path,
-                "old": old and list(old[:2]),
-                "new": new and [new[0], base64.b64encode(new[2]).decode("ascii")],
-            }
-            for path, old, new, _ in changes
-        ],
-    }
+def _entry(path, old, new):
+    """A change as an entry of a payload, the new content as it is."""
+    return {"path": path, "old": old and list(old[:2]), "new": new and [new[0], new[2]]}
 
 
 # ---- the engine's handlers ---------------------------------------------------------------
@@ -2093,7 +2222,7 @@ def _combine(engine, args):
             blobs.append(_bundle(result))
             total += len(blobs[-1])
     if total > _BUNDLE_LIMIT:
-        raise StageError("artifact")
+        raise StageError("artifact", "bundle")
     if not blobs:
         return {"empty": True}
     with _copy(engine, "combine", base) as agent:
@@ -2224,49 +2353,63 @@ def _describe(engine, args):
         raise StageError("engine")
     project = os.path.realpath(engine.project)
     excludes, hooks, excludes_file = _local_rules(project)
-    state, changes, report = _derive(engine, base, excludes)
-    added = [p for p, old, _, _ in changes if old is None and not unsafe_path(p)]
-    # Hidden by the rules as they will be, or by those in the checkout now.
-    ignored = set(report["ignored"]) | _ignored_here(project, added, excludes_file)
-    layouts = set(report["bare"])
     files, flags, blocked, sections, size = [], set(), [], [], 0
-    for path, old, new, hunks in changes:
-        note = ""
-        if path in ignored:
-            note = "(ignored here: git status will not show this file)\n"
-        section, added, removed, hidden = _section(path, old, new, hunks, note)
-        size += len(section.encode("utf-8"))
-        if size > _DIFF_LIMIT:
-            raise StageError("artifact")
-        sections.append(section)
-        shown = visible(path, raw=True)[:200]
-        status = "A" if old is None else "D" if new is None else "M"
-        if status == "M" and (old[0] == "120000") != (new[0] == "120000"):
-            status = "T"
-        files.append(
-            {"path": shown, "status": status, "added": added, "removed": removed}
-        )
-        found = set(factory_result.categories((new or old)[0], path))
-        if any(fnmatch.fnmatchcase(path, glob) for glob in protect):
-            found.add("required-check")
-        if path.split("/")[-1] == ".gitignore":
-            found.add("ignore-rules")  # can hide new files from status
-        if hidden:
-            found.add("not-shown")
-        if path in ignored:
-            found.add("ignored")
-        if hooks and (path == hooks or path.startswith(hooks + "/")):
-            found.add("git-hook")  # the checkout runs hooks from there
-        flags.update((shown, category) for category in found)
-        reason = blocked_reason(
-            path, old and old[0], new and new[0], new[2] if new else b""
-        )
-        if reason or path in layouts:
-            blocked.append([shown, reason or "bare"])
-    try:  # what apply later writes must be what is shown here
-        approved = digest(_payload(base, changes))
-    except ApplyError:
+    made, total = {}, 0  # what ``digest`` takes of each, the content left behind
+    with _derive(engine, base, excludes) as (state, changes, report):
+        added = [
+            path
+            for path, old, _, _ in changes(contents=False)
+            if old is None and not unsafe_path(path)
+        ]
+        # Hidden by the rules as they will be, or by those in the checkout now.
+        ignored = set(report["ignored"]) | _ignored_here(project, added, excludes_file)
+        layouts = set(report["bare"])
+        for path, old, new, hunks in changes():
+            note = ""
+            if path in ignored:
+                note = "(ignored here: git status will not show this file)\n"
+            section, added, removed, hidden = _section(path, old, new, hunks, note)
+            size += len(section.encode("utf-8"))
+            if size > _DIFF_LIMIT:
+                raise StageError("artifact", "diff")
+            sections.append(section)
+            shown = visible(path, raw=True)[:200]
+            status = "A" if old is None else "D" if new is None else "M"
+            if status == "M" and (old[0] == "120000") != (new[0] == "120000"):
+                status = "T"
+            files.append(
+                {"path": shown, "status": status, "added": added, "removed": removed}
+            )
+            found = set(factory_result.categories((new or old)[0], path))
+            if any(fnmatch.fnmatchcase(path, glob) for glob in protect):
+                found.add("required-check")
+            if path.split("/")[-1] == ".gitignore":
+                found.add("ignore-rules")  # can hide new files from status
+            if hidden:
+                found.add("not-shown")
+            if path in ignored:
+                found.add("ignored")
+            if hooks and (path == hooks or path.startswith(hooks + "/")):
+                found.add("git-hook")  # the checkout runs hooks from there
+            flags.update((shown, category) for category in found)
+            reason = blocked_reason(
+                path, old and old[0], new and new[0], new[2] if new else b""
+            )
+            if reason or path in layouts:
+                blocked.append([shown, reason or "bare"])
+            try:  # what apply later writes must be what is shown here
+                name, before, mode, data = _item(_entry(path, old, new), base)
+                if name in made:
+                    raise ValueError
+            except (ValueError, TypeError, KeyError, IndexError):
+                raise StageError("artifact") from None
+            total += len(data)
+            made[name] = before, mode, mode and hashlib.sha256(data).hexdigest()
+    try:
+        _check_whole(made, total)
+    except ValueError:
         raise StageError("artifact") from None
+    approved = _digest_of(base, made)
     _save(engine, _SHOWN, "".join(sections).encode("utf-8"))
     state = {**state, "described": True, "digest": approved}
     _save(engine, _STATE, json.dumps(state).encode())
@@ -2549,13 +2692,14 @@ def _apply_stored(engine, args):
     """Write the approved commit's changes into the user's checkout."""
     _select(engine, args)
     base = args["base"]
-    state, changes, _ = _derive(engine, base)
-    if state["head"] != args["head"]:
-        raise StageError("artifact")
+    with _derive(engine, base) as (state, changes, _):
+        if state["head"] != args["head"]:
+            raise StageError("artifact")
+        entries = [_entry(path, old, new) for path, old, new, _ in changes()]
     try:
         apply(
             os.path.realpath(engine.project),
-            _payload(base, changes),
+            {"version": 1, "base": base, "entries": entries},
             state.get("digest"),  # recorded when the diff was made
             head=state["head"],
         )
@@ -2678,7 +2822,8 @@ def _handler(function):
         try:
             return function(engine, args)
         except StageError as error:
-            return {"error": error.reason}
+            limit = {"limit": error.limit} if error.limit else {}
+            return {"error": error.reason, **limit}
         except ApplyError:  # reading the checkout failed
             return {"error": "engine"}
         except factory_sandbox.Refused:

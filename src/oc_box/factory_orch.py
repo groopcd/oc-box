@@ -4642,6 +4642,12 @@ class _Stages:
             if not self.cancelled():
                 self._orchestrator._output(self._run, name, text, shots)
 
+    def over_limit(self, text):
+        """Which limit the result is over, for the run's summary."""
+        with self._orchestrator.lock:
+            if not self.cancelled():
+                self._run.limit = text
+
 
 def _before(run):
     """The run as it was before the round in progress, else the run itself."""
@@ -5132,7 +5138,7 @@ def _summary(run, unloaded):
         # Why the model could not be used, where that is known.
         if detail := run.details.get(protocol.STAGES[run.failed_stage]):
             return detail
-    if state == "failed" and run.reason == "budget" and run.limit:
+    if state == "failed" and run.reason in ("budget", "artifact") and run.limit:
         return run.limit
     if state in ("failed", "uncertain"):
         return protocol.REASON_TEXT[run.reason or "uncertain"]

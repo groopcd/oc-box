@@ -1199,6 +1199,20 @@ class RunTests(OrchestratorCase):
         run = self.in_state(run_id, "failed")
         return run["reason"], run["summary"]
 
+    def test_a_result_over_a_limit_says_which(self):
+        def combine(ctx):
+            ctx.over_limit(protocol.RESULT_LIMITS["files"])
+            return protocol.Outcome("failed", "artifact")
+
+        with patch.object(
+            factory_orch.factory_orch_stages, "run_combine_and_verify", combine
+        ):
+            run_id = self.start()
+            self.assertEqual(
+                self.failed_as(run_id),
+                ("artifact", "The changes touch more than 20,000 files."),
+            )
+
     def test_a_spent_budget_says_whose_limit_and_which_kind(self):
         self.engines.hold.add("planner")
         for spent, words in (
