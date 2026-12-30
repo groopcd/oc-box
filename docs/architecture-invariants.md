@@ -604,9 +604,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - The page, the server and the driver share one sandbox, so the whole report is
     untrusted: a pass is evidence, never a security gate or a reason to skip a
     review or an acknowledgement.
-  - Pictures leave only on the sandbox's standard output, never by path. Both the
-    engine and the host normalize them (`file_preview_png`), bounded per picture
-    and per run. They stay in memory, apart from a reviewer's own copy; never put
+  - Pictures leave only on the sandbox's standard output, never by path. The
+    driver makes each canonical (`file_preview_png`) inside the sandbox and
+    prints it on its own line, then one short report line. Outside, parse only
+    that line, bounded, decode the pictures and only check their shape
+    (`validate_canonical`): never normalize one there, as a few KiB can cost
+    seconds of CPU. They are bounded per picture and per run and stay in memory,
+    apart from a reviewer's own copy; never put
     them in result bundles, state files, the journal or logs, and never print
     image escape sequences. The host chooses file names and writes them private
     without replacing, only on the user's command, with a warning that agent code
@@ -1219,7 +1223,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     reuse a number.
   - The launch, never the page or the container, marks a remote answer (`via`;
     the `/factory` gateway refuses it). The timeline and the result's `said` list
-    name the SSH view for it.
+    name the SSH view for it. One with words is also the run's `ssh-answer`
+    warning, on the run and apply screens, and `ssh-answered-v1.json` keeps that
+    fact, not the words, across a restart.
   - The profile limits this view, not full Studio, and a hand-made tunnel to a
     local launch is not limited: never document it as access control.
   - `--ssh --port N` without `--ssh-host`'s port hints binds N and N+1 or

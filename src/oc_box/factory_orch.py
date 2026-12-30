@@ -7,7 +7,8 @@ untrusted. Every decision is made here.
 Goals, titles, plans, notes, commands, grants, output and keys stay in memory
 (model keys never leave the engine). Only the run facts in ``_SAVED`` are
 written to ``factory/orch-v1.json``, which of the runs had a check replaced to
-``factory/replaced-v1.json`` and how many rounds each had, and how the latest
+``factory/replaced-v1.json``, which had a question answered over SSH to
+``factory/ssh-answered-v1.json`` and how many rounds each had, and how the latest
 ended, to ``factory/rounds-v1.json``. A saved run report (``factory_reports``), only
 where the host user turned them on, is the one exception; it is read back only to
 show a reopened result's review and check details.
@@ -884,6 +885,7 @@ class Orchestrator:
         self._saved_replaced = {"passed": [], "failed": []}
         self._saved_verified = {}
         self._saved_rounds = {}
+        self._saved_ssh = []
         self._touched = time.monotonic()
         self._closed = threading.Event()
         self._ticker = None
@@ -1014,7 +1016,18 @@ class Orchestrator:
             for run in map(_before, self.runs.values())
             if run.rounds
         }
+        over_ssh = sorted(
+            run.id for run in self.runs.values() if "ssh-answer" in run.warnings
+        )
         try:
+            # Before the state, so that no saved result lacks the mark.
+            if over_ssh != self._saved_ssh:
+                _write_private(
+                    self._directory,
+                    protocol.SSH_ANSWERED_FILE,
+                    json.dumps({"version": 1, "runs": over_ssh}).encode(),
+                )
+                self._saved_ssh = over_ssh
             # First: without it a run saved as failed here stays one.
             if replaced != self._saved_replaced:
                 _write_private(
@@ -1050,12 +1063,14 @@ class Orchestrator:
             saved = _read_state(self._directory)
             replaced = _read_replaced(self._directory)
             rounds = _read_rounds(self._directory)
+            over_ssh = _read_ssh_answered(self._directory)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             self.broken = True
             return
         if saved is None:
             return
         self._saved_replaced, self._saved_rounds = replaced, rounds
+        self._saved_ssh = over_ssh
         try:  # without it, required checks only block more
             self._saved_verified = _read_verified(self._directory)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -1064,6 +1079,8 @@ class Orchestrator:
             self._order += 1
             run = _restored(facts, self._order, replaced, rounds)
             run.verified = self._saved_verified.get(run.id)
+            if run.id in over_ssh:
+                run.warnings.append("ssh-answer")
             self.runs[run.id] = run
             if run.state != facts["state"] and not run.keeps_work:
                 self._report(run)  # interrupted by the restart
@@ -3310,7 +3327,8 @@ class Orchestrator:
             "permissions": run.permissions,
             "max_agents": run.max_agents,
             "models": dict(run.models),
-            "warnings": list(run.warnings),
+            # A client that asks for no ``said`` may not know this one.
+            "warnings": [w for w in run.warnings if said or w != "ssh-answer"],
             "truncated": False,
             "stages": self._stages(run),
             "plan": run.plan and protocol.shown_plan(run.plan),
@@ -3716,6 +3734,7 @@ class Orchestrator:
                 run.answers[request.id] = message if answer == "once" else None
                 if via and answer == "once":
                     run.ssh_answers.add(request.id)
+                    self._warn(run, "ssh-answer")  # outlives the words and a restart
                 self.changed.notify_all()
             elif request.kind == "network":
                 self._answer_network(run, agent, request, answer, message)
@@ -4778,6 +4797,23 @@ def _read_state(directory):
     return value["runs"]
 
 
+def _read_ssh_answered(directory):
+    """The runs a planner's question of which was answered in the SSH view."""
+    value = _read_private(directory, protocol.SSH_ANSWERED_FILE)
+    if value is None:
+        return []
+    runs = value.get("runs") if isinstance(value, dict) else None
+    if not (
+        isinstance(runs, list)
+        and set(value) == {"version", "runs"}
+        and value["version"] == 1
+        and len(runs) <= protocol.KEPT_RUNS
+        and all(isinstance(i, str) and protocol.RUN_ID.fullmatch(i) for i in runs)
+    ):
+        raise ValueError
+    return runs
+
+
 def _read_replaced(directory):
     """``{passed, failed}``: the runs whose checks the planner replaced."""
     value = _read_private(directory, protocol.REPLACED_FILE)
@@ -5359,7 +5395,9 @@ def _round_result(run):
 
 def _history(run):
     """For the run's saved report, to be shown again after a restart."""
-    return {**_round_result(run), "why": run.why, "warnings": list(run.warnings)}
+    # The SSH mark has its own file, so that older releases can read the report.
+    warnings = [w for w in run.warnings if w != "ssh-answer"]
+    return {**_round_result(run), "why": run.why, "warnings": warnings}
 
 
 def _round_view(run):

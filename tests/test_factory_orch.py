@@ -2326,10 +2326,10 @@ class PlannedCheckTests(OrchestratorCase):
         self.assertEqual(self.engines.called("open", "t1"), [])
 
 
-def answered_over_ssh(case, run_id, request, message):
+def answered_over_ssh(case, run_id, request, message="", answer="once"):
     """Answer as the Studio view of ``web --ssh`` does."""
     box = SimpleNamespace(state_root=lambda: case.root / "state")
-    payload = {"run_id": run_id, "request_id": request["id"], "answer": "once"}
+    payload = {"run_id": run_id, "request_id": request["id"], "answer": answer}
     envelope = {
         "workspace_id": WORKSPACE,
         "action": "orch_answer",
@@ -2390,6 +2390,28 @@ class AskFirstTests(OrchestratorCase):
             factory_cli._print_run(protocol, run)
         for shown in (printed.getvalue(), factory_terminal_orch._result_text(run)):
             self.assertIn("Answer from the SSH view: Use sums.", shown)
+
+    def test_the_ssh_mark_is_on_the_run_before_it_has_a_result(self):
+        run_id, run = self.asking("One?", "Two?", approval="ask")
+        first, second = run["requests"]
+        answered_over_ssh(self, run_id, first, "Uno.")
+        answered_over_ssh(self, run_id, second, answer="deny")
+        self.in_state(run_id, "awaiting_plan")
+        run = self.call("orch_run", run_id=run_id, said=True)["run"]
+        self.assertIn("ssh-answer", run["warnings"])
+        said = protocol.WARNING_TEXT["ssh-answer"]
+        self.assertIn(said, web_manager_orch._words(run, False)["warnings"])
+        # A client that asks for no words is not sent a code it may not know.
+        self.assertNotIn("ssh-answer", self.extras(run_id)["warnings"])
+
+    def test_a_skip_over_ssh_or_an_answer_here_is_no_ssh_answer(self):
+        run_id, run = self.asking("One?", "Two?", approval="ask")
+        first, second = run["requests"]
+        answered_over_ssh(self, run_id, first, answer="deny")
+        self.answer(run_id, second, message="Dos.")
+        self.in_state(run_id, "awaiting_plan")
+        run = self.call("orch_run", run_id=run_id, said=True)["run"]
+        self.assertNotIn("ssh-answer", run["warnings"])
 
     def asking(self, *questions, **changes):
         self.engines.plans = [{"version": 1, "questions": list(questions)}]
@@ -5919,6 +5941,42 @@ class StoredResultsCase(OrchestratorCase):
         run_id = self.start()
         self.in_state(run_id, "ready")
         return run_id
+
+
+class SshAnswerRestartTests(StoredResultsCase):
+    """That a question was answered over SSH outlives the coordinator; the words,
+    like the goal, do not."""
+
+    def answered(self):
+        self.engines.plans = [{"version": 1, "questions": ["One?"]}]
+        run_id = self.start(ask_first=True)
+        run = self.until(lambda: (r := self.view(run_id))["requests"] and r)
+        answered_over_ssh(self, run_id, run["requests"][0], message="CANARY-WORDS")
+        self.in_state(run_id, "ready")
+        return run_id
+
+    def test_it_is_still_said_after_a_restart(self):
+        run_id = self.answered()
+        self.shut_down()
+        folder = self.registration.parent / "factory"
+        for path in folder.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"CANARY-WORDS", path.read_bytes(), path.name)
+        self.start_coordinator()
+        self.until(lambda: self.extras(run_id)["result"])
+        run = self.call("orch_run", run_id=run_id, extras=True, said=True)["run"]
+        self.assertIn("ssh-answer", run["warnings"])
+        self.assertNotIn("CANARY-WORDS", json.dumps(run))
+        shown = factory_terminal_orch._result_text(run)
+        self.assertIn(protocol.WARNING_TEXT["ssh-answer"], shown)
+
+    def test_an_unreadable_mark_stops_writes(self):
+        run_id = self.answered()
+        self.shut_down()
+        folder = self.registration.parent / "factory"
+        (folder / "ssh-answered-v1.json").write_text("{}")
+        self.start_coordinator()
+        self.refused("storage", "orch_discard", run_id=run_id)
 
 
 class ReportTests(StoredResultsCase):

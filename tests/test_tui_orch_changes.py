@@ -236,6 +236,22 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             self.assertEqual(action, "orch_apply")
             self.assertEqual((payload["head"], payload["result_round"]), ("c" * 40, 1))
 
+    async def test_an_ssh_answer_is_on_the_run_and_the_apply_window(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[0]
+            run.view["warnings"] = ["ssh-answer"]
+            told = "Which?\nAnswer from the SSH view: [b]One."
+            run.view["result"]["said"] = [told]
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            warning = protocol.WARNING_TEXT["ssh-answer"]
+            self.assertIn(warning, text(app, "#orch-head"))
+            self.assertIn("SSH view: [b]One.", text(app, "#orch-result"))
+            await self.press(app, pilot, "a")
+            window = "\n".join(str(s.content) for s in app.screen.query(Static))
+            self.assertIn(warning, window)
+            self.assertIn("SSH view: [b]One.", window)
+
     async def test_a_result_is_moved_and_verified_again_after_confirmation(self):
         async with self.dashboard("ready") as (app, pilot, fake, panel):
             run = fake._runs[0]
