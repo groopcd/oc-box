@@ -2834,7 +2834,7 @@ folders.
 ‘oc-box factory tool-keys [--allow SERVER] [--remove SERVER]’ lists, or
 changes, the local servers agents get.  Both options can be repeated;
 ‘SERVER’ is the name in the configuration, yours or the project's, and
-at most 32 are kept.
+at most 32 are kept; one more is refused.
 
      oc-box factory tool-keys
      oc-box factory tool-keys --allow github
@@ -2945,7 +2945,7 @@ Whatever a model says, these limits hold:
 ‘oc-box factory services [--allow HOST:PORT] [--remove HOST:PORT]’
 lists, or changes, the local services the supervisor may open.  Both
 options can be repeated, an IPv6 address is written ‘[ADDRESS]:PORT’,
-and at most 32 are kept.
+and at most 32 are kept; one more is refused.
 
      oc-box factory services
      oc-box factory services --allow host.containers.internal:11434
@@ -9208,20 +9208,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options312560
-Node: Lifecycle and persistence421789
-Node: Distribution images425470
-Node: Sessions and recovery431129
-Node: Devices and host permissions438799
-Node: Resource reports441156
-Node: Configuration and environment444136
-Node: Files465327
-Node: Exit status476325
-Node: Examples477733
-Node: Troubleshooting479901
-Node: Installation and manuals495564
-Node: Authors and license506355
-Node: See also506962
+Node: Options312602
+Node: Lifecycle and persistence421831
+Node: Distribution images425512
+Node: Sessions and recovery431171
+Node: Devices and host permissions438841
+Node: Resource reports441198
+Node: Configuration and environment444178
+Node: Files465369
+Node: Exit status476367
+Node: Examples477775
+Node: Troubleshooting479943
+Node: Installation and manuals495606
+Node: Authors and license506397
+Node: See also507004
 
 End Tag Table
 
