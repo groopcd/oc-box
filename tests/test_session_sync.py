@@ -1682,7 +1682,7 @@ class SessionSyncTests(unittest.TestCase):
                     self.assertIn(expected, named)
                     self.assertIn("'oc-box sync'", named)
                     if case == "kept":
-                        self.assertIn("'opencode session export ID'", named)
+                        self.assertIn("'opencode session export ID > ID.json'", named)
                         self.assertIn("'opencode session delete ID'", named)
                     self.assertNotIn("private-", stdout.getvalue() + stderr.getvalue())
                     self.assertNotIn("History synced.", stdout.getvalue())
@@ -1961,7 +1961,7 @@ class SessionSyncTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             host.sync(command_line)
         (named,) = [line for line in stderr.getvalue().splitlines() if ident in line]
-        self.assertIn("'opencode export ID'", named)
+        self.assertIn("'opencode export ID > ID.json'", named)
         self.assertNotIn("session export", stderr.getvalue())
         self.assertNotIn("private-", stderr.getvalue())
 
@@ -2113,7 +2113,7 @@ class SessionSyncTests(unittest.TestCase):
                 lines = shown.splitlines()
                 (written,) = [l for l in lines if host.idents["written"] in l]
                 self.assertIn("written there", written)
-                self.assertIn(f"`{export} ID`", written)
+                self.assertIn(f"`{export} ID > ID.json`", written)
                 (parent,) = [l for l in lines if host.idents["parent"] in l]
                 self.assertIn("child conversations", parent)
                 # 2.x says for certain that a copy is gone; 1.x cannot.
