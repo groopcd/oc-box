@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -951,6 +952,34 @@ class HardeningTests(CheckoutFixture):
         git(self.project, "reset", "-q", "--hard")
         self.write("app.py", b"one\r\ntwo\r\n")
         self.assert_refused("dirty", payload, ["app.py"])
+
+
+    def test_line_endings_are_judged_the_same_read_in_pieces(self):
+        # A CR that ends one piece and the LF that starts the next are a pair.
+        hashed = lambda data: hashlib.sha1(
+            b"blob %d\0" % len(data) + data
+        ).hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            root = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, root)
+            for data, expected in (
+                (b"one\r\ntwo\r\n", hashed(b"one\ntwo\n")),
+                (b"a\rb\r\n\r\n", hashed(b"a\rb\n\n")),
+                (b"no end\r\n\r", hashed(b"no end\n\r")),
+                (b"", hashed(b"")),
+                (b"one\r\ntwo\n", None),
+                (b"\nx\r\n", None),
+            ):
+                Path(folder, "file").write_bytes(data)
+                info = os.stat("file", dir_fd=root)
+                for size in (1, 2, 3, 4, 64):
+                    with self.subTest(data=data, size=size), unittest.mock.patch.object(
+                        stages, "_CHUNK", size
+                    ):
+                        found = stages._fingerprint(
+                            root, "file", info, "sha1", crlf=True
+                        )
+                        self.assertEqual(found and found[1], expected)
 
 
 if __name__ == "__main__":
