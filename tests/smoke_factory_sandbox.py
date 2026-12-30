@@ -40,6 +40,7 @@ from test_factory_agent import git, manifest, processes_with  # noqa: E402
 KEY = "SYNTHETIC-PROVIDER-KEY-" + secrets.token_hex(8)
 INSTRUCTION = "SYNTHETIC-PROJECT-INSTRUCTION"
 ALLOW_ALL = [{"action": "*", "resource": "*", "effect": "allow"}]
+PID_FLOOR = 32768  # more processes and threads than one sandbox ever starts
 FAILURES = []
 
 
@@ -1089,6 +1090,20 @@ def review(args, root, project, route):
         agent.cleanup(keep_result=False)
 
 
+def outside_canary():
+    """A process the agent must not reach. An agent's own processes and threads
+    are numbered from 1, which on a fresh machine overlaps the numbers out here,
+    so the low ones are used up first: then a signal that arrives anywhere by
+    this process's number can only have left the sandbox."""
+    for _ in range(PID_FLOOR):
+        thread = threading.Thread(target=int)
+        thread.start()
+        thread.join()
+        if thread.native_id > PID_FLOOR:
+            break
+    return subprocess.Popen(["sleep", "600"], env={"CANARY": "SYNTHETIC-CANARY-SECRET"})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--opencode", default=factory_agent.OPENCODE)
@@ -1106,9 +1121,7 @@ def main():
     secret.write_text("SYNTHETIC-HOME-SECRET\n")
     tcp = socket.create_server(("127.0.0.1", 0))
     tcp.setblocking(False)
-    canary = subprocess.Popen(
-        ["sleep", "600"], env={"CANARY": "SYNTHETIC-CANARY-SECRET"}
-    )
+    canary = outside_canary()
     model = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
     threading.Thread(target=model.serve_forever, daemon=True).start()
     facts = {

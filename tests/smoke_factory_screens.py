@@ -265,6 +265,7 @@ KEYS = {
     "esc": b"\x1b",
     "up": b"\x1b[A",
     "down": b"\x1b[B",
+    "pageup": b"\x1b[5~",
     "pagedown": b"\x1b[6~",
     "end": b"\x1b[F",
     "home": b"\x1b[H",
@@ -521,10 +522,16 @@ def read_ready(term, size):
     """The finished run: its screens, and what counts as read."""
     open_run(term, TITLES[READY])
     term.capture("02-run-ready")
+    # Below Linux 7.1 a warning pushes the last rows off the small screen.
+    shown, pages = term.text(), 0
+    while "more row" in term.text() and pages < 5:
+        term.press("pagedown", settle=0.5)
+        shown, pages = f"{shown}\n{term.text()}", pages + 1
+    term.press(*["pageup"] * pages)
     check(
         f"{size}: the run screen names the flags and the objection",
-        "3 flagged" in term.text() or "2 flagged" in term.text(),
-        term.text(),
+        "3 flagged" in shown or "2 flagged" in shown,
+        shown,
     )
     term.press("p", settle=1.5)
     term.wait("Plan ·")

@@ -882,6 +882,23 @@ the user's computer, also from inside the sandbox, whose core limit of 0 does
 not stop a piped `core_pattern`. An experiment that may crash a process needs
 that limit set to exactly 1, inside the sandbox too.
 
+The `factory` job in `.github/workflows/ci.yml`, which publishing also requires,
+runs every `tests/smoke_factory_*.py` with the current OpenCode 2.x. It
+creates a real standalone workspace with `oc-box create` on an `ubuntu-26.04`
+runner and runs the smokes inside it, so sandboxed agents use the OpenCode that
+oc-box installed. The orchestrator smokes run in a Debian workspace with its
+Chromium headless shell and DejaVu fonts, and the job fails if the screenshot
+checks skip; the other smokes run in a Tumbleweed workspace. It does not cover:
+
+* Linux 7.1 and later: the runner has Linux 7.0, so agents get no Unix sockets.
+* Screenshot checks with full Chromium, which does not start on such a kernel.
+* Ubuntu 24.04 hosts, whose `pasta` is too old to create a workspace.
+* Other workspace distros. With the Node of the Ubuntu 24.04 image (18) the
+  sandbox smoke's Node proxy check fails, and on Fedora its `curl` check of an
+  IPv4-mapped loopback address failed.
+* arm64, the Studio browser smokes and `podman exec` between the coordinator and
+  its engine, which the orchestrator smokes still replace.
+
 Recorded results, each for the source named. Among the source changes after
 `c9d658d`, holding back Studio's older-workflows section until the orchestrator
 view is drawn, so that a press is not lost to a moving layout, was checked with
