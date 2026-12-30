@@ -864,19 +864,15 @@ tests in `test_factory_orch_stages.py`, with fonts and with none, and a scenario
 of `smoke_factory_orch.py` run the real driver and Chromium in the agent
 sandbox, and skip without a Chromium that starts there. In an openSUSE
 Tumbleweed workspace container on Linux 7.3 with the distribution's Chromium
-159, at `0d122307`, on `devel` `049b3aca`, the full suite (6308 tests, 13
-skipped) had no failures, nor did the orchestrator on Copilot, agent MCP,
-screens and sandbox smokes with OpenCode 2.7.0. The orchestrator and actions
-smokes had no failures with the agents' OpenCode set to 2.6.7; they had failed
-with 2.7.0 on earlier commits of the branch. The orchestrator smoke failed the
-same way on `devel` `c7bfc366`, without screenshot checks: there a builder's
-write of an ordinary file raised a permission question in `ask` mode. The filter
-of kernels before 7.1 was imitated with a stricter copy of the sandbox: full
-Chromium ends there with SIGABRT, so neither the probe nor a check runs it, not
-even for its version. A headless shell build did start under it, in a trial of
-an earlier form of the driver. These results are from the container only; not
-checked there: a real older kernel, another distribution's Chromium or a real
-model reading the pictures.
+159, at `a2eb7002`, on `devel` `ac71683f`, with OpenCode 2.7.0, the full suite
+(6325 tests, 13 skipped) and the eight Factory smokes had no failures; the
+scripted reviewers opened the pictures with the read tool. The filter of kernels
+before 7.1 was imitated with a stricter copy of the sandbox: full Chromium ends
+there with SIGABRT, so neither the probe nor a check runs it, not even for its
+version. A headless shell build did start under it, in a trial of an earlier
+form of the driver. These results are from the container only; not checked
+there: a real older kernel, another distribution's Chromium or a real model
+reading the pictures.
 
 Without a writable home Chromium ended with SIGTRAP. Either crash is reported on
 the user's computer, also from inside the sandbox, whose core limit of 0 does
