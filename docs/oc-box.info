@@ -2552,13 +2552,15 @@ for a volume's filesystem identity.
 ‘--delete-sessions’ additionally deletes the recorded host archive
 copies, not an original host conversation imported into oc-box.  A copy
 whose last write ‘oc-box’ did not verify is kept, not deleted, and so is
-one written on the host or with child conversations there.  A copy that
-sync has already held back is kept too, without being listed.  ‘--all’
-additionally deletes the entire project directory.  Project deletion
-requires the original directory identity and matching marker; if either
-belongs to another workspace, ‘--all’ is rejected before deleting any
-history or resources.  Extra externally supplied mounts/volumes are not
-owned resources unless they bear this workspace's ownership label.
+one written on the host or with child conversations there.  A copy sync
+held back because it holds messages written on the host is kept too,
+without being listed; one held back for child conversations or because
+it could not be checked is checked again.  ‘--all’ additionally deletes
+the entire project directory.  Project deletion requires the original
+directory identity and matching marker; if either belongs to another
+workspace, ‘--all’ is rejected before deleting any history or resources.
+Extra externally supplied mounts/volumes are not owned resources unless
+they bear this workspace's ownership label.
 
 Because ‘--all’ recursively deletes project files, it first verifies the
 selected registry as a whole (up to 128 workspace entries).  An
@@ -5602,8 +5604,9 @@ conversation was imported into this workspace.  A host copy whose last
 write ‘oc-box’ did not verify is kept.  So is one holding messages
 written on the host, or with child conversations there; they are named.
 Each copy is checked just before it is deleted, and if one cannot be
-checked, purge stops there and keeps the workspace.  Example: ‘oc-box
-purge --workspace WORKSPACE_ID --delete-sessions’.
+checked, purge stops there and keeps the workspace.  On OpenCode 1.x, a
+copy the host reports as missing is left and named, and purge continues.
+Example: ‘oc-box purge --workspace WORKSPACE_ID --delete-sessions’.
 
 5.117 -all
 ==========
@@ -7174,20 +7177,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options212758
-Node: Lifecycle and persistence312735
-Node: Distribution images315218
-Node: Sessions and recovery320874
-Node: Devices and host permissions328321
-Node: Resource reports330678
-Node: Configuration and environment333018
-Node: Files352125
-Node: Exit status363035
-Node: Examples364443
-Node: Troubleshooting366611
-Node: Installation and manuals380109
-Node: Authors and license390693
-Node: See also391300
+Node: Options212877
+Node: Lifecycle and persistence312946
+Node: Distribution images315429
+Node: Sessions and recovery321085
+Node: Devices and host permissions328532
+Node: Resource reports330889
+Node: Configuration and environment333229
+Node: Files352336
+Node: Exit status363246
+Node: Examples364654
+Node: Troubleshooting366822
+Node: Installation and manuals380320
+Node: Authors and license390904
+Node: See also391511
 
 End Tag Table
 
