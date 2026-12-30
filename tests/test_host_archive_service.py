@@ -24,7 +24,7 @@ SECRET_TOKEN = "super-secret-ambient-provider-key"
 # pidfd_open, waitid(P_PIDFD), /proc/<pid>/net/tcp + /fd socket ownership,
 # killpg ESRCH, keep-alive, and S_write -> S_read sequential separation.
 FAKE_SERVER_BODY = r"""
-import base64, json, os, select, socket, subprocess, sys, threading, time
+import base64, json, os, select, socket, struct, subprocess, sys, threading, time
 from urllib.parse import parse_qs, urlparse
 
 data_home = os.environ["XDG_DATA_HOME"]
@@ -242,6 +242,11 @@ def handle(conn):
             elif method == "GET" and path.startswith("/api/experimental/session/") and path.endswith("/export"):
                 saw_export = True
                 time.sleep(float(behavior.get("export_delay", 0)))
+                if behavior.get("export_reset"):
+                    conn.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+                    return
                 sid = path[len("/api/experimental/session/") : -len("/export")]
                 db = load_db()
                 if sid not in db["sessions"]:
@@ -662,6 +667,7 @@ class DirectArchiveServiceTests(unittest.TestCase):
         for case, behavior, floor, seconds in (
             ("far-larger", {}, 1024, 30),
             ("slow", {"export_delay": 4}, has.MIN_DYNAMIC_ARCHIVE_BYTES, 3),
+            ("dropped", {"export_reset": True}, has.MIN_DYNAMIC_ARCHIVE_BYTES, 30),
         ):
             self._set_behavior(**behavior)
             before = len(self._trace())

@@ -1925,7 +1925,9 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                     )
                     or getattr(exc, "history_destination_cleanup_failed", False)
                     or history_recovery.local_cleanup_unverified(exc)
-                    or audited
+                    # A kept copy is a decision, not a fault of the recovery
+                    # host; anything else still stops an audited pass.
+                    or (audited and not foreign)
                     or guarded_purge is not None
                 ):
                     raise

@@ -1032,14 +1032,15 @@ A host conversation that `oc-box` has no verified record of, because the record
 was lost or a write was cut off, is replaced only if nothing in it would be lost:
 its title starts with `[oc-box ` and every message in it is also in the workspace
 copy. Otherwise, for example when it was continued on the host, it is left as it
-is, the other sessions still synchronize and the command names it. While
-`oc-box` is recovering from an interruption or a disconnect, the first such copy
-stops that pass instead. To keep its messages, first save them on the host with
+is, the other sessions still synchronize and the command names it. To keep its
+messages, first save them on the host with
 `opencode session export ID > ID.json` (OpenCode 1.x: `opencode export ID >
 ID.json`), then delete it with `opencode session delete ID` and sync again. A
 conversation that
 cannot be checked is left the same way: sync again, and if it keeps failing, look
-at it on the host and delete it there if you do not need it. Background sync never replaces such a
+at it on the host and delete it there if you do not need it. While `oc-box` is
+recovering after a disconnect, a copy that cannot be checked stops that pass.
+Background sync never replaces such a
 copy; the sync at exit decides. On OpenCode 1.x, if the host copy could not
 be read, new messages may already have been added to it; its old title and text
 are kept.
