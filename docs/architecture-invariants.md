@@ -1108,6 +1108,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     outcome. What it refuses meanwhile names why (`owner-gone`,
     `already-serving`), and `status` reports what it holds, only reading. A
     normal quit stops the container, so it ends the coordinator too.
+  - `status` never filters out an unfinished apply (`recoverable`): it keeps no
+    coordinator alive, so with none running `status` reads the saved state for
+    it, and every listing gives its `recover` command.
   - A coordinator outlives an upgrade and keeps running its release, holding
     that release's use lock. Views are validated by exact keys: a change of
     shape must consider a newer client meeting an older coordinator. The apply
