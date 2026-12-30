@@ -3396,11 +3396,14 @@ from before an upgrade can, nothing is sent: the confirmation says that Factory
 restarted. Check the run and try again.
 
 If the window closed without a normal quit, a coordinator that still holds runs
-keeps serving them, and `factory serve` is unavailable until it ends.
-`oc-box factory status` says so, lists the runs it holds and how to finish them,
-and starts nothing: recover any unfinished apply, apply or discard each ready run,
-discard each run whose checks failed once read, let the others finish or end one with `stop-run`, or end everything with
-`oc-box stop`.
+keeps serving them, and `factory serve` is unavailable until it ends. `oc-box
+factory status` says so, lists the runs it holds and how to finish them, and
+starts nothing. Applying and recovering need the workspace open again with
+`oc-box start`: recover any unfinished apply with the command shown under it,
+apply or discard each ready run, discard each run whose checks failed once read,
+let the others finish or end one with `stop-run`, or end everything with `oc-box
+stop`. An unfinished apply keeps no coordinator running; `status` and `factory
+runs` still list it then, with its `recover` command.
 
 Upgrading does not restart a running coordinator, which keeps running the old
 code until it ends. Before relying on the new version, run `oc-box stop`: it
