@@ -1048,14 +1048,16 @@ def delete_host_copies(box, path, data):
     """Delete a purged workspace's host copies, and only what is oc-box's own.
 
     A copy with messages written on the host, or with child conversations, is
-    kept and named. Everything is checked before anything is deleted.
+    kept and named. Each is looked at just before it is deleted; one that cannot
+    be checked stops purge, which then keeps the workspace.
     """
     recorded = box.session_state(path)
     native = opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
-    unverified, written, parents, unread, doomed = [], [], [], [], []
-    for source, ident in recorded.get("host_sessions", {}).items():
-        if not box.valid_session_id(ident):
-            raise box.BoxError("Invalid stored session ID.")
+    copies = recorded.get("host_sessions", {})
+    if not all(box.valid_session_id(ident) for ident in copies.values()):
+        raise box.BoxError("Invalid stored session ID.")
+    unverified, written, parents, missing = [], [], [], []
+    for source, ident in copies.items():
         # A claim without a verified record may name a conversation that
         # oc-box did not write.
         if source not in recorded.get("synced", {}):
@@ -1072,9 +1074,7 @@ def delete_host_copies(box, path, data):
                 path.parent / "history" / (ident + ".json"),
                 recorded=True,
             ):
-                # 2.x says for certain that it is gone; 1.x cannot.
-                if not native:
-                    unread.append(ident)
+                missing.append(ident)
                 continue
             box.guard_host_archive_children(path, data, ident)
         except box.BoxError as exc:
@@ -1084,15 +1084,13 @@ def delete_host_copies(box, path, data):
                 parents.append(ident)
             elif getattr(exc, "history_host_unchecked", False):
                 raise box.BoxError(
-                    f"Could not check the host conversation {ident} before deleting "
-                    "it. Nothing was deleted and the workspace was not removed. Run "
-                    "purge again, or delete that conversation on the host first."
+                    f"Could not check the host conversation {ident}, so purge stopped "
+                    "and kept the workspace. Run purge again, or delete that "
+                    "conversation on the host first."
                 ) from None
             else:
                 raise
-        else:
-            doomed.append(ident)
-    for ident in doomed:
+            continue
         box.run(
             box.host_command(data, "--pure", "session", "delete", ident),
             env=box.private_host_env(path, data),
@@ -1115,7 +1113,7 @@ def delete_host_copies(box, path, data):
             kept + "deleting them would delete their child conversations",
             delete,
         ),
-        (unread, "Not deleted on the host, being gone or unreadable there", delete),
+        (missing, "Not deleted on the host, being gone or unreadable there", delete),
     ):
         if idents:
             startup_output.line(

@@ -6733,9 +6733,9 @@ into this workspace. Refused for standalone workspaces, which have no host
 archives, and for runtime-guarded workspaces.
 A host copy whose last write
 `oc-box` did not verify is kept. So is one holding messages written on the host,
-or with child conversations there; they are named. Every copy is checked before
-any is deleted, and if one cannot be checked, nothing is deleted and the
-workspace is kept.
+or with child conversations there; they are named. Each copy is checked just
+before it is deleted, and if one cannot be checked, purge stops there and keeps
+the workspace.
 Example: `oc-box purge --workspace WORKSPACE_ID --delete-sessions`.
 
 ### --all
