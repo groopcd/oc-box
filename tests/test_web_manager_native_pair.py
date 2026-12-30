@@ -311,6 +311,8 @@ class AttachedChatSendTests(unittest.TestCase):
         text=None,
         action=None,
         token=None,
+        send_only=False,
+        detail=None,
     ):
         text = self.text if text is None else text
         transport = object.__new__(pair_transport.OriginalPairTransport)
@@ -375,14 +377,21 @@ class AttachedChatSendTests(unittest.TestCase):
             ),
             _auto_panels_enabled=panels,
             _factory_enabled=True,
+            _send_only_chat=send_only,
         )
         posted = []
+        # One entry per session detail read: was Send admission already held?
+        self.detail_reads = []
 
         def query(path, *, body=None, **_):
             if body is None:
+                self.detail_reads.append(admission.__enter__.call_count == 1)
                 staged = {"revert": {"messageID": "msg_staged"}} if revert else {}
                 when = {"archived": 1} if archived else {}
-                return {"data": {"time": when, **staged}}
+                data = {"id": profile.session, "time": when, **staged}
+                if detail is not None:
+                    data = detail(len(self.detail_reads), data)
+                return {"data": data}
             posted.append((path, body, list(commit.call_args_list)))
             return {
                 "data": {
@@ -566,6 +575,64 @@ class AttachedChatSendTests(unittest.TestCase):
         result, posted, *_ = self.send(archived=True)
         self.assertEqual(result, "refused")
         self.assertEqual(posted, [])
+
+    def undo_pending_reply(self):
+        return {"status": "refused", "message": pair_transport._UNDO_SEND}
+
+    def test_send_only_posts_nothing_over_a_pending_undo(self):
+        result, posted, commit, *_ = self.send(send_only=True, revert=True)
+        self.assertEqual(result, self.undo_pending_reply())
+        self.assertEqual(posted, [])
+        commit.assert_not_called()
+        # The restricted page drops a longer Send reply as unconfirmed.
+        self.assertLessEqual(len(json.dumps(result, separators=(",", ":"))), 512)
+
+    def test_send_only_posts_once_without_a_pending_undo(self):
+        result, posted, commit, *_ = self.send(send_only=True)
+        self.assertEqual(result, "queued")
+        self.assertEqual(len(posted), 1)
+        commit.assert_not_called()
+
+    def test_send_only_decides_from_the_state_read_under_admission(self):
+        staged = {"messageID": "msg_staged"}
+
+        def appears(read, data):
+            return {**data, "revert": staged} if read > 1 else data
+
+        def clears(read, data):
+            if read > 1:
+                del data["revert"]
+            return data
+
+        for label, options, expected, posts in (
+            ("appears", {"detail": appears}, self.undo_pending_reply(), 0),
+            ("clears", {"detail": clears, "revert": True}, "queued", 1),
+        ):
+            with self.subTest(label):
+                result, posted, *_ = self.send(send_only=True, **options)
+                self.assertEqual(result, expected)
+                self.assertEqual(len(posted), posts)
+                self.assertEqual(self.detail_reads, [False, True])
+
+    def test_send_only_posts_nothing_when_the_state_cannot_be_read(self):
+        def raises(read, data):
+            if read > 1:
+                raise OSError("synthetic")
+            return data
+
+        for label, detail in (
+            ("no reply", raises),
+            ("not a session", lambda read, data: [] if read > 1 else data),
+            (
+                "another session",
+                lambda read, data: {**data, "id": "ses_other"} if read > 1 else data,
+            ),
+        ):
+            with self.subTest(label):
+                result, posted, commit, *_ = self.send(send_only=True, detail=detail)
+                self.assertEqual(result, "refused")
+                self.assertEqual(posted, [])
+                commit.assert_not_called()
 
     def test_a_staged_revert_is_committed_before_the_post_only_with_panels(self):
         for panels, revert, expected in (

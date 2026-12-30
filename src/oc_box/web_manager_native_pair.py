@@ -83,6 +83,12 @@ _CREDENTIAL_SEND = (
     "Not sent: your text or an attached file contains this workspace's OpenCode "
     "password, token or sign-in cookie. Remove it and try again."
 )
+# The restricted page takes at most 512 bytes of Send reply.
+_UNDO_SEND = (
+    "Not sent: an undo is pending in this session, and sending would permanently "
+    "discard the undone messages. Finish or clear the undo in OpenCode first "
+    "(/redo restores them)."
+)
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -1698,16 +1704,24 @@ class OriginalPairTransport:
                     timeout=min(2.0, studio_send._remaining(deadline)),
                 ):
                     checked()
-                    if (
-                        live_panels_allowed
-                        and target_has_revert
-                        and hasattr(self._owner, "commit_staged_revert")
-                    ):
-                        self._owner.commit_staged_revert(target_session)
-                        checked()
-                    reply = peer.query(route, body=body)
-                studio_send._acknowledged(reply, target_session, attempt.text)
-                result = "queued"
+                    # OpenCode commits a staged revert when it admits a prompt,
+                    # and the send-only page cannot show that one is pending.
+                    if getattr(
+                        state, "_send_only_chat", False
+                    ) and studio_send._undo_pending(get, target_session):
+                        result = {"status": "refused", "message": _UNDO_SEND}
+                    else:
+                        if (
+                            live_panels_allowed
+                            and target_has_revert
+                            and hasattr(self._owner, "commit_staged_revert")
+                        ):
+                            self._owner.commit_staged_revert(target_session)
+                            checked()
+                        reply = peer.query(route, body=body)
+                if result is None:
+                    studio_send._acknowledged(reply, target_session, attempt.text)
+                    result = "queued"
         except Exception:
             pass
         finally:

@@ -244,6 +244,10 @@ command again when the computer is less loaded. If it keeps happening on an idle
 computer, the workspace itself may not be responding. When a link expires
 although the user opened it, slowness is only one possible cause.
 
+**Studio says "Not sent: an undo is pending in this session".** `oc-box web
+--send-only` will not send over an undo; finish or clear it in OpenCode
+(`/redo` restores the messages), then send again.
+
 **Browser certificate warning.** It can only come from `oc-box web --ssl`; see
 references/options/ssl.md. Never ask the user to paste the Studio link, which
 holds a one-use token.

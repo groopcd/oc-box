@@ -1336,6 +1336,9 @@ setters, terminals, or manager writes. These modes offer **Chat** and
 **Original OpenCode** views for the selected session. In these modes Chat shows
 only recent messages as plain text, up to 4 KiB each, without files, tool
 activity, questions or earlier history, and it does not mark undone messages.
+With `--send-only`, Chat refuses to send while an undo is pending in the session,
+because sending would permanently discard the undone messages; finish or clear
+the undo in OpenCode first, and the draft stays in the box.
 `--no-open` prints the
 one-use Studio link without launching a host browser, and `--port N` selects the manager
 loopback port (`0` by default; with `--ssh`, port N+1 is used too). Press `Ctrl-C` (or `Enter` on an interactive

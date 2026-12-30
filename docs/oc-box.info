@@ -1499,11 +1499,14 @@ without composer setters, terminals, or manager writes.  These modes
 offer **Chat** and **Original OpenCode** views for the selected session.
 In these modes Chat shows only recent messages as plain text, up to 4
 KiB each, without files, tool activity, questions or earlier history,
-and it does not mark undone messages.  ‘--no-open’ prints the one-use
-Studio link without launching a host browser, and ‘--port N’ selects the
-manager loopback port (‘0’ by default; with ‘--ssh’, port N+1 is used
-too).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to
-disconnect Studio cleanly.
+and it does not mark undone messages.  With ‘--send-only’, Chat refuses
+to send while an undo is pending in the session, because sending would
+permanently discard the undone messages; finish or clear the undo in
+OpenCode first, and the draft stays in the box.  ‘--no-open’ prints the
+one-use Studio link without launching a host browser, and ‘--port N’
+selects the manager loopback port (‘0’ by default; with ‘--ssh’, port
+N+1 is used too).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive
+terminal) to disconnect Studio cleanly.
 
 The one-use link waits about 30 seconds for a browser to connect, or 5
 minutes with ‘--ssl’, ‘--ssh’ or ‘--ssh-host’.  If none finishes
@@ -9102,20 +9105,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options308799
-Node: Lifecycle and persistence415516
-Node: Distribution images419019
-Node: Sessions and recovery424678
-Node: Devices and host permissions432315
-Node: Resource reports434672
-Node: Configuration and environment437652
-Node: Files458843
-Node: Exit status469841
-Node: Examples471249
-Node: Troubleshooting473417
-Node: Installation and manuals489080
-Node: Authors and license499871
-Node: See also500478
+Node: Options309025
+Node: Lifecycle and persistence415742
+Node: Distribution images419245
+Node: Sessions and recovery424904
+Node: Devices and host permissions432541
+Node: Resource reports434898
+Node: Configuration and environment437878
+Node: Files459069
+Node: Exit status470067
+Node: Examples471475
+Node: Troubleshooting473643
+Node: Installation and manuals489306
+Node: Authors and license500097
+Node: See also500704
 
 End Tag Table
 

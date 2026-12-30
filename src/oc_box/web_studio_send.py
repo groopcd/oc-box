@@ -225,6 +225,14 @@ def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False, form_origin=None)
     return payload if raw else web_studio_conversation._json(payload)
 
 
+def _undo_pending(get, session_id):
+    """Whether the session holds a staged revert, refusing if it cannot be told."""
+    session = web_studio_conversation._data(get("/api/session/" + session_id))
+    if type(session) is not dict or session.get("id") != session_id:
+        _refuse()
+    return session.get("revert") is not None
+
+
 def _preflight(get, scope, *, live_attached=False):
     route = "/api/session/" + scope.session_id
 
