@@ -3288,11 +3288,13 @@ only while the coordinator runs, unless saved run reports are on.  An
 earlier release shows such a run as waiting to be applied, with apply
 blocked by the failed check.
 
-A result also lists the comments on the plan and the answers to the
-planner's questions that builders and reviewers were given as yours.
-Some can have come from inside the workspace, or from Studio over SSH,
-whose answers are listed as from the SSH view.  Check that they are
-yours before you apply.  The list is gone after a Factory restart.
+A result also lists what agents were given as yours: the comments on the
+plan and the answers to the planner's questions, and what builders were
+sent with a message, with an answer to a request or with a retry (the
+newest 32 of those).  Some can have come from inside the workspace, or
+from Studio over SSH, which is listed as from the SSH view.  Check that
+they are yours before you apply.  The list is gone after a Factory
+restart.
 
 Two reviewer agents then read the project as it was before the changes,
 together with the diff.  They get no notes and do not load the project's
@@ -9204,20 +9206,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options312469
-Node: Lifecycle and persistence421563
-Node: Distribution images425244
-Node: Sessions and recovery430903
-Node: Devices and host permissions438573
-Node: Resource reports440930
-Node: Configuration and environment443910
-Node: Files465101
-Node: Exit status476099
-Node: Examples477507
-Node: Troubleshooting479675
-Node: Installation and manuals495338
-Node: Authors and license506129
-Node: See also506736
+Node: Options312560
+Node: Lifecycle and persistence421654
+Node: Distribution images425335
+Node: Sessions and recovery430994
+Node: Devices and host permissions438664
+Node: Resource reports441021
+Node: Configuration and environment444001
+Node: Files465192
+Node: Exit status476190
+Node: Examples477598
+Node: Troubleshooting479766
+Node: Installation and manuals495429
+Node: Authors and license506220
+Node: See also506827
 
 End Tag Table
 

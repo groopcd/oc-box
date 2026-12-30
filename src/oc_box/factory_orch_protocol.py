@@ -93,6 +93,8 @@ CHECKS = 4
 REVISIONS = 5  # of a plan, at the user's comments
 DROPPED = 16  # commands of the planner's checks that revisions removed
 QUESTIONS = 4  # the planner may ask before its plan, shown as pending requests
+MESSAGES = 32  # to builders, the newest listed with a result
+TOLD_BYTES = 2200  # of one as listed: small enough that all of them fit a reply
 ARGS = 16
 PREPARE_COMMANDS = 4
 PENDING_REQUESTS = 4  # shown at once; more wait their turn
@@ -391,7 +393,7 @@ REPLIES_TEXT = "Final replies of the agents: their own claims, not checked"
 # Over the messages of fix rounds, which the reviewers were given too.
 ASKED_TEXT = "Instructions given to the fixer and reviewers"
 # Over what the planner was told and passed on: the workspace can send it too.
-SAID_TEXT = "Comments and answers the agents took as yours"
+SAID_TEXT = "Comments, answers and messages the agents took as yours"
 # Over the message of a fix round that was not adopted, to be sent again.
 UNUSED_TEXT = "Asked of a fix round that was not adopted, so not in these changes"
 # How a plan's check did when it was tried before the plan was offered.
@@ -914,6 +916,7 @@ OPTIONAL = (
     ("orch_start", "ask_first", _yes),
     # Where an answer came from, set by the launch that sends it on.
     ("orch_answer", "via", _choice(("ssh",))),
+    ("orch_message", "via", _choice(("ssh",))),
     ("orch_fix", "comments", _COMMENTS),
     ("orch_fix", "findings", _PICKS),
     ("orch_apply", "ack_replaced", _bool),
@@ -924,6 +927,7 @@ OPTIONAL = (
     ("orch_run", "rounds", _yes),
     ("orch_run", "replies", _yes),
     ("orch_run", "said", _yes),
+    ("orch_run", "messages", _yes),  # those to builders, in ``said`` too
 )
 
 
@@ -1280,7 +1284,8 @@ _VIEWED_RESULT = _object(
         ),
         # What builders and reviewers were told as the user's words.
         "said": _list(
-            _text(INSTRUCTION_BYTES, lines=True, empty=False), QUESTIONS + REVISIONS
+            _text(INSTRUCTION_BYTES, lines=True, empty=False),
+            QUESTIONS + REVISIONS + MESSAGES + 1,  # and how many are left out
         ),
     },
 )
@@ -1870,6 +1875,8 @@ def fit_run(run):
             trim(review["findings"])
     for review in result.get("reviews", []):
         trim(review["findings"])
+    # Last, so that the reply can still be sent: what was said, newest first.
+    trim(result.get("said", []))
     return run
 
 

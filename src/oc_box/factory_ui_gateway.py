@@ -236,7 +236,7 @@ class Gateway:
         if action in WRITES:
             if generation is None:
                 raise _Refused("invalid")
-            if action == "orch_answer" and "via" in payload:
+            if action in ("orch_answer", "orch_message") and "via" in payload:
                 raise _Refused("invalid")  # only the host's Studio says where from
             if action == "orch_start":
                 if not payload.keys() <= START_FIELDS:
