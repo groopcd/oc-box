@@ -932,7 +932,7 @@ The relay does not apply your permission rules. A shell command in the sandbox c
 
 An allowed local server's command line and environment are copied as they are, so a key written there is inside the sandbox. So is anything in the configuration's @code{agents}, @code{plugins}, @code{skills} and @code{tools} folders.
 
-@code{oc-box factory tool-keys [--allow SERVER] [--remove SERVER]} lists, or changes, the local servers agents get. Both options can be repeated; @code{SERVER} is the name in the configuration, yours or the project's, and at most 32 are kept.
+@code{oc-box factory tool-keys [--allow SERVER] [--remove SERVER]} lists, or changes, the local servers agents get. Both options can be repeated; @code{SERVER} is the name in the configuration, yours or the project's, and at most 32 are kept; one more is refused.
 
 @example
 oc-box factory tool-keys
@@ -975,7 +975,7 @@ The check copies take Python packages as prebuilt wheels only, and run no npm in
 System packages need @code{zypper}, @code{dnf} or @code{apt-get} in the workspace container. Their scripts run as root there, outside the agents' sandbox. An installation whose outcome could not be confirmed is not tried again.
 @end itemize
 
-@code{oc-box factory services [--allow HOST:PORT] [--remove HOST:PORT]} lists, or changes, the local services the supervisor may open. Both options can be repeated, an IPv6 address is written @code{[ADDRESS]:PORT}, and at most 32 are kept.
+@code{oc-box factory services [--allow HOST:PORT] [--remove HOST:PORT]} lists, or changes, the local services the supervisor may open. Both options can be repeated, an IPv6 address is written @code{[ADDRESS]:PORT}, and at most 32 are kept; one more is refused.
 
 @example
 oc-box factory services

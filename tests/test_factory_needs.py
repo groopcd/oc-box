@@ -880,6 +880,33 @@ class ServiceRequestTests(RequestCase):
             factory_orch_daemon.services(self.registration, remove=["a:1"]), ["b:2"]
         )
 
+    def test_a_full_list_names_its_limit_and_changes_nothing(self):
+        for change, limit, names in (
+            (
+                factory_orch_daemon.services,
+                protocol.SERVICES,
+                [f"db.local:{port}" for port in range(1000, 1040)],
+            ),
+            (
+                factory_orch_daemon.tool_servers,
+                protocol.TOOL_SERVERS,
+                [f"server-{number:02}" for number in range(40)],
+            ),
+        ):
+            with self.subTest(change.__name__):
+                full = change(self.registration, allow=names[:limit])
+                self.assertEqual(len(full), limit)
+                with self.assertRaisesRegex(
+                    factory_client.FactoryError, f"at most {limit} "
+                ):
+                    change(self.registration, allow=names[limit : limit + 1])
+                self.assertEqual(change(self.registration), full)
+                # One goes out as one comes in.
+                swapped = change(
+                    self.registration, allow=[names[limit]], remove=[names[0]]
+                )
+                self.assertEqual(len(swapped), limit)
+
 
 class HostileRequestTests(RequestCase):
     def test_what_the_engine_reports_is_checked_again(self):
